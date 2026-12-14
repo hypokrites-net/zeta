@@ -278,3 +278,18 @@ fn incremental_append_and_replace_on_exit() {
         b"echo second\n"
     );
 }
+
+#[test]
+fn stdin_script_joins_backslash_continued_lines() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    s.shell.options.remove("interactive");
+    let mut input = platform::file(&s.fds, 0).unwrap();
+    input
+        .write_all(b"print foo \\\nbar\nprint a \\\\\nprint b\ntrue \\\n  && print c\n")
+        .unwrap();
+    input.rewind().unwrap();
+    s.read_script_input().unwrap();
+    assert_eq!(stream(&s, 1), "foo bar\na \\\nb\nc\n");
+    assert!(stream(&s, 2).is_empty());
+}

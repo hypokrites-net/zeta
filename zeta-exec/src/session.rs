@@ -147,6 +147,12 @@ impl Interactive {
         };
         let source = zeta_parse::decode_source(&input);
         let options = self.shell.parser_options();
+        // A line ending in an unescaped backslash continues on the next physical line,
+        // which the lexer would otherwise drop as a finished command.
+        let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        if !eof && line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
+            return Ok(InputResult::Continue);
+        }
         let script = match zeta_parse::parse_with(&source, options) {
             Ok(ast) if !eof && ast.documents.iter().any(|doc| !doc.terminated) => {
                 return Ok(InputResult::Continue);
