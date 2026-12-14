@@ -234,10 +234,7 @@ impl Shell<'_> {
             _ => vec![],
         };
         let tty = self.setting("TTY", "");
-        let utc = matches!(
-            self.setting("TZ", "").as_str(),
-            "UTC" | "UTC0" | "UTC+0" | "GMT" | "GMT0"
-        );
+        let zone = crate::modules::fixed_zone(self.setting("TZ", "").as_bytes());
         let cwd = crate::word::directory_bytes(&self.cwd);
         let named = self
             .named_dirs
@@ -259,7 +256,7 @@ impl Shell<'_> {
             source: &self.file_location(self.line).0,
             source_line: self.file_location(self.line).1,
             stack_depth: self.callstack.len(),
-            utc,
+            zone,
             tty: &tty,
             highlights: self
                 .variables

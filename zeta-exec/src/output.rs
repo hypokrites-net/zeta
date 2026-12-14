@@ -818,7 +818,14 @@ impl Shell<'_> {
                     && flags.contains(&b'0')
                     && b"diuoxXfFeEgG".contains(&spec)
                 {
-                    let at = usize::from(text.starts_with(b"-") || text.starts_with(b"+"));
+                    let sign = usize::from(matches!(text.first(), Some(b'-' | b'+' | b' ')));
+                    let radix = usize::from(
+                        flags.contains(&b'#')
+                            && matches!(spec, b'x' | b'X')
+                            && text[sign..].starts_with(b"0")
+                            && matches!(text.get(sign + 1), Some(b'x' | b'X')),
+                    );
+                    let at = sign + 2 * radix;
                     text.splice(at..at, std::iter::repeat_n(b'0', padding));
                 } else {
                     out.extend(std::iter::repeat_n(b' ', padding));

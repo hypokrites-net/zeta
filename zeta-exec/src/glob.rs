@@ -302,11 +302,36 @@ impl Qualifiers {
                     s = &s[end + 1..];
                 }
                 b'D' => dots = !negate,
-                b'o' if s.starts_with(b"n") || s.starts_with(b"m") => {
+                b'o' | b'O' if s.starts_with(b"n") || s.starts_with(b"m") => {
                     by_time = s[0] == b'm';
-                    reverse_sort = negate;
+                    reverse_sort = negate ^ (b == b'O');
                     s = &s[1..];
                 }
+                // zsh's single permission bits: owner r w x, group A I E, others R W X.
+                b'r' | b'w' | b'x' | b'A' | b'I' | b'E' | b'R' | b'W' | b'X' | b's' | b'S'
+                | b't' => {
+                    let mask = match b {
+                        b'r' => 0o400,
+                        b'w' => 0o200,
+                        b'x' => 0o100,
+                        b'A' => 0o40,
+                        b'I' => 0o20,
+                        b'E' => 0o10,
+                        b'R' => 0o4,
+                        b'W' => 0o2,
+                        b'X' => 0o1,
+                        b's' => 0o4000,
+                        b'S' => 0o2000,
+                        _ => 0o1000,
+                    };
+                    q.access.push((b'f', mask, negate));
+                }
+                b'U' => q
+                    .access
+                    .push((b'u', super::platform::identity("EUID"), negate)),
+                b'G' => q
+                    .access
+                    .push((b'g', super::platform::identity("EGID"), negate)),
                 b'L' => {
                     let comparison = match s.first() {
                         Some(b'+') => std::cmp::Ordering::Greater,
@@ -461,42 +486,65 @@ fn modify(
                 continue;
             }
         };
-        while name.len() > 1 && name.ends_with(b"/") {
-            name.pop();
-        }
-        let tail = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
-        let dot = name[tail..]
-            .iter()
-            .rposition(|&b| b == b'.')
-            .map(|i| i + tail);
-        match m {
-            b'P' => {
-                name = word::directory_bytes(&super::platform::physical_path(
-                    &shell.cwd.join(word::native(&name)?),
-                )?)
-            }
-            b't' => {
-                name.drain(..tail);
-            }
-            b'h' => {
-                if tail == 0 {
-                    name = b".".to_vec();
-                } else {
-                    name.truncate((tail - 1).max(1));
-                }
-            }
-            b'r' => {
-                if let Some(i) = dot {
-                    name.truncate(i);
-                }
-            }
-            b'e' => {
-                name = dot.map_or_else(Vec::new, |i| name[i + 1..].to_vec());
-            }
-            _ => unreachable!(),
-        }
+        path_modifier(&mut name, *m, shell)?;
     }
     Ok(name)
+}
+
+// zsh's byte-wise :h :t :r :e :a :A :P rules, shared by glob qualifiers and ${name:mod}.
+pub(crate) fn path_modifier(name: &mut Vec<u8>, m: u8, shell: &Shell<'_>) -> Result<()> {
+    while name.len() > 1 && name.ends_with(b"/") {
+        name.pop();
+    }
+    let tail = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+    let dot = name[tail..]
+        .iter()
+        .rposition(|&b| b == b'.')
+        .map(|i| i + tail);
+    match m {
+        b'P' | b'A' => {
+            *name = word::directory_bytes(&super::platform::physical_path(
+                &shell.cwd.join(word::native(name)?),
+            )?)
+        }
+        b'a' => {
+            let full = word::directory_bytes(&shell.cwd.join(word::native(name)?));
+            let root = full.iter().position(|&b| b == b'/').map_or(0, |i| i + 1);
+            let mut parts: Vec<&[u8]> = Vec::new();
+            for part in full[root..].split(|&b| b == b'/') {
+                match part {
+                    b"" | b"." => {}
+                    b".." => {
+                        parts.pop();
+                    }
+                    _ => parts.push(part),
+                }
+            }
+            let mut out = full[..root].to_vec();
+            out.extend(parts.join(&b'/'));
+            *name = out;
+        }
+        b't' => {
+            name.drain(..tail);
+        }
+        b'h' => {
+            if tail == 0 {
+                *name = b".".to_vec();
+            } else {
+                name.truncate((tail - 1).max(1));
+            }
+        }
+        b'r' => {
+            if let Some(i) = dot {
+                name.truncate(i);
+            }
+        }
+        b'e' => {
+            *name = dot.map_or_else(Vec::new, |i| name[i + 1..].to_vec());
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
 
 // Compare digit runs as integers without overflowing on long filenames.

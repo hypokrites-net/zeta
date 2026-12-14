@@ -2215,46 +2215,30 @@ impl Shell<'_> {
                 Data::Scalar(selected.concat())
             };
         } else if rest.starts_with(':')
-            && rest[1..]
-                .split(':')
-                .all(|m| matches!(m, "P" | "A" | "a" | "h" | "t" | "r" | "e"))
+            && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '&')
         {
+            // zsh reads a letter after the colon as a history-style modifier chain.
             let array = matches!(data, Data::Array(_));
             let mut values = data.fields();
             for v in &mut values {
-                let mut p = PathBuf::from(word::native(v)?);
-                for m in rest[1..].split(':') {
-                    p = match m {
-                        "P" | "a" | "A" => {
-                            let full = self.cwd.join(&p);
-                            if matches!(m, "A" | "P") {
-                                platform::physical_path(&full).unwrap_or(full)
-                            } else {
-                                full
-                            }
-                        }
-                        "h" => p
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or(if p.has_root() {
-                                &p
-                            } else {
-                                std::path::Path::new(".")
-                            })
-                            .into(),
-                        "t" => p.file_name().unwrap_or_default().into(),
-                        "e" => p.extension().unwrap_or_default().into(),
-                        _ => {
-                            p.set_extension("");
-                            p
-                        }
-                    };
-                }
-                *v = p.as_os_str().as_encoded_bytes().to_vec();
                 #[cfg(windows)]
                 v.iter_mut()
                     .filter(|b| **b == b'\\')
                     .for_each(|b| *b = b'/');
+                for m in rest[1..].split(':') {
+                    match m {
+                        "P" | "A" | "a" | "h" | "t" | "r" | "e" => {
+                            glob::path_modifier(v, m.as_bytes()[0], self)?
+                        }
+                        "l" => *v = convert_case(v, false),
+                        "u" => *v = convert_case(v, true),
+                        "q" => *v = quote_bytes(v),
+                        "Q" => *v = unquote(v, false)?,
+                        _ => {
+                            return Err(Fault::error(format!("unrecognized modifier `{m}'")));
+                        }
+                    }
+                }
             }
             data = if array {
                 Data::Array(values)
@@ -2688,10 +2672,10 @@ impl Shell<'_> {
                 *field = out;
             }
             if flags.contains('U') {
-                *field = String::from_utf8_lossy(field).to_uppercase().into_bytes();
+                *field = convert_case(field, true);
             }
             if flags.contains('L') {
-                *field = String::from_utf8_lossy(field).to_lowercase().into_bytes();
+                *field = convert_case(field, false);
             }
             if flags.contains('Q') {
                 *field = unquote(field, flags.contains('X'))?;
@@ -2869,6 +2853,21 @@ fn word_count(value: &[u8], separator: Option<&[u8]>, ifs: &[u8], count_empty: b
         }
     }
     count + usize::from(after_nonwhite)
+}
+
+// Change letter case of the valid UTF-8 runs; invalid bytes pass through unchanged.
+fn convert_case(s: &[u8], upper: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for chunk in s.utf8_chunks() {
+        let text = if upper {
+            chunk.valid().to_uppercase()
+        } else {
+            chunk.valid().to_lowercase()
+        };
+        out.extend(text.as_bytes());
+        out.extend(chunk.invalid());
+    }
+    out
 }
 
 fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {

@@ -1645,8 +1645,27 @@ impl Shell<'_> {
                 None if reverse => len - 1,
                 None => 0,
             };
+            // Decode the scalar once; each candidate is then a slice rather than a new
+            // concatenation. Invalid UTF-8 decodes per slice, so it keeps the copying path.
+            let joined = if scalar { fields.concat() } else { Vec::new() };
+            let decoded = std::str::from_utf8(&joined).is_ok().then(|| {
+                let mut ends = Vec::with_capacity(fields.len());
+                fields.iter().fold(0, |at, f| {
+                    let at = at + std::str::from_utf8(f).map_or(0, |f| f.chars().count());
+                    ends.push(at);
+                    at
+                });
+                (pattern::chars(&joined), ends)
+            });
             let test = |&i: &usize| {
-                if scalar && endpoint {
+                if let (true, Some((all, ends))) = (scalar, &decoded) {
+                    let start = if i == 0 { 0 } else { ends[i - 1] };
+                    pattern.matches_chars(if endpoint {
+                        &all[..ends[i]]
+                    } else {
+                        &all[start..]
+                    })
+                } else if scalar && endpoint {
                     pattern.matches(&fields[..=i].concat())
                 } else if scalar {
                     pattern.matches(&fields[i..].concat())

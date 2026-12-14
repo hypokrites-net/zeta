@@ -51,7 +51,7 @@ pub(super) struct Prompt<'a> {
     pub stack_depth: usize,
     pub source_line: usize,
     pub tty: &'a str,
-    pub utc: bool,
+    pub zone: Option<(i64, String)>,
     pub highlights: Option<&'a std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
     pub ids: Option<(u32, u32)>,
     pub level: usize,
@@ -217,7 +217,7 @@ impl Prompt<'_> {
                         format.as_bytes(),
                         now.as_secs(),
                         now.subsec_nanos().into(),
-                        self.utc,
+                        self.zone.as_ref(),
                     ) {
                         s.push_str(&value);
                     }
@@ -375,7 +375,7 @@ impl Prompt<'_> {
                             }) >= n
                         }
                         Some(test @ ('t' | 'T' | 'd' | 'D' | 'w')) => {
-                            local_calendar(test, self.utc) == Some(n)
+                            local_calendar(test, self.zone.as_ref()) == Some(n)
                         }
                         Some(test @ ('/' | 'C' | 'c' | '.' | '~')) => {
                             let path = if matches!(test, '/' | 'C') {
@@ -473,11 +473,16 @@ fn prompt_delimiter(it: &mut Peekable<Chars<'_>>, end: char) -> String {
     text
 }
 
-fn local_calendar(field: char, utc: bool) -> Option<usize> {
+fn local_calendar(field: char, zone: Option<&(i64, String)>) -> Option<usize> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    let tm = crate::platform::calendar_time(now.as_secs(), utc)?;
+        .ok()?
+        .as_secs();
+    let now = match zone {
+        Some((offset, _)) => now.checked_add_signed(*offset)?,
+        None => now,
+    };
+    let tm = crate::platform::calendar_time(now, zone.is_some())?;
     usize::try_from(match field {
         't' => tm.tm_min,
         'T' => tm.tm_hour,

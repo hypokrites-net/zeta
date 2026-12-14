@@ -4334,3 +4334,94 @@ fn subshell_shares_widget_bindings_and_detaches_on_redefinition() {
     child.widgets.insert("example".into(), b"child".to_vec());
     assert_eq!(parent.widgets["example"], b"original");
 }
+
+#[test]
+fn chained_powers_associate_to_the_right() {
+    expect(
+        "print $(( 2 ** 3 ** 2 )) $(( 2 ** 2 ** 3 ))",
+        0,
+        "512 256\n",
+    );
+}
+
+#[test]
+fn printf_zero_padding_follows_the_radix_prefix_and_space_flag() {
+    expect(
+        "printf '%#08x|%#08X|% 05d|%+05d|%05d|%#06o\\n' 31 31 5 5 -5 8",
+        0,
+        "0x00001f|0X00001F| 0005|+0005|-0005|000010\n",
+    );
+}
+
+#[test]
+fn letter_after_the_colon_is_a_history_modifier() {
+    expect(
+        "x=ABc; f=/a/B.TXT; print ${x:l} ${x:u} ${f:t:l} ${f:h:u}; l=2; print ${x:l}; print -r ${${:-a b}:q} ${${:-'a b'}:Q}",
+        0,
+        "abc ABC b.txt /A\nabc\na\\ b a b\n",
+    );
+    let (status, out, err) = eval("x=abc; print ${x:w}");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert!(err.contains("unrecognized modifier"), "{err}");
+}
+
+#[test]
+fn path_modifiers_follow_zsh_for_dotfiles_and_dot_components() {
+    expect(
+        "x=.bashrc; print -r \"<${x:e}><${x:r}>\"; x=..; print ${x:t}; x=foo/.; print ${x:h}; x=a.b/c; print \"<${x:e}>\"",
+        0,
+        "<bashrc><>\n..\nfoo\n<>\n",
+    );
+    expect(
+        "cd /; x=a/../b/./c; [[ ${x:a} == ${PWD%/}/b/c ]] && print ok",
+        0,
+        "ok\n",
+    );
+}
+
+#[test]
+fn case_flags_keep_invalid_bytes() {
+    expect(
+        "f=$'caf\\xe9.TXT'; [[ ${(L)f} == $'caf\\xe9.txt' && ${(U)f} == $'CAF\\xe9.TXT' && ${f:l} == $'caf\\xe9.txt' ]] && print ok",
+        0,
+        "ok\n",
+    );
+}
+
+#[test]
+fn strftime_applies_a_fixed_offset_tz() {
+    expect(
+        "zmodload zsh/datetime; TZ=JST-9 strftime '%H:%M %z %Z' 0; TZ=UTC-0 strftime '%H %z' 0; TZ='<+0530>-5:30' strftime '%H:%M %z' 0; TZ=Etc/UTC strftime '%H %Z' 3600",
+        0,
+        "09:00 +0900 JST\n00 +0000\n05:30 +0530\n01 UTC\n",
+    );
+}
+
+#[test]
+fn scalar_search_subscripts_do_not_copy_every_suffix() {
+    let start = std::time::Instant::now();
+    expect(
+        "s=; s=${(l:200000::a:)s}; print ${s[(i)b]} ${s[(I)b]} ${s[(i)a]}",
+        0,
+        "200001 0 1\n",
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn reverse_order_and_owner_qualifiers_are_accepted() {
+    let dir = tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(dir.path().join(name), b"").unwrap();
+    }
+    let cd = dir.path().display().to_string().replace('\\', "/");
+    expect(
+        &format!("cd '{cd}'; print *(On); print *(U); x=(*(N^U)); print \"<$x>\""),
+        0,
+        "c b a\na b c\n<>\n",
+    );
+}

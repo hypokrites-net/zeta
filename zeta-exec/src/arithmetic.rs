@@ -594,7 +594,11 @@ impl<'a> Parser<'a, '_, '_> {
             }
             let evaluate = active
                 && !(op.starts_with("&&") && !left.truth() || op.starts_with("||") && left.truth());
-            let right = self.expr(if p == 2 { p } else { p + 1 }, evaluate, depth + 1)?;
+            let right = self.expr(
+                if p == 2 || op == "**" { p } else { p + 1 },
+                evaluate,
+                depth + 1,
+            )?;
             let rhs = self.value(&right, evaluate)?;
             let (left, rhs) = if self.shell.options.contains("forcefloat")
                 && matches!(op, "+" | "-" | "*" | "/" | "%" | "**")

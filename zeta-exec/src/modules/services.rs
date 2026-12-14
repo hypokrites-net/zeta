@@ -5,9 +5,61 @@ use arithmetic::Number;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) fn format_time(format: &[u8], sec: u64, ns: u64, utc: bool) -> Result<String> {
+/// A fixed-offset zone from the shell's TZ: seconds east of UTC and the name for %Z.
+/// Handles UTC aliases and POSIX `NAME[+-]hh[:mm[:ss]]` without a DST part; anything
+/// else returns None and the host's local time applies.
+pub(crate) fn fixed_zone(tz: &[u8]) -> Option<(i64, String)> {
+    let tz = std::str::from_utf8(tz).ok()?;
+    let tz = tz.strip_prefix(':').unwrap_or(tz);
+    if matches!(
+        tz,
+        "UTC" | "GMT" | "UCT" | "Zulu" | "Universal" | "Etc/UTC" | "Etc/GMT" | "Etc/UCT"
+    ) {
+        return Some((0, tz.rsplit('/').next()?.into()));
+    }
+    let (name, rest) = if let Some(quoted) = tz.strip_prefix('<') {
+        quoted.split_once('>')?
+    } else {
+        let end = tz
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(tz.len());
+        tz.split_at(end)
+    };
+    if name.len() < 3 || rest.is_empty() {
+        return None;
+    }
+    let (west, rest) = match rest.as_bytes()[0] {
+        b'-' => (false, &rest[1..]),
+        b'+' => (true, &rest[1..]),
+        _ => (true, rest),
+    };
+    let mut seconds = 0i64;
+    for (i, part) in rest.split(':').enumerate() {
+        if i > 2 || part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        seconds += part.parse::<i64>().ok()? * [3600, 60, 1][i];
+    }
+    if seconds > 24 * 3600 {
+        return None;
+    }
+    Some((if west { -seconds } else { seconds }, name.into()))
+}
+
+pub(crate) fn format_time(
+    format: &[u8],
+    sec: u64,
+    ns: u64,
+    zone: Option<&(i64, String)>,
+) -> Result<String> {
     let stamp = sec;
-    let t = platform::calendar_time(sec, utc).ok_or_else(|| Fault::error("invalid timestamp"))?;
+    let shifted = match zone {
+        Some((offset, _)) => sec.checked_add_signed(*offset),
+        None => Some(sec),
+    };
+    let t = shifted
+        .and_then(|sec| platform::calendar_time(sec, zone.is_some()))
+        .ok_or_else(|| Fault::error("invalid timestamp"))?;
     let (year, month, day, hour, min, sec) = (
         t.tm_year + 1900,
         t.tm_mon + 1,
@@ -59,8 +111,12 @@ pub(crate) fn format_time(format: &[u8], sec: u64, ns: u64, utc: bool) -> Result
             'n' => "\n".into(),
             't' => "\t".into(),
             's' => stamp.to_string(),
-            'z' if utc => "+0000".into(),
-            'Z' if utc => "UTC".into(),
+            'z' if let Some((offset, _)) = zone => {
+                let east = offset.unsigned_abs() / 60;
+                let sign = if *offset < 0 { '-' } else { '+' };
+                format!("{sign}{:02}{:02}", east / 60, east % 60)
+            }
+            'Z' if let Some((_, name)) = zone => name.clone(),
             'a' => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][t.tm_wday as usize].into(),
             'A' => [
                 "Sunday",
@@ -793,13 +849,8 @@ impl Shell<'_> {
         if ns >= 1_000_000_000 {
             return Err(Fault::error("invalid nanoseconds"));
         }
-        let utc = self.get("TZ").is_some_and(|v| {
-            matches!(
-                v.scalar().as_slice(),
-                b"UTC" | b"UTC0" | b"UTC+0" | b"GMT" | b"GMT0"
-            )
-        });
-        let s = format_time(format, sec, ns, utc)?;
+        let zone = self.get("TZ").and_then(|v| fixed_zone(&v.scalar()));
+        let s = format_time(format, sec, ns, zone.as_ref())?;
         if let Some(p) = dest {
             self.assign(p, scalar(s), false, fds)?;
         } else {

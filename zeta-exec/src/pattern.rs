@@ -792,7 +792,7 @@ impl Node {
     }
 }
 
-fn chars(bytes: &[u8]) -> Vec<char> {
+pub(crate) fn chars(bytes: &[u8]) -> Vec<char> {
     std::str::from_utf8(bytes).map_or_else(
         |_| bytes.iter().copied().map(char::from).collect(),
         |s| s.chars().collect(),
@@ -946,6 +946,10 @@ impl Pattern {
     }
     pub fn matches(&self, input: &[u8]) -> bool {
         matches!(self.filename_match(input, 0, false), Ok(Some(_)))
+    }
+    /// `matches` on input already decoded the way `chars` decodes it.
+    pub(crate) fn matches_chars(&self, input: &[char]) -> bool {
+        matches!(self.matched(input, 0, End::Full, 0, false), Ok(Some(_)))
     }
     pub fn prefix_end(&self, input: &[char], start: usize) -> Option<usize> {
         self.matched(input, start, End::Longest, 0, false)
