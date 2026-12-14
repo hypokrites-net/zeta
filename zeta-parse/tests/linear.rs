@@ -32,3 +32,17 @@ fn redirects_without_a_range_end() {
 fn repeated_closing_braces_in_a_command_word() {
     check_linear(format!("x{}y", "}".repeat(200_000)));
 }
+
+#[test]
+fn unclosed_arithmetic_chains_fail_without_rescanning_each_level() {
+    // Each failed `$((` falls back to a command substitution over the same text;
+    // without remembering failures 40 levels take about 2^40 scans.
+    let source = "echo ".to_owned() + &"$((".repeat(40);
+    let start = Instant::now();
+    assert!(parse(&source).is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+}

@@ -25,14 +25,16 @@ pub fn parse_with(source: &(impl ParseSource + ?Sized), options: Options) -> Res
     // Ordinary scripts use the caller's stack. Retry deep input on a stack
     // sized for the full recursive grammar, including unoptimized builds.
     let parse_at_limit = |depth_limit| {
-        parse_script(Lexer {
-            source,
-            pos: 0,
-            options,
-            depth: 0,
-            depth_limit,
-            encoding,
-            substitution,
+        zeta_lex::memo_scope(|| {
+            parse_script(Lexer {
+                source,
+                pos: 0,
+                options,
+                depth: 0,
+                depth_limit,
+                encoding,
+                substitution,
+            })
         })
     };
     match parse_at_limit(16) {
@@ -258,14 +260,16 @@ fn word_boundary(
     scan: fn(Lexer<'_>) -> Result<usize>,
 ) -> Result<usize> {
     let at_limit = |depth_limit| {
-        scan(Lexer {
-            source,
-            pos: 0,
-            options: Options::default(),
-            depth: 0,
-            depth_limit,
-            encoding,
-            substitution,
+        zeta_lex::memo_scope(|| {
+            scan(Lexer {
+                source,
+                pos: 0,
+                options: Options::default(),
+                depth: 0,
+                depth_limit,
+                encoding,
+                substitution,
+            })
         })
     };
     match at_limit(16) {

@@ -2,6 +2,40 @@
 pub mod heredoc;
 mod word;
 
+use std::{cell::RefCell, collections::HashSet};
+
+thread_local! {
+    static FAILED_MATH: RefCell<Option<HashSet<usize>>> = const { RefCell::new(None) };
+}
+
+/// Remember failed `$((` arithmetic scans while `work` runs. Each failure falls back to
+/// a command substitution that lexes the same inner text again, so without this a
+/// chain of n unclosed `$((` costs 2^n scans. Outside a scope nothing is remembered.
+pub fn memo_scope<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<HashSet<usize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let saved = self.0.take();
+            FAILED_MATH.with(|m| *m.borrow_mut() = saved);
+        }
+    }
+    let _restore = Restore(FAILED_MATH.with(|m| m.replace(Some(HashSet::new()))));
+    work()
+}
+
+/// Whether the arithmetic scan at this address already failed; `record` remembers one.
+fn math_failed(at: usize, record: bool) -> bool {
+    FAILED_MATH.with(|m| {
+        m.borrow_mut().as_mut().is_some_and(|set| {
+            if record {
+                !set.insert(at)
+            } else {
+                set.contains(&at)
+            }
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub interactive: bool,

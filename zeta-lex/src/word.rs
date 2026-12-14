@@ -104,6 +104,11 @@ impl Lexer<'_> {
         Ok(())
     }
     pub(super) fn try_arithmetic(&mut self, depth: usize) -> Result<bool> {
+        // Keyed by address: here-document bodies are lexed from their own buffers.
+        let at = self.source.as_ptr() as usize + self.pos;
+        if super::math_failed(at, false) {
+            return Ok(false);
+        }
         let mut math = *self;
         math.pos += 2;
         match math.math(')', depth, None) {
@@ -112,7 +117,10 @@ impl Lexer<'_> {
                 Ok(true)
             }
             Err(e) if e.is_nesting_limit() => Err(e),
-            _ => Ok(false),
+            _ => {
+                super::math_failed(at, true);
+                Ok(false)
+            }
         }
     }
     /// dquote_parse in arithmetic mode tracks parentheses and brackets.
