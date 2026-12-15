@@ -1,3 +1,21 @@
+BASE=38780edf989ce49f33ad8b1229e4c0e47597e3be
+# T175 · Default function library
+
+Cargo does not install the external function data. This Windows checkout
+had no packaged library, zsh on PATH, or configured fallback. The test
+therefore depended on the host. Startup now reads ZETA_FPATH from the
+shell environment, consistent with FPATH and fpath. The regression uses
+the installed library scan over a private versioned fixture. It checks
+path selection, autoload and replacement without running third-party code.
+The fixture failed under the old process-global lookup and passed after
+the change.
+
+Windows fmt, workspace Clippy with warnings denied, five focused library
+tests and git diff --check exited 0. The full workspace includes tests
+that launch processes. Linux checks remain with Claude (no WSL).
+
+## Previous report
+
 BASE=51aee57dbaffe1b13afab989f1882a580c65a4b8
 # T129 · Relative PATH entries in the command hash
 

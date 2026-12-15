@@ -171,6 +171,11 @@ fn installed(share: &Path) -> Vec<PathBuf> {
     vec![]
 }
 
+pub(super) fn installed_path(share: &Path) -> Option<OsString> {
+    let paths = installed(share);
+    (!paths.is_empty()).then(|| join(&paths))
+}
+
 fn packaged_share(exe: &Path) -> Option<PathBuf> {
     Some(exe.parent()?.parent()?.join("share/zeta"))
 }
@@ -179,11 +184,9 @@ fn discover() -> OsString {
     if let Ok(exe) = env::current_exe()
         && let Some(share) = packaged_share(&exe)
         && trusted_ancestors(&share)
+        && let Some(path) = installed_path(&share)
     {
-        let paths = installed(&share);
-        if !paths.is_empty() {
-            return join(&paths);
-        }
+        return path;
     }
     for bin in env::var_os("PATH").iter().flat_map(env::split_paths) {
         if !trusted_ancestors(&bin) {
@@ -195,13 +198,14 @@ fn discover() -> OsString {
         }
         // Also handle /bin and package-manager links into a versioned prefix.
         for executable in std::iter::once(exe.clone()).chain(super::platform::physical_path(&exe)) {
-            if let Some(prefix) = executable.parent().and_then(Path::parent)
-                && trusted_ancestors(&prefix.join("share/zsh"))
+            if let Some(share) = executable
+                .parent()
+                .and_then(Path::parent)
+                .map(|p| p.join("share/zsh"))
+                && trusted_ancestors(&share)
+                && let Some(path) = installed_path(&share)
             {
-                let paths = installed(&prefix.join("share/zsh"));
-                if !paths.is_empty() {
-                    return join(&paths);
-                }
+                return path;
             }
         }
     }

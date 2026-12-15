@@ -704,8 +704,8 @@ fn runtime_from_environment(
     if environment.get("FPATH").is_none() {
         let value = environment
             .get("fpath")
+            .or_else(|| environment.get("ZETA_FPATH"))
             .map(std::ffi::OsStr::to_owned)
-            .or_else(|| env::var_os("ZETA_FPATH"))
             .unwrap_or_else(|| {
                 let path = fpath::discovered();
                 if !path.is_empty() {

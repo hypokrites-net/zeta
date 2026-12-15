@@ -3081,16 +3081,64 @@ fn autoload_rechecks_an_automatic_fpath_entry() {
 
 #[test]
 fn default_library_loads_standard_functions_and_obeys_replacement() {
-    expect(
+    // Cargo does not install the external function data. Build a private
+    // versioned library and use the same directory scan as packaged zeta.
+    let dir = tempdir().unwrap();
+    let share = dir.path().join("zeta");
+    #[cfg(windows)]
+    platform::fixture_directory(&share, "FR");
+    let lib = share.join(ZSH_VERSION).join("functions");
+    let misc = lib.join("Misc");
+    fs::create_dir_all(&misc).unwrap();
+    fs::write(
+        misc.join("is-at-least"),
+        "[[ $ZSH_VERSION == $1 || $ZSH_VERSION > $1 ]]",
+    )
+    .unwrap();
+    fs::write(lib.join("compinit"), ":").unwrap();
+    fs::write(
+        misc.join("add-zsh-hook"),
+        r#"[[ $1 == precmd ]] && precmd_functions+=("$2")"#,
+    )
+    .unwrap();
+    fs::write(
+        lib.join("vcs_info"),
+        "zstyle -s ':vcs_info:test' enable mode && [[ $mode == none ]] && autoload -Uz VCS_INFO_detect_git",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Discovery rejects group-writable entries even under a private tempdir.
+        for path in [
+            share.join(ZSH_VERSION),
+            lib.clone(),
+            misc.clone(),
+            misc.join("is-at-least"),
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    let mut env = platform::Environment::default();
+    env.set("ZETA_NO_CACHE", "1".as_ref());
+    env.set("ZETA_FPATH", &fpath::installed_path(&share).unwrap());
+    let state = runtime_from_environment("zsh", dir.path().into(), &[], env);
+    let (status, _, err) = eval_in(r#"[[ $FPATH == "$ZETA_FPATH" ]]"#, state.clone());
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let (status, out, err) = eval_in(
         "autoload -Uz is-at-least compinit add-zsh-hook vcs_info; autoload +X is-at-least compinit add-zsh-hook vcs_info && is-at-least 5.9 && ! is-at-least 6 && zstyle ':vcs_info:*' enable none && vcs_info && (( $+functions[VCS_INFO_detect_git] )) && add-zsh-hook precmd example && print $precmd_functions",
-        0,
-        "example\n",
+        state.clone(),
     );
-    expect(
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "example\n", "")
+    );
+    let (status, out, err) = eval_in(
         "fpath=(); autoload -Uz is-at-least; autoload +X is-at-least 2>/dev/null",
-        1,
-        "",
+        state,
     );
+    assert_eq!((status.last, out.as_str(), err.as_str()), (1, "", ""));
 }
 
 #[test]
