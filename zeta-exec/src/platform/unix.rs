@@ -1417,7 +1417,7 @@ fn xattr_pair(path: &Path, name: &str) -> io::Result<(CString, CString)> {
 /// Query with an empty buffer, then read into a buffer of the reported size.
 #[cfg(target_os = "linux")]
 fn read_xattr(call: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
     for _ in 0..8 {
         let rc = call(
             if buf.is_empty() {

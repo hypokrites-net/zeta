@@ -16,6 +16,7 @@ pub(crate) struct LoginRecord {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LoginError {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Unsupported,
     /// Linux utmp failures. Windows still matches this arm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
