@@ -27,12 +27,14 @@ fn run(
                 return Ok(0);
             }
             Some("--version") => {
+                let class = zeta_exec::parity_label(zeta_exec::parity_policy());
                 writeln!(
                     stdout,
-                    "zsh {} [{}] (zeta {} {}-{})",
+                    "zsh {} [{}] (zeta {} {} {}-{})",
                     zeta_exec::ZSH_VERSION,
                     zeta_exec::ZSH_PATCHLEVEL,
-                    env!("CARGO_PKG_VERSION"),
+                    zeta_exec::PUBLIC_BUILD,
+                    class,
                     env::consts::ARCH,
                     env::consts::OS
                 )
@@ -254,14 +256,28 @@ mod tests {
         Ok(String::from_utf8(output).unwrap())
     }
     #[test]
-    fn version_includes_compatibility_patchlevel_and_implementation() {
+    fn version_banner_uses_the_public_build_and_keeps_compatibility_names() {
         let banner = check(&["-f", "--version"], b")").unwrap();
-        assert!(banner.starts_with(&format!(
-            "zsh {} [{}] (zeta ",
-            zeta_exec::ZSH_VERSION,
-            zeta_exec::ZSH_PATCHLEVEL
-        )));
-        assert!(banner.ends_with(")\n"));
+        let class = zeta_exec::parity_label(zeta_exec::parity_policy());
+        assert_eq!(
+            banner,
+            format!(
+                "zsh {} [{}] (zeta {} {} {}-{})\n",
+                zeta_exec::ZSH_VERSION,
+                zeta_exec::ZSH_PATCHLEVEL,
+                zeta_exec::PUBLIC_BUILD,
+                class,
+                env::consts::ARCH,
+                env::consts::OS
+            )
+        );
+        assert_eq!(zeta_exec::PUBLIC_BUILD, "0.1.1.0");
+        assert_eq!(
+            zeta_exec::parity_policy(),
+            zeta_exec::ReleaseClass::Development
+        );
+        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.999.3-test");
+        assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
     }
     #[test]
     fn check_without_execution() {

@@ -3057,6 +3057,23 @@ fn plugin_identity_and_evaluation_frames_follow_the_execution_scope() {
 }
 
 #[test]
+fn zeta_version_is_the_one_public_build() {
+    let (status, out, err) =
+        eval("print -r -- $ZSH_NAME $ZETA_VERSION $ZSH_VERSION $ZSH_PATCHLEVEL");
+    assert_eq!(err, "");
+    assert_eq!(status.last, 0);
+    assert_eq!(
+        out,
+        format!("zsh {PUBLIC_BUILD} {ZSH_VERSION} {ZSH_PATCHLEVEL}\n")
+    );
+    assert_eq!(PUBLIC_BUILD, "0.1.1.0");
+    assert_ne!(PUBLIC_BUILD, env!("CARGO_PKG_VERSION"));
+    assert_eq!(parity_policy(), ReleaseClass::Development);
+    assert_eq!(ZSH_VERSION, "5.9.999.3-test");
+    assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+}
+
+#[test]
 fn autoload_rechecks_an_automatic_fpath_entry() {
     let dir = tempdir().unwrap();
     let lib = dir.path().join("functions");

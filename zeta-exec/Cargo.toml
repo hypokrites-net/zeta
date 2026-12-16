@@ -3,6 +3,7 @@ name = "zeta-exec"
 edition.workspace = true
 version.workspace = true
 license-file.workspace = true
+exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
 
 # Native descriptor inheritance requires narrowly scoped system calls in platform/.
 [lints.rust]

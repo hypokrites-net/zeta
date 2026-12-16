@@ -4,6 +4,7 @@ default-run = "xtask"
 edition.workspace = true
 version.workspace = true
 license-file.workspace = true
+exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
 
 [lints]
 workspace = true

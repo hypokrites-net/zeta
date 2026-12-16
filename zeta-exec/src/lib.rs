@@ -44,6 +44,11 @@ mod signals;
 #[cfg(test)]
 mod tests;
 mod timing;
+mod version;
+pub use version::{
+    PUBLIC_BUILD, ReleaseClass, ZSH_PATCHLEVEL, ZSH_VERSION, parity_label, parity_policy,
+    release_class,
+};
 mod word;
 pub mod zle;
 
@@ -59,9 +64,6 @@ use std::{
     thread,
 };
 use zeta_parse::{ParseSource, SourceEncoding, ast::*};
-
-pub const ZSH_VERSION: &str = "5.9.999.3-test";
-pub const ZSH_PATCHLEVEL: &str = "zsh-5.9.0.3-test-534-ga37653f";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Status {
@@ -633,7 +635,7 @@ fn runtime_from_environment(
         ("ZSH_VERSION", ZSH_VERSION),
         ("ZSH_PATCHLEVEL", ZSH_PATCHLEVEL),
         ("ZSH_ARGZERO", name),
-        ("ZETA_VERSION", env!("CARGO_PKG_VERSION")),
+        ("ZETA_VERSION", PUBLIC_BUILD),
         ("MACHTYPE", env::consts::ARCH),
         ("CPUTYPE", env::consts::ARCH),
         ("OSTYPE", os),

@@ -224,7 +224,7 @@ impl Entry {
                 .map(Into::into)
         })?;
         let mut hash = blake3::Hasher::new();
-        field(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
+        field(&mut hash, crate::version::cache_build_stamp().as_bytes());
         field(&mut hash, env!("ZETA_BUILD_ID").as_bytes());
         field(&mut hash, shell.emulation.as_bytes());
         let mut flags = vec![binary::VERSION];

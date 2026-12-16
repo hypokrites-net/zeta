@@ -1,4 +1,5 @@
 // Follows zsh Test/ztst.zsh (ZTST_getline and ZTST_getchunk); zsh's licence applies, see LICENSE.md.
+pub mod package;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
