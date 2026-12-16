@@ -10,6 +10,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "pty-driver")]
+#[allow(unsafe_code)]
+pub mod suite;
 #[cfg(unix)]
 #[allow(unsafe_code)]
 mod unix;

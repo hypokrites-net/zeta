@@ -7,6 +7,7 @@ use std::{
     fs, io,
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 pub(super) fn names(arg: &OsStr) -> io::Result<Vec<String>> {
@@ -160,7 +161,20 @@ fn conpty_comptest(source: &str) -> io::Result<String> {
     ))
 }
 
+fn timeout(value: Option<&OsStr>) -> io::Result<Duration> {
+    let Some(value) = value else {
+        return Ok(Duration::from_secs(300));
+    };
+    value
+        .to_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| io::Error::other("ZETA_SUITE_TIMEOUT_SECS requires positive whole seconds"))
+}
+
 pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
+    let limit = timeout(env::var_os("ZETA_SUITE_TIMEOUT_SECS").as_deref())?;
     let dir = fs::canonicalize(xtask::test_dir())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
     let bins = build_bins(false)?;
@@ -189,91 +203,166 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
         .and_then(Path::parent)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| dir.parent().unwrap());
-    let mut passed = 0;
-    let mut skipped = 0;
-    for suite in suites {
-        let test = dir.join(format!("{suite}.ztst"));
-        fs::metadata(&test)?;
-        let mut ok = true;
-        let mut candidate_skipped = false;
-        let targets = if compare {
-            vec![("native", native.as_os_str()), ("zeta", port.as_os_str())]
-        } else {
-            vec![("zeta", port.as_os_str())]
-        };
-        for (label, target) in targets {
-            let work = tempfile::tempdir()?;
-            fs::create_dir(work.path().join("run"))?;
-            let script = work.path().join("ztst.zsh");
-            let jobs = matches!(suite.as_str(), "W02jobs" | "W03jobparameters");
-            if cfg!(windows) && jobs {
-                let comparison = "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout; then";
-                if !source.contains(comparison) {
-                    return Err(io::Error::other("missing ztst stdout comparison"));
-                }
-                fs::write(&script, source.replace(comparison, concat!(
+    run_suites(
+        suites,
+        |suite| {
+            let start = Instant::now();
+            let test = dir.join(format!("{suite}.ztst"));
+            fs::metadata(&test)?;
+            let mut ok = true;
+            let mut candidate_skipped = false;
+            let targets = if compare {
+                vec![("native", native.as_os_str()), ("zeta", port.as_os_str())]
+            } else {
+                vec![("zeta", port.as_os_str())]
+            };
+            for (label, target) in targets {
+                let work = tempfile::tempdir()?;
+                fs::create_dir(work.path().join("run"))?;
+                let script = work.path().join("ztst.zsh");
+                let jobs = matches!(suite, "W02jobs" | "W03jobparameters");
+                if cfg!(windows) && jobs {
+                    let comparison = "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout; then";
+                    if !source.contains(comparison) {
+                        return Err(io::Error::other("missing ztst stdout comparison"));
+                    }
+                    fs::write(&script, source.replace(comparison, concat!(
                     "\"$ZETA_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
                     "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout.norm; then"
                 )))?;
-            } else if cfg!(windows) && suite.starts_with('Y') {
-                let setting = "ZTST_comptest=$ZTST_srcroot/Test/comptest";
-                if !source.lines().any(|line| line == setting) {
-                    return Err(io::Error::other("unrecognized ztst comptest setting"));
+                } else if cfg!(windows) && suite.starts_with('Y') {
+                    let setting = "ZTST_comptest=$ZTST_srcroot/Test/comptest";
+                    if !source.lines().any(|line| line == setting) {
+                        return Err(io::Error::other("unrecognized ztst comptest setting"));
+                    }
+                    fs::write(
+                        work.path().join("comptest"),
+                        conpty_comptest(&fs::read_to_string(dir.join("comptest"))?)?,
+                    )?;
+                    fs::write(
+                        &script,
+                        source.replace(setting, "ZTST_comptest=$ZETA_TEST_WORK/comptest"),
+                    )?;
+                } else {
+                    fs::write(&script, &source)?;
                 }
-                fs::write(
-                    work.path().join("comptest"),
-                    conpty_comptest(&fs::read_to_string(dir.join("comptest"))?)?,
-                )?;
-                fs::write(
-                    &script,
-                    source.replace(setting, "ZTST_comptest=$ZETA_TEST_WORK/comptest"),
-                )?;
-            } else {
-                fs::write(&script, &source)?;
+                println!("{suite} ({label})");
+                // In the job and completion suites the subject is the child in
+                // the PTY. Other suites evaluate the test bodies in ztst itself.
+                let interpreter = if jobs || suite.starts_with('Y') {
+                    host
+                } else {
+                    target
+                };
+                #[cfg(windows)]
+                let mut cmd = {
+                    let mut relay = Command::new(env::current_exe()?);
+                    relay.arg("suite-relay").arg(interpreter);
+                    relay
+                };
+                #[cfg(unix)]
+                let mut cmd = Command::new(interpreter);
+                runner::isolate(&mut cmd, work.path());
+                cmd.arg("-f")
+                    .arg(&script)
+                    .arg(shell_path(&test))
+                    .env("ZETA_ZSH_TEST_DIR", &dir)
+                    .env("ZETA_TEST_XTASK", shell_path(&env::current_exe()?))
+                    .env("ZETA_TEST_ROOT", shell_path(dir.parent().unwrap()))
+                    .env("ZETA_TEST_OBJROOT", shell_path(objroot))
+                    .env("ZETA_TEST_WORK", shell_path(work.path()))
+                    .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
+                    .env("ZTST_verbose", "1")
+                    .stdin(Stdio::null());
+                let Some(output) = runner::suite_output(&mut cmd, start, limit)? else {
+                    return Ok(Outcome::TimedOut(start.elapsed()));
+                };
+                let result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
+                println!("{suite} ({label}) {result:?} ({})", output.status);
+                ok &= result != Outcome::Failed;
+                candidate_skipped |= label == "zeta" && result == Outcome::Skipped;
             }
-            println!("{suite} ({label})");
-            // In the job and completion suites the subject is the child in
-            // the PTY. Other suites evaluate the test bodies in ztst itself.
-            let interpreter = if jobs || suite.starts_with('Y') {
-                host
+            Ok(if !ok {
+                Outcome::Failed
+            } else if candidate_skipped {
+                Outcome::Skipped
             } else {
-                target
-            };
-            let mut cmd = Command::new(interpreter);
-            runner::isolate(&mut cmd, work.path());
-            cmd.arg("-f")
-                .arg(&script)
-                .arg(shell_path(&test))
-                .env("ZETA_ZSH_TEST_DIR", &dir)
-                .env("ZETA_TEST_XTASK", shell_path(&env::current_exe()?))
-                .env("ZETA_TEST_ROOT", shell_path(dir.parent().unwrap()))
-                .env("ZETA_TEST_OBJROOT", shell_path(objroot))
-                .env("ZETA_TEST_WORK", shell_path(work.path()))
-                .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
-                .env("ZTST_verbose", "1")
-                .stdin(Stdio::null());
-            let output = runner::capture(&mut cmd, None)?;
-            let result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
-            println!("{suite} ({label}) {result:?} ({})", output.status);
-            ok &= result != Outcome::Failed;
-            candidate_skipped |= label == "zeta" && result == Outcome::Skipped;
+                Outcome::Passed
+            })
+        },
+        |line| println!("{line}"),
+    )
+}
+
+fn run_suites(
+    suites: &[String],
+    mut run: impl FnMut(&str) -> io::Result<Outcome>,
+    mut report: impl FnMut(String),
+) -> io::Result<bool> {
+    let mut passed = 0;
+    let mut skipped = 0;
+    for suite in suites {
+        match run(suite)? {
+            Outcome::Passed => passed += 1,
+            Outcome::Skipped => skipped += 1,
+            Outcome::Failed => (),
+            Outcome::TimedOut(elapsed) => report(format!(
+                "{suite} FAILED (timeout) after {:.3}s",
+                elapsed.as_secs_f64()
+            )),
         }
-        passed += usize::from(ok && !candidate_skipped);
-        skipped += usize::from(ok && candidate_skipped);
     }
-    println!(
+    report(format!(
         "{passed}/{} suites passed, {skipped} skipped, {} failed",
         suites.len(),
         suites.len() - passed - skipped
-    );
+    ));
     Ok(passed + skipped == suites.len())
 }
 
 #[derive(PartialEq, Eq, Debug)]
 enum Outcome {
+    TimedOut(Duration),
     Passed,
     Skipped,
     Failed,
+}
+
+#[test]
+fn suite_timeout_configuration() {
+    assert_eq!(timeout(None).unwrap().as_secs(), 300);
+    assert_eq!(timeout(Some("7".as_ref())).unwrap().as_secs(), 7);
+    for bad in ["0", "-1", "", "1.5", "18446744073709551616"] {
+        assert!(timeout(Some(bad.as_ref())).is_err());
+    }
+}
+
+#[test]
+fn timeout_fails_run_and_next_suite_still_runs() {
+    let mut lines = vec![];
+    let mut visited = vec![];
+    let success = run_suites(
+        &["A01slow".into(), "B02fast".into()],
+        |name| {
+            visited.push(name.to_owned());
+            Ok(if name == "A01slow" {
+                Outcome::TimedOut(Duration::from_millis(1250))
+            } else {
+                Outcome::Passed
+            })
+        },
+        |line| lines.push(line),
+    )
+    .unwrap();
+    assert!(!success);
+    assert_eq!(visited, ["A01slow", "B02fast"]);
+    assert_eq!(
+        lines,
+        [
+            "A01slow FAILED (timeout) after 1.250s",
+            "1/2 suites passed, 0 skipped, 1 failed"
+        ]
+    );
 }
 
 fn outcome(status: Option<i32>, stdout: &[u8], test: &str) -> Outcome {

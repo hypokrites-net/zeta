@@ -163,3 +163,107 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
     }
 }
+
+/// Poll both the driver and the readers. An orphan can hold a pipe open
+/// even after a successful driver exit.
+fn monitor<T>(
+    child: &mut T,
+    limit: std::time::Duration,
+    mut elapsed: impl FnMut() -> std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut poll: impl FnMut(&mut T) -> io::Result<(bool, bool)>,
+    terminate: impl FnOnce(&mut T) -> io::Result<()>,
+) -> io::Result<bool> {
+    let result = loop {
+        let remaining = limit.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            break Ok(false);
+        }
+        match poll(child) {
+            Ok((true, true)) => break Ok(true),
+            Ok(_) => sleep(remaining.min(std::time::Duration::from_millis(20))),
+            Err(e) => break Err(e),
+        }
+    };
+    // Also clean up background jobs which closed their inherited pipes.
+    terminate(child)?;
+    result
+}
+
+pub(super) fn suite_output(
+    command: &mut Command,
+    start: std::time::Instant,
+    limit: std::time::Duration,
+) -> io::Result<Option<Output>> {
+    if start.elapsed() >= limit {
+        return Ok(None);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (tree, mut child) = zeta_exec::SuiteTree::spawn(command)?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let out = thread::spawn(move || read_output(stdout));
+    let err = thread::spawn(move || read_output(stderr));
+    if !monitor(
+        &mut child,
+        limit,
+        || start.elapsed(),
+        thread::sleep,
+        |child| {
+            Ok((
+                child.try_wait()?.is_some(),
+                out.is_finished() && err.is_finished(),
+            ))
+        },
+        |child| tree.terminate(child),
+    )? {
+        // Never join a blocked reader on timeout.
+        return Ok(None);
+    }
+    Ok(Some(Output {
+        status: child.wait()?,
+        stdout: out.join().unwrap()?,
+        stderr: err.join().unwrap()?,
+    }))
+}
+
+#[test]
+fn deadline_terminates_stalled_tree_and_bounds_polling() {
+    use std::{cell::Cell, time::Duration};
+    for (driver, pipes, expected) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let now = Cell::new(Duration::ZERO);
+        let limit = Duration::from_millis(45);
+        let mut polls = 0;
+        let mut killed = false;
+        let completed = monitor(
+            &mut killed,
+            limit,
+            || now.get(),
+            |step| now.set(now.get() + step),
+            |_| {
+                polls += 1;
+                assert!(polls <= 3);
+                Ok((driver && polls >= 2, pipes))
+            },
+            |tree| {
+                *tree = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(killed);
+        assert_eq!(completed, expected);
+        assert_eq!(
+            now.get(),
+            if expected {
+                Duration::from_millis(20)
+            } else {
+                limit
+            }
+        );
+    }
+}

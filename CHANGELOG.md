@@ -1,5 +1,7 @@
 ## Unreleased
 
+- xtask `--suites` fails a timed-out suite and continues after 300 seconds by default. Set `ZETA_SUITE_TIMEOUT_SECS` to a positive whole number of seconds. Native and zeta share the limit.
+
 - `print -f` takes precedence over column layout, including when the format is attached to a clustered option, and the format is reused for the remaining arguments.
 
 - Writing to a closed stdout that the command did not itself redirect reports `write error: bad file descriptor` and keeps status 0. Closing stdout on that command stays quiet.

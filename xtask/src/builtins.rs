@@ -219,18 +219,14 @@ fn row_problems(row: &ClassRow) -> Vec<String> {
             problems.push(format!("{name}: missing disposition or reason"));
         }
     }
-    let deferral = row.workflow != "core";
-    if deferral {
-        if row.disposition.contains("finish for 1.0") {
+    // The 2026-12-16 decision retained the workflow classes but superseded
+    // every proposed deferral in the disposition column.
+    if row.workflow != "core" {
+        if !row.disposition.starts_with("**in scope for 1.0**")
+            || row.reason.contains("owner to confirm")
+        {
             for name in &row.names {
-                problems.push(format!(
-                    "{name}: deferral disposition must not say finish for 1.0"
-                ));
-            }
-        }
-        if !row.reason.contains("owner to confirm") {
-            for name in &row.names {
-                problems.push(format!("{name}: deferral must say owner to confirm"));
+                problems.push(format!("{name}: expected confirmed 1.0 scope"));
             }
         }
     } else if !row.disposition.contains("finish for 1.0") || row.reason.contains("owner to confirm")
@@ -433,15 +429,15 @@ mod tests {
     #[test]
     fn removing_the_owner_mark_fails() {
         let doc = DOC.replace(
-            "zsh/example is an upstream template with no user workflow. owner to confirm",
-            "zsh/example is an upstream template with no user workflow.",
+            "| deferred | `example` | **in scope for 1.0**",
+            "| deferred | `example` |",
         );
         assert_ne!(doc, DOC);
         let problems = problems_for(&doc);
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "example: deferral must say owner to confirm"),
+                .any(|problem| problem == "example: expected confirmed 1.0 scope"),
             "{problems:#?}"
         );
     }
@@ -457,7 +453,7 @@ mod tests {
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "zmodload: deferral must say owner to confirm"),
+                .any(|problem| problem == "zmodload: expected confirmed 1.0 scope"),
             "{problems:#?}"
         );
     }

@@ -37,6 +37,8 @@ mod pattern;
 mod platform;
 #[cfg(feature = "pty-driver")]
 pub use platform::drive_pty;
+#[cfg(feature = "pty-driver")]
+pub use platform::suite::SuiteTree;
 mod redirect;
 #[cfg(target_os = "linux")]
 pub use limits::limited_exec;

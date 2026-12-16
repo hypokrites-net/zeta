@@ -161,6 +161,27 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
 }
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if let [relay, interpreter, rest @ ..] = args.as_slice()
+        && relay == "suite-relay"
+    {
+        use io::Read;
+        let mut gate = [0];
+        if io::stdin().read_exact(&mut gate).is_err() || gate != [1] {
+            return ExitCode::FAILURE;
+        }
+        match Command::new(interpreter)
+            .args(rest)
+            .stdin(Stdio::null())
+            .status()
+        {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(e) => {
+                eprintln!("suite launch failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if args.as_slice() == [OsString::from("conpty-job-output")] {
         return match terminal::filter() {
             Ok(()) => ExitCode::SUCCESS,
