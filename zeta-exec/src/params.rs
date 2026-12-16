@@ -947,6 +947,33 @@ impl Shell<'_> {
                     ..Default::default()
                 };
             }
+            "mapfile"
+                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
+            {
+                return Parameter {
+                    data: Data::association(BTreeMap::new()),
+                    ..Default::default()
+                };
+            }
+            ".zle.hlgroups"
+                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
+            {
+                return Parameter {
+                    data: Data::Association(self.hlgroups.0.clone()),
+                    ..Default::default()
+                };
+            }
+            ".zle.sgr" | ".zle.esc"
+                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
+            {
+                return Parameter {
+                    data: self
+                        .module_parameter(name)
+                        .unwrap_or_else(|| Data::association(BTreeMap::new())),
+                    readonly: true,
+                    ..Default::default()
+                };
+            }
             "ZSH_SUBSHELL" => Some(Data::Scalar(self.subshell_level.to_string().into_bytes())),
             "ZSH_EVAL_CONTEXT" => Some(Data::Scalar(self.eval_context.join(":").into_bytes())),
             "zsh_eval_context" => Some(Data::Array(
@@ -1126,6 +1153,59 @@ impl Shell<'_> {
         }
         if !identifier(name) {
             return Err(Fault::error(format!("not an identifier: {target}")));
+        }
+        if matches!(name, ".zle.sgr" | ".zle.esc")
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            return Err(Fault::error(format!("read-only variable: {name}")));
+        }
+        if matches!(name, "mapfile" | ".zle.hlgroups")
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            if let Some(index) = index {
+                if matches!(index, "*" | "@")
+                    || matches!(data, Data::Array(_))
+                    || index
+                        .strip_prefix('(')
+                        .and_then(|s| s.split_once(')'))
+                        .is_some_and(|(flags, _)| flags.contains(['i', 'I', 'r', 'R', 'k', 'K']))
+                {
+                    return Err(Fault::error(format!(
+                        "{name}: attempt to set slice of associative array"
+                    )));
+                }
+                let key = self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
+                if name == "mapfile" {
+                    return self.mapfile_write(&key, &data.scalar(), append);
+                }
+                let entry = self.hlgroups.entry(key).or_default();
+                if !append {
+                    entry.clear();
+                }
+                entry.extend(data.scalar());
+                return Ok(());
+            }
+            let pairs = data.fields();
+            if !pairs.len().is_multiple_of(2) {
+                return Err(Fault::error(
+                    "bad set of key/value pairs for associative array",
+                ));
+            }
+            if name == "mapfile" {
+                for pair in pairs.as_chunks::<2>().0 {
+                    self.mapfile_write(&pair[0], &pair[1], false)?;
+                }
+            } else {
+                if !append {
+                    self.hlgroups.clear();
+                }
+                for pair in pairs.as_chunks::<2>().0 {
+                    self.hlgroups.insert(pair[0].clone(), pair[1].clone());
+                }
+            }
+            return Ok(());
         }
         // A simple subscript cannot run commands or rebind the array. Update
         // an ordinary stored association without copying every unrelated entry.

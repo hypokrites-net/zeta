@@ -4590,3 +4590,134 @@ fn reverse_order_and_owner_qualifiers_are_accepted() {
         "c b a\na b c\n<>\n",
     );
 }
+
+#[test]
+fn mapfile_reads_writes_appends_lists_and_unsets_tempdir_files() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("seed.txt"), b"line1\nline2\n").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/nested.txt"), b"deep").unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/mapfile
+        zmodload -e zsh/mapfile && zmodload -Fe zsh/mapfile +p:mapfile && print loaded
+        print "${+mapfile[seed.txt]} ${+mapfile[missing.txt]} ${+mapfile[sub]}"
+        printf '<%s>|<%s>\n' "$mapfile[seed.txt]" "$mapfile[sub/nested.txt]"
+        mapfile[created.txt]='hello'
+        mapfile[created.txt]+=' world'
+        print -r -- "$mapfile[created.txt]"
+        mapfile[created.txt]='replaced'
+        mapfile=([a.txt]=alpha [b.txt]=beta)
+        print -r -- ${(ok)mapfile}
+        unset 'mapfile[created.txt]' 'mapfile[missing.txt]'
+        print -r -- "${+mapfile[created.txt]}" "${(ok)mapfile}"
+        unset mapfile
+        zmodload -u zsh/mapfile
+        zmodload -e zsh/mapfile || print unloaded"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        concat!(
+            "loaded\n",
+            "1 0 0\n",
+            "<line1\nline2\n>|<deep>\n",
+            "hello world\n",
+            "a.txt b.txt created.txt seed.txt\n",
+            "0 a.txt b.txt seed.txt\n",
+            "unloaded\n",
+        )
+    );
+    assert!(!dir.path().join("created.txt").exists());
+    assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"alpha");
+    assert_eq!(fs::read(dir.path().join("b.txt")).unwrap(), b"beta");
+    let seed = fs::read(dir.path().join("seed.txt")).unwrap();
+    assert_eq!(seed, b"line1\nline2\n");
+
+    let (status, _, err) = eval_at("zmodload zsh/mapfile; mapfile[*]=nope", dir.path());
+    assert_eq!(status.last, 1);
+    assert!(err.contains("slice of associative array"), "{err}");
+
+    let (status, _, err) = eval_at("zmodload zsh/mapfile; mapfile[no_dir/x]=nope", dir.path());
+    assert_eq!(status.last, 1);
+    assert!(!err.is_empty());
+}
+
+#[test]
+fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
+    expect(
+        r#"unset COLORTERM
+        TERM=xterm-256color
+        print -r -- ${(%):-'%F{#ff0000}r%f %K{#01ab03}g%k'}
+        zmodload zsh/nearcolor
+        print -r -- ${(%):-'%F{#ff0000}r%f %K{#01ab03}g%k'}
+        print -r -- ${(%):-'%F{#808080}m%F{#000000}k%F{#ffffff}w%f'}
+        TERM=xterm-88color
+        print -r -- ${(%):-'%F{#ff0000}r%F{#ffffff}w%f'}
+        TERM=xterm-256color
+        COLORTERM=truecolor
+        print -r -- ${(%):-'%F{#ff0000}r%f'}
+        unset COLORTERM
+        TERM=xterm-direct
+        print -r -- ${(%):-'%F{#ff0000}r%f'}
+        TERM=xterm-256color
+        zmodload -u zsh/nearcolor
+        print -r -- ${(%):-'%F{#ff0000}r%f'}"#,
+        0,
+        concat!(
+            "\x1b[38;2;255;0;0mr\x1b[39m \x1b[48;2;1;171;3mg\x1b[49m\n",
+            "\x1b[38;5;196mr\x1b[39m \x1b[48;5;34mg\x1b[49m\n",
+            "\x1b[38;5;244mm\x1b[38;5;16mk\x1b[38;5;231mw\x1b[39m\n",
+            "\x1b[38;5;64mr\x1b[38;5;79mw\x1b[39m\n",
+            "\x1b[38;2;255;0;0mr\x1b[39m\n",
+            "\x1b[38;2;255;0;0mr\x1b[39m\n",
+            "\x1b[38;2;255;0;0mr\x1b[39m\n",
+        ),
+    );
+}
+
+#[test]
+fn hlgroup_exposes_hlgroups_sgr_esc_and_prompt_expansion() {
+    expect(
+        r#"unset COLORTERM
+        TERM=xterm-256color
+        zmodload zsh/hlgroup
+        zmodload -e zsh/hlgroup && zmodload -Fe zsh/hlgroup +p:.zle.hlgroups +p:.zle.esc +p:.zle.sgr && print ok
+        .zle.hlgroups[err]='fg=red,bold'
+        .zle.hlgroups[accent]='fg=#ff0000,underline'
+        .zle.hlgroups[loud]='err,italic'
+        .zle.hlgroups[loop]='loop'
+        print -r -- "${.zle.hlgroups[err]}|${.zle.sgr[err]}|${.zle.esc[err]}"
+        print -r -- "${.zle.sgr[loud]}|${.zle.esc[loud]}"
+        print -r -- "${.zle.sgr[fg=green,bold]}|${.zle.esc[none]}"
+        print -r -- "${+.zle.sgr[unknown_group]} ${+.zle.esc[unknown_group]} ${+.zle.sgr[loop]}"
+        print -r -- ${(%):-'%H{err}fail%H'}
+        zmodload zsh/nearcolor
+        print -r -- "${.zle.sgr[accent]}|${.zle.esc[accent]}" ${(%):-'%H{accent}hi%H'}
+        unset '.zle.hlgroups[loud]' '.zle.hlgroups[loop]'
+        print -r -- "${+.zle.hlgroups[loud]}|${(ok).zle.hlgroups}|${(ok).zle.sgr}|${(ok).zle.esc}"
+        zmodload -u zsh/hlgroup
+        zmodload -e zsh/hlgroup || print unloaded"#,
+        0,
+        concat!(
+            "ok\n",
+            "fg=red,bold|31;1|\x1b[31;1m\n",
+            "31;1;3|\x1b[31;1;3m\n",
+            "32;1|\x1b[0m\n",
+            "0 0 0\n",
+            "\x1b[31;1mfail\x1b[0m\n",
+            "38;5;196;4|\x1b[38;5;196;4m \x1b[38;5;196;4mhi\x1b[0m\n",
+            "0|accent err|accent err|accent err\n",
+            "unloaded\n",
+        ),
+    );
+    for script in [
+        "zmodload zsh/hlgroup; .zle.sgr[x]=1",
+        "zmodload zsh/hlgroup; .zle.esc[x]=1",
+        "zmodload zsh/hlgroup; unset '.zle.sgr[x]'",
+    ] {
+        let (status, _, err) = eval(script);
+        assert_eq!(status.last, 1, "{script}");
+        assert!(err.contains("read-only variable"), "{script}: {err}");
+    }
+}

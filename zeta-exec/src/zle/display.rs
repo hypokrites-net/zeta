@@ -5,6 +5,107 @@ use std::io;
 use std::{fmt::Write, iter::Peekable, str::Chars};
 use unicode_width::UnicodeWidthChar;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NearColor {
+    Colors256,
+    Colors88,
+}
+
+impl NearColor {
+    pub(crate) fn nearest(self, r: u8, g: u8, b: u8) -> u8 {
+        match self {
+            Self::Colors256 => nearest_256(r, g, b),
+            Self::Colors88 => nearest_88(r, g, b),
+        }
+    }
+}
+
+fn srgb_to_lab(r: u8, g: u8, b: u8) -> [f64; 3] {
+    fn linear(c: u8) -> f64 {
+        let v = f64::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn f(t: f64) -> f64 {
+        const EPSILON: f64 = 216.0 / 24389.0;
+        const KAPPA: f64 = 24389.0 / 27.0;
+        if t > EPSILON {
+            t.cbrt()
+        } else {
+            (KAPPA * t + 16.0) / 116.0
+        }
+    }
+    let rl = linear(r);
+    let gl = linear(g);
+    let bl = linear(b);
+    let fx = f((0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / 0.95047);
+    let fy = f(0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl);
+    let fz = f((0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / 1.08883);
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+fn nearest_in_table(table: &[(u8, [f64; 3])], r: u8, g: u8, b: u8) -> u8 {
+    let target = srgb_to_lab(r, g, b);
+    let mut best_idx = table[0].0;
+    let mut best_dist = f64::INFINITY;
+    for &(idx, lab) in table {
+        let dl = target[0] - lab[0];
+        let da = target[1] - lab[1];
+        let db = target[2] - lab[2];
+        let dist = dl * dl + da * da + db * db;
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+fn nearest_256(r: u8, g: u8, b: u8) -> u8 {
+    static TABLE: std::sync::LazyLock<Vec<(u8, [f64; 3])>> = std::sync::LazyLock::new(|| {
+        const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let mut entries = Vec::with_capacity(240);
+        for (ri, &rv) in CUBE.iter().enumerate() {
+            for (gi, &gv) in CUBE.iter().enumerate() {
+                for (bi, &bv) in CUBE.iter().enumerate() {
+                    let idx = (16 + 36 * ri + 6 * gi + bi) as u8;
+                    entries.push((idx, srgb_to_lab(rv, gv, bv)));
+                }
+            }
+        }
+        for i in 0..24u8 {
+            let v = 8 + 10 * i;
+            entries.push((232 + i, srgb_to_lab(v, v, v)));
+        }
+        entries
+    });
+    nearest_in_table(&TABLE, r, g, b)
+}
+
+fn nearest_88(r: u8, g: u8, b: u8) -> u8 {
+    static TABLE: std::sync::LazyLock<Vec<(u8, [f64; 3])>> = std::sync::LazyLock::new(|| {
+        const CUBE: [u8; 4] = [0, 139, 205, 255];
+        const GRAYS: [u8; 8] = [46, 92, 115, 139, 162, 185, 208, 231];
+        let mut entries = Vec::with_capacity(72);
+        for (ri, &rv) in CUBE.iter().enumerate() {
+            for (gi, &gv) in CUBE.iter().enumerate() {
+                for (bi, &bv) in CUBE.iter().enumerate() {
+                    let idx = (16 + 16 * ri + 4 * gi + bi) as u8;
+                    entries.push((idx, srgb_to_lab(rv, gv, bv)));
+                }
+            }
+        }
+        for (i, &v) in GRAYS.iter().enumerate() {
+            entries.push(((80 + i) as u8, srgb_to_lab(v, v, v)));
+        }
+        entries
+    });
+    nearest_in_table(&TABLE, r, g, b)
+}
+
 // Only interpolate printable text into trusted prompt and listing styles.
 pub(super) fn visible(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains(char::is_control) {
@@ -53,6 +154,7 @@ pub(super) struct Prompt<'a> {
     pub tty: &'a str,
     pub zone: Option<(i64, String)>,
     pub highlights: Option<&'a std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    pub nearcolor: Option<NearColor>,
     pub ids: Option<(u32, u32)>,
     pub level: usize,
     pub elapsed: i64,
@@ -243,14 +345,14 @@ impl Prompt<'_> {
                 Some('H') => {
                     if it.next_if_eq(&'{').is_some() {
                         let group = prompt_delimiter(it, '}');
-                        if let Some(style) =
-                            self.highlights.and_then(|map| map.get(group.as_bytes()))
+                        if let Some(style) = self
+                            .highlights
+                            .and_then(|map| map.get(group.as_bytes()))
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                            && let Some(sgr) =
+                                parse_highlight_sgr(style, self.highlights, self.nearcolor)
                         {
-                            let mut spec = b"0 1 ".to_vec();
-                            spec.extend(style);
-                            if let Some(region) = Region::parse(&spec) {
-                                s.push_str(&region.sgr);
-                            }
+                            let _ = write!(s, "\x1b[{sgr}m");
                         }
                     } else {
                         s.push_str("\x1b[0m");
@@ -280,14 +382,16 @@ impl Prompt<'_> {
                         && hex.len() == 6
                         && let Ok(rgb) = u32::from_str_radix(hex, 16)
                     {
-                        let _ = write!(
-                            s,
-                            "\x1b[{};2;{};{};{}m",
-                            palette + 8,
-                            rgb >> 16,
-                            (rgb >> 8) & 255,
-                            rgb & 255
+                        let (r, g, b) = (
+                            (rgb >> 16) as u8,
+                            ((rgb >> 8) & 255) as u8,
+                            (rgb & 255) as u8,
                         );
+                        if let Some(near) = self.nearcolor {
+                            let _ = write!(s, "\x1b[{};5;{}m", palette + 8, near.nearest(r, g, b));
+                        } else {
+                            let _ = write!(s, "\x1b[{};2;{r};{g};{b}m", palette + 8);
+                        }
                     } else {
                         let _ = write!(s, "\x1b[{}m", palette + 9);
                     }
@@ -650,33 +754,38 @@ impl Layout {
         }
     }
 }
-struct Region {
-    range: std::ops::Range<usize>,
-    sgr: String,
-}
-impl Region {
-    fn parse(raw: &[u8]) -> Option<Self> {
-        let mut words = std::str::from_utf8(raw).ok()?.split_ascii_whitespace();
-        let start = words.next()?.parse().ok()?;
-        let end = words.next()?.parse().ok()?;
-        let mut codes = vec![];
-        for attr in words.next()?.split(',').filter(|a| !a.is_empty()) {
-            let code = match attr {
-                "none" => "0".into(),
-                "bold" => "1".into(),
-                "faint" => "2".into(),
-                "italic" => "3".into(),
-                "underline" => "4".into(),
-                "standout" | "reverse" => "7".into(),
-                _ => {
-                    let (kind, color) = attr.split_once('=')?;
+fn append_highlight_codes(
+    spec: &str,
+    hlgroups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    nearcolor: Option<NearColor>,
+    depth: usize,
+    codes: &mut Vec<String>,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    let mut saw_any = false;
+    for attr in spec.split(',').filter(|a| !a.is_empty()) {
+        saw_any = true;
+        let code = match attr {
+            "none" => "0".into(),
+            "bold" => "1".into(),
+            "faint" => "2".into(),
+            "italic" => "3".into(),
+            "underline" => "4".into(),
+            "blink" => "5".into(),
+            "standout" | "reverse" => "7".into(),
+            _ => {
+                if let Some((kind, color)) = attr.split_once('=') {
                     let (base, ext) = match kind {
                         "fg" => (30, 38),
                         "bg" => (40, 48),
                         "memo" => continue,
-                        _ => return None,
+                        _ => return false,
                     };
-                    if let Some(idx) = [
+                    if matches!(color, "default" | "none") {
+                        (base + 9).to_string()
+                    } else if let Some(idx) = [
                         "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
                     ]
                     .iter()
@@ -685,20 +794,70 @@ impl Region {
                         (idx + base).to_string()
                     } else if let Some(hex) = color.strip_prefix('#') {
                         if hex.len() != 6 {
-                            return None;
+                            return false;
                         }
-                        let rgb = u32::from_str_radix(hex, 16).ok()?;
-                        format!("{ext};2;{};{};{}", rgb >> 16, (rgb >> 8) & 255, rgb & 255)
+                        let Ok(rgb) = u32::from_str_radix(hex, 16) else {
+                            return false;
+                        };
+                        let (r, g, b) = (
+                            (rgb >> 16) as u8,
+                            ((rgb >> 8) & 255) as u8,
+                            (rgb & 255) as u8,
+                        );
+                        if let Some(near) = nearcolor {
+                            format!("{ext};5;{}", near.nearest(r, g, b))
+                        } else {
+                            format!("{ext};2;{r};{g};{b}")
+                        }
+                    } else if let Ok(n) = color.parse::<u8>() {
+                        format!("{ext};5;{n}")
                     } else {
-                        format!("{ext};5;{}", color.parse::<u8>().ok()?)
+                        return false;
                     }
+                } else if let Some(group_spec) = hlgroups
+                    .and_then(|map| map.get(attr.as_bytes()))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                {
+                    if !append_highlight_codes(group_spec, hlgroups, nearcolor, depth + 1, codes) {
+                        return false;
+                    }
+                    continue;
+                } else {
+                    return false;
                 }
-            };
-            codes.push(code);
-        }
+            }
+        };
+        codes.push(code);
+    }
+    saw_any
+}
+
+pub(crate) fn parse_highlight_sgr(
+    spec: &str,
+    hlgroups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    nearcolor: Option<NearColor>,
+) -> Option<String> {
+    let mut codes = Vec::new();
+    append_highlight_codes(spec, hlgroups, nearcolor, 0, &mut codes).then(|| codes.join(";"))
+}
+
+struct Region {
+    range: std::ops::Range<usize>,
+    sgr: String,
+}
+impl Region {
+    fn parse(
+        raw: &[u8],
+        hlgroups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+        nearcolor: Option<NearColor>,
+    ) -> Option<Self> {
+        let mut words = std::str::from_utf8(raw).ok()?.split_ascii_whitespace();
+        let start = words.next()?.parse().ok()?;
+        let end = words.next()?.parse().ok()?;
+        let sgr = parse_highlight_sgr(words.next()?, hlgroups, nearcolor)?;
         Some(Self {
             range: start..end,
-            sgr: format!("\x1b[{}m", codes.join(";")),
+            sgr: format!("\x1b[{sgr}m"),
         })
     }
 }
@@ -781,10 +940,19 @@ pub(super) struct Display {
     pub(super) at: (usize, usize),
 }
 impl Display {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_regions(&mut self, regions: &[Vec<u8>]) {
+        self.set_regions_with(regions, None, None);
+    }
+    pub fn set_regions_with(
+        &mut self,
+        regions: &[Vec<u8>],
+        hlgroups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+        nearcolor: Option<NearColor>,
+    ) {
         self.regions = regions
             .iter()
-            .filter_map(|raw| Region::parse(raw))
+            .filter_map(|raw| Region::parse(raw, hlgroups, nearcolor))
             .collect();
     }
     fn go(&mut self, out: &mut String, (row, col): (usize, usize)) {
@@ -949,8 +1117,8 @@ fn default_highlight_preserves_cells_and_resets_an_active_prompt() {
     let plain = |left, regions: &[Region]| {
         Frame::build(left, "", &['a', 'b'], 2, "", (20, 2), regions).rows
     };
-    let red = || Region::parse(b"0 1 fg=red").unwrap();
-    let none = || Region::parse(b"1 2 none").unwrap();
+    let red = || Region::parse(b"0 1 fg=red", None, None).unwrap();
+    let none = || Region::parse(b"1 2 none", None, None).unwrap();
     assert_eq!(plain("", &[red(), none()]), plain("", &[red()]));
     assert_ne!(plain("\x1b[31m", &[none()]), plain("\x1b[31m", &[]));
 }

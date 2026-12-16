@@ -17,3 +17,11 @@
 - The public build string is defined once (`0.1.1.0`); `target-*/` scratch directories stay untracked, and `REPORT.md` and `*.patch` handoff files stay out of release archives.
 
 - Zeta now reads the default function library override (`ZETA_FPATH`) from the shell's startup environment so autoload can find functions such as `is-at-least`.
+
+- Added the `zsh/mapfile` module providing the special associative array `mapfile` to read, write, append, enumerate and unlink files by key.
+
+- Added the `zsh/nearcolor` module to map `#RRGGBB` hex colours to the nearest 256- or 88-colour terminal palette entry in CIE Lab space when the terminal lacks truecolor support.
+
+- Added the `zsh/hlgroup` module providing `.zle.hlgroups`, `.zle.sgr` and `.zle.esc` for named highlight groups, SGR parameter formatting, escape sequences, prompt `%H{group}` expansion and `region_highlight` styling.
+
+- Added the `zsh/deltochar` module providing the `delete-to-char` and `zap-to-char` ZLE widgets with forward/backward repeat counts, kill-ring integration and undo support.

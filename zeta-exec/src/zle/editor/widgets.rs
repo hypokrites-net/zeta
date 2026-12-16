@@ -683,7 +683,9 @@ impl Editor {
             | "vi-find-next-char"
             | "vi-find-prev-char"
             | "vi-find-next-char-skip"
-            | "vi-find-prev-char-skip" => self.pending = Some(w.into()),
+            | "vi-find-prev-char-skip"
+            | "delete-to-char"
+            | "zap-to-char" => self.pending = Some(w.into()),
             "execute-named-cmd" => self.named = Some(String::new()),
             "neg-argument" => self.numeric = Some(-1),
             "universal-argument" => {

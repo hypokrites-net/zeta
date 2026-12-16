@@ -588,6 +588,34 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        if matches!(name, ".zle.sgr" | ".zle.esc")
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            return Err(Fault::error(format!("read-only variable: {name}")));
+        }
+        if name == "mapfile"
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            if let Some(index) = index {
+                let key = self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
+                return self.mapfile_unset(&key);
+            }
+            return Ok(());
+        }
+        if name == ".zle.hlgroups"
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            if let Some(index) = index {
+                let key = self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
+                self.hlgroups.remove(&key);
+            } else {
+                self.hlgroups.clear();
+            }
+            return Ok(());
+        }
         let mut p = self.current(name);
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
@@ -688,6 +716,35 @@ impl Shell<'_> {
         append: bool,
         fds: &Descriptors,
     ) -> Result<()> {
+        if matches!(name, ".zle.sgr" | ".zle.esc")
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            return Err(Fault::error(format!("read-only variable: {name}")));
+        }
+        if matches!(name, "mapfile" | ".zle.hlgroups")
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            if name == ".zle.hlgroups" && !append {
+                self.hlgroups.clear();
+            }
+            for item in items {
+                let (key, add) = item.key.ok_or_else(|| {
+                    Fault::error("bad set of key/value pairs for associative array")
+                })?;
+                if name == "mapfile" {
+                    self.mapfile_write(&key, &item.value, add)?;
+                } else {
+                    let entry = self.hlgroups.entry(key).or_default();
+                    if !add {
+                        entry.clear();
+                    }
+                    entry.extend(item.value);
+                }
+            }
+            return Ok(());
+        }
         let mut p = self.current(name);
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));

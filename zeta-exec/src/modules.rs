@@ -39,6 +39,10 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     ("zsh/terminfo", "p:terminfo b:echoti"),
     ("zsh/langinfo", "p:langinfo"),
+    ("zsh/mapfile", "p:mapfile"),
+    ("zsh/nearcolor", ""),
+    ("zsh/hlgroup", "p:.zle.hlgroups p:.zle.esc p:.zle.sgr"),
+    ("zsh/deltochar", ""),
 ];
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
     CATALOG
@@ -49,13 +53,13 @@ fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
 fn dependency(name: &str) -> Option<&'static str> {
     match name {
         "zsh/computil" | "zsh/complist" => Some("zsh/complete"),
-        "zsh/complete" | "zsh/zleparameter" => Some("zsh/zle"),
+        "zsh/complete" | "zsh/zleparameter" | "zsh/deltochar" => Some("zsh/zle"),
         _ => None,
     }
 }
 #[derive(Clone)]
 pub(super) struct Modules {
-    loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
+    pub(super) loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
     autoload: Arc<BTreeMap<String, String>>,
     shadowed_autoloads: Arc<BTreeSet<String>>,
 }
@@ -351,6 +355,9 @@ impl Shell<'_> {
                 }
                 if module == "zsh/zutil" {
                     self.styles.clear();
+                }
+                if module == "zsh/hlgroup" {
+                    self.hlgroups.clear();
                 }
             } else if !self.modules.load(module, true) {
                 if !opt('s') {

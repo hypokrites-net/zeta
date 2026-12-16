@@ -117,6 +117,44 @@ impl Editor {
                 l.text[p..p + n].fill(c);
                 l.cursor = (p + n).saturating_sub(1);
             }
+            "delete-to-char" | "zap-to-char" => {
+                let zap = w == "zap-to-char";
+                let signed = self.numeric.unwrap_or(1);
+                if signed == 0 {
+                    return true;
+                }
+                let count = signed.unsigned_abs().min(1_000_000) as usize;
+                if signed > 0 {
+                    let mut i = p;
+                    for step in 0..count {
+                        let Some(found) =
+                            (i..self.line.text.len()).find(|&j| self.line.text[j] == c)
+                        else {
+                            return false;
+                        };
+                        i = if zap && step + 1 == count {
+                            found
+                        } else {
+                            found + 1
+                        };
+                    }
+                    self.cut(p..i, true, false, false);
+                } else {
+                    let mut i = p;
+                    for step in 0..count {
+                        let Some(found) = (0..i).rev().find(|&j| self.line.text[j] == c) else {
+                            return false;
+                        };
+                        i = if zap && step + 1 == count {
+                            found + 1
+                        } else {
+                            found
+                        };
+                    }
+                    self.cut(i..p, true, false, false);
+                }
+                self.clamp_vi();
+            }
             _ => {
                 let forward = w.contains("next");
                 let skip = w.ends_with("skip");

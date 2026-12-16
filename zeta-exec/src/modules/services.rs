@@ -243,6 +243,31 @@ fn compiled_caps(data: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
     Some(caps)
 }
 
+fn compiled_colors(data: &[u8]) -> Option<u32> {
+    let short = |i: usize| Some(u16::from_le_bytes(data.get(i..i + 2)?.try_into().ok()?));
+    let width = match short(0)? {
+        0x11a => 2,
+        0x21e => 4,
+        _ => return None,
+    };
+    let names = usize::from(short(2)?);
+    let booleans = usize::from(short(4)?);
+    let numbers = usize::from(short(6)?);
+    // max_colors is numeric capability index 13 in the terminfo header layout.
+    if numbers <= 13 {
+        return None;
+    }
+    let start = (12 + names + booleans).next_multiple_of(2);
+    let at = start + 13 * width;
+    if width == 2 {
+        let value = short(at)?;
+        (value < 0xfffe).then_some(u32::from(value))
+    } else {
+        let value = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
+        (value < 0xffff_fffe).then_some(value)
+    }
+}
+
 const SPECIAL_PARAMETERS: &[&str] = &[
     "PWD",
     "OLDPWD",
@@ -387,6 +412,11 @@ impl Shell<'_> {
                 let mut map: BTreeMap<_, _> = zle::builtin_widgets()
                     .map(|n| (n.as_bytes().to_vec(), b"builtin".to_vec()))
                     .collect();
+                if self.modules.loaded.contains_key("zsh/deltochar") {
+                    for n in zle::DELTOCHAR_WIDGETS {
+                        map.insert(n.as_bytes().to_vec(), b"builtin".to_vec());
+                    }
+                }
                 for (n, f) in self.widgets.iter() {
                     map.insert(n.as_bytes().into(), [b"user:".as_slice(), f].concat());
                 }
@@ -436,8 +466,173 @@ impl Shell<'_> {
             )])),
             "langinfo" => self.locale_info(),
             "terminfo" => Data::association(self.terminal_caps()),
+            "mapfile" => Data::association(self.mapfile_scan()),
+            ".zle.hlgroups" => Data::Association(self.hlgroups.0.clone()),
+            ".zle.sgr" => Data::association(
+                self.hlgroups
+                    .keys()
+                    .filter_map(|k| self.hlgroup_sgr(k).map(|v| (k.clone(), v)))
+                    .collect(),
+            ),
+            ".zle.esc" => Data::association(
+                self.hlgroups
+                    .keys()
+                    .filter_map(|k| self.hlgroup_esc(k).map(|v| (k.clone(), v)))
+                    .collect(),
+            ),
             _ => return None,
         })
+    }
+    pub(crate) fn mapfile_exists(&self, key: &[u8]) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        let Ok(native) = word::native(key) else {
+            return false;
+        };
+        let path = word::file_path(&self.cwd, native);
+        std::fs::File::open(&path)
+            .ok()
+            .and_then(|file| file.metadata().ok())
+            .is_some_and(|meta| !meta.is_dir())
+    }
+    pub(crate) fn mapfile_read(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if key.is_empty() {
+            return None;
+        }
+        let native = word::native(key).ok()?;
+        let path = word::file_path(&self.cwd, native);
+        let file = std::fs::File::open(&path).ok()?;
+        if file.metadata().ok()?.is_dir() {
+            return None;
+        }
+        zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES).ok()
+    }
+    pub(crate) fn mapfile_write(&self, key: &[u8], value: &[u8], append: bool) -> Result<()> {
+        if key.is_empty() {
+            return Err(Fault::error("mapfile: empty filename"));
+        }
+        let path = word::file_path(&self.cwd, word::native(key)?);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true);
+        if append {
+            opts.append(true);
+        } else {
+            opts.truncate(true);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|e| Fault::path(&String::from_utf8_lossy(key), e))?;
+        file.write_all(value)
+            .map_err(|e| Fault::path(&String::from_utf8_lossy(key), e))?;
+        Ok(())
+    }
+    pub(crate) fn mapfile_unset(&self, key: &[u8]) -> Result<()> {
+        if key.is_empty() {
+            return Ok(());
+        }
+        let path = word::file_path(&self.cwd, word::native(key)?);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Fault::path(&String::from_utf8_lossy(key), e)),
+        }
+    }
+    fn mapfile_scan(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut map = BTreeMap::new();
+        let Ok(entries) = std::fs::read_dir(&self.cwd) else {
+            return map;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().as_encoded_bytes().to_vec();
+            if let Some(content) = self.mapfile_read(&name) {
+                map.insert(name, content);
+            }
+        }
+        map
+    }
+    pub(crate) fn nearcolor_mode(&self) -> Option<zle::NearColor> {
+        if !self.modules.loaded.contains_key("zsh/nearcolor") {
+            return None;
+        }
+        let colorterm = self.current("COLORTERM");
+        if !colorterm.unset {
+            let value = colorterm.data.scalar();
+            if value.eq_ignore_ascii_case(b"truecolor") || value.eq_ignore_ascii_case(b"24bit") {
+                return None;
+            }
+        }
+        let term = self.current("TERM");
+        let term_bytes = if term.unset {
+            Vec::new()
+        } else {
+            term.data.scalar()
+        };
+        if let Ok(name) = std::str::from_utf8(&term_bytes) {
+            if name == "direct" || name.ends_with("-direct") || name.contains("-direct-") {
+                return None;
+            }
+            if name.contains("88color") || name == "rxvt-unicode" {
+                return Some(zle::NearColor::Colors88);
+            }
+        }
+        if let Some(colors) = self.terminal_colors(&term_bytes) {
+            if colors >= 0x100_0000 {
+                return None;
+            }
+            if colors == 88 {
+                return Some(zle::NearColor::Colors88);
+            }
+        }
+        Some(zle::NearColor::Colors256)
+    }
+    fn terminal_colors(&self, term: &[u8]) -> Option<u32> {
+        if term.is_empty()
+            || term == b"dumb"
+            || term.contains(&b'/')
+            || term.contains(&b'\\')
+            || term.starts_with(b".")
+        {
+            return None;
+        }
+        let name = std::str::from_utf8(term).ok()?;
+        let mut dirs = Vec::new();
+        if let Some(p) = self.environment.get("TERMINFO") {
+            dirs.push(PathBuf::from(p));
+        }
+        if let Some(p) = self.environment.get("HOME") {
+            dirs.push(PathBuf::from(p).join(".terminfo"));
+        }
+        if let Some(p) = self.environment.get("TERMINFO_DIRS") {
+            dirs.extend(env::split_paths(p));
+        }
+        dirs.extend(["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo"].map(PathBuf::from));
+        for dir in dirs {
+            for sub in [char::from(term[0]).to_string(), format!("{:x}", term[0])] {
+                if let Ok(data) = std::fs::read(self.cwd.join(&dir).join(sub).join(name))
+                    && let Some(colors) = compiled_colors(&data)
+                {
+                    return Some(colors);
+                }
+            }
+        }
+        None
+    }
+    pub(crate) fn hlgroup_sgr(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let spec = match self.hlgroups.get(key) {
+            Some(value) => std::str::from_utf8(value).ok()?,
+            None => std::str::from_utf8(key).ok()?,
+        };
+        let sgr = zle::parse_highlight_sgr(spec, Some(&self.hlgroups), self.nearcolor_mode())?;
+        Some(sgr.into_bytes())
+    }
+    pub(crate) fn hlgroup_esc(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let sgr = self.hlgroup_sgr(key)?;
+        let mut esc = Vec::with_capacity(sgr.len() + 3);
+        esc.extend_from_slice(b"\x1b[");
+        esc.extend_from_slice(&sgr);
+        esc.push(b'm');
+        Some(esc)
     }
     fn locale_info(&self) -> Data {
         #[cfg(target_os = "linux")]

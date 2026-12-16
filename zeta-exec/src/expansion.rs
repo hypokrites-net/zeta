@@ -1871,7 +1871,16 @@ impl Shell<'_> {
         // normal associative array path below.
         let keyed_table = matches!(
             name,
-            "commands" | "aliases" | "functions" | "builtins" | "widgets" | "options"
+            "commands"
+                | "aliases"
+                | "functions"
+                | "builtins"
+                | "widgets"
+                | "options"
+                | "mapfile"
+                | ".zle.hlgroups"
+                | ".zle.sgr"
+                | ".zle.esc"
         ) && rest.starts_with('[')
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
@@ -1941,15 +1950,26 @@ impl Shell<'_> {
                                 || self.modules.available('b', name)
                         })
                         .map(|_| b"defined".to_vec()),
+                    "mapfile" => {
+                        if exists && rest.len() == end {
+                            self.mapfile_exists(&key).then(Vec::new)
+                        } else {
+                            self.mapfile_read(&key)
+                        }
+                    }
+                    ".zle.hlgroups" => self.hlgroups.get(&key).cloned(),
+                    ".zle.sgr" => self.hlgroup_sgr(&key),
+                    ".zle.esc" => self.hlgroup_esc(&key),
                     _ => std::str::from_utf8(&key).ok().and_then(|name| {
                         if let Some((base, func)) = self.completion_widgets.get(name) {
                             Some([b"completion:".as_slice(), base.as_bytes(), b":", func].concat())
                         } else if let Some(func) = self.widgets.get(name) {
                             Some([b"user:".as_slice(), func].concat())
                         } else {
-                            crate::zle::builtin_widgets()
-                                .any(|w| w == name)
-                                .then(|| b"builtin".to_vec())
+                            (crate::zle::builtin_widgets().any(|w| w == name)
+                                || self.modules.loaded.contains_key("zsh/deltochar")
+                                    && crate::zle::DELTOCHAR_WIDGETS.contains(&name))
+                            .then(|| b"builtin".to_vec())
                         }
                     }),
                 };
@@ -2029,11 +2049,25 @@ impl Shell<'_> {
             if let Some((k, index)) = key.split_once('[')
                 && let Some(index) = index.strip_suffix(']')
             {
-                value = self
-                    .get(k)
-                    .map(|v| self.subscript(v, index, fds))
-                    .transpose()?
-                    .flatten();
+                value = if matches!(k, "mapfile" | ".zle.sgr" | ".zle.esc")
+                    && !index.starts_with('(')
+                    && !matches!(index, "*" | "@")
+                    && !self.variables.contains_key(k)
+                    && self.modules.resolve('p', k)
+                {
+                    let key = self.association_key(index, fds)?;
+                    match k {
+                        "mapfile" => self.mapfile_read(&key),
+                        ".zle.sgr" => self.hlgroup_sgr(&key),
+                        _ => self.hlgroup_esc(&key),
+                    }
+                    .map(Data::Scalar)
+                } else {
+                    self.get(k)
+                        .map(|v| self.subscript(v, index, fds))
+                        .transpose()?
+                        .flatten()
+                };
             } else {
                 value = self.get(key);
             }

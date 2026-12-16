@@ -1449,3 +1449,85 @@ fn csi_followed_immediately_by_the_finish_widget() {
         );
     }
 }
+
+#[test]
+fn deltochar_widgets_delete_and_zap_forward_backward_and_with_counts() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"bindkey -e
+        bindkey '^Xd' delete-to-char
+        bindkey '^Xz' zap-to-char
+        bindkey '^X-' neg-argument
+        setopt beep
+        print -r -- "${+widgets[delete-to-char]} ${+widgets[zap-to-char]}"
+        zle -la delete-to-char || print absent"#,
+    );
+    assert_eq!(output(&s, 1), "0 0\nabsent\n");
+    let mut t = Scripted::default();
+    t.keys(b"ab\x01\x18d\r");
+    assert_eq!(play(&mut s, &mut t, false), ("ab".into(), 0));
+    assert_eq!(t.output.iter().filter(|&&b| b == 7).count(), 1);
+
+    eval(
+        &mut s,
+        r#"zmodload zsh/deltochar
+        zmodload -e zsh/deltochar && zmodload -e zsh/zle && zle -la delete-to-char zap-to-char && print loaded
+        print -r -- "${widgets[delete-to-char]}|${widgets[zap-to-char]}""#,
+    );
+    assert!(output(&s, 1).ends_with("loaded\nbuiltin|builtin\n"));
+
+    for (keys, expected, cursor, beeps) in [
+        (&b"abcdef\x01\x18dc\r"[..], "def", 0, 0),
+        (b"abcdef\x01\x18zc\r", "cdef", 0, 0),
+        (b"abacada\x01\x1b2\x18da\r", "cada", 0, 0),
+        (b"abacada\x01\x1b2\x18za\r", "acada", 0, 0),
+        (b"abcbde\x18-\x18db\r", "abc", 3, 0),
+        (b"abcbde\x18-\x18zb\r", "abcb", 4, 0),
+        (b"abcbde\x18-\x1b2\x18db\r", "a", 1, 0),
+        (b"abcbde\x18-\x1b2\x18zb\r", "ab", 2, 0),
+        (b"abcdef\x01\x18dz\r", "abcdef", 0, 1),
+        (b"abcdef\x01\x18dc\x19\r", "abcdef", 3, 0),
+        (b"abcdef\x01\x18zc\x1f\r", "abcdef", 0, 0),
+        ("a界b\x01\x18z界\r".as_bytes(), "界b", 0, 0),
+        ("a界b\x01\x18d界\r".as_bytes(), "b", 0, 0),
+    ] {
+        let mut t = Scripted::default();
+        t.keys(keys);
+        let got = play(&mut s, &mut t, false);
+        assert_eq!(got, (expected.to_owned(), cursor), "{keys:?}");
+        let rings = t.output.iter().filter(|&&b| b == 7).count();
+        assert_eq!(rings, beeps, "{keys:?}");
+    }
+
+    eval(
+        &mut s,
+        r#"zmodload -u zsh/deltochar
+        print -r -- "${+widgets[delete-to-char]} ${+widgets[zap-to-char]}"
+        zle -la zap-to-char || print unloaded"#,
+    );
+    assert!(output(&s, 1).ends_with("0 0\nunloaded\n"));
+}
+
+#[test]
+fn nearcolor_and_hlgroup_apply_to_region_highlight_redraw() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"unset COLORTERM
+        TERM=xterm-256color
+        PS1='> '
+        zmodload zsh/hlgroup
+        zmodload zsh/nearcolor
+        .zle.hlgroups[brand]='fg=#ff0000,bold'
+        paint_brand() { region_highlight=('0 3 brand'); }
+        zle -N zle-line-pre-redraw paint_brand"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"abc\x03\x04");
+    s.edit(&mut t).unwrap();
+    let screen = String::from_utf8_lossy(&t.output);
+    let err = output(&s, 2);
+    let found = screen.contains("\x1b[38;5;196;1ma");
+    assert!(found, "screen={screen:?}, stderr={err}");
+}

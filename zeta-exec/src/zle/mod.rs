@@ -18,6 +18,7 @@ use crate::{
     Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
 };
 use display::{Display, Prompt};
+pub(crate) use display::{NearColor, parse_highlight_sgr};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
 use input::{Decoder, Key};
@@ -64,10 +65,17 @@ pub(super) struct Redisplay {
     buffer: Vec<char>,
     cursor: usize,
     regions: Vec<Vec<u8>>,
+    hlgroups: Option<std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>,
+    nearcolor: Option<NearColor>,
 }
 
 impl Redisplay {
-    fn take(e: &mut Editor, last_prompt: bool) -> Self {
+    fn take(
+        e: &mut Editor,
+        last_prompt: bool,
+        hlgroups: Option<std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>,
+        nearcolor: Option<NearColor>,
+    ) -> Self {
         let mut listing = std::mem::take(&mut e.listing);
         if last_prompt && !listing.is_empty() {
             e.message = std::mem::take(&mut listing);
@@ -94,6 +102,8 @@ impl Redisplay {
             buffer,
             cursor: e.line.cursor,
             regions: e.regions.clone(),
+            hlgroups,
+            nearcolor,
         }
     }
 
@@ -126,11 +136,13 @@ impl Redisplay {
         }
         {
             key_span!(Regions);
-            display.set_regions(&self.regions);
+            display.set_regions_with(&self.regions, self.hlgroups.as_deref(), self.nearcolor);
         }
         display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
     }
 }
+
+pub(crate) const DELTOCHAR_WIDGETS: [&str; 2] = ["delete-to-char", "zap-to-char"];
 
 pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
     defaults::EMACSBIND
@@ -235,6 +247,8 @@ impl Shell<'_> {
         };
         let tty = self.setting("TTY", "");
         let zone = crate::modules::fixed_zone(self.setting("TZ", "").as_bytes());
+        let nearcolor = self.nearcolor_mode();
+        let hlgroups = self.modules.available('p', ".zle.hlgroups");
         let cwd = crate::word::directory_bytes(&self.cwd);
         let named = self
             .named_dirs
@@ -264,7 +278,9 @@ impl Shell<'_> {
                 .and_then(|p| match &p.data {
                     crate::Data::Association(map) => Some(map.as_ref()),
                     _ => None,
-                }),
+                })
+                .or_else(|| hlgroups.then_some(self.hlgroups.0.as_ref())),
+            nearcolor,
             context: &self.prompt_context,
             line: self.line,
             event: self.history.number,
@@ -358,6 +374,9 @@ impl Shell<'_> {
             b"-la" | b"-al" => {
                 let mut names: std::collections::BTreeSet<String> =
                     builtin_widgets().map(str::to_string).collect();
+                if self.modules.loaded.contains_key("zsh/deltochar") {
+                    names.extend(DELTOCHAR_WIDGETS.into_iter().map(str::to_string));
+                }
                 names.extend(self.widgets.keys().cloned());
                 names.extend(self.completion_widgets.keys().cloned());
                 if args.is_empty() {
@@ -479,7 +498,17 @@ impl Shell<'_> {
             b"-R" => {
                 if let Some(output) = self.widget_refresh.clone() {
                     let last_prompt = self.options.contains("alwayslastprompt");
-                    let frame = Redisplay::take(self.editor.as_mut().unwrap(), last_prompt);
+                    let nearcolor = self.nearcolor_mode();
+                    let hlgroups = self
+                        .modules
+                        .available('p', ".zle.hlgroups")
+                        .then(|| self.hlgroups.0.clone());
+                    let frame = Redisplay::take(
+                        self.editor.as_mut().unwrap(),
+                        last_prompt,
+                        hlgroups,
+                        nearcolor,
+                    );
                     match output {
                         Refresh::Direct(draw) => draw(&frame)?,
                         Refresh::Relay(output) => {
@@ -605,6 +634,10 @@ impl Shell<'_> {
                 }
                 _ => Ok(i32::from(!magic)),
             }
+        } else if DELTOCHAR_WIDGETS.contains(&w.trim_start_matches('.'))
+            && !self.modules.loaded.contains_key("zsh/deltochar")
+        {
+            Ok(1)
         } else {
             let words = self.setting("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>");
             let s = &mut *self.state;
@@ -1124,8 +1157,14 @@ impl Interactive {
                     self.shell
                         .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
                     let last_prompt = self.shell.options.contains("alwayslastprompt");
+                    let nearcolor = self.shell.nearcolor_mode();
+                    let hlgroups = self
+                        .shell
+                        .modules
+                        .available('p', ".zle.hlgroups")
+                        .then(|| self.shell.hlgroups.0.clone());
                     let e = self.shell.editor.as_mut().unwrap();
-                    let frame = Redisplay::take(e, last_prompt);
+                    let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
                     paint(term, &frame)?;
                     if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
                         break;
