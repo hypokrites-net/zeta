@@ -8,6 +8,7 @@ macro_rules! key_span {
         let _span = crate::keytrace::span(crate::keytrace::Category::$category);
     };
 }
+mod alias_scan;
 mod arithmetic;
 mod builtins;
 mod cache;
@@ -945,11 +946,21 @@ impl<'a> Shell<'a> {
     }
     fn evaluate(&mut self, bytes: &[u8], name: &str, fds: &Descriptors) -> Result<i32> {
         let bytes = self.alias_input(bytes)?;
-        let source = zeta_parse::decode_source(&bytes);
+        let decoded = zeta_parse::decode_source(&bytes);
+        let expanded = self.expand_command_aliases(&decoded, decoded.encoding())?;
+        let expanded_bytes;
+        let expanded_source;
+        let source = if let Some(text) = &expanded {
+            expanded_bytes = word::bytes(text, decoded.encoding());
+            expanded_source = zeta_parse::decode_source(&expanded_bytes);
+            &expanded_source
+        } else {
+            &decoded
+        };
         let options = self.parser_options();
         let parsed = {
             key_span!(Parse);
-            zeta_parse::parse_with(&source, options)
+            zeta_parse::parse_with(source, options)
         };
         let script = match parsed {
             Ok(script) => script,
@@ -968,7 +979,7 @@ impl<'a> Shell<'a> {
         } else {
             1
         };
-        let result = self.evaluate_script(&script, &source, name, fds, Some(start), options);
+        let result = self.evaluate_script(&script, source, name, fds, Some(start), options);
         self.line = line;
         result
     }

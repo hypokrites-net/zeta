@@ -1770,6 +1770,49 @@ fn global_alias_reparses_pipeline_but_preserves_quoted_operands() {
 }
 
 #[test]
+fn alias_token_boundary_substitution_closed_by_caller() {
+    let (status, out, err) = eval("alias foo='echo $('\neval 'foo echo this just works, OK\\?)'");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "this just works, OK?\n", "")
+    );
+}
+
+#[test]
+fn alias_token_boundary_posixaliases_bang() {
+    let (status, out, err) = eval(
+        "( alias '!=echo This command has the argument'\n\
+         eval 'print Without\n! true'\n\
+         setopt posixaliases\n\
+         eval 'print With\n! true' )",
+    );
+    assert_eq!(status.last, 1, "{out}{err}");
+    assert_eq!(out, "Without\nThis command has the argument true\nWith\n");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn alias_token_boundary_quoted_control() {
+    let (status, out, err) = eval("alias foo=print\neval 'foo yes; \\foo no'");
+    assert_eq!((status.last, out.as_str()), (127, "yes\n"));
+    assert!(err.contains("command not found: foo"), "{err}");
+
+    let (status, out, err) = eval("alias '!=print expanded'\neval 'print start\n!\nprint end \\!'");
+    assert_eq!(status.last, 0, "{out}{err}");
+    assert_eq!(out, "start\nexpanded\nend !\n");
+    assert!(err.is_empty(), "{err}");
+
+    let (status, out, err) = eval("alias foo=print\neval 'print foo'");
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "foo\n", ""));
+
+    let (status, out, err) = eval("alias foo='print '\nalias bar=ready\neval 'foo bar'");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "ready\n", "")
+    );
+}
+
+#[test]
 fn debug_handler_reports_the_calling_function_and_relative_line() {
     expect(
         "f() {\nsetopt localtraps; unsetopt debugbeforecmd\nh() { print $functrace[1] }\ntrap h DEBUG\n:\n}; f",
@@ -3867,6 +3910,43 @@ fn filenames_expand_after_substitutions_and_before_redirects() {
     );
     let (_, _, err) = eval_at("print lost > missing*(N)", dir.path());
     assert!(err.contains("redirection failed (no match)"));
+}
+
+#[test]
+fn brace_expanded_redirect_targets_fan_out_into_temp_files() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    for name in ["dir1", "dir2", "dir3", "dir4"] {
+        fs::create_dir_all(root.join("glob.tmp").join(name)).unwrap();
+    }
+    fs::create_dir_all(root.join("glob.tmp").join("dir3").join("subdir")).unwrap();
+    let (status, out, err) = eval_at(": >glob.tmp/{,{dir1,dir2}/}{a,b,c}; print x >{a,b,c}", root);
+    assert_eq!(status.last, 0, "{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.is_empty(), "{err}");
+    for name in ["a", "b", "c"] {
+        let created = root.join("glob.tmp").join(name);
+        assert!(created.is_file(), "{}", created.display());
+        assert_eq!(fs::read(&created).unwrap(), b"");
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"x\n");
+    }
+    for directory in ["dir1", "dir2"] {
+        for name in ["a", "b", "c"] {
+            let created = root.join("glob.tmp").join(directory).join(name);
+            assert!(created.is_file(), "{}", created.display());
+            assert_eq!(fs::read(&created).unwrap(), b"");
+        }
+    }
+    assert!(!root.join("glob.tmp").join("dir3").join("a").exists());
+    assert!(!root.join("glob.tmp").join("dir4").join("a").exists());
+    assert!(!root.join("{a,b,c}").exists());
+    let (status, out, err) = eval_at("unsetopt multios; print y >{p,q}", root);
+    assert_eq!(status.last, 0, "{err}");
+    assert!(out.is_empty() && err.is_empty(), "{out}{err}");
+    assert_eq!(fs::read(root.join("{p,q}")).unwrap(), b"y\n");
+    assert!(!root.join("p").exists());
+    assert!(!root.join("q").exists());
+    assert_eq!(fs::read(root.join("c")).unwrap(), b"x\n");
 }
 
 #[test]

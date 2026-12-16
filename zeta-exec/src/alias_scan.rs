@@ -1,0 +1,524 @@
+//! Command aliases expand while a line is read, at token boundaries.
+//! A raw spelling is the alias key, so a quoted word does not match the
+//! unquoted name. POSIX_ALIASES also leaves reserved words as syntax.
+//! Aliases expanded since the last emitted token stay blocked, which stops
+//! `foo=bar` / `bar=foo` without ending the outer alias before its text is read.
+
+use super::*;
+use std::collections::{HashSet, VecDeque};
+use zeta_lex::heredoc::HereDoc;
+use zeta_lex::{Context, Kind};
+
+const MAX_FRAMES: usize = 64;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+struct Frame {
+    text: String,
+    pos: usize,
+    /// This frame is alias text, as opposed to an inserted separator.
+    alias: bool,
+}
+
+enum ForHeader {
+    None,
+    Names,
+    Words,
+}
+
+enum CaseStage {
+    Subject,
+    Header,
+    Pattern,
+    Body,
+}
+
+enum CaseAction {
+    Subject,
+    Header,
+    Pattern(&'static str),
+    Body(&'static str),
+}
+
+struct Case {
+    stage: CaseStage,
+    close: &'static str,
+}
+
+struct Cursor {
+    command: bool,
+    taking_target: bool,
+    saved_command: bool,
+    heredoc_tabs: Option<bool>,
+    pending: VecDeque<HereDoc>,
+    for_header: ForHeader,
+    repeat_count: bool,
+    expect_body: bool,
+    case_stack: Vec<Case>,
+    rc_quotes: bool,
+    encoding: SourceEncoding,
+}
+
+pub(super) fn expand(
+    shell: &Shell<'_>,
+    source: &str,
+    encoding: SourceEncoding,
+) -> Result<Option<String>> {
+    if shell.no_alias || !shell.options.contains("aliases") || shell.aliases.is_empty() {
+        return Ok(None);
+    }
+    let options = shell.parser_options();
+    let mut cursor = Cursor {
+        command: true,
+        taking_target: false,
+        saved_command: true,
+        heredoc_tabs: None,
+        pending: VecDeque::new(),
+        for_header: ForHeader::None,
+        repeat_count: false,
+        expect_body: false,
+        case_stack: Vec::new(),
+        rc_quotes: options.rc_quotes,
+        encoding,
+    };
+    let mut frames = vec![Frame {
+        text: source.to_string(),
+        pos: 0,
+        alias: false,
+    }];
+    let mut output = String::new();
+    let mut chain = HashSet::new();
+    let mut changed = false;
+    let mut steps = 0usize;
+    loop {
+        pop_finished(&mut frames);
+        if frames.is_empty() {
+            break;
+        }
+        steps += 1;
+        if steps > 100_000 || output.len() > MAX_BYTES {
+            return Err(Fault::error("alias expansion too large"));
+        }
+        let context = cursor.context();
+        let seen = match look(&frames, context, options, encoding) {
+            Ok(seen) => seen,
+            Err(_) if !changed => return Ok(None),
+            Err(error) => return Err(Fault::error(error.message)),
+        };
+        if seen.kind == Kind::End {
+            output.push_str(&seen.gap);
+            break;
+        }
+        if seen.end == seen.start {
+            return Err(Fault::error("alias expansion too large"));
+        }
+        let alias_more = consume(&mut frames, seen.start);
+        let key = word::bytes(&seen.raw, encoding);
+        if cursor.can_expand(seen.kind, alias_more) && shell.alias_eligible(&seen.raw, &key) {
+            if chain.contains(&key) || shell.active_aliases.contains(&key) {
+                // Fall through and emit the word.
+            } else {
+                let value = shell
+                    .aliases
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| Fault::error("alias expansion too large"))?;
+                if frames.len() >= MAX_FRAMES || chain.len() >= MAX_FRAMES {
+                    return Err(Fault::error("alias expansion too large"));
+                }
+                output.push_str(&seen.gap);
+                consume(&mut frames, seen.raw.len());
+                if !seen.next_blank {
+                    frames.push(Frame {
+                        text: " ".to_string(),
+                        pos: 0,
+                        alias: false,
+                    });
+                }
+                let text = zeta_parse::decode_source(&value).to_string();
+                if !text.is_empty() {
+                    frames.push(Frame {
+                        text,
+                        pos: 0,
+                        alias: true,
+                    });
+                }
+                chain.insert(key);
+                changed = true;
+                continue;
+            }
+        }
+        output.push_str(&seen.gap);
+        output.push_str(&seen.raw);
+        consume(&mut frames, seen.raw.len());
+        chain.clear();
+        cursor.note(&seen);
+        if seen.kind == Kind::Newline {
+            cursor.drain_heredocs(&mut frames, &mut output)?;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    Ok(Some(output))
+}
+
+impl Shell<'_> {
+    fn alias_eligible(&self, raw: &str, key: &[u8]) -> bool {
+        if self.options.contains("posixaliases")
+            && (zeta_lex::reserved_word(raw) || raw.contains(['\\', '\'', '"', '`', '$']))
+        {
+            return false;
+        }
+        if self.parser_options().assignment(raw).is_some() {
+            return false;
+        }
+        self.aliases.contains_key(key)
+    }
+}
+
+struct Seen {
+    kind: Kind,
+    start: usize,
+    end: usize,
+    raw: String,
+    gap: String,
+    next_blank: bool,
+}
+
+fn look(
+    frames: &[Frame],
+    context: Context,
+    options: zeta_parse::Options,
+    encoding: SourceEncoding,
+) -> zeta_parse::Result<Seen> {
+    let owned;
+    let text = if frames.len() == 1 {
+        &frames[0].text[frames[0].pos..]
+    } else {
+        owned = joined(frames);
+        owned.as_str()
+    };
+    let token = zeta_parse::next_token(text, context, options, encoding)?;
+    let next_blank = text[token.end..]
+        .chars()
+        .next()
+        .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    Ok(Seen {
+        kind: token.kind,
+        start: token.start,
+        end: token.end,
+        raw: token.raw.to_string(),
+        gap: text[..token.start].to_string(),
+        next_blank,
+    })
+}
+
+fn joined(frames: &[Frame]) -> String {
+    let mut out = String::new();
+    for frame in frames.iter().rev() {
+        out.push_str(&frame.text[frame.pos..]);
+    }
+    out
+}
+
+fn pop_finished(frames: &mut Vec<Frame>) {
+    while frames
+        .last()
+        .is_some_and(|frame| frame.pos >= frame.text.len())
+    {
+        frames.pop();
+    }
+}
+
+/// Advance `n` bytes from the top frame. A finished alias whose text ends
+/// with a space makes the following word eligible.
+fn consume(frames: &mut Vec<Frame>, mut n: usize) -> bool {
+    let mut alias_more = false;
+    while n > 0 {
+        let Some(frame) = frames.last_mut() else {
+            break;
+        };
+        let avail = frame.text.len() - frame.pos;
+        if n < avail {
+            frame.pos += n;
+            break;
+        }
+        n -= avail;
+        let done = frames.pop().unwrap();
+        if done.alias && done.text.ends_with(' ') {
+            alias_more = true;
+        }
+    }
+    alias_more
+}
+
+impl Cursor {
+    fn context(&self) -> Context {
+        if self.taking_target && self.heredoc_tabs.is_some() {
+            Context::Delimiter
+        } else if self.command
+            && !self.taking_target
+            && matches!(self.for_header, ForHeader::None)
+            && !self.repeat_count
+            && !self.case_hides_command()
+        {
+            Context::Command
+        } else {
+            Context::Argument
+        }
+    }
+
+    fn case_hides_command(&self) -> bool {
+        self.case_stack.last().is_some_and(|case| {
+            matches!(
+                case.stage,
+                CaseStage::Subject | CaseStage::Header | CaseStage::Pattern
+            )
+        })
+    }
+
+    fn can_expand(&self, kind: Kind, alias_more: bool) -> bool {
+        kind == Kind::Word
+            && !self.taking_target
+            && !self.repeat_count
+            && matches!(self.for_header, ForHeader::None)
+            && !self.case_hides_command()
+            && (self.command || alias_more)
+    }
+
+    fn note(&mut self, seen: &Seen) {
+        if self.taking_target {
+            if let Some(tabs) = self.heredoc_tabs.take() {
+                self.pending.push_back(HereDoc::with_encoding(
+                    &seen.raw,
+                    tabs,
+                    self.rc_quotes,
+                    self.encoding,
+                ));
+            }
+            self.taking_target = false;
+            self.command = self.saved_command;
+            return;
+        }
+        match seen.kind {
+            Kind::Newline => self.note_newline(),
+            Kind::Redirection => {
+                let operator = seen.raw.trim_start_matches(|c: char| c.is_ascii_digit());
+                self.saved_command = self.command;
+                self.taking_target = true;
+                self.heredoc_tabs = match operator {
+                    "<<" => Some(false),
+                    "<<-" => Some(true),
+                    _ => None,
+                };
+            }
+            Kind::Operator => self.note_operator(&seen.raw),
+            Kind::Word | Kind::Array | Kind::Arithmetic => self.note_word(seen.kind, &seen.raw),
+            Kind::End => {}
+        }
+    }
+
+    fn note_newline(&mut self) {
+        if matches!(self.for_header, ForHeader::Words) {
+            self.for_header = ForHeader::None;
+        }
+        let suppressed = matches!(self.for_header, ForHeader::Names)
+            || self.case_stack.last().is_some_and(|case| {
+                matches!(
+                    case.stage,
+                    CaseStage::Subject | CaseStage::Header | CaseStage::Pattern
+                )
+            });
+        self.command = !suppressed;
+    }
+
+    fn note_operator(&mut self, raw: &str) {
+        if let Some(case) = self.case_stack.last_mut() {
+            match (&case.stage, raw) {
+                (CaseStage::Pattern, ")") => {
+                    case.stage = CaseStage::Body;
+                    self.command = true;
+                    return;
+                }
+                (CaseStage::Pattern, "|") => {
+                    self.command = false;
+                    return;
+                }
+                (CaseStage::Body, ";;" | ";&" | ";|") => {
+                    case.stage = CaseStage::Pattern;
+                    self.command = false;
+                    return;
+                }
+                (CaseStage::Header, "(") => {
+                    case.stage = CaseStage::Pattern;
+                    self.command = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if matches!(self.for_header, ForHeader::Names) && raw == "(" {
+            self.for_header = ForHeader::Words;
+            self.command = false;
+            return;
+        }
+        if matches!(self.for_header, ForHeader::Words) && matches!(raw, ";" | ")") {
+            self.for_header = ForHeader::None;
+            self.command = true;
+            return;
+        }
+        self.command = matches!(
+            raw,
+            ";" | "&" | "|" | "||" | "&&" | "|&" | "&!" | "&|" | "(" | "()"
+        );
+    }
+
+    fn note_word(&mut self, kind: Kind, raw: &str) {
+        let case_action = self.case_stack.last().map(|case| match case.stage {
+            CaseStage::Subject => CaseAction::Subject,
+            CaseStage::Header => CaseAction::Header,
+            CaseStage::Pattern => CaseAction::Pattern(case.close),
+            CaseStage::Body => CaseAction::Body(case.close),
+        });
+        match case_action {
+            Some(CaseAction::Subject) => {
+                self.case_stack.last_mut().unwrap().stage = CaseStage::Header;
+                self.command = false;
+                return;
+            }
+            Some(CaseAction::Header) => {
+                let case = self.case_stack.last_mut().unwrap();
+                if raw == "in" {
+                    case.stage = CaseStage::Pattern;
+                } else if raw == "{" {
+                    case.stage = CaseStage::Pattern;
+                    case.close = "}";
+                }
+                self.command = false;
+                return;
+            }
+            Some(CaseAction::Pattern(close)) => {
+                if raw == close {
+                    self.case_stack.pop();
+                    self.command = true;
+                } else {
+                    self.command = false;
+                }
+                return;
+            }
+            Some(CaseAction::Body(close)) if self.command && raw == close => {
+                self.case_stack.pop();
+                self.command = true;
+                return;
+            }
+            Some(CaseAction::Body(_)) | None => {}
+        }
+        if self.repeat_count {
+            self.repeat_count = false;
+            self.expect_body = true;
+            self.command = false;
+            return;
+        }
+        if self.expect_body {
+            self.expect_body = false;
+            if matches!(raw, "do" | "{" | "end") {
+                self.command = true;
+                return;
+            }
+        }
+        match self.for_header {
+            ForHeader::Names if kind == Kind::Arithmetic => {
+                self.for_header = ForHeader::None;
+                self.command = true;
+                return;
+            }
+            ForHeader::Names => {
+                if raw == "in" {
+                    self.for_header = ForHeader::Words;
+                } else if matches!(raw, "do" | "{" | "end") {
+                    self.for_header = ForHeader::None;
+                    self.command = true;
+                    return;
+                }
+                self.command = false;
+                return;
+            }
+            ForHeader::Words => {
+                if matches!(raw, "do" | "{" | "end") {
+                    self.for_header = ForHeader::None;
+                    self.command = true;
+                } else {
+                    self.command = false;
+                }
+                return;
+            }
+            ForHeader::None => {}
+        }
+        if !self.command {
+            return;
+        }
+        if raw == "case" {
+            self.case_stack.push(Case {
+                stage: CaseStage::Subject,
+                close: "esac",
+            });
+            self.command = false;
+            return;
+        }
+        if matches!(raw, "for" | "foreach" | "select") {
+            self.for_header = ForHeader::Names;
+            self.command = false;
+            return;
+        }
+        if raw == "repeat" {
+            self.repeat_count = true;
+            self.command = false;
+            return;
+        }
+        self.command = keeps_command(raw);
+    }
+
+    fn drain_heredocs(&mut self, frames: &mut Vec<Frame>, output: &mut String) -> Result<()> {
+        while let Some(mut doc) = self.pending.pop_front() {
+            let rest = joined(frames);
+            let end = doc.read(&rest, 0);
+            if end == 0 {
+                break;
+            }
+            if output.len() + end > MAX_BYTES {
+                return Err(Fault::error("alias expansion too large"));
+            }
+            output.push_str(&rest[..end]);
+            consume(frames, end);
+        }
+        Ok(())
+    }
+}
+
+fn keeps_command(raw: &str) -> bool {
+    matches!(
+        raw,
+        "!" | "coproc"
+            | "time"
+            | "noglob"
+            | "exec"
+            | "command"
+            | "builtin"
+            | "nocorrect"
+            | "-"
+            | "if"
+            | "elif"
+            | "then"
+            | "else"
+            | "while"
+            | "until"
+            | "do"
+            | "{"
+            | "fi"
+            | "done"
+            | "esac"
+            | "end"
+            | "}"
+            | "always"
+    )
+}

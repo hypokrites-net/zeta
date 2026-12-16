@@ -1924,6 +1924,13 @@ impl Shell<'_> {
         output.extend_from_slice(&source[last..]);
         Ok(output.into())
     }
+    pub(super) fn expand_command_aliases(
+        &self,
+        source: &str,
+        encoding: SourceEncoding,
+    ) -> Result<Option<String>> {
+        crate::alias_scan::expand(self, source, encoding)
+    }
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         while let Some((flag, tail)) = args.split_first() {

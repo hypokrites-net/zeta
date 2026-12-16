@@ -2,6 +2,10 @@
 
 - xtask `--suites` fails a timed-out suite and continues after 300 seconds by default. Set `ZETA_SUITE_TIMEOUT_SECS` to a positive whole number of seconds. Native and zeta share the limit.
 
+- Redirection targets expand braces when MULTIOS is set, and each name receives the output, including a nested empty alternative. With MULTIOS unset, the target is one literal filename.
+
+- Aliases expand at token boundaries while a command is read, so an alias can open a command substitution that the caller closes. A quoted word does not match the unquoted alias, and POSIX_ALIASES leaves reserved words such as `!` as syntax.
+
 - `print -f` takes precedence over column layout, including when the format is attached to a clustered option, and the format is reused for the remaining arguments.
 
 - Writing to a closed stdout that the command did not itself redirect reports `write error: bad file descriptor` and keeps status 0. Closing stdout on that command stays quiet.

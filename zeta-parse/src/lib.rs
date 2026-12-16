@@ -249,6 +249,34 @@ pub fn command_sub_end(source: &str, encoding: SourceEncoding) -> Result<usize> 
     word_boundary(source, encoding, substitution)
 }
 
+/// First token of `source`, using the same command-substitution scan as `parse`.
+pub fn next_token<'a>(
+    source: &'a str,
+    context: Context,
+    options: Options,
+    encoding: SourceEncoding,
+) -> Result<Token<'a>> {
+    let at_limit = |depth_limit| {
+        zeta_lex::memo_scope(|| {
+            let mut lex = Lexer {
+                source,
+                pos: 0,
+                options,
+                depth: 0,
+                depth_limit,
+                encoding,
+                substitution,
+            };
+            lex.next(context)
+        })
+    };
+    match at_limit(16) {
+        Err(e) if e.is_nesting_limit() => deep_stack(|| at_limit(MAX_NESTING))
+            .map_err(|err| Error::new(e.offset, err.to_string()))?,
+        result => result,
+    }
+}
+
 /// End of one lexical part, including any quoted or nested substitutions.
 pub fn word_part_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
     word_boundary(source, encoding, |lex| lex.word_part_end())
