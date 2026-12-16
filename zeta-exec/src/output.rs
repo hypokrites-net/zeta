@@ -280,7 +280,7 @@ impl Shell<'_> {
             if let [flag, key, rest @ ..] = args
                 && flag == b"-v"
             {
-                destination = Some(key);
+                destination = Some(key.as_slice());
                 args = rest;
             }
             if args.first().is_some_and(|a| a == b"--") {
@@ -363,18 +363,23 @@ impl Shell<'_> {
                             break;
                         }
                         b'f' | b'm' | b'v' => {
-                            let (v, t) = args.split_first().ok_or_else(|| Fault {
-                                builtin: Some("print"),
-                                ..Fault::error(format!("argument expected: -{}", flag as char))
-                            })?;
-                            args = t;
-                            if flag == b'f' {
-                                fmt = Some(v.as_slice());
-                            } else if flag == b'v' {
-                                destination = Some(v);
-                            } else {
-                                pattern = Some(v);
+                            // The remainder of a clustered option is the operand.
+                            // `print -fC2` formats with "C2"; it does not set columns.
+                            let mut operand = &flags[i + 1..];
+                            if operand.is_empty() {
+                                let (v, t) = args.split_first().ok_or_else(|| Fault {
+                                    builtin: Some("print"),
+                                    ..Fault::error(format!("argument expected: -{}", flag as char))
+                                })?;
+                                operand = v;
+                                args = t;
                             }
+                            match flag {
+                                b'f' => fmt = Some(operand),
+                                b'v' => destination = Some(operand),
+                                _ => pattern = Some(operand),
+                            }
+                            break;
                         }
                         _ => {
                             return Err(Fault::unsupported(format!(
@@ -590,22 +595,10 @@ impl Shell<'_> {
             } else if let Some(key) = destination {
                 self.assign(&String::from_utf8_lossy(key), Data::Scalar(v), false, fds)?;
             }
-        } else if let Ok(mut out) = coprocess
-            .as_deref()
-            .map_or_else(|| platform::file(fds, fd), Ok)
-        {
+        } else if let Some(mut out) = coprocess.as_deref() {
             out.write_all(&bytes)?;
-        } else if !bytes.is_empty()
-            && self
-                .permanent_fds
-                .get(&fd)
-                .is_some_and(|(_, file)| file.is_none())
-        {
-            self.report_at(
-                Fault::error("write error: bad file descriptor"),
-                fds,
-                self.line,
-            );
+        } else {
+            crate::redirect::write_fd(self, fds, fd, &bytes)?;
         }
         Ok(status)
     }

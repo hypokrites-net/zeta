@@ -2024,6 +2024,26 @@ fn print_dash_terminator_and_column_formatting() {
 }
 
 #[test]
+fn print_format_precedes_columns_with_mixed_flags_and_repeated_arguments() {
+    expect(
+        r#"print -f '<%b>' -C2 '\x41' '\x42' '\x43'
+print -C 2 -f '<%s>\n' a bb c d
+print -fC2 later a b
+print -aC2 -f '%s|' w x y z
+print -f%s -C2 one two
+print -Of '%s\n' -C2 c a b
+print -m'[0-9]' one 2 three 4
+print -vfoo bar
+print $foo
+printf '%2$d%1$d\n' 1 2 3 4
+printf '%1$0+.3d\n' 3
+printf '%s' -C2 a"#,
+        0,
+        "<A><B><C><a>\n<bb>\n<c>\n<d>\nC2w|x|y|z|onetwoc\nb\na\n2 4\nbar\n21\n43\n+003\n-C2a",
+    );
+}
+
+#[test]
 fn csh_junkie_quotes_require_escaped_newlines() {
     let (status, out, err) = eval(
         r#"setopt cshjunkiequotes; eval "print 'a

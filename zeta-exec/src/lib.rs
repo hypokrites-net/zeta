@@ -271,6 +271,9 @@ struct Runtime {
     modules: modules::Modules,
     persistent_relays: Arc<redirect::PersistentRelays>,
     permanent_fds: SharedMap<i32, (u64, Option<Arc<std::fs::File>>)>,
+    // Descriptors this simple command redirected. A later write to one of
+    // them is this command's own redirection, not an inherited closed output.
+    command_redirections: std::collections::BTreeSet<i32>,
     fd_revision: u64,
     styles: Shared<Vec<zutil::Style>>,
     keymaps: zle::Keymaps,
@@ -522,7 +525,7 @@ pub fn execute_cli_input(
     }
     Ok(run(script, source, name, &mut shell.state, fds))
 }
-fn run(
+pub(crate) fn run(
     script: &Script<'_>,
     source: &(impl ParseSource + ?Sized),
     name: &str,
@@ -585,7 +588,7 @@ fn run(
     }
 }
 
-fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime {
+pub(crate) fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime {
     let environment = platform::Environment::inherited();
     #[cfg(test)]
     let environment = {
@@ -759,6 +762,7 @@ fn runtime_from_environment(
         modules: Default::default(),
         persistent_relays: Default::default(),
         permanent_fds: Default::default(),
+        command_redirections: Default::default(),
         fd_revision: 0,
         styles: Default::default(),
         keymaps: zle::Keymaps::default(),
@@ -1458,6 +1462,8 @@ impl<'a> Shell<'a> {
         if !self.math_functions.is_empty() {
             self.math_fds = io.fds.clone();
         }
+        // Restore the caller's set after nested commands replace it.
+        let outer_redirections = std::mem::take(&mut self.command_redirections);
         let result = (|| {
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
@@ -1521,6 +1527,7 @@ impl<'a> Shell<'a> {
                 .or_else(|| io.fds.get(&2).cloned().flatten());
             if !defining {
                 io.apply(self, &cmd.redirections)?;
+                self.command_redirections.clone_from(&io.changed);
             }
             if pipe_err {
                 io.pipe_stderr()?;
@@ -1569,6 +1576,7 @@ impl<'a> Shell<'a> {
                 }
             }
         })();
+        self.command_redirections = outer_redirections;
         self.owns_process = owner;
         self.math_fds = math_fds;
         let temporary_path = temporary_hash.is_some() && temporary.contains_key("PATH");
@@ -2265,9 +2273,7 @@ impl<'a> Shell<'a> {
                 } else {
                     output::output(true, args)?
                 };
-                if let Ok(mut out) = platform::file(fds, 1) {
-                    out.write_all(&bytes)?;
-                }
+                redirect::write_fd(self, fds, 1, &bytes)?;
                 Ok(0)
             }
             b"exit" | b"return" => {

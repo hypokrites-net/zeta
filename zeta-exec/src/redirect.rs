@@ -426,6 +426,32 @@ impl Redirections {
     }
 }
 
+/// Write `bytes` to `fd`.
+///
+/// A closed descriptor that this simple command did not itself redirect is the
+/// A04 case: zsh warns `write error: bad file descriptor` and keeps the
+/// command status. Closing the descriptor on the command (`print x >&-`)
+/// discards the write with no diagnostic.
+pub(crate) fn write_fd(
+    shell: &mut Shell<'_>,
+    fds: &Descriptors,
+    fd: i32,
+    bytes: &[u8],
+) -> Result<()> {
+    if let Ok(mut out) = platform::file(fds, fd) {
+        out.write_all(bytes)?;
+        return Ok(());
+    }
+    if !bytes.is_empty() && !shell.command_redirections.contains(&fd) {
+        shell.report_at(
+            Fault::error("write error: bad file descriptor"),
+            fds,
+            shell.line,
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,6 +491,47 @@ mod tests {
         let mut received = Vec::new();
         healthy.read_to_end(&mut received).unwrap();
         assert_eq!(received, payload);
+    }
+
+    fn run_with_pipes(source: &str) -> (i32, String, String) {
+        let script = zeta_parse::parse(source).unwrap();
+        let (stdin_read, stdin_write) = platform::pipe().unwrap();
+        drop(stdin_write);
+        let (mut stdout_read, stdout_write) = platform::pipe().unwrap();
+        let (mut stderr_read, stderr_write) = platform::pipe().unwrap();
+        let mut fds = Descriptors::new();
+        fds.insert(0, Some(Arc::new(stdin_read)));
+        fds.insert(1, Some(Arc::new(stdout_write)));
+        fds.insert(2, Some(Arc::new(stderr_write)));
+        let mut state = crate::new_runtime("zsh", std::env::temp_dir(), &[]);
+        let status = crate::run(&script, source, "zsh", &mut state, fds);
+        let mut out = Vec::new();
+        let mut err = String::new();
+        stdout_read.read_to_end(&mut out).unwrap();
+        stderr_read.read_to_string(&mut err).unwrap();
+        (status.last, String::from_utf8(out).unwrap(), err)
+    }
+
+    #[test]
+    fn closed_stdout_reports_on_memory_descriptors() {
+        let (status, out, err) = run_with_pipes("(exec >&-\nprint message\necho also)");
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "");
+        assert_eq!(
+            err,
+            "zsh:2: write error: bad file descriptor\nzsh:3: write error: bad file descriptor\n"
+        );
+        let (status, out, err) = run_with_pipes("{\nprint grouped\necho grouped\n} >&-");
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out, "");
+        assert_eq!(
+            err,
+            "zsh:2: write error: bad file descriptor\nzsh:3: write error: bad file descriptor\n"
+        );
+        let (status, out, err) = run_with_pipes(
+            "print local >&-\necho local >&-\nexec >&-\nprint hidden >&-\necho hidden >&-\ntrue",
+        );
+        assert_eq!((status, out, err), (0, String::new(), String::new()));
     }
 
     #[test]
