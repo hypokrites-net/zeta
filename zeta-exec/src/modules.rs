@@ -45,6 +45,8 @@ const CATALOG: &[(&str, &str)] = &[
     ("zsh/nearcolor", ""),
     ("zsh/hlgroup", "p:.zle.hlgroups p:.zle.esc p:.zle.sgr"),
     ("zsh/deltochar", ""),
+    ("zsh/attr", "b:zgetattr b:zsetattr b:zdelattr b:zlistattr"),
+    ("zsh/clone", "b:clone"),
 ];
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
     CATALOG

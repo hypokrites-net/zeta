@@ -10,6 +10,7 @@ macro_rules! key_span {
 }
 mod alias_scan;
 mod arithmetic;
+mod attr;
 mod builtins;
 mod cache;
 pub use cache::clear_cache;

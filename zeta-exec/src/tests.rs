@@ -4808,3 +4808,193 @@ fn cap_drop_is_local_to_the_calling_thread() {
     .unwrap();
     assert_eq!(platform::cap::get().unwrap(), before);
 }
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    text.split_once(start)
+        .and_then(|(_, rest)| rest.split_once(end))
+        .map(|(body, _)| body.trim())
+        .unwrap_or("")
+}
+
+fn names(section: &str) -> std::collections::BTreeSet<&str> {
+    section.lines().filter(|line| !line.is_empty()).collect()
+}
+
+#[test]
+fn attr_round_trip_uses_the_user_namespace_on_tempdir_files() {
+    let dir = tempdir().unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/attr
+        zmodload -e zsh/attr && zmodload -Fe zsh/attr +b:zgetattr +b:zsetattr +b:zdelattr +b:zlistattr && print loaded
+        print -r -- payload > seed
+        zsetattr seed zeta hello
+        print -n get:
+        zgetattr seed zeta
+        zgetattr seed zeta got
+        print -r -- "param:<$got>"
+        zsetattr seed zeta $'a\nb'
+        print -n multi:
+        zgetattr seed zeta
+        zsetattr seed user.zeta qualified
+        print -n qualified:
+        zgetattr seed zeta
+        zsetattr -h seed mark hval
+        print -n h:
+        zgetattr -h seed mark
+        print LIST
+        zlistattr seed
+        print ENDLIST
+        zlistattr seed listed
+        print PARAM
+        print -l -- $listed
+        print ENDPARAM
+        zdelattr -h seed mark
+        print AFTER
+        zlistattr seed
+        print ENDAFTER
+        zdelattr seed zeta
+        zgetattr seed zeta || print missing-zeta
+        zgetattr seed mark || print missing-mark"#,
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{out}\n{err}");
+    assert!(out.contains("loaded\n"), "{out}");
+    assert!(out.contains("get:hello\n"), "{out}");
+    assert!(out.contains("param:<hello>\n"), "{out}");
+    assert!(out.contains("multi:a\nb\n"), "{out}");
+    assert!(out.contains("qualified:qualified\n"), "{out}");
+    assert!(out.contains("h:hval\n"), "{out}");
+    assert!(out.contains("missing-zeta\n"), "{out}");
+    assert!(out.contains("missing-mark\n"), "{out}");
+    let listed = names(between(&out, "LIST\n", "\nENDLIST"));
+    let stored = names(between(&out, "PARAM\n", "\nENDPARAM"));
+    assert!(listed.contains("zeta"), "{out}");
+    assert!(listed.contains("mark"), "{out}");
+    assert!(
+        listed.iter().all(|name| !name.starts_with("user.")),
+        "{out}"
+    );
+    assert_eq!(listed, stored, "{out}");
+    let after = names(between(&out, "AFTER\n", "\nENDAFTER"));
+    assert!(after.contains("zeta"), "{out}");
+    assert!(!after.contains("mark"), "{out}");
+    assert!(err.contains("no such attribute"), "{err}");
+    assert_eq!(fs::read(dir.path().join("seed")).unwrap(), b"payload\n");
+    let mut entries: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["seed"]);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::symlink_file;
+        // Creating a symlink needs the privilege or Developer Mode. A missing
+        // privilege is a host limit; any other failure is a test bug.
+        match symlink_file("seed", dir.path().join("link")) {
+            Ok(()) => {
+                let (status, out, err) = eval_at(
+                    r#"zmodload zsh/attr
+                    zsetattr link zeta on-target
+                    zsetattr -h link zeta on-link
+                    print -n follow:
+                    zgetattr link zeta
+                    print -n link:
+                    zgetattr -h link zeta
+                    print -n target:
+                    zgetattr seed zeta"#,
+                    dir.path(),
+                );
+                assert_eq!(status.last, 0, "{out}\n{err}");
+                assert!(out.contains("follow:on-target\n"), "{out}\n{err}");
+                assert!(out.contains("link:on-link\n"), "{out}\n{err}");
+                assert!(out.contains("target:on-target\n"), "{out}\n{err}");
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(1314),
+                    "symlink creation failed: {err}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn attr_h_reads_the_symlink_and_follow_reads_the_target() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("target"), b"t\n").unwrap();
+    std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/attr
+        zsetattr link zeta on-target
+        zsetattr -h link zeta on-link
+        print -n follow:
+        zgetattr link zeta
+        print -n link:
+        zgetattr -h link zeta
+        print -n target:
+        zgetattr target zeta"#,
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{out}\n{err}");
+    assert!(out.contains("follow:on-target\n"), "{out}\n{err}");
+    assert!(out.contains("link:on-link\n"), "{out}\n{err}");
+    assert!(out.contains("target:on-target\n"), "{out}\n{err}");
+}
+
+#[test]
+fn attr_rejects_bad_arguments_without_changing_the_file() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("seed"), b"payload\n").unwrap();
+    for (script, needle) in [
+        ("zgetattr", "usage: zgetattr"),
+        ("zsetattr seed only", "usage: zsetattr"),
+        ("zgetattr seed zeta got extra", "usage: zgetattr"),
+        ("zdelattr", "usage: zdelattr"),
+        ("zlistattr seed extra extra", "usage: zlistattr"),
+        ("zsetattr -q seed zeta nope", "bad option"),
+        ("zgetattr missing-file zeta", "no such file"),
+        ("zgetattr seed ''", "invalid attribute name"),
+    ] {
+        let (status, out, err) = eval_at(script, dir.path());
+        assert_ne!(status.last, 0, "{script}: {out} {err}");
+        assert!(out.is_empty(), "{script}: {out}");
+        assert!(err.contains(needle), "{script}: {err}");
+    }
+    assert_eq!(fs::read(dir.path().join("seed")).unwrap(), b"payload\n");
+    let (status, _, err) = eval_at("zmodload zsh/attr; zgetattr seed zeta", dir.path());
+    assert_ne!(status.last, 0);
+    assert!(err.contains("no such attribute"), "{err}");
+}
+
+#[test]
+fn clone_reports_argument_errors_without_starting_a_process() {
+    let dir = tempdir().unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/clone
+        zmodload -e zsh/clone && zmodload -Fe zsh/clone +b:clone && print loaded
+        clone
+        print -r -- "status:$?"
+        clone one two
+        print -r -- "two:$?"
+        "#,
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{out}\n{err}");
+    assert_eq!(out, "loaded\nstatus:1\ntwo:1\n");
+    assert!(err.contains("usage: clone"), "{err}");
+    assert_eq!(err.matches("usage: clone").count(), 2, "{err}");
+
+    let (status, out, err) = eval_at("clone /no/such/zeta-clone-tty", dir.path());
+    assert_ne!(status.last, 0, "{out} {err}");
+    assert!(out.is_empty(), "{out}");
+    if cfg!(target_os = "linux") {
+        assert!(err.contains("no such file"), "{err}");
+    } else {
+        assert!(err.contains("not supported"), "{err}");
+    }
+}

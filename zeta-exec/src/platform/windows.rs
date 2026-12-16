@@ -15,18 +15,26 @@ pub(crate) use permissions::{
 #[cfg(test)]
 pub(crate) use permissions::{fixture_directory, fixture_directory_acl};
 use std::{
+    io::{Read, Write},
     mem::{size_of, size_of_val},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
         io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
     },
     ptr,
 };
 use windows_sys::Win32::{
     Foundation::{
-        DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,
+        ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     },
-    Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType},
+    Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_CHAR,
+        FILE_TYPE_PIPE, FileDispositionInfo, FileStreamInfo, GetFileInformationByHandleEx,
+        GetFileType, SetFileInformationByHandle,
+    },
     System::{
         Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
@@ -1184,4 +1192,227 @@ fn only_fixed_ntfs_and_refs_volumes_support_cached_misses() {
             expected
         );
     }
+}
+
+const XATTR_MAX: usize = 1024 * 1024;
+
+fn stream_flags(follow: bool) -> u32 {
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    flags
+}
+
+fn stream_path(path: &Path, name: &str) -> PathBuf {
+    let mut full = path.as_os_str().to_os_string();
+    full.push(":");
+    full.push(name);
+    PathBuf::from(full)
+}
+
+fn valid_stream_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.len() > 255
+        || name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '\0'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid attribute name",
+        ));
+    }
+    Ok(())
+}
+
+fn missing_attribute(path: &Path, follow: bool, err: io::Error) -> io::Error {
+    if err.kind() != io::ErrorKind::NotFound {
+        return err;
+    }
+    let exists = if follow {
+        path.metadata().is_ok()
+    } else {
+        path.symlink_metadata().is_ok()
+    };
+    if exists {
+        io::Error::new(io::ErrorKind::NotFound, "no such attribute")
+    } else {
+        err
+    }
+}
+
+fn open_stream(path: &Path, name: &str, write: bool, follow: bool) -> io::Result<File> {
+    valid_stream_name(name)?;
+    let mut opts = File::options();
+    if write {
+        opts.write(true).create(true).truncate(true);
+    } else {
+        opts.read(true);
+    }
+    opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(stream_flags(follow))
+        .open(stream_path(path, name))
+        .map_err(|err| missing_attribute(path, follow, err))
+}
+
+fn read_limited(mut file: &File) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        if buf.len().saturating_add(n) > XATTR_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attribute value too large",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn stream_label(raw: &str) -> Option<String> {
+    let (name, kind) = raw.strip_prefix(':')?.rsplit_once(':')?;
+    if name.is_empty() || !kind.eq_ignore_ascii_case("$DATA") {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn parse_streams(buf: &[u8]) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut offset = 0usize;
+    for _ in 0..4096 {
+        if offset.saturating_add(24) > buf.len() {
+            break;
+        }
+        let next = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        let name_len = u32::from_le_bytes(buf[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        if !name_len.is_multiple_of(2) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad stream name",
+            ));
+        }
+        let name_at = offset + 24;
+        let name_end = name_at
+            .checked_add(name_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad stream name"))?;
+        if name_end > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad stream name",
+            ));
+        }
+        let mut wide = Vec::with_capacity(name_len / 2);
+        for pair in buf[name_at..name_end].as_chunks::<2>().0 {
+            wide.push(u16::from_le_bytes(*pair));
+        }
+        if wide.last() == Some(&0) {
+            wide.pop();
+        }
+        if let Some(name) = stream_label(&String::from_utf16_lossy(&wide)) {
+            names.push(name);
+        }
+        if next == 0 {
+            break;
+        }
+        if next < 24 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad stream list",
+            ));
+        }
+        offset = offset
+            .checked_add(next)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad stream list"))?;
+    }
+    Ok(names)
+}
+
+fn list_streams(file: &File) -> io::Result<Vec<String>> {
+    let mut words = 64usize;
+    loop {
+        let byte_len = words.saturating_mul(size_of::<u64>());
+        if byte_len > XATTR_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attribute list too large",
+            ));
+        }
+        let mut buf = vec![0u64; words];
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileStreamInfo,
+                buf.as_mut_ptr().cast(),
+                byte_len as u32,
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            let code = err.raw_os_error();
+            if code == Some(ERROR_MORE_DATA as i32)
+                || code == Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            {
+                words = words.saturating_mul(2);
+                continue;
+            }
+            if code == Some(ERROR_HANDLE_EOF as i32) {
+                return Ok(Vec::new());
+            }
+            return Err(err);
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), byte_len) };
+        return parse_streams(bytes);
+    }
+}
+
+pub(crate) fn xattr_get(path: &Path, name: &str, follow: bool) -> io::Result<Vec<u8>> {
+    read_limited(&open_stream(path, name, false, follow)?)
+}
+
+pub(crate) fn xattr_set(path: &Path, name: &str, value: &[u8], follow: bool) -> io::Result<()> {
+    if value.len() > XATTR_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "attribute value too large",
+        ));
+    }
+    open_stream(path, name, true, follow)?.write_all(value)
+}
+
+pub(crate) fn xattr_remove(path: &Path, name: &str, follow: bool) -> io::Result<()> {
+    valid_stream_name(name)?;
+    let file = File::options()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(stream_flags(follow))
+        .open(stream_path(path, name))
+        .map_err(|err| missing_attribute(path, follow, err))?;
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            ptr::from_ref(&info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(file);
+    Ok(())
+}
+
+pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(stream_flags(follow))
+        .open(path)?;
+    list_streams(&file)
 }

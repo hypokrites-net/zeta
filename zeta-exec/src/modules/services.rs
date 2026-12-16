@@ -804,6 +804,16 @@ impl Shell<'_> {
                 )?;
                 Ok(0)
             }
+            "zgetattr" | "zsetattr" | "zdelattr" | "zlistattr" => {
+                let cmd = match name {
+                    "zgetattr" => "zgetattr",
+                    "zsetattr" => "zsetattr",
+                    "zdelattr" => "zdelattr",
+                    _ => "zlistattr",
+                };
+                self.attr_builtin(cmd, args, fds)
+            }
+            "clone" => self.clone_builtin(args, fds),
             "echoti" => {
                 let [cap] = args else {
                     return Err(Fault::error("capability name required"));

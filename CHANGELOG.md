@@ -2,6 +2,9 @@
 
 - Windows `umask` controls shell-created files. `limit`, `ulimit` and `unlimit` use job objects for child CPU time, process count and committed memory. Both platforms accept symbolic masks and `umask -S`.
 - Added `zsh/cap` for Linux process and file capabilities. Windows reports `cap`, `getcap` and `setcap` as unsupported.
+- Added the `zsh/attr` module (`zgetattr`, `zsetattr`, `zdelattr`, `zlistattr`). Names without a namespace are stored in `user.`. `-h` operates on a symlink itself. Linux uses the xattr syscalls. Windows uses NTFS alternate data streams.
+
+- Added the `zsh/clone` module. On Linux `clone` opens a tty and starts an attached subshell in a new session. Windows reports that `clone` is not supported.
 
 - xtask `--suites` fails a timed-out suite and continues after 300 seconds by default. Set `ZETA_SUITE_TIMEOUT_SECS` to a positive whole number of seconds. Native and zeta share the limit.
 

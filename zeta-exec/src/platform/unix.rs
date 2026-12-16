@@ -1284,3 +1284,307 @@ fn local_index_watches_rename_and_chmod_but_excludes_wsl_drives() {
     std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(mode.changed());
 }
+
+const XATTR_MAX: usize = 1024 * 1024;
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported_xattr() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "extended attributes are not supported on this system",
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn xattr_get(_path: &Path, _name: &str, _follow: bool) -> io::Result<Vec<u8>> {
+    Err(unsupported_xattr())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn xattr_set(_path: &Path, _name: &str, _value: &[u8], _follow: bool) -> io::Result<()> {
+    Err(unsupported_xattr())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn xattr_remove(_path: &Path, _name: &str, _follow: bool) -> io::Result<()> {
+    Err(unsupported_xattr())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn xattr_list(_path: &Path, _follow: bool) -> io::Result<Vec<String>> {
+    Err(unsupported_xattr())
+}
+
+#[cfg(target_os = "linux")]
+fn no_attribute(err: io::Error) -> io::Error {
+    if err.raw_os_error() == Some(libc::ENODATA) {
+        io::Error::new(io::ErrorKind::NotFound, "no such attribute")
+    } else {
+        err
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn xattr_pair(path: &Path, name: &str) -> io::Result<(CString, CString)> {
+    if name.is_empty() || name.len() > 255 || name.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid attribute name",
+        ));
+    }
+    let name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid attribute name"))?;
+    Ok((cstr(path.as_os_str())?, name))
+}
+
+/// Query with an empty buffer, then read into a buffer of the reported size.
+#[cfg(target_os = "linux")]
+fn read_xattr(call: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    for _ in 0..8 {
+        let rc = call(
+            if buf.is_empty() {
+                ptr::null_mut()
+            } else {
+                buf.as_mut_ptr().cast()
+            },
+            buf.len(),
+        );
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ERANGE) {
+                buf.clear();
+                continue;
+            }
+            return Err(no_attribute(err));
+        }
+        let n = rc as usize;
+        if n > XATTR_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "attribute value too large",
+            ));
+        }
+        if buf.len() == n {
+            return Ok(buf);
+        }
+        buf.resize(n, 0);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "attribute size changed",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn xattr_get(path: &Path, name: &str, follow: bool) -> io::Result<Vec<u8>> {
+    let (path, name) = xattr_pair(path, name)?;
+    read_xattr(|ptr, len| unsafe {
+        if follow {
+            libc::getxattr(path.as_ptr(), name.as_ptr(), ptr, len)
+        } else {
+            libc::lgetxattr(path.as_ptr(), name.as_ptr(), ptr, len)
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn xattr_set(path: &Path, name: &str, value: &[u8], follow: bool) -> io::Result<()> {
+    if value.len() > XATTR_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "attribute value too large",
+        ));
+    }
+    let (path, name) = xattr_pair(path, name)?;
+    let ptr = if value.is_empty() {
+        ptr::null()
+    } else {
+        value.as_ptr().cast::<libc::c_void>()
+    };
+    let rc = unsafe {
+        if follow {
+            libc::setxattr(path.as_ptr(), name.as_ptr(), ptr, value.len(), 0)
+        } else {
+            libc::lsetxattr(path.as_ptr(), name.as_ptr(), ptr, value.len(), 0)
+        }
+    };
+    if rc < 0 {
+        Err(no_attribute(io::Error::last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn xattr_remove(path: &Path, name: &str, follow: bool) -> io::Result<()> {
+    let (path, name) = xattr_pair(path, name)?;
+    let rc = unsafe {
+        if follow {
+            libc::removexattr(path.as_ptr(), name.as_ptr())
+        } else {
+            libc::lremovexattr(path.as_ptr(), name.as_ptr())
+        }
+    };
+    if rc < 0 {
+        Err(no_attribute(io::Error::last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
+    let path = cstr(path.as_os_str())?;
+    let bytes = read_xattr(|ptr, len| unsafe {
+        if follow {
+            libc::listxattr(path.as_ptr(), ptr.cast::<libc::c_char>(), len)
+        } else {
+            libc::llistxattr(path.as_ptr(), ptr.cast::<libc::c_char>(), len)
+        }
+    })?;
+    Ok(bytes
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
+}
+
+/// Open `tty` without taking this process's controlling terminal, then start
+/// the current executable as an interactive subshell in a new session whose
+/// controlling terminal is that device. The parent does not wait.
+#[cfg(target_os = "linux")]
+pub(crate) fn clone_tty(tty: &Path, cwd: &Path) -> io::Result<()> {
+    let tty_c = cstr(tty.as_os_str())?;
+    let fd = unsafe {
+        libc::open(
+            tty_c.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::close(fd) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let exe = std::env::current_exe()?;
+    let exe_c = cstr(exe.as_os_str())?;
+    let arg0 = cstr(exe.file_name().unwrap_or(OsStr::new("zeta")))?;
+    let arg1 = cstr(OsStr::new("-i"))?;
+    let argv = [arg0, arg1];
+    let cwd_c = cstr(cwd.as_os_str())?;
+    let env = std::env::vars_os()
+        .map(|(key, value)| clone_env(&key, &value))
+        .collect::<io::Result<Vec<_>>>()?;
+    let argvp = clone_pointers(&argv);
+    let envp = clone_pointers(&env);
+    let mut pid = 0;
+    unsafe {
+        let mut raw = MaybeUninit::uninit();
+        check(libc::posix_spawn_file_actions_init(raw.as_mut_ptr()))?;
+        let mut actions = Actions(raw.assume_init());
+        check(libc::posix_spawn_file_actions_addchdir_np(
+            &mut actions.0,
+            cwd_c.as_ptr(),
+        ))?;
+        // No O_NOCTTY: this process is the session leader, so the open attaches
+        // the tty as its controlling terminal.
+        check(libc::posix_spawn_file_actions_addopen(
+            &mut actions.0,
+            0,
+            tty_c.as_ptr(),
+            libc::O_RDWR,
+            0,
+        ))?;
+        for fd in [1, 2] {
+            check(libc::posix_spawn_file_actions_adddup2(
+                &mut actions.0,
+                0,
+                fd,
+            ))?;
+        }
+        let mut raw = MaybeUninit::uninit();
+        check(libc::posix_spawnattr_init(raw.as_mut_ptr()))?;
+        let mut attrs = Attributes(raw.assume_init());
+        let mut signals = MaybeUninit::uninit();
+        libc::sigemptyset(signals.as_mut_ptr());
+        let mut signals = signals.assume_init();
+        for sig in [
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGTSTP,
+            libc::SIGTTIN,
+            libc::SIGTTOU,
+            libc::SIGPIPE,
+        ] {
+            libc::sigaddset(&mut signals, sig);
+        }
+        check(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &signals))?;
+        check(libc::posix_spawnattr_setflags(
+            &mut attrs.0,
+            (i32::from(libc::POSIX_SPAWN_SETSID) | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short,
+        ))?;
+        check(libc::posix_spawn(
+            &mut pid,
+            exe_c.as_ptr(),
+            &actions.0,
+            &attrs.0,
+            argvp.as_ptr(),
+            envp.as_ptr(),
+        ))?;
+    }
+    match std::thread::Builder::new()
+        .name("zeta-clone".into())
+        .spawn(move || reap_clone(pid))
+    {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reap_clone(pid);
+            Err(io::Error::other(err))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clone_env(key: &OsStr, value: &OsStr) -> io::Result<CString> {
+    let key = key.as_bytes();
+    let value = value.as_bytes();
+    if key.is_empty() || key.contains(&0) || value.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid environment entry",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(key.len() + value.len() + 1);
+    bytes.extend_from_slice(key);
+    bytes.push(b'=');
+    bytes.extend_from_slice(value);
+    CString::new(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid environment entry"))
+}
+
+#[cfg(target_os = "linux")]
+fn clone_pointers(strings: &[CString]) -> Vec<*mut libc::c_char> {
+    strings
+        .iter()
+        .map(|s| s.as_ptr().cast_mut())
+        .chain(std::iter::once(ptr::null_mut()))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn reap_clone(pid: libc::pid_t) {
+    let mut status = 0;
+    loop {
+        if unsafe { libc::waitpid(pid, &mut status, 0) } >= 0 {
+            break;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+}

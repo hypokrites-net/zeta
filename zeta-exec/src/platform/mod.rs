@@ -30,10 +30,11 @@ use windows as os;
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};
 pub(crate) use os::{cpu_times, resource_counters};
+pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set};
 #[cfg(all(unix, test))]
 pub(crate) use unix::SIMULATE_FORK;
 #[cfg(target_os = "linux")]
-pub(crate) use unix::{get_limit, set_limit};
+pub(crate) use unix::{clone_tty, get_limit, set_limit};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
