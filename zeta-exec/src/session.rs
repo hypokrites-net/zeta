@@ -22,6 +22,13 @@ static EMPTY: Script<'static> = Script {
 
 impl Shell<'_> {
     pub(super) fn run_hook(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) {
+        // sched and watch run from this hook, ahead of the user's precmd functions.
+        if name == "precmd" {
+            self.before_prompt(fds);
+            if self.jump.is_some() {
+                return;
+            }
+        }
         let status = self.last;
         let pipeline = self.pipeline.clone();
         let mut hooks = vec![name.as_bytes().to_vec()];

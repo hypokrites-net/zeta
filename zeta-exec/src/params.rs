@@ -568,6 +568,11 @@ impl Shell<'_> {
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Data> {
+        // Reading the watch defaults autoloads zsh/watch and installs the real parameters.
+        if matches!(name, "LOGCHECK" | "WATCHFMT") && !self.variables.contains_key(name) {
+            self.modules.resolve('p', name);
+            self.install_watch_defaults();
+        }
         if !prompt_names(name).is_empty() {
             let p = self.current(name);
             return (!p.unset).then(|| p.expanded_value());
@@ -814,6 +819,7 @@ impl Shell<'_> {
         {
             Data::retain_unique(vals);
         }
+        self.normalize_watch_assignment(name, &mut param);
         if let Some((peer, sep)) = &param.tied_to {
             // The tie belongs to one scope. A local with the peer's name can
             // hide its binding without breaking the tie in the outer scope.

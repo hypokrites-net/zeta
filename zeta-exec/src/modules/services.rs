@@ -480,6 +480,10 @@ impl Shell<'_> {
                     .filter_map(|k| self.hlgroup_esc(k).map(|v| (k.clone(), v)))
                     .collect(),
             ),
+            "LOGCHECK" if self.modules.loaded.contains_key("zsh/watch") => scalar(60),
+            "WATCHFMT" if self.modules.loaded.contains_key("zsh/watch") => {
+                scalar("%n has %a %l from %m")
+            }
             _ => return None,
         })
     }
@@ -828,6 +832,9 @@ impl Shell<'_> {
             _ if features("zsh/files").unwrap().any(|f| &f[2..] == name) => {
                 self.files_builtin(name, args, fds)
             }
+            "log" => self.log_builtin(args, fds),
+            "sched" => self.sched_builtin(args, fds),
+            "zprof" => self.zprof_builtin(args, fds),
             _ => Err(Fault::error(format!("{name}: unsupported operation"))),
         }
     }

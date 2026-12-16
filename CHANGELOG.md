@@ -2,6 +2,7 @@
 
 - Added the `zsh/files` module with `chgrp`, `chmod`, `chown`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `sync` and their `zf_` variants.
 - Windows uses owner ACLs for modes and flushes open disk files for `sync`. Ownership changes report unsupported.
+- Added `zsh/watch` (`log`, `watch`/`WATCH`, `WATCHFMT`, `LOGCHECK`), `zsh/sched` (`sched`) and `zsh/zprof` (`zprof`, `zprof -c`). Linux login records come from utmp. Windows `log` reports that login records are not supported. Scheduled commands run before the prompt. `zprof` reports per-function call counts and self and total time.
 
 - Windows `umask` controls shell-created files. `limit`, `ulimit` and `unlimit` use job objects for child CPU time, process count and committed memory. Both platforms accept symbolic masks and `umask -S`.
 - Added `zsh/cap` for Linux process and file capabilities. Windows reports `cap`, `getcap` and `setcap` as unsupported.

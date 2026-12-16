@@ -606,6 +606,7 @@ impl Shell<'_> {
             self.install_emulation(&sticky);
             self.sticky = Some(sticky.clone());
         }
+        let started = self.profile_enter();
         let result = self.load_function(handler).and_then(|loaded| {
             let (no_alias, location) = match &loaded.kind {
                 FunctionKind::Defined(d) => (d.no_alias, d.location.clone()),
@@ -623,6 +624,9 @@ impl Shell<'_> {
             self.no_alias = previous;
             result
         });
+        if let Some(start) = started {
+            self.profile_leave(name, start);
+        }
         if let Some((options, mode, sticky)) = saved_mode {
             self.options = options;
             self.emulation = mode;

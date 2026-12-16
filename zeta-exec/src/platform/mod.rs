@@ -26,6 +26,7 @@ use unix as os;
 mod windows;
 #[cfg(windows)]
 use windows as os;
+mod logins;
 
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};
@@ -48,6 +49,9 @@ pub(crate) enum ReadEvent {
     #[cfg(unix)]
     Error,
 }
+#[cfg(test)]
+pub(crate) use logins::FixtureLogins;
+pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
 pub(crate) use os::{check_access, file_access, id_name, identity, identity_name};
 #[cfg(unix)]
 pub(crate) use unix::{

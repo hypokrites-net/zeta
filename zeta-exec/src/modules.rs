@@ -53,6 +53,9 @@ const CATALOG: &[(&str, &str)] = &[
         "zsh/files",
         "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync",
     ),
+    ("zsh/watch", "b:log p:watch p:WATCH p:WATCHFMT p:LOGCHECK"),
+    ("zsh/sched", "b:sched"),
+    ("zsh/zprof", "b:zprof"),
 ];
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
     CATALOG
@@ -295,7 +298,9 @@ impl Shell<'_> {
                     }
                 }
             } else {
-                self.modules.load(module, false);
+                if self.modules.load(module, false) {
+                    self.note_module_loaded(module);
+                }
                 let mut status = 0;
                 for w in wanted {
                     let f = w.trim_start_matches(['+', '-']);
@@ -347,12 +352,12 @@ impl Shell<'_> {
                 {
                     return Err(Fault::error(format!("module in use: {module}")));
                 }
-                if Arc::make_mut(&mut self.state.modules.loaded)
-                    .remove(module)
-                    .is_none()
-                    && !opt('i')
-                {
+                let removed = Arc::make_mut(&mut self.state.modules.loaded).remove(module);
+                if removed.is_none() && !opt('i') {
                     return Err(Fault::error(format!("no such module: {module}")));
+                }
+                if removed.is_some() {
+                    self.note_module_unloaded(module);
                 }
                 // An occupied parameter name prevents installation of its autoload stub.
                 // Keep the registration so a later unload can try again.
@@ -377,13 +382,32 @@ impl Shell<'_> {
                 if module == "zsh/hlgroup" {
                     self.hlgroups.clear();
                 }
-            } else if !self.modules.load(module, true) {
-                if !opt('s') {
-                    return Err(Fault::error(format!("failed to load module: {module}")));
-                }
+            } else if self.modules.load(module, true) {
+                self.note_module_loaded(module);
+            } else if !opt('s') {
+                return Err(Fault::error(format!("failed to load module: {module}")));
+            } else {
                 status = 1;
             }
         }
         Ok(status)
+    }
+
+    fn note_module_loaded(&mut self, module: &str) {
+        if module == "zsh/watch" {
+            self.install_watch_defaults();
+        }
+    }
+
+    fn note_module_unloaded(&mut self, module: &str) {
+        match module {
+            "zsh/watch" => self.clear_watch_state(),
+            "zsh/sched" => self.sched_events.clear(),
+            "zsh/zprof" => {
+                self.profile.clear();
+                self.profile_stack.clear();
+            }
+            _ => {}
+        }
     }
 }

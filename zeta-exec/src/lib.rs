@@ -13,6 +13,10 @@ mod arithmetic;
 mod attr;
 mod builtins;
 mod cache;
+mod clock;
+mod sched;
+mod watch;
+mod zprof;
 pub use cache::clear_cache;
 mod commands;
 mod expansion;
@@ -341,6 +345,14 @@ struct Runtime {
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
+    clock: Arc<dyn clock::Clock>,
+    login_source: Option<Arc<dyn platform::LoginSource>>,
+    sched_events: Vec<sched::Event>,
+    watch_seen: Vec<platform::LoginRecord>,
+    watch_checked: Option<i64>,
+    profile: BTreeMap<Vec<u8>, zprof::Entry>,
+    profile_stack: Vec<u128>,
+    in_before_prompt: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -837,6 +849,14 @@ fn runtime_from_environment(
         eval_context: vec!["toplevel".into()],
         loops: 0,
         ancestor_loops: false,
+        clock: clock::HostClock::host(),
+        login_source: None,
+        sched_events: Vec::new(),
+        watch_seen: Vec::new(),
+        watch_checked: None,
+        profile: BTreeMap::new(),
+        profile_stack: Vec::new(),
+        in_before_prompt: false,
     }
 }
 

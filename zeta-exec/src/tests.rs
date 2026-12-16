@@ -5515,3 +5515,358 @@ fn files_module_refuses_dot_and_preserves_existing_dirs() {
     assert!(p.join("private/sub").is_dir());
     assert!(p.join("-dash").is_dir());
 }
+
+fn login(user: &str, line: &str, host: &str) -> platform::LoginRecord {
+    platform::LoginRecord {
+        user: user.as_bytes().to_vec(),
+        line: line.as_bytes().to_vec(),
+        host: host.as_bytes().to_vec(),
+        time: 1_700_000_000,
+    }
+}
+
+struct Prompt {
+    _dir: tempfile::TempDir,
+    fds: Descriptors,
+    session: Interactive,
+    clock: Arc<clock::ManualClock>,
+    logins: Option<Arc<platform::FixtureLogins>>,
+}
+
+fn prompt(logins: Option<Arc<platform::FixtureLogins>>) -> Prompt {
+    let dir = tempdir().unwrap();
+    let fds: Descriptors = (0..3)
+        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .collect();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let clock = clock::ManualClock::new(1_700_000_000);
+    session.shell.install_clock(Arc::clone(&clock));
+    if let Some(logins) = &logins {
+        let logins = Arc::clone(logins);
+        let source: Arc<dyn platform::LoginSource> = logins;
+        session.shell.install_logins(source);
+    }
+    Prompt {
+        _dir: dir,
+        fds,
+        session,
+        clock,
+        logins,
+    }
+}
+
+impl Prompt {
+    fn eval(&mut self, source: &str) -> i32 {
+        self.session
+            .shell
+            .evaluate(source.as_bytes(), "zsh", &self.fds)
+            .unwrap()
+    }
+
+    fn precmd(&mut self) {
+        self.session.shell.run_hook("precmd", &[], &self.fds);
+    }
+
+    fn take(&mut self, fd: i32) -> String {
+        let mut file = platform::file(&self.fds, fd).unwrap();
+        file.rewind().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        file.set_len(0).unwrap();
+        file.rewind().unwrap();
+        text
+    }
+
+    fn take_out(&mut self) -> String {
+        self.take(1)
+    }
+
+    fn take_err(&mut self) -> String {
+        self.take(2)
+    }
+
+    fn set_logins(&self, rows: Vec<platform::LoginRecord>) {
+        self.logins.as_ref().unwrap().set(rows);
+    }
+}
+
+const ZPROF_HEAD: &str = "\
+num  calls                time                       self            name
+-----------------------------------------------------------------------------------
+";
+
+#[test]
+fn watch_parameters_default_and_tie() {
+    expect(
+        "zmodload zsh/watch; unset watch WATCH; print -r -- $LOGCHECK; print -r -- \"$WATCHFMT\"; print -r -- ${+watch} ${+LOGCHECK}; WATCH=alice:bob; print -r -- $watch; watch=(c d); print -r -- $WATCH",
+        0,
+        "60\n%n has %a %l from %m\n0 1\nalice bob\nc:d\n",
+    );
+}
+
+#[test]
+fn watch_without_the_module_does_not_tie() {
+    expect(
+        "unset watch WATCH; watch=(a b); print -r -- ${+WATCH}; print -r -- $watch",
+        0,
+        "0\na b\n",
+    );
+}
+
+#[test]
+fn log_formats_login_records_and_patterns() {
+    let mut p = prompt(Some(platform::FixtureLogins::ready(vec![
+        login("alice", "ttyS0", "desk.example"),
+        login("bob", "pts/2", "10.1.2.3"),
+        login("cara", "pts/3", ":0"),
+    ])));
+    assert_eq!(
+        p.eval("zmodload zsh/watch; WATCHFMT='%n|%a|%l|%m|%M|%%|%q'; watch=(all)"),
+        0
+    );
+    assert_eq!(p.eval("log"), 0);
+    assert_eq!(
+        p.take_err(),
+        "\
+alice|logged on|S0|desk|desk.example|%|%q
+bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
+cara|logged on|pts/3|:0|:0|%|%q
+"
+    );
+    assert_eq!(p.eval("watch=(bob); log"), 0);
+    assert_eq!(p.take_err(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
+    assert_eq!(p.eval("watch=(@10.1.2.3); log"), 0);
+    assert_eq!(p.take_err(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
+    assert_eq!(p.eval("watch=(%ttyS0); log"), 0);
+    assert_eq!(p.take_err(), "alice|logged on|S0|desk|desk.example|%|%q\n");
+    assert_eq!(p.eval("watch=('*@desk.example'); log"), 0);
+    assert_eq!(p.take_err(), "alice|logged on|S0|desk|desk.example|%|%q\n");
+    assert_eq!(p.eval("USERNAME=alice; watch=(notme); log"), 0);
+    assert_eq!(
+        p.take_err(),
+        "\
+bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
+cara|logged on|pts/3|:0|:0|%|%q
+"
+    );
+    assert_eq!(p.eval("watch=(notme all); log"), 0);
+    assert_eq!(
+        p.take_err(),
+        "\
+alice|logged on|S0|desk|desk.example|%|%q
+bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
+cara|logged on|pts/3|:0|:0|%|%q
+"
+    );
+    assert_eq!(p.eval("watch=(); log"), 0);
+    assert_eq!(p.take_err(), "");
+    assert_eq!(p.eval("log extra"), 1);
+    assert!(p.take_err().contains("too many arguments"));
+}
+
+#[test]
+fn log_reports_changes_on_the_logcheck_interval() {
+    let mut p = prompt(Some(platform::FixtureLogins::ready(vec![
+        login("ada", "tty1", "host"),
+        login("bea", "tty2", "host"),
+    ])));
+    assert_eq!(
+        p.eval("zmodload zsh/watch; WATCHFMT='%n %a'; watch=(all); LOGCHECK=10"),
+        0
+    );
+    p.precmd();
+    assert_eq!(p.take_err(), "ada logged on\nbea logged on\n");
+    p.clock.add_wall(5);
+    p.precmd();
+    assert_eq!(p.take_err(), "");
+    p.set_logins(vec![
+        login("bea", "tty2", "host"),
+        login("cy", "tty3", "host"),
+    ]);
+    p.clock.add_wall(5);
+    p.precmd();
+    assert_eq!(p.take_err(), "cy logged on\nada logged off\n");
+    assert_eq!(p.eval("LOGCHECK=0; log"), 0);
+    assert_eq!(p.take_err(), "bea logged on\ncy logged on\n");
+    p.precmd();
+    assert_eq!(p.take_err(), "");
+}
+
+#[test]
+fn log_unsupported_source_is_an_error_and_a_quiet_precmd() {
+    let mut forced = prompt(Some(platform::FixtureLogins::unsupported()));
+    assert_eq!(
+        forced.eval("zmodload zsh/watch; watch=(all); WATCHFMT='%n %a'"),
+        0
+    );
+    assert_eq!(forced.eval("log"), 1);
+    assert!(
+        forced
+            .take_err()
+            .contains("login records are not supported")
+    );
+    forced.set_logins(vec![login("ada", "tty1", "host")]);
+    forced.precmd();
+    assert_eq!(forced.take_err(), "ada logged on\n");
+
+    let mut p = prompt(Some(platform::FixtureLogins::unsupported()));
+    assert_eq!(
+        p.eval("zmodload zsh/watch; watch=(all); LOGCHECK=10; WATCHFMT='%n %a'"),
+        0
+    );
+    p.precmd();
+    assert_eq!(p.take_err(), "");
+    p.set_logins(vec![login("ada", "tty1", "host")]);
+    p.precmd();
+    assert_eq!(p.take_err(), "");
+    p.clock.add_wall(10);
+    p.precmd();
+    assert_eq!(p.take_err(), "ada logged on\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn log_on_windows_is_unsupported() {
+    let mut p = prompt(None);
+    assert_eq!(p.eval("zmodload zsh/watch; watch=(all)"), 0);
+    assert_eq!(p.eval("log"), 1);
+    assert!(p.take_err().contains("login records are not supported"));
+    p.precmd();
+    assert_eq!(p.take_err(), "");
+}
+
+#[test]
+fn sched_runs_a_relative_delay_once_before_the_prompt() {
+    let mut p = prompt(None);
+    assert_eq!(p.eval("sched +10 print -r -- due"), 0);
+    p.precmd();
+    assert_eq!(p.take_out(), "");
+    p.clock.add_wall(9);
+    p.precmd();
+    assert_eq!(p.take_out(), "");
+    p.clock.add_wall(1);
+    p.precmd();
+    assert_eq!(p.take_out(), "due\n");
+    p.precmd();
+    assert_eq!(p.take_out(), "");
+}
+
+#[test]
+fn sched_lists_relative_and_absolute_times() {
+    let mut p = prompt(None);
+    assert_eq!(p.eval("TZ=UTC; sched +1:30 echo later"), 0);
+    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700005400"), 0);
+    let later = p.take_out();
+    assert_eq!(p.eval("sched"), 0);
+    assert_eq!(p.take_out(), format!("1 {} echo later\n", later.trim_end()));
+    assert_eq!(
+        p.eval("sched -1; sched 21:00:00 echo early; sched 23:00:00 echo late"),
+        0
+    );
+    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700002800"), 0);
+    let late = p.take_out();
+    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700082000"), 0);
+    let early = p.take_out();
+    assert_eq!(p.eval("sched"), 0);
+    assert_eq!(
+        p.take_out(),
+        format!(
+            "1 {} echo late\n2 {} echo early\n",
+            late.trim_end(),
+            early.trim_end()
+        )
+    );
+}
+
+#[test]
+fn sched_removes_events_and_reports_bad_times() {
+    let mut p = prompt(None);
+    assert_eq!(
+        p.eval("sched +100 echo a; sched +300 echo b; sched -o +50 echo flagged; sched -2"),
+        0
+    );
+    assert_eq!(p.eval("sched"), 0);
+    let listed = p.take_out();
+    assert!(listed.contains("echo b"), "{listed}");
+    assert!(listed.contains("-o echo flagged"), "{listed}");
+    assert!(!listed.contains("echo a"), "{listed}");
+    assert!(listed.starts_with('1'), "{listed}");
+    assert_eq!(p.eval("sched nope echo x"), 1);
+    assert!(p.take_err().contains("invalid time"));
+    assert_eq!(p.eval("sched 24:00 echo x"), 1);
+    assert!(p.take_err().contains("invalid time"));
+    assert_eq!(p.eval("sched +10"), 1);
+    assert!(p.take_err().contains("command required"));
+    assert_eq!(p.eval("sched -9"), 1);
+    assert!(p.take_err().contains("no such event"));
+}
+
+#[test]
+fn sched_preserves_status_across_precmd() {
+    let mut p = prompt(None);
+    assert_eq!(p.eval("sched +0 print -r -- ran; false"), 1);
+    p.precmd();
+    assert_eq!(p.take_out(), "ran\n");
+    assert_eq!(p.eval("print -r -- $?"), 0);
+    assert_eq!(p.take_out(), "1\n");
+    p.precmd();
+    assert_eq!(p.take_out(), "");
+}
+
+#[test]
+fn sched_autoloads_from_the_builtin() {
+    let mut p = prompt(None);
+    assert_eq!(p.eval("sched"), 0);
+    assert_eq!(p.take_out(), "");
+    assert_eq!(p.eval("zmodload -e zsh/sched"), 0);
+    assert_eq!(p.eval("zmodload -lF zsh/sched"), 0);
+    assert_eq!(p.take_out(), "+b:sched\n");
+}
+
+#[test]
+fn zprof_counts_calls_and_clears() {
+    let mut p = prompt(None);
+    assert_eq!(
+        p.eval("zmodload zsh/zprof; f() { g; g }; g() { : }; f; zprof"),
+        0
+    );
+    assert_eq!(
+        p.take_out(),
+        "\
+num  calls                time                       self            name
+-----------------------------------------------------------------------------------
+ 1)      1         0.00     0.00    0.00%         0.00     0.00    0.00%  f
+ 2)      2         0.00     0.00    0.00%         0.00     0.00    0.00%  g
+"
+    );
+    assert_eq!(p.eval("zprof -c"), 0);
+    assert_eq!(p.take_out(), "");
+    assert_eq!(p.eval("zprof"), 0);
+    assert_eq!(p.take_out(), ZPROF_HEAD);
+    assert_eq!(p.eval("zprof -x"), 1);
+    assert!(p.take_err().contains("bad option"));
+}
+
+#[test]
+fn zprof_splits_self_time_from_nested_calls() {
+    let mut p = prompt(None);
+    assert_eq!(p.eval("zmodload zsh/zprof; f() { g }; g() { : }"), 0);
+    p.clock.set_step_ns(1_000_000_000);
+    assert_eq!(p.eval("f; zprof"), 0);
+    assert_eq!(
+        p.take_out(),
+        "\
+num  calls                time                       self            name
+-----------------------------------------------------------------------------------
+ 1)      1         3.00     3.00   75.00%         2.00     2.00   66.67%  f
+ 2)      1         1.00     1.00   25.00%         1.00     1.00   33.33%  g
+"
+    );
+}
+
+#[test]
+fn zprof_ignores_calls_made_before_load() {
+    let mut p = prompt(None);
+    assert_eq!(p.eval("h() { : }; h; zmodload zsh/zprof; zprof"), 0);
+    assert_eq!(p.take_out(), ZPROF_HEAD);
+}
