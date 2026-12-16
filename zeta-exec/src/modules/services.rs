@@ -825,6 +825,9 @@ impl Shell<'_> {
                 Ok(0)
             }
             "stat" | "zstat" => self.zstat(name, args, fds),
+            _ if features("zsh/files").unwrap().any(|f| &f[2..] == name) => {
+                self.files_builtin(name, args, fds)
+            }
             _ => Err(Fault::error(format!("{name}: unsupported operation"))),
         }
     }

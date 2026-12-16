@@ -5336,3 +5336,182 @@ fn zstat_reads_metadata_and_supports_output_modes_and_element_formatting() {
         fs::set_permissions(&readonly_file, perms).unwrap();
     }
 }
+
+#[test]
+fn files_module_features_and_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload -e zsh/files || print unloaded
+zmodload -F zsh/files b:zf_mkdir
+zmodload -Fe zsh/files +b:zf_mkdir -b:mkdir && print selected
+zf_mkdir -pm700 one/two || print failed
+zf_mkdir -p one/two
+zmodload -u zsh/files
+zmodload -e zsh/files || print unloaded"#,
+        dir.path(),
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "unloaded\nselected\nunloaded\n", "")
+    );
+    assert!(dir.path().join("one/two").is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            dir.path()
+                .join("one/two")
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+}
+
+#[test]
+fn files_module_links_and_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("seed"), "before").unwrap();
+    let (s, _, err) = eval_at(
+        "zmodload zsh/files; mkdir box; ln seed a; zf_ln seed b; zf_mv a b box; mv box/b moved; zf_sync",
+        p,
+    );
+    assert_eq!((s.last, err.as_str()), (0, ""));
+    fs::write(p.join("seed"), "after").unwrap();
+    for name in ["box/a", "moved"] {
+        assert_eq!(fs::read(p.join(name)).unwrap(), b"after")
+    }
+    assert!(!p.join("box/b").exists());
+    assert!(!p.join("a").exists());
+}
+
+#[test]
+fn files_module_recursive_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::create_dir_all(p.join("tree/child")).unwrap();
+    fs::write(p.join("tree/child/file"), b"x").unwrap();
+    let (s, _, err) = eval_at("zmodload zsh/files; rm -dR tree", p);
+    assert_eq!(s.last, 1, "{err}");
+    assert!(p.join("tree/child/file").exists());
+    let (s, _, err) = eval_at(
+        "zmodload zsh/files; zf_rm -Rs tree; rm -f missing; mkdir a b; rmdir a; zf_rmdir b",
+        p,
+    );
+    assert_eq!((s.last, err.as_str()), (0, ""));
+    assert_eq!(fs::read_dir(p).unwrap().count(), 0);
+}
+
+#[test]
+fn files_module_interactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    for name in ["a", "b", "c", "d"] {
+        fs::write(p.join(name), name).unwrap()
+    }
+    fs::write(p.join("answers"), "n\ny\n").unwrap();
+    let (s, _, err) = eval_at("zmodload zsh/files; rm -i a b < answers; mv -if c d", p);
+    assert_eq!(s.last, 0, "{err}");
+    assert_eq!(err.matches("remove").count(), 2);
+    assert!(p.join("a").exists());
+    assert!(!p.join("b").exists());
+    assert_eq!(fs::read(p.join("d")).unwrap(), b"c");
+}
+
+#[test]
+fn files_module_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::create_dir(p.join("box")).unwrap();
+    let file = p.join("box/item");
+    fs::write(&file, b"x").unwrap();
+    for (cmd, writable) in [("chmod -R 500 box", false), ("zf_chmod -R 700 box", true)] {
+        let (s, _, err) = eval_at(&format!("zmodload zsh/files; {cmd}"), p);
+        assert_eq!((s.last, err.as_str()), (0, ""));
+        #[cfg(windows)]
+        assert_eq!(platform::check_access(&file, true).is_ok(), writable);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                file.metadata().unwrap().permissions().mode() & 0o200 != 0,
+                writable
+            );
+        }
+    }
+    for cmd in [
+        "chmod 888 box",
+        "mkdir -m nope test",
+        "mv -s box test",
+        "sync extra",
+        "ln -R box test",
+    ] {
+        let (s, _, err) = eval_at(&format!("zmodload zsh/files; {cmd}"), p);
+        assert_eq!(s.last, 1, "{cmd}: {err}");
+    }
+    #[cfg(windows)]
+    for cmd in ["chown", "zf_chown", "chgrp", "zf_chgrp"] {
+        let (s, _, err) = eval_at(&format!("zmodload zsh/files; {cmd} -hR 0 box"), p);
+        assert_eq!(s.last, 1);
+        assert!(err.contains("not supported on this platform"), "{err}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().unwrap();
+        let (s, _, err) = eval_at(
+            &format!(
+                "zmodload zsh/files; chown -hR {}:{} box; zf_chgrp {} box/item",
+                m.uid(),
+                m.gid(),
+                m.gid()
+            ),
+            p,
+        );
+        assert_eq!((s.last, err.as_str()), (0, ""));
+    }
+}
+
+#[test]
+fn files_module_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::create_dir(p.join("real")).unwrap();
+    fs::write(p.join("real/file"), b"x").unwrap();
+    #[cfg(windows)]
+    match std::os::windows::fs::symlink_dir("real", p.join("probe")) {
+        Err(e) if e.raw_os_error() == Some(1314) => return,
+        result => result.unwrap(),
+    }
+    let (s, _, err) = eval_at("zmodload zsh/files; ln -s real link; rm -s link/file", p);
+    assert_eq!(s.last, 1, "{err}");
+    assert_eq!(
+        fs::read_link(p.join("link")).unwrap(),
+        std::path::Path::new("real")
+    );
+    let (s, _, err) = eval_at("zmodload zsh/files; rm -R link", p);
+    assert_eq!((s.last, err.as_str()), (0, ""));
+    assert!(p.join("real/file").exists());
+    assert!(!p.join("link").is_symlink());
+}
+
+#[test]
+fn files_module_refuses_dot_and_preserves_existing_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::write(p.join("keep"), b"data").unwrap();
+    let (s, _, err) = eval_at("zmodload zsh/files; rm -R ./", p);
+    assert_eq!(s.last, 1, "{err}");
+    assert!(p.join("keep").exists());
+    let (s, _, err) = eval_at(
+        "zmodload zsh/files; mkdir -m700 private; mkdir -p -m000 private; mkdir private/sub; mkdir -- -dash",
+        p,
+    );
+    assert_eq!((s.last, err.as_str()), (0, ""));
+    assert!(p.join("private/sub").is_dir());
+    assert!(p.join("-dash").is_dir());
+}

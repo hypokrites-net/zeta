@@ -1,6 +1,6 @@
 use super::*;
 mod permissions;
-pub(crate) use permissions::masked_open;
+pub(crate) use permissions::{chmod, masked_open, mkdir};
 mod limits;
 pub(crate) use limits::validate_limit;
 pub(crate) use permissions::{

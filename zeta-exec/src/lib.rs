@@ -17,6 +17,7 @@ pub use cache::clear_cache;
 mod commands;
 mod expansion;
 mod fc;
+mod files;
 mod fpath;
 mod functions;
 mod modules;

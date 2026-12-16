@@ -49,6 +49,10 @@ const CATALOG: &[(&str, &str)] = &[
     ("zsh/clone", "b:clone"),
     ("zsh/param/private", "b:private"),
     ("zsh/stat", "b:stat b:zstat"),
+    (
+        "zsh/files",
+        "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync",
+    ),
 ];
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
     CATALOG
@@ -73,7 +77,10 @@ impl Default for Modules {
     fn default() -> Self {
         let mut auto = BTreeMap::new();
         for &(module, list) in CATALOG {
-            if !matches!(module, "zsh/mathfunc" | "zsh/param/private" | "zsh/stat") {
+            if !matches!(
+                module,
+                "zsh/mathfunc" | "zsh/param/private" | "zsh/stat" | "zsh/files"
+            ) {
                 for f in list.split_ascii_whitespace() {
                     auto.insert(f.into(), module.into());
                 }

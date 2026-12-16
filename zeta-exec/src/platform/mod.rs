@@ -35,6 +35,10 @@ pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set};
 pub(crate) use unix::SIMULATE_FORK;
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{clone_tty, get_limit, set_limit};
+#[cfg(unix)]
+pub(crate) use unix::{primary_group, sync_files};
+#[cfg(windows)]
+pub(crate) use windows::{chmod, mkdir};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }

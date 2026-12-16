@@ -821,6 +821,23 @@ pub(crate) fn file_access(
     use std::os::unix::fs::MetadataExt;
     Ok((meta.uid(), meta.gid(), meta.mode()))
 }
+pub(crate) fn sync_files() {
+    // SAFETY: sync takes no arguments and retains no state from the caller.
+    unsafe { libc::sync() }
+}
+
+pub(crate) fn primary_group(uid: u32) -> Option<u32> {
+    let mut buf = vec![0; 8192];
+    let mut entry = MaybeUninit::uninit();
+    let mut p = ptr::null_mut();
+    // SAFETY: the entry and scratch space live through the lookup. Only read
+    // the initialized record on success.
+    unsafe {
+        let rc = libc::getpwuid_r(uid, entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut p);
+        (rc == 0 && !p.is_null()).then(|| entry.assume_init().pw_gid)
+    }
+}
+
 pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
     let name = CString::new(name).ok()?;
     let mut buf = vec![0; 8192];

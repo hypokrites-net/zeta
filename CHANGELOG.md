@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Added the `zsh/files` module with `chgrp`, `chmod`, `chown`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `sync` and their `zf_` variants.
+- Windows uses owner ACLs for modes and flushes open disk files for `sync`. Ownership changes report unsupported.
+
 - Windows `umask` controls shell-created files. `limit`, `ulimit` and `unlimit` use job objects for child CPU time, process count and committed memory. Both platforms accept symbolic masks and `umask -S`.
 - Added `zsh/cap` for Linux process and file capabilities. Windows reports `cap`, `getcap` and `setcap` as unsupported.
 - Added the `zsh/attr` module (`zgetattr`, `zsetattr`, `zdelattr`, `zlistattr`). Names without a namespace are stored in `user.`. `-h` operates on a symlink itself. Linux uses the xattr syscalls. Windows uses NTFS alternate data streams.

@@ -620,3 +620,52 @@ pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32) -> io::Result
     }
     Ok(unsafe { File::from_raw_handle(raw) })
 }
+
+fn mode_descriptor(mode: u32, directory: bool) -> io::Result<Descriptor> {
+    let sid = current_sid_string()?;
+    let mut rights = DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
+    if mode & 0o400 != 0 {
+        rights |= FILE_GENERIC_READ;
+    }
+    if mode & 0o200 != 0 {
+        rights |= FILE_GENERIC_WRITE;
+    }
+    if mode & 0o100 != 0 {
+        rights |= FILE_GENERIC_EXECUTE;
+    }
+    let inheritance = if directory { "OICI" } else { "" };
+    Descriptor::from_sddl(&format!("O:{sid}D:P(A;{inheritance};0x{rights:x};;;{sid})"))
+}
+
+pub(crate) fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
+    let sd = mode_descriptor(mode, true)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let name = wide(path.as_os_str())?;
+    // SAFETY: name and descriptor remain live during the call.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &sa) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub(crate) fn chmod(path: &Path, mode: u32) -> io::Result<()> {
+    let meta = path.metadata()?;
+    let sd = mode_descriptor(mode, meta.is_dir())?;
+    let name = wide(path.as_os_str())?;
+    // SAFETY: the terminated path and descriptor are owned for the call.
+    if unsafe {
+        SetFileSecurityW(
+            name.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd.0,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
