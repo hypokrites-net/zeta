@@ -398,6 +398,7 @@ pub(crate) struct Saved {
     parameter: Option<Parameter>,
     environment: Option<OsString>,
     special: Option<Special>,
+    pub(super) private: bool,
 }
 
 #[derive(Clone)]
@@ -709,6 +710,7 @@ impl Shell<'_> {
                 "argv" => Some(Special::Argv(self.positional.clone())),
                 _ => None,
             },
+            private: false,
         }
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
@@ -1268,7 +1270,11 @@ impl Shell<'_> {
                 ));
             }
         }
-        param.exported |= self.options.contains("allexport");
+        let is_private = self
+            .scopes
+            .last()
+            .is_some_and(|s| s.get(name).is_some_and(|e| e.private));
+        param.exported |= self.options.contains("allexport") && !is_private;
         if param.readonly && param.unset {
             return Err(Fault::error(format!(
                 "{name}: can't modify read-only parameter"

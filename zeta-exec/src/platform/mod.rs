@@ -44,7 +44,7 @@ pub(crate) enum ReadEvent {
     #[cfg(unix)]
     Error,
 }
-pub(crate) use os::{check_access, file_access, identity, identity_name};
+pub(crate) use os::{check_access, file_access, id_name, identity, identity_name};
 #[cfg(unix)]
 pub(crate) use unix::{
     fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,

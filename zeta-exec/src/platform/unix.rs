@@ -850,6 +850,66 @@ pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
         }
     }
 }
+pub(crate) fn id_name(id: u32, group: bool) -> Option<String> {
+    let mut buf = vec![0; 1024];
+    loop {
+        if group {
+            let mut entry = MaybeUninit::<libc::group>::uninit();
+            let mut found = ptr::null_mut();
+            // SAFETY: all pointers remain valid for getgrgid_r; gr_name points
+            // into buf on success and is copied before returning.
+            let rc = unsafe {
+                libc::getgrgid_r(
+                    id,
+                    entry.as_mut_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut found,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || found.is_null() {
+                return None;
+            }
+            let name = unsafe { (*found).gr_name };
+            return (!name.is_null()).then(|| {
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        } else {
+            let mut entry = MaybeUninit::<libc::passwd>::uninit();
+            let mut found = ptr::null_mut();
+            // SAFETY: all pointers remain valid for getpwuid_r; pw_name points
+            // into buf on success and is copied before returning.
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    id,
+                    entry.as_mut_ptr(),
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut found,
+                )
+            };
+            if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || found.is_null() {
+                return None;
+            }
+            let name = unsafe { (*found).pw_name };
+            return (!name.is_null()).then(|| {
+                unsafe { CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        }
+    }
+}
 #[cfg(target_os = "linux")]
 pub(crate) fn get_limit(id: u32) -> io::Result<[u64; 2]> {
     let mut limit = MaybeUninit::uninit();

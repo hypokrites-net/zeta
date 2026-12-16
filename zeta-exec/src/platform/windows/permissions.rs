@@ -21,6 +21,13 @@ pub(crate) fn identity_name(name: &[u8], _: bool) -> Option<u32> {
         .filter(|s| s.as_encoded_bytes().eq_ignore_ascii_case(name))
         .map(|_| 1)
 }
+pub(crate) fn id_name(id: u32, group: bool) -> Option<String> {
+    if !group && id == 1 {
+        env::var("USERNAME").ok()
+    } else {
+        None
+    }
+}
 struct Descriptor(PSECURITY_DESCRIPTOR);
 impl Drop for Descriptor {
     fn drop(&mut self) {

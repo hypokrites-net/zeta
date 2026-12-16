@@ -47,6 +47,8 @@ const CATALOG: &[(&str, &str)] = &[
     ("zsh/deltochar", ""),
     ("zsh/attr", "b:zgetattr b:zsetattr b:zdelattr b:zlistattr"),
     ("zsh/clone", "b:clone"),
+    ("zsh/param/private", "b:private"),
+    ("zsh/stat", "b:stat b:zstat"),
 ];
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
     CATALOG
@@ -71,7 +73,7 @@ impl Default for Modules {
     fn default() -> Self {
         let mut auto = BTreeMap::new();
         for &(module, list) in CATALOG {
-            if module != "zsh/mathfunc" {
+            if !matches!(module, "zsh/mathfunc" | "zsh/param/private" | "zsh/stat") {
                 for f in list.split_ascii_whitespace() {
                     auto.insert(f.into(), module.into());
                 }
@@ -325,6 +327,11 @@ impl Shell<'_> {
                 status |= i32::from(!self.modules.loaded.contains_key(module));
             } else if opt('u') {
                 if module == "zsh/main"
+                    || module == "zsh/param/private"
+                        && self
+                            .scopes
+                            .iter()
+                            .any(|scope| scope.values().any(|saved| saved.private))
                     || self
                         .modules
                         .loaded

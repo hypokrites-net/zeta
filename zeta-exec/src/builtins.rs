@@ -858,7 +858,12 @@ impl Shell<'_> {
                             declaring = fields
                                 .first()
                                 .and_then(|f| std::str::from_utf8(&f.bytes).ok())
-                                .is_some_and(|n| DECLARATIONS.contains(&n));
+                                .is_some_and(|n| {
+                                    DECLARATIONS.contains(&n)
+                                        || (n == "private"
+                                            && precommand != Some("command")
+                                            && self.modules.available('b', "private"))
+                                });
                         }
                         pending.extend(fields);
                     }
@@ -871,6 +876,37 @@ impl Shell<'_> {
                     operands.push(Operand::Assign(
                         self.assignment_value(name, value, *append, fds)?,
                     ));
+                }
+                Part::Assignment {
+                    name,
+                    value,
+                    append,
+                } if !pending.is_empty() => {
+                    // `private` is parsed as a declaration word so array initializers work
+                    // in scripts that load zsh/param/private later. When the module is not
+                    // loaded, pass any `name=value` operand through as an ordinary word.
+                    let assign = self.assignment_value(name, value, *append, fds)?;
+                    let mut bytes = assign.name.into_bytes();
+                    if assign.append {
+                        bytes.push(b'+');
+                    }
+                    bytes.push(b'=');
+                    match assign.data {
+                        Initializer::Value(v) | Initializer::Globbed(v) => {
+                            bytes.extend(v.scalar());
+                        }
+                        Initializer::Indexed(items) => {
+                            bytes.push(b'(');
+                            for (i, item) in items.into_iter().enumerate() {
+                                if i > 0 {
+                                    bytes.push(b' ');
+                                }
+                                bytes.extend(item.value);
+                            }
+                            bytes.push(b')');
+                        }
+                    }
+                    pending.push(expansion::Field::literal(bytes));
                 }
                 Part::Assignment {
                     name,
@@ -946,7 +982,13 @@ impl Shell<'_> {
                 }
             }
             self.initialize(name, data, append, fds)?;
-            if !declaring && !words.is_empty() || self.options.contains("allexport") {
+            if !declaring && !words.is_empty()
+                || self.options.contains("allexport")
+                    && !self
+                        .scopes
+                        .last()
+                        .is_some_and(|s| s.get(base).is_some_and(|e| e.private))
+            {
                 let mut p = self.current(base);
                 p.exported = true;
                 self.store_param(base, p, fds)?;
@@ -1010,7 +1052,10 @@ impl Shell<'_> {
         // assignment inherits the status of a substitution in its operands.
         self.substitution_status = None;
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
-            && DECLARATIONS.contains(&name)
+            && (DECLARATIONS.contains(&name)
+                || (name == "private"
+                    && cmd.precommand != Some("command")
+                    && self.modules.resolve('b', "private")))
         {
             return self
                 .declarations(name, cmd.declaration, fds)
@@ -1062,8 +1107,13 @@ impl Shell<'_> {
                         }
                     }
                     for f in s[1..end].chars() {
-                        if !"aAixrFgEulpfmhHUTtnLRZ-".contains(f) {
-                            return Err(Fault::error(format!("{kind}: bad option: {f}")));
+                        if !"aAixrFgEulpfmhHUTtnLRZ-".contains(f)
+                            || (kind == "private" && matches!(f, 'g' | 'f' | 'x'))
+                        {
+                            return Err(Fault {
+                                builtin: (kind == "private").then_some("private"),
+                                ..Fault::error(format!("{kind}: bad option: {f}"))
+                            });
                         }
                     }
                     if s.starts_with('-') {
@@ -1153,6 +1203,11 @@ impl Shell<'_> {
                 if (!flags.contains('x') && kind != "export" || p.exported)
                     && (!flags.contains('r') && kind != "readonly" || p.readonly)
                     && (!flags.contains('n') || p.reference_depth.is_some())
+                    && (kind != "private"
+                        || self
+                            .scopes
+                            .last()
+                            .is_some_and(|s| s.get(name).is_some_and(|e| e.private)))
                 {
                     if flags.contains('n') {
                         let mut out = platform::file(fds, 1)?;
@@ -1238,7 +1293,11 @@ impl Shell<'_> {
         let tie = if flags.contains('T') {
             if keys.len() != 2 {
                 return Err(Fault {
-                    builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                    builtin: DECLARATIONS
+                        .iter()
+                        .copied()
+                        .find(|&cmd| cmd == kind)
+                        .or_else(|| (kind == "private").then_some("private")),
                     ..Fault::error(if keys.len() < 2 {
                         "-T requires names of scalar and array"
                     } else {
@@ -1265,7 +1324,11 @@ impl Shell<'_> {
                     }
                     status = self.report_at(
                         Fault {
-                            builtin: Some("typeset"),
+                            builtin: Some(if kind == "private" {
+                                "private"
+                            } else {
+                                "typeset"
+                            }),
                             ..Fault::error(format!("no such variable: {name}"))
                         },
                         fds,
@@ -1295,11 +1358,16 @@ impl Shell<'_> {
             if value.is_none()
                 && flags.is_empty()
                 && remove.is_empty()
-                && matches!(kind, "typeset" | "local")
-                && self
-                    .scopes
-                    .last()
-                    .is_none_or(|scope| scope.contains_key(name))
+                && (matches!(kind, "typeset" | "local")
+                    && self
+                        .scopes
+                        .last()
+                        .is_none_or(|scope| scope.contains_key(name))
+                    || kind == "private"
+                        && self
+                            .scopes
+                            .last()
+                            .is_none_or(|scope| scope.get(name).is_some_and(|s| s.private)))
                 && self.get(name).is_some()
             {
                 if !self.options.contains("typesetsilent") && !p.hide_value {
@@ -1319,24 +1387,34 @@ impl Shell<'_> {
             }
             let global = flags.contains('g')
                 || kind == "export"
-                || kind != "local"
+                || !matches!(kind, "local" | "private")
                     && flags.contains('x')
                     && !remove.contains('g')
                     && self.options.contains("globalexport");
             if !self.scopes.is_empty() && !global {
                 if target != name && !self.scopes.last().unwrap().contains_key(name) {
                     return Err(Fault {
-                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        builtin: DECLARATIONS
+                            .iter()
+                            .copied()
+                            .find(|&cmd| cmd == kind)
+                            .or_else(|| (kind == "private").then_some("private")),
                         ..Fault::error(format!("{target}: can't create local array elements"))
                     });
                 }
-                let saved = self.snapshot(name);
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.scopes.last_mut().unwrap().entry(name.to_owned())
-                {
-                    entry.insert(saved);
-                    p = Parameter::default();
-                    declare_unset = value.is_none() && self.options.contains("typesettounset");
+                let mut saved = self.snapshot(name);
+                match self.scopes.last_mut().unwrap().entry(name.to_owned()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        saved.private = kind == "private";
+                        entry.insert(saved);
+                        p = Parameter::default();
+                        declare_unset = value.is_none() && self.options.contains("typesettounset");
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        if kind == "private" {
+                            entry.get_mut().private = true;
+                        }
+                    }
                 }
             }
             if p.readonly && (value.is_some() || remove.contains('r')) {
@@ -1472,9 +1550,15 @@ impl Shell<'_> {
                 p.case = Some(false);
             }
             if flags.contains('x') || kind == "export" {
-                p.exported = !matches!((&p.data, &p.tied_to), (Data::Array(_), Some(_)));
+                let is_private = self
+                    .scopes
+                    .last()
+                    .is_some_and(|s| s.get(name).is_some_and(|e| e.private));
+                if !is_private {
+                    p.exported = !matches!((&p.data, &p.tied_to), (Data::Array(_), Some(_)));
+                }
             }
-            if remove.contains('x') {
+            if remove.contains('x') || kind == "private" {
                 p.exported = false;
             }
             let readonly = kind == "readonly" || flags.contains('r');

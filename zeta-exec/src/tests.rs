@@ -4998,3 +4998,341 @@ fn clone_reports_argument_errors_without_starting_a_process() {
         assert!(err.contains("not supported"), "{err}");
     }
 }
+
+#[test]
+fn private_hides_function_local_parameters_from_called_functions() {
+    expect(
+        r#"zmodload -e zsh/param/private || print absent
+        zmodload zsh/param/private
+        zmodload -e zsh/param/private && zmodload -Fe zsh/param/private +b:private && print loaded
+        whence -w private
+
+        x=outer
+        callee() {
+            print "callee:$x:${+only_priv}:${(t)x}"
+            x=from_callee
+            only_priv=global_from_callee
+        }
+        caller() {
+            private x=inner only_priv=secret
+            print "before:$x:$only_priv:${(t)x}"
+            callee
+            print "after:$x:$only_priv"
+            eval 'print "eval:$x"'
+            print "sub:$(print $x)"
+            print "nofork:${| REPLY=$x }"
+            () { print "anon:$x:${+only_priv}"; }
+        }
+        caller
+        print "top:$x:$only_priv"
+
+        rec() {
+            local n=$1
+            print "enter:$n:${+rp}"
+            private rp="level_$n"
+            (( n > 1 )) && rec $(( n - 1 ))
+            print "leave:$n:$rp"
+        }
+        rec 3
+        print "rec_top:${+rp}"
+
+        u=outer_u
+        unset_holder() {
+            private u=inner_u
+            unset u
+            print "unset_in:${+u}"
+            () { print "unset_callee:$u"; }
+            print "unset_after:${+u}"
+        }
+        unset_holder
+        print "unset_top:$u"
+
+        promo() {
+            local p=promoted
+            private p
+            () { print "promo_callee:${+p}"; }
+            print "promo_owner:$p"
+        }
+        promo
+
+        zmodload -u zsh/param/private
+        zmodload -e zsh/param/private || print unloaded"#,
+        0,
+        concat!(
+            "absent\n",
+            "loaded\n",
+            "private: builtin\n",
+            "before:inner:secret:scalar-local\n",
+            "callee:outer:0:scalar\n",
+            "after:inner:secret\n",
+            "eval:inner\n",
+            "sub:inner\n",
+            "nofork:inner\n",
+            "anon:from_callee:1\n",
+            "top:from_callee:global_from_callee\n",
+            "enter:3:0\n",
+            "enter:2:0\n",
+            "enter:1:0\n",
+            "leave:1:level_1\n",
+            "leave:2:level_2\n",
+            "leave:3:level_3\n",
+            "rec_top:0\n",
+            "unset_in:0\n",
+            "unset_callee:outer_u\n",
+            "unset_after:0\n",
+            "unset_top:outer_u\n",
+            "promo_callee:0\n",
+            "promo_owner:promoted\n",
+            "unloaded\n",
+        ),
+    );
+
+    // Unloading zsh/param/private while a private parameter is in scope fails.
+    let (status, out, err) = eval(
+        r#"zmodload zsh/param/private
+        f() { private hold=1; zmodload -u zsh/param/private; print "rc:$?"; }
+        f"#,
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "rc:1\n");
+    assert!(err.contains("module in use: zsh/param/private"), "{err}");
+
+    // Without zsh/param/private loaded, a user function named `private` receives `k=v` words.
+    expect(
+        "private() { print -r -- \"$*\"; }; private k=v plain",
+        0,
+        "k=v plain\n",
+    );
+}
+
+#[test]
+fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
+    expect(
+        r#"zmodload zsh/param/private
+        check() {
+            local outside=visible
+            private -i 16 hex=42
+            private -F 2 fl=1.5
+            private -a arr=(one two three)
+            private -A map=(b 2 a 1)
+            private -u up=hello
+            private -l lo=WORLD
+            private -L 4 lj='  abcdef'
+            private -R 4 rj=ab
+            private -Z 4 zj=7
+            private -U -a uniq=(x y x z)
+            private -r ro=fixed
+            private -H hidden=secret
+            private -T SCAL tied :
+            SCAL=p:q
+            () {
+                print "callee:$outside:${+hex}:${+arr}:${+map}:${+SCAL}:${+tied}"
+            }
+            print "vals:$hex|$fl|${arr[2]}|${(ok)map}|${map[b]}|$up|$lo|[$lj]|[$rj]|[$zj]|${uniq[*]}|$ro|${tied[1]}/${tied[2]}"
+            print "list:$(private -p ro)"
+            private -m 'up'
+            private +m 'ro'
+            setopt allexport
+            private noexp=local_only
+            noexp=updated
+            print "noexp:$noexp:${(t)noexp}"
+        }
+        check"#,
+        0,
+        concat!(
+            "callee:visible:0:0:0:0:0\n",
+            "vals:16#2A|1.50|two|a b|2|HELLO|world|[abcd]|[  ab]|[0007]|x y z|fixed|p/q\n",
+            "list:typeset -r ro=fixed\n",
+            "up=hello\n",
+            "local readonly ro\n",
+            "noexp:updated:scalar-local\n",
+        ),
+    );
+
+    for bad in [
+        "zmodload zsh/param/private; () { private -g x=1; }",
+        "zmodload zsh/param/private; () { private +g x; }",
+        "zmodload zsh/param/private; () { private -f f; }",
+        "zmodload zsh/param/private; () { private -x x=1; }",
+        "zmodload zsh/param/private; () { private -r ro=1; ro=2; }",
+    ] {
+        let (status, _, err) = eval(bad);
+        assert_eq!(status.last, 1, "{bad}");
+        assert!(!err.is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn zstat_reads_metadata_and_supports_output_modes_and_element_formatting() {
+    let dir = tempdir().unwrap();
+    let regular = dir.path().join("hello.txt");
+    let empty = dir.path().join("empty.txt");
+    let readonly_file = dir.path().join("ro.txt");
+    let subdir = dir.path().join("sub");
+    fs::write(&regular, b"hello\n").unwrap();
+    fs::write(&empty, b"").unwrap();
+    fs::write(&readonly_file, b"ro").unwrap();
+    fs::create_dir(&subdir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&readonly_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&subdir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut perms = fs::metadata(&readonly_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&readonly_file, perms).unwrap();
+    }
+
+    let (status, out, err) = eval_at(
+        r#"zmodload -e zsh/stat || print unloaded_init
+        zmodload -F zsh/stat b:zstat
+        zmodload -e zsh/stat && zmodload -Fe zsh/stat +b:zstat -b:stat && print zstat_only
+        whence -w zstat
+
+        zstat -l
+        zstat -l -A names
+        print "names:${#names}:${names[1]}:${names[8]}:${names[14]}"
+
+        print "size:$(zstat +size hello.txt)"
+        print "prefix:$(zstat +si hello.txt)"
+        print "named:$(zstat -n +size hello.txt)"
+        print "multi_default:"
+        zstat +size hello.txt empty.txt
+        print "multi_no_name:"
+        zstat -N +size hello.txt empty.txt
+        print "typed:$(zstat -t +size hello.txt)"
+
+        zstat -A arr hello.txt
+        print "arr_len:${#arr}:size=${arr[8]}:link=<${arr[14]}>"
+        zstat -A arr_multi +size hello.txt empty.txt
+        print "arr_multi:${arr_multi[*]}"
+        zstat -A arr_named -n +size hello.txt empty.txt
+        print "arr_named:${arr_named[*]}"
+        zstat -A arr_typed -t +size hello.txt
+        print "arr_typed:${arr_typed[*]}"
+
+        zstat -H st hello.txt
+        print "hash_len:${#st}:size=${st[size]}:has_name=${+st[name]}"
+        zstat -n -H stn +size hello.txt
+        print "hash_named:${#stn}:${stn[name]}:${stn[size]}"
+
+        oct=$(zstat -o +mode hello.txt)
+        sym=$(zstat -s +mode hello.txt)
+        dec=$(zstat +mode hello.txt)
+        rs=$(zstat -rs +mode hello.txt)
+        ors=$(zstat -ors +mode hello.txt)
+        dir_sym=$(zstat -s +mode sub)
+        ro_sym=$(zstat -s +mode ro.txt)
+        print "modes:$oct|$sym|$dir_sym|$ro_sym"
+        [[ $rs == "$dec ($sym)" && $ors == "$oct ($sym)" ]] && print raw_sym_ok
+
+        raw_mt=$(zstat +mtime hello.txt)
+        fmt_s=$(zstat -g -F '%s' +mtime hello.txt)
+        fmt_ymd=$(zstat -g -F '%Y-%m-%d' +mtime hello.txt)
+        fmt_rs=$(zstat -rg -F '%Y' +mtime hello.txt)
+        fmt_mode=$(zstat -g -F '%Y' +mode hello.txt)
+        [[ $raw_mt == $fmt_s ]] && print fmt_epoch_ok
+        [[ $fmt_ymd == [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] ]] && print fmt_ymd_ok
+        [[ $fmt_rs == "$raw_mt ("[0-9][0-9][0-9][0-9]")" ]] && print fmt_raw_ok
+        [[ $fmt_mode == $dec ]] && print fmt_keeps_mode_numeric
+
+        zstat -L -H st_l hello.txt
+        print "lstat_regular:${st_l[size]}:<${st_l[link]}>"
+
+        zmodload zsh/system
+        sysopen -r -u fd hello.txt
+        print "fd_size:$(zstat -f $fd +size)"
+
+        zmodload -F zsh/stat +b:stat
+        print "stat_alias:$(stat +size hello.txt)"
+
+        zmodload -u zsh/stat
+        zmodload -e zsh/stat || print unloaded_end"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        concat!(
+            "unloaded_init\n",
+            "zstat_only\n",
+            "zstat: builtin\n",
+            "device inode mode nlink uid gid rdev size atime mtime ctime blksize blocks link\n",
+            "names:14:device:size:link\n",
+            "size:6\n",
+            "prefix:6\n",
+            "named:hello.txt 6\n",
+            "multi_default:\n",
+            "hello.txt 6\n",
+            "empty.txt 0\n",
+            "multi_no_name:\n",
+            "6\n",
+            "0\n",
+            "typed:size\t6\n",
+            "arr_len:14:size=6:link=<>\n",
+            "arr_multi:6 0\n",
+            "arr_named:hello.txt 6 empty.txt 0\n",
+            "arr_typed:size 6\n",
+            "hash_len:14:size=6:has_name=0\n",
+            "hash_named:2:hello.txt:6\n",
+            "modes:0100644|-rw-r--r--|drwxr-xr-x|-r--r--r--\n",
+            "raw_sym_ok\n",
+            "fmt_epoch_ok\n",
+            "fmt_ymd_ok\n",
+            "fmt_raw_ok\n",
+            "fmt_keeps_mode_numeric\n",
+            "lstat_regular:6:<>\n",
+            "fd_size:6\n",
+            "stat_alias:6\n",
+            "unloaded_end\n",
+        )
+    );
+
+    // Symlink handling with and without -L (always on Unix; on Windows when symlink creation is permitted).
+    let link_path = dir.path().join("sym.txt");
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink("hello.txt", &link_path).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_file("hello.txt", &link_path).is_ok();
+    if link_created {
+        let (status, out, err) = eval_at(
+            r#"zmodload -F zsh/stat b:zstat
+            zstat -H followed sym.txt
+            zstat -L -H rawlink sym.txt
+            sym_mode=$(zstat -L -s +mode sym.txt)
+            print "${followed[size]}|<${followed[link]}>|${rawlink[link]}|${sym_mode[1]}""#,
+            dir.path(),
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, "6|<>|hello.txt|l\n");
+    }
+
+    // Error handling: missing file, ambiguous/unknown/duplicate element, multiple files with -H, bad option.
+    for bad in [
+        "zmodload -F zsh/stat b:zstat; zstat nonexistent.txt",
+        "zmodload -F zsh/stat b:zstat; zstat +m hello.txt",
+        "zmodload -F zsh/stat b:zstat; zstat +bl hello.txt",
+        "zmodload -F zsh/stat b:zstat; zstat +bogus hello.txt",
+        "zmodload -F zsh/stat b:zstat; zstat +size +mode hello.txt",
+        "zmodload -F zsh/stat b:zstat; zstat -H h hello.txt empty.txt",
+        "zmodload -F zsh/stat b:zstat; zstat -A a -H h hello.txt",
+        "zmodload -F zsh/stat b:zstat; zstat -Q hello.txt",
+        "zmodload -F zsh/stat b:zstat; zstat",
+    ] {
+        let (status, _, err) = eval_at(bad, dir.path());
+        assert_eq!(status.last, 1, "{bad}");
+        assert!(!err.is_empty(), "{bad}");
+    }
+
+    #[cfg(windows)]
+    {
+        let mut perms = fs::metadata(&readonly_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // Windows-only tempdir cleanup
+        perms.set_readonly(false);
+        fs::set_permissions(&readonly_file, perms).unwrap();
+    }
+}

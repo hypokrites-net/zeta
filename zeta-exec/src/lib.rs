@@ -2080,6 +2080,20 @@ impl<'a> Shell<'a> {
         if self.options.contains("functionargzero") {
             self.argzero = name.unwrap_or(b"(anon)").into();
         }
+        let mut hidden_privates = Vec::new();
+        for i in (0..self.scopes.len()).rev() {
+            let names: Vec<String> = self.scopes[i]
+                .iter()
+                .filter(|&(_, v)| v.private)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in names {
+                let current = self.snapshot(&name);
+                let outer = self.scopes[i].remove(&name).unwrap();
+                self.restore(HashMap::from([(name.clone(), outer)]));
+                hidden_privates.push((i, name, current));
+            }
+        }
         self.scopes.push(Default::default());
         let opts = self.options;
         let parent_trace = self.local_trace;
@@ -2196,6 +2210,12 @@ impl<'a> Shell<'a> {
             self.traps.extend(outer.map(|v| ("EXIT".into(), v)));
             self.functions
                 .extend(outer_func.map(|v| (b"TRAPEXIT".to_vec(), v)));
+        }
+        for (i, name, current) in hidden_privates.into_iter().rev() {
+            let mut outer = self.snapshot(&name);
+            outer.private = true;
+            self.scopes[i].insert(name.clone(), outer);
+            self.restore(HashMap::from([(name, current)]));
         }
         self.defer_exit = outer_defer_exit;
         match self.jump {

@@ -31,3 +31,7 @@
 - Added the `zsh/hlgroup` module providing `.zle.hlgroups`, `.zle.sgr` and `.zle.esc` for named highlight groups, SGR parameter formatting, escape sequences, prompt `%H{group}` expansion and `region_highlight` styling.
 
 - Added the `zsh/deltochar` module providing the `delete-to-char` and `zap-to-char` ZLE widgets with forward/backward repeat counts, kill-ring integration and undo support.
+
+- Added the `zsh/param/private` module providing the `private` builtin for function-local parameters invisible to called functions, with `typeset` option support and rejection of `-g`, `-f` and `-x`.
+
+- Added the `zsh/stat` module providing `zstat` and `stat` over Windows and Linux `std::fs` metadata with `-A`, `-H`, `-L`, `-n`, `-N`, `-o`, `-r`, `-s`, `-t`, `-T`, `-F`, `-g`, `-l`, `-f` and `+element` selection.

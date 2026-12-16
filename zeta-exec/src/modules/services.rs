@@ -824,6 +824,7 @@ impl Shell<'_> {
                 platform::file(fds, 1)?.write_all(&value)?;
                 Ok(0)
             }
+            "stat" | "zstat" => self.zstat(name, args, fds),
             _ => Err(Fault::error(format!("{name}: unsupported operation"))),
         }
     }
@@ -1067,4 +1068,595 @@ impl Shell<'_> {
         }
         Ok(0)
     }
+
+    fn assign_stat_array(
+        &mut self,
+        name: &str,
+        values: Vec<Vec<u8>>,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        if !params::identifier(name) {
+            return Err(Fault::error(format!("not an identifier: {name}")));
+        }
+        self.with_reference(name, |sh, target| {
+            let mut p = sh.current(target);
+            if p.readonly {
+                return Err(Fault::error(format!("read-only variable: {target}")));
+            }
+            p.data = Data::Array(values);
+            p.number = params::Numeric::None;
+            p.numeric_value = None;
+            sh.store_param(target, p, fds)
+        })
+    }
+
+    fn assign_stat_hash(
+        &mut self,
+        name: &str,
+        entries: BTreeMap<Vec<u8>, Vec<u8>>,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        if !params::identifier(name) {
+            return Err(Fault::error(format!("not an identifier: {name}")));
+        }
+        self.with_reference(name, |sh, target| {
+            let mut p = sh.current(target);
+            if p.readonly {
+                return Err(Fault::error(format!("read-only variable: {target}")));
+            }
+            p.data = Data::association(entries);
+            p.number = params::Numeric::None;
+            p.numeric_value = None;
+            sh.store_param(target, p, fds)
+        })
+    }
+
+    fn zstat(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let builtin = Some(if cmd == "stat" { "stat" } else { "zstat" });
+        let fail = |msg: String| Fault {
+            builtin,
+            ..Fault::error(msg)
+        };
+        let wrap = |e: Fault| Fault { builtin, ..e };
+        let mut array_dest: Option<&str> = None;
+        let mut hash_dest: Option<&str> = None;
+        let mut fd_arg: Option<i32> = None;
+        let mut time_format: Option<&[u8]> = None;
+        let mut element: Option<usize> = None;
+        let mut follow = true;
+        let mut list_elements = false;
+        let mut show_name_opt: Option<bool> = None;
+        let mut show_type_opt: Option<bool> = None;
+        let mut octal = false;
+        let mut raw = false;
+        let mut string = false;
+        let mut gmt = false;
+
+        let mut idx = 0usize;
+        while idx < args.len() {
+            let arg = &args[idx];
+            if arg == b"--" {
+                idx += 1;
+                break;
+            }
+            if let Some(elem_bytes) = arg.strip_prefix(b"+") {
+                if element.is_some() {
+                    return Err(fail("only one element may be specified".into()));
+                }
+                let elem = std::str::from_utf8(elem_bytes)
+                    .map_err(|_| fail("invalid element name".into()))?;
+                element = Some(resolve_stat_element(elem).map_err(fail)?);
+                idx += 1;
+                continue;
+            }
+            let Some(flags) = arg.strip_prefix(b"-") else {
+                break;
+            };
+            if flags.is_empty() {
+                break;
+            }
+            idx += 1;
+            let mut pos = 0usize;
+            while pos < flags.len() {
+                let f = flags[pos];
+                pos += 1;
+                match f {
+                    b'g' => gmt = true,
+                    b'L' => follow = false,
+                    b'l' => list_elements = true,
+                    b'n' => show_name_opt = Some(true),
+                    b'N' => show_name_opt = Some(false),
+                    b'o' => octal = true,
+                    b'r' => raw = true,
+                    b's' => string = true,
+                    b't' => show_type_opt = Some(true),
+                    b'T' => show_type_opt = Some(false),
+                    b'A' | b'H' | b'F' | b'f' => {
+                        let val: &[u8] = if pos < flags.len() {
+                            let rest = &flags[pos..];
+                            pos = flags.len();
+                            rest
+                        } else if idx < args.len() {
+                            let next = args[idx].as_slice();
+                            idx += 1;
+                            next
+                        } else {
+                            return Err(fail(format!("missing argument for -{}", char::from(f))));
+                        };
+                        match f {
+                            b'A' => {
+                                let name = std::str::from_utf8(val)
+                                    .map_err(|_| fail("invalid parameter name".into()))?;
+                                array_dest = Some(name);
+                            }
+                            b'H' => {
+                                let name = std::str::from_utf8(val)
+                                    .map_err(|_| fail("invalid parameter name".into()))?;
+                                hash_dest = Some(name);
+                            }
+                            b'F' => time_format = Some(val),
+                            b'f' => {
+                                let s = std::str::from_utf8(val)
+                                    .map_err(|_| fail("invalid file descriptor".into()))?;
+                                let n =
+                                    s.parse::<i32>().ok().filter(|&n| n >= 0).ok_or_else(|| {
+                                        fail(format!("invalid file descriptor: {s}"))
+                                    })?;
+                                fd_arg = Some(n);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => return Err(fail(format!("bad option: -{}", char::from(f)))),
+                }
+            }
+        }
+
+        if list_elements {
+            if hash_dest.is_some() {
+                return Err(fail("cannot specify -H with -l".into()));
+            }
+            if let Some(arr) = array_dest {
+                let values = STAT_ELEMENTS
+                    .iter()
+                    .map(|e| e.as_bytes().to_vec())
+                    .collect();
+                self.assign_stat_array(arr, values, fds).map_err(wrap)?;
+            } else {
+                let mut out = platform::file(fds, 1)?;
+                writeln!(out, "{}", STAT_ELEMENTS.join(" "))?;
+            }
+            return Ok(0);
+        }
+
+        if array_dest.is_some() && hash_dest.is_some() {
+            return Err(fail("cannot specify both -A and -H".into()));
+        }
+        let files = &args[idx..];
+        if fd_arg.is_some() && !files.is_empty() {
+            return Err(fail("cannot specify files with -f".into()));
+        }
+        if fd_arg.is_none() && files.is_empty() {
+            return Err(fail("not enough arguments".into()));
+        }
+        if hash_dest.is_some() && files.len() > 1 {
+            return Err(fail("only one file may be given with -H".into()));
+        }
+
+        let stdout_mode = array_dest.is_none() && hash_dest.is_none();
+        let target_count = if fd_arg.is_some() { 1 } else { files.len() };
+        let show_name = show_name_opt.unwrap_or(stdout_mode && target_count > 1);
+        let show_type = show_type_opt.unwrap_or(stdout_mode && element.is_none());
+        let zone = if gmt {
+            Some((0, "GMT".to_owned()))
+        } else {
+            self.get("TZ").and_then(|v| fixed_zone(&v.scalar()))
+        };
+        let fmt = StatFormat {
+            octal,
+            raw,
+            string,
+            time_format,
+            zone,
+        };
+        let indices: Vec<usize> = match element {
+            Some(i) => vec![i],
+            None => (0..STAT_ELEMENTS.len()).collect(),
+        };
+        let mut status = 0;
+        let mut array_out = Vec::new();
+        let mut printed_any = false;
+
+        let targets: Vec<(Vec<u8>, Option<std::path::PathBuf>)> = if let Some(fd) = fd_arg {
+            vec![(fd.to_string().into_bytes(), None)]
+        } else {
+            files
+                .iter()
+                .map(|f| {
+                    let native = word::native(f)?;
+                    Ok((f.clone(), Some(word::file_path(&self.cwd, native))))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        for (label, path) in &targets {
+            let info = match path {
+                Some(p) => {
+                    let meta = if follow {
+                        std::fs::metadata(p)
+                    } else {
+                        std::fs::symlink_metadata(p)
+                    };
+                    match meta {
+                        Ok(meta) => stat_from_metadata(Some(p), &meta, follow),
+                        Err(e) => {
+                            let err = Fault {
+                                builtin,
+                                ..Fault::path(&String::from_utf8_lossy(label), e)
+                            };
+                            status = self.report_at(err, fds, self.line);
+                            continue;
+                        }
+                    }
+                }
+                None => {
+                    let fd = fd_arg.unwrap();
+                    let file = match platform::file(fds, fd) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            status = self.report_at(fail(e.to_string()), fds, self.line);
+                            continue;
+                        }
+                    };
+                    match file.metadata() {
+                        Ok(meta) => stat_from_metadata(None, &meta, true),
+                        Err(e) => {
+                            status = self.report_at(fail(format!("{fd}: {e}")), fds, self.line);
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            if let Some(hash) = hash_dest {
+                let mut map = BTreeMap::new();
+                if show_name {
+                    map.insert(b"name".to_vec(), label.clone());
+                }
+                for &i in &indices {
+                    let val = format_stat_value(&info, i, &fmt).map_err(wrap)?;
+                    map.insert(STAT_ELEMENTS[i].as_bytes().to_vec(), val);
+                }
+                self.assign_stat_hash(hash, map, fds).map_err(wrap)?;
+                continue;
+            }
+
+            if array_dest.is_some() {
+                if show_name {
+                    array_out.push(label.clone());
+                }
+                for &i in &indices {
+                    if show_type {
+                        array_out.push(STAT_ELEMENTS[i].as_bytes().to_vec());
+                    }
+                    array_out.push(format_stat_value(&info, i, &fmt).map_err(wrap)?);
+                }
+                continue;
+            }
+
+            let mut out = platform::file(fds, 1)?;
+            if element.is_some() {
+                let i = indices[0];
+                let val = format_stat_value(&info, i, &fmt).map_err(wrap)?;
+                if show_name {
+                    out.write_all(label)?;
+                    out.write_all(b" ")?;
+                }
+                if show_type {
+                    out.write_all(STAT_ELEMENTS[i].as_bytes())?;
+                    out.write_all(b"\t")?;
+                }
+                out.write_all(&val)?;
+                writeln!(out)?;
+            } else {
+                if show_name {
+                    if printed_any {
+                        writeln!(out)?;
+                    }
+                    out.write_all(label)?;
+                    writeln!(out, ":")?;
+                }
+                for &i in &indices {
+                    let val = format_stat_value(&info, i, &fmt).map_err(wrap)?;
+                    if show_type {
+                        out.write_all(STAT_ELEMENTS[i].as_bytes())?;
+                        out.write_all(b"\t")?;
+                    }
+                    out.write_all(&val)?;
+                    writeln!(out)?;
+                }
+                printed_any = true;
+            }
+        }
+
+        if let Some(arr) = array_dest
+            && (status == 0 || !array_out.is_empty())
+        {
+            self.assign_stat_array(arr, array_out, fds).map_err(wrap)?;
+        }
+        Ok(status)
+    }
+}
+
+const STAT_ELEMENTS: [&str; 14] = [
+    "device", "inode", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime", "ctime",
+    "blksize", "blocks", "link",
+];
+
+struct StatInfo {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    nlink: u64,
+    uid: u32,
+    gid: u32,
+    rdev: u64,
+    size: u64,
+    atime: i64,
+    mtime: i64,
+    ctime: i64,
+    blksize: u64,
+    blocks: u64,
+    link: Vec<u8>,
+}
+
+struct StatFormat<'a> {
+    octal: bool,
+    raw: bool,
+    string: bool,
+    time_format: Option<&'a [u8]>,
+    zone: Option<(i64, String)>,
+}
+
+fn resolve_stat_element(name: &str) -> std::result::Result<usize, String> {
+    if name.is_empty() {
+        return Err("no such element: ".into());
+    }
+    if let Some(i) = STAT_ELEMENTS.iter().position(|&e| e == name) {
+        return Ok(i);
+    }
+    let mut matches = STAT_ELEMENTS
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.starts_with(name));
+    match (matches.next(), matches.next()) {
+        (Some((i, _)), None) => Ok(i),
+        (Some(_), Some(_)) => Err(format!("ambiguous element: {name}")),
+        (None, _) => Err(format!("no such element: {name}")),
+    }
+}
+
+#[cfg(unix)]
+fn stat_from_metadata(
+    path: Option<&std::path::Path>,
+    meta: &std::fs::Metadata,
+    follow: bool,
+) -> StatInfo {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let link = if !follow
+        && meta.file_type().is_symlink()
+        && let Some(p) = path
+        && let Ok(target) = std::fs::read_link(p)
+    {
+        target.as_os_str().as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    StatInfo {
+        device: meta.dev(),
+        inode: meta.ino(),
+        mode: meta.mode(),
+        nlink: meta.nlink(),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        rdev: meta.rdev(),
+        size: meta.size(),
+        atime: meta.atime(),
+        mtime: meta.mtime(),
+        ctime: meta.ctime(),
+        blksize: meta.blksize(),
+        blocks: meta.blocks(),
+        link,
+    }
+}
+
+#[cfg(not(unix))]
+fn system_time_secs(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
+}
+
+#[cfg(not(unix))]
+fn stat_from_metadata(
+    path: Option<&std::path::Path>,
+    meta: &std::fs::Metadata,
+    follow: bool,
+) -> StatInfo {
+    let ft = meta.file_type();
+    let type_bits = if ft.is_symlink() {
+        0o120000
+    } else if ft.is_dir() {
+        0o040000
+    } else {
+        0o100000
+    };
+    let perm_bits = if ft.is_symlink() {
+        0o777
+    } else if ft.is_dir() {
+        if meta.permissions().readonly() {
+            0o555
+        } else {
+            0o755
+        }
+    } else if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    };
+    let (uid, gid) = path
+        .and_then(|p| platform::file_access(p, meta, follow).ok())
+        .map(|(u, g, _)| (u, g))
+        .unwrap_or_else(|| (platform::identity("UID"), platform::identity("GID")));
+    let mtime = meta.modified().map(system_time_secs).unwrap_or(0);
+    let atime = meta.accessed().map(system_time_secs).unwrap_or(0);
+    let ctime = meta.created().map(system_time_secs).unwrap_or(mtime);
+    let size = meta.len();
+    let link = if !follow
+        && ft.is_symlink()
+        && let Some(p) = path
+        && let Ok(target) = std::fs::read_link(p)
+    {
+        word::directory_bytes(&target)
+    } else {
+        Vec::new()
+    };
+    StatInfo {
+        device: 0,
+        inode: 0,
+        mode: type_bits | perm_bits,
+        nlink: 1,
+        uid,
+        gid,
+        rdev: 0,
+        size,
+        atime,
+        mtime,
+        ctime,
+        blksize: 4096,
+        blocks: size.div_ceil(512),
+        link,
+    }
+}
+
+fn format_mode(mode: u32) -> String {
+    let kind = match mode & 0o170000 {
+        0o010000 => 'p',
+        0o020000 => 'c',
+        0o040000 => 'd',
+        0o060000 => 'b',
+        0o100000 => '-',
+        0o120000 => 'l',
+        0o140000 => 's',
+        _ => '?',
+    };
+    let mut s = String::with_capacity(10);
+    s.push(kind);
+    s.push(if mode & 0o400 != 0 { 'r' } else { '-' });
+    s.push(if mode & 0o200 != 0 { 'w' } else { '-' });
+    s.push(match (mode & 0o100 != 0, mode & 0o4000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    s.push(if mode & 0o040 != 0 { 'r' } else { '-' });
+    s.push(if mode & 0o020 != 0 { 'w' } else { '-' });
+    s.push(match (mode & 0o010 != 0, mode & 0o2000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    s.push(if mode & 0o004 != 0 { 'r' } else { '-' });
+    s.push(if mode & 0o002 != 0 { 'w' } else { '-' });
+    s.push(match (mode & 0o001 != 0, mode & 0o1000 != 0) {
+        (true, true) => 't',
+        (false, true) => 'T',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    s
+}
+
+fn format_stat_time(sec: i64, fmt: &[u8], zone: Option<&(i64, String)>) -> Result<String> {
+    if let Ok(u) = u64::try_from(sec) {
+        format_time(fmt, u, 0, zone)
+    } else {
+        Ok(sec.to_string())
+    }
+}
+
+fn format_stat_value(info: &StatInfo, idx: usize, fmt: &StatFormat<'_>) -> Result<Vec<u8>> {
+    let combine = |raw: String, text: String| -> Vec<u8> {
+        if fmt.raw {
+            format!("{raw} ({text})").into_bytes()
+        } else {
+            text.into_bytes()
+        }
+    };
+    Ok(match idx {
+        0 => info.device.to_string().into_bytes(),
+        1 => info.inode.to_string().into_bytes(),
+        2 => {
+            let raw = if fmt.octal {
+                format!("{:07o}", info.mode)
+            } else {
+                info.mode.to_string()
+            };
+            if fmt.string {
+                combine(raw, format_mode(info.mode))
+            } else {
+                raw.into_bytes()
+            }
+        }
+        3 => info.nlink.to_string().into_bytes(),
+        4 => {
+            let raw = info.uid.to_string();
+            if fmt.string {
+                match platform::id_name(info.uid, false) {
+                    Some(name) => combine(raw, name),
+                    None => raw.into_bytes(),
+                }
+            } else {
+                raw.into_bytes()
+            }
+        }
+        5 => {
+            let raw = info.gid.to_string();
+            if fmt.string {
+                match platform::id_name(info.gid, true) {
+                    Some(name) => combine(raw, name),
+                    None => raw.into_bytes(),
+                }
+            } else {
+                raw.into_bytes()
+            }
+        }
+        6 => info.rdev.to_string().into_bytes(),
+        7 => info.size.to_string().into_bytes(),
+        8..=10 => {
+            let sec = match idx {
+                8 => info.atime,
+                9 => info.mtime,
+                _ => info.ctime,
+            };
+            let raw = sec.to_string();
+            if let Some(tfmt) = fmt.time_format {
+                let text = format_stat_time(sec, tfmt, fmt.zone.as_ref())?;
+                combine(raw, text)
+            } else if fmt.string {
+                let text = format_stat_time(sec, b"%a %b %e %k:%M:%S", fmt.zone.as_ref())?;
+                combine(raw, text)
+            } else {
+                raw.into_bytes()
+            }
+        }
+        11 => info.blksize.to_string().into_bytes(),
+        12 => info.blocks.to_string().into_bytes(),
+        13 => info.link.clone(),
+        _ => unreachable!(),
+    })
 }

@@ -866,6 +866,7 @@ impl<'a> Parser<'a> {
                             | "export"
                             | "readonly"
                             | "declare"
+                            | "private"
                     )
                 }
                 head = false;
