@@ -971,7 +971,8 @@ impl Shell<'_> {
                     ..Default::default()
                 };
             }
-            ".zle.sgr" | ".zle.esc"
+            ".zle.sgr" | ".zle.esc" | "ZCURSES_WINDOWS" | "ZCURSES_ATTRS" | "zcurses_windows"
+            | "zcurses_attrs"
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
             {
                 return Parameter {
@@ -1162,8 +1163,15 @@ impl Shell<'_> {
         if !identifier(name) {
             return Err(Fault::error(format!("not an identifier: {target}")));
         }
-        if matches!(name, ".zle.sgr" | ".zle.esc")
-            && !self.variables.contains_key(name)
+        if matches!(
+            name,
+            ".zle.sgr"
+                | ".zle.esc"
+                | "ZCURSES_WINDOWS"
+                | "ZCURSES_ATTRS"
+                | "zcurses_windows"
+                | "zcurses_attrs"
+        ) && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
         {
             return Err(Fault::error(format!("read-only variable: {name}")));

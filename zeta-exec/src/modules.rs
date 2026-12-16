@@ -40,6 +40,10 @@ const CATALOG: &[(&str, &str)] = &[
         "b:sysread b:syswrite b:sysopen b:sysseek b:syserror p:sysparams",
     ),
     ("zsh/terminfo", "p:terminfo b:echoti"),
+    (
+        "zsh/curses",
+        "b:zcurses p:ZCURSES_WINDOWS p:ZCURSES_ATTRS p:zcurses_windows p:zcurses_attrs",
+    ),
     ("zsh/langinfo", "p:langinfo"),
     ("zsh/mapfile", "p:mapfile"),
     ("zsh/nearcolor", ""),
@@ -72,6 +76,7 @@ fn dependency(name: &str) -> Option<&'static str> {
 }
 #[derive(Clone)]
 pub(super) struct Modules {
+    curses: Arc<curses::Screen>,
     pub(super) loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
     autoload: Arc<BTreeMap<String, String>>,
     shadowed_autoloads: Arc<BTreeSet<String>>,
@@ -93,6 +98,7 @@ impl Default for Modules {
             loaded: Arc::new(BTreeMap::from([("zsh/main".into(), BTreeSet::new())])),
             autoload: Arc::new(auto),
             shadowed_autoloads: Arc::default(),
+            curses: Arc::default(),
         }
     }
 }
@@ -156,6 +162,7 @@ impl Modules {
     }
 }
 
+mod curses;
 mod services;
 pub(super) use services::{fixed_zone, format_time};
 impl Shell<'_> {
@@ -402,6 +409,7 @@ impl Shell<'_> {
     fn note_module_unloaded(&mut self, module: &str) {
         match module {
             "zsh/watch" => self.clear_watch_state(),
+            "zsh/curses" => self.modules.curses = Arc::default(),
             "zsh/sched" => self.sched_events.clear(),
             "zsh/zprof" => {
                 self.profile.clear();

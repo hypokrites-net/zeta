@@ -466,6 +466,8 @@ impl Shell<'_> {
             )])),
             "langinfo" => self.locale_info(),
             "terminfo" => Data::association(self.terminal_caps()),
+            "ZCURSES_WINDOWS" | "zcurses_windows" => self.modules.curses.names(),
+            "ZCURSES_ATTRS" | "zcurses_attrs" => curses::attributes(),
             "mapfile" => Data::association(self.mapfile_scan()),
             ".zle.hlgroups" => Data::Association(self.hlgroups.0.clone()),
             ".zle.sgr" => Data::association(
@@ -783,6 +785,7 @@ impl Shell<'_> {
     ) -> Result<i32> {
         match name {
             "zpty" => self.zpty(args, fds),
+            "zcurses" => self.zcurses(args, fds),
             "compdescribe" | "compgroups" | "comptags" | "comptry" | "compvalues"
             | "comparguments" | "compfiles" | "compquote" => self.computil(name, args, fds),
             "compadd" | "compset" => self.completion_builtin(name, args, fds),

@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Added `zsh/curses` with `zcurses`, `ZCURSES_WINDOWS` and `ZCURSES_ATTRS`. The module draws buffered windows with VT escapes and uses the ZLE console for interactive input without linking ncurses.
+- Added timed keypad input, SGR mouse reports and the lowercase `zcurses_windows` and `zcurses_attrs` array names.
+
 - Added the `zsh/files` module with `chgrp`, `chmod`, `chown`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `sync` and their `zf_` variants.
 - Windows uses owner ACLs for modes and flushes open disk files for `sync`. Ownership changes report unsupported.
 - Added `zsh/watch` (`log`, `watch`/`WATCH`, `WATCHFMT`, `LOGCHECK`), `zsh/sched` (`sched`) and `zsh/zprof` (`zprof`, `zprof -c`). Linux login records come from utmp. Windows `log` reports that login records are not supported. Scheduled commands run before the prompt. `zprof` reports per-function call counts and self and total time.

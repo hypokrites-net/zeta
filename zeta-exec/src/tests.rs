@@ -5596,6 +5596,166 @@ num  calls                time                       self            name
 ";
 
 #[test]
+fn zcurses_resize_repaints_and_retains_cells() {
+    let (status, out, err) = eval(
+        r#"
+        zcurses init >/dev/null
+        zcurses resize 2 3 nosave
+        zcurses char stdscr X
+        zcurses resize 1 2 endwin_nosave
+        zcurses end >/dev/null
+        zcurses refresh
+        zcurses end >/dev/null
+    "#,
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out.matches("\x1b[?1049l").count(), 1);
+    assert_eq!(
+        out.matches("\x1b[?1049h\x1b[2J\x1b[1;1H\x1b[0;39;49mX \x1b[0m")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn zcurses_checks_bounds_and_preserves_input() {
+    expect(
+        r#"
+        zmodload zsh/curses
+        zcurses init >/dev/null
+        zcurses resize 2 4
+        zcurses addwin outside 2 4 1 1 || print outside
+        zcurses resize 2147483647 2147483647 || print huge
+        zcurses attr stdscr bold bogus || print invalid
+        zcurses scroll stdscr on
+        zcurses string stdscr 12345678
+        zcurses move stdscr 0 0
+        zcurses querychar stdscr
+        print $reply
+        zcurses input stdscr c k <<<$'\ez' >/dev/null
+        zcurses input stdscr >/dev/null
+        print $REPLY
+        zcurses end >/dev/null
+        zmodload -u zsh/curses
+        zmodload zsh/curses
+        print $#ZCURSES_WINDOWS
+    "#,
+        0,
+        "outside\nhuge\ninvalid\n5 default/default\nz\n0\n",
+    );
+    let (status, _, err) = eval("zmodload zsh/curses; ZCURSES_ATTRS=bad");
+    assert_ne!(status.last, 0);
+    assert!(err.contains("read-only variable: ZCURSES_ATTRS"), "{err}");
+}
+
+#[test]
+fn zcurses_shared_windows_and_lifetime() {
+    expect(
+        r#"
+        zmodload zsh/curses
+        print $ZCURSES_ATTRS
+        zcurses refresh || print inactive
+        zcurses init >/dev/null
+        zcurses addwin panel 4 8 1 2
+        zcurses addwin sub 2 3 2 4 panel
+        zcurses delwin panel || print busy
+        zcurses move sub 1 1
+        zcurses attr sub bold underline red/blue
+        zcurses char sub Ω
+        zcurses position sub pos
+        zcurses move panel 2 3
+        zcurses querychar panel
+        zcurses end >/dev/null
+        print $ZCURSES_WINDOWS
+        print $pos
+        print $reply
+        zcurses init >/dev/null
+        zcurses delwin sub && zcurses delwin panel
+        zcurses delwin stdscr || print $zcurses_windows
+        zcurses end >/dev/null
+    "#,
+        0,
+        "blink bold dim reverse standout underline\ninactive\nbusy\nstdscr panel sub\n1 1 2 4 2 3\nΩ red/blue bold underline\nstdscr\n",
+    );
+}
+
+#[test]
+fn zcurses_buffered_refresh() {
+    expect(
+        r#"
+        zcurses init
+        zcurses addwin box 1 3 1 2
+        zcurses string box ab
+        print -n ready
+        zcurses refresh box
+        zcurses refresh box
+        zcurses touch box
+        zcurses refresh box
+        zcurses end
+    "#,
+        0,
+        concat!(
+            "\x1b[?1049h\x1b[2Jready",
+            "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
+            "\x1b[2;5H",
+            "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
+            "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?1049l"
+        ),
+    );
+}
+
+#[test]
+fn zcurses_scroll_resize_and_background() {
+    expect(
+        r#"
+ zcurses init >/dev/null
+ zcurses resize 0 0 || print failed
+ zcurses addwin a 3 5 1 1
+ zcurses border a
+ zcurses querychar a corner
+ zcurses bg a @. dim 128/200
+ zcurses move a 1 1
+ zcurses string a abc
+ zcurses scroll a 1
+ zcurses move a 0 1
+ zcurses querychar a saved
+ zcurses clear a eol
+ zcurses querychar a
+ zcurses resize 3 4
+ zcurses position a pos
+ zcurses move a 2 0 || print clipped
+ zcurses end >/dev/null
+ print $corner
+ print $saved
+ print $reply
+ print $pos
+ "#,
+        0,
+        "clipped\n┌ default/default\na 128/200 dim\n. 128/200 dim\n0 1 1 1 2 3\n",
+    )
+}
+
+#[test]
+fn zcurses_timed_keys_and_mouse() {
+    expect(
+        r#"
+ zcurses init >/dev/null
+ zcurses timeout stdscr 0
+ zcurses input stdscr >/dev/null || print empty
+ zcurses input stdscr <<<Ω >/dev/null
+ zcurses input stdscr c k <<<$'\e[A' >/dev/null
+ print "$REPLY:$c:$k"
+ zcurses mouse delay 0 +motion
+ zcurses input stdscr c k m <<<$'\e[<20;8;3M' >/dev/null
+ print $k $m
+ zcurses end >/dev/null
+ "#,
+        0,
+        "empty\nΩ::UP\nMOUSE 0 7 2 0 PRESSED1 SHIFT CTRL\n",
+    )
+}
+
+#[test]
 fn watch_parameters_default_and_tie() {
     expect(
         "zmodload zsh/watch; unset watch WATCH; print -r -- $LOGCHECK; print -r -- \"$WATCHFMT\"; print -r -- ${+watch} ${+LOGCHECK}; WATCH=alice:bob; print -r -- $watch; watch=(c d); print -r -- $WATCH",
