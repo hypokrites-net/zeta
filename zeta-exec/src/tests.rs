@@ -4721,3 +4721,90 @@ fn hlgroup_exposes_hlgroups_sgr_esc_and_prompt_expansion() {
         assert!(err.contains("read-only variable"), "{script}: {err}");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_resource_limits() {
+    let (status, out, err) = eval(
+        "limit cputime 2m; limit addressspace 2m; ulimit -u 7; (ulimit -t 1; ulimit -t); limit cputime; limit addressspace; ulimit -u; unlimit; ulimit -t",
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        "1\ncputime         0:02:00\naddressspace    2MB\n7\nunlimited\n"
+    );
+    for cmd in [
+        "ulimit -n",
+        "limit filesize 1",
+        "unlimit descriptors",
+        "cap",
+        "getcap x",
+        "setcap = x",
+    ] {
+        let (status, out, err) = eval(cmd);
+        assert_eq!(status.last, 1, "{cmd} {err}");
+        assert!(
+            out.is_empty() && err.contains("not supported on this platform"),
+            "{cmd} {err}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_umask_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, out, err) = eval_at(
+        "umask 077; (umask 022; umask); umask; print ok > new; zmodload zsh/mapfile; mapfile[mapped]=data; sysopen -w -u 8 -o creat created; umask 777; print more >> new; print locked > locked",
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "022\n077\n");
+    for name in ["new", "created", "mapped"] {
+        let file = fs::File::open(dir.path().join(name)).unwrap();
+        assert!(platform::private_acl(&file, true).unwrap(), "{name}");
+    }
+    assert_eq!(
+        fs::File::open(dir.path().join("locked"))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok\nmore\n");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn symbolic_umask() {
+    expect(
+        "umask 0; umask u=rwx,g=rx,o=; umask -S; umask; umask g+w; umask",
+        0,
+        "u=rwx,g=rx,o=\n027\n007\n",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_capability_commands() {
+    let (status, out, err) = eval("zmodload zsh/cap; cap");
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert!(out.contains('='));
+    let dir = tempfile::tempdir().unwrap();
+    let (status, _, err) = eval_at("getcap missing another", dir.path());
+    assert_eq!(status.last, 1);
+    assert!(err.contains("missing") && err.contains("another"));
+    assert_eq!(eval("setcap invalid missing").0.last, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cap_drop_is_local_to_the_calling_thread() {
+    // Never drop capabilities on the test harness thread.
+    let before = platform::cap::get().unwrap();
+    std::thread::spawn(|| {
+        expect("cap '=' && cap", 0, "=\n");
+    })
+    .join()
+    .unwrap();
+    assert_eq!(platform::cap::get().unwrap(), before);
+}

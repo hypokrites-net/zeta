@@ -10,6 +10,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub(crate) mod cap;
 #[cfg(feature = "pty-driver")]
 #[allow(unsafe_code)]
 pub mod suite;
@@ -180,8 +183,18 @@ pub(crate) struct JobStage {
 }
 #[cfg(target_os = "linux")]
 pub(crate) use unix::inherited_mask;
+#[cfg(windows)]
+pub(crate) fn inherited_mask() -> io::Result<u32> {
+    Ok(0)
+}
+#[cfg(windows)]
+pub(crate) fn get_limit(_: u32) -> io::Result<[u64; 2]> {
+    Ok([u64::MAX; 2])
+}
 #[cfg(target_os = "linux")]
 pub(crate) use unix::locale_info;
+#[cfg(windows)]
+pub(crate) use windows::validate_limit;
 
 pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
     let t = calendar_time(start, false)?;
@@ -290,6 +303,12 @@ impl FileOpen {
                 None => opts.open(path),
             });
         }
+        #[cfg(windows)]
+        if (self.create || self.exclusive)
+            && let Some(mask) = environment.creation_mask.filter(|m| m & 0o666 != 0)
+        {
+            return windows::masked_open(path, self, mask);
+        }
         let _ = environment;
         opts.open(path)
     }
@@ -322,13 +341,13 @@ pub(crate) struct Environment {
     pub ignore_quit: bool,
     #[cfg(unix)]
     pub substitution_dispositions: BTreeMap<i32, bool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub creation_mask: Option<u32>,
     #[cfg(all(test, target_os = "linux"))]
     refuse_mask_isolation: bool,
     #[cfg(all(test, target_os = "linux"))]
     probe_spawn_mask: Option<fn(Option<u32>) -> io::Error>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub limits: BTreeMap<u32, [u64; 2]>,
     #[cfg(target_os = "linux")]
     pub limit_worker: Option<PathBuf>,
@@ -346,7 +365,8 @@ impl Environment {
 
     #[cfg(windows)]
     pub(crate) fn same_values(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.values, &other.values) || self.values == other.values
+        self.limits == other.limits
+            && (Arc::ptr_eq(&self.values, &other.values) || self.values == other.values)
     }
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.values.values().filter_map(|(name, _)| name.to_str())
@@ -371,13 +391,13 @@ impl Environment {
             ignore_quit: false,
             #[cfg(unix)]
             substitution_dispositions: BTreeMap::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             creation_mask: None,
             #[cfg(all(test, target_os = "linux"))]
             refuse_mask_isolation: false,
             #[cfg(all(test, target_os = "linux"))]
             probe_spawn_mask: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             limits: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             limit_worker: None,

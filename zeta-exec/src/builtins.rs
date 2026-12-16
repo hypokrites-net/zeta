@@ -59,7 +59,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "emulate",
     "alias",
     "unalias",
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     "umask",
     "hash",
     "rehash",
@@ -1549,35 +1549,8 @@ impl Shell<'_> {
                     .ok_or_else(|| Fault::error("directory stack empty"))?;
                 self.change_directory(&[b"--".to_vec(), first.clone()], fds, Some(rest.to_vec()))
             }
-            #[cfg(target_os = "linux")]
-            "umask" => {
-                match args {
-                    [] => {
-                        let mask = match self.environment.creation_mask {
-                            Some(mask) => mask,
-                            None => platform::inherited_mask()?,
-                        };
-                        writeln!(
-                            platform::file(fds, 1)?,
-                            "{mask:0width$o}",
-                            width = if mask & 0o700 != 0 { 4 } else { 3 }
-                        )?;
-                    }
-                    [arg] => {
-                        let mask = std::str::from_utf8(arg)
-                            .ok()
-                            .filter(|s| {
-                                !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'7'))
-                            })
-                            .and_then(|s| u32::from_str_radix(s, 8).ok())
-                            .filter(|&n| n <= 0o777)
-                            .ok_or_else(|| Fault::error("umask: expected an octal mask"))?;
-                        self.environment.creation_mask = Some(mask);
-                    }
-                    _ => return Err(Fault::error("umask: too many arguments")),
-                }
-                Ok(0)
-            }
+            #[cfg(any(windows, target_os = "linux"))]
+            "umask" => self.umask(args, fds),
             "zmodload" => self.zmodload(args, fds).map_err(|e| Fault {
                 builtin: Some("zmodload"),
                 ..e
@@ -1602,7 +1575,9 @@ impl Shell<'_> {
             "jobs" | "wait" | "fg" | "bg" | "disown" | "kill" | "suspend" => {
                 self.job_builtin(name, args, fds)
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
+            "cap" | "getcap" | "setcap" => self.capability_builtin(name, args, fds),
+            #[cfg(any(windows, target_os = "linux"))]
             "ulimit" | "limit" | "unlimit" => {
                 self.resource_builtin(name, args, fds).map_err(|e| Fault {
                     builtin: Some(match name {

@@ -563,3 +563,53 @@ fn an_elevated_default_owner_is_ours_and_other_owners_are_not() {
     let default = default_owner().unwrap();
     assert!(owner_is_ours(default, user, default));
 }
+
+// Keep the descriptor on the create operation. Windows ignores it for existing
+// files. Never grant access to Everyone to emulate POSIX group or other bits.
+// When these classes are restricted, conservatively keep only the owner.
+pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
+    let sid = current_sid_string()?;
+    let mut rights = DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
+    if mask & 0o400 == 0 {
+        rights |= FILE_GENERIC_READ;
+    }
+    if mask & 0o200 == 0 {
+        rights |= FILE_GENERIC_WRITE;
+    }
+    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P(A;;0x{rights:x};;;{sid})"))?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    let mut access = if opts.read { FILE_GENERIC_READ } else { 0 };
+    if opts.append {
+        access |= FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
+    } else if opts.write {
+        access |= FILE_GENERIC_WRITE;
+    }
+    let how = if opts.exclusive {
+        CREATE_NEW
+    } else if opts.truncate {
+        CREATE_ALWAYS
+    } else {
+        OPEN_ALWAYS
+    };
+    let path = wide(path.as_os_str())?;
+    // SAFETY: path and security descriptor stay alive for CreateFileW.
+    let raw = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &sa,
+            how,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(raw) })
+}

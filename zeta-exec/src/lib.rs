@@ -27,8 +27,10 @@ mod jobs;
 mod modifiers;
 mod zpty;
 pub use jobs::execute_worker;
+#[cfg(any(windows, target_os = "linux"))]
+mod capabilities;
 pub mod history;
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 mod limits;
 mod noexec;
 mod output;

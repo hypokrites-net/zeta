@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 const CATALOG: &[(&str, &str)] = &[
     ("zsh/main", ""),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
+    ("zsh/cap", "b:cap b:getcap b:setcap"),
+    #[cfg(any(windows, target_os = "linux"))]
     ("zsh/rlimits", "b:ulimit b:limit b:unlimit"),
     ("zsh/zle", "b:bindkey b:zle"),
     ("zsh/zleparameter", "p:widgets p:keymaps"),

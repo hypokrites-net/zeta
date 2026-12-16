@@ -1,5 +1,8 @@
 use super::*;
 mod permissions;
+pub(crate) use permissions::masked_open;
+mod limits;
+pub(crate) use limits::validate_limit;
 pub(crate) use permissions::{
     ancestor_access, check_access, file_access, handle_access, identity, identity_name,
 };
@@ -661,7 +664,8 @@ pub(super) fn spawn(
     // SAFETY: all pointers refer to live NUL-terminated buffers or the
     // initialized startup structures above. Returned handles are newly owned.
     unsafe {
-        let job = if grouped {
+        let limits = limits::settings(environment)?;
+        let job = if grouped || limits.is_some() {
             let raw = CreateJobObjectW(ptr::null(), ptr::null());
             if raw.is_null() {
                 return Err(io::Error::last_os_error());
@@ -670,6 +674,9 @@ pub(super) fn spawn(
         } else {
             None
         };
+        if let (Some(job), Some(info)) = (&job, limits) {
+            limits::apply(job, &info)?;
+        }
         if CreateProcessW(
             path.as_ptr(),
             line.as_mut_ptr(),
@@ -678,11 +685,8 @@ pub(super) fn spawn(
             i32::from(!handles.is_empty()),
             EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT
-                | if grouped {
-                    CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
-                } else {
-                    0
-                },
+                | if grouped { CREATE_NEW_PROCESS_GROUP } else { 0 }
+                | if job.is_some() { CREATE_SUSPENDED } else { 0 },
             env_block.as_ptr().cast(),
             cwd.as_ptr(),
             &startup.StartupInfo,

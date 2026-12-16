@@ -513,15 +513,15 @@ impl Shell<'_> {
             return Err(Fault::error("mapfile: empty filename"));
         }
         let path = word::file_path(&self.cwd, word::native(key)?);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true);
-        if append {
-            opts.append(true);
-        } else {
-            opts.truncate(true);
-        }
+        let opts = platform::FileOpen {
+            write: true,
+            create: true,
+            append,
+            truncate: !append,
+            ..Default::default()
+        };
         let mut file = opts
-            .open(&path)
+            .open(&path, &self.environment)
             .map_err(|e| Fault::path(&String::from_utf8_lossy(key), e))?;
         file.write_all(value)
             .map_err(|e| Fault::path(&String::from_utf8_lossy(key), e))?;

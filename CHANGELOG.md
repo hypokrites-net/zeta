@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Windows `umask` controls shell-created files. `limit`, `ulimit` and `unlimit` use job objects for child CPU time, process count and committed memory. Both platforms accept symbolic masks and `umask -S`.
+- Added `zsh/cap` for Linux process and file capabilities. Windows reports `cap`, `getcap` and `setcap` as unsupported.
+
 - xtask `--suites` fails a timed-out suite and continues after 300 seconds by default. Set `ZETA_SUITE_TIMEOUT_SECS` to a positive whole number of seconds. Native and zeta share the limit.
 
 - Redirection targets expand braces when MULTIOS is set, and each name receives the output, including a nested empty alternative. With MULTIOS unset, the target is one literal filename.

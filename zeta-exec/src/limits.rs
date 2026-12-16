@@ -1,8 +1,13 @@
 // Linux resource limits follow Src/Builtins/rlimits.c.
 // Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
 use super::*;
+#[cfg(target_os = "linux")]
 use std::{ffi::OsString, os::unix::process::CommandExt, process::Command};
 
+#[cfg(target_os = "linux")]
+const INFINITY: u64 = libc::RLIM_INFINITY;
+#[cfg(windows)]
+const INFINITY: u64 = u64::MAX;
 struct Resource {
     id: u32,
     flag: char,
@@ -12,7 +17,17 @@ struct Resource {
 }
 macro_rules! resources {
     ($(($id:ident, $flag:literal, $name:literal, $unit:literal, $desc:literal)),+ $(,)?) => {
-        const RESOURCES: &[Resource] = &[$(Resource { id: libc::$id, flag: $flag, name: $name, unit: $unit, description: $desc }),+];
+        #[cfg(windows)]
+        #[allow(non_camel_case_types)]
+        #[repr(u32)]
+        pub(crate) enum Id { $($id),+ }
+        const RESOURCES: &[Resource] = &[$(Resource {
+            #[cfg(windows)]
+            id: Id::$id as u32,
+            #[cfg(target_os="linux")]
+            id: libc::$id,
+            flag: $flag, name: $name, unit: $unit, description: $desc
+        }),+];
     };
 }
 resources![
@@ -70,6 +85,7 @@ resources![
     ),
 ];
 
+#[cfg(target_os = "linux")]
 pub fn limited_exec(args: &[OsString]) -> io::Error {
     let invalid = || io::Error::other("invalid limited exec arguments");
     let [limits, path, name, argv @ ..] = args else {
@@ -93,6 +109,19 @@ pub fn limited_exec(args: &[OsString]) -> io::Error {
 }
 
 impl Resource {
+    fn supported(&self) -> bool {
+        cfg!(target_os = "linux") || matches!(self.flag, 't' | 'u' | 'v')
+    }
+    fn check(&self) -> Result<()> {
+        if self.supported() {
+            Ok(())
+        } else {
+            Err(Fault::error(format!(
+                "{}: not supported on this platform",
+                self.name
+            )))
+        }
+    }
     fn by_name(name: &str) -> Result<&'static Self> {
         if let Ok(id) = name.parse::<u32>() {
             return RESOURCES
@@ -112,7 +141,7 @@ impl Resource {
         Ok(r)
     }
     fn display(&self, value: u64, ulimit: bool) -> String {
-        if value == libc::RLIM_INFINITY {
+        if value == INFINITY {
             return "unlimited".into();
         }
         if ulimit {
@@ -164,6 +193,7 @@ impl Resource {
 
 impl Shell<'_> {
     fn limit_pair(&self, r: &Resource) -> Result<[u64; 2]> {
+        r.check()?;
         if let Some(pair) = self.environment.limits.get(&r.id) {
             return Ok(*pair);
         }
@@ -179,7 +209,7 @@ impl Shell<'_> {
     ) -> Result<()> {
         let [old_soft, old_hard] = self.limit_pair(r)?;
         let value = match value {
-            "unlimited" if hard => libc::RLIM_INFINITY,
+            "unlimited" if hard => INFINITY,
             "unlimited" | "hard" => old_hard,
             _ => r.parse(value, ulimit)?,
         };
@@ -202,7 +232,12 @@ impl Shell<'_> {
         if current > maximum {
             return Err(Fault::error("limit exceeds hard limit"));
         }
-        self.environment.limit_worker = self.worker.clone();
+        #[cfg(windows)]
+        platform::validate_limit(r.id, value)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.environment.limit_worker = self.worker.clone();
+        }
         self.environment.limits.insert(r.id, [current, maximum]);
         Ok(())
     }
@@ -311,7 +346,15 @@ impl Shell<'_> {
             }
         }
         if all {
-            selected.extend(RESOURCES.iter().map(|r| (r.id, r)));
+            selected.extend(
+                RESOURCES
+                    .iter()
+                    .filter(|r| r.supported())
+                    .map(|r| (r.id, r)),
+            );
+        }
+        for r in selected.values() {
+            r.check()?;
         }
         let heading = selected.len() > 1;
         let mut out = platform::file(fds, 1)?;
@@ -335,4 +378,103 @@ impl Shell<'_> {
         }
         Ok(0)
     }
+}
+
+impl Shell<'_> {
+    pub(super) fn umask(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let symbolic = args.first().is_some_and(|v| v == b"-S");
+        let args = &args[usize::from(symbolic)..];
+        let args = match args {
+            [dash, rest @ ..] if dash == b"--" => rest,
+            _ => args,
+        };
+        let current = || match self.environment.creation_mask {
+            Some(mask) => Ok(mask),
+            None => platform::inherited_mask(),
+        };
+        match args {
+            [] => {
+                let mask = current()?;
+                let mut out = platform::file(fds, 1)?;
+                if symbolic {
+                    for (class, shift) in [('u', 6), ('g', 3), ('o', 0)] {
+                        if shift != 6 {
+                            write!(out, ",")?;
+                        }
+                        write!(out, "{class}=")?;
+                        for (bit, c) in [(4, 'r'), (2, 'w'), (1, 'x')] {
+                            if mask & (bit << shift) == 0 {
+                                write!(out, "{c}")?;
+                            }
+                        }
+                    }
+                    writeln!(out)?;
+                } else {
+                    writeln!(
+                        out,
+                        "{mask:0width$o}",
+                        width = if mask & 0o700 != 0 { 4 } else { 3 }
+                    )?;
+                }
+            }
+            [arg] if arg.first().is_some_and(u8::is_ascii_digit) => {
+                let mask = std::str::from_utf8(arg)
+                    .ok()
+                    .and_then(|s| u32::from_str_radix(s, 8).ok())
+                    .filter(|&n| n <= 0o777)
+                    .ok_or_else(|| Fault::error("umask: expected an octal mask"))?;
+                self.environment.creation_mask = Some(mask);
+            }
+            [arg] => self.environment.creation_mask = Some(symbolic_mask(current()?, arg)?),
+            _ => return Err(Fault::error("umask: too many arguments")),
+        }
+        Ok(0)
+    }
+}
+
+fn symbolic_mask(mask: u32, arg: &[u8]) -> Result<u32> {
+    let invalid = || Fault::error("umask: invalid symbolic mode");
+    let mut mode = !mask & 0o777;
+    for mut clause in arg.split(|&c| c == b',') {
+        let mut who = 0;
+        while let Some((&c, rest)) = clause.split_first() {
+            who |= match c {
+                b'u' => 0o700,
+                b'g' => 0o070,
+                b'o' => 0o007,
+                b'a' => 0o777,
+                _ => break,
+            };
+            clause = rest;
+        }
+        if who == 0 {
+            who = 0o777;
+        }
+        if clause.is_empty() {
+            return Err(invalid());
+        }
+        while let Some((&op, rest)) = clause.split_first() {
+            clause = rest;
+            let mut bits = 0;
+            while let Some((&c, rest)) = clause.split_first() {
+                bits |= match c {
+                    b'r' => 0o444,
+                    b'w' => 0o222,
+                    b'x' => 0o111,
+                    b'u' => (mode >> 6) * 0o111,
+                    b'g' => ((mode >> 3) & 7) * 0o111,
+                    b'o' => (mode & 7) * 0o111,
+                    _ => break,
+                };
+                clause = rest;
+            }
+            match op {
+                b'=' => mode = (mode & !who) | (bits & who),
+                b'+' => mode |= bits & who,
+                b'-' => mode &= !(bits & who),
+                _ => return Err(invalid()),
+            }
+        }
+    }
+    Ok(!mode & 0o777)
 }
