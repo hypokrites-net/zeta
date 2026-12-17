@@ -87,7 +87,18 @@ pub(crate) struct Pattern {
     captures: usize,
     pub(super) flags: Flags,
 }
+pub(super) const OPERATORS: [&str; 14] = [
+    "?", "*", "[", "<", "|", "(", "~", "^", "#", "?(", "*(", "+(", "!(", "@(",
+];
+pub(super) fn disabled(mask: u16, c: char) -> bool {
+    mask != 0
+        && OPERATORS[..9]
+            .iter()
+            .position(|s| s.starts_with(c))
+            .is_some_and(|i| mask & (1 << i) != 0)
+}
 struct Parser<'a> {
+    disabled: u16,
     shell: Option<&'a Runtime>,
     chars: Vec<char>,
     at: usize,
@@ -135,7 +146,7 @@ impl Parser<'_> {
             } else {
                 Node::Exclude(Box::new(base), except)
             });
-            if !self.eat('|') {
+            if disabled(self.disabled, '|') || !self.eat('|') {
                 break;
             }
         }
@@ -147,6 +158,7 @@ impl Parser<'_> {
     }
     fn exclusion(&self) -> bool {
         self.extended
+            && !disabled(self.disabled, '~')
             && self.peek() == Some('~')
             && !matches!(self.chars.get(self.at + 1), None | Some(')' | '|'))
     }
@@ -155,16 +167,26 @@ impl Parser<'_> {
             return None;
         }
         let mut seq = vec![];
-        while !matches!(self.peek(), None | Some(')' | '|')) && !self.exclusion() {
+        while let Some(next) = self.peek() {
+            if (next == '|' && !disabled(self.disabled, '|'))
+                || (next == ')' && (depth > 0 || !disabled(self.disabled, '(')))
+                || self.exclusion()
+            {
+                break;
+            }
             let c = self.take()?;
+            let ksh = flags.ksh
+                && (self.disabled == 0
+                    || !OPERATORS[9..]
+                        .iter()
+                        .enumerate()
+                        .any(|(i, s)| s.starts_with(c) && self.disabled & (1 << (9 + i)) != 0));
             let mut node = match c {
-                '@' if flags.ksh
-                    && self.extended
-                    && self.chars[self.at..].starts_with(&['(', '#']) =>
-                {
+                c if disabled(self.disabled, c) => Node::Atom(Atom::Literal(c), *flags),
+                '@' if ksh && self.extended && self.chars[self.at..].starts_with(&['(', '#']) => {
                     continue;
                 }
-                '@' | '!' | '+' | '*' | '?' if flags.ksh && self.eat('(') => {
+                '@' | '!' | '+' | '*' | '?' if ksh && self.eat('(') => {
                     let group = flags.capture.then(|| {
                         self.captures += 1;
                         self.captures - 1
@@ -181,7 +203,7 @@ impl Parser<'_> {
                         _ => *body,
                     }
                 }
-                '(' if self.extended && self.eat('#') => {
+                '(' if self.extended && !disabled(self.disabled, '#') && self.eat('#') => {
                     while !self.eat(')') {
                         match self.take()? {
                             'i' => flags.case = Case::Fold,
@@ -232,9 +254,12 @@ impl Parser<'_> {
                 '\\' => Node::Atom(Atom::Literal(self.take().unwrap_or('\\')), *flags),
                 c => Node::Atom(Atom::Literal(c), *flags),
             };
-            if self.extended && self.eat('#') {
+            if self.extended && !disabled(self.disabled, '#') && self.eat('#') {
                 node = Node::Repeat(Box::new(node), self.eat('#'));
-            } else if self.extended && self.chars[self.at..].starts_with(&['(', '#', 'c']) {
+            } else if self.extended
+                && !disabled(self.disabled, '#')
+                && self.chars[self.at..].starts_with(&['(', '#', 'c'])
+            {
                 self.at += 3;
                 let min = self.decimal();
                 let max = if self.eat(',') {
@@ -861,9 +886,11 @@ impl Pattern {
     ) -> Result<Self> {
         // Dynamic character classes embed the current IFS or WORDCHARS. Avoid
         // caching bracket classes containing a named class when a shell is present.
-        let Some(shell) =
-            shell.filter(|_| source.len() <= 1024 && !source.windows(2).any(|s| s == b"[:"))
-        else {
+        let Some(shell) = shell.filter(|sh| {
+            sh.disabled.patterns == 0
+                && source.len() <= 1024
+                && !source.windows(2).any(|s| s == b"[:")
+        }) else {
             return Self::parse(source, extended, flags, shell);
         };
         let mut cache = shell.pattern_cache.lock().unwrap();
@@ -887,6 +914,7 @@ impl Pattern {
     fn parse(source: &[u8], extended: bool, flags: Flags, shell: Option<&Runtime>) -> Result<Self> {
         key_span!(PatternCompile);
         let mut parser = Parser {
+            disabled: shell.map_or(0, |sh| sh.disabled.patterns),
             shell,
             chars: chars(source),
             at: 0,
@@ -1068,4 +1096,37 @@ fn cached_patterns_follow_lexical_options_and_live_character_classes() {
     assert!(sh.compile_pattern(b"[[:IFS:]]").unwrap().matches(b":"));
     sh.evaluate(b"IFS=,", "test", &fds).unwrap();
     assert!(!sh.compile_pattern(b"[[:IFS:]]").unwrap().matches(b":"));
+}
+
+#[test]
+fn toggles_change_cached_extended_and_ksh_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.options.insert("extendedglob");
+    sh.options.insert("kshglob");
+    for (op, source, value) in [
+        ("^", "^red", "blue"),
+        ("~", "*~red", "blue"),
+        ("|", "(red|blue)", "blue"),
+        ("(", "(red)", "red"),
+        ("@(", "@(red)", "red"),
+        ("+(", "+(ab)", "abab"),
+        ("!(", "!(red)", "blue"),
+        ("*(", "*(ab)", ""),
+        ("?(", "?(ab)", ""),
+    ] {
+        for (cmd, expected) in [("enable", true), ("disable", false), ("enable", true)] {
+            sh.evaluate(format!("{cmd} -p '{op}'").as_bytes(), "test", &fds)
+                .unwrap();
+            assert_eq!(
+                sh.compile_pattern(source.as_bytes())
+                    .unwrap()
+                    .matches(value.as_bytes()),
+                expected,
+                "{cmd} {op}"
+            );
+        }
+    }
 }

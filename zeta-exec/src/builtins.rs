@@ -58,6 +58,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "kill",
     "suspend",
     "enable",
+    "disable",
     "unfunction",
     "autoload",
     "functions",
@@ -449,6 +450,16 @@ pub(super) fn option_default(name: &str, mode: &str) -> bool {
         | "sharehistory" | "singlelinezle" => mode == "ksh",
         "unset" => mode != "csh",
         _ => false,
+    }
+}
+
+// The runtime stores two options in negative form. Expose the positive
+// spelling consistently in setopt and the options association.
+pub(super) fn option_name(key: &str) -> (&str, bool) {
+    match key {
+        "norcs" => ("rcs", true),
+        "nounset" => ("unset", true),
+        _ => (key, false),
     }
 }
 
@@ -872,7 +883,8 @@ impl Shell<'_> {
                                 .first()
                                 .and_then(|f| std::str::from_utf8(&f.bytes).ok())
                                 .is_some_and(|n| {
-                                    DECLARATIONS.contains(&n)
+                                    !self.disabled.builtins.contains(n.as_bytes())
+                                        && DECLARATIONS.contains(&n)
                                         || (n == "private"
                                             && precommand != Some("command")
                                             && self.modules.available('b', "private"))
@@ -1065,6 +1077,7 @@ impl Shell<'_> {
         // assignment inherits the status of a substitution in its operands.
         self.substitution_status = None;
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
+            && !self.disabled.builtins.contains(name.as_bytes())
             && (DECLARATIONS.contains(&name)
                 || (name == "private"
                     && cmd.precommand != Some("command")
@@ -1707,8 +1720,7 @@ impl Shell<'_> {
             }
             "times" => Err(Fault::error("too many arguments")),
             "trap" => self.trap_builtin(args, fds),
-            "enable" if args.first().is_some_and(|v| v == b"-p") => Ok(0),
-            "enable" => Err(Fault::error("unsupported arguments")),
+            "enable" | "disable" => self.toggle(name == "enable", args, fds),
             "alias" | "unalias" => self.alias_command(name, args, fds),
             "hash" | "unhash" | "rehash" => self.directory_hash(name, args, fds),
             "getopts" => self.getopts(args, fds),
@@ -1961,9 +1973,20 @@ impl Shell<'_> {
                 }
                 continue;
             }
-            let (category, path) = if !external && self.functions.contains_key(arg) {
+            let (category, path) = if !external
+                && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
+            {
+                ("alias", None)
+            } else if !external
+                && !DECLARATIONS.contains(&n.as_ref())
+                && zeta_lex::reserved_word(&n)
+                && self.disabled.words & zeta_lex::keyword_bit(&n) == 0
+            {
+                ("reserved", None)
+            } else if !external && self.functions.contains_key(arg) {
                 ("function", None)
             } else if !external
+                && !self.disabled.builtins.contains(arg)
                 && (BUILTINS.contains(&&*n)
                     || DECLARATIONS.contains(&&*n)
                     || self.modules.available('b', &n))
@@ -2106,6 +2129,8 @@ impl Shell<'_> {
                 && let Some(i) = a.iter().position(|&b| b == b'=')
             {
                 let key = &a[..i];
+                self.disabled.aliases.remove(key);
+                self.disabled.global.remove(key);
                 if flags.contains('g') {
                     self.aliases.remove(key);
                     self.global_aliases.insert(key.into(), a[i + 1..].into());
@@ -2466,11 +2491,8 @@ impl Shell<'_> {
             }
             let mut names: Vec<_> = OPTION_NAMES
                 .iter()
-                .map(|&name| match name {
-                    "norcs" => "rcs",
-                    "nounset" => "unset",
-                    name => name,
-                })
+                .copied()
+                .map(|key| option_name(key).0)
                 .collect();
             names.sort_unstable();
             let set = cmd == "setopt";
@@ -3560,5 +3582,169 @@ impl Shell<'_> {
             }
         }
         Ok(i32::from(ended))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Disabled {
+    pub words: u64,
+    pub patterns: u16,
+    pub builtins: std::collections::BTreeSet<Vec<u8>>,
+    aliases: SharedMap<Vec<u8>, Vec<u8>>,
+    global: SharedMap<Vec<u8>, Vec<u8>>,
+    pub functions: functions::Functions,
+}
+
+impl Shell<'_> {
+    fn toggle(&mut self, enable: bool, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let (kind, names) = match args.split_first() {
+            Some((flag, rest)) if flag.starts_with(b"-") => (
+                match flag.as_slice() {
+                    b"--" => b'b',
+                    b"-a" => b'a',
+                    b"-f" => b'f',
+                    b"-r" => b'r',
+                    b"-p" => b'p',
+                    _ => return Err(Fault::error("invalid enable/disable option")),
+                },
+                rest,
+            ),
+            _ => (b'b', args),
+        };
+        if names.is_empty() {
+            let mut list = std::collections::BTreeSet::<&[u8]>::new();
+            let d = &self.disabled;
+            match kind {
+                b'a' => {
+                    let (regular, global) = if enable {
+                        (&self.aliases, &self.global_aliases)
+                    } else {
+                        (&d.aliases, &d.global)
+                    };
+                    list.extend(regular.keys().chain(global.keys()).map(Vec::as_slice));
+                }
+                b'f' => list.extend(
+                    if enable {
+                        &self.functions
+                    } else {
+                        &d.functions
+                    }
+                    .keys()
+                    .map(Vec::as_slice),
+                ),
+                b'r' => list.extend(
+                    zeta_lex::KEYWORDS
+                        .iter()
+                        .filter(|s| {
+                            zeta_lex::reserved_word(s)
+                                && (d.words & zeta_lex::keyword_bit(s) == 0) == enable
+                        })
+                        .map(|s| s.as_bytes()),
+                ),
+                b'p' => list.extend(
+                    pattern::OPERATORS
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| (d.patterns & (1 << i) == 0) == enable)
+                        .map(|(_, s)| s.as_bytes()),
+                ),
+                _ => list.extend(
+                    BUILTINS
+                        .iter()
+                        .chain(DECLARATIONS)
+                        .copied()
+                        .chain(self.modules.builtin_names())
+                        .map(|s| s.as_bytes())
+                        .filter(|s| d.builtins.contains(*s) != enable),
+                ),
+            }
+            let mut out = platform::file(fds, 1)?;
+            for n in list {
+                out.write_all(n)?;
+                writeln!(out)?;
+            }
+            return Ok(0);
+        }
+        let mut status = 0;
+        for key in names {
+            let name = String::from_utf8_lossy(key);
+            let sh: &mut Runtime = &mut self.state;
+            let d = &mut sh.disabled;
+            let found = match kind {
+                b'a' => {
+                    let mut moved = false;
+                    for (active, inactive) in [
+                        (&mut sh.aliases, &mut d.aliases),
+                        (&mut sh.global_aliases, &mut d.global),
+                    ] {
+                        let (from, to) = if enable {
+                            (inactive, active)
+                        } else {
+                            (active, inactive)
+                        };
+                        if let Some(v) = from.remove(key) {
+                            to.insert(key.clone(), v);
+                            moved = true;
+                        }
+                    }
+                    moved
+                }
+                b'f' => {
+                    let (from, to) = if enable {
+                        (&mut d.functions, &mut sh.functions)
+                    } else {
+                        (&mut sh.functions, &mut d.functions)
+                    };
+                    if let Some(f) = from.remove(key) {
+                        to.insert(key.clone(), f);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                b'r' if zeta_lex::reserved_word(&name) => {
+                    let bit = zeta_lex::keyword_bit(&name);
+                    if enable {
+                        d.words &= !bit
+                    } else {
+                        d.words |= bit
+                    }
+                    true
+                }
+                b'p' => {
+                    if let Some(i) = pattern::OPERATORS.iter().position(|&s| s == name) {
+                        if enable {
+                            d.patterns &= !(1 << i)
+                        } else {
+                            d.patterns |= 1 << i
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                b'b' if BUILTINS.contains(&name.as_ref())
+                    || DECLARATIONS.contains(&name.as_ref())
+                    || sh.modules.available('b', &name) =>
+                {
+                    if enable {
+                        d.builtins.remove(key);
+                    } else {
+                        d.builtins.insert(key.clone());
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if !found {
+                status = 1;
+                writeln!(
+                    platform::file(fds, 2)?,
+                    "{}: no such element: {name}",
+                    if enable { "enable" } else { "disable" }
+                )?;
+            }
+        }
+        Ok(status)
     }
 }

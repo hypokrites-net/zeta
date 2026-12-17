@@ -1952,16 +1952,19 @@ impl Shell<'_> {
                     }),
                     "options" => std::str::from_utf8(&key)
                         .ok()
-                        .filter(|n| crate::builtins::OPTION_NAMES.contains(n))
-                        .map(|n| {
-                            if self.options.contains(n) {
+                        .map(crate::builtins::option_key)
+                        .filter(|(key, _)| crate::builtins::OPTION_NAMES.contains(key))
+                        .map(|(key, invert)| {
+                            if self.options.contains(key) != invert {
                                 b"on".to_vec()
                             } else {
                                 b"off".to_vec()
                             }
                         }),
                     "builtins" => std::str::from_utf8(&key).ok().and_then(|name| {
-                        if crate::builtins::BUILTINS.contains(&name) {
+                        if self.disabled.builtins.contains(&key) {
+                            None
+                        } else if crate::builtins::BUILTINS.contains(&name) {
                             Some(b"defined".to_vec())
                         } else {
                             self.modules

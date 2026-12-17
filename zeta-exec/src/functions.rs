@@ -482,6 +482,7 @@ impl Shell<'_> {
             self.install_trap(sig, false)?;
             self.traps.remove(sig);
         }
+        self.disabled.functions.remove(&name);
         self.functions.insert(name, function);
         Ok(())
     }
@@ -651,7 +652,12 @@ impl Shell<'_> {
         if let Some(sticky) = self.functions.get(handler).and_then(|f| f.sticky.clone())
             && self.sticky.as_ref() != Some(&sticky)
         {
-            saved_mode = Some((self.options, self.emulation.clone(), self.sticky.clone()));
+            saved_mode = Some((
+                self.options,
+                self.emulation.clone(),
+                self.sticky.clone(),
+                self.disabled.patterns,
+            ));
             self.install_emulation(&sticky);
             self.sticky = Some(sticky.clone());
         }
@@ -676,7 +682,8 @@ impl Shell<'_> {
         if let Some(start) = started {
             self.profile_leave(name, start);
         }
-        if let Some((options, mode, sticky)) = saved_mode {
+        if let Some((options, mode, sticky, patterns)) = saved_mode {
+            self.disabled.patterns = patterns;
             self.options = options;
             self.emulation = mode;
             self.sticky = sticky;
@@ -982,7 +989,17 @@ impl Shell<'_> {
             [flag, cmd] if flag == b"-c" => Some(cmd),
             _ => return Err(Fault::error("invalid emulate arguments")),
         };
-        let saved = command.map(|_| (self.options, self.emulation.clone(), self.sticky.clone()));
+        if local && command.is_some() {
+            return Err(Fault::error("incompatible emulate options: -L and -c"));
+        }
+        let saved = command.map(|_| {
+            (
+                self.options,
+                self.emulation.clone(),
+                self.sticky.clone(),
+                self.disabled.patterns,
+            )
+        });
         let spec = Arc::new(Emulation {
             mode: mode.into(),
             reset,
@@ -994,9 +1011,10 @@ impl Shell<'_> {
                 self.options.insert(option);
             }
         }
-        if let (Some(code), Some((options, mode, sticky))) = (command, saved) {
+        if let (Some(code), Some((options, mode, sticky, patterns))) = (command, saved) {
             self.sticky = Some(spec);
             let result = self.evaluate(code, "(eval)", fds);
+            self.disabled.patterns = patterns;
             self.options = options;
             self.emulation = mode;
             self.sticky = sticky;
@@ -1119,11 +1137,8 @@ impl Shell<'_> {
                     )
                 };
                 if reset {
-                    let enabled = match key {
-                        "norcs" => !builtins::option_default("rcs", mode),
-                        "nounset" => !builtins::option_default("unset", mode),
-                        _ => builtins::option_default(key, mode),
-                    };
+                    let (name, invert) = builtins::option_name(key);
+                    let enabled = builtins::option_default(name, mode) ^ invert;
                     mask.insert(key);
                     if enabled {
                         values.insert(key);
@@ -1132,6 +1147,7 @@ impl Shell<'_> {
             }
             (mask, values)
         });
+        self.disabled.patterns = 0;
         self.options.apply(mask, values);
         for (name, on) in &spec.overrides {
             if *on {

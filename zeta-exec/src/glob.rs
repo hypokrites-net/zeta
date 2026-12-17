@@ -577,10 +577,15 @@ pub(super) fn numeric_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 }
 
 pub(super) fn magic(s: &[u8], extended: bool) -> bool {
+    active_magic(s, extended, 0)
+}
+fn active_magic(s: &[u8], extended: bool, mask: u16) -> bool {
     let mut iter = s.iter().copied().enumerate();
     while let Some((i, c)) = iter.next() {
         if c == b'\\' {
             iter.next();
+        } else if crate::pattern::disabled(mask, c as char) {
+            continue;
         } else if b"*?[(".contains(&c)
             || c == b'<' && zeta_lex::numeric_glob_len(&s[i..]).is_some()
             || extended && (b"#^".contains(&c) || c == b'~' && i > 0 && i + 1 < s.len())
@@ -698,7 +703,7 @@ impl Shell<'_> {
             ext,
             self.options.contains("kshglob"),
         );
-        if start.is_none() && !magic(&source, ext) {
+        if start.is_none() && !active_magic(&source, ext, self.disabled.patterns) {
             out.push(bytes);
             return Ok(());
         }
@@ -840,7 +845,10 @@ impl Shell<'_> {
         fds: &Descriptors,
         budget: &mut ScanBudget,
     ) -> std::result::Result<Vec<GlobMatch>, ScanError> {
-        let sections = exclusions(source, ext);
+        let sections = exclusions(
+            source,
+            ext && !crate::pattern::disabled(self.disabled.patterns, '~'),
+        );
         let mut source = sections[0];
         let mut flags = Flags::filename();
         flags.ksh = self.options.contains("kshglob");
@@ -875,7 +883,10 @@ impl Shell<'_> {
             .collect();
         let mut segments = vec![];
         for (i, part) in parts.iter().enumerate() {
-            let segment = if (i + 1 < parts.len() || trailing) && matches!(*part, b"**" | b"***") {
+            let segment = if (i + 1 < parts.len() || trailing)
+                && !crate::pattern::disabled(self.disabled.patterns, '*')
+                && matches!(*part, b"**" | b"***")
+            {
                 Segment::Recursive(*part == b"***")
             } else if magic(part, ext) || flags.scan_literals() {
                 let pat = Pattern::compile_in(part, ext, flags, Some(self))

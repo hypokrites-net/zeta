@@ -6970,3 +6970,200 @@ fn example_parameters_and_conditions() {
         "Options: fs\nArguments: one two\nName: example\n\nInteger Parameter: 7\nString Parameter: old\nArray Parameter: a b\n2 one one two\n",
     );
 }
+
+#[test]
+fn b07_reset_modes_and_nested_return() {
+    for (mode, defaults) in [
+        ("sh", "off on off off on"),
+        ("ksh", "off on on off off"),
+        ("csh", "on off off on off"),
+        ("zsh", "on off off off off"),
+    ] {
+        expect(
+            &format!(
+                r#"
+ setopt extendedglob
+ unsetopt beep
+ inner() {{ emulate -LR {mode}; emulate
+ print "${{options[banghist]}} ${{options[shwordsplit]}} ${{options[kshglob]}} ${{options[cshnullglob]}} ${{options[bsdecho]}}"
+ [[ -o beep && ! -o extendedglob && -o localoptions && -o localpatterns && -o localtraps ]] && print local
+ return 7 }}
+ outer() {{ emulate -L sh; setopt nullglob; inner; print $?; emulate
+ [[ -o nullglob && ! -o beep ]] && print outer }}
+ outer
+ emulate
+ [[ -o extendedglob && ! -o beep && ! -o nullglob ]] && print restored
+ "#
+            ),
+            0,
+            &format!("{mode}\n{defaults}\nlocal\n7\nsh\nouter\nzsh\nrestored\n"),
+        );
+    }
+}
+
+#[test]
+fn b07_pattern_scope_and_reset() {
+    for mode in ["sh", "zsh", "csh", "ksh"] {
+        expect(
+            &format!(
+                r#"
+ disable -p '?'
+ f() {{ emulate -LR {mode}; [[ az = a? ]] && print reset; disable -p '*' }}
+ f
+ [[ az != a? && abc = a* ]] && print restored
+ emulate -R {mode}
+ [[ ax = a? ]] && print global
+ "#
+            ),
+            0,
+            "reset\nrestored\nglobal\n",
+        );
+    }
+}
+
+#[test]
+fn toggle_lookup_and_dispatch() {
+    expect(
+        r#"
+ path=()
+ whence -w print
+ disable print
+ whence -w print
+ enable print
+ whence -w print
+ print back
+ alias zebra='print striped'
+ whence -w zebra
+ zebra
+ disable -a zebra
+ whence -w zebra
+ enable -a zebra
+ zebra
+ echo() { print wrapped; }
+ echo hi
+ disable -f echo
+ whence -w echo
+ echo hi
+ enable -f echo
+ echo again
+ whence -w repeat
+ disable -r repeat
+ whence -w repeat
+ eval 'repeat() { print ordinary; }; repeat'
+ enable -r repeat
+ eval 'repeat 2 print keyword'
+ "#,
+        0,
+        "print: builtin\nprint: none\nprint: builtin\nback\nzebra: alias\nstriped\nzebra: none\nstriped\nwrapped\necho: builtin\nhi\nwrapped\nrepeat: reserved\nrepeat: none\nordinary\nkeyword\nkeyword\n",
+    );
+}
+
+#[test]
+fn toggle_pattern_operators() {
+    for (op, subject, pat) in [
+        ("*", "axxx", "a*"),
+        ("?", "ab", "a?"),
+        ("[", "ac", "a[bc]"),
+        ("#", "aaa", "a#"),
+        ("<", "12", "<1-20>"),
+    ] {
+        expect(
+            &format!(
+                r#"setopt extendedglob
+ [[ {subject} = {pat} ]] && print before
+ disable -p '{op}'
+ [[ {subject} != {pat} && '{pat}' = {pat} ]] && print literal
+ print {pat}
+ enable -p '{op}'
+ [[ {subject} = {pat} ]] && print after"#
+            ),
+            0,
+            &format!("before\nliteral\n{pat}\nafter\n"),
+        );
+    }
+}
+
+#[test]
+fn b07_parser_defaults_follow_local_mode() {
+    let (status, out, err) = eval(
+        r#"
+ f() { emulate -LR sh; eval 'repeat 2 print inside' || print rejected; }
+ f
+ eval 'repeat 2 print outside'
+ "#,
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "rejected\noutside\noutside\n", "{err}");
+}
+
+#[test]
+fn b07_positive_option_names_and_scoped_patterns() {
+    expect(
+        r#"
+ setopt norcs
+ disable -p '*'
+ emulate -R csh -c 'print ${options[rcs]} ${options[unset]}; [[ abc = a* ]] && print reset'
+ print ${options[rcs]} ${options[unset]}
+ [[ abc != a* ]] && print restored
+ "#,
+        0,
+        "on off\nreset\noff on\nrestored\n",
+    );
+}
+#[test]
+fn toggle_builtin_dispatch_and_parameter() {
+    for name in ["echo", "print"] {
+        let (status, out, err) = eval(&format!(
+            r#"
+ builtin {name} before
+ disable {name}
+ print_state=${{+builtins[{name}]}}
+ builtin {name} hidden
+ enable {name}
+ builtin {name} after $print_state ${{+builtins[{name}]}}
+ "#
+        ));
+        assert_eq!(status.last, 0);
+        assert_eq!(out, "before\nafter 0 1\n");
+        assert!(err.contains("no such builtin"), "{err}");
+    }
+}
+
+#[test]
+fn toggle_redefinition_replaces_disabled_entries() {
+    expect(
+        r#"
+ alias old='print stale'
+ work() { print stale; }
+ disable -a old
+ disable -f work
+ disable -a
+ disable -f
+ alias old='print new'
+ work() { print changed; }
+ disable -a
+ disable -f
+ old
+ work
+ "#,
+        0,
+        "old\nwork\nnew\nchanged\n",
+    );
+}
+
+#[test]
+fn b07_sticky_patterns_and_incompatible_scope() {
+    expect(
+        r#"
+ emulate zsh -c 'probe() { [[ leaf = l* ]] && print sticky; disable -p "?"; }'
+ disable -p '*'
+ probe
+ [[ leaf != l* && leaf = lea? ]] && print caller
+ "#,
+        0,
+        "sticky\ncaller\n",
+    );
+    let (status, out, _) = eval("emulate -L sh -c 'print invalid'");
+    assert_ne!(status.last, 0);
+    assert!(out.is_empty());
+}
