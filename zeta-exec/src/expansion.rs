@@ -1823,6 +1823,9 @@ impl Shell<'_> {
             }
         }
         expr = expr.strip_prefix('~').unwrap_or(expr);
+        // ${^spec} forces the array product. An unset indirect name then
+        // contributes no words, so the surrounding text is dropped.
+        let rc_expand = expr.starts_with('^') && !expr.starts_with("^^");
         expr = expr.strip_prefix('^').unwrap_or(expr);
         if let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
             expr = inner;
@@ -1957,13 +1960,15 @@ impl Shell<'_> {
                                 b"off".to_vec()
                             }
                         }),
-                    "builtins" => std::str::from_utf8(&key)
-                        .ok()
-                        .filter(|name| {
-                            crate::builtins::BUILTINS.contains(name)
-                                || self.modules.available('b', name)
-                        })
-                        .map(|_| b"defined".to_vec()),
+                    "builtins" => std::str::from_utf8(&key).ok().and_then(|name| {
+                        if crate::builtins::BUILTINS.contains(&name) {
+                            Some(b"defined".to_vec())
+                        } else {
+                            self.modules
+                                .builtin_state(name)
+                                .map(|state| state.as_bytes().to_vec())
+                        }
+                    }),
                     "mapfile" => {
                         if exists && rest.len() == end {
                             self.mapfile_exists(&key).then(Vec::new)
@@ -2084,6 +2089,9 @@ impl Shell<'_> {
                 };
             } else {
                 value = self.get(key);
+                if value.is_none() && rc_expand {
+                    value = Some(Data::Array(Vec::new()));
+                }
             }
         }
         if exists {
@@ -2167,8 +2175,14 @@ impl Shell<'_> {
                     } else {
                         String::from_utf8_lossy(&bytes)
                     };
-                    if !self.options.contains("interactive") {
-                        self.jump = Some(Jump::Exit);
+                    if self.jump.is_none() {
+                        // eval swallows EndEval. An interactive ${name?} still
+                        // ends the rest of the input line that called eval.
+                        self.jump = Some(if self.options.contains("interactive") {
+                            Jump::EndInput
+                        } else {
+                            Jump::Exit
+                        });
                     }
                     return Err(Fault::error(format!("{name}: {message}")));
                 }

@@ -122,6 +122,8 @@ pub(crate) struct Editor {
     pub(super) visual: Option<bool>,
     pub(super) redraw: bool,
     pub(super) clear_screen: bool,
+    pub(super) trash: bool,
+    pub(super) vichange: bool,
     pub(super) message: String,
     pub(super) postdisplay: String,
     pub(super) regions: Vec<Vec<u8>>,
@@ -221,6 +223,8 @@ impl Editor {
             visual: None,
             redraw: false,
             clear_screen: false,
+            trash: false,
+            vichange: false,
             message: String::new(),
             postdisplay: String::new(),
             regions: vec![],
@@ -303,6 +307,20 @@ impl Editor {
         }
     }
     pub(super) fn finish_change(&mut self, ok: bool) {
+        if std::mem::take(&mut self.vichange) {
+            // A widget asked to be the change `.` repeats. Keep the key that
+            // invoked it, not the insert that was open when the line started.
+            self.recording = None;
+            self.replaying = false;
+            if ok {
+                self.previous = Some(ViChange {
+                    keys: self.keys.clone(),
+                    count: self.numeric,
+                    register: self.register,
+                });
+            }
+            return;
+        }
         if self.map == "vicmd" && self.operator.is_none() && self.pending.is_none() {
             self.replaying = false;
             if let Some(change) = self.recording.take()

@@ -796,11 +796,35 @@ fn forced_splitting_in_parameter_operands_respects_inner_quotes() {
 }
 
 #[test]
+fn arithmetic_radix_keeps_a_sign_with_the_digits() {
+    expect(
+        "print -r -- $(( 10#-001 + 1 )) $(( [#10] 10#-001 + 2 )) $(( 16#-10 )) $(( 10#10-3 ))",
+        0,
+        "0 1 -16 7\n",
+    );
+}
+
+#[test]
 fn explicit_arithmetic_radix_coerces_floats_but_digit_grouping_alone_keeps_them() {
     expect(
         "print $(( [#10_3] -1234.5 )) $(( [##16] 31.75 )) $(( [#_3] 1234.5 ))",
         0,
         "-1_234 1F 1_234.5\n",
+    );
+}
+
+#[test]
+fn parameter_display_keeps_caret_controls_and_quotes_nul_inside_printable_text() {
+    expect(
+        r#"typeset -a bar=($'\0' $'\C-A' $'\t' $'\n' $'\x7f')
+        typeset -m bar
+        typeset -a all=($'\0' $'\C-A' A)
+        typeset joined="$all"
+        typeset -m joined
+        typeset bytes=$'x\0y'
+        typeset -m bytes"#,
+        0,
+        "bar=( '^@' '^A' '\\t' '\\n' '^?' )\njoined='^@ ^A A'\nbytes=$'x\\C-@y'\n",
     );
 }
 
@@ -4596,6 +4620,57 @@ fn completion_expansions_preserve_literal_tildes_keys_and_quoted_array_fields() 
         0,
         "~zeta_test_unassigned_name\nproject project two directories\ndir/east wing/end\ndir/west/end\n",
     );
+}
+
+#[test]
+fn indirect_expansion_drops_an_unset_name_so_a_path_stays_literal() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("A(B)/C")).unwrap();
+    let (status, out, err) = eval_at(
+        r#"
+        setopt localoptions nullglob rcexpandparam extendedglob
+        unsetopt globassign
+        cd 'A(B)/C'
+        parent=$(cd .. && print -r -- $PWD)
+        tmp1=$parent
+        prepaths=( ${(P)^tmp1%/}/ )
+        print -r -- count:$#prepaths
+        (( ! $#prepaths )) && prepaths=( ${tmp1%/}/ )
+        print -r -- "kept:${prepaths[1]}"
+        [[ -d "${prepaths[1]}C" ]] && print child
+        "#,
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{out}{err}");
+    assert!(out.starts_with("count:0\n"), "{out}{err}");
+    assert!(out.contains("child\n"), "{out}{err}");
+    assert!(!out.contains("kept:/\n"), "{out}");
+}
+
+#[test]
+fn interactive_eval_contains_a_bad_glob_qualifier() {
+    let dir = tempdir().unwrap();
+    let mut shell = new_runtime("zsh", dir.path().into(), &[]);
+    shell.options.insert("interactive");
+    let (status, out, err) = eval_in(
+        r#"f() {
+            eval 'local _a_1;_a_1=(( a b:descb "c\:c:descc" ))'
+            print -r -- status:$?
+            print -r -- after
+        }
+        f
+        print -r -- done"#,
+        shell,
+    );
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(out, "status:1\nafter\ndone\n");
+    assert!(err.contains("unknown file attribute"), "{err}");
+
+    let mut shell = new_runtime("zsh", dir.path().into(), &[]);
+    shell.options.insert("interactive");
+    let (status, out, err) = eval_in("_a=(( a ))\nprint -r -- continued\n", shell);
+    assert!(out.is_empty(), "{status:?} {out} {err}");
+    assert!(err.contains("unknown file attribute"), "{err}");
 }
 
 #[test]
