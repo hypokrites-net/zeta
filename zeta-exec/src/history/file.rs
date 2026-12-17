@@ -371,6 +371,15 @@ impl History {
             {
                 continue;
             }
+            // An imported line that repeats the previous event is not a new event.
+            if foreign
+                && self
+                    .entries
+                    .last()
+                    .is_some_and(|e| super::equal_command(&e.command, &r.command))
+            {
+                continue;
+            }
             self.discard_temporary();
             if self.settings.ignore_all_dups {
                 std::sync::Arc::make_mut(&mut self.entries)
@@ -452,7 +461,16 @@ impl History {
         if incremental && prior == records.len() && append {
             return Ok(());
         }
-        let keep = records.len().saturating_sub(self.settings.save);
+        // Appended files may pass SAVEHIST by SAVEHIST/5. A write that finds
+        // the file already past that margin rewrites the newest SAVEHIST lines.
+        // Replacing the file has no margin.
+        let save = self.settings.save;
+        let margin = save.saturating_add(save / 5);
+        let keep = if !append || prior > margin {
+            records.len().saturating_sub(save)
+        } else {
+            0
+        };
         let target = &held.path;
         if append
             && keep == 0
@@ -873,14 +891,272 @@ mod tests {
         assert!(a.entries[1].foreign);
         b.accept(b"four", 4).unwrap();
         b.save().unwrap();
+        // SAVEHIST 3 has a zero 20% step, so the fourth line is still appended.
         assert_eq!(
             load(Some(&File::open(&path).unwrap()))
                 .unwrap()
                 .iter()
                 .map(|r| &*r.command)
                 .collect::<Vec<_>>(),
-            [&b"two"[..], b"three", b"four"]
+            [&b"one"[..], b"two", b"three", b"four"]
         );
         assert_eq!(b.entries.len(), 4);
+        b.accept(b"five", 5).unwrap();
+        assert_eq!(
+            load(Some(&File::open(&path).unwrap()))
+                .unwrap()
+                .iter()
+                .map(|r| &*r.command)
+                .collect::<Vec<_>>(),
+            [&b"three"[..], b"four", b"five"]
+        );
+        assert_eq!(b.entries.len(), 5);
+        assert!(!b.entries.iter().any(|e| e.foreign && e.command == b"two"));
+    }
+
+    fn session(path: &Path, save: usize, size: usize, share: bool, incremental: bool) -> History {
+        let mut history = History::default();
+        history.settings.file = Some(path.to_path_buf());
+        history.settings.save = save;
+        history.settings.size = size;
+        history.settings.share = share;
+        history.settings.incremental = incremental;
+        history.settings.extended = false;
+        history
+    }
+
+    fn file_commands(path: &Path) -> Vec<Vec<u8>> {
+        load(Some(&File::open(path).unwrap()))
+            .unwrap()
+            .into_iter()
+            .map(|record| record.command)
+            .collect()
+    }
+
+    #[test]
+    fn share_merges_two_sessions_and_inc_append_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let mut first = session(&shared, 40, 20, true, false);
+        let mut second = first.clone();
+        // Timestamps are out of order so a sort would not match lock order.
+        first.accept(b"echo second", 50).unwrap();
+        second.accept(b"echo first", 10).unwrap();
+        assert!(second.entries()[0].foreign);
+        assert!(!second.entries()[1].foreign);
+        assert_eq!(second.entries()[0].start, 50);
+        assert_eq!(second.entries()[1].start, 10);
+        assert_eq!(second.entries()[0].command, b"echo second");
+        first.accept(b"echo third", 60).unwrap();
+        assert!(first.entries()[1].foreign);
+        assert!(!first.entries()[2].foreign);
+        assert_eq!(
+            first
+                .entries()
+                .iter()
+                .map(|e| e.command.as_slice())
+                .collect::<Vec<_>>(),
+            [&b"echo second"[..], b"echo first", b"echo third"]
+        );
+        let on_disk = String::from_utf8(fs::read(&shared).unwrap()).unwrap();
+        assert!(on_disk.starts_with(": 50:0;echo second\n"));
+        assert!(on_disk.contains(": 10:0;echo first\n"));
+        assert_eq!(
+            file_commands(&shared),
+            [
+                b"echo second".to_vec(),
+                b"echo first".to_vec(),
+                b"echo third".to_vec()
+            ]
+        );
+
+        // The other session appends the same text as our previous event.
+        second.accept(b"echo third", 70).unwrap();
+        first.accept(b"echo fourth", 80).unwrap();
+        assert_eq!(
+            first
+                .entries()
+                .iter()
+                .map(|e| e.command.as_slice())
+                .collect::<Vec<_>>(),
+            [
+                &b"echo second"[..],
+                b"echo first",
+                b"echo third",
+                b"echo fourth"
+            ]
+        );
+        second.accept(b"echo  fourth", 90).unwrap();
+        first.accept(b"echo fifth", 100).unwrap();
+        assert_eq!(first.entries().last().unwrap().command, b"echo fifth");
+        assert!(!first.entries().iter().any(|e| e.command == b"echo  fourth"));
+        second.accept(b"echo sixth", 110).unwrap();
+        first.accept(b"echo seventh", 120).unwrap();
+        assert!(
+            first
+                .entries()
+                .iter()
+                .any(|e| e.foreign && e.command == b"echo first")
+        );
+        assert!(
+            first
+                .entries()
+                .iter()
+                .any(|e| e.foreign && e.command == b"echo sixth")
+        );
+        assert_eq!(first.entries().last().unwrap().command, b"echo seventh");
+        assert!(!first.entries().last().unwrap().foreign);
+
+        let appended = dir.path().join("appended");
+        let mut left = session(&appended, 40, 20, false, true);
+        let mut right = left.clone();
+        left.accept(b"left", 3).unwrap();
+        right.accept(b"right", 4).unwrap();
+        left.accept(b"left-again", 5).unwrap();
+        assert_eq!(
+            left.entries()
+                .iter()
+                .map(|e| e.command.as_slice())
+                .collect::<Vec<_>>(),
+            [&b"left"[..], b"left-again"]
+        );
+        assert_eq!(right.entries()[0].command, b"right");
+        assert_eq!(right.entries().len(), 1);
+        assert!(!right.entries()[0].foreign);
+        assert_eq!(fs::read(&appended).unwrap(), b"left\nright\nleft-again\n");
+    }
+
+    #[test]
+    fn histsize_trims_memory_and_savehist_waits_for_the_margin() {
+        let dir = tempfile::tempdir().unwrap();
+        // (SAVEHIST, lines still holding the oldest event, lines that force a
+        // rewrite, lines left in the file). The margin is SAVEHIST + SAVEHIST/5;
+        // the write that first sees a longer file rewrites down to SAVEHIST.
+        let samples = [
+            (5usize, 7usize, 8usize, 5usize),
+            (6, 8, 9, 6),
+            (8, 10, 11, 8),
+            (11, 14, 15, 11),
+        ];
+        for (save, held, crossing, trimmed) in samples {
+            let path = dir.path().join(format!("hist-{save}"));
+            let mut history = session(&path, save, 3, false, true);
+            for i in 0..held {
+                history
+                    .accept(format!("h{save}-{i}").as_bytes(), 1_000 + i as u64)
+                    .unwrap();
+            }
+            let commands = file_commands(&path);
+            assert_eq!(commands.len(), held, "save {save}");
+            assert_eq!(
+                commands[0],
+                format!("h{save}-0").into_bytes(),
+                "save {save}"
+            );
+            assert_eq!(history.entries().len(), 3, "save {save}");
+            assert_eq!(
+                history.entries()[0].command,
+                format!("h{save}-{}", held - 3).into_bytes(),
+                "save {save}"
+            );
+            for i in held..crossing {
+                history
+                    .accept(format!("h{save}-{i}").as_bytes(), 1_000 + i as u64)
+                    .unwrap();
+            }
+            let commands = file_commands(&path);
+            assert_eq!(commands.len(), trimmed, "save {save}");
+            assert_eq!(
+                commands[0],
+                format!("h{save}-{}", crossing - trimmed).into_bytes(),
+                "save {save}"
+            );
+            assert_eq!(
+                commands.last().unwrap(),
+                &format!("h{save}-{}", crossing - 1).into_bytes(),
+                "save {save}"
+            );
+            assert_eq!(history.entries().len(), 3, "save {save}");
+            assert_eq!(
+                history
+                    .entries()
+                    .iter()
+                    .map(|e| e.command.clone())
+                    .collect::<Vec<_>>(),
+                (crossing - 3..crossing)
+                    .map(|i| format!("h{save}-{i}").into_bytes())
+                    .collect::<Vec<_>>(),
+                "save {save}"
+            );
+        }
+
+        let path = dir.path().join("replaced");
+        let mut history = session(&path, 4, 20, false, false);
+        for i in 0..9 {
+            history.record(format!("replace-{i}").as_bytes(), 30 + i);
+        }
+        history
+            .write_file(&path, WriteMode::Replace, false)
+            .unwrap();
+        assert_eq!(history.entries().len(), 9);
+        assert_eq!(
+            file_commands(&path),
+            (5..9)
+                .map(|i| format!("replace-{i}").into_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert!(history.entries().iter().all(|e| !e.written));
+    }
+
+    #[test]
+    fn rejected_writes_leave_the_previous_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept");
+        fs::write(&kept, b"kept\n").unwrap();
+        let as_dir = dir.path().join("not-a-file");
+        fs::create_dir(&as_dir).unwrap();
+        let mut history = session(&as_dir, 6, 10, true, false);
+        let err = history.accept(b"nope", 8).unwrap_err();
+        // Unix reports a directory as an invalid history file. Windows denies the open.
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+        ));
+        assert!(history.entries().is_empty());
+        assert_eq!(fs::read(&kept).unwrap(), b"kept\n");
+        assert!(fs::read_dir(&as_dir).unwrap().next().is_none());
+
+        let quiet = dir.path().join("quiet");
+        let mut first = session(&quiet, 0, 8, true, false);
+        let mut second = first.clone();
+        assert_eq!(first.accept(b"local-only", 12).unwrap(), Some(1));
+        assert_eq!(first.entries()[0].command, b"local-only");
+        assert!(!quiet.exists());
+        second.accept(b"other-session", 13).unwrap();
+        assert_eq!(second.entries().len(), 1);
+        assert_eq!(second.entries()[0].command, b"other-session");
+        assert!(!second.entries()[0].foreign);
+        assert!(!quiet.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let blocked = dir.path().join("blocked");
+            let mut history = session(&blocked, 5, 20, false, true);
+            for i in 0..7 {
+                history
+                    .accept(format!("keep-{i}").as_bytes(), 20 + i)
+                    .unwrap();
+            }
+            let before = fs::read(&blocked).unwrap();
+            assert_eq!(before.iter().filter(|&&b| b == b'\n').count(), 7);
+            let mode = fs::metadata(dir.path()).unwrap().permissions();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            let failed = history.accept(b"lost", 40);
+            fs::set_permissions(dir.path(), mode).unwrap();
+            assert!(failed.is_err());
+            assert_eq!(fs::read(&blocked).unwrap(), before);
+            assert!(history.entries().iter().all(|e| e.command != b"lost"));
+        }
     }
 }
