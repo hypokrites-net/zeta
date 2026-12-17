@@ -4841,29 +4841,6 @@ fn windows_resource_limits() {
     }
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_umask_creation() {
-    let dir = tempfile::tempdir().unwrap();
-    let (status, out, err) = eval_at(
-        "umask 077; (umask 022; umask); umask; print ok > new; zmodload zsh/mapfile; mapfile[mapped]=data; sysopen -w -u 8 -o creat created; umask 777; print more >> new; print locked > locked",
-        dir.path(),
-    );
-    assert_eq!((status.last, err.as_str()), (0, ""));
-    assert_eq!(out, "022\n077\n");
-    for name in ["new", "created", "mapped"] {
-        let file = fs::File::open(dir.path().join(name)).unwrap();
-        assert!(platform::private_acl(&file, true).unwrap(), "{name}");
-    }
-    assert_eq!(
-        fs::File::open(dir.path().join("locked"))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok\nmore\n");
-}
-
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn symbolic_umask() {

@@ -116,14 +116,16 @@ fn current_sid_string() -> io::Result<&'static str> {
     if let Some(sid) = SID.get() {
         return Ok(sid);
     }
-    let sid = sid_string()?;
+    let token = user_token()?;
+    // SAFETY: the stationary token allocation contains the user SID.
+    let sid = unsafe { sid_string((*token.as_ptr().cast::<TOKEN_USER>()).User.Sid)? };
     Ok(SID.get_or_init(|| sid))
 }
-fn sid_string() -> io::Result<String> {
-    let token = user_token()?;
+// SAFETY: sid must remain valid for the conversion.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
     unsafe {
         let mut raw = ptr::null_mut();
-        if ConvertSidToStringSidW((*token.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut raw) == 0 {
+        if ConvertSidToStringSidW(sid, &mut raw) == 0 {
             return Err(io::Error::last_os_error());
         }
         let _free = Descriptor(raw.cast());
@@ -572,18 +574,9 @@ fn an_elevated_default_owner_is_ours_and_other_owners_are_not() {
 }
 
 // Keep the descriptor on the create operation. Windows ignores it for existing
-// files. Never grant access to Everyone to emulate POSIX group or other bits.
-// When these classes are restricted, conservatively keep only the owner.
+// files.
 pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
-    let sid = current_sid_string()?;
-    let mut rights = DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
-    if mask & 0o400 == 0 {
-        rights |= FILE_GENERIC_READ;
-    }
-    if mask & 0o200 == 0 {
-        rights |= FILE_GENERIC_WRITE;
-    }
-    let sd = Descriptor::from_sddl(&format!("O:{sid}D:P(A;;0x{rights:x};;;{sid})"))?;
+    let sd = creation_descriptor(opts.mode.unwrap_or(0o666) & !mask, false)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
@@ -621,24 +614,48 @@ pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32) -> io::Result
     Ok(unsafe { File::from_raw_handle(raw) })
 }
 
-fn mode_descriptor(mode: u32, directory: bool) -> io::Result<Descriptor> {
-    let sid = current_sid_string()?;
-    let mut rights = DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES;
-    if mode & 0o400 != 0 {
-        rights |= FILE_GENERIC_READ;
+fn creation_descriptor(mode: u32, directory: bool) -> io::Result<Descriptor> {
+    let group = if mode & 0o070 != 0 {
+        let token = read_token(TokenPrimaryGroup)?;
+        // SAFETY: the primary group SID resides in the live token buffer.
+        unsafe { sid_string((*token.as_ptr().cast::<TOKEN_PRIMARY_GROUP>()).PrimaryGroup)? }
+    } else {
+        String::new()
+    };
+    mode_descriptor(mode, directory, current_sid_string()?, &group)
+}
+
+fn mode_descriptor(mode: u32, directory: bool, owner: &str, group: &str) -> io::Result<Descriptor> {
+    fn rights(bits: u32) -> u32 {
+        let mut mask = 0;
+        if bits & 4 != 0 {
+            mask |= FILE_GENERIC_READ;
+        }
+        if bits & 2 != 0 {
+            mask |= FILE_GENERIC_WRITE;
+        }
+        if bits & 1 != 0 {
+            mask |= FILE_GENERIC_EXECUTE;
+        }
+        mask
     }
-    if mode & 0o200 != 0 {
-        rights |= FILE_GENERIC_WRITE;
+    // Even mode 000 lets the owner inspect, change and remove the file.
+    let owner_rights =
+        DELETE | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE | rights(mode >> 6);
+    let flags = if directory { "OICI" } else { "" };
+    let mut sddl = format!(
+        "O:{owner}D:P(A;{flags};0x{owner_rights:x};;;{owner})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)"
+    );
+    for (sid, mask) in [(group, rights(mode >> 3)), ("WD", rights(mode))] {
+        if mask != 0 {
+            sddl.push_str(&format!("(A;{flags};0x{mask:x};;;{sid})"));
+        }
     }
-    if mode & 0o100 != 0 {
-        rights |= FILE_GENERIC_EXECUTE;
-    }
-    let inheritance = if directory { "OICI" } else { "" };
-    Descriptor::from_sddl(&format!("O:{sid}D:P(A;{inheritance};0x{rights:x};;;{sid})"))
+    Descriptor::from_sddl(&sddl)
 }
 
 pub(crate) fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
-    let sd = mode_descriptor(mode, true)?;
+    let sd = creation_descriptor(mode, true)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.0,
@@ -653,19 +670,176 @@ pub(crate) fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 pub(crate) fn chmod(path: &Path, mode: u32) -> io::Result<()> {
-    let meta = path.metadata()?;
-    let sd = mode_descriptor(mode, meta.is_dir())?;
-    let name = wide(path.as_os_str())?;
-    // SAFETY: the terminated path and descriptor are owned for the call.
-    if unsafe {
-        SetFileSecurityW(
-            name.as_ptr(),
+    // Read and update the same object, even if the path is replaced.
+    let file = File::options()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let directory = file.metadata()?.is_dir();
+    // SAFETY: the file stays open and the descriptor owns both returned SIDs.
+    unsafe {
+        let (mut owner, mut group, mut raw) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let rc = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut raw,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let _original = Descriptor(raw);
+        if owner.is_null() || group.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let sd = mode_descriptor(mode, directory, &sid_string(owner)?, &sid_string(group)?)?;
+        if SetKernelObjectSecurity(
+            file.as_raw_handle(),
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             sd.0,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use crate::tests::eval_at;
+    use std::fs;
+    use tempfile::tempdir;
+    fn assert_windows_mode(path: &std::path::Path, mode: u32) {
+        let file = fs::File::options()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let mut entries = Vec::new();
+        // SAFETY: the descriptor owns the ACL and SIDs until drop. Only
+        // copy masks and SID comparisons out of the descriptor.
+        unsafe {
+            let (mut owner, mut group, mut acl, mut sd) = (
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(
+                GetSecurityInfo(
+                    file.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION
+                        | GROUP_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    &mut group,
+                    &mut acl,
+                    ptr::null_mut(),
+                    &mut sd
+                ),
+                0
+            );
+            let _descriptor = Descriptor(sd);
+            let (mut control, mut revision) = (0, 0);
+            assert_ne!(
+                GetSecurityDescriptorControl(sd, &mut control, &mut revision),
+                0
+            );
+            assert_ne!(control & SE_DACL_PROTECTED, 0);
+            assert!(!acl.is_null());
+            for i in 0..(*acl).AceCount {
+                let mut raw = ptr::null_mut();
+                assert_ne!(GetAce(acl, i.into(), &mut raw), 0);
+                let header = &*raw.cast::<ACE_HEADER>();
+                assert_eq!(header.AceType, 0);
+                assert_eq!(
+                    u32::from(header.AceFlags) & (INHERITED_ACE | INHERIT_ONLY_ACE),
+                    0
+                );
+                let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
+                let class =
+                    if ace.Mask == FILE_ALL_ACCESS && IsWellKnownSid(sid, WinLocalSystemSid) != 0 {
+                        "system"
+                    } else if ace.Mask == FILE_ALL_ACCESS
+                        && IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                    {
+                        "admins"
+                    } else if EqualSid(sid, owner) != 0 {
+                        "owner"
+                    } else if EqualSid(sid, group) != 0 {
+                        "group"
+                    } else if IsWellKnownSid(sid, WinWorldSid) != 0 {
+                        "everyone"
+                    } else {
+                        panic!("unexpected SID")
+                    };
+                let bits = u32::from(ace.Mask & FILE_READ_DATA != 0) * 4
+                    + u32::from(ace.Mask & FILE_WRITE_DATA != 0) * 2
+                    + u32::from(ace.Mask & FILE_EXECUTE != 0);
+                entries.push((class, bits));
+            }
+        }
+        let mut expected = vec![("system", 7), ("admins", 7), ("owner", mode >> 6)];
+        if mode & 0o070 != 0 {
+            expected.push(("group", mode >> 3 & 7));
+        }
+        if mode & 7 != 0 {
+            expected.push(("everyone", mode & 7));
+        }
+        entries.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(entries, expected);
+    }
+
+    #[test]
+    fn windows_chmod_acl() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("item");
+        fs::write(&path, b"x").unwrap();
+        for (cmd, mode) in [("chmod", 0o600), ("zf_chmod", 0), ("chmod", 0o751)] {
+            let (status, _, err) = eval_at(
+                &format!("zmodload zsh/files; {cmd} {mode:03o} item"),
+                dir.path(),
+            );
+            assert_eq!((status.last, err.as_str()), (0, ""));
+            assert_windows_mode(&path, mode);
+        }
+    }
+
+    #[test]
+    fn windows_umask_classes() {
+        let dir = tempdir().unwrap();
+        let (status, _, err) = eval_at(
+            "zmodload zsh/files; umask 027; mkdir box; print ok > new; umask 000; print ok > wide",
+            dir.path(),
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_windows_mode(&dir.path().join("box"), 0o750);
+        assert_windows_mode(&dir.path().join("new"), 0o640);
+        assert_windows_mode(&dir.path().join("wide"), 0o666);
+    }
+
+    #[test]
+    fn windows_umask_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "umask 077; (umask 022; umask); umask; print ok > new; zmodload zsh/mapfile; mapfile[mapped]=data; sysopen -w -u 8 -o creat created; umask 777; print more >> new; print locked > locked",
+            dir.path(),
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, "022\n077\n");
+        for name in ["new", "created", "mapped"] {
+            assert_windows_mode(&dir.path().join(name), 0o600);
+        }
+        assert_windows_mode(&dir.path().join("locked"), 0);
+        assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok\nmore\n");
+    }
 }
