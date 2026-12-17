@@ -5,6 +5,12 @@ use std::collections::BTreeSet;
 
 const CATALOG: &[(&str, &str)] = &[
     ("zsh/main", ""),
+    ("zsh/net/socket", "b:zsocket"),
+    ("zsh/net/tcp", "b:ztcp"),
+    (
+        "zsh/zftp",
+        "b:zftp p:ZFTP_HOST p:ZFTP_PORT p:ZFTP_IP p:ZFTP_SYSTEM p:ZFTP_USER p:ZFTP_ACCOUNT p:ZFTP_PWD p:ZFTP_TYPE p:ZFTP_MODE p:ZFTP_SESSION p:ZFTP_CODE p:ZFTP_REPLY p:ZFTP_TMOUT p:ZFTP_VERBOSE p:ZFTP_PREFS p:ZFTP_FILE p:ZFTP_TRANSFER p:ZFTP_COUNT p:ZFTP_SIZE",
+    ),
     #[cfg(any(windows, target_os = "linux"))]
     ("zsh/cap", "b:cap b:getcap b:setcap"),
     #[cfg(any(windows, target_os = "linux"))]
@@ -73,6 +79,7 @@ fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
 }
 fn dependency(name: &str) -> Option<&'static str> {
     match name {
+        "zsh/zftp" => Some("zsh/net/tcp"),
         "zsh/computil" | "zsh/complist" => Some("zsh/complete"),
         "zsh/complete" | "zsh/zleparameter" | "zsh/deltochar" => Some("zsh/zle"),
         _ => None,
@@ -81,6 +88,8 @@ fn dependency(name: &str) -> Option<&'static str> {
 #[derive(Clone)]
 pub(super) struct Modules {
     curses: Arc<curses::Screen>,
+    sockets: Arc<BTreeMap<i32, net::Entry>>,
+    ftp: Arc<ftp::Sessions>,
     pub(super) pcre: Option<Arc<platform::pcre::Code>>,
     pub(super) loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
     autoload: Arc<BTreeMap<String, String>>,
@@ -105,6 +114,8 @@ impl Default for Modules {
             autoload: Arc::new(auto),
             shadowed_autoloads: Arc::default(),
             curses: Arc::default(),
+            sockets: Arc::default(),
+            ftp: Arc::default(),
         }
     }
 }
@@ -169,6 +180,8 @@ impl Modules {
 }
 
 mod curses;
+mod ftp;
+mod net;
 mod services;
 pub(super) use services::{fixed_zone, format_time};
 impl Shell<'_> {
@@ -416,6 +429,11 @@ impl Shell<'_> {
         match module {
             "zsh/pcre" => self.modules.pcre = None,
             "zsh/watch" => self.clear_watch_state(),
+            "zsh/zftp" => {
+                self.unload_sockets(module);
+                self.modules.ftp = Arc::default()
+            }
+            "zsh/net/tcp" => self.unload_sockets(module),
             "zsh/curses" => self.modules.curses = Arc::default(),
             "zsh/sched" => self.sched_events.clear(),
             "zsh/zprof" => {

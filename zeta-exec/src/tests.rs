@@ -6267,3 +6267,248 @@ fn ttyctl_reports_and_changes_the_freeze_state() {
         "tty is not frozen\ntty is frozen\ntty is not frozen\n",
     );
 }
+
+#[test]
+fn network_local_socket() {
+    expect(
+        r#"
+ zmodload zsh/net/socket
+ zsocket -l -d 5 sock || exit 1
+ zsocket -at 5 || print waiting
+ zsocket -d 6 sock || exit 2
+ zsocket -at -d 7 5 || exit 3
+ print $REPLY
+ syswrite -o 6 local || exit 4
+ sysread -t 2 -i 7 -s 5 line
+ print $line
+ print -u 7 response
+ read -u 6 line
+ print $line
+ exec 5<&- 6<&- 7<&-
+ "#,
+        0,
+        "waiting\n7\nlocal\nresponse\n",
+    );
+}
+
+fn network_port_range() -> std::ops::RangeInclusive<u16> {
+    if cfg!(windows) {
+        8765..=8795
+    } else {
+        9765..=9795
+    }
+}
+#[test]
+fn network_tcp_table() {
+    let port = network_port_range()
+        .rev()
+        .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
+        .unwrap();
+    let (status, out, err) = eval(&format!(
+        r#"
+ zmodload zsh/net/tcp
+ ztcp -l -d 5 {port} || exit 1
+ ztcp -at 5 || print waiting
+ ztcp -d 6 127.0.0.1 {port} || exit 2
+ ztcp -at -d 7 5 || exit 3
+ print $REPLY
+ syswrite -o 6 ping || exit 4
+ sysread -t 2 -i 7 -s 4 line
+ print $line
+ ztcp -L
+ ztcp -c 6
+ ztcp -c
+ ztcp -L
+ "#
+    ));
+    assert_eq!((status.last, err.as_str()), (0, ""), "{out}");
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 6, "{out}");
+    assert_eq!(lines[..3], ["waiting", "7", "ping"]);
+    assert_eq!(lines[3], format!("5 L 0.0.0.0 {port} 0.0.0.0 0"));
+    assert!(lines[4].starts_with("6 O 127.0.0.1 "));
+    assert!(lines[5].starts_with(&format!("7 I 127.0.0.1 {port} ")));
+}
+
+#[test]
+fn network_ftp_responder() {
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        time::Duration,
+    };
+    fn listen() -> TcpListener {
+        network_port_range()
+            .find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok())
+            .unwrap()
+    }
+    let server = listen();
+    let port = server.local_addr().unwrap().port();
+    let responder = std::thread::spawn(move || {
+        let (mut control, _) = server.accept().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        control.write_all(b"220-ready\r\n220 greeting\r\n").unwrap();
+        let mut data = None;
+        let mut cwd = "/";
+        let mut received = Vec::new();
+        let mut commands = Vec::new();
+        for line in BufReader::new(control.try_clone().unwrap()).lines() {
+            let line = line.unwrap();
+            commands.push(line.clone());
+            let reply = match line.as_str() {
+                "SYST" => "215 UNIX Type: L8",
+                "SIZE a" => "213 6",
+                "MDTM a" => "213 20260405121314",
+                "REST 0" => "350 ready",
+                "SITE HELP" => "200 fine",
+                "USER guest" => "331 pass",
+                "PASS " => "230 logged in",
+                "PWD" => {
+                    write!(control, "257 \"{cwd}\" here\r\n").unwrap();
+                    continue;
+                }
+                "CWD sub" => {
+                    cwd = "/sub";
+                    "250 done"
+                }
+                "MODE S" | "TYPE I" | "TYPE A" => "200 ok",
+                "PASV" => {
+                    let l = listen();
+                    let p = l.local_addr().unwrap().port();
+                    data = Some(l);
+                    write!(
+                        control,
+                        "227 passive (127,0,0,1,{},{})\r\n",
+                        p / 256,
+                        p % 256
+                    )
+                    .unwrap();
+                    continue;
+                }
+                "LIST" | "NLST" | "RETR a" | "STOR a" | "APPE a" => {
+                    let (mut stream, _) = data.take().unwrap().accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    control.write_all(b"150 transfer\r\n").unwrap();
+                    match line.as_str() {
+                        "LIST" => stream.write_all(b"long a\r\n").unwrap(),
+                        "NLST" => stream.write_all(b"a\r\n").unwrap(),
+                        "RETR a" => stream.write_all(b"data\r\n").unwrap(),
+                        _ => {
+                            stream.read_to_end(&mut received).unwrap();
+                        }
+                    }
+                    "226 done"
+                }
+                "RNFR a" => "350 continue",
+                "RNTO b" | "DELE b" | "MKD tmp" | "RMD tmp" => "250 ok",
+                "QUIT" => {
+                    control.write_all(b"221 bye\r\n").unwrap();
+                    break;
+                }
+                _ => "500 unexpected",
+            };
+            write!(control, "{reply}\r\n").unwrap();
+        }
+        (received, commands)
+    });
+    let (status, out, err) = eval(&format!(
+        r#"
+ zmodload zsh/zftp
+ ZFTP_VERBOSE=''
+ ZFTP_TMOUT=4
+ zftp_chpwd() {{ print "cwd=$ZFTP_PWD" }}
+ zftp_progress() {{ if [[ $ZFTP_TRANSFER = GF ]]; then print $ZFTP_FILE $ZFTP_COUNT; fi }}
+ zftp params 127.0.0.1:{port} guest ''
+ zftp params
+ zftp open || exit 1
+ print $ZFTP_HOST $ZFTP_PORT $ZFTP_USER $ZFTP_TYPE $ZFTP_PWD
+ ztcp -c
+ zftp test || exit 2
+ zftp cd sub
+ print $ZFTP_PWD
+ zftp session other
+ zftp test || print $ZFTP_SESSION
+ zftp session default
+ zftp type B
+ zftp type
+ zftp mode
+ zftp mode S
+ zftp dir
+ zftp ls
+ zftp site HELP || exit 4
+ zftp remote a
+ zftp getat a 0
+ zftp get a
+ zftp put a <<<one
+ zftp append a <<<two
+ zftp rename a b && zftp delete b && zftp mkdir tmp && zftp rmdir tmp || exit 3
+ zftp close
+ print $ZFTP_CODE $ZFTP_REPLY $ZFTP_HOST
+ zftp test || print closed
+ ztcp -L
+ "#
+    ));
+    assert_eq!((status.last, err.as_str()), (0, ""), "{out}");
+    let (received, commands) = responder.join().unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "127.0.0.1:{port}\nguest\n********\ncwd=/\n127.0.0.1 {port} guest I /\ncwd=/sub\n/sub\nother\nI\nS\nlong a\na\n6 20260405121314\ndata\r\na 6\ndata\r\na 6\ncwd=\n221 221 bye\nclosed\n"
+        ),
+        "{commands:?}"
+    );
+    assert_eq!(received, b"one\ntwo\n");
+    assert!(commands.iter().any(|cmd| cmd == "APPE a"));
+    assert!(commands.iter().any(|cmd| cmd == "REST 0"));
+    assert!(commands.windows(2).any(|p| p == ["RNFR a", "RNTO b"]));
+}
+
+#[test]
+fn network_session_parameters() {
+    expect(
+        r#"
+ zmodload zsh/zftp
+ print $ZFTP_SESSION $ZFTP_PREFS $ZFTP_VERBOSE $ZFTP_TMOUT
+ zftp params host
+ zftp session second
+ zftp params || print empty
+ zftp session
+ zftp rmsession
+ zftp params
+ zftp params -
+ zftp params || print cleared
+ zftp test || print disconnected
+ "#,
+        0,
+        "default PS 450 60\nempty\ndefault\nsecond\nhost\ncleared\ndisconnected\n",
+    );
+    let (status, _, err) = eval("zmodload zsh/zftp; ZFTP_SESSION=bad");
+    assert_eq!(status.last, 1);
+    assert!(err.contains("read-only"), "{err}");
+}
+
+#[test]
+fn network_auto_descriptor_and_local_metadata() {
+    expect(
+        r#"
+    zsocket -l local || exit 1
+    listener=$REPLY
+    zsocket local || exit 2
+    client=$REPLY
+    zsocket -a $listener || exit 3
+    syswrite -o $client bytes || exit 4
+    sysread -t 2 -i $REPLY -s 5 value
+    print $value
+    print -n $value >sample
+    zftp local sample >attrs
+    read size stamp <attrs
+    print $size ${#stamp}
+    "#,
+        0,
+        "bytes\n5 14\n",
+    );
+}

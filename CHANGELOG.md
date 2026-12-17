@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added `zsh/net/socket`, `zsh/net/tcp` and `zsh/zftp`. `zsocket` and `ztcp` return shell descriptors in `REPLY`. `zftp` supports named sessions, `ZFTP_*` parameters, directory operations and streamed file transfers.
+
 - Added `zsh/curses` with `zcurses`, `ZCURSES_WINDOWS` and `ZCURSES_ATTRS`. The module draws buffered windows with VT escapes and uses the ZLE console for interactive input without linking ncurses.
 - Added timed keypad input, SGR mouse reports and the lowercase `zcurses_windows` and `zcurses_attrs` array names.
 - Added `zsh/pcre` with `pcre_compile`, `pcre_study`, `pcre_match`, byte offsets and named captures. The build links bundled 8-bit PCRE2 statically.

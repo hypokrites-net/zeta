@@ -29,6 +29,8 @@ use windows as os;
 mod logins;
 #[allow(unsafe_code)]
 pub(crate) mod pcre;
+#[allow(unsafe_code)]
+pub(crate) mod socket;
 
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};
