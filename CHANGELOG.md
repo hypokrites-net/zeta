@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added `zsh/db/gdbm` with `ztie`, `zuntie`, `zgdbmpath` and `zgdbm_tied`. Tied associative arrays use zeta's own file format. Existing gdbm databases are incompatible.
+
 - Added `zsh/net/socket`, `zsh/net/tcp` and `zsh/zftp`. `zsocket` and `ztcp` return shell descriptors in `REPLY`. `zftp` supports named sessions, `ZFTP_*` parameters, directory operations and streamed file transfers.
 
 - Added `zsh/curses` with `zcurses`, `ZCURSES_WINDOWS` and `ZCURSES_ATTRS`. The module draws buffered windows with VT escapes and uses the ZLE console for interactive input without linking ncurses.

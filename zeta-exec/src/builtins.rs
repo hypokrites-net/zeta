@@ -621,7 +621,7 @@ impl Shell<'_> {
             }
             return Ok(());
         }
-        let mut p = self.current(name);
+        let mut p = self.for_update(name)?;
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
@@ -750,7 +750,7 @@ impl Shell<'_> {
             }
             return Ok(());
         }
-        let mut p = self.current(name);
+        let mut p = self.for_update(name)?;
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }

@@ -33,6 +33,7 @@ mod glob;
 mod jobs;
 mod modifiers;
 mod zpty;
+mod ztie;
 pub use jobs::execute_worker;
 #[cfg(any(windows, target_os = "linux"))]
 mod capabilities;

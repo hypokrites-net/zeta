@@ -149,6 +149,53 @@ fn emulate_local_keeps_debug_traps_inside_the_call() {
 }
 
 #[test]
+fn ztie_write_through_and_reopen() {
+    expect(
+        r#"zmodload zsh/db/gdbm
+ztie -d db/gdbm -f records first
+ztie -r -d db/gdbm -f records second
+first[key]='two words'
+print $second[key]
+first[key]+=!
+first[other]=gone
+unset 'first[other]'
+print ${(o)zgdbm_tied}
+zgdbmpath first && print ${REPLY:t}
+zuntie first
+zuntie -u second
+print ${#zgdbm_tied} ${+first}
+ztie -d db/gdbm -f records fresh
+print $fresh[key] ${#fresh}"#,
+        0,
+        "two words\nfirst second\nrecords\n0 0\ntwo words! 1\n",
+    );
+}
+
+#[test]
+fn ztie_readonly_refuses_writes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("records");
+    let (status, _, err) = eval_at(
+        "ztie -d db/gdbm -f records db; db=(key original)",
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{err}");
+    let before = fs::read(&path).unwrap();
+    let (status, _, err) = eval_at(
+        "ztie -d db/gdbm -f records -r db; db[key]=changed",
+        dir.path(),
+    );
+    assert_ne!(status.last, 0);
+    assert!(err.contains("read-only"), "{err}");
+    assert_eq!(fs::read(path).unwrap(), before);
+    let (_, out, err) = eval_at(
+        "ztie -r -d db/gdbm -f records db; print $db[key]",
+        dir.path(),
+    );
+    assert_eq!(out, "original\n", "{err}");
+}
+
+#[test]
 fn pcre_builtins_preserve_pattern_and_report_offsets() {
     expect(
         r#"LC_ALL=C.UTF-8
