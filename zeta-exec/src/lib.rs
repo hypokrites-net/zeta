@@ -376,6 +376,27 @@ enum ErrorSuppression {
 }
 
 impl Runtime {
+    // Explicit -L/-P override the live option for this invocation only.
+    fn directory_flags<'args>(
+        &self,
+        mut args: &'args [Vec<u8>],
+        allow_quiet: bool,
+    ) -> (bool, bool, &'args [Vec<u8>]) {
+        let mut physical = self.options.contains("chaselinks");
+        let mut quiet = false;
+        while let Some((first, tail)) = args.split_first() {
+            match first.as_slice() {
+                b"--" => return (physical, quiet, tail),
+                b"-P" => physical = true,
+                b"-L" => physical = false,
+                b"-q" if allow_quiet => quiet = true,
+                _ => break,
+            }
+            args = tail;
+        }
+        (physical, quiet, args)
+    }
+
     fn trap_functions(&self) -> impl Iterator<Item = (&Vec<u8>, &functions::Function)> {
         use std::ops::Bound::{Excluded, Included};
         self.functions
@@ -2501,22 +2522,7 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         stack: Option<Vec<Vec<u8>>>,
     ) -> Result<i32> {
-        let mut args = args;
-        let mut physical = false;
-        let mut quiet = false;
-        while let Some((first, tail)) = args.split_first() {
-            match first.as_slice() {
-                b"--" => {
-                    args = tail;
-                    break;
-                }
-                b"-P" => physical = true,
-                b"-L" => physical = false,
-                b"-q" => quiet = true,
-                _ => break,
-            }
-            args = tail;
-        }
+        let (physical, quiet, args) = self.directory_flags(args, true);
         let dest = match args {
             [] => PathBuf::from(word::native(
                 &self

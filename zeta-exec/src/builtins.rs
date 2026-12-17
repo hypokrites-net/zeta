@@ -1779,7 +1779,8 @@ impl Shell<'_> {
                 Ok(status)
             }
             "pwd" => {
-                let path = if args.first().is_some_and(|s| s == b"-P") {
+                let (physical, _, _) = self.directory_flags(args, false);
+                let path = if physical {
                     platform::physical_directory(&self.cwd)?
                 } else {
                     self.cwd.clone()
