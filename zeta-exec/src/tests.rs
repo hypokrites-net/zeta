@@ -7167,3 +7167,51 @@ fn b07_sticky_patterns_and_incompatible_scope() {
     assert_ne!(status.last, 0);
     assert!(out.is_empty());
 }
+
+#[test]
+fn nested_exit_traps_keep_status_and_restore_the_outer_handler() {
+    for (script, expected, output) in [
+        (
+            "f() { trap 'echo f-exit' EXIT; g; echo f-end st=$? }; g() { trap 'echo g-exit' EXIT; return 3 }; f; echo st=$?",
+            0,
+            "g-exit\nf-end st=3\nf-exit\nst=0\n",
+        ),
+        (
+            "g() { trap 'echo g-exit' EXIT; return 7 }; g; echo st=$?",
+            0,
+            "g-exit\nst=7\n",
+        ),
+        (
+            "trap 'echo top' EXIT; f() { trap 'echo inner' EXIT; echo body }; f; echo after",
+            0,
+            "body\ninner\nafter\ntop\n",
+        ),
+        (
+            "trap 'echo top' EXIT; f() { g; echo f-end }; g() { trap 'echo g-exit' EXIT }; f; f",
+            0,
+            "g-exit\nf-end\ng-exit\nf-end\ntop\n",
+        ),
+        (
+            "f() { trap 'echo f-exit' EXIT; trap 'echo usr1' USR1; kill -USR1 $$; echo body }; f; trap",
+            0,
+            "usr1\nbody\nf-exit\ntrap -- 'echo usr1' USR1\n",
+        ),
+        (
+            "trap 'echo outer-usr1' USR1; f() { setopt localtraps; trap 'echo f-exit' EXIT; trap 'echo inner-usr1' USR1; kill -USR1 $$ }; f; kill -USR1 $$",
+            0,
+            "inner-usr1\nf-exit\nouter-usr1\n",
+        ),
+        (
+            "f() { trap 'echo f-exit st=$?' EXIT; false }; f; echo st=$?",
+            0,
+            "f-exit st=1\nst=1\n",
+        ),
+    ] {
+        let (status, out, err) = eval(script);
+        assert_eq!(
+            (status.last, out.as_str()),
+            (expected, output),
+            "{script}: {err}"
+        );
+    }
+}
