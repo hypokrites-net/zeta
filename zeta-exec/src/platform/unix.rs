@@ -1050,6 +1050,10 @@ impl Pty {
         }
     }
 }
+/// Unix reports kill's own errno text unchanged.
+pub(crate) fn signal_failure(_target: &str, error: io::Error) -> io::Error {
+    error
+}
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
     if unsafe { libc::kill(pid, sig) } == -1 {
         Err(io::Error::last_os_error())

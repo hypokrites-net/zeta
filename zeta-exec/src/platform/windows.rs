@@ -792,26 +792,7 @@ impl JobBackend for Child {
         self.pid
     }
     fn signal(&self, sig: i32) -> io::Result<()> {
-        if let Some(group) = &self.job
-            && matches!(sig, 9 | 15)
-        {
-            return if unsafe { TerminateJobObject(group.as_raw_handle(), (128 + sig) as u32) } == 0
-            {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            };
-        }
-        if matches!(sig, 2 | 3) {
-            // CTRL_C_EVENT cannot target a group. CTRL_BREAK_EVENT can.
-            use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
-            return if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid) } == 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            };
-        }
-        send_signal(self.pid as i32, sig)
+        deliver(self, sig)
     }
     fn event(&self, block: bool) -> io::Result<Option<JobState>> {
         let handle = &self.handle;
@@ -867,32 +848,319 @@ impl JobBackend for Child {
     }
 }
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
-    if pid <= 0 || !matches!(sig, 0 | 9 | 15) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "signal unavailable for this Windows process",
-        ));
+    if pid <= 0 {
+        // Windows has no process groups addressed by a negative pid.
+        return Err(unsupported_signal());
     }
-    unsafe {
-        let raw = OpenProcess(
-            if sig == 0 {
-                PROCESS_QUERY_LIMITED_INFORMATION
-            } else {
-                PROCESS_TERMINATE
-            },
-            0,
-            pid as u32,
-        );
+    deliver(&ProcessId(pid as u32), sig)
+}
+
+/// What a signal number can do to a Windows job or process.
+///
+/// Windows has no signals. The shell keeps the Linux numbering and maps the
+/// few signals that have a Windows counterpart; the rest fail the way zsh
+/// reports `ENOTSUP`. Nothing on Windows can be stopped, so a job never needs
+/// to be continued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignalCapability {
+    /// 0: check that the target still exists.
+    Probe,
+    /// KILL and TERM: end the job object, or the process when it has none,
+    /// with exit status 128 + signal.
+    Terminate,
+    /// INT and QUIT: CTRL_BREAK_EVENT to the console process group the shell
+    /// launched. CTRL_C_EVENT cannot target a group.
+    Break,
+    /// CONT: a no-op on a live target, since a Windows job never stops.
+    Continue,
+    /// HUP, STOP, TSTP, TTIN, TTOU and everything else.
+    Unsupported,
+}
+
+pub(crate) fn signal_capability(sig: i32) -> SignalCapability {
+    match sig {
+        0 => SignalCapability::Probe,
+        9 | 15 => SignalCapability::Terminate,
+        2 | 3 => SignalCapability::Break,
+        18 => SignalCapability::Continue,
+        _ => SignalCapability::Unsupported,
+    }
+}
+
+/// The operations a Windows signal target offers. Jobs use their process and
+/// job object handles; a bare pid opens the process; tests use fakes.
+pub(crate) trait SignalTarget {
+    /// Confirm the target exists.
+    fn probe(&self) -> io::Result<()>;
+    /// End the target (and its job object, if any) with this exit code.
+    fn terminate(&self, code: u32) -> io::Result<()>;
+    /// Send CTRL_BREAK_EVENT to the target's console process group, or
+    /// `None` when the target is not a group this shell launched.
+    fn console_break(&self) -> Option<io::Result<()>>;
+}
+
+pub(crate) fn unsupported_signal() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "operation not supported")
+}
+
+pub(crate) fn deliver(target: &impl SignalTarget, sig: i32) -> io::Result<()> {
+    match signal_capability(sig) {
+        SignalCapability::Probe | SignalCapability::Continue => target.probe(),
+        SignalCapability::Terminate => target.terminate(128 + sig as u32),
+        SignalCapability::Break => target
+            .console_break()
+            .unwrap_or_else(|| Err(unsupported_signal())),
+        SignalCapability::Unsupported => Err(unsupported_signal()),
+    }
+}
+
+/// zsh's `kill TARGET failed: %e` for a signal Windows cannot deliver. Other
+/// failures keep their own text.
+pub(crate) fn signal_failure(target: &str, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Unsupported {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("kill {target} failed: {error}"),
+        )
+    } else {
+        error
+    }
+}
+
+fn ok_or_last_error(result: i32) -> io::Result<()> {
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn probe_process(pid: u32) -> io::Result<()> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    drop(unsafe { OwnedHandle::from_raw_handle(raw) });
+    Ok(())
+}
+
+/// A process named only by its pid, as `kill PID` gives it.
+struct ProcessId(u32);
+impl SignalTarget for ProcessId {
+    fn probe(&self) -> io::Result<()> {
+        probe_process(self.0)
+    }
+    fn terminate(&self, code: u32) -> io::Result<()> {
+        let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, self.0) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let handle = OwnedHandle::from_raw_handle(raw);
-        if sig != 0 && TerminateProcess(handle.as_raw_handle(), (128 + sig) as u32) == 0 {
-            return Err(io::Error::last_os_error());
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        ok_or_last_error(unsafe { TerminateProcess(handle.as_raw_handle(), code) })
+    }
+    fn console_break(&self) -> Option<io::Result<()>> {
+        // An arbitrary pid is not known to lead a console process group.
+        None
+    }
+}
+
+impl SignalTarget for Child {
+    fn probe(&self) -> io::Result<()> {
+        probe_process(self.pid)
+    }
+    fn terminate(&self, code: u32) -> io::Result<()> {
+        if let Some(group) = &self.job {
+            ok_or_last_error(unsafe { TerminateJobObject(group.as_raw_handle(), code) })
+        } else {
+            ok_or_last_error(unsafe { TerminateProcess(self.handle.as_raw_handle(), code) })
         }
     }
-    Ok(())
+    fn console_break(&self) -> Option<io::Result<()>> {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+        Some(ok_or_last_error(unsafe {
+            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.pid)
+        }))
+    }
 }
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Probe,
+        Terminate(u32),
+        Break,
+    }
+
+    /// A job handle that records requests and signals nothing.
+    struct FakeJob {
+        calls: RefCell<Vec<Call>>,
+        alive: bool,
+        console_group: bool,
+        refuse_terminate: bool,
+    }
+    impl FakeJob {
+        fn new(alive: bool, console_group: bool) -> Self {
+            Self {
+                calls: RefCell::new(vec![]),
+                alive,
+                console_group,
+                refuse_terminate: false,
+            }
+        }
+        fn calls(&self) -> Vec<Call> {
+            self.calls.take()
+        }
+    }
+    fn gone() -> io::Error {
+        io::Error::new(io::ErrorKind::NotFound, "no such process")
+    }
+    impl SignalTarget for FakeJob {
+        fn probe(&self) -> io::Result<()> {
+            self.calls.borrow_mut().push(Call::Probe);
+            if self.alive { Ok(()) } else { Err(gone()) }
+        }
+        fn terminate(&self, code: u32) -> io::Result<()> {
+            self.calls.borrow_mut().push(Call::Terminate(code));
+            if self.refuse_terminate {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "access is denied",
+                ))
+            } else if self.alive {
+                Ok(())
+            } else {
+                Err(gone())
+            }
+        }
+        fn console_break(&self) -> Option<io::Result<()>> {
+            if !self.console_group {
+                return None;
+            }
+            self.calls.borrow_mut().push(Call::Break);
+            Some(if self.alive { Ok(()) } else { Err(gone()) })
+        }
+    }
+
+    #[test]
+    fn capability_table_names_each_supported_signal() {
+        let supported: Vec<_> = (-2..70)
+            .filter(|&sig| signal_capability(sig) != SignalCapability::Unsupported)
+            .map(|sig| (sig, signal_capability(sig)))
+            .collect();
+        assert_eq!(
+            supported,
+            [
+                (0, SignalCapability::Probe),
+                (2, SignalCapability::Break),
+                (3, SignalCapability::Break),
+                (9, SignalCapability::Terminate),
+                (15, SignalCapability::Terminate),
+                (18, SignalCapability::Continue),
+            ]
+        );
+    }
+
+    #[test]
+    fn stops_and_hangup_fail_like_zsh_without_touching_the_job() {
+        for (name, target) in [
+            ("TSTP", "%1"),
+            ("STOP", "%2"),
+            ("TTIN", "4242"),
+            ("TTOU", "%+"),
+        ] {
+            let sig = crate::signals::NAMES
+                .iter()
+                .position(|n| *n == name)
+                .unwrap() as i32;
+            for (alive, group) in [(true, true), (false, false)] {
+                let job = FakeJob::new(alive, group);
+                let error = deliver(&job, sig).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "SIG{name}");
+                assert_eq!(
+                    signal_failure(target, error).to_string(),
+                    format!("kill {target} failed: operation not supported")
+                );
+                assert_eq!(job.calls(), [], "SIG{name} reached the job");
+            }
+        }
+        for sig in [1, 10, 12, 17, 28, 31, 64] {
+            let job = FakeJob::new(true, true);
+            assert_eq!(
+                deliver(&job, sig).unwrap_err().kind(),
+                io::ErrorKind::Unsupported,
+                "signal {sig}"
+            );
+            assert_eq!(job.calls(), []);
+        }
+    }
+
+    #[test]
+    fn term_and_kill_end_the_job_with_shell_exit_status() {
+        for (sig, code) in [(15, 143), (9, 137)] {
+            let job = FakeJob::new(true, false);
+            deliver(&job, sig).unwrap();
+            assert_eq!(job.calls(), [Call::Terminate(code)]);
+
+            let finished = FakeJob::new(false, true);
+            assert_eq!(
+                deliver(&finished, sig).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(finished.calls(), [Call::Terminate(code)]);
+        }
+        let guarded = FakeJob {
+            refuse_terminate: true,
+            ..FakeJob::new(true, true)
+        };
+        let error = deliver(&guarded, 15).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        // Only an unsupported signal takes zsh's `kill ... failed` wording.
+        assert_eq!(signal_failure("%3", error).to_string(), "access is denied");
+    }
+
+    #[test]
+    fn interrupt_needs_a_console_group_and_continue_only_probes() {
+        for sig in [2, 3] {
+            let group = FakeJob::new(true, true);
+            deliver(&group, sig).unwrap();
+            assert_eq!(group.calls(), [Call::Break]);
+
+            let lone = FakeJob::new(true, false);
+            assert_eq!(
+                deliver(&lone, sig).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert_eq!(lone.calls(), []);
+        }
+        for sig in [0, 18] {
+            let live = FakeJob::new(true, true);
+            deliver(&live, sig).unwrap();
+            assert_eq!(live.calls(), [Call::Probe]);
+            let finished = FakeJob::new(false, true);
+            assert_eq!(
+                deliver(&finished, sig).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+            assert_eq!(finished.calls(), [Call::Probe]);
+        }
+    }
+
+    #[test]
+    fn negative_pids_are_refused_before_any_process_is_opened() {
+        for pid in [0, -1, -4242] {
+            for sig in [0, 9, 15, 18] {
+                let error = send_signal(pid, sig).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                assert_eq!(error.to_string(), "operation not supported");
+            }
+        }
+    }
+}
+
 pub(crate) struct Foreground;
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalModes(u32, u32);
