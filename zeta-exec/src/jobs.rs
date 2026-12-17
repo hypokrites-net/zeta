@@ -1446,6 +1446,7 @@ impl Shell<'_> {
         Ok(reader)
     }
     pub(super) fn substitution_child(&mut self, child: platform::Child) {
+        self.modules.procsubst_pid = child.pid();
         let finished: Vec<_> = self
             .substitutions
             .entries

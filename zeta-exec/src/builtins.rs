@@ -2598,6 +2598,20 @@ impl Shell<'_> {
                 if let Some(name) = operator.strip_prefix('-')
                     && self.modules.resolve('c', name)
                 {
+                    if name == "len" {
+                        let [word, rest @ ..] = arguments.as_slice() else {
+                            return Err(Fault::error("argument required"));
+                        };
+                        let len = self.scalar(word, fds)?.len() as i64;
+                        return match rest {
+                            [] => Ok(len == 0),
+                            [n] => {
+                                let value = self.scalar(n, fds)?;
+                                Ok(len == self.math(&String::from_utf8_lossy(&value))?.integer())
+                            }
+                            _ => Err(Fault::error("too many arguments")),
+                        };
+                    }
                     return self.completion_condition(name, arguments, fds);
                 }
                 let mut args = vec![operator.as_bytes().into()];
@@ -2612,6 +2626,10 @@ impl Shell<'_> {
                 right,
             } => {
                 let left = self.scalar(left, fds)?;
+                if *operator == "-ex" && self.modules.resolve('C', "ex") {
+                    return Ok(b"example".strip_prefix(left.as_slice())
+                        == Some(self.scalar(right, fds)?.as_slice()));
+                }
                 if *operator == "-pcre-match"
                     || (*operator == "=~" && self.options.contains("rematchpcre"))
                 {

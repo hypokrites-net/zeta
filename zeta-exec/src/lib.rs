@@ -1186,6 +1186,9 @@ impl<'a> Shell<'a> {
 
     fn persist_descriptor(&mut self, fd: i32, file: Option<Arc<std::fs::File>>) {
         self.forget_socket(fd);
+        if self.modules.locks.contains(&fd) {
+            Arc::make_mut(&mut self.modules.locks).remove(&fd);
+        }
         self.fd_revision += 1;
         let revision = self.fd_revision;
         self.permanent_fds.insert(fd, (revision, file));

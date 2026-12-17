@@ -468,10 +468,21 @@ impl Shell<'_> {
                     .collect(),
             ),
             "jobstates" | "jobtexts" => self.jobs.parameter(name),
-            "sysparams" => Data::association(BTreeMap::from([(
-                b"pid".into(),
-                std::process::id().to_string().into_bytes(),
-            )])),
+            "exint" => scalar(0),
+            "exstr" => scalar(""),
+            "exarr" => Data::Array(vec![]),
+            "errnos" => Data::Array(system::errnos()),
+            "sysparams" => Data::association(BTreeMap::from([
+                (
+                    b"ppid".into(),
+                    platform::readiness::parent_pid().to_string().into_bytes(),
+                ),
+                (
+                    b"procsubstpid".into(),
+                    self.modules.procsubst_pid.to_string().into_bytes(),
+                ),
+                (b"pid".into(), std::process::id().to_string().into_bytes()),
+            ])),
             "langinfo" => self.locale_info(),
             "terminfo" => Data::association(self.terminal_caps()),
             "ZCURSES_WINDOWS" | "zcurses_windows" => self.modules.curses.names(),
@@ -821,18 +832,10 @@ impl Shell<'_> {
             "strftime" => self.strftime(args, fds),
             "sysopen" => self.sysopen(args, fds),
             "sysread" | "syswrite" | "sysseek" => self.sysio(name, args, fds),
-            "syserror" => {
-                let [code] = args else {
-                    return Err(Fault::error("errno required"));
-                };
-                let n = self.math(&String::from_utf8_lossy(code))?.integer();
-                writeln!(
-                    platform::file(fds, 2)?,
-                    "{}",
-                    io::Error::from_raw_os_error(n as i32)
-                )?;
-                Ok(0)
-            }
+            "syserror" => self.syserror(args, fds),
+            "zselect" => self.zselect(args, fds),
+            "zsystem" => self.zsystem(args, fds),
+            "example" => self.example(args, fds),
             "zgetattr" | "zsetattr" | "zdelattr" | "zlistattr" => {
                 let cmd = match name {
                     "zgetattr" => "zgetattr",
@@ -949,9 +952,18 @@ impl Shell<'_> {
         let path = self.cwd.join(word::native(path)?);
         opts.read = read || !write;
         opts.write = write;
-        let file = opts.open(&path, &self.environment).map_err(|e| Fault {
-            code: 2,
-            ..Fault::path(&path.to_string_lossy(), e)
+        let file = opts.open(&path, &self.environment).map_err(|e| {
+            let errno = match e.kind() {
+                io::ErrorKind::NotFound => libc::ENOENT,
+                io::ErrorKind::PermissionDenied => libc::EACCES,
+                io::ErrorKind::AlreadyExists => libc::EEXIST,
+                _ => e.raw_os_error().unwrap_or(libc::EIO),
+            };
+            self.modules.last_errno = errno;
+            Fault {
+                code: 2,
+                ..Fault::path(&path.to_string_lossy(), e)
+            }
         })?;
         if variable {
             self.assign(target, scalar(fd), false, fds)?;

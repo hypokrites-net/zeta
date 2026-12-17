@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added `zselect` for descriptor readiness, `zsystem flock` and `zsystem supports`, expanded `sysparams`, and added `errnos` and named errors in `syserror`. Added `zsh/example` with its builtin, parameters and conditions.
+
 - Added legacy ZLE completion rules with `compctl`, widget delegation with `compcall`, and `echotc` for termcap names. Added `hashinfo`, `mem` and `patdebug` for inspecting zeta tables and compiled patterns.
 
 - Added `zsh/db/gdbm` with `ztie`, `zuntie`, `zgdbmpath` and `zgdbm_tied`. Tied associative arrays use zeta's own file format. Existing gdbm databases are incompatible.
