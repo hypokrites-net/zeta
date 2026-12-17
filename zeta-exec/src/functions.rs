@@ -80,7 +80,7 @@ pub(super) struct FileSyntax {
     pub message: String,
 }
 pub(super) struct CompiledFile {
-    bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
     pub tree: std::result::Result<Arc<FunctionTree>, FileSyntax>,
 }
 
@@ -467,6 +467,12 @@ pub(super) fn function_indent(width: &[u8]) -> Result<String> {
     Ok(" ".repeat(usize::from(width)))
 }
 
+enum Compiled {
+    Use(PathBuf, std::fs::File),
+    Stop,
+    Next,
+}
+
 impl Shell<'_> {
     pub(super) fn define_function(&mut self, name: Vec<u8>, function: Function) -> Result<()> {
         if let Some(sig) = name
@@ -479,7 +485,7 @@ impl Shell<'_> {
         self.functions.insert(name, function);
         Ok(())
     }
-    fn function_file(&mut self, name: &[u8]) -> Result<(PathBuf, std::fs::File)> {
+    pub(super) fn function_file(&mut self, name: &[u8]) -> Result<(PathBuf, std::fs::File)> {
         let native = word::native(name)?;
         let path = std::path::Path::new(native);
         if path.components().count() > 1 || path.is_absolute() {
@@ -488,18 +494,57 @@ impl Shell<'_> {
             return Ok((path, file));
         }
         let dirs = self.get("fpath").unwrap_or_default().fields();
+        let mut refused = None;
         for dir in dirs {
-            let candidate = self.cwd.join(word::native(&dir)?).join(path);
-            if candidate.is_file()
-                && let Ok(file) = fpath::open(&candidate, &self.automatic_fpath)
-            {
-                return Ok((candidate, file));
+            let base = zwc::normalize_dir(&self.cwd, std::path::Path::new(word::native(&dir)?));
+            let plain = base.join(path);
+            let mut zwc_name = name.to_vec();
+            zwc_name.extend_from_slice(b".zwc");
+            let name_zwc = base.join(word::native(&zwc_name)?);
+            match self.take_compiled(&name_zwc, &plain, name, &mut refused)? {
+                Compiled::Use(path, file) => return Ok((path, file)),
+                Compiled::Stop => continue,
+                Compiled::Next => {}
             }
+            if let Some(digest) = zwc::directory_digest(&base) {
+                match self.take_compiled(&digest, &plain, name, &mut refused)? {
+                    Compiled::Use(path, file) => return Ok((path, file)),
+                    Compiled::Stop => continue,
+                    Compiled::Next => {}
+                }
+            }
+            if plain.is_file()
+                && let Ok(file) = fpath::open(&plain, &self.automatic_fpath)
+            {
+                return Ok((plain, file));
+            }
+        }
+        if let Some(message) = refused {
+            return Err(Fault::error(message));
         }
         Err(Fault::error(format!(
             "{}: function definition file not found",
             path.display()
         )))
+    }
+
+    fn take_compiled(
+        &self,
+        zwc_path: &std::path::Path,
+        plain: &std::path::Path,
+        name: &[u8],
+        refused: &mut Option<String>,
+    ) -> Result<Compiled> {
+        match zwc::prefer(zwc_path, plain, name, &self.automatic_fpath)? {
+            zwc::Hit::File(path, file) => Ok(Compiled::Use(path, file)),
+            zwc::Hit::Refuse(message) => {
+                if refused.is_none() {
+                    *refused = Some(message);
+                }
+                Ok(Compiled::Stop)
+            }
+            zwc::Hit::Miss => Ok(Compiled::Next),
+        }
     }
 
     fn load_function(&mut self, name: &[u8]) -> Result<Function> {
@@ -525,8 +570,12 @@ impl Shell<'_> {
             }
             None => self.function_file(name)?,
         };
-        let raw = zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)
-            .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+        let raw = if zwc::is_digest(&path) {
+            zwc::entry_source(file, &path, name)?
+        } else {
+            zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)
+                .map_err(|e| Fault::path(&path.to_string_lossy(), e))?
+        };
         let compiled = self.compile_file(raw, &path.to_string_lossy(), no_alias)?;
         let bytes = compiled.bytes;
         let options = self.parser_options();
@@ -845,9 +894,8 @@ impl Shell<'_> {
             return self.run_function(&name, f, fds);
         }
         if flags.contains('w') {
-            return Err(Fault::error(
-                "autoload -w requires a compiled function digest",
-            ));
+            self.autoload_wordcode(args, &flags)?;
+            return Ok(0);
         }
         for arg in args {
             let file = std::path::Path::new(word::native(arg)?);
