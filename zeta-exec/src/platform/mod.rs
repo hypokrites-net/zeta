@@ -86,7 +86,7 @@ pub(crate) enum Launch<'a> {
 }
 pub(crate) use os::{
     Foreground, SignalHandlers, TerminalModes, current_terminal_modes, restore_terminal_modes,
-    send_signal, set_title,
+    send_signal, set_title, signal_failure,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

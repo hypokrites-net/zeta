@@ -2117,10 +2117,11 @@ impl Shell<'_> {
         }
         let mut errors = 0;
         for target in args {
+            let failed = |e| Fault::from(platform::signal_failure(target, e));
             let result = if target.starts_with('%') {
                 self.jobs
                     .resolve(target)
-                    .and_then(|id| self.jobs.entries[&id].signal(sig).map_err(Into::into))
+                    .and_then(|id| self.jobs.entries[&id].signal(sig).map_err(failed))
             } else if let Ok(pid) = target.parse::<i32>() {
                 if pid == std::process::id() as i32
                     && sig > 0
@@ -2137,6 +2138,7 @@ impl Shell<'_> {
                 #[cfg(windows)]
                 if let Some(result) = self.signal_editor_substitution(pid.unsigned_abs(), sig) {
                     if let Err(error) = result {
+                        let error = platform::signal_failure(target, error);
                         self.kill_error(error.to_string(), fds);
                         errors += 1;
                     }
@@ -2150,9 +2152,9 @@ impl Shell<'_> {
                     .find(|j| j.pid == pid.unsigned_abs())
                     && cfg!(windows)
                 {
-                    job.signal(sig).map_err(Into::into)
+                    job.signal(sig).map_err(failed)
                 } else {
-                    platform::send_signal(pid, sig).map_err(Into::into)
+                    platform::send_signal(pid, sig).map_err(failed)
                 }
             } else {
                 Err(Fault::error(format!("invalid pid: {target}")))
