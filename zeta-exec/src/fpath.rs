@@ -1,7 +1,7 @@
 // Locate the installed zsh library, or the uninstalled Functions and Completion trees.
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -143,18 +143,24 @@ fn tree(root: &Path, paths: &mut Vec<PathBuf>) {
 
 fn installed(share: &Path) -> Vec<PathBuf> {
     // Some distributions omit the version component or flatten all functions.
-    let mut libs = vec![share.join("functions")];
+    // Packaged trees hold both autoloadable functions and Completion.
+    let mut candidates = vec![vec![share.join("functions"), share.join("Completion")]];
     for version in children(share).into_iter().rev().filter(|dir| {
         trusted_dir(dir)
             && dir
                 .file_name()
                 .is_some_and(|n| n.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
     }) {
-        libs.push(version.join("functions"));
+        candidates.push(vec![
+            version.join("functions"),
+            version.join("Completion"),
+        ]);
     }
-    for lib in libs {
+    for roots in candidates {
         let mut paths = Vec::new();
-        tree(&lib, &mut paths);
+        for root in roots {
+            tree(&root, &mut paths);
+        }
         if paths
             .iter()
             .any(|p| checked_file(&p.join("is-at-least")).is_ok())
@@ -181,14 +187,35 @@ fn packaged_share(exe: &Path) -> Option<PathBuf> {
 }
 
 fn discover() -> OsString {
-    if let Ok(exe) = env::current_exe()
-        && let Some(share) = packaged_share(&exe)
-        && trusted_ancestors(&share)
-        && let Some(path) = installed_path(&share)
-    {
-        return path;
+    let exe = env::current_exe().ok();
+    let path = env::var_os("PATH");
+    let test_dir = env::var_os("ZETA_ZSH_TEST_DIR");
+    let fpath = env::var_os("FPATH");
+    discover_with(
+        exe.as_deref(),
+        path.as_deref(),
+        test_dir.as_deref(),
+        fpath.as_deref(),
+    )
+}
+
+fn discover_with(
+    exe: Option<&Path>,
+    path: Option<&OsStr>,
+    test_dir: Option<&OsStr>,
+    fpath: Option<&OsStr>,
+) -> OsString {
+    if fpath.is_some_and(|value| value.is_empty()) {
+        return OsString::new();
     }
-    for bin in env::var_os("PATH").iter().flat_map(env::split_paths) {
+    if let Some(exe) = exe
+        && let Some(share) = packaged_share(exe)
+        && trusted_ancestors(&share)
+        && let Some(discovered) = installed_path(&share)
+    {
+        return discovered;
+    }
+    for bin in path.iter().flat_map(env::split_paths) {
         if !trusted_ancestors(&bin) {
             continue;
         }
@@ -203,15 +230,15 @@ fn discover() -> OsString {
                 .and_then(Path::parent)
                 .map(|p| p.join("share/zsh"))
                 && trusted_ancestors(&share)
-                && let Some(path) = installed_path(&share)
+                && let Some(discovered) = installed_path(&share)
             {
-                return path;
+                return discovered;
             }
         }
     }
 
-    if let Some(test) = env::var_os("ZETA_ZSH_TEST_DIR")
-        && let Some(root) = Path::new(&test).parent()
+    if let Some(test) = test_dir
+        && let Some(root) = Path::new(test).parent()
         && trusted_ancestors(&root.join("Functions/Misc"))
         && checked_file(&root.join("Functions/Misc/is-at-least")).is_ok()
     {
@@ -237,6 +264,105 @@ fn join(paths: &[PathBuf]) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn trusted_tempdir() -> tempfile::TempDir {
+        let candidates: Vec<Option<PathBuf>> = vec![
+            env::var_os("HOME").map(PathBuf::from),
+            env::var_os("USERPROFILE").map(PathBuf::from),
+            env::current_dir().ok(),
+            env::var_os("TMPDIR").map(PathBuf::from),
+            env::var_os("TEMP").map(PathBuf::from),
+        ];
+        for base in candidates.into_iter().flatten() {
+            if let Ok(tmp) = tempfile::tempdir_in(base) {
+                if trusted_ancestors(tmp.path()) {
+                    return tmp;
+                }
+            }
+        }
+        tempfile::tempdir().expect("tempdir")
+    }
+
+    #[cfg(windows)]
+    fn make_trusted(path: &Path) {
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                make_trusted(parent);
+            }
+        }
+        if !path.exists() {
+            crate::platform::fixture_directory(path, "FR");
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_trusted(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                make_trusted(parent);
+            }
+        }
+        if !path.exists() {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    fn make_untrusted(path: &Path) {
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                make_trusted(parent);
+            }
+        }
+        // fixture_directory stages a new directory with the given ACL and
+        // refuses an existing path (ERROR_ALREADY_EXISTS), so drop the
+        // subtree before restaging it as untrusted.
+        if path.exists() {
+            let _ = fs::remove_dir_all(path);
+        }
+        crate::platform::fixture_directory(path, "FW");
+    }
+
+    #[cfg(unix)]
+    fn make_untrusted(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            if !parent.exists() {
+                make_trusted(parent);
+            }
+        }
+        if !path.exists() {
+            fs::create_dir(path).unwrap();
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+
+    fn make_discoverable_test_tree(root: &Path) -> (PathBuf, PathBuf) {
+        let misc = root.join("Functions/Misc");
+        make_trusted(&misc);
+        fs::write(misc.join("is-at-least"), []).unwrap();
+        let completion = root.join("Completion");
+        make_trusted(&completion);
+        fs::write(completion.join("compinit"), []).unwrap();
+        (root.join("Test"), completion)
+    }
+
+    fn make_packaged_share(share: &Path) -> (PathBuf, PathBuf) {
+        make_trusted(share);
+        let version = share.join("5.9");
+        make_trusted(&version);
+        let functions = version.join("functions");
+        let misc = functions.join("Misc");
+        make_trusted(&misc);
+        fs::write(misc.join("is-at-least"), []).unwrap();
+        let completion = version.join("Completion");
+        make_trusted(&completion);
+        fs::write(completion.join("compinit"), []).unwrap();
+        (functions, completion)
+    }
+
     #[cfg(windows)]
     #[test]
     fn ancestor_allows_new_siblings_but_protects_existing_entries() {
@@ -329,5 +455,217 @@ mod tests {
             fs::set_permissions(old.join("hello"), fs::Permissions::from_mode(0o666)).unwrap();
         }
         assert!(checked_file(&old.join("hello")).is_err());
+    }
+
+    #[test]
+    fn installed_path_finds_packaged_compinit_and_is_at_least() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share/zeta");
+        let (functions, completion) = make_packaged_share(&share);
+        let paths = installed(&share);
+        assert!(paths.iter().any(|p| p == &functions));
+        assert!(paths.iter().any(|p| p == &completion));
+        assert!(paths.iter().any(|p| p.join("compinit").is_file()));
+        let value = installed_path(&share).expect("packaged FPATH");
+        assert!(env::split_paths(&value).any(|p| p.join("compinit").is_file()));
+        assert!(env::split_paths(&value).any(|p| p.join("is-at-least").is_file()));
+    }
+
+    #[test]
+    fn installed_path_finds_flat_packaged_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share/zeta");
+        make_trusted(&share);
+        let functions = share.join("functions");
+        make_trusted(&functions);
+        fs::write(functions.join("is-at-least"), []).unwrap();
+        let completion = share.join("Completion");
+        make_trusted(&completion);
+        fs::write(completion.join("compinit"), []).unwrap();
+        let paths = installed(&share);
+        assert!(paths.iter().any(|p| p == &functions));
+        assert!(paths.iter().any(|p| p == &completion));
+        assert!(paths.iter().any(|p| p.join("compinit").is_file()));
+    }
+
+    #[test]
+    fn installed_path_excludes_untrusted_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share/zeta");
+        let (_functions, completion) = make_packaged_share(&share);
+        make_untrusted(&completion);
+        fs::write(completion.join("compinit"), []).unwrap();
+        let paths = installed(&share);
+        assert!(!paths.iter().any(|p| p.join("compinit").is_file()));
+        assert!(paths.iter().any(|p| p.join("is-at-least").is_file()));
+    }
+
+    #[test]
+    fn installed_path_requires_is_at_least() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share/zeta");
+        make_trusted(&share);
+        let version = share.join("5.9");
+        make_trusted(&version);
+        let functions = version.join("functions");
+        make_trusted(&functions);
+        let completion = version.join("Completion");
+        make_trusted(&completion);
+        fs::write(completion.join("compinit"), []).unwrap();
+        assert!(installed_path(&share).is_none());
+    }
+
+    #[test]
+    fn installed_path_requires_trusted_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share/zeta");
+        make_trusted(&share);
+        let version = share.join("5.9");
+        make_trusted(&version);
+        let functions = version.join("functions");
+        make_trusted(&functions);
+        fs::write(functions.join("is-at-least"), []).unwrap();
+        make_untrusted(&version);
+        assert!(installed_path(&share).is_none());
+    }
+
+    #[test]
+    fn discover_packaged_share_includes_compinit_and_is_at_least() {
+        let tmp = trusted_tempdir();
+        let exe = tmp.path().join("bin/zeta");
+        let share = tmp.path().join("share/zeta");
+        make_packaged_share(&share);
+        let value = discover_with(Some(&exe), None, None, None);
+        let paths: Vec<_> = env::split_paths(&value).collect();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().any(|p| p.join("compinit").is_file()));
+        assert!(paths.iter().any(|p| p.join("is-at-least").is_file()));
+    }
+
+    #[test]
+    fn discover_packaged_share_excludes_untrusted_share() {
+        let tmp = trusted_tempdir();
+        let exe = tmp.path().join("bin/zeta");
+        let share = tmp.path().join("share/zeta");
+        make_packaged_share(&share);
+        make_untrusted(&share);
+        assert_eq!(
+            discover_with(Some(&exe), None, None, None),
+            OsString::new()
+        );
+    }
+
+    #[test]
+    fn discover_packaged_share_excludes_untrusted_version() {
+        let tmp = trusted_tempdir();
+        let exe = tmp.path().join("bin/zeta");
+        let share = tmp.path().join("share/zeta");
+        make_packaged_share(&share);
+        make_untrusted(&share.join("5.9"));
+        assert_eq!(
+            discover_with(Some(&exe), None, None, None),
+            OsString::new()
+        );
+    }
+
+    #[test]
+    fn discover_test_tree_includes_compinit_and_is_at_least() {
+        let tmp = trusted_tempdir();
+        let root = tmp.path().join("zsh-src");
+        let (test, _completion) = make_discoverable_test_tree(&root);
+        let paths: Vec<_> = env::split_paths(&discover_with(
+            None,
+            None,
+            Some(test.as_os_str()),
+            None,
+        ))
+        .collect();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().any(|p| p.join("compinit").is_file()));
+        assert!(paths.iter().any(|p| p.join("is-at-least").is_file()));
+    }
+
+    #[test]
+    fn discover_test_tree_excludes_untrusted_completion() {
+        let tmp = trusted_tempdir();
+        let root = tmp.path().join("zsh-src");
+        let (test, completion) = make_discoverable_test_tree(&root);
+        make_untrusted(&completion);
+        fs::write(completion.join("compinit"), []).unwrap();
+        let paths: Vec<_> = env::split_paths(&discover_with(
+            None,
+            None,
+            Some(test.as_os_str()),
+            None,
+        ))
+        .collect();
+        assert!(!paths.iter().any(|p| p.join("compinit").is_file()));
+        assert!(paths.iter().any(|p| p.join("is-at-least").is_file()));
+    }
+
+    #[test]
+    fn discover_test_tree_requires_trusted_misc() {
+        let tmp = trusted_tempdir();
+        let root = tmp.path().join("zsh-src");
+        let (test, _completion) = make_discoverable_test_tree(&root);
+        make_untrusted(&root.join("Functions/Misc"));
+        assert_eq!(
+            discover_with(None, None, Some(test.as_os_str()), None),
+            OsString::new()
+        );
+    }
+
+    #[test]
+    fn explicit_empty_fpath_override_stops_discovery() {
+        let tmp = trusted_tempdir();
+        let root = tmp.path().join("zsh-src");
+        let (test, _completion) = make_discoverable_test_tree(&root);
+        let baseline = discover_with(None, None, Some(test.as_os_str()), None);
+        assert!(!baseline.is_empty());
+        assert_eq!(
+            discover_with(
+                None,
+                None,
+                Some(test.as_os_str()),
+                Some(OsStr::new("")),
+            ),
+            OsString::new()
+        );
+        assert_eq!(
+            discover_with(
+                None,
+                None,
+                Some(test.as_os_str()),
+                Some(OsStr::new("set")),
+            ),
+            baseline
+        );
+    }
+
+    #[test]
+    fn empty_discovery_paths_join_to_empty() {
+        assert_eq!(join(&[]), OsString::new());
+    }
+
+    #[test]
+    fn open_non_automatic_reads_plain_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("function");
+        fs::write(&file, b"print ok").unwrap();
+        let automatic = std::collections::HashSet::new();
+        assert!(open(&file, &automatic).is_ok());
+    }
+
+    #[test]
+    fn open_automatic_requires_trusted_ancestors() {
+        let tmp = trusted_tempdir();
+        let dir = tmp.path().join("fpath");
+        make_trusted(&dir);
+        let file = dir.join("compinit");
+        fs::write(&file, b"print ok").unwrap();
+        let automatic = [dir.clone()].into_iter().collect::<std::collections::HashSet<_>>();
+        assert!(open(&file, &automatic).is_ok());
+        make_untrusted(&dir);
+        assert!(open(&file, &automatic).is_err());
     }
 }
