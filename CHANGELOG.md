@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added legacy ZLE completion rules with `compctl`, widget delegation with `compcall`, and `echotc` for termcap names. Added `hashinfo`, `mem` and `patdebug` for inspecting zeta tables and compiled patterns.
+
 - Added `zsh/db/gdbm` with `ztie`, `zuntie`, `zgdbmpath` and `zgdbm_tied`. Tied associative arrays use zeta's own file format. Existing gdbm databases are incompatible.
 
 - Added `zsh/net/socket`, `zsh/net/tcp` and `zsh/zftp`. `zsocket` and `ztcp` return shell descriptors in `REPLY`. `zftp` supports named sessions, `ZFTP_*` parameters, directory operations and streamed file transfers.

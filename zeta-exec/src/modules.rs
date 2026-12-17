@@ -5,6 +5,9 @@ use std::collections::BTreeSet;
 
 const CATALOG: &[(&str, &str)] = &[
     ("zsh/main", ""),
+    ("zsh/compctl", "b:compctl b:compcall"),
+    ("zsh/termcap", "b:echotc"),
+    ("zsh/debug", "b:hashinfo b:mem b:patdebug"),
     ("zsh/net/socket", "b:zsocket"),
     ("zsh/net/tcp", "b:ztcp"),
     (

@@ -1,6 +1,7 @@
 //! ZLE read loop and widgets, following Src/Zle/zle_{main,thingy,params,hist}.c.
 //! Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
 mod completion;
+pub(crate) use completion::Control;
 mod computil;
 mod defaults;
 mod display;

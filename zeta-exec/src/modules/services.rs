@@ -704,6 +704,13 @@ impl Shell<'_> {
             return BTreeMap::new();
         }
         [
+            ("bel", "\x07"),
+            ("cr", "\r"),
+            ("home", "\x1b[H"),
+            ("smul", "\x1b[4m"),
+            ("rmul", "\x1b[24m"),
+            ("smso", "\x1b[7m"),
+            ("rmso", "\x1b[27m"),
             ("clear", "\x1b[H\x1b[2J"),
             ("el", "\x1b[K"),
             ("ed", "\x1b[J"),
@@ -800,6 +807,10 @@ impl Shell<'_> {
             "compdescribe" | "compgroups" | "comptags" | "comptry" | "compvalues"
             | "comparguments" | "compfiles" | "compquote" => self.computil(name, args, fds),
             "compadd" | "compset" => self.completion_builtin(name, args, fds),
+            "compctl" => self.compctl(args, fds),
+            "compcall" => self.compcall(args, fds),
+            "echotc" => self.echotc(args, fds),
+            "hashinfo" | "mem" | "patdebug" => self.diagnostic(name, args, fds),
             "zregexparse" => self.zregexparse(args, fds),
             "zformat" => self.zformat(args, fds).map_err(|e| Fault {
                 builtin: Some("zformat"),
@@ -1688,4 +1699,149 @@ fn format_stat_value(info: &StatInfo, idx: usize, fmt: &StatFormat<'_>) -> Resul
         13 => info.link.clone(),
         _ => unreachable!(),
     })
+}
+
+impl Shell<'_> {
+    fn echotc(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut args = args;
+        while let Some((opt, rest)) = args.split_first() {
+            if !matches!(opt.as_slice(), b"-s" | b"-v" | b"--") {
+                break;
+            }
+            args = rest;
+            if opt == b"--" {
+                break;
+            }
+        }
+        let Some((cap, params)) = args.split_first() else {
+            return Err(Fault::error("capability name required"));
+        };
+        let caps = self.terminal_caps();
+        let mut out = platform::file(fds, 1)?;
+        if caps.is_empty() {
+            return Ok(1);
+        }
+        if cap == b"cm" {
+            let [x, y] = params else {
+                return Err(Fault::error("cm requires column and row"));
+            };
+            let coord = |v: &[u8]| {
+                String::from_utf8_lossy(v)
+                    .parse::<u16>()
+                    .map(u32::from)
+                    .map_err(|_| Fault::error("bad coordinate"))
+            };
+            write!(out, "\x1b[{};{}H", coord(y)? + 1, coord(x)? + 1)?;
+            return Ok(0);
+        }
+        if !params.is_empty() {
+            return Err(Fault::error("unexpected capability arguments"));
+        }
+        let key = match cap.as_slice() {
+            b"co" | b"li" => {
+                let v = if cap == b"co" {
+                    String::from_utf8_lossy(&self.current("COLUMNS").data.scalar())
+                        .parse()
+                        .unwrap_or(80u32)
+                } else {
+                    String::from_utf8_lossy(&self.current("LINES").data.scalar())
+                        .parse()
+                        .unwrap_or(24u32)
+                };
+                writeln!(out, "{v}")?;
+                return Ok(0);
+            }
+            b"bl" => "bel",
+            b"cr" => "cr",
+            b"cl" => "clear",
+            b"ce" => "el",
+            b"cd" => "ed",
+            b"ho" => "home",
+            b"vi" => "civis",
+            b"ve" => "cnorm",
+            b"vs" => "cvvis",
+            b"up" => "cuu1",
+            b"do" => "cud1",
+            b"le" | b"bc" => "cub1",
+            b"nd" => "cuf1",
+            b"ku" => "kcuu1",
+            b"kd" => "kcud1",
+            b"kl" => "kcub1",
+            b"kr" => "kcuf1",
+            b"kh" => "khome",
+            b"@7" => "kend",
+            b"kI" => "kich1",
+            b"kD" => "kdch1",
+            b"kP" => "kpp",
+            b"kN" => "knp",
+            b"mb" => "blink",
+            b"md" => "bold",
+            b"me" => "sgr0",
+            b"so" => "smso",
+            b"se" => "rmso",
+            b"us" => "smul",
+            b"ue" => "rmul",
+            _ => return Ok(1),
+        };
+        let Some(value) = caps.get(key.as_bytes()) else {
+            return Ok(1);
+        };
+        out.write_all(value)?;
+        Ok(0)
+    }
+    fn diagnostic(&self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut out = platform::file(fds, 1)?;
+        if name == "patdebug" {
+            let pretty = args.first().is_some_and(|a| a == b"-p");
+            let args = &args[usize::from(pretty)..];
+            let args = if args.first().is_some_and(|a| a == b"--") {
+                &args[1..]
+            } else {
+                args
+            };
+            if args.is_empty() {
+                return Err(Fault::error("pattern required"));
+            }
+            for arg in args {
+                let pattern = self.compile_pattern(arg)?;
+                let text = String::from_utf8_lossy(arg);
+                if pretty {
+                    writeln!(out, "{text}: {pattern:#?}")?
+                } else {
+                    writeln!(out, "{text}: {pattern:?}")?
+                }
+            }
+            return Ok(0);
+        }
+        if !args.is_empty() && !(name == "mem" && matches!(args,[v] if v==b"-v")) {
+            return Err(Fault::error("unexpected argument"));
+        }
+        fn stats(keys: impl Iterator<Item = usize>) -> (usize, usize) {
+            keys.fold((0, 0), |(count, bytes), size| (count + 1, bytes + size))
+        }
+        let tables = [
+            ("aliases", stats(self.aliases.keys().map(Vec::len))),
+            ("functions", stats(self.functions.keys().map(Vec::len))),
+            (
+                "parameters",
+                stats(self.parameter_names().into_iter().map(str::len)),
+            ),
+            ("widgets", stats(self.widgets.keys().map(String::len))),
+            ("compctl", stats(self.controls.keys().map(String::len))),
+        ];
+        if name == "mem" {
+            writeln!(
+                out,
+                "Runtime: {} bytes, table keys: {} bytes",
+                std::mem::size_of::<Runtime>(),
+                tables.iter().map(|(_, (_, bytes))| bytes).sum::<usize>()
+            )?;
+        }
+        if name == "hashinfo" || !args.is_empty() {
+            for (table, (count, bytes)) in tables {
+                writeln!(out, "{table}: {count} entries, {bytes} key bytes")?;
+            }
+        }
+        Ok(0)
+    }
 }

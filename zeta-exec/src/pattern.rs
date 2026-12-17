@@ -4,7 +4,7 @@ use std::{collections::HashSet, ops::Range};
 
 pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 enum Case {
     #[default]
     Exact,
@@ -12,7 +12,7 @@ enum Case {
     Lower,
     Filesystem,
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct Flags {
     case: Case,
     capture: bool,
@@ -50,16 +50,19 @@ impl Flags {
     }
 }
 
+#[derive(Debug)]
 enum Member {
     Range(char, char),
     Class(String),
     ShellCharacters(Vec<char>),
 }
+#[derive(Debug)]
 enum Atom {
     Literal(char),
     Any,
     Class(bool, Vec<Member>),
 }
+#[derive(Debug)]
 enum Node {
     Atom(Atom, Flags),
     Anchor(bool),
@@ -78,7 +81,7 @@ enum Node {
     Group(Box<Node>, Option<usize>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Pattern {
     root: std::sync::Arc<Node>,
     captures: usize,

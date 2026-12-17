@@ -6536,3 +6536,56 @@ fn network_auto_descriptor_and_local_metadata() {
         "bytes\n5 14\n",
     );
 }
+
+#[test]
+fn compctl_replays_quoted_rules() {
+    expect(
+        r#"compctl -k '(red blue)' -x 'c[-1,--mode]' -s 'fast slow' -- paint
+    compctl -D -f
+    compctl -C -c
+    compctl -T -k colors
+    saved=$(compctl -L)
+    compctl + paint
+    compctl -L paint; print $?
+    eval "$saved"
+    [[ $(compctl -L) = "$saved" ]] && print restored
+    compctl -L paint"#,
+        0,
+        "1\nrestored\ncompctl -k '(red blue)' -x 'c[-1,--mode]' -s 'fast slow' -- paint\n",
+    );
+}
+
+#[test]
+fn echotc_maps_terminal_names() {
+    expect(
+        "TERM=xterm; echotc ce; echotc cm 3 5; echotc ZZ; print $?",
+        0,
+        "\x1b[K\x1b[6;4H1\n",
+    );
+}
+
+#[test]
+fn diagnostic_tables_and_patterns() {
+    let (_, out, err) = eval("alias probe=yes; hashinfo; mem -v; patdebug 'a*' '[a-z]?'");
+    assert!(err.is_empty(), "{err}");
+    for label in [
+        "aliases:",
+        "Runtime:",
+        "functions:",
+        "a*:",
+        "Star",
+        "Class",
+        "Any",
+    ] {
+        assert!(out.contains(label), "{out}");
+    }
+}
+
+#[test]
+fn compctl_selects_multiple_special_rules() {
+    expect(
+        "compctl -T -k colors; compctl -D -f; compctl -C -c; compctl -LCDT; compctl -f",
+        0,
+        "compctl -C -c\ncompctl -D -f\ncompctl -T -k colors\n-D -f\n",
+    );
+}
