@@ -8,7 +8,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default)]
@@ -138,6 +138,7 @@ struct Qualifiers {
     follow_links: bool,
     alternatives: Vec<Qualifiers>,
     sizes: Vec<(std::cmp::Ordering, u64, bool)>,
+    ages: Vec<Age>,
     subscript: Option<String>,
     modifiers: Vec<Modifier>,
     tests: Vec<(Vec<u8>, bool)>,
@@ -146,6 +147,128 @@ struct Qualifiers {
 enum Modifier {
     Path(u8),
     Substitute(super::modifiers::Substitution),
+}
+
+// One m/a/c qualifier. `scale` is the unit length in seconds (a month is 30 days).
+struct Age {
+    kind: u8,
+    scale: i64,
+    comparison: std::cmp::Ordering,
+    count: u64,
+    negate: bool,
+}
+
+// `*(mh-1)` is modification time, in hours, age < 1. The unit sits between the
+// sense letter and the comparison. A bare `m`/`a`/`c` that is not an age stays
+// an unknown attribute so older diagnostics keep their wording.
+fn parse_age(kind: u8, negate: bool, s: &mut &[u8]) -> Result<Option<Age>> {
+    let mut rest = *s;
+    let mut saw_unit = false;
+    let mut unit = b'd';
+    if let Some(candidate) = rest.first().copied()
+        && matches!(candidate, b's' | b'm' | b'h' | b'd' | b'w' | b'M')
+    {
+        let after = &rest[1..];
+        let commits = match after.first() {
+            None | Some(b'+' | b'-') => true,
+            Some(c) => c.is_ascii_digit(),
+        };
+        if commits {
+            saw_unit = true;
+            unit = candidate;
+            rest = after;
+        }
+    }
+    let comparison = match rest.first().copied() {
+        Some(b'+') => {
+            rest = &rest[1..];
+            std::cmp::Ordering::Greater
+        }
+        Some(b'-') => {
+            rest = &rest[1..];
+            std::cmp::Ordering::Less
+        }
+        _ => std::cmp::Ordering::Equal,
+    };
+    let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        if saw_unit || comparison != std::cmp::Ordering::Equal {
+            return Err(Fault::error("invalid age qualifier"));
+        }
+        return Ok(None);
+    }
+    let count = std::str::from_utf8(&rest[..digits])
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| Fault::error("invalid age qualifier"))?;
+    *s = &rest[digits..];
+    let scale = match unit {
+        b's' => 1,
+        b'm' => 60,
+        b'h' => 3_600,
+        b'd' => 86_400,
+        b'w' => 604_800,
+        b'M' => 2_592_000,
+        _ => unreachable!("age unit"),
+    };
+    Ok(Some(Age {
+        kind,
+        scale,
+        comparison,
+        count,
+        negate,
+    }))
+}
+
+// Whole units, rounded up. Exactly n units stays n. A stamp at or after `now`
+// has age 0, so one second is already one hour and one day.
+fn rounded_units(now: i64, stamp: i64, scale: i64) -> u64 {
+    let elapsed = now.saturating_sub(stamp);
+    if elapsed <= 0 {
+        return 0;
+    }
+    (elapsed as u64).div_ceil(scale as u64)
+}
+
+fn age_matches(age: &Age, meta: &fs::Metadata, now: i64) -> bool {
+    let Some(stamp) = file_epoch(meta, age.kind) else {
+        return false;
+    };
+    if age.scale <= 0 {
+        return false;
+    }
+    let units = rounded_units(now, stamp, age.scale);
+    (units.cmp(&age.count) == age.comparison) != age.negate
+}
+
+fn file_epoch(meta: &fs::Metadata, kind: u8) -> Option<i64> {
+    match kind {
+        b'a' => system_epoch(meta.accessed().ok()?),
+        b'm' => system_epoch(meta.modified().ok()?),
+        b'c' => change_epoch(meta),
+        _ => None,
+    }
+}
+
+fn system_epoch(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+        Err(error) => i64::try_from(error.duration().as_secs())
+            .ok()
+            .map(|secs| -secs),
+    }
+}
+
+#[cfg(unix)]
+fn change_epoch(meta: &fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(meta.ctime())
+}
+
+// Windows stat puts creation time in st_ctime. That is the time `c` compares.
+#[cfg(not(unix))]
+fn change_epoch(meta: &fs::Metadata) -> Option<i64> {
+    meta.created().ok().and_then(system_epoch)
 }
 
 fn unquote(s: &[u8]) -> Vec<u8> {
@@ -352,6 +475,15 @@ impl Qualifiers {
                     ));
                     s = &s[len..];
                 }
+                b'a' | b'm' | b'c' => match parse_age(b, negate, &mut s)? {
+                    Some(age) => q.ages.push(age),
+                    None => {
+                        return Err(Fault::error(format!(
+                            "unknown file attribute: {}",
+                            char::from(b)
+                        )));
+                    }
+                },
                 b'[' => {
                     let end = s
                         .iter()
@@ -411,6 +543,7 @@ impl Qualifiers {
         meta: &fs::Metadata,
         _shell: &Shell<'_>,
         access: &mut [Option<(u32, u32, u32)>; 2],
+        now: i64,
     ) -> Result<bool> {
         let followed;
         let meta = if self.follow_links && meta.is_symlink() {
@@ -442,6 +575,9 @@ impl Qualifiers {
                     return Ok(false);
                 }
             }
+        }
+        if self.ages.iter().any(|age| !age_matches(age, meta, now)) {
+            return Ok(false);
         }
         Ok(self
             .sizes
@@ -918,6 +1054,7 @@ impl Shell<'_> {
         )?;
         let mut matches = vec![];
         let mut names = HashSet::new();
+        let now = self.wall_secs();
         'scan: while let Some(mut here) = todo.pop() {
             budget.pending += here.size();
             let Some(segment) = segments.get(here.segment) else {
@@ -965,7 +1102,7 @@ impl Shell<'_> {
                 };
                 let mut access = [None; 2];
                 for group in groups {
-                    if group.accepts(&here.path, &meta, self, &mut access)? {
+                    if group.accepts(&here.path, &meta, self, &mut access, now)? {
                         let values = self.qualified_names(group, &here.name, fds)?;
                         if values.is_empty() {
                             // A user qualifier may have changed the candidate's permissions.
@@ -1063,4 +1200,527 @@ impl Shell<'_> {
         }
         Ok(matches)
     }
+}
+
+#[cfg(test)]
+fn epoch_time(secs: i64) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(secs).unwrap())
+}
+
+#[cfg(test)]
+fn stored_epoch(time: SystemTime) -> i64 {
+    i64::try_from(time.duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap()
+}
+
+#[cfg(test)]
+fn place(dir: &Path, name: &str, mtime: i64, atime: i64) {
+    let path = dir.join(name);
+    let file = fs::File::create(&path).unwrap();
+    file.set_times(
+        fs::FileTimes::new()
+            .set_accessed(epoch_time(atime))
+            .set_modified(epoch_time(mtime)),
+    )
+    .unwrap_or_else(|error| panic!("{name}: {error}"));
+    drop(file);
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(
+        stored_epoch(meta.modified().unwrap()),
+        mtime,
+        "{name} mtime"
+    );
+    assert_eq!(
+        stored_epoch(meta.accessed().unwrap()),
+        atime,
+        "{name} atime"
+    );
+}
+
+#[cfg(test)]
+fn aged_shell(dir: &Path, now: i64) -> (crate::Interactive, Descriptors) {
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.to_path_buf(), fds.clone(), false).unwrap();
+    session
+        .shell
+        .install_clock(crate::clock::ManualClock::new(now));
+    (session, fds)
+}
+
+#[cfg(test)]
+fn glob_names(session: &mut crate::Interactive, fds: &Descriptors, pattern: &str) -> Vec<String> {
+    let mut group = Group::default();
+    let mut out = vec![];
+    let raw = pattern.as_bytes().to_vec();
+    session
+        .shell
+        .generate(raw.clone(), raw, &mut group, &mut out, fds)
+        .unwrap_or_else(|error| panic!("{pattern}: {}", error.message));
+    out.into_iter()
+        .map(|name| String::from_utf8(name).unwrap_or_else(|_| panic!("{pattern}: non-utf8")))
+        .collect()
+}
+
+#[cfg(test)]
+fn assert_glob(session: &mut crate::Interactive, fds: &Descriptors, pattern: &str, want: &[&str]) {
+    let got = glob_names(session, fds, pattern);
+    assert_eq!(got.join(" "), want.join(" "), "{pattern}");
+}
+
+#[cfg(test)]
+fn same_members(left: &[String], right: &[String]) -> bool {
+    let mut left = left.to_vec();
+    let mut right = right.to_vec();
+    left.sort();
+    right.sort();
+    left == right
+}
+
+#[test]
+fn glob_age_rounds_whole_units_up_independent_of_sort() {
+    // now is absolute. File stamps are offsets from it, never the host clock.
+    const NOW: i64 = 1_800_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, ago) in [
+        ("n_future", -30),
+        ("n_now", 0),
+        ("n_1s", 1),
+        ("n_59s", 59),
+        ("n_60s", 60),
+        ("n_61s", 61),
+        ("n_3599s", 3_599),
+        ("n_3600s", 3_600),
+        ("n_3601s", 3_601),
+        ("n_86399s", 86_399),
+        ("n_86400s", 86_400),
+        ("n_86401s", 86_401),
+        ("n_2d", 172_800),
+        ("n_2d1s", 172_801),
+        ("n_604799s", 604_799),
+        ("n_604800s", 604_800),
+        ("n_604801s", 604_801),
+        ("n_2591999s", 2_591_999),
+        ("n_2592000s", 2_592_000),
+        ("n_2592001s", 2_592_001),
+    ] {
+        place(root, name, NOW - ago, NOW - ago);
+    }
+    // Access and modification differ, so `a` and `m` cannot pass on the same stamp.
+    place(root, "z_access", NOW - 86_401, NOW - 3_600);
+    place(root, "z_modify", NOW - 3_600, NOW - 86_401);
+
+    let (mut session, fds) = aged_shell(root, NOW);
+    let all = [
+        "n_1s",
+        "n_2591999s",
+        "n_2592000s",
+        "n_2592001s",
+        "n_2d",
+        "n_2d1s",
+        "n_3599s",
+        "n_3600s",
+        "n_3601s",
+        "n_59s",
+        "n_604799s",
+        "n_604800s",
+        "n_604801s",
+        "n_60s",
+        "n_61s",
+        "n_86399s",
+        "n_86400s",
+        "n_86401s",
+        "n_future",
+        "n_now",
+        "z_access",
+        "z_modify",
+    ];
+    let by_mtime = [
+        "n_future",
+        "n_now",
+        "n_1s",
+        "n_59s",
+        "n_60s",
+        "n_61s",
+        "n_3599s",
+        "n_3600s",
+        "z_modify",
+        "n_3601s",
+        "n_86399s",
+        "n_86400s",
+        "n_86401s",
+        "z_access",
+        "n_2d",
+        "n_2d1s",
+        "n_604799s",
+        "n_604800s",
+        "n_604801s",
+        "n_2591999s",
+        "n_2592000s",
+        "n_2592001s",
+    ];
+    assert_glob(&mut session, &fds, "*(N)", &all);
+    assert_glob(&mut session, &fds, "*(omN)", &by_mtime);
+    assert_ne!(all.join(" "), by_mtime.join(" "));
+
+    let age0 = ["n_future", "n_now"];
+    // One second rounds up to 1 of every larger unit, so `-1` is only age 0.
+    for pattern in [
+        "*(m0N)", "*(m-1N)", "*(md-1N)", "*(mh-1N)", "*(mm-1N)", "*(ms0N)", "*(ms-1N)", "*(mM-1N)",
+    ] {
+        assert_glob(&mut session, &fds, pattern, &age0);
+    }
+    let hour = [
+        "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "z_modify",
+    ];
+    let hour_om = [
+        "n_1s", "n_59s", "n_60s", "n_61s", "n_3599s", "n_3600s", "z_modify",
+    ];
+    let hour_oldest = [
+        "n_3600s", "z_modify", "n_3599s", "n_61s", "n_60s", "n_59s", "n_1s",
+    ];
+    let hour_rev_name = [
+        "z_modify", "n_61s", "n_60s", "n_59s", "n_3600s", "n_3599s", "n_1s",
+    ];
+    assert_glob(&mut session, &fds, "*(mh1N)", &hour);
+    assert_glob(&mut session, &fds, "*(mh1omN)", &hour_om);
+    assert_glob(&mut session, &fds, "*(ommh1N)", &hour_om);
+    assert_glob(&mut session, &fds, "*(mh1OmN)", &hour_oldest);
+    assert_glob(&mut session, &fds, "*(mh1OnN)", &hour_rev_name);
+    assert_glob(&mut session, &fds, "*(mh1.N)", &hour);
+    assert_glob(&mut session, &fds, "*(-mh1N)", &hour);
+    let plain = glob_names(&mut session, &fds, "*(mh1N)");
+    let timed = glob_names(&mut session, &fds, "*(mh1omN)");
+    let reversed = glob_names(&mut session, &fds, "*(mh1OnN)");
+    assert_ne!(plain, timed);
+    assert_ne!(plain, reversed);
+    assert_ne!(timed, reversed);
+    assert!(same_members(&plain, &timed));
+    assert!(same_members(&plain, &reversed));
+    // 3600 stays 1 hour; 3601 is 2. 3599 is still 1.
+    assert_glob(&mut session, &fds, "*(mh2N)", &["n_3601s"]);
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(mh-2N)",
+        &[
+            "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "n_future", "n_now",
+            "z_modify",
+        ],
+    );
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(mh+1N)",
+        &[
+            "n_2591999s",
+            "n_2592000s",
+            "n_2592001s",
+            "n_2d",
+            "n_2d1s",
+            "n_3601s",
+            "n_604799s",
+            "n_604800s",
+            "n_604801s",
+            "n_86399s",
+            "n_86400s",
+            "n_86401s",
+            "z_access",
+        ],
+    );
+    let access_hour = [
+        "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "z_access",
+    ];
+    assert_glob(&mut session, &fds, "*(ah1N)", &access_hour);
+    assert_ne!(hour.join(" "), access_hour.join(" "));
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(ah1,mh1N)",
+        &[
+            "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "z_access", "z_modify",
+        ],
+    );
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(ah1mh1N)",
+        &["n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s"],
+    );
+
+    let day = [
+        "n_1s", "n_3599s", "n_3600s", "n_3601s", "n_59s", "n_60s", "n_61s", "n_86399s", "n_86400s",
+        "z_modify",
+    ];
+    let day_two = ["n_2d", "n_86401s", "z_access"];
+    let older_than_day = [
+        "n_2591999s",
+        "n_2592000s",
+        "n_2592001s",
+        "n_2d",
+        "n_2d1s",
+        "n_604799s",
+        "n_604800s",
+        "n_604801s",
+        "n_86401s",
+        "z_access",
+    ];
+    let older_than_two = [
+        "n_2591999s",
+        "n_2592000s",
+        "n_2592001s",
+        "n_2d1s",
+        "n_604799s",
+        "n_604800s",
+        "n_604801s",
+    ];
+    assert_glob(&mut session, &fds, "*(m1N)", &day);
+    assert_glob(&mut session, &fds, "*(md1N)", &day);
+    assert_glob(&mut session, &fds, "*(m2N)", &day_two);
+    assert_glob(&mut session, &fds, "*(md2N)", &day_two);
+    assert_glob(&mut session, &fds, "*(m+1N)", &older_than_day);
+    assert_glob(&mut session, &fds, "*(md+1N)", &older_than_day);
+    assert_glob(&mut session, &fds, "*(md+2N)", &older_than_two);
+    assert_glob(&mut session, &fds, "*(m1m2N)", &[]);
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(m1,m2N)",
+        &[
+            "n_1s", "n_2d", "n_3599s", "n_3600s", "n_3601s", "n_59s", "n_60s", "n_61s", "n_86399s",
+            "n_86400s", "n_86401s", "z_access", "z_modify",
+        ],
+    );
+    let positive = glob_names(&mut session, &fds, "*(m+0N)");
+    let positive_secs = glob_names(&mut session, &fds, "*(ms+0N)");
+    assert_eq!(positive, positive_secs, "one second rounds up to one day");
+    assert_eq!(positive.len(), 20, "{}", positive.join(" "));
+    assert!(positive.iter().any(|name| name == "n_1s"));
+    assert!(
+        !positive
+            .iter()
+            .any(|name| name == "n_now" || name == "n_future")
+    );
+
+    assert_glob(&mut session, &fds, "*(mm1N)", &["n_1s", "n_59s", "n_60s"]);
+    assert_glob(&mut session, &fds, "*(mm2N)", &["n_61s"]);
+    assert_glob(&mut session, &fds, "*(ms1N)", &["n_1s"]);
+    assert_glob(&mut session, &fds, "*(ms3600N)", &["n_3600s", "z_modify"]);
+    assert_glob(&mut session, &fds, "*(mh1ms1N)", &["n_1s"]);
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(mh1ms3600N)",
+        &["n_3600s", "z_modify"],
+    );
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(mh-1,ms3601N)",
+        &["n_3601s", "n_future", "n_now"],
+    );
+    assert_glob(&mut session, &fds, "*(mw2N)", &["n_604801s"]);
+    assert_glob(&mut session, &fds, "*(mM2N)", &["n_2592001s"]);
+    assert_glob(&mut session, &fds, "*(mM+1N)", &["n_2592001s"]);
+    assert_glob(&mut session, &fds, "*(aM2N)", &["n_2592001s"]);
+    let week = glob_names(&mut session, &fds, "*(mw1N)");
+    let week_sorted = glob_names(&mut session, &fds, "*(mw1omN)");
+    assert_ne!(week, week_sorted);
+    assert!(same_members(&week, &week_sorted));
+    assert_eq!(week.len(), 16, "{}", week.join(" "));
+    assert!(week.iter().any(|name| name == "n_604800s"));
+    assert!(week.iter().any(|name| name == "n_1s"));
+    assert!(
+        !week
+            .iter()
+            .any(|name| name == "n_604801s" || name == "n_2591999s" || name == "n_now")
+    );
+    let month = glob_names(&mut session, &fds, "*(mM1N)");
+    assert_eq!(month.len(), 19, "{}", month.join(" "));
+    assert!(month.iter().any(|name| name == "n_2592000s"));
+    assert!(month.iter().any(|name| name == "n_1s"));
+    assert!(
+        !month
+            .iter()
+            .any(|name| name == "n_2592001s" || name == "n_future")
+    );
+
+    let negated = glob_names(&mut session, &fds, "*(^mh1N)");
+    assert_eq!(negated.len(), 15, "{}", negated.join(" "));
+    assert!(negated.iter().any(|name| name == "n_3601s"));
+    assert!(negated.iter().any(|name| name == "n_future"));
+    assert!(
+        !negated
+            .iter()
+            .any(|name| name == "n_1s" || name == "z_modify")
+    );
+
+    session.shell.options.insert("extendedglob");
+    assert_glob(&mut session, &fds, "*(#qm+1N)", &older_than_day);
+    assert_glob(&mut session, &fds, "*(#qmh-1N)", &age0);
+}
+
+#[test]
+fn glob_age_boundary_moves_with_the_injected_clock() {
+    const NOW: i64 = 1_800_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, ago) in [
+        ("under", 3_599),
+        ("edge", 3_600),
+        ("over", 3_601),
+        ("sec", 1),
+        ("zero", 0),
+    ] {
+        place(root, name, NOW - ago, NOW - ago);
+    }
+    let (mut session, fds) = aged_shell(root, NOW);
+    // `sec` is one second old, which already counts as one hour.
+    assert_glob(&mut session, &fds, "*(mh1N)", &["edge", "sec", "under"]);
+    assert_glob(&mut session, &fds, "*(mh2N)", &["over"]);
+    assert_glob(&mut session, &fds, "*(mh-1N)", &["zero"]);
+    assert_glob(&mut session, &fds, "*(mh+1N)", &["over"]);
+    assert_glob(&mut session, &fds, "*(ms1N)", &["sec"]);
+    assert_glob(&mut session, &fds, "*(ms0N)", &["zero"]);
+    assert_glob(&mut session, &fds, "*(ms-1N)", &["zero"]);
+
+    let (mut later, fds) = aged_shell(root, NOW + 1);
+    // The exact hour steps up to two. The file that was "now" becomes one second, hence one hour.
+    assert_glob(&mut later, &fds, "*(mh1N)", &["sec", "under", "zero"]);
+    assert_glob(&mut later, &fds, "*(mh2N)", &["edge", "over"]);
+    assert_glob(&mut later, &fds, "*(mh-1N)", &[]);
+    assert_glob(&mut later, &fds, "*(ms1N)", &["zero"]);
+    assert_glob(&mut later, &fds, "*(ms2N)", &["sec"]);
+}
+
+#[test]
+fn glob_age_rejects_a_partial_qualifier_and_keeps_other_letters() {
+    const NOW: i64 = 1_800_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, fds) = aged_shell(dir.path(), NOW);
+    for pattern in [
+        "*(m+)", "*(mh)", "*(mh-)", "*(mh+)", "*(md)", "*(mm)", "*(aM)", "*(c+)",
+    ] {
+        let mut group = Group::default();
+        let mut out = vec![];
+        let raw = pattern.as_bytes().to_vec();
+        let message = session
+            .shell
+            .generate(raw.clone(), raw, &mut group, &mut out, &fds)
+            .expect_err(pattern)
+            .message;
+        assert!(
+            message.contains("invalid age qualifier"),
+            "{pattern}: {message}"
+        );
+        assert!(out.is_empty());
+    }
+    for pattern in ["*(m)", "*(a)", "*(c)", "*(q)", "*(d)", "*(h)"] {
+        let mut group = Group::default();
+        let mut out = vec![];
+        let raw = pattern.as_bytes().to_vec();
+        let message = session
+            .shell
+            .generate(raw.clone(), raw, &mut group, &mut out, &fds)
+            .expect_err(pattern)
+            .message;
+        assert!(
+            message.contains("unknown file attribute"),
+            "{pattern}: {message}"
+        );
+    }
+    let mut group = Group::default();
+    let mut out = vec![];
+    let raw = b"*(sN)".to_vec();
+    session
+        .shell
+        .generate(raw.clone(), raw, &mut group, &mut out, &fds)
+        .expect("bare s stays a permission test");
+    let raw = b"*(m999999999999999999999N)".to_vec();
+    let message = session
+        .shell
+        .generate(raw.clone(), raw, &mut group, &mut out, &fds)
+        .expect_err("overflow")
+        .message;
+    assert!(message.contains("invalid age qualifier"), "{message}");
+}
+
+#[test]
+fn glob_change_time_uses_the_injected_clock_not_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inode");
+    let file = fs::File::create(&path).unwrap();
+    let times = fs::FileTimes::new()
+        .set_accessed(epoch_time(5_000))
+        .set_modified(epoch_time(8_000));
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::FileTimesExt;
+        times.set_created(epoch_time(1_700_000_000))
+    };
+    file.set_times(times).unwrap();
+    drop(file);
+    let meta = fs::symlink_metadata(&path).unwrap();
+    let stamp = change_epoch(&meta).unwrap();
+    assert_ne!(stamp, 8_000, "change time must not be mtime");
+    assert_ne!(stamp, 5_000, "change time must not be atime");
+    #[cfg(windows)]
+    assert_eq!(stamp, 1_700_000_000);
+    // mtime stays at 8000, so an hour-scale `m` test cannot succeed near `stamp`.
+    let checks = [
+        (0_i64, "*(cs0N)", true),
+        (0, "*(cs1N)", false),
+        (0, "*(ch0N)", true),
+        (0, "*(ch1N)", false),
+        (0, "*(c-1N)", true),
+        (0, "*(ms0N)", false),
+        (1, "*(cs1N)", true),
+        (1, "*(cs-1N)", false),
+        (1, "*(ch1N)", true),
+        (1, "*(c-1N)", false),
+        (1, "*(c1N)", true),
+        (59, "*(cm1N)", true),
+        (60, "*(cm1N)", true),
+        (61, "*(cm1N)", false),
+        (61, "*(cm2N)", true),
+        (3_599, "*(ch1N)", true),
+        (3_599, "*(ch2N)", false),
+        (3_600, "*(ch1N)", true),
+        (3_600, "*(ch2N)", false),
+        (3_601, "*(ch1N)", false),
+        (3_601, "*(ch2N)", true),
+        (3_601, "*(ch+1N)", true),
+        (3_601, "*(ch-2N)", false),
+        (3_601, "*(mh1N)", false),
+        (3_601, "*(ah1N)", false),
+        (7_200, "*(ch2N)", true),
+        (7_200, "*(ch3N)", false),
+        (7_200, "*(ch+1N)", true),
+        (7_200, "*(ch-2N)", false),
+        (86_400, "*(c1N)", true),
+        (86_400, "*(cd1N)", true),
+        (86_400, "*(c2N)", false),
+        (86_400, "*(c+1N)", false),
+        (86_401, "*(cd2N)", true),
+        (86_401, "*(cd+1N)", true),
+        (86_401, "*(c-1N)", false),
+    ];
+    for (offset, pattern, want) in checks {
+        let (mut session, fds) = aged_shell(dir.path(), stamp + offset);
+        let got = glob_names(&mut session, &fds, pattern);
+        let expect: &[&str] = if want { &["inode"] } else { &[] };
+        assert_eq!(got.join(" "), expect.join(" "), "offset {offset} {pattern}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn glob_age_follow_reads_the_target_modification_time() {
+    use std::os::unix::fs::symlink;
+    const NOW: i64 = 2_000_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    place(dir.path(), "target", NOW - 3_600, NOW - 3_600);
+    symlink("target", dir.path().join("link")).unwrap();
+    let (mut session, fds) = aged_shell(dir.path(), NOW);
+    assert_glob(&mut session, &fds, "*(mh1N)", &["target"]);
+    assert_glob(&mut session, &fds, "*(-mh1N)", &["link", "target"]);
 }
