@@ -6679,3 +6679,68 @@ fn compctl_selects_multiple_special_rules() {
         "compctl -C -c\ncompctl -D -f\ncompctl -T -k colors\n-D -f\n",
     );
 }
+
+#[test]
+fn zselect_pipe_poll_timeout_and_results() {
+    let mut p = prompt(None);
+    let (read, write) = platform::pipe().unwrap();
+    p.fds.insert(6, Some(Arc::new(read)));
+    p.fds.insert(7, Some(Arc::new(write)));
+    let start = std::time::Instant::now();
+    assert_eq!(p.eval("reply=(old); zselect -t 2 6"), 1);
+    assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+    assert_eq!(
+        p.eval("zselect -w 7 -r 6 -a hits -t 0 && print -- $reply $hits"),
+        0
+    );
+    assert_eq!(p.take_out(), "old -w 7\n");
+    platform::file(&p.fds, 7).unwrap().write_all(b"x").unwrap();
+    assert_eq!(
+        p.eval("zselect -A ready -t 0 -r 6 -e 6 -w 7 && print $ready[6] $ready[7]"),
+        0
+    );
+    assert_eq!(p.take_out(), "r w\n");
+    assert_eq!(
+        p.eval("zselect -t 0 6 && sysread -s 1 -i 6 byte && print -- $reply $byte"),
+        0
+    );
+    assert_eq!(p.take_out(), "-r 6 x\n");
+}
+#[test]
+fn zsystem_lock_exclusion_and_release() {
+    let start = std::time::Instant::now();
+    expect(
+        r#"
+ : > lock
+ zsystem supports flock && zsystem flock -t 0 -f fd lock || exit 3
+ zsystem flock -r -t 0.02 lock
+ print $?
+ zsystem flock -u $fd || exit 4
+ zsystem flock -r -t 0 -f a lock && zsystem flock -r -t 0 -f b lock || exit 5
+ zsystem flock -t 0 lock
+ print $?
+ exec {a}<&-
+ zsystem flock -u $b && zsystem flock -t 0 lock || exit 6
+ zsystem supports missing
+ "#,
+        1,
+        "2\n2\n",
+    );
+    assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+}
+#[test]
+fn zsystem_errors_and_parameters() {
+    expect(
+        "zmodload zsh/system; sysopen -r -u fd missing 2>/dev/null; syserror -e saved; syserror -e a ENOENT; syserror -p pre -e b 2; [[ -n $a && $saved = $a && $b = pre$a && $sysparams[pid] -gt 0 && $sysparams[ppid] -gt 0 ]] && print $errnos[2]; syserror EUNKNOWN",
+        2,
+        "ENOENT\n",
+    );
+}
+#[test]
+fn example_parameters_and_conditions() {
+    expect(
+        "zmodload zsh/example; exint=7; exstr=old; exarr=(a b); example -sf one two; [[ ex -ex ample && -len abc 3 ]] && print $exint $exstr $exarr",
+        0,
+        "Options: fs\nArguments: one two\nName: example\n\nInteger Parameter: 7\nString Parameter: old\nArray Parameter: a b\n2 one one two\n",
+    );
+}

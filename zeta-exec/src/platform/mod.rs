@@ -30,6 +30,8 @@ mod logins;
 #[allow(unsafe_code)]
 pub(crate) mod pcre;
 #[allow(unsafe_code)]
+pub(crate) mod readiness;
+#[allow(unsafe_code)]
 pub(crate) mod socket;
 
 pub(crate) use os::Pty;
