@@ -516,15 +516,59 @@ fn find_zsh() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        Command::new("zsh")
+        // Return an absolute path: the series later spawns zsh under a
+        // reduced PATH, where a bare "zsh" may not resolve (T506).
+        let zsh = search_path(&env::var_os("PATH")?, "zsh")?;
+        Command::new(&zsh)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .ok()
             .filter(|s| s.success())
-            .map(|_| PathBuf::from("zsh"))
+            .map(|_| zsh)
     }
+}
+
+/// First absolute PATH entry holding an executable file `name`.
+#[cfg_attr(windows, allow(dead_code))]
+fn search_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(candidate)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                candidate.is_file()
+            }
+        })
+}
+
+#[test]
+fn search_path_returns_an_absolute_zsh() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let zsh = second.path().join("zsh");
+    fs::write(&zsh, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&zsh, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = env::join_paths(["relative-bin".as_ref(), first.path(), second.path()]).unwrap();
+    let found = search_path(&path, "zsh").unwrap();
+    assert!(found.is_absolute());
+    assert_eq!(found, zsh);
+    assert_eq!(
+        search_path(&env::join_paths([first.path()]).unwrap(), "zsh"),
+        None
+    );
 }
 
 fn stage_fpath(forks: &Path, root: &Path) -> io::Result<OsString> {
