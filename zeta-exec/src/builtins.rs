@@ -14,7 +14,9 @@ pub(super) const BUILTINS: &[&str] = &[
     "echo",
     "print",
     "printf",
+    "pushln",
     "read",
+    "getln",
     "set",
     "setopt",
     "unsetopt",
@@ -38,6 +40,8 @@ pub(super) const BUILTINS: &[&str] = &[
     "r",
     "cd",
     "exit",
+    "bye",
+    "logout",
     "return",
     "unset",
     "break",
@@ -64,6 +68,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "hash",
     "rehash",
     "unhash",
+    "ttyctl",
 ];
 enum Initializer {
     Globbed(Data),
@@ -1650,6 +1655,10 @@ impl Shell<'_> {
                 builtin: Some("zle"),
                 ..e
             }),
+            "vared" => self.vared(args, fds).map_err(|e| Fault {
+                builtin: Some("vared"),
+                ..e
+            }),
             "fc" | "history" | "r" => self.fc(name, args, fds).map_err(|e| Fault {
                 builtin: Some("fc"),
                 ..e
@@ -1756,8 +1765,12 @@ impl Shell<'_> {
                 writeln!(out)?;
                 Ok(0)
             }
+            "bye" | "logout" => self.leave_shell(name, args, fds),
             "print" | "printf" => self.print_formatted(name, args, fds),
-            "read" => self.read(args, fds),
+            "pushln" => self.pushln(args, fds),
+            "read" => self.read_builtin("read", args, fds),
+            "getln" => self.read_builtin("getln", args, fds),
+            "ttyctl" => self.ttyctl(args, fds),
             "set" | "setopt" | "unsetopt" => self.set_options(name, args, fds),
             "unset" => {
                 let mut indirect = true;
@@ -3025,28 +3038,102 @@ impl Shell<'_> {
         Ok(())
     }
 
-    fn read(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    fn pushln(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut argv = Vec::with_capacity(args.len() + 2);
+        argv.push(b"-nz".to_vec());
+        argv.push(b"--".to_vec());
+        argv.extend_from_slice(args);
+        self.print_formatted("print", &argv, fds)
+    }
+
+    fn ttyctl(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut freeze = false;
+        let mut unfreeze = false;
+        while let Some((arg, tail)) = args.split_first() {
+            let Some(flags) = arg.strip_prefix(b"-") else {
+                break;
+            };
+            args = tail;
+            if flags.is_empty() || flags == b"-" {
+                break;
+            }
+            for &flag in flags {
+                match flag {
+                    b'f' => freeze = true,
+                    b'u' => unfreeze = true,
+                    _ => {
+                        return Err(Fault {
+                            builtin: Some("ttyctl"),
+                            ..Fault::error(format!("bad option: -{}", flag as char))
+                        });
+                    }
+                }
+            }
+        }
+        if !args.is_empty() {
+            return Err(Fault {
+                builtin: Some("ttyctl"),
+                ..Fault::error("too many arguments")
+            });
+        }
+        if !freeze && !unfreeze {
+            let mut out = platform::file(fds, 1)?;
+            writeln!(
+                out,
+                "tty is {}frozen",
+                if self.tty_frozen { "" } else { "not " }
+            )?;
+            return Ok(0);
+        }
+        if freeze {
+            self.tty_frozen = true;
+            self.saved_tty = platform::current_terminal_modes();
+        }
+        if unfreeze {
+            self.tty_frozen = false;
+            self.saved_tty = None;
+        }
+        Ok(0)
+    }
+
+    fn read_builtin(
+        &mut self,
+        cmd: &'static str,
+        mut args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
         key_span!(BuiltinRead);
+        let getln = cmd == "getln";
         let mut timeout = None;
-        let mut from_stack = false;
+        let mut from_stack = getln;
         let (mut fd, mut delim, mut count) = (0, &b"\n"[..], None);
         let multibyte = self.options.contains("multibyte");
         let (mut raw, mut array, mut echo, mut assign, mut query) =
-            (false, false, false, true, false);
+            (getln, false, false, true, false);
+        let (mut comp_words, mut comp_line, mut comp_pos) = (false, false, false);
         while let Some((arg, tail)) = args.split_first() {
             let Some(mut flags) = arg.strip_prefix(b"-") else {
                 break;
             };
             args = tail;
-            if flags == b"-" {
+            if flags.is_empty() || flags == b"-" {
                 break;
             }
             while let Some((&f, rest)) = flags.split_first() {
                 flags = rest;
+                if getln && !b"AclneE".contains(&f) {
+                    return Err(Fault {
+                        builtin: Some("getln"),
+                        ..Fault::error(format!("bad option: -{}", f as char))
+                    });
+                }
                 match f {
                     b'r' => raw = true,
                     b'z' => from_stack = true,
                     b'A' => array = true,
+                    b'c' => comp_words = true,
+                    b'l' => comp_line = true,
+                    b'n' => comp_pos = true,
                     b'p' => fd = -1,
                     b'E' => echo = true,
                     b'e' => {
@@ -3131,6 +3218,113 @@ impl Shell<'_> {
                 }
             }
         }
+        if comp_words || comp_line || comp_pos {
+            if !self.editor.as_ref().is_some_and(|e| e.in_completion()) {
+                return Err(Fault {
+                    builtin: Some(cmd),
+                    ..Fault::error("option valid only in functions called from completion")
+                });
+            }
+            let default = if array { "reply" } else { "REPLY" };
+            let names: Vec<String> = if args.is_empty() {
+                vec![default.into()]
+            } else {
+                args.iter()
+                    .map(|a| {
+                        let text = String::from_utf8_lossy(a);
+                        match text.split_once('?') {
+                            Some(("", _)) => default.into(),
+                            Some((name, _)) => name.into(),
+                            None => text.into_owned(),
+                        }
+                    })
+                    .collect()
+            };
+            if comp_pos {
+                let ksh = self.options.contains("ksharrays");
+                let value = if comp_words {
+                    let current = self
+                        .get("CURRENT")
+                        .and_then(|d| String::from_utf8(d.scalar()).ok()?.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    if ksh {
+                        current.saturating_sub(1)
+                    } else {
+                        current
+                    }
+                } else {
+                    self.editor.as_ref().unwrap().cursor() + usize::from(!ksh)
+                };
+                let text = value.to_string().into_bytes();
+                if echo {
+                    let mut out = platform::file(fds, 1)?;
+                    out.write_all(&text)?;
+                    writeln!(out)?;
+                }
+                if assign {
+                    if array {
+                        self.pipeline_assign(&names[0], Data::Array(vec![text]), fds)?;
+                    } else {
+                        for (i, name) in names.iter().enumerate() {
+                            let val = if i == 0 { text.clone() } else { Vec::new() };
+                            self.pipeline_assign(name, Data::Scalar(val), fds)?;
+                        }
+                    }
+                }
+                return Ok(0);
+            }
+            if comp_words {
+                let words = self.get("words").map(Data::fields).unwrap_or_default();
+                if array {
+                    if echo {
+                        for v in &words {
+                            let mut out = platform::file(fds, 1)?;
+                            out.write_all(v)?;
+                            writeln!(out)?;
+                        }
+                    }
+                    if assign {
+                        self.pipeline_assign(&names[0], Data::Array(words), fds)?;
+                    }
+                } else {
+                    for (i, name) in names.iter().enumerate() {
+                        let v = if i + 1 == names.len() {
+                            words
+                                .get(i..)
+                                .map_or_else(Vec::new, |tail| tail.join(&b' '))
+                        } else {
+                            words.get(i).cloned().unwrap_or_default()
+                        };
+                        if echo {
+                            let mut out = platform::file(fds, 1)?;
+                            out.write_all(&v)?;
+                            writeln!(out)?;
+                        }
+                        if assign {
+                            self.pipeline_assign(name, Data::Scalar(v), fds)?;
+                        }
+                    }
+                }
+                return Ok(0);
+            }
+            let line: Vec<u8> = self.editor.as_ref().unwrap().text().into_bytes();
+            if echo {
+                let mut out = platform::file(fds, 1)?;
+                out.write_all(&line)?;
+                writeln!(out)?;
+            }
+            if assign {
+                if array {
+                    self.pipeline_assign(&names[0], Data::Array(vec![line]), fds)?;
+                } else {
+                    for (i, name) in names.iter().enumerate() {
+                        let val = if i == 0 { line.clone() } else { Vec::new() };
+                        self.pipeline_assign(name, Data::Scalar(val), fds)?;
+                    }
+                }
+            }
+            return Ok(0);
+        }
         if let Some(prompt) = args
             .first()
             .and_then(|a| a.iter().position(|&b| b == b'?').map(|i| &a[i + 1..]))
@@ -3139,8 +3333,39 @@ impl Shell<'_> {
             platform::file(fds, 2)?.write_all(prompt)?;
         }
         let coprocess;
-        let stack = from_stack.then(|| self.line_stack().pop().map(|(s, _)| s).unwrap_or_default());
-        let mut stack_input = stack.as_deref().unwrap_or_default();
+        let popped = if from_stack {
+            self.line_stack().pop().map(|(s, _)| s)
+        } else {
+            None
+        };
+        if from_stack && popped.is_none() {
+            if assign {
+                let default = if array { "reply" } else { "REPLY" };
+                let names: Vec<String> = if args.is_empty() {
+                    vec![default.into()]
+                } else {
+                    args.iter()
+                        .map(|a| {
+                            let text = String::from_utf8_lossy(a);
+                            match text.split_once('?') {
+                                Some(("", _)) => default.into(),
+                                Some((name, _)) => name.into(),
+                                None => text.into_owned(),
+                            }
+                        })
+                        .collect()
+                };
+                if array {
+                    self.pipeline_assign(&names[0], Data::Array(vec![]), fds)?;
+                } else {
+                    for name in &names {
+                        self.pipeline_assign(name, Data::Scalar(vec![]), fds)?;
+                    }
+                }
+            }
+            return Ok(1);
+        }
+        let mut stack_input = popped.as_deref().unwrap_or_default();
         let input = if from_stack {
             None
         } else if fd == -1 {
@@ -3152,11 +3377,7 @@ impl Shell<'_> {
         let started = std::time::Instant::now();
         let mut protected = vec![];
         let mut bytes = vec![];
-        let mut ended = if from_stack {
-            stack_input.is_empty()
-        } else {
-            input.is_none()
-        };
+        let mut ended = !from_stack && input.is_none();
         let mut escaped = false;
         let mut chars = 0;
         let mut char_start = 0;

@@ -110,6 +110,7 @@ pub(crate) struct Editor {
     pub(super) prebuffer: String,
     pub(super) numeric: Option<i32>,
     pub(super) result: Outcome,
+    pub(super) ignore_eof: bool,
     pub(super) memory: Memory,
     pub(super) pending: Option<String>,
     pub(super) search: Option<Search>,
@@ -161,6 +162,18 @@ struct Yank {
     vi: bool,
 }
 impl Editor {
+    pub(crate) fn in_completion(&self) -> bool {
+        self.matches.is_some()
+    }
+
+    pub(crate) fn cursor(&self) -> usize {
+        self.line.cursor
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.line.text.iter().collect()
+    }
+
     pub(super) fn new(
         initial: &str,
         prebuffer: &str,
@@ -196,6 +209,7 @@ impl Editor {
             pushed_keys: vec![],
             numeric: None,
             result: Outcome::Editing,
+            ignore_eof: false,
             memory,
             pending: None,
             search: None,

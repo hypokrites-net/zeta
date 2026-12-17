@@ -6121,3 +6121,108 @@ fn zprof_ignores_calls_made_before_load() {
     assert_eq!(p.eval("h() { : }; h; zmodload zsh/zprof; zprof"), 0);
     assert_eq!(p.take_out(), ZPROF_HEAD);
 }
+
+#[test]
+fn bye_and_logout_leave_the_shell_like_exit() {
+    expect("bye 4; print after", 4, "");
+    expect("false; bye; print after", 1, "");
+    expect("f() { bye 3; print in; }; f; print out", 3, "");
+    expect("builtin bye 5; print after", 5, "");
+    expect("setopt login; false; logout; print after", 1, "");
+    expect("setopt login; logout 6; print after", 6, "");
+    let (status, out, err) = eval("logout; print -r -- after:$?");
+    assert_eq!((status.last, out.as_str()), (0, "after:1\n"));
+    assert!(err.contains("logout"));
+    assert!(err.contains("not login shell"));
+    let (status, out, err) = eval("builtin logout; print -r -- stayed:$?");
+    assert_eq!((status.last, out.as_str()), (0, "stayed:1\n"));
+    assert!(err.contains("not login shell"));
+    let (status, out, err) = eval("bye 1 2; print -r -- stayed:$?");
+    assert_eq!((status.last, out.as_str()), (0, "stayed:1\n"));
+    assert!(err.contains("too many arguments"));
+}
+
+#[test]
+fn pushln_and_getln_use_the_line_stack() {
+    expect(
+        r#"pushln one two
+        getln line
+        print -r -- $line
+        pushln one two
+        getln -A arr
+        print -l -- $#arr $arr
+        pushln second
+        pushln first
+        getln a
+        getln b
+        print -r -- $a/$b
+        line=kept
+        getln line || print -r -- "empty:$?:[$line]"
+        ghost=kept
+        pushln hello
+        getln -e ghost
+        print -r -- "[$ghost]"
+        pushln -n hello
+        getln dashed
+        print -r -- $dashed"#,
+        0,
+        "one two\n2\none\ntwo\nfirst/second\nempty:1:[]\nhello\n[kept]\n-n hello\n",
+    );
+    let (status, out, err) = eval(
+        "pushln kept; getln -c; print -r -- c:$?; getln -l; print -r -- l:$?; getln -n; print -r -- n:$?; getln line; print -r -- $line",
+    );
+    assert_eq!((status.last, out.as_str()), (0, "c:1\nl:1\nn:1\nkept\n"));
+    assert_eq!(
+        err.matches("option valid only in functions called from completion")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn vared_reads_one_line_when_stdin_is_not_a_terminal() {
+    expect(
+        r#"s=old
+        vared s <<<'new'
+        print -r -- $s
+        vared -ac arr <<<'one two three'
+        print -l -- $#arr $arr
+        typeset -a present
+        present=(old)
+        vared -a present <<<'a b'
+        print -l -- $present
+        vared -Ac map <<<'zeta one alpha two'
+        print -r -- ${map[zeta]} ${map[alpha]}
+        typeset -A have
+        have=(zeta old)
+        vared -A have <<<'zeta new beta two'
+        print -r -- ${have[zeta]} ${have[beta]}
+        vared -c made <<<'created'
+        print -r -- $made
+        vared -eh -p left -r right -M main -m vicmd -i start -f end -c flagged <<<'value'
+        print -r -- $flagged"#,
+        0,
+        "new\n3\none\ntwo\nthree\na\nb\none two\nnew two\ncreated\nvalue\n",
+    );
+    let (status, out, err) = eval("vared missing <<<x; print -r -- reached:$?");
+    assert_eq!((status.last, out.as_str()), (0, "reached:1\n"));
+    assert!(err.contains("no such variable: missing"));
+    let (status, out, err) =
+        eval("typeset -A map; map=(zeta old); vared -A map <<<only; print -r -- ${map[zeta]}");
+    assert_eq!((status.last, out.as_str()), (0, "old\n"));
+    assert!(err.contains("bad set of key/value pairs"));
+    expect(
+        "s=kept; : >empty; vared s <empty; print -r -- $? $s",
+        0,
+        "1 kept\n",
+    );
+}
+
+#[test]
+fn ttyctl_reports_and_changes_the_freeze_state() {
+    expect(
+        "ttyctl; ttyctl -f; ttyctl; ttyctl -u; ttyctl",
+        0,
+        "tty is not frozen\ntty is frozen\ntty is not frozen\n",
+    );
+}

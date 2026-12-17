@@ -996,7 +996,9 @@ fn perform<T: Terminal>(
         && e.line.text.is_empty()
         && matches!(w.as_str(), "list-choices" | "delete-char-or-list")
     {
-        e.result = Outcome::Eof;
+        if !e.ignore_eof {
+            e.result = Outcome::Eof;
+        }
         return Ok(true);
     }
     let old = e.line.clone();
@@ -1240,5 +1242,399 @@ impl Interactive {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaredKind {
+    Scalar,
+    Array,
+    Association,
+}
+
+struct VaredEdit<'a> {
+    allow_eof: bool,
+    allow_history: bool,
+    prompt: Option<&'a [u8]>,
+    rprompt: Option<&'a [u8]>,
+    init_map: Option<usize>,
+    vicmd_map: Option<usize>,
+    init_widget: Option<String>,
+    finish_widget: Option<String>,
+}
+
+impl Shell<'_> {
+    pub(crate) fn vared(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        self.vared_run(args, fds)
+    }
+
+    fn vared_run(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut create = false;
+        let mut make_array = false;
+        let mut make_assoc = false;
+        let mut allow_eof = false;
+        let mut allow_history = false;
+        let mut prompt = None;
+        let mut rprompt = None;
+        let mut init_keymap = None;
+        let mut vicmd_keymap = None;
+        let mut init_widget = None;
+        let mut finish_widget = None;
+        while let Some((arg, tail)) = args.split_first() {
+            let Some(mut flags) = arg.strip_prefix(b"-") else {
+                break;
+            };
+            args = tail;
+            if flags.is_empty() || flags == b"-" {
+                break;
+            }
+            while let Some((&f, rest)) = flags.split_first() {
+                flags = rest;
+                match f {
+                    b'a' => make_array = true,
+                    b'A' => make_assoc = true,
+                    b'c' => create = true,
+                    b'e' => allow_eof = true,
+                    b'h' => allow_history = true,
+                    b'p' | b'r' | b'M' | b'm' | b'i' | b'f' => {
+                        let val = if !rest.is_empty() {
+                            rest
+                        } else {
+                            let (v, t) = args.split_first().ok_or_else(|| {
+                                Fault::error(format!("argument expected after -{}", f as char))
+                            })?;
+                            args = t;
+                            v.as_slice()
+                        };
+                        match f {
+                            b'p' => prompt = Some(val),
+                            b'r' => rprompt = Some(val),
+                            b'M' => init_keymap = Some(String::from_utf8_lossy(val).into_owned()),
+                            b'm' => vicmd_keymap = Some(String::from_utf8_lossy(val).into_owned()),
+                            b'i' => init_widget = Some(String::from_utf8_lossy(val).into_owned()),
+                            _ => finish_widget = Some(String::from_utf8_lossy(val).into_owned()),
+                        }
+                        break;
+                    }
+                    _ => return Err(Fault::error(format!("bad option: -{}", f as char))),
+                }
+            }
+        }
+        if make_array && make_assoc {
+            return Err(Fault::error("incompatible options: -a and -A"));
+        }
+        let [raw_target] = args else {
+            return Err(Fault::error(if args.is_empty() {
+                "not enough arguments"
+            } else {
+                "too many arguments"
+            }));
+        };
+        if self.editor.is_some() {
+            return Err(Fault::error("ZLE cannot be used recursively"));
+        }
+        let init_map = match &init_keymap {
+            Some(name) => Some(
+                self.keymaps
+                    .map_id(name)
+                    .ok_or_else(|| Fault::error(format!("no such keymap: {name}")))?,
+            ),
+            None => None,
+        };
+        let vicmd_map = match &vicmd_keymap {
+            Some(name) => Some(
+                self.keymaps
+                    .map_id(name)
+                    .ok_or_else(|| Fault::error(format!("no such keymap: {name}")))?,
+            ),
+            None => None,
+        };
+        let target = String::from_utf8_lossy(raw_target).into_owned();
+        let (base, subscript) = if let Some((name, sub)) = target.split_once('[') {
+            let Some(sub) = sub.strip_suffix(']') else {
+                return Err(Fault::error(format!("not an identifier: {target}")));
+            };
+            (name, Some(sub))
+        } else {
+            (target.as_str(), None)
+        };
+        if !crate::params::identifier(base) {
+            return Err(Fault::error(format!("not an identifier: {target}")));
+        }
+        let resolved = self.reference_binding(base)?.0;
+        let param = self.current(&resolved);
+        if param.readonly
+            || matches!(
+                resolved.as_str(),
+                "LINENO"
+                    | "status"
+                    | "ARGC"
+                    | "ZSH_SUBSHELL"
+                    | "ZSH_EVAL_CONTEXT"
+                    | "zsh_eval_context"
+                    | ".zle.sgr"
+                    | ".zle.esc"
+            )
+        {
+            return Err(Fault::error(format!("read-only variable: {target}")));
+        }
+        let existing = self.get(base);
+        let is_new = existing.is_none();
+        let (kind, initial) = match existing {
+            None => {
+                if !create {
+                    return Err(Fault::error(format!("no such variable: {target}")));
+                }
+                let kind = if subscript.is_some() {
+                    VaredKind::Scalar
+                } else if make_assoc {
+                    VaredKind::Association
+                } else if make_array {
+                    VaredKind::Array
+                } else {
+                    VaredKind::Scalar
+                };
+                (kind, Vec::new())
+            }
+            Some(data) => {
+                if let Some(sub) = subscript {
+                    let elem = self.subscript(data, sub, fds)?;
+                    (
+                        VaredKind::Scalar,
+                        elem.map(crate::Data::scalar).unwrap_or_default(),
+                    )
+                } else {
+                    match data {
+                        crate::Data::Scalar(bytes) => (VaredKind::Scalar, bytes),
+                        crate::Data::Array(elems) => {
+                            let joined = elems
+                                .iter()
+                                .map(|e| expansion::quote_bytes(e))
+                                .collect::<Vec<_>>()
+                                .join(&b' ');
+                            (VaredKind::Array, joined)
+                        }
+                        crate::Data::Association(map) => {
+                            let mut parts = Vec::with_capacity(map.len() * 2);
+                            for (k, v) in map.iter() {
+                                parts.push(expansion::quote_bytes(k));
+                                parts.push(expansion::quote_bytes(v));
+                            }
+                            (VaredKind::Association, parts.join(&b' '))
+                        }
+                    }
+                }
+            }
+        };
+        let edit = VaredEdit {
+            allow_eof,
+            allow_history,
+            prompt,
+            rprompt,
+            init_map,
+            vicmd_map,
+            init_widget,
+            finish_widget,
+        };
+        let edited = if self.options.contains("interactive")
+            && platform::file(fds, 0).is_ok_and(std::io::IsTerminal::is_terminal)
+        {
+            let mut console = Console::default();
+            self.vared_edit(&initial, &edit, fds, &mut console)?
+        } else {
+            self.vared_read_line(fds)?
+        };
+        let Some(edited) = edited else {
+            return Ok(1);
+        };
+        match kind {
+            VaredKind::Scalar => {
+                self.assign(&target, crate::Data::Scalar(edited), false, fds)?;
+            }
+            VaredKind::Array | VaredKind::Association => {
+                let decoded = zeta_parse::decode_source(&edited);
+                let mut words = Vec::new();
+                for token in zeta_parse::parameter_words(&decoded, "n") {
+                    let raw = crate::word::bytes(token, decoded.encoding());
+                    words.push(expansion::unquote(&raw, false)?);
+                }
+                if kind == VaredKind::Association {
+                    if !words.len().is_multiple_of(2) {
+                        return Err(Fault::error(
+                            "bad set of key/value pairs for associative array",
+                        ));
+                    }
+                    if is_new {
+                        let mut map = std::collections::BTreeMap::new();
+                        for pair in words.as_chunks::<2>().0 {
+                            map.insert(pair[0].clone(), pair[1].clone());
+                        }
+                        self.assign(&target, crate::Data::association(map), false, fds)?;
+                    } else {
+                        // Assignment to an existing association reads key/value fields.
+                        self.assign(&target, crate::Data::Array(words), false, fds)?;
+                    }
+                } else {
+                    self.assign(&target, crate::Data::Array(words), false, fds)?;
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    fn vared_read_line(&self, fds: &Descriptors) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let Some(mut input) = fds.get(&0).and_then(Option::as_deref) else {
+            return Ok(None);
+        };
+        let mut line = Vec::new();
+        let mut saw_any = false;
+        let mut byte = [0u8];
+        loop {
+            match input.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    saw_any = true;
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if (line.len() as u64) >= zeta_parse::MAX_SOURCE_BYTES {
+                        return Err(Fault::error("vared input too large"));
+                    }
+                    line.push(byte[0]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !saw_any {
+            return Ok(None);
+        }
+        #[cfg(windows)]
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Ok(Some(line))
+    }
+
+    fn vared_edit<T: Terminal>(
+        &mut self,
+        initial: &[u8],
+        edit: &VaredEdit<'_>,
+        fds: &Descriptors,
+        term: &mut T,
+    ) -> Result<Option<Vec<u8>>> {
+        let saved_main = edit.init_map.map(|id| {
+            let old = self.keymaps.map_id("main");
+            self.keymaps.set_alias("main", id);
+            old
+        });
+        let saved_vicmd = edit.vicmd_map.map(|id| {
+            let old = self.keymaps.map_id("vicmd");
+            self.keymaps.set_alias("vicmd", id);
+            old
+        });
+        let saved_history = (!edit.allow_history).then(|| std::mem::take(&mut self.history));
+        let timeout = self
+            .setting("KEYTIMEOUT", "40")
+            .parse::<u32>()
+            .unwrap_or(40);
+        let wait = (timeout > 0).then(|| Duration::from_millis(u64::from(timeout) * 10));
+        let vi = self
+            .keymaps
+            .get("main")
+            .zip(self.keymaps.get("viins"))
+            .is_some_and(|(a, b)| std::ptr::eq(a, b));
+        let initial_text = String::from_utf8_lossy(initial);
+        let event = self.history.number + 1;
+        let mut editor = Editor::new(
+            &initial_text,
+            "",
+            event,
+            Memory::default(),
+            vi,
+            self.options.contains("overstrike"),
+        );
+        editor.ignore_eof = !edit.allow_eof;
+        self.editor = Some(crate::Shared::new(editor));
+        let mut decoder = Decoder::default();
+        let run = (|| -> io::Result<()> {
+            term.enter()?;
+            let size = term.size()?;
+            self.editor_dimensions(size);
+            let left = edit
+                .prompt
+                .map(|p| self.expand_prompt(String::from_utf8_lossy(p).into_owned(), fds))
+                .unwrap_or_default();
+            let right = edit
+                .rprompt
+                .map(|p| self.expand_prompt(String::from_utf8_lossy(p).into_owned(), fds))
+                .unwrap_or_default();
+            let mut display = Display::default();
+            let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
+                frame.paint(term, &mut display, &left, &right)
+            };
+            if let Some(widget) = edit.init_widget.as_deref() {
+                if let Err(error) =
+                    self.with_refresh(|sh| sh.invoke(widget, &[], fds), term, &mut paint)
+                {
+                    self.report(error, fds, None);
+                }
+            } else {
+                self.editor_hook("zle-line-init", fds, term, &mut paint);
+            }
+            loop {
+                let editor = self.editor.as_mut().unwrap();
+                editor.terminal_pending = term.pending_input();
+                editor.queued = decoder.queued();
+                self.editor_hook("zle-line-pre-redraw", fds, term, &mut paint);
+                let last_prompt = self.options.contains("alwayslastprompt");
+                let nearcolor = self.nearcolor_mode();
+                let hlgroups = self
+                    .modules
+                    .available('p', ".zle.hlgroups")
+                    .then(|| self.hlgroups.0.clone());
+                let e = self.editor.as_mut().unwrap();
+                let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
+                paint(term, &frame)?;
+                if e.result != Outcome::Editing || self.jump == Some(Jump::Exit) {
+                    break;
+                }
+                loop {
+                    match perform(self, fds, term, &mut decoder, wait, &mut paint) {
+                        Ok(false) => continue,
+                        Ok(true) => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if let Some(widget) = edit.finish_widget.as_deref() {
+                if let Err(error) =
+                    self.with_refresh(|sh| sh.invoke(widget, &[], fds), term, &mut paint)
+                {
+                    self.report(error, fds, None);
+                }
+            } else {
+                self.editor_hook("zle-line-finish", fds, term, &mut paint);
+            }
+            display.finish(term)
+        })();
+        let restore = term.restore();
+        let e = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
+        if let Some(history) = saved_history {
+            self.history = history;
+        }
+        if let Some(Some(id)) = saved_vicmd {
+            self.keymaps.set_alias("vicmd", id);
+        }
+        if let Some(Some(id)) = saved_main {
+            self.keymaps.set_alias("main", id);
+        }
+        run.and(restore)?;
+        Ok(match e.result {
+            Outcome::Accept => Some(e.line.text.into_iter().collect::<String>().into_bytes()),
+            Outcome::Interrupt | Outcome::Eof | Outcome::Editing => None,
+        })
     }
 }

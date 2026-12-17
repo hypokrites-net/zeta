@@ -80,7 +80,10 @@ pub(crate) enum Launch<'a> {
     Join(u32),
     Pty(&'a Pty),
 }
-pub(crate) use os::{Foreground, SignalHandlers, TerminalModes, send_signal, set_title};
+pub(crate) use os::{
+    Foreground, SignalHandlers, TerminalModes, current_terminal_modes, restore_terminal_modes,
+    send_signal, set_title,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobState {

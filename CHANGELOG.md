@@ -4,6 +4,10 @@
 - Added timed keypad input, SGR mouse reports and the lowercase `zcurses_windows` and `zcurses_attrs` array names.
 - Added `zsh/pcre` with `pcre_compile`, `pcre_study`, `pcre_match`, byte offsets and named captures. The build links bundled 8-bit PCRE2 statically.
 - Added `[[ string -pcre-match pattern ]]` and PCRE2 matching for `=~` under `RE_MATCH_PCRE`. Scalar subscripts now support `(w)` word selection.
+- `bye` and `logout` leave the shell like `exit`. `logout` outside a login shell prints an error and returns status 1.
+- `pushln` pushes a line onto the editor buffer stack. `getln` reads that stack (status 1 when it is empty) and accepts `-A`, `-c`, `-l`, `-n`, `-e` and `-E`.
+- `vared` edits a parameter. When stdin is not a terminal it reads one line. Options include `-a`, `-A`, `-c`, `-e`, `-h`, `-p`, `-r`, `-M`, `-m`, `-i` and `-f`.
+- `ttyctl -f` freezes the terminal settings and `ttyctl -u` unfreezes them. With no option, `ttyctl` reports whether the terminal is frozen.
 
 - Added the `zsh/files` module with `chgrp`, `chmod`, `chown`, `ln`, `mkdir`, `mv`, `rm`, `rmdir`, `sync` and their `zf_` variants.
 - Windows uses owner ACLs for modes and flushes open disk files for `sync`. Ownership changes report unsupported.

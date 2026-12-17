@@ -2904,7 +2904,7 @@ fn convert_case(s: &[u8], upper: bool) -> Vec<u8> {
     out
 }
 
-fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {
+pub(super) fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {
     let mut out = vec![];
     let mut quote = None;
     let mut i = 0;

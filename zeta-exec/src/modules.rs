@@ -9,7 +9,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("zsh/cap", "b:cap b:getcap b:setcap"),
     #[cfg(any(windows, target_os = "linux"))]
     ("zsh/rlimits", "b:ulimit b:limit b:unlimit"),
-    ("zsh/zle", "b:bindkey b:zle"),
+    ("zsh/zle", "b:bindkey b:vared b:zle"),
     ("zsh/zleparameter", "p:widgets p:keymaps"),
     (
         "zsh/complete",

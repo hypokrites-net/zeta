@@ -1255,6 +1255,30 @@ impl Drop for Foreground {
         }
     }
 }
+
+pub(crate) fn current_terminal_modes() -> Option<TerminalModes> {
+    let tty = File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let mut modes = MaybeUninit::uninit();
+    // SAFETY: tcgetattr initializes modes on success.
+    if unsafe { libc::tcgetattr(tty.as_raw_fd(), modes.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    Some(unsafe { modes.assume_init() })
+}
+
+pub(crate) fn restore_terminal_modes(modes: &TerminalModes) -> io::Result<()> {
+    let tty = File::options().read(true).write(true).open("/dev/tty")?;
+    let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
+    // SAFETY: modes is a previously captured initialized termios value.
+    if unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSADRAIN, modes) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 impl Child {
     pub(crate) fn wait(self) -> io::Result<i32> {
         let mut status = 0;

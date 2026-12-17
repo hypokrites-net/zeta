@@ -895,7 +895,7 @@ pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
 }
 pub(crate) struct Foreground;
 #[derive(Clone, Copy)]
-pub(crate) struct TerminalModes;
+pub(crate) struct TerminalModes(u32, u32);
 use std::sync::atomic::AtomicU64;
 static CHILD_USER: AtomicU64 = AtomicU64::new(0);
 static CHILD_KERNEL: AtomicU64 = AtomicU64::new(0);
@@ -1112,13 +1112,55 @@ pub(crate) fn set_title(title: &str) -> io::Result<()> {
 }
 impl Foreground {
     pub(crate) fn modes(&self) -> io::Result<TerminalModes> {
-        Ok(TerminalModes)
+        Ok(current_terminal_modes().unwrap_or(TerminalModes(0, 0)))
     }
     pub(crate) fn restore(&self, _: &TerminalModes) -> io::Result<()> {
         Ok(())
     }
     pub(crate) fn take(_: u32) -> io::Result<Option<Self>> {
         Ok(None)
+    }
+}
+
+pub(crate) fn current_terminal_modes() -> Option<TerminalModes> {
+    use windows_sys::Win32::System::Console::GetConsoleMode;
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if input.is_null()
+        || input == INVALID_HANDLE_VALUE
+        || output.is_null()
+        || output == INVALID_HANDLE_VALUE
+    {
+        return None;
+    }
+    let (mut in_mode, mut out_mode) = (0u32, 0u32);
+    // SAFETY: GetConsoleMode only queries the handles and fails cleanly when not a console.
+    if unsafe { GetConsoleMode(input, &mut in_mode) } == 0
+        || unsafe { GetConsoleMode(output, &mut out_mode) } == 0
+    {
+        return None;
+    }
+    Some(TerminalModes(in_mode, out_mode))
+}
+
+pub(crate) fn restore_terminal_modes(modes: &TerminalModes) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::SetConsoleMode;
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if input.is_null()
+        || input == INVALID_HANDLE_VALUE
+        || output.is_null()
+        || output == INVALID_HANDLE_VALUE
+    {
+        return Ok(());
+    }
+    // SAFETY: restoring previously captured console mode bitmasks.
+    let in_ok = unsafe { SetConsoleMode(input, modes.0) } != 0;
+    let out_ok = unsafe { SetConsoleMode(output, modes.1) } != 0;
+    if in_ok && out_ok {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 

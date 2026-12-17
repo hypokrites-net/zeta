@@ -262,6 +262,12 @@ impl Keymaps {
     pub(super) fn get(&self, name: &str) -> Option<&Map> {
         self.maps.get(self.names.get(name)?).map(Arc::as_ref)
     }
+    pub(crate) fn map_id(&self, name: &str) -> Option<usize> {
+        self.names.get(name).copied()
+    }
+    pub(crate) fn set_alias(&mut self, alias: &str, id: usize) {
+        self.names.insert(alias.into(), id);
+    }
     fn id(&self, name: &str) -> Result<usize> {
         self.names
             .get(name)

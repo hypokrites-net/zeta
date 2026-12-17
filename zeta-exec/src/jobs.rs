@@ -1635,31 +1635,43 @@ impl Shell<'_> {
         }
         Ok(())
     }
+    fn restore_frozen_tty(&self) {
+        if self.tty_frozen
+            && let Some(modes) = &self.saved_tty
+        {
+            let _ = platform::restore_terminal_modes(modes);
+        }
+    }
     pub(super) fn foreground_child(
         &mut self,
         child: platform::Child,
         text: &str,
         trap_fds: Option<&Descriptors>,
     ) -> io::Result<i32> {
-        if !self.monitor_foreground() {
+        let result = if !self.monitor_foreground() {
             let Some(fds) = trap_fds else {
-                return child.wait();
+                let code = child.wait();
+                self.restore_frozen_tty();
+                return code;
             };
             loop {
                 if let Some(code) = child.event(false)?.and_then(JobState::exit_status) {
-                    return Ok(code);
+                    break Ok(code);
                 }
                 if signals::pending() {
                     self.pending_signals(fds);
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-        }
-        self.foreground(child, text, trap_fds, |_, state| match state {
-            JobState::Done(code) => code,
-            JobState::Stopped(sig) | JobState::Signaled(sig) => 128 + sig,
-            JobState::Running => unreachable!(),
-        })
+        } else {
+            self.foreground(child, text, trap_fds, |_, state| match state {
+                JobState::Done(code) => code,
+                JobState::Stopped(sig) | JobState::Signaled(sig) => 128 + sig,
+                JobState::Running => unreachable!(),
+            })
+        };
+        self.restore_frozen_tty();
+        result
     }
     fn foreground<C: JobBackend + 'static, T>(
         &mut self,
@@ -1707,7 +1719,7 @@ impl Shell<'_> {
             let id = runtime
                 .jobs
                 .insert(&runtime.cwd, text.into(), Box::new(child), state);
-            if let Some(t) = tty {
+            if let Some(t) = &tty {
                 self.jobs.entries.get_mut(&id).unwrap().modes = Some(t.modes()?);
             }
             if let Some(fds) = trap_fds {
@@ -1715,6 +1727,11 @@ impl Shell<'_> {
                 self.jobs.entries.get_mut(&id).unwrap().reported = state;
             }
         }
+        // Unix releases the tty before frozen modes are put back. Windows
+        // foreground is a marker with no destructor.
+        #[cfg(unix)]
+        drop(tty);
+        self.restore_frozen_tty();
         Ok(value)
     }
     pub(super) fn monitor_foreground(&self) -> bool {

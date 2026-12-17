@@ -345,7 +345,9 @@ impl Editor {
             }
             "delete-char" | "vi-delete-char" | "delete-char-or-list" | "vi-substitute" => {
                 if len == 0 && w == "delete-char-or-list" {
-                    self.result = Outcome::Eof;
+                    if !self.ignore_eof {
+                        self.result = Outcome::Eof;
+                    }
                 } else {
                     let end = if w.starts_with("vi-") { eol } else { len };
                     self.cut(p..(p + n).min(end), w.starts_with("vi-"), false, false);

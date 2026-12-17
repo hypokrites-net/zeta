@@ -294,6 +294,8 @@ struct Runtime {
     completion_widgets: Shared<BTreeMap<String, (String, Vec<u8>)>>,
     editor: Option<Shared<zle::Editor>>,
     buffer_stack: Vec<(Vec<u8>, usize)>,
+    tty_frozen: bool,
+    saved_tty: Option<platform::TerminalModes>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
     functions: functions::Functions,
@@ -792,6 +794,8 @@ fn runtime_from_environment(
         completion_widgets: Default::default(),
         editor: None,
         buffer_stack: vec![],
+        tty_frozen: false,
+        saved_tty: None,
         history: history::History::default(),
         history_stack: vec![],
         active_event: None,
@@ -2337,26 +2341,8 @@ impl<'a> Shell<'a> {
                 Ok(0)
             }
             b"exit" | b"return" => {
-                if name == b"exit" && self.warn_jobs(fds)? {
-                    return Ok(Stage::Finished(1));
-                }
                 let name = String::from_utf8_lossy(name);
-                let code = match args {
-                    [] => self.last,
-                    [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
-                    _ => return Err(Fault::error(format!("{name}: too many arguments"))),
-                };
-                self.jump = Some(if name == "exit" {
-                    self.explicit_exit_status = Some(code);
-                    if self.defer_exit {
-                        Jump::DeferredExit(code)
-                    } else {
-                        Jump::Exit
-                    }
-                } else {
-                    Jump::Return
-                });
-                Ok(code)
+                self.leave_shell(&name, args, fds)
             }
             b"cd" => self.cd(args, fds).map_err(|e| Fault {
                 builtin: Some("cd"),
@@ -2393,6 +2379,35 @@ impl<'a> Shell<'a> {
             }
         }?;
         Ok(Stage::Finished(status))
+    }
+
+    fn leave_shell(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        if name == "logout" && !self.options.contains("login") {
+            return Err(Fault {
+                builtin: Some("logout"),
+                ..Fault::error("not login shell")
+            });
+        }
+        let is_exit = matches!(name, "exit" | "bye" | "logout");
+        if is_exit && self.warn_jobs(fds)? {
+            return Ok(1);
+        }
+        let code = match args {
+            [] => self.last,
+            [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
+            _ => return Err(Fault::error(format!("{name}: too many arguments"))),
+        };
+        self.jump = Some(if is_exit {
+            self.explicit_exit_status = Some(code);
+            if self.defer_exit {
+                Jump::DeferredExit(code)
+            } else {
+                Jump::Exit
+            }
+        } else {
+            Jump::Return
+        });
+        Ok(code)
     }
 
     fn cd(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
