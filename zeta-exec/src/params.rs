@@ -344,6 +344,7 @@ pub(crate) struct Parameter {
     // for typeset -p and subsequent substring assignments.
     pub justification: Option<Justification>,
     pub tied_to: Option<(String, u8)>,
+    pub database: Option<Arc<ztie::Database>>,
     pub unique: bool,
     pub tagged: bool,
     pub hide_special: bool,
@@ -568,6 +569,9 @@ impl Shell<'_> {
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Data> {
+        if let Some(db) = self.variables.get(name).and_then(|p| p.database.as_ref()) {
+            return db.read().ok();
+        }
         // Reading the watch defaults autoloads zsh/watch and installs the real parameters.
         if matches!(name, "LOGCHECK" | "WATCHFMT") && !self.variables.contains_key(name) {
             self.modules.resolve('p', name);
@@ -871,6 +875,9 @@ impl Shell<'_> {
                 }
             }
         }
+        if let Some(db) = &param.database {
+            db.write(&param.data)?;
+        }
         self.store_single(name, param)
     }
     pub(super) fn store_single(&mut self, name: &str, param: Parameter) -> Result<()> {
@@ -944,6 +951,7 @@ impl Shell<'_> {
             return p.clone();
         }
         let dynamic = match name {
+            "zgdbm_tied" if self.modules.available('p', name) => self.module_parameter(name),
             "options"
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
             {
@@ -1255,6 +1263,7 @@ impl Shell<'_> {
             && !p.readonly
             && !p.unset
             && !p.live_options
+            && p.database.is_none()
             && !p.exported
             && p.tied_to.is_none()
             && matches!(p.data, Data::Association(_))
@@ -1287,7 +1296,7 @@ impl Shell<'_> {
             }
             return Ok(());
         }
-        let mut param = self.current(name);
+        let mut param = self.for_update(name)?;
         if matches!(name, "HISTSIZE" | "SAVEHIST") {
             param.number = Numeric::Integer(10);
             if append && param.numeric_value.is_none() {

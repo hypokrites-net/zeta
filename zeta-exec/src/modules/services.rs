@@ -342,6 +342,13 @@ impl Shell<'_> {
     pub(crate) fn module_parameter(&self, name: &str) -> Option<Data> {
         key_span!(ModuleParameter);
         Some(match name {
+            "zgdbm_tied" => Data::Array(
+                self.variables
+                    .iter()
+                    .filter(|(_, p)| p.database.is_some())
+                    .map(|(name, _)| name.as_bytes().to_vec())
+                    .collect(),
+            ),
             n if n.starts_with("ZFTP_") => return self.modules.ftp.parameter(n),
             "EPOCHSECONDS" => scalar(now().as_secs()),
             "EPOCHREALTIME" => {
@@ -786,6 +793,7 @@ impl Shell<'_> {
     ) -> Result<i32> {
         match name {
             "zpty" => self.zpty(args, fds),
+            "ztie" | "zuntie" | "zgdbmpath" => self.database_builtin(name, args, fds),
             "ztcp" | "zsocket" => self.socket_builtin(name, args, fds),
             "zftp" => self.zftp(args, fds),
             "zcurses" => self.zcurses(args, fds),

@@ -23,6 +23,7 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     ("zsh/complist", ""),
     ("zsh/zpty", "b:zpty"),
+    ("zsh/db/gdbm", "b:ztie b:zuntie b:zgdbmpath p:zgdbm_tied"),
     (
         "zsh/pcre",
         "b:pcre_compile b:pcre_match b:pcre_study C:pcre-match",
