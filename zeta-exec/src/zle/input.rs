@@ -81,13 +81,25 @@ impl Decoder {
         b: u8,
         wait: Option<Duration>,
     ) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![b];
-        let n = match b {
+        self.finish_character(t, vec![b], wait)
+    }
+    fn finish_character(
+        &mut self,
+        t: &mut impl Terminal,
+        mut bytes: Vec<u8>,
+        wait: Option<Duration>,
+    ) -> io::Result<Vec<u8>> {
+        let n = match bytes[0] {
             0xc2..=0xdf => 2,
             0xe0..=0xef => 3,
             0xf0..=0xf4 => 4,
             _ => 1,
         };
+        // A binding may already contain several bytes of one character.
+        // Never extend a sequence that isn't a UTF-8 prefix.
+        if bytes.len() < n && bytes[1..].iter().any(|b| b & 0xc0 != 0x80) {
+            return Ok(bytes);
+        }
         while bytes.len() < n {
             let next = self.raw(t, wait).inspect_err(|_| self.push(&bytes))?;
             if let Input::Byte(c) = next {
@@ -219,8 +231,8 @@ impl Decoder {
         let (n, value) = best.unwrap_or_else(|| (seq.len(), Binding::name("undefined-key")));
         self.push(&seq[n..]);
         seq.truncate(n);
-        if n == 1 && b >= 0x80 && matches!(&value,Binding::Widget(w) if w=="self-insert") {
-            seq = self.character(t, b, wait)?;
+        if b >= 0x80 && matches!(&value,Binding::Widget(w) if w=="self-insert") {
+            seq = self.finish_character(t, seq, wait)?;
         }
         Ok(Key::Bound(seq, value))
     }
