@@ -970,6 +970,24 @@ pub fn user_home(name: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn physical_directory(path: &Path) -> io::Result<PathBuf> {
+    // Win32 folds ".." before opening the path. Resolve each preceding
+    // directory first so link/.. reaches the parent of the link target.
+    #[cfg(windows)]
+    if path.components().any(|part| part == Component::ParentDir) {
+        let mut resolved = PathBuf::new();
+        for part in path.components() {
+            if part == Component::ParentDir {
+                resolved = physical_path(&resolved)?;
+                if !resolved.metadata()?.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                resolved.pop();
+            } else {
+                resolved.push(part);
+            }
+        }
+        return directory(&physical_path(&resolved)?);
+    }
     directory(&physical_path(path)?)
 }
 pub(crate) fn physical_path(path: &Path) -> io::Result<PathBuf> {

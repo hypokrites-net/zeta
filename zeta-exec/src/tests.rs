@@ -3824,6 +3824,111 @@ fn sourcing_null_resets_status_like_an_empty_script() {
 }
 
 #[test]
+fn chase_links_defaults_and_overrides_are_per_invocation() {
+    let dir = tempdir().unwrap();
+    let mut shell = new_runtime("zsh", dir.path().to_owned(), &[]);
+    for enabled in [false, true, false] {
+        if enabled {
+            shell.options.insert("chaselinks");
+        } else {
+            shell.options.remove("chaselinks");
+        }
+        for allow_quiet in [true, false] {
+            assert_eq!(shell.directory_flags(&[], allow_quiet).0, enabled);
+            for (flags, expected) in [
+                ("-L", false),
+                ("-P", true),
+                ("-P -L", false),
+                ("-L -P", true),
+                ("-- -P", enabled),
+            ] {
+                let args: Vec<_> = flags
+                    .split_whitespace()
+                    .map(|s| s.as_bytes().to_vec())
+                    .collect();
+                assert_eq!(
+                    shell.directory_flags(&args, allow_quiet).0,
+                    expected,
+                    "{flags}"
+                );
+            }
+        }
+    }
+    fs::create_dir(dir.path().join("-L")).unwrap();
+    let (status, out, err) = eval_at(
+        "start=$PWD; setopt CHASE_LINKS; pushd -q -- -L && popd && [[ $PWD = $start ]] && print ok",
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(out, "ok\n");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn chase_links_resolves_cd_pushd_and_pwd() {
+    let dir = tempdir().unwrap();
+    let root = platform::physical_directory(dir.path()).unwrap();
+    let target = root.join("nested").join("destination");
+    fs::create_dir_all(&target).unwrap();
+    let link = root.join("shortcut");
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let result = std::os::windows::fs::symlink_dir(&target, &link);
+    if let Err(e) = result {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+        ) || cfg!(windows) && e.raw_os_error() == Some(1314)
+        {
+            eprintln!("skipping directory symlink case: {e}");
+            return;
+        }
+        panic!("could not create directory symlink: {e}");
+    }
+    let root_text = String::from_utf8(word::directory_bytes(&root)).unwrap();
+    let logical = format!("{root_text}/shortcut");
+    let physical = format!("{root_text}/nested/destination");
+    for (mode, parent) in [
+        ("unsetopt", root_text.clone()),
+        ("setopt", format!("{root_text}/nested")),
+    ] {
+        let source = format!("{mode} CHASE_LINKS; pushd ./shortcut/.. && pwd && popd && pwd");
+        let (status, out, err) = eval_at(&source, &root);
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, format!("{parent}\n{root_text}\n"), "{source}");
+    }
+    for command in ["cd", "pushd"] {
+        for (setup, flags, expected) in [
+            ("unsetopt CHASE_LINKS", "", &logical),
+            ("setopt CHASE_LINKS", "", &physical),
+            ("setopt physical", "-L", &logical),
+            ("unsetopt CHASE_LINKS", "-P", &physical),
+        ] {
+            let source = format!(
+                "{setup}; {command} {flags} ./shortcut && print -r -- \"$PWD\" \"$OLDPWD\" && pwd -L"
+            );
+            let (status, out, err) = eval_at(&source, &root);
+            assert_eq!(status.last, 0, "{source}: {err}");
+            assert_eq!(
+                out,
+                format!("{expected} {root_text}\n{expected}\n"),
+                "{source}"
+            );
+        }
+    }
+    let (status, out, err) = eval_at(
+        "cd -L ./shortcut; pwd; setopt CHASE_LINKS; pwd; pwd -L; print -r -- \"$PWD\"; unsetopt CHASE_LINKS; pwd -P; pwd",
+        &root,
+    );
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(
+        out,
+        format!("{logical}\n{physical}\n{logical}\n{logical}\n{physical}\n{logical}\n")
+    );
+}
+
+#[test]
 fn pwd_and_logical_directory_use_the_same_path_spelling() {
     expect("cd sub; [[ $(pwd) = $PWD ]]", 0, "");
 }
