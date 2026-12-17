@@ -1531,3 +1531,61 @@ fn nearcolor_and_hlgroup_apply_to_region_highlight_redraw() {
     let found = screen.contains("\x1b[38;5;196;1ma");
     assert!(found, "screen={screen:?}, stderr={err}");
 }
+
+#[test]
+fn compctl_routes_tab_and_compcall() {
+    for (setup, input, output) in [
+        (
+            "colors=(violet yellow); compctl -k colors paint",
+            "paint vi",
+            "paint violet ",
+        ),
+        (
+            "compctl -k '(red blue)' -x 'p[2] c[-1,--mode]' -s 'fast slow' -- paint",
+            "paint --mode fa",
+            "paint --mode fast ",
+        ),
+        ("compctl -D -k '(white green)'", "paint wh", "paint white "),
+        (
+            "compctl -T -x 's[--]' -k '(color size)' --",
+            "paint --co",
+            "paint --color ",
+        ),
+        ("compctl -C -k '(paint draw)'", "pai", "paint "),
+        (
+            "compctl -k '(red blue)' paint; _old() { compcall }; zle -C old complete-word _old; bindkey '^I' old",
+            "paint bl",
+            "paint blue ",
+        ),
+    ] {
+        let mut s = session();
+        eval(&mut s, setup);
+        let mut t = Scripted::default();
+        t.keys(format!("{input}\t").as_bytes());
+        assert_eq!(play(&mut s, &mut t, false).0, output, "{setup}");
+    }
+}
+
+#[test]
+fn compctl_file_glob_command_and_live_expansion() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    for file in ["note.txt", "note.log"] {
+        fs::write(dir.path().join(file), b"").unwrap();
+    }
+    eval(
+        &mut s,
+        "compctl -g '*.txt' readme; compctl -f open; compctl -c invoke; compctl -s '$choice' pick; choice=yellow; example_command() { : }",
+    );
+    for (input, want) in [
+        ("readme no", "readme note.txt "),
+        ("open note.l", "open note.log "),
+        ("invoke example_c", "invoke example_command "),
+        ("pick ye", "pick yellow "),
+    ] {
+        let mut t = Scripted::default();
+        t.keys(format!("{input}\t").as_bytes());
+        assert_eq!(play(&mut s, &mut t, false).0, want);
+    }
+}

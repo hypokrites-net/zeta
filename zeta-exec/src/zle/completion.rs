@@ -6,6 +6,8 @@ use super::editor::Line;
 use super::listing::{Alignment, Candidate, Group, Matches, file_kind};
 use crate::*;
 use std::ops::Range;
+mod legacy;
+pub(crate) use legacy::Control;
 
 // Decline the whole request at the limit. A truncated list can look like a
 // unique match and insert a different filename.
@@ -918,7 +920,7 @@ impl Shell<'_> {
         }
         status
     }
-    fn default_matches(&self, ctx: &Context) -> Option<Vec<String>> {
+    fn default_matches(&self, ctx: &Context, source: Option<char>) -> Option<Vec<String>> {
         let mut remaining = CANDIDATE_BYTES;
         let mut files = vec![];
         let mut keep = |s: String| {
@@ -927,7 +929,9 @@ impl Shell<'_> {
             Some(())
         };
         let p = &ctx.prefix;
-        if let Some(rest) = p.strip_prefix('$') {
+        if source.is_none()
+            && let Some(rest) = p.strip_prefix('$')
+        {
             let braced = rest.starts_with('{');
             let prefix = rest.trim_start_matches('{');
             for n in self
@@ -943,7 +947,7 @@ impl Shell<'_> {
             }
             return Some(files);
         }
-        if ctx.current == 0
+        if (source == Some('c') || source.is_none() && ctx.current == 0)
             && ctx.redirect.is_none()
             && ctx.array.is_none()
             && !p.contains(['/', '\\'])
@@ -1180,7 +1184,7 @@ impl Shell<'_> {
             let colors = self.setting("ZLS_COLORS", "");
             self.with_prompt(false, columns, |prompt| matches.finish(&colors, prompt))
         } else {
-            let Some(mut matches) = self.default_matches(&ctx) else {
+            let Some(mut matches) = self.legacy_matches(&ctx, true, true, fds)?.1 else {
                 self.editor.as_mut().unwrap().message = "Too many matches to complete".into();
                 return Ok(1);
             };
