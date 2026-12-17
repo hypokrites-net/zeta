@@ -38,6 +38,7 @@ fn math_failed(at: usize, record: bool) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
+    pub disabled_words: u64,
     pub interactive: bool,
     pub interactive_comments: bool,
     pub sh_glob: bool,
@@ -56,6 +57,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            disabled_words: 0,
             interactive: false,
             interactive_comments: false,
             sh_glob: false,
@@ -103,7 +105,7 @@ pub struct Token<'a> {
     pub end: usize,
 }
 
-const KEYWORDS: &[&str] = &[
+pub const KEYWORDS: &[&str] = &[
     "!",
     "[[",
     "]]",
@@ -139,6 +141,10 @@ const KEYWORDS: &[&str] = &[
     "in",
     "always",
 ];
+
+pub fn keyword_bit(s: &str) -> u64 {
+    KEYWORDS.iter().position(|&k| k == s).map_or(0, |i| 1 << i)
+}
 
 pub fn reserved_word(s: &str) -> bool {
     KEYWORDS.contains(&s) && !matches!(s, "in" | "always" | "]]")

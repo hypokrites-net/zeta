@@ -378,7 +378,8 @@ impl<'a> Parser<'a> {
         Ok(t)
     }
     fn eat(&mut self, c: Context, raw: &str) -> Result<bool> {
-        if self.peek(c)?.syntax() == raw {
+        let t = self.peek(c)?;
+        if self.keyword(t.syntax()) == raw {
             self.pop(c)?;
             Ok(true)
         } else {
@@ -387,7 +388,7 @@ impl<'a> Parser<'a> {
     }
     fn expect(&mut self, c: Context, raw: &str) -> Result<()> {
         let t = self.pop(c)?;
-        if t.syntax() == raw {
+        if self.keyword(t.syntax()) == raw {
             Ok(())
         } else {
             Err(unexpected(t))
@@ -422,7 +423,7 @@ impl<'a> Parser<'a> {
         loop {
             self.separators()?;
             let t = self.peek(Command)?;
-            if t.kind == Kind::End || stops.contains(&t.syntax()) {
+            if t.kind == Kind::End || stops.contains(&self.keyword(t.syntax())) {
                 break;
             }
             let Some(mut item) = self.sublist()? else {
@@ -485,7 +486,7 @@ impl<'a> Parser<'a> {
     fn can_start(&mut self) -> Result<bool> {
         let t = self.peek(Command)?;
         Ok(match t.kind {
-            Kind::Word => !reserved_end(t.syntax()),
+            Kind::Word => !reserved_end(self.keyword(t.syntax())),
             Kind::Operator => matches!(t.syntax(), "(" | "()"),
             Kind::End | Kind::Newline => false,
             _ => true,
@@ -500,7 +501,8 @@ impl<'a> Parser<'a> {
     }
     fn pipeline(&mut self) -> Result<Option<Pipeline<'a>>> {
         let start = self.peek(Command)?.start;
-        let prefix = match self.peek(Command)?.syntax() {
+        let first = self.peek(Command)?;
+        let prefix = match self.keyword(first.syntax()) {
             "!" => Some(Prefix::Not),
             "coproc" => Some(Prefix::Coproc),
             _ => None,
@@ -537,6 +539,15 @@ impl<'a> Parser<'a> {
             pipes,
         }))
     }
+    fn keyword(&self, s: &'a str) -> &'a str {
+        if self.lex.options.disabled_words != 0
+            && self.lex.options.disabled_words & zeta_lex::keyword_bit(s) != 0
+        {
+            ""
+        } else {
+            s
+        }
+    }
     fn command(&mut self) -> Result<Option<ast::Command<'a>>> {
         let start = self.peek(Command)?.start;
         let first_document = self.documents.len();
@@ -545,7 +556,7 @@ impl<'a> Parser<'a> {
             redirections.push(self.redirect(Command)?);
         }
         let t = self.peek(Command)?;
-        let mut form = match t.syntax() {
+        let mut form = match self.keyword(t.syntax()) {
             "for" | "foreach" | "select" => self.nested(Self::for_loop)?,
             "while" | "until" => self.nested(Self::while_loop)?,
             "repeat" => self.nested(Self::repeat)?,
@@ -604,7 +615,7 @@ impl<'a> Parser<'a> {
             } = &mut form
                 && names.is_empty()
                 && t.kind == Kind::Word
-                && !self.closing_brace(t.raw)
+                && !self.closing_brace(self.keyword(t.raw))
             {
                 arguments.push(self.pop(Argument)?.raw);
             } else {
@@ -683,7 +694,7 @@ impl<'a> Parser<'a> {
             let t = self.peek(Argument)?;
             if newlines && matches!(t.raw, ";" | "\n") {
                 self.pop(Argument)?;
-            } else if t.kind == Kind::Word && !self.closing_brace(t.raw) {
+            } else if t.kind == Kind::Word && !self.closing_brace(self.keyword(t.raw)) {
                 words.push(self.pop(Argument)?.raw);
             } else {
                 break;
@@ -801,7 +812,7 @@ impl<'a> Parser<'a> {
             }
             if t.kind != Kind::Word
                 || (head
-                    && zeta_lex::reserved_word(t.syntax())
+                    && zeta_lex::reserved_word(self.keyword(t.syntax()))
                     && !matches!(
                         t.syntax(),
                         "nocorrect"
@@ -814,7 +825,7 @@ impl<'a> Parser<'a> {
                             | "declare"
                     )
                     && !(self.in_time && t.syntax() == "time"))
-                || self.closing_brace(t.raw)
+                || self.closing_brace(self.keyword(t.raw))
             {
                 break;
             }

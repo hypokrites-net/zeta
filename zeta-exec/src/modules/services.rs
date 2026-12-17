@@ -399,9 +399,10 @@ impl Shell<'_> {
                     .collect(),
             ),
             "options" => assoc(builtins::OPTION_NAMES.iter().copied().map(|s| {
+                let (name, invert) = builtins::option_name(s);
                 (
-                    s,
-                    if self.options.contains(s) {
+                    name,
+                    if self.options.contains(s) != invert {
                         "on"
                     } else {
                         "off"
@@ -420,6 +421,9 @@ impl Shell<'_> {
                         self.modules.builtin_state(name).unwrap_or("defined")
                     };
                     map.insert(name.as_bytes().to_vec(), state.as_bytes().to_vec());
+                }
+                for key in &self.disabled.builtins {
+                    map.remove(key);
                 }
                 Data::association(map)
             }

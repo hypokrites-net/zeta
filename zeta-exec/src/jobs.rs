@@ -1105,6 +1105,7 @@ pub(super) fn write_field(out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
 // command for each inherited entry. The prelude handles sticky modes, traces,
 // traps and attached here-documents.
 pub(super) fn write_parser_options(out: &mut Vec<u8>, opts: zeta_parse::Options) {
+    out.extend(opts.disabled_words.to_le_bytes());
     out.extend(
         [
             opts.interactive,
@@ -1126,6 +1127,8 @@ pub(super) fn write_parser_options(out: &mut Vec<u8>, opts: zeta_parse::Options)
 }
 
 fn read_parser_options(input: &mut &[u8]) -> io::Result<zeta_parse::Options> {
+    let mut words = [0; 8];
+    input.read_exact(&mut words)?;
     let mut flags = [0; 13];
     input.read_exact(&mut flags)?;
     let [
@@ -1144,6 +1147,7 @@ fn read_parser_options(input: &mut &[u8]) -> io::Result<zeta_parse::Options> {
         multi_func_def,
     ] = flags.map(|v| v != 0);
     Ok(zeta_parse::Options {
+        disabled_words: u64::from_le_bytes(words),
         interactive,
         interactive_comments,
         sh_glob,

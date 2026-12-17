@@ -301,6 +301,7 @@ struct Runtime {
     saved_tty: Option<platform::TerminalModes>,
     cwd: PathBuf,
     old_cwd: Option<PathBuf>,
+    disabled: builtins::Disabled,
     functions: functions::Functions,
     callstack: Shared<Vec<CallFrame>>,
     aliases: SharedMap<Vec<u8>, Vec<u8>>,
@@ -383,6 +384,11 @@ impl Runtime {
 
     fn parser_options(&self) -> zeta_parse::Options {
         zeta_parse::Options {
+            disabled_words: self.disabled.words,
+            short_loops: self.options.contains("shortloops"),
+            short_repeat: self.options.contains("shortrepeat"),
+            multi_func_def: self.options.contains("multifuncdef"),
+            sh_glob: self.options.contains("shglob"),
             ksh_glob: self.options.contains("kshglob"),
             rc_quotes: self.options.contains("rcquotes"),
             posix_identifiers: self.options.contains("posixidentifiers"),
@@ -805,6 +811,7 @@ fn runtime_from_environment(
         active_event: None,
         cwd,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
+        disabled: Default::default(),
         functions: Default::default(),
         callstack: Default::default(),
         aliases: Default::default(),
@@ -2132,6 +2139,7 @@ impl<'a> Shell<'a> {
         }
         self.scopes.push(Default::default());
         let opts = self.options;
+        let patterns = self.disabled.patterns;
         let parent_trace = self.local_trace;
         self.local_trace = trace.local || (name.is_none() && parent_trace);
         if trace.nested || self.local_trace {
@@ -2212,6 +2220,9 @@ impl<'a> Shell<'a> {
             self.jump = None;
         }
         self.local_trace = parent_trace;
+        if self.options.contains("localpatterns") {
+            self.disabled.patterns = patterns;
+        }
         if self.options.contains("localoptions") {
             self.options = opts;
             self.emulation = emulation;
@@ -2327,19 +2338,20 @@ impl<'a> Shell<'a> {
             let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
         }
-        if precommand.is_none() && name == b"command" && !args.is_empty() {
+        let disabled = self.disabled.builtins.contains(name);
+        if !disabled && precommand.is_none() && name == b"command" && !args.is_empty() {
             return self.simple(args, fds, Some("command"), None, external);
         }
         if precommand.is_none() && name.starts_with(b"%") {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);
         }
-        if let Some(result) = self.builtin(name, args, fds) {
+        if !disabled && let Some(result) = self.builtin(name, args, fds) {
             return result.map(Stage::Finished);
         }
-        let status = match name.as_slice() {
-            b":" | b"true" => Ok(0),
-            b"false" => Ok(1),
-            b"echo" => {
+        let status = match (!disabled).then_some(name.as_slice()) {
+            Some(b":" | b"true") => Ok(0),
+            Some(b"false") => Ok(1),
+            Some(b"echo") => {
                 let bytes = if self.options.contains("bsdecho") {
                     let mut a = vec![b"-E".to_vec()];
                     a.extend_from_slice(args);
@@ -2350,11 +2362,11 @@ impl<'a> Shell<'a> {
                 redirect::write_fd(self, fds, 1, &bytes)?;
                 Ok(0)
             }
-            b"exit" | b"return" => {
+            Some(b"exit" | b"return") => {
                 let name = String::from_utf8_lossy(name);
                 self.leave_shell(&name, args, fds)
             }
-            b"cd" => self.cd(args, fds).map_err(|e| Fault {
+            Some(b"cd") => self.cd(args, fds).map_err(|e| Fault {
                 builtin: Some("cd"),
                 ..e
             }),
