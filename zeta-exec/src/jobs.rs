@@ -639,6 +639,23 @@ impl Drop for Process {
         }
     }
 }
+// A foreground lease returns the terminal to the shell on drop.
+trait TerminalLease {
+    fn save(&self, job: &mut Job) -> io::Result<()>;
+    fn resume(&self, job: &Job) -> io::Result<()>;
+}
+impl TerminalLease for Foreground {
+    fn save(&self, job: &mut Job) -> io::Result<()> {
+        job.modes = Some(self.modes()?);
+        Ok(())
+    }
+    fn resume(&self, job: &Job) -> io::Result<()> {
+        if let Some(modes) = &job.modes {
+            self.restore(modes)?;
+        }
+        Ok(())
+    }
+}
 #[derive(Clone)]
 struct Job {
     cwd: PathBuf,
@@ -1751,6 +1768,29 @@ impl Shell<'_> {
         argv: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
+        self.job_builtin_with(name, argv, fds, Foreground::take, Self::restore_frozen_tty)
+    }
+    fn job_builtin_with<T: TerminalLease>(
+        &mut self,
+        name: &str,
+        argv: &[Vec<u8>],
+        fds: &Descriptors,
+        take: impl Fn(u32) -> io::Result<Option<T>>,
+        restore: impl FnOnce(&Self),
+    ) -> Result<i32> {
+        let result = self.run_job_builtin(name, argv, fds, take);
+        if name == "fg" {
+            restore(self);
+        }
+        result
+    }
+    fn run_job_builtin<T: TerminalLease>(
+        &mut self,
+        name: &str,
+        argv: &[Vec<u8>],
+        fds: &Descriptors,
+        take: impl Fn(u32) -> io::Result<Option<T>>,
+    ) -> Result<i32> {
         let args = argv
             .iter()
             .map(|s| String::from_utf8_lossy(s))
@@ -1952,6 +1992,8 @@ impl Shell<'_> {
                         }
                         if state.exit_status().is_some() {
                             self.jobs.remove(id);
+                        } else {
+                            self.jobs.entries.get_mut(&id).unwrap().reported = state;
                         }
                     }
                 }
@@ -1981,15 +2023,17 @@ impl Shell<'_> {
                         && self.options.contains("monitor")
                         && state.exit_status().is_none()
                     {
-                        Foreground::take(job.pid)?
+                        take(job.pid)?
                     } else {
                         None
                     };
                     if name == "fg" && matches!(state, JobState::Stopped(_)) {
-                        if let (Some(t), Some(m)) = (&tty, &job.modes) {
-                            t.restore(m)?;
+                        if let Some(t) = &tty {
+                            t.resume(&job)?;
                         }
                         job.signal(18)?;
+                        // A second stop may have exactly the same signal.
+                        self.jobs.entries.get_mut(&id).unwrap().reported = JobState::Running;
                         writeln!(
                             platform::file(fds, 2)?,
                             "[{id}]    continued       {}",
@@ -2019,8 +2063,7 @@ impl Shell<'_> {
                             }
                             JobState::Stopped(sig) => {
                                 if let Some(t) = &tty {
-                                    self.jobs.entries.get_mut(&id).unwrap().modes =
-                                        Some(t.modes()?);
+                                    t.save(self.jobs.entries.get_mut(&id).unwrap())?;
                                 }
                                 result = 128 + sig;
                                 break;
@@ -2181,6 +2224,224 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use JobState::{Done, Running, Signaled, Stopped};
+
+    fn monitored_session() -> Interactive {
+        let fds = (0..3)
+            .map(|n| (n, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .collect();
+        let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
+        for opt in ["interactive", "monitor", "hup"] {
+            session.shell.options.insert(opt);
+        }
+        session
+    }
+
+    fn transcript(fds: &Descriptors, fd: i32) -> String {
+        let mut file = platform::file(fds, fd).unwrap();
+        file.rewind().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    #[derive(Clone)]
+    struct Simulated {
+        pid: u32,
+        event: Arc<Mutex<Option<JobState>>>,
+        trace: Arc<Mutex<Vec<&'static str>>>,
+        on_resume: Option<JobState>,
+    }
+    impl Simulated {
+        fn insert(table: &mut Table, pid: u32, name: &str, on_resume: Option<JobState>) -> Self {
+            let child = Self {
+                pid,
+                event: Arc::default(),
+                trace: Arc::default(),
+                on_resume,
+            };
+            table.insert(
+                Path::new("."),
+                name.into(),
+                Box::new(child.clone()),
+                Running,
+            );
+            child
+        }
+        fn emit(&self, state: JobState) {
+            assert!(self.event.lock().unwrap().replace(state).is_none());
+        }
+    }
+    impl JobBackend for Simulated {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+        fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+            assert!(!block);
+            Ok(self.event.lock().unwrap().take())
+        }
+        fn signal(&self, sig: i32) -> io::Result<()> {
+            match sig {
+                1 => {
+                    self.trace.lock().unwrap().push("hup");
+                    self.emit(Signaled(1));
+                }
+                18 => {
+                    self.trace.lock().unwrap().push("continue");
+                    self.emit(
+                        self.on_resume
+                            .ok_or_else(|| io::Error::other("resume failed"))?,
+                    );
+                }
+                _ => panic!("unexpected signal {sig}"),
+            }
+            Ok(())
+        }
+    }
+
+    fn jobstates(table: &Table) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let Data::Association(states) = table.parameter("jobstates") else {
+            panic!()
+        };
+        (*states).clone()
+    }
+
+    #[test]
+    fn subshell_sees_parent_jobs_until_its_first_local_job() {
+        let mut session = monitored_session();
+        let sh = &mut session.shell;
+        let parent = Simulated::insert(&mut sh.jobs, 47, "outer", None);
+        let mut sub = sh.subshell(false);
+        let inherited = jobstates(&sub.jobs);
+        assert_eq!(inherited[b"1".as_slice()], b"running:+:47=running");
+        sub.local_job_table();
+        let local = Simulated::insert(&mut sub.jobs, 125, "inner", None);
+        let states = jobstates(&sub.jobs);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[b"2".as_slice()], b"running:+:125=running");
+        assert_eq!(jobstates(&sh.jobs), inherited);
+        local.emit(Done(7));
+        parent.emit(Done(0));
+        assert_eq!(sub.jobs.entries[&2].state(false).unwrap(), Done(7));
+        assert_eq!(sh.jobs.entries[&1].state(false).unwrap(), Done(0));
+    }
+
+    #[test]
+    fn jobstates_and_notices_follow_stops_continues_hangups_and_exits() {
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        let first = Simulated::insert(&mut sh.jobs, 71, "reader", None);
+        let second = Simulated::insert(&mut sh.jobs, 94, "writer", None);
+        let third = Simulated::insert(&mut sh.jobs, 105, "helper", None);
+        sh.job_builtin("disown", &[b"-h".to_vec(), b"%3".to_vec()], fds)
+            .unwrap();
+        first.emit(Stopped(20));
+        let states = jobstates(&sh.jobs);
+        assert_eq!(states[b"1".as_slice()], b"suspended::71=suspended");
+        assert_eq!(states[b"2".as_slice()], b"running:-:94=running");
+        assert_eq!(states[b"3".as_slice()], b"running:+:105=running");
+        sh.job_builtin("jobs", &[b"-s".to_vec()], fds).unwrap();
+        assert_eq!(transcript(fds, 1), "[1]    suspended       reader\n");
+        sh.notify_jobs(fds);
+        assert_eq!(transcript(fds, 2), "");
+        sh.options.remove("checkjobs");
+        sh.hangup_jobs(fds);
+        assert!(first.trace.lock().unwrap().is_empty());
+        assert!(third.trace.lock().unwrap().is_empty());
+        assert_eq!(*second.trace.lock().unwrap(), ["hup"]);
+        assert_eq!(jobstates(&sh.jobs)[b"2".as_slice()], b"done:-:94=hangup");
+        sh.notify_jobs(fds);
+        first.emit(Running);
+        sh.notify_jobs(fds);
+        sh.notify_jobs(fds);
+        third.emit(Done(0));
+        first.emit(Done(129));
+        sh.notify_jobs(fds);
+        sh.notify_jobs(fds);
+        assert_eq!(
+            transcript(fds, 2),
+            concat!(
+                "zsh: warning: 1 jobs SIGHUPed\n",
+                "[2]  - hangup          writer\n",
+                "[1]  - running         reader\n",
+                "[1]  - exit 129        reader\n",
+                "[3]  + done            helper\n",
+            )
+        );
+        assert!(jobstates(&sh.jobs).is_empty());
+        for status in [129, 129, 0, 127] {
+            assert_eq!(
+                sh.job_builtin("wait", &[b"-n".to_vec()], fds).unwrap(),
+                status
+            );
+        }
+    }
+
+    struct FakeTerminal(Arc<Mutex<Vec<&'static str>>>);
+    impl TerminalLease for FakeTerminal {
+        fn save(&self, _: &mut Job) -> io::Result<()> {
+            self.0.lock().unwrap().push("save");
+            Ok(())
+        }
+        fn resume(&self, _: &Job) -> io::Result<()> {
+            self.0.lock().unwrap().push("restore job");
+            Ok(())
+        }
+    }
+    impl Drop for FakeTerminal {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("restore shell");
+        }
+    }
+
+    #[test]
+    fn foreground_returns_terminal_and_reports_a_repeated_stop_once() {
+        for outcome in [Some(Stopped(20)), Some(Done(37)), Some(Signaled(1)), None] {
+            let mut session = monitored_session();
+            let (sh, fds) = (&mut session.shell, &session.fds);
+            let child = Simulated::insert(&mut sh.jobs, 83, "filter", outcome);
+            child.emit(Stopped(20));
+            sh.notify_jobs(fds);
+            let result = sh.job_builtin_with(
+                "fg",
+                &[],
+                fds,
+                |pid| {
+                    assert_eq!(pid, child.pid);
+                    child.trace.lock().unwrap().push("take");
+                    Ok(Some(FakeTerminal(child.trace.clone())))
+                },
+                |_| child.trace.lock().unwrap().push("restore frozen modes"),
+            );
+            let mut trace = vec!["take", "restore job", "continue"];
+            let mut expected = "[1]  + suspended       filter\n".to_string();
+            if let Some(state) = outcome {
+                expected.push_str("[1]    continued       filter\n");
+                if state == Stopped(20) {
+                    trace.push("save");
+                    expected.push_str("[1]  + suspended       filter\n");
+                    assert_eq!(result.unwrap(), 148);
+                } else {
+                    assert_eq!(result.unwrap(), state.exit_status().unwrap());
+                    assert_eq!(sh.jobs.count(), 0);
+                }
+            } else {
+                assert!(result.is_err());
+                assert_eq!(sh.jobs.count(), 1);
+            }
+            trace.push("restore shell");
+            trace.push("restore frozen modes");
+            assert_eq!(*child.trace.lock().unwrap(), trace);
+            sh.notify_jobs(fds);
+            sh.notify_jobs(fds);
+            assert_eq!(transcript(fds, 2), expected);
+            if sh.jobs.count() != 0 {
+                child.emit(Done(0));
+                sh.notify_jobs(fds);
+            }
+        }
+    }
+
     struct Finished(u32, i32);
     struct Controlled {
         pid: u32,

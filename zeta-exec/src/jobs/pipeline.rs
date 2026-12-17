@@ -81,24 +81,29 @@ impl<C: JobBackend> NativePipeline<C> {
             })
             .collect()
     }
-    fn refresh(&self) -> io::Result<JobState> {
+    fn refresh(&self) -> io::Result<Option<JobState>> {
         let mut members = self.members.lock().unwrap();
+        let mut resumed = false;
         for m in &mut *members {
+            let stopped = matches!(m.state, JobState::Stopped(_));
             m.refresh()?;
+            resumed |= stopped && m.state == JobState::Running;
         }
         if members.iter().any(|m| m.state == JobState::Running) {
-            return Ok(JobState::Running);
+            // None leaves the enclosing Process in its previous state. Forward
+            // an external continue even when the shell didn't send SIGCONT.
+            return Ok(resumed.then_some(JobState::Running));
         }
         if let Some(m) = members
             .iter()
             .find(|m| matches!(m.state, JobState::Stopped(_)))
         {
-            return Ok(m.state);
+            return Ok(Some(m.state));
         }
         // A stopped downstream process may be needed to drain the pipe.
         // Only wait for pending output once the whole pipeline has exited.
         if members.iter().any(|m| m.relays.is_some()) {
-            return Ok(JobState::Running);
+            return Ok(None);
         }
         let state = members
             .iter()
@@ -106,7 +111,7 @@ impl<C: JobBackend> NativePipeline<C> {
             .map(|m| m.state)
             .find(|state| !self.pipefail || state.exit_status() != Some(0))
             .unwrap_or(JobState::Done(0));
-        Ok(state)
+        Ok(Some(state))
     }
 }
 impl<C: JobBackend> JobBackend for NativePipeline<C> {
@@ -139,12 +144,9 @@ impl<C: JobBackend> JobBackend for NativePipeline<C> {
     }
     fn event(&self, block: bool) -> io::Result<Option<JobState>> {
         loop {
-            let state = self.refresh()?;
-            if state != JobState::Running {
-                return Ok(Some(state));
-            }
-            if !block {
-                return Ok(None);
+            let event = self.refresh()?;
+            if !block || matches!(event, Some(state) if state != JobState::Running) {
+                return Ok(event);
             }
             thread::sleep(Duration::from_millis(4));
         }
@@ -646,7 +648,7 @@ mod tests {
             .push(Member::running(consumer, "consumer", None));
         job.pipefail = true;
         assert_eq!(job.event(false).unwrap(), Some(JobState::Stopped(19)));
-        assert_eq!(job.event(false).unwrap(), None);
+        assert_eq!(job.event(false).unwrap(), Some(JobState::Running));
         assert_eq!(job.event(false).unwrap(), None);
         release.send(()).unwrap();
         assert_eq!(job.event(true).unwrap(), Some(JobState::Done(1)));
