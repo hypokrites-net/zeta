@@ -1416,9 +1416,36 @@ pub(crate) fn xattr_list(_path: &Path, _follow: bool) -> io::Result<Vec<String>>
     Err(unsupported_xattr())
 }
 
+fn system_error_text(err: &io::Error) -> String {
+    let text = err.to_string();
+    text.split_once(" (os error ")
+        .map(|(head, _)| head.to_string())
+        .unwrap_or(text)
+}
+
+/// Errno text zsh prints with `%e` for an xattr failure.
+///
+/// Linux refuses `user.*` on a symlink in the VFS: `lsetxattr` and
+/// `lremovexattr` return EPERM, `lgetxattr` returns ENODATA. Those stay raw
+/// so the builtin can print the system text. Other errnos keep the mapped
+/// zeta wording.
+pub(crate) fn xattr_system_error(err: &io::Error) -> Option<String> {
+    let code = err.raw_os_error()?;
+    if code == libc::EPERM {
+        return Some(system_error_text(err));
+    }
+    #[cfg(target_os = "linux")]
+    if code == libc::ENODATA {
+        return Some(system_error_text(err));
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
-fn no_attribute(err: io::Error) -> io::Error {
-    if err.raw_os_error() == Some(libc::ENODATA) {
+fn no_attribute(path: &Path, follow: bool, err: io::Error) -> io::Error {
+    let symlink =
+        !follow && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if err.raw_os_error() == Some(libc::ENODATA) && !symlink {
         io::Error::new(io::ErrorKind::NotFound, "no such attribute")
     } else {
         err
@@ -1440,7 +1467,11 @@ fn xattr_pair(path: &Path, name: &str) -> io::Result<(CString, CString)> {
 
 /// Query with an empty buffer, then read into a buffer of the reported size.
 #[cfg(target_os = "linux")]
-fn read_xattr(call: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>> {
+fn read_xattr(
+    path: &Path,
+    follow: bool,
+    call: impl Fn(*mut libc::c_void, usize) -> isize,
+) -> io::Result<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::new();
     for _ in 0..8 {
         let rc = call(
@@ -1457,7 +1488,7 @@ fn read_xattr(call: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Ve
                 buf.clear();
                 continue;
             }
-            return Err(no_attribute(err));
+            return Err(no_attribute(path, follow, err));
         }
         let n = rc as usize;
         if n > XATTR_MAX {
@@ -1479,12 +1510,12 @@ fn read_xattr(call: impl Fn(*mut libc::c_void, usize) -> isize) -> io::Result<Ve
 
 #[cfg(target_os = "linux")]
 pub(crate) fn xattr_get(path: &Path, name: &str, follow: bool) -> io::Result<Vec<u8>> {
-    let (path, name) = xattr_pair(path, name)?;
-    read_xattr(|ptr, len| unsafe {
+    let (c_path, c_name) = xattr_pair(path, name)?;
+    read_xattr(path, follow, |ptr, len| unsafe {
         if follow {
-            libc::getxattr(path.as_ptr(), name.as_ptr(), ptr, len)
+            libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), ptr, len)
         } else {
-            libc::lgetxattr(path.as_ptr(), name.as_ptr(), ptr, len)
+            libc::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), ptr, len)
         }
     })
 }
@@ -1497,7 +1528,7 @@ pub(crate) fn xattr_set(path: &Path, name: &str, value: &[u8], follow: bool) -> 
             "attribute value too large",
         ));
     }
-    let (path, name) = xattr_pair(path, name)?;
+    let (c_path, c_name) = xattr_pair(path, name)?;
     let ptr = if value.is_empty() {
         ptr::null()
     } else {
@@ -1505,13 +1536,13 @@ pub(crate) fn xattr_set(path: &Path, name: &str, value: &[u8], follow: bool) -> 
     };
     let rc = unsafe {
         if follow {
-            libc::setxattr(path.as_ptr(), name.as_ptr(), ptr, value.len(), 0)
+            libc::setxattr(c_path.as_ptr(), c_name.as_ptr(), ptr, value.len(), 0)
         } else {
-            libc::lsetxattr(path.as_ptr(), name.as_ptr(), ptr, value.len(), 0)
+            libc::lsetxattr(c_path.as_ptr(), c_name.as_ptr(), ptr, value.len(), 0)
         }
     };
     if rc < 0 {
-        Err(no_attribute(io::Error::last_os_error()))
+        Err(no_attribute(path, follow, io::Error::last_os_error()))
     } else {
         Ok(())
     }
@@ -1519,16 +1550,16 @@ pub(crate) fn xattr_set(path: &Path, name: &str, value: &[u8], follow: bool) -> 
 
 #[cfg(target_os = "linux")]
 pub(crate) fn xattr_remove(path: &Path, name: &str, follow: bool) -> io::Result<()> {
-    let (path, name) = xattr_pair(path, name)?;
+    let (c_path, c_name) = xattr_pair(path, name)?;
     let rc = unsafe {
         if follow {
-            libc::removexattr(path.as_ptr(), name.as_ptr())
+            libc::removexattr(c_path.as_ptr(), c_name.as_ptr())
         } else {
-            libc::lremovexattr(path.as_ptr(), name.as_ptr())
+            libc::lremovexattr(c_path.as_ptr(), c_name.as_ptr())
         }
     };
     if rc < 0 {
-        Err(no_attribute(io::Error::last_os_error()))
+        Err(no_attribute(path, follow, io::Error::last_os_error()))
     } else {
         Ok(())
     }
@@ -1536,12 +1567,12 @@ pub(crate) fn xattr_remove(path: &Path, name: &str, follow: bool) -> io::Result<
 
 #[cfg(target_os = "linux")]
 pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
-    let path = cstr(path.as_os_str())?;
-    let bytes = read_xattr(|ptr, len| unsafe {
+    let c_path = cstr(path.as_os_str())?;
+    let bytes = read_xattr(path, follow, |ptr, len| unsafe {
         if follow {
-            libc::listxattr(path.as_ptr(), ptr.cast::<libc::c_char>(), len)
+            libc::listxattr(c_path.as_ptr(), ptr.cast::<libc::c_char>(), len)
         } else {
-            libc::llistxattr(path.as_ptr(), ptr.cast::<libc::c_char>(), len)
+            libc::llistxattr(c_path.as_ptr(), ptr.cast::<libc::c_char>(), len)
         }
     })?;
     Ok(bytes

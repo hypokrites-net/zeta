@@ -13,8 +13,14 @@ fn named(cmd: &'static str, message: impl Into<String>) -> Fault {
 }
 
 fn named_io(cmd: &'static str, file: &str, err: io::Error) -> Fault {
+    // zsh prints `zsetattr: <file>: <strerror>`. A missing attribute on an
+    // ordinary file stays the zeta wording. Linux user.* on a symlink is left
+    // as the raw errno (EPERM on write, ENODATA on read) so the system text
+    // is what the user sees.
     let message = if err.to_string() == "no such attribute" {
         format!("no such attribute: {file}")
+    } else if let Some(text) = platform::xattr_system_error(&err) {
+        format!("{file}: {text}")
     } else {
         Fault::path(file, err).message
     };
@@ -232,5 +238,23 @@ impl Shell<'_> {
                 .map_err(|e| named_io("clone", &String::from_utf8_lossy(tty), e))?;
             Ok(0)
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod system_error {
+    use super::named_io;
+
+    #[test]
+    fn eperm_and_enodata_name_the_file_then_the_system_text() {
+        let denied = named_io("zsetattr", "link", std::io::Error::from_raw_os_error(1));
+        assert_eq!(denied.code, 1);
+        assert_eq!(denied.builtin, Some("zsetattr"));
+        assert_eq!(denied.message, "link: Operation not permitted");
+
+        let missing = named_io("zgetattr", "link", std::io::Error::from_raw_os_error(61));
+        assert_eq!(missing.code, 1);
+        assert_eq!(missing.builtin, Some("zgetattr"));
+        assert_eq!(missing.message, "link: No data available");
     }
 }

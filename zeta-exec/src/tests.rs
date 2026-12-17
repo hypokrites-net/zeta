@@ -5019,22 +5019,63 @@ fn attr_h_reads_the_symlink_and_follow_reads_the_target() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("target"), b"t\n").unwrap();
     std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
-    let (status, out, err) = eval_at(
-        r#"zmodload zsh/attr
-        zsetattr link zeta on-target
-        zsetattr -h link zeta on-link
-        print -n follow:
-        zgetattr link zeta
-        print -n link:
-        zgetattr -h link zeta
-        print -n target:
-        zgetattr target zeta"#,
-        dir.path(),
-    );
-    assert_eq!(status.last, 0, "{out}\n{err}");
-    assert!(out.contains("follow:on-target\n"), "{out}\n{err}");
-    assert!(out.contains("link:on-link\n"), "{out}\n{err}");
-    assert!(out.contains("target:on-target\n"), "{out}\n{err}");
+    // Linux refuses user.* extended attributes on a symlink. -h uses the
+    // l*xattr calls, prints the system error, and does not change the target.
+    // Hosts that allow the attribute still store it on the link itself.
+    if cfg!(target_os = "linux") {
+        let (status, out, err) = eval_at(
+            r#"zmodload zsh/attr
+            zsetattr link zeta on-target
+            zsetattr -h link zeta on-link
+            print -r -- "hset:$?"
+            zdelattr -h link zeta
+            print -r -- "hdel:$?"
+            print -n follow:
+            zgetattr link zeta
+            print -n link:
+            zgetattr -h link zeta
+            print -r -- "hget:$?"
+            print -n target:
+            zgetattr target zeta"#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{out}\n{err}");
+        assert_eq!(
+            out, "hset:1\nhdel:1\nfollow:on-target\nlink:hget:1\ntarget:on-target\n",
+            "{out}\n{err}"
+        );
+        assert!(
+            err.contains("zsetattr:") && err.contains("link: Operation not permitted"),
+            "{err}"
+        );
+        assert!(
+            err.contains("zdelattr:") && err.contains("link: Operation not permitted"),
+            "{err}"
+        );
+        assert!(
+            err.contains("zgetattr:") && err.contains("link: No data available"),
+            "{err}"
+        );
+        assert!(!out.contains("on-link"), "{out}");
+        assert_eq!(fs::read(dir.path().join("target")).unwrap(), b"t\n");
+    } else {
+        let (status, out, err) = eval_at(
+            r#"zmodload zsh/attr
+            zsetattr link zeta on-target
+            zsetattr -h link zeta on-link
+            print -n follow:
+            zgetattr link zeta
+            print -n link:
+            zgetattr -h link zeta
+            print -n target:
+            zgetattr target zeta"#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{out}\n{err}");
+        assert!(out.contains("follow:on-target\n"), "{out}\n{err}");
+        assert!(out.contains("link:on-link\n"), "{out}\n{err}");
+        assert!(out.contains("target:on-target\n"), "{out}\n{err}");
+    }
 }
 
 #[test]
