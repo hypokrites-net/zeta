@@ -697,6 +697,57 @@ fn numeric_glob_sort_and_added_words_apply_after_match_selection() {
 }
 
 #[test]
+fn numeric_order_flag_compares_embedded_digit_runs() {
+    expect(
+        "order=(12a 2b); print -l ${(On)order}; order=(10 2); print -l ${(on)order}",
+        0,
+        "12a\n2b\n2\n10\n",
+    );
+}
+
+#[test]
+fn function_named_builtin_runs_instead_of_the_precommand() {
+    expect(
+        r#"builtin() { print -r -- "fn $1 $2"; }; builtin whence -va btrfs
+        unfunction builtin; builtin print -r -- real"#,
+        0,
+        "fn whence -va\nreal\n",
+    );
+}
+
+#[test]
+fn parenthesized_case_patterns_ignore_interior_blanks() {
+    expect(
+        r#"case "whence -va" in
+          ( 'whence -va' ) print -r -- quoted;;
+          ( * ) print -r -- star;;
+        esac
+        v=$'\a'; print -r -- ${(q+)v}"#,
+        0,
+        "quoted\n$'\\C-G'\n",
+    );
+}
+
+#[test]
+fn unbraced_parameter_tail_modifiers_apply() {
+    expect(
+        r#"set -- /tmp/btrfs; print -r -- run-help-$1:t; print -r -- $@:t
+        setopt ksharrays; print -r -- $1:t"#,
+        0,
+        "run-help-btrfs\nbtrfs\n/tmp/btrfs:t\n",
+    );
+}
+
+#[test]
+fn eval_frame_is_visible_on_the_function_stack() {
+    expect(
+        "f() { print -r -- $funcstack[1] $funcstack[2]; }; eval f",
+        0,
+        "f (eval)\n",
+    );
+}
+
+#[test]
 fn alternative_parameter_operands_preserve_word_boundaries_quoting_and_empty_arguments() {
     expect(
         r#"set -- 'two words' '' '*'; setopt globsubst; : >match.txt
@@ -2508,6 +2559,11 @@ fn local_options_associations_shadow_the_live_table_until_return() {
         "yes\n0\n",
     );
     expect(
+        "set -- a b c; zparseopts -n prog -G -D -E -F - ''; print -r -- $? $argv",
+        0,
+        "0 a b c\n",
+    );
+    expect(
         "f() { local -A options; unset options; print ${+options}; typeset -A options; options[globsubst]=on; }; f; [[ ! -o globsubst ]]",
         0,
         "0\n",
@@ -3980,6 +4036,40 @@ fn modules_load_dependencies_and_respect_selective_features() {
         "-b:strftime\n+p:EPOCHSECONDS\n-p:EPOCHREALTIME\n-p:epochtime\n0\n0\n1\n",
     );
 }
+#[test]
+fn zparseopts_gnu_splits_equals_and_names_user_errors() {
+    expect(
+        r#"parse() {
+            local -a out
+            zparseopts -n prog -D -E -F -G -a out - a b: c:: -bbb: -ccc::+
+            print -l -- $out
+            print -r -- --
+            print -l -- $argv
+        }
+        parse a -bc --bbb=c --ccc d -cd --ccc="#,
+        0,
+        "-b\nc\n--bbb\nc\n--ccc=\n-cd\n--ccc=\n--\na\nd\n",
+    );
+    let (status, out, err) =
+        eval("set -- -x; local -a out; zparseopts -n prog -F -G -a out - a; print -r -- $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "1\n", "prog: bad option: -x\n")
+    );
+    let (status, out, err) =
+        eval("set -- --a; local -a out; zparseopts -n prog -F -G -a out - a; print -r -- $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "1\n", "prog: bad option: --a\n")
+    );
+    let (status, out, err) =
+        eval("set -- -a; local -a out; zparseopts -n prog -G -a out - a:; print -r -- $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "1\n", "prog: missing argument for option: -a\n")
+    );
+}
+
 #[test]
 fn utilities_and_math_are_callable_through_feature_dispatch() {
     expect(

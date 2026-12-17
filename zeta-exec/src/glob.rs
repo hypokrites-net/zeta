@@ -548,7 +548,7 @@ pub(crate) fn path_modifier(name: &mut Vec<u8>, m: u8, shell: &Shell<'_>) -> Res
 }
 
 // Compare digit runs as integers without overflowing on long filenames.
-fn numeric_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+pub(super) fn numeric_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     let lexical = a.cmp(b);
     let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let start = a[..common]

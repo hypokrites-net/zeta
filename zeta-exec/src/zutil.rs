@@ -27,6 +27,61 @@ fn text(v: &[u8]) -> Result<&str> {
     std::str::from_utf8(v).map_err(|_| Fault::error("invalid UTF-8 name"))
 }
 
+// GNU long options match `name` or `name=arg`. A single-character option that
+// takes an argument also matches a cuddled argument. Other words fall through
+// to one short option per character.
+fn gnu_match<'a>(
+    specs: &[(&'a str, &'a str, Option<&'a str>)],
+    body: &'a str,
+) -> Option<(&'a str, &'a str, Option<&'a str>, &'a str)> {
+    if let Some(&(key, suffix, dest)) = specs.iter().find(|s| s.0 == body) {
+        return Some((key, suffix, dest, ""));
+    }
+    if let Some(&(key, suffix, dest)) = specs.iter().find(|s| {
+        s.0.len() > 1
+            && s.1.contains(':')
+            && body.starts_with(s.0)
+            && body.as_bytes().get(s.0.len()) == Some(&b'=')
+    }) {
+        return Some((key, suffix, dest, &body[key.len()..]));
+    }
+    if let Some(&(key, suffix, dest)) = specs
+        .iter()
+        .find(|s| s.0.len() == 1 && s.1.contains(':') && body.starts_with(s.0) && body.len() > 1)
+    {
+        return Some((key, suffix, dest, &body[key.len()..]));
+    }
+    None
+}
+
+/// Attached GNU argument. `Some(None)` is a bare flag or a missing optional
+/// argument. `Some(Some(v))` is an argument in the same word. `None` means a
+/// required argument still has to come from the next word.
+fn gnu_attached(gnu_long: bool, inline: &str, suffix: &str) -> Option<Option<Vec<u8>>> {
+    if !suffix.contains(':') {
+        return Some(None);
+    }
+    if gnu_long && let Some(arg) = inline.strip_prefix('=') {
+        return Some(Some(arg.as_bytes().to_vec()));
+    }
+    if !inline.is_empty() {
+        return Some(Some(inline.as_bytes().to_vec()));
+    }
+    // -G optional arguments are never taken from the next word.
+    if suffix.contains("::") {
+        return Some(None);
+    }
+    None
+}
+
+struct ZparseTargets<'a> {
+    array: Option<&'a str>,
+    assoc: Option<&'a str>,
+    source: Option<&'a str>,
+    flags: &'a str,
+    prog: &'a str,
+}
+
 impl Shell<'_> {
     pub(super) fn style_values(
         &mut self,
@@ -211,6 +266,7 @@ impl Shell<'_> {
         let mut array = None;
         let mut assoc = None;
         let mut source = None;
+        let mut prog = None;
         let mut flags = String::new();
         while let Some((a, tail)) = args.split_first() {
             if !a.starts_with(b"-") {
@@ -219,43 +275,83 @@ impl Shell<'_> {
             args = tail;
             match a.as_slice() {
                 b"-" | b"--" => break,
-                b"-A" | b"-a" | b"-v" => {
-                    let (p, rest) = args
-                        .split_first()
-                        .ok_or_else(|| Fault::error("missing parameter name"))?;
+                b"-A" | b"-a" | b"-v" | b"-n" => {
+                    let (p, rest) = args.split_first().ok_or_else(|| {
+                        Fault::error(if a.as_slice() == b"-n" {
+                            "missing program name"
+                        } else {
+                            "missing parameter name"
+                        })
+                    })?;
+                    if a.as_slice() == b"-n" && p.is_empty() {
+                        return Err(Fault::error("missing program name"));
+                    }
                     let target = Some(text(p)?);
                     match a.as_slice() {
                         b"-A" => assoc = target,
                         b"-a" => array = target,
+                        b"-n" => prog = target.map(str::to_owned),
                         _ => source = target,
                     }
                     args = rest;
                 }
-                _ if a.starts_with(b"-") && a[1..].iter().all(|b| b"DFEK".contains(b)) => {
+                _ if a.starts_with(b"-") && a[1..].iter().all(|b| b"DEFGKM".contains(b)) => {
                     flags.push_str(text(&a[1..])?)
                 }
                 _ => return Err(Fault::error("invalid zparseopts option")),
             }
         }
+        let prog = prog.as_deref().unwrap_or(self.name);
         self.parse_option_specs(
             args.iter().map(Vec::as_slice),
-            array,
-            assoc,
-            source,
-            &flags,
+            ZparseTargets {
+                array,
+                assoc,
+                source,
+                flags: &flags,
+                prog,
+            },
             fds,
         )
     }
+
+    fn named_option_error(&self, fds: &Descriptors, prog: &str, message: &str) -> Result<i32> {
+        writeln!(platform::file(fds, 2)?, "{prog}: {message}")?;
+        Ok(1)
+    }
+
+    /// `Ok(None)` means the missing-argument message was already written.
+    fn gnu_required_argument(
+        &self,
+        fds: &Descriptors,
+        prog: &str,
+        argv: &[Vec<u8>],
+        i: &mut usize,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(next) = argv.get(*i) else {
+            self.named_option_error(fds, prog, &format!("missing argument for option: -{key}"))?;
+            return Ok(None);
+        };
+        *i += 1;
+        Ok(Some(next.clone()))
+    }
+
     fn parse_option_specs<'v>(
         &mut self,
         specs: impl Iterator<Item = &'v [u8]>,
-        array: Option<&str>,
-        assoc: Option<&str>,
-        source: Option<&str>,
-        flags: &str,
+        targets: ZparseTargets<'_>,
         fds: &Descriptors,
     ) -> Result<i32> {
+        let ZparseTargets {
+            array,
+            assoc,
+            source,
+            flags,
+            prog,
+        } = targets;
         let mut table = BTreeMap::new();
+        let mut listed = Vec::new();
         let mut arrays = BTreeMap::new();
         if let Some(p) = array {
             arrays.insert(p, vec![]);
@@ -271,6 +367,7 @@ impl Shell<'_> {
                 arrays.insert(p, vec![]);
             }
             table.insert(key, (suffix, dest));
+            listed.push((key, suffix, dest));
         }
         if table.is_empty() {
             return Err(Fault::error("missing option descriptions"));
@@ -285,59 +382,128 @@ impl Shell<'_> {
         };
         let mut kept = vec![];
         let mut parsed = vec![];
+        let gnu = flags.contains('G');
         let mut i = 0;
         while i < argv.len() {
             let start = i;
             let word = text(&argv[i])?;
             i += 1;
-            if matches!(word, "-" | "--") {
+            // A lone "-" is an operand under -G and a terminator otherwise.
+            if !word.starts_with('-') || (gnu && word == "-") {
+                kept.push(argv[start].clone());
+                if !flags.contains('E') {
+                    kept.extend_from_slice(&argv[i..]);
+                    break;
+                }
+                continue;
+            }
+            if word == "--" || word == "-" {
                 if flags.contains('E') {
                     kept.push(argv[start].clone());
                 }
                 kept.extend_from_slice(&argv[i..]);
                 break;
             }
-            let mut opt = word.strip_prefix('-').unwrap_or("");
+            let body = &word[1..];
             let mut group = vec![];
-            let mut valid = !opt.is_empty();
-            while !opt.is_empty() {
-                let head = &opt[..opt.chars().next().unwrap().len_utf8()];
-                let key = if table.contains_key(opt) { opt } else { head };
-                let Some(&(suffix, dest)) = table.get(key) else {
-                    if flags.contains('F') {
-                        return Err(Fault::error(format!("bad option: -{key}")));
-                    }
-                    valid = false;
-                    break;
-                };
-                opt = &opt[key.len()..];
-                let mut value = None;
-                if suffix.contains(':') {
-                    if !opt.is_empty() {
-                        value = Some(opt.as_bytes().to_vec());
-                        opt = "";
-                    } else if !suffix.contains("::")
-                        || argv.get(i).is_some_and(|v| !v.starts_with(b"-"))
-                    {
-                        value = Some(
-                            argv.get(i)
-                                .ok_or_else(|| {
-                                    Fault::error(format!("missing argument for -{key}"))
-                                })?
-                                .clone(),
-                        );
-                        i += 1;
+            let mut valid = true;
+            if gnu {
+                if let Some((key, suffix, dest, rest)) = gnu_match(&listed, body) {
+                    let gnu_long = key.len() > 1 && suffix.contains(':');
+                    let value = match gnu_attached(gnu_long, rest, suffix) {
+                        Some(value) => value,
+                        None => {
+                            let Some(next) =
+                                self.gnu_required_argument(fds, prog, &argv, &mut i, key)?
+                            else {
+                                return Ok(1);
+                            };
+                            Some(next)
+                        }
+                    };
+                    group.push((format!("-{key}"), value, suffix, dest, gnu_long));
+                } else {
+                    let mut opt = body;
+                    while !opt.is_empty() && valid {
+                        let ch = opt.chars().next().unwrap();
+                        let len = ch.len_utf8();
+                        let key = &opt[..len];
+                        let Some(&(suffix, dest)) = table.get(key) else {
+                            if flags.contains('F') {
+                                let msg = if ch == '-' && opt.len() == body.len() {
+                                    format!("bad option: -{body}")
+                                } else {
+                                    format!("bad option: -{ch}")
+                                };
+                                return self.named_option_error(fds, prog, &msg);
+                            }
+                            valid = false;
+                            break;
+                        };
+                        opt = &opt[len..];
+                        let value = match gnu_attached(false, opt, suffix) {
+                            Some(value) => value,
+                            None => {
+                                let Some(next) =
+                                    self.gnu_required_argument(fds, prog, &argv, &mut i, key)?
+                                else {
+                                    return Ok(1);
+                                };
+                                Some(next)
+                            }
+                        };
+                        if !opt.is_empty() && suffix.contains(':') {
+                            opt = "";
+                        }
+                        group.push((format!("-{key}"), value, suffix, dest, false));
                     }
                 }
-                group.push((format!("-{key}"), value, suffix, dest));
+            } else {
+                let mut opt = body;
+                valid = !opt.is_empty();
+                while !opt.is_empty() {
+                    let head = &opt[..opt.chars().next().unwrap().len_utf8()];
+                    let key = if table.contains_key(opt) { opt } else { head };
+                    let Some(&(suffix, dest)) = table.get(key) else {
+                        if flags.contains('F') {
+                            return Err(Fault::error(format!("bad option: -{key}")));
+                        }
+                        valid = false;
+                        break;
+                    };
+                    opt = &opt[key.len()..];
+                    let mut value = None;
+                    if suffix.contains(':') {
+                        if !opt.is_empty() {
+                            value = Some(opt.as_bytes().to_vec());
+                            opt = "";
+                        } else if !suffix.contains("::")
+                            || argv.get(i).is_some_and(|v| !v.starts_with(b"-"))
+                        {
+                            value = Some(
+                                argv.get(i)
+                                    .ok_or_else(|| {
+                                        Fault::error(format!("missing argument for -{key}"))
+                                    })?
+                                    .clone(),
+                            );
+                            i += 1;
+                        }
+                    }
+                    group.push((format!("-{key}"), value, suffix, dest, false));
+                }
             }
             if valid {
                 for item in group {
                     if !item.2.contains('+') {
                         parsed.retain(
-                            |(k, _, _, _): &(String, Option<Vec<u8>>, &str, Option<&str>)| {
-                                k != &item.0
-                            },
+                            |(k, _, _, _, _): &(
+                                String,
+                                Option<Vec<u8>>,
+                                &str,
+                                Option<&str>,
+                                bool,
+                            )| { k != &item.0 },
                         );
                     }
                     parsed.push(item);
@@ -358,14 +524,22 @@ impl Shell<'_> {
         } else {
             BTreeMap::new()
         };
-        for (k, v, suffix, dest) in parsed {
+        for (k, v, suffix, dest, gnu_long) in parsed {
             let key = k.into_bytes();
             if let Some(p) = dest {
                 let a = arrays.get_mut(p).unwrap();
-                if let Some(v) = &v
-                    && (suffix.ends_with('-') || suffix.contains("::"))
-                {
-                    a.push([key.as_slice(), v].concat());
+                let glue = suffix.ends_with('-') || suffix.contains("::");
+                // A GNU long option joins its argument with '='. A missing
+                // optional argument still keeps the '=' so callers can see it.
+                if glue && (v.is_some() || gnu_long) {
+                    let mut combined = key.clone();
+                    if gnu_long {
+                        combined.push(b'=');
+                    }
+                    if let Some(v) = &v {
+                        combined.extend(v);
+                    }
+                    a.push(combined);
                 } else {
                     a.push(key.clone());
                     if let Some(v) = &v {

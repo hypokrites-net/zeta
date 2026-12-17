@@ -839,6 +839,13 @@ impl Shell<'_> {
         let mut generate = self.options.contains("glob");
         for part in parts {
             match part {
+                // A function of the same name hides the precommand, as a lookup
+                // does, unless this command is already inside builtin or command.
+                Part::Precommand(name @ ("builtin" | "command" | "exec" | "noglob" | "-"))
+                    if self.functions.contains_key(name.as_bytes()) =>
+                {
+                    pending.push(expansion::Field::literal(name.as_bytes().to_vec()));
+                }
                 Part::Precommand("noglob") => generate = false,
                 Part::Precommand("exec") => precommand = Some("exec"),
                 Part::Precommand("builtin") => precommand = Some("builtin"),
@@ -1859,7 +1866,11 @@ impl Shell<'_> {
                 } else {
                     "(eval)"
                 };
+                // funcstack names this frame `(eval)` even when evallineno
+                // keeps the outer script name for error lines.
+                self.push_frame(b"(eval)", (name.into(), 0));
                 let result = self.evaluate(&args.join(&b' '), name, fds);
+                self.callstack.pop();
                 self.eval_line = saved_line;
                 self.eval_context.pop();
                 self.in_eval = outer;

@@ -171,9 +171,12 @@ impl<'a> Parser<'a> {
                 if patterns.is_empty()
                     && pattern.starts_with('(')
                     && pattern.ends_with(')')
+                    && pattern.len() >= 2
                     && !matches!(self.peek(Case)?.raw, "|" | ")")
                 {
-                    patterns.push(&pattern[1..pattern.len() - 1]);
+                    // A parenthesized case pattern is one word, including the
+                    // blanks just inside the parentheses: `( * )` is `*`.
+                    patterns.push(pattern[1..pattern.len() - 1].trim());
                     break;
                 }
                 patterns.push(pattern);
