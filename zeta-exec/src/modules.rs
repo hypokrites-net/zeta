@@ -240,26 +240,18 @@ impl Modules {
         }
         let feature = format!("{kind}:{name}");
         Arc::make_mut(&mut self.shadowed_autoloads).remove(&feature);
-        Arc::make_mut(&mut self.autoload)
-            .insert(feature, module.into());
+        Arc::make_mut(&mut self.autoload).insert(feature, module.into());
         true
     }
     pub fn remove_autoload(&mut self, kind: char, name: &str) -> bool {
         let feature = format!("{kind}:{name}");
-        let removed = Arc::make_mut(&mut self.autoload)
-            .remove(&feature)
-            .is_some();
+        let removed = Arc::make_mut(&mut self.autoload).remove(&feature).is_some();
         if removed {
             Arc::make_mut(&mut self.shadowed_autoloads).remove(&feature);
         }
         removed
     }
-    pub fn set_feature_enabled(
-        &mut self,
-        module: &str,
-        feature: &str,
-        enabled: bool,
-    ) -> bool {
+    pub fn set_feature_enabled(&mut self, module: &str, feature: &str, enabled: bool) -> bool {
         let Some(mut catalog) = features(module) else {
             return false;
         };
@@ -691,8 +683,14 @@ mod tests {
             assert!(!modules.loaded.contains_key(module), "{module}");
             assert!(!modules.unload(module), "{module}");
             assert!(!modules.add_autoload('b', module, "whatever"), "{module}");
-            assert!(!modules.set_feature_enabled(module, "b:whatever", true), "{module}");
-            assert!(!modules.set_feature_enabled(module, "b:whatever", false), "{module}");
+            assert!(
+                !modules.set_feature_enabled(module, "b:whatever", true),
+                "{module}"
+            );
+            assert!(
+                !modules.set_feature_enabled(module, "b:whatever", false),
+                "{module}"
+            );
         }
     }
 
@@ -707,8 +705,14 @@ mod tests {
         for (module, feature) in cases {
             let mut modules = Modules::default();
             assert!(modules.load(module, false));
-            assert!(!modules.set_feature_enabled(module, feature, true), "{feature}");
-            assert!(!modules.set_feature_enabled(module, feature, false), "{feature}");
+            assert!(
+                !modules.set_feature_enabled(module, feature, true),
+                "{feature}"
+            );
+            assert!(
+                !modules.set_feature_enabled(module, feature, false),
+                "{feature}"
+            );
             assert!(enabled(&modules, module).is_empty(), "{feature}");
         }
     }
