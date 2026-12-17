@@ -36,6 +36,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "pushd",
     "fc",
     "zmodload",
+    "zcompile",
     "history",
     "r",
     "cd",
@@ -1642,6 +1643,10 @@ impl Shell<'_> {
             "umask" => self.umask(args, fds),
             "zmodload" => self.zmodload(args, fds).map_err(|e| Fault {
                 builtin: Some("zmodload"),
+                ..e
+            }),
+            "zcompile" => self.zcompile(args, fds).map_err(|e| Fault {
+                builtin: Some("zcompile"),
                 ..e
             }),
             "bindkey" => self

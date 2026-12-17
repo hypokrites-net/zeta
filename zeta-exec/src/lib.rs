@@ -28,6 +28,7 @@ mod functions;
 mod modules;
 mod session;
 mod zutil;
+mod zwc;
 pub use session::{InputResult, Interactive};
 mod glob;
 mod jobs;
