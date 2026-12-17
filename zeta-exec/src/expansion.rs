@@ -9,6 +9,55 @@ use std::{
 
 const CAPTURE_LIMIT: u64 = 64 << 20;
 
+#[cfg(test)]
+#[test]
+fn replacement_visits_terminal_boundary_only_in_an_unfinished_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, out, err) = crate::tests::eval_at(
+        "setopt extendedglob; s=é猫; print ${s/(#e)/X} ${s//(#e)/Y} ${(I:2:)s//*/Z} ${(I:2:)s/*/Z}",
+        dir.path(),
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "é猫X é猫Y é猫 éZ\n", "")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_requires_both_anchors_when_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    for (word, expected) in [
+        ("東🙂", "X X"),
+        ("東🙂a", "東🙂a 東🙂a"),
+        ("a東🙂", "a東🙂 a東🙂"),
+        ("", " "),
+    ] {
+        let code = format!(r#"s={word}; print -r -- "${{s/#%東?/X}} ${{(S)s//#%東?/X}}""#);
+        let (status, out, err) = crate::tests::eval_at(&code, dir.path());
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, format!("{expected}\n"), "{word}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shortest_forward_search_counts_initial_empty_match_before_scanning() {
+    let dir = tempfile::tempdir().unwrap();
+    for (n, pos, replaced) in [
+        (1, 1, "+é猫"),
+        (2, 1, "+é猫"),
+        (3, 2, "é+猫"),
+        (4, 3, "é猫+"),
+        (5, 1, "é猫"),
+    ] {
+        let code = format!("s=é猫; print ${{(SI:{n}:BEN)s#*}} ${{(SI:{n}:)s/*/+}}");
+        let (status, out, err) = crate::tests::eval_at(&code, dir.path());
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, format!("{pos} {pos} 0 {replaced}\n"), "{n}");
+    }
+}
+
 // An exec redirection or a background child may keep a duplicate of stdout.
 // Once evaluation ends, drain pending bytes without waiting for that alias.
 struct Capture {
@@ -2358,12 +2407,10 @@ impl Shell<'_> {
             let op = rest.as_bytes()[0];
             let longest = rest.as_bytes().get(1) == Some(&op);
             let pat = &rest[1 + usize::from(longest)..];
-            let anchor = if op == b'/' && pat.starts_with(['#', '%']) {
-                Some(pat.as_bytes()[0])
-            } else {
-                None
-            };
-            let pat = &pat[usize::from(anchor.is_some())..];
+            let at_head = op == b'/' && pat.starts_with('#');
+            let pat = &pat[usize::from(at_head)..];
+            let at_tail = op == b'/' && pat.starts_with('%');
+            let pat = &pat[usize::from(at_tail)..];
             let (pat, repl) = self.parameter_pattern(
                 pat,
                 fds,
@@ -2374,6 +2421,14 @@ impl Shell<'_> {
                 },
             )?;
             let pat = self.compile_pattern(&pat)?;
+            // zsh tries an empty match before scanning forward for the
+            // shortest substring. The regular scan still starts at zero.
+            // Global replacement visits each boundary only once.
+            let shortest_forward =
+                flags.contains('S') && !longest && !at_head && !at_tail && op != b'%';
+            if shortest_forward && occurrence > 1 && pat.matches(b"") {
+                occurrence -= 1;
+            }
             if explicitly_quoted && !separate && !length && !matches!(data, Data::Scalar(_)) {
                 data = Data::Scalar(data.fields().join(self.ifs().get(..1).unwrap_or_default()));
             }
@@ -2387,8 +2442,11 @@ impl Shell<'_> {
                 } else {
                     pattern::End::Longest
                 };
-                if let Some(anchor) = anchor {
-                    let range = if anchor == b'#' {
+                if at_head || at_tail {
+                    let range = if at_head && at_tail {
+                        self.match_at(&pat, &subject, 0, pattern::End::Full, fds)?
+                            .map(|end| 0..end)
+                    } else if at_head {
                         self.match_at(&pat, &subject, 0, replacement_end, fds)?
                             .map(|end| 0..end)
                     } else {
@@ -2422,36 +2480,34 @@ impl Shell<'_> {
                     let mut i = 0;
                     let mut skip = occurrence - 1;
                     loop {
-                        if let Some(end) = self.match_at(&pat, &subject, i, replacement_end, fds)? {
+                        let matched = self.match_at(&pat, &subject, i, replacement_end, fds)?;
+                        if let Some(end) = matched {
                             if skip > 0 {
                                 skip -= 1;
-                                if i == count {
+                                // Only global searches skip the entire span.
+                                if longest && end > i {
+                                    out.extend(subject.slice(i..end));
+                                }
+                            } else {
+                                out.extend(self.scalar(repl, fds)?);
+                                if !longest {
+                                    out.extend(subject.slice(end..count));
                                     break;
                                 }
-                                let next = if longest { end.max(i + 1) } else { i + 1 };
-                                out.extend(subject.slice(i..next));
-                                i = next;
-                                continue;
-                            }
-                            out.extend(self.scalar(repl, fds)?);
-                            if !longest {
-                                out.extend(subject.slice(end..count));
-                                break;
-                            }
-                            if end > i {
-                                i = end;
-                                if i == count {
-                                    break;
-                                }
-                                continue;
                             }
                         }
                         if i == count {
                             break;
                         }
-                        out.extend(subject.slice(i..i + 1));
-                        i += 1;
-                        if i == count {
+                        if let Some(end) = matched.filter(|&end| longest && end > i) {
+                            i = end;
+                        } else {
+                            out.extend(subject.slice(i..i + 1));
+                            i += 1;
+                        }
+                        // A scan may find its first match at the end, but
+                        // consuming the last character ends a global match.
+                        if longest && matched.is_some() && i == count {
                             break;
                         }
                     }
