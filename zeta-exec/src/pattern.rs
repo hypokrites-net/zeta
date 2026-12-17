@@ -4,6 +4,20 @@ use std::{collections::HashSet, ops::Range};
 
 pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 
+/// Whether byte `i` of a substituted value is active under GLOB_SUBST
+/// (`${~name}`). On Windows a backslash that does not quote a pattern byte is
+/// a path separator, as in `$fpath` built from `FPATH`, not an escape.
+/// Treating it as one dropped every separator, so compaudit's file count was
+/// 0 and compinit rebuilt its dump on every start (T502). A backslash before a
+/// pattern byte (`draft\(v2\)` from completion quoting) still escapes it.
+pub(crate) fn subst_meta(value: &[u8], i: usize) -> bool {
+    let b = value[i];
+    META.contains(&b)
+        && !(cfg!(windows)
+            && b == b'\\'
+            && !value.get(i + 1).is_some_and(|next| META.contains(next)))
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 enum Case {
     #[default]

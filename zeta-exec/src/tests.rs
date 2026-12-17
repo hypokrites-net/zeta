@@ -7524,3 +7524,24 @@ fn assignment_trace_shows_the_rhs_without_unrelated_elements() {
     assert_eq!(status.last, 0);
     assert_eq!(err, "> a[1]=new\n> a+=( extra )\n> a=( [2]=two )\n");
 }
+
+#[test]
+fn glob_subst_keeps_native_fpath_separators_for_the_compinit_file_count() {
+    // compaudit counts `${^~fpath:/.}/^([^_]*|*~|*.zwc)(N)` and compinit
+    // reuses its dump only when that count matches the dump's `#files:`.
+    // A native Windows path lost its backslashes under GLOB_SUBST, the count
+    // was 0 and every warm compinit rebuilt the dump (T502).
+    let dir = tempdir().unwrap();
+    for name in ["_one", "_two", "plain", "_three.zwc"] {
+        fs::write(dir.path().join(name), ":").unwrap();
+    }
+    let mut env = platform::Environment::default();
+    env.set("ZETA_NO_CACHE", "1".as_ref());
+    env.set("T502_DIR", dir.path().as_os_str());
+    let state = runtime_from_environment("zsh", dir.path().into(), &[], env);
+    let (status, out, err) = eval_in(
+        "setopt extendedglob; fpath=($T502_DIR); a=( ${^~fpath:/.}/^([^_]*|*~|*.zwc)(N) ); print $#a",
+        state,
+    );
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "2\n", ""));
+}
