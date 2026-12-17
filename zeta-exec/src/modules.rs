@@ -51,7 +51,12 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     (
         "zsh/system",
-        "b:sysread b:syswrite b:sysopen b:sysseek b:syserror p:sysparams",
+        "b:sysread b:syswrite b:sysopen b:sysseek b:syserror b:zsystem p:sysparams p:errnos",
+    ),
+    ("zsh/zselect", "b:zselect"),
+    (
+        "zsh/example",
+        "b:example p:exint p:exarr p:exstr c:len C:ex",
     ),
     ("zsh/terminfo", "p:terminfo b:echoti"),
     (
@@ -92,6 +97,9 @@ fn dependency(name: &str) -> Option<&'static str> {
 #[derive(Clone)]
 pub(super) struct Modules {
     curses: Arc<curses::Screen>,
+    last_errno: i32,
+    pub(super) procsubst_pid: u32,
+    pub(super) locks: Arc<BTreeSet<i32>>,
     sockets: Arc<BTreeMap<i32, net::Entry>>,
     ftp: Arc<ftp::Sessions>,
     pub(super) pcre: Option<Arc<platform::pcre::Code>>,
@@ -118,6 +126,9 @@ impl Default for Modules {
             autoload: Arc::new(auto),
             shadowed_autoloads: Arc::default(),
             curses: Arc::default(),
+            last_errno: 0,
+            procsubst_pid: 0,
+            locks: Arc::default(),
             sockets: Arc::default(),
             ftp: Arc::default(),
         }
@@ -187,6 +198,7 @@ mod curses;
 mod ftp;
 mod net;
 mod services;
+mod system;
 pub(super) use services::{fixed_zone, format_time};
 impl Shell<'_> {
     pub(super) fn zmodload(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {

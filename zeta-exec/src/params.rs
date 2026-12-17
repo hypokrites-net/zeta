@@ -951,6 +951,20 @@ impl Shell<'_> {
             return p.clone();
         }
         let dynamic = match name {
+            "sysparams" | "errnos" | "exint" | "exstr" | "exarr"
+                if self.modules.available('p', name) && !self.variables.contains_key(name) =>
+            {
+                return Parameter {
+                    data: self.module_parameter(name).unwrap(),
+                    readonly: matches!(name, "sysparams" | "errnos"),
+                    number: if name == "exint" {
+                        Numeric::Integer(10)
+                    } else {
+                        Numeric::None
+                    },
+                    ..Default::default()
+                };
+            }
             "zgdbm_tied" if self.modules.available('p', name) => self.module_parameter(name),
             "options"
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
