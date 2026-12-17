@@ -2103,7 +2103,14 @@ impl Parameter {
             return out;
         }
         let word = |v: &[u8]| {
-            if display && v.contains(&0) {
+            // A NUL between printable bytes is a $'...' \C-@ escape. Any other
+            // control, including a value that is only NUL, stays in the caret
+            // form so a later listing can show '^@' and '\t'.
+            if display
+                && v.contains(&0)
+                && v.iter().any(|b| !b.is_ascii_control())
+                && v.iter().all(|b| *b == 0 || !b.is_ascii_control())
+            {
                 return expansion::dollar_quote(v, true);
             }
             let quoted = declaration_word(v);

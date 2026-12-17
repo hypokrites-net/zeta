@@ -1103,6 +1103,26 @@ impl Display {
         }
         Ok(())
     }
+    /// Drop a status row and leave the cursor on the next line. A widget that
+    /// prints after `zle -I` then starts past the message instead of over it.
+    /// A full clear here makes a Windows console append erase-to-end to every
+    /// following line, which the incarg tests record as part of the buffer.
+    pub fn suspend(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
+        let mut out = String::new();
+        let extra = self.last.rows.len();
+        for row in 1..extra {
+            self.go(&mut out, (row, 0));
+            out.push_str("\x1b[K");
+        }
+        let end = extra.saturating_sub(1);
+        self.go(&mut out, (end, 0));
+        out.push_str("\r\n");
+        self.at = (end + 1, 0);
+        if extra > 1 {
+            self.last.rows.truncate(1);
+        }
+        term.write(out.as_bytes())
+    }
     pub fn finish(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
         let mut out = String::new();
         self.go(&mut out, (self.last.rows.len().saturating_sub(1), 0));

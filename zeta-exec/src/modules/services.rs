@@ -408,13 +408,21 @@ impl Shell<'_> {
                     },
                 )
             })),
-            "builtins" => assoc(
-                builtins::BUILTINS
-                    .iter()
-                    .copied()
-                    .chain(self.modules.builtin_names())
-                    .map(|n| (n, "defined")),
-            ),
+            "builtins" => {
+                let mut map = BTreeMap::new();
+                for name in builtins::BUILTINS {
+                    map.insert(name.as_bytes().to_vec(), b"defined".to_vec());
+                }
+                for name in self.modules.builtin_names() {
+                    let state = if builtins::BUILTINS.contains(&name) {
+                        "defined"
+                    } else {
+                        self.modules.builtin_state(name).unwrap_or("defined")
+                    };
+                    map.insert(name.as_bytes().to_vec(), state.as_bytes().to_vec());
+                }
+                Data::association(map)
+            }
             "modules" => assoc(self.modules.loaded.keys().map(|n| (n.as_str(), "loaded"))),
             "widgets" => {
                 let mut map: BTreeMap<_, _> = zle::builtin_widgets()

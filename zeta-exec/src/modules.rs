@@ -94,6 +94,29 @@ fn dependency(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+// zsh's mkbltnmlst.sh registers autofeatures at startup only for modules
+// whose .mdd says load=yes. load=no builtins stay out of $builtins until
+// zmodload, while resolve() can still boot them on first use.
+fn registered_before_load(module: &str) -> bool {
+    matches!(
+        module,
+        "zsh/compctl"
+            | "zsh/complete"
+            | "zsh/complist"
+            | "zsh/computil"
+            | "zsh/hlgroup"
+            | "zsh/parameter"
+            | "zsh/param/private"
+            | "zsh/rlimits"
+            | "zsh/sched"
+            | "zsh/termcap"
+            | "zsh/terminfo"
+            | "zsh/watch"
+            | "zsh/zle"
+            | "zsh/zleparameter"
+            | "zsh/zutil"
+    )
+}
 #[derive(Clone)]
 pub(super) struct Modules {
     curses: Arc<curses::Screen>,
@@ -178,19 +201,29 @@ impl Modules {
         }
         self.loaded.values().any(|s| s.contains(&f))
     }
+    pub fn builtin_state(&self, name: &str) -> Option<&'static str> {
+        let feature = format!("b:{name}");
+        if self.loaded.values().any(|set| set.contains(&feature)) {
+            return Some("defined");
+        }
+        let pending = self.autoload.get(&feature).is_some_and(|module| {
+            !self.loaded.contains_key(module)
+                && registered_before_load(module)
+                && !self.shadowed_autoloads.contains(&feature)
+        });
+        pending.then_some("undefined")
+    }
     pub fn builtin_names(&self) -> impl Iterator<Item = &str> {
         self.loaded
             .values()
             .flatten()
             .map(String::as_str)
-            .chain(
-                self.autoload
-                    .iter()
-                    .filter(|(_, m)| !self.loaded.contains_key(*m))
-                    .map(|(f, _)| f.as_str()),
-            )
+            .chain(self.autoload.iter().filter_map(|(feature, module)| {
+                (!self.loaded.contains_key(module) && registered_before_load(module))
+                    .then_some(feature.as_str())
+            }))
             .filter_map(|f| f.strip_prefix("b:"))
-            .filter(|n| self.available('b', n))
+            .filter(|n| self.builtin_state(n).is_some())
     }
 }
 

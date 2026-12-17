@@ -1452,10 +1452,12 @@ impl<'a> Shell<'a> {
     }
 
     fn abort_expansion(&mut self) {
-        self.jump = Some(if self.options.contains("interactive") {
-            Jump::EndInput
-        } else if self.in_eval {
+        // eval clears EndEval after the string it ran. An interactive shell
+        // must not turn that contained failure into the end of the whole input.
+        self.jump = Some(if self.in_eval {
             Jump::EndEval
+        } else if self.options.contains("interactive") {
+            Jump::EndInput
         } else {
             Jump::ExpansionExit
         });

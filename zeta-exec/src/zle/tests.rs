@@ -1589,3 +1589,99 @@ fn compctl_file_glob_command_and_live_expansion() {
         assert_eq!(play(&mut s, &mut t, false).0, want);
     }
 }
+
+#[test]
+fn command_completion_ignores_unloaded_module_builtins() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    fs::write(dir.path().join("ztst.zsh"), b"").unwrap();
+    eval(
+        &mut s,
+        r#"
+        path=($PWD)
+        rehash
+        zmodload zsh/parameter
+        print -r -- ${builtins[ztcp]-absent} ${builtins[ztie]-absent} ${builtins[zstyle]}
+        "#,
+    );
+    assert_eq!(output(&s, 1), "absent absent undefined\n");
+    let mut t = Scripted::default();
+    t.keys(b"zt\t");
+    assert_eq!(play(&mut s, &mut t, false).0, "ztst.zsh ");
+    eval(
+        &mut s,
+        "zmodload zsh/net/tcp; print -r -- ${builtins[ztcp]}",
+    );
+    assert!(output(&s, 1).ends_with("defined\n"), "{}", output(&s, 1));
+}
+
+#[test]
+fn vi_repeat_repeats_a_widget_marked_as_a_change() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        bindkey -v
+        inc() { zle -f vichange; BUFFER=${BUFFER}1; }
+        zle -N inc
+        bindkey -a '^N' inc
+        "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"0\x1b\x0e.\r");
+    assert_eq!(play(&mut s, &mut t, true).0, "011");
+}
+#[test]
+fn status_message_is_cleared_before_a_widget_prints_the_buffer() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        ZBEEP='<BEEP>'
+        PS1='<PROMPT>'
+        bad() {
+          zle -M "[$WIDGET] unsupported terminal"
+          return 1
+        }
+        zle-finish() {
+          local buffer="$BUFFER" cursor="$CURSOR"
+          BUFFER=""
+          zle -I
+          zle clear-screen
+          zle redisplay
+          print -lr "<WIDGET><finish>" "BUFFER: $buffer" "CURSOR: $cursor"
+          zle accept-line
+        }
+        zle -N bad
+        zle -N zle-finish
+        bindkey -v '^F' bad
+        bindkey -v '^Zz' zle-finish
+        "#,
+    );
+    let mut t = Scripted {
+        size: Some((80, 24)),
+        direct: true,
+        transcript: Some(platform::file(&s.fds, 1).unwrap().try_clone().unwrap()),
+        ..Default::default()
+    };
+    t.keys(b"0\x06\x1az");
+    s.edit(&mut t).unwrap();
+    let transcript = output(&s, 1);
+    let beep = transcript.find("<BEEP>").expect("beep");
+    let status = transcript.find("unsupported").expect("status");
+    let erase = status
+        + transcript[status..]
+            .find("\x1b[K")
+            .expect("status erased before the report");
+    let marker = "<WIDGET><finish>";
+    let finish = transcript.find(marker).expect("finish");
+    assert!(beep < status && status < erase && erase < finish);
+    let after = &transcript[finish + marker.len()..];
+    let prompt = after.find("<PROMPT>").expect("prompt after the report");
+    let region = after[..prompt].replace("\r\n", "\n");
+    let fields: Vec<_> = region.split('\n').collect();
+    let kept = &fields[1..fields.len() - 1];
+    assert_eq!(kept, ["BUFFER: 0", "CURSOR: 1"]);
+    assert!(!region.contains("unsupported"));
+}

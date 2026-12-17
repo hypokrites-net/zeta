@@ -61,6 +61,7 @@ pub(super) struct WidgetRefresh {
 pub(super) struct Redisplay {
     redraw: bool,
     clear_screen: bool,
+    trash: bool,
     listing: String,
     status: String,
     buffer: Vec<char>,
@@ -98,6 +99,7 @@ impl Redisplay {
         Self {
             redraw: std::mem::take(&mut e.redraw),
             clear_screen: std::mem::take(&mut e.clear_screen),
+            trash: std::mem::take(&mut e.trash),
             listing,
             status,
             buffer,
@@ -116,6 +118,9 @@ impl Redisplay {
         right: &str,
     ) -> io::Result<()> {
         key_span!(Paint);
+        if self.trash {
+            return display.suspend(term);
+        }
         if self.redraw {
             term.write(if self.clear_screen {
                 b"\x1b[2J\x1b[H"
@@ -298,6 +303,41 @@ impl Shell<'_> {
             columns,
         };
         run(&prompt)
+    }
+    /// Paint whatever the editor has staged. `zle -R` redraws the line. `zle -I`
+    /// only moves past the status row so a later `print` cannot overwrite it.
+    fn paint_pending_redisplay(&mut self) -> Result<()> {
+        let Some(output) = self.widget_refresh.clone() else {
+            return Ok(());
+        };
+        if self.editor.is_none() {
+            return Ok(());
+        }
+        let last_prompt = self.options.contains("alwayslastprompt");
+        let nearcolor = self.nearcolor_mode();
+        let hlgroups = self
+            .modules
+            .available('p', ".zle.hlgroups")
+            .then(|| self.hlgroups.0.clone());
+        let frame = Redisplay::take(
+            self.editor.as_mut().unwrap(),
+            last_prompt,
+            hlgroups,
+            nearcolor,
+        );
+        match output {
+            Refresh::Direct(draw) => draw(&frame)?,
+            Refresh::Relay(output) => {
+                let (painted, reply) = std::sync::mpsc::sync_channel(0);
+                output
+                    .send(WidgetRefresh { frame, painted })
+                    .map_err(|_| Fault::error("editor display closed"))?;
+                reply
+                    .recv()
+                    .map_err(|_| Fault::error("editor display closed"))??;
+            }
+        }
+        Ok(())
     }
     pub(crate) fn zle_command(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let Some((name, args)) = args.split_first() else {
@@ -496,31 +536,39 @@ impl Shell<'_> {
                 self.editor.as_mut().unwrap().map = key.into_owned();
                 Ok(0)
             }
-            b"-R" => {
-                if let Some(output) = self.widget_refresh.clone() {
-                    let last_prompt = self.options.contains("alwayslastprompt");
-                    let nearcolor = self.nearcolor_mode();
-                    let hlgroups = self
-                        .modules
-                        .available('p', ".zle.hlgroups")
-                        .then(|| self.hlgroups.0.clone());
-                    let frame = Redisplay::take(
-                        self.editor.as_mut().unwrap(),
-                        last_prompt,
-                        hlgroups,
-                        nearcolor,
-                    );
-                    match output {
-                        Refresh::Direct(draw) => draw(&frame)?,
-                        Refresh::Relay(output) => {
-                            let (painted, reply) = std::sync::mpsc::sync_channel(0);
-                            output
-                                .send(WidgetRefresh { frame, painted })
-                                .map_err(|_| Fault::error("editor display closed"))?;
-                            reply
-                                .recv()
-                                .map_err(|_| Fault::error("editor display closed"))??;
-                        }
+            b"-R" => self.paint_pending_redisplay().map(|()| 0),
+            // Invalidate the display before the widget prints. The refresh
+            // shows the line as it is now; the following redraw makes the next
+            // paint start from a blank model instead of patching over output
+            // the widget is about to write.
+            b"-I" => {
+                let Some(editor) = self.editor.as_mut() else {
+                    return Ok(1);
+                };
+                let redraw = editor.redraw;
+                let clear_screen = editor.clear_screen;
+                editor.trash = true;
+                self.paint_pending_redisplay()?;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.redraw = redraw;
+                    editor.clear_screen = clear_screen;
+                }
+                Ok(0)
+            }
+            b"-f" => {
+                let Some(editor) = self.editor.as_mut() else {
+                    return Err(Fault::error(
+                        "widgets can only be called when ZLE is active",
+                    ));
+                };
+                if args.is_empty() {
+                    return Err(Fault::error("zle -f expects a flag"));
+                }
+                for flag in args {
+                    match flag.as_slice() {
+                        b"vichange" => editor.vichange = true,
+                        b"yank" | b"yankbefore" | b"keepsuffix" => {}
+                        _ => return Err(Fault::error("invalid zle flag")),
                     }
                 }
                 Ok(0)

@@ -94,7 +94,16 @@ fn bad(detail: &str) -> Fault {
 }
 fn constant(text: &str, rest: &str, octal: bool) -> Result<Number> {
     let text = text.replace('_', "");
+    let mut negative = false;
     let (base, digits) = if let Some((radix, digits)) = text.split_once('#') {
+        // 10#-001 is one negative value. The sign is part of the radix form,
+        // not a subtraction from an empty digit string.
+        let digits = if let Some(digits) = digits.strip_prefix('-') {
+            negative = true;
+            digits
+        } else {
+            digits.strip_prefix('+').unwrap_or(digits)
+        };
         (
             radix.parse::<u32>().map_err(|_| bad("invalid base"))?,
             digits,
@@ -125,7 +134,10 @@ fn constant(text: &str, rest: &str, octal: bool) -> Result<Number> {
         )));
     }
     u64::from_str_radix(digits, base)
-        .map(|n| Int(n as i64))
+        .map(|n| {
+            let n = n as i64;
+            Int(if negative { n.wrapping_neg() } else { n })
+        })
         .map_err(|_| bad("invalid integer constant"))
 }
 fn operator(s: &str) -> Option<&'static str> {
@@ -457,7 +469,8 @@ impl<'a> Parser<'a, '_, '_> {
                     || c == '_'
                     || !variable
                         && (matches!(c, '.' | '#')
-                            || matches!(c, '+' | '-') && text[..i].ends_with(['e', 'E'])))
+                            || matches!(c, '+' | '-')
+                                && (text[..i].ends_with(['e', 'E']) || text[..i].ends_with('#'))))
                 {
                     break;
                 }
