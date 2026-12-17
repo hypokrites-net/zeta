@@ -14,6 +14,7 @@ mod attr;
 mod builtins;
 mod cache;
 mod clock;
+mod pcre;
 mod sched;
 mod watch;
 mod zprof;

@@ -24,6 +24,7 @@ const PERMISSIVE: &[&str] = &[
 
 const NOTICE_FILES: &[&str] = &[
     "LICENSE.md",
+    "LICENSE-PCRE2",
     "LICENSE-self_cell",
     "tools/zsh-functions.list",
     "tools/install-zsh-functions.sh",
@@ -89,6 +90,16 @@ const LOCKED: &[LockedPackage] = &[
         licence: "MIT OR Apache-2.0",
     },
     LockedPackage {
+        name: "getrandom",
+        version: "0.4.4",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "jobserver",
+        version: "0.1.36",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
         name: "libc",
         version: "0.2.191",
         licence: "MIT OR Apache-2.0",
@@ -114,9 +125,19 @@ const LOCKED: &[LockedPackage] = &[
         licence: "MIT",
     },
     LockedPackage {
+        name: "pcre2-sys",
+        version: "0.2.10",
+        licence: "Unlicense OR MIT",
+    },
+    LockedPackage {
         name: "pkg-config",
         version: "0.3.34",
         licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "r-efi",
+        version: "7.2.0",
+        licence: "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
     },
     LockedPackage {
         name: "rustix",
@@ -237,6 +258,7 @@ struct InventoryInputs<'a> {
     gaps: &'a str,
     license_md: &'a str,
     self_cell_notice: &'a str,
+    pcre2_notice: &'a str,
     function_list: &'a str,
     installer: &'a str,
     workspace_toml: &'a str,
@@ -509,6 +531,19 @@ fn own_code_verdict(text: &str) -> Verdict {
     }
 }
 
+fn pcre2_notice_verdict(text: &str) -> Verdict {
+    if text.contains("BSD-3-Clause WITH PCRE2-exception")
+        && text.contains("EXEMPTION FOR BINARY LIBRARY-LIKE PACKAGES")
+        && text.contains("Stack-less Just-In-Time compiler")
+        && text.contains("The MIT License (MIT)")
+        && text.contains("Andrew Gallant")
+    {
+        Verdict::Ok
+    } else {
+        Verdict::Unclear
+    }
+}
+
 fn self_cell_notice_verdict(text: &str) -> Verdict {
     let apache = text.contains("Apache License") && text.contains("Version 2.0");
     let gpl = text.contains("GNU GENERAL PUBLIC LICENSE");
@@ -551,6 +586,7 @@ fn notice_problems(
     }
     let computed = match path {
         "LICENSE.md" => own_code_verdict(inputs.license_md),
+        "LICENSE-PCRE2" => pcre2_notice_verdict(inputs.pcre2_notice),
         "LICENSE-self_cell" => self_cell_notice_verdict(inputs.self_cell_notice),
         "tools/zsh-functions.list" => function_list_verdict(inputs.function_list),
         "tools/install-zsh-functions.sh" => installer_notice_verdict(inputs.installer),
@@ -700,6 +736,7 @@ pub fn licence_problems(root: &std::path::Path) -> Result<Vec<String>, String> {
     let doc = read("docs/1.0-LICENCES.md")?;
     let gaps = read("docs/1.0-GAPS.md")?;
     let license_md = read("LICENSE.md")?;
+    let pcre2_notice = read("LICENSE-PCRE2")?;
     let self_cell_notice = read("LICENSE-self_cell")?;
     let function_list = read("tools/zsh-functions.list")?;
     let installer = read("tools/install-zsh-functions.sh")?;
@@ -709,6 +746,7 @@ pub fn licence_problems(root: &std::path::Path) -> Result<Vec<String>, String> {
         doc: &doc,
         gaps: &gaps,
         license_md: &license_md,
+        pcre2_notice: &pcre2_notice,
         self_cell_notice: &self_cell_notice,
         function_list: &function_list,
         installer: &installer,
@@ -938,12 +976,23 @@ mod tests {
             doc: include_str!("../../docs/1.0-LICENCES.md"),
             gaps: include_str!("../../docs/1.0-GAPS.md"),
             license_md: include_str!("../../LICENSE.md"),
+            pcre2_notice: include_str!("../../LICENSE-PCRE2"),
             self_cell_notice: include_str!("../../LICENSE-self_cell"),
             function_list: include_str!("../../tools/zsh-functions.list"),
             installer: include_str!("../../tools/install-zsh-functions.sh"),
             workspace_toml: include_str!("../../Cargo.toml"),
             lockfile: include_str!("../../Cargo.lock"),
         }
+    }
+
+    #[test]
+    fn bundled_pcre2_requires_static_build_and_both_notices() {
+        assert_eq!(option_env!("PCRE2_SYS_STATIC"), Some("1"));
+        let notice = repo().pcre2_notice;
+        let (library, binding) = notice.split_once("pcre2-sys 0.2.10").unwrap();
+        assert_eq!(pcre2_notice_verdict(notice), Verdict::Ok);
+        assert_eq!(pcre2_notice_verdict(library), Verdict::Unclear);
+        assert_eq!(pcre2_notice_verdict(binding), Verdict::Unclear);
     }
 
     #[test]

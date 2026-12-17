@@ -1,0 +1,3 @@
+[env]
+# Build bundled PCRE2 on every target without probing for a system library.
+PCRE2_SYS_STATIC = { value = "1", force = true }

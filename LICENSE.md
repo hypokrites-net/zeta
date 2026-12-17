@@ -15,6 +15,10 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
+## PCRE2
+
+The safe Rust wrapper in `zeta-exec/src/platform/pcre.rs` is original 0BSD code. Zeta selects MIT for pcre2-sys (Unlicense OR MIT). The bundled 8-bit PCRE2 library uses BSD-3-Clause WITH PCRE2-exception. See [LICENSE-PCRE2](LICENSE-PCRE2).
+
 ## zsh
 
 zeta is a Rust translation of the Z shell, using zsh's own sources (pcxmac-dev/zsh, a fork of

@@ -835,6 +835,7 @@ impl Shell<'_> {
             _ if features("zsh/files").unwrap().any(|f| &f[2..] == name) => {
                 self.files_builtin(name, args, fds)
             }
+            "pcre_compile" | "pcre_match" | "pcre_study" => self.pcre_builtin(name, args, fds),
             "log" => self.log_builtin(args, fds),
             "sched" => self.sched_builtin(args, fds),
             "zprof" => self.zprof_builtin(args, fds),

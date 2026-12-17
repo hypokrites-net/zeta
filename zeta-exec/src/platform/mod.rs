@@ -27,6 +27,8 @@ mod windows;
 #[cfg(windows)]
 use windows as os;
 mod logins;
+#[allow(unsafe_code)]
+pub(crate) mod pcre;
 
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};

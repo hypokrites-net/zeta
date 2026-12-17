@@ -2599,6 +2599,15 @@ impl Shell<'_> {
                 right,
             } => {
                 let left = self.scalar(left, fds)?;
+                if *operator == "-pcre-match"
+                    || (*operator == "=~" && self.options.contains("rematchpcre"))
+                {
+                    if !self.modules.resolve('C', "pcre-match") {
+                        return Err(Fault::error("pcre-match unavailable"));
+                    }
+                    let pattern = self.scalar(right, fds)?;
+                    return self.pcre_condition(&left, &pattern, fds);
+                }
                 if matches!(*operator, "=~" | "-regex-match")
                     && self.modules.resolve('C', "regex-match")
                 {
@@ -2687,11 +2696,23 @@ impl Shell<'_> {
         )
         .map_err(|e| Fault::error(e.to_string()))?;
 
+        let spans: Vec<_> = (0..captures.len()).map(|i| captures.pos(i)).collect();
+        self.publish_captures(text, &spans, None, fds)?;
+        Ok(true)
+    }
+    pub(super) fn publish_captures(
+        &mut self,
+        text: &[u8],
+        spans: &[platform::pcre::Span],
+        output: Option<(&str, &str, bool)>,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let (scalar, array, positions) = output.unwrap_or(("MATCH", "match", true));
         let mut groups = vec![];
         let mut starts = vec![];
         let mut ends = vec![];
         let origin = i64::from(!self.options.contains("ksharrays"));
-        let bash = self.options.contains("bashrematch");
+        let bash = output.is_none() && self.options.contains("bashrematch");
         let multibyte = self.options.contains("multibyte");
         let offset = |i| {
             (if multibyte {
@@ -2701,14 +2722,17 @@ impl Shell<'_> {
             }) as i64
                 + origin
         };
-        for i in 0..captures.len() {
-            let (value, begin, end) = captures.pos(i).map_or((vec![], -1, -1), |(start, end)| {
+        for (i, span) in spans.iter().enumerate() {
+            let (value, begin, end) = span.map_or((vec![], -1, -1), |(start, end)| {
                 (text[start..end].to_vec(), offset(start), offset(end) - 1)
             });
             if bash {
                 groups.push(value);
             } else if i == 0 {
-                self.assign("MATCH", Data::Scalar(value), false, fds)?;
+                self.assign(scalar, Data::Scalar(value), false, fds)?;
+                if !positions {
+                    continue;
+                }
                 self.assign("MBEGIN", Data::Scalar(begin.to_string().into()), false, fds)?;
                 self.assign("MEND", Data::Scalar(end.to_string().into()), false, fds)?;
             } else {
@@ -2720,11 +2744,14 @@ impl Shell<'_> {
         if bash {
             self.assign("BASH_REMATCH", Data::Array(groups), false, fds)?;
         } else if !groups.is_empty() {
-            self.assign("match", Data::Array(groups), false, fds)?;
+            self.assign(array, Data::Array(groups), false, fds)?;
+            if !positions {
+                return Ok(());
+            }
             self.assign("mbegin", Data::Array(starts), false, fds)?;
             self.assign("mend", Data::Array(ends), false, fds)?;
         }
-        Ok(true)
+        Ok(())
     }
     // The file/eval frames are popped by their callers even on an error. Check
     // their combined depth before joining eval arguments or opening a file.

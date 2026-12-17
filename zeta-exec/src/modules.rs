@@ -17,6 +17,10 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     ("zsh/complist", ""),
     ("zsh/zpty", "b:zpty"),
+    (
+        "zsh/pcre",
+        "b:pcre_compile b:pcre_match b:pcre_study C:pcre-match",
+    ),
     ("zsh/regex", "C:regex-match"),
     (
         "zsh/computil",
@@ -77,6 +81,7 @@ fn dependency(name: &str) -> Option<&'static str> {
 #[derive(Clone)]
 pub(super) struct Modules {
     curses: Arc<curses::Screen>,
+    pub(super) pcre: Option<Arc<platform::pcre::Code>>,
     pub(super) loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
     autoload: Arc<BTreeMap<String, String>>,
     shadowed_autoloads: Arc<BTreeSet<String>>,
@@ -95,6 +100,7 @@ impl Default for Modules {
             }
         }
         Self {
+            pcre: None,
             loaded: Arc::new(BTreeMap::from([("zsh/main".into(), BTreeSet::new())])),
             autoload: Arc::new(auto),
             shadowed_autoloads: Arc::default(),
@@ -408,6 +414,7 @@ impl Shell<'_> {
 
     fn note_module_unloaded(&mut self, module: &str) {
         match module {
+            "zsh/pcre" => self.modules.pcre = None,
             "zsh/watch" => self.clear_watch_state(),
             "zsh/curses" => self.modules.curses = Arc::default(),
             "zsh/sched" => self.sched_events.clear(),

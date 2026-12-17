@@ -149,6 +149,97 @@ fn emulate_local_keeps_debug_traps_inside_the_call() {
 }
 
 #[test]
+fn pcre_builtins_preserve_pattern_and_report_offsets() {
+    expect(
+        r#"LC_ALL=C.UTF-8
+    zmodload zsh/pcre || exit 1
+    pcre_compile -aix ' a ( b ) ' && pcre_study
+    pcre_match xAb || print anchored
+    [[ foo -pcre-match '^f' ]]
+    pcre_match -n2 -b -v hit -a parts -- éAb
+    print $hit $parts $MBEGIN $MEND $mbegin $mend $ZPCRE_OP
+    pcre_match bad || print $hit
+    pcre_compile -ms '^a.(b)'
+    pcre_match $'x\na\nb' && print $match"#,
+        0,
+        "anchored\nAb b 2 3 3 3 2 4\nAb\nb\n",
+    );
+}
+
+#[test]
+fn pcre_conditions_select_engine_and_keep_empty_groups() {
+    expect(
+        r#"LC_ALL=C.UTF-8
+    setopt RE_MATCH_PCRE
+    [[ aa =~ (a|aa)(z)? ]] && print $MATCH $#match
+    [[ 'x→z' -pcre-match '(?<=x)(.)(?=z)' ]] && print $MATCH $match $MBEGIN $mend
+    [[ $'a\0b' =~ $'^(.\0)' ]] && print $#MATCH
+    unsetopt RE_MATCH_PCRE
+    [[ aa =~ '(a|aa)' ]] && print $MATCH
+    setopt bashrematch
+    [[ abc -pcre-match ^a(b)c$ ]] && print $BASH_REMATCH"#,
+        0,
+        "a 2\n→ → 2 2\n2\naa\nabc b\n",
+    );
+}
+
+#[test]
+fn pcre_byte_offset_iteration() {
+    expect(
+        r#"LC_ALL=C.UTF-8
+    pcre_compile '\d+'
+    s='é12 345'
+    pcre_match -b -- $s && print $MATCH $ZPCRE_OP
+    pcre_match -b -n $ZPCRE_OP[(w)2] -- $s && print $MATCH $ZPCRE_OP"#,
+        0,
+        "12 2 4\n345 5 8\n",
+    );
+}
+
+#[test]
+fn pcre_locale_and_word_subscripts() {
+    expect(
+        r#"setopt rematchpcre
+    unset LC_ALL LC_CTYPE
+    LANG=C
+    [[ é =~ '^..$' ]] && print bytes
+    LANG=en_US.UTF-8
+    [[ é =~ '^.$' ]] && print character
+    value='first  second third'
+    print $value[(w)2] $value[(w)-1]"#,
+        0,
+        "bytes\ncharacter\nsecond third\n",
+    );
+}
+
+#[test]
+fn pcre_named_and_dfa() {
+    expect(
+        r#"show_names() { typeset -p1 .pcre.match; }
+    [[ item34 -pcre-match '(?<id>\d+)' ]] && show_names
+    pcre_compile 'a(b(c)?)?'
+    pcre_match -d xabc && print $match"#,
+        0,
+        "typeset -g -A .pcre.match=(\n  [id]=34\n)\nabc ab a\n",
+    );
+}
+
+#[test]
+fn pcre_unload_and_failed_compile_discard_state() {
+    expect(
+        r#"zmodload zsh/pcre
+    pcre_compile foo
+    zmodload -u zsh/pcre && zmodload zsh/pcre
+    pcre_study 2>/dev/null || print unloaded
+    pcre_compile foo
+    pcre_compile '[' 2>/dev/null || print invalid
+    pcre_match foo 2>/dev/null || print cleared"#,
+        0,
+        "unloaded\ninvalid\ncleared\n",
+    );
+}
+
+#[test]
 fn regex_uses_the_longest_match_at_the_leftmost_start() {
     let (s, out, err) = eval(
         "bad='['; [[ x =~ $bad ]] || print missed; zmodload zsh/regex && [[ a -regex-match a ]] && print match",

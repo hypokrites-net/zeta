@@ -23,6 +23,7 @@ tempfile = { version = "3", default-features = false }
 libc = "0.2"
 unicode-width = "0.2"
 onig = { version = "6.5.3", default-features = false }
+pcre2-sys = "=0.2.10"
 
 [dev-dependencies]
 xtask = { path = "../xtask" }

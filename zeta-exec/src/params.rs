@@ -1583,6 +1583,12 @@ impl Shell<'_> {
         endpoint: bool,
         index_only: bool,
     ) -> Result<Option<Data>> {
+        if let Some(index) = sub.strip_prefix("(w)")
+            && let Data::Scalar(value) = &data
+        {
+            let words = self.split_fields(value);
+            return self.subscript(Data::Array(words), index, fds);
+        }
         let whole = sub;
         let (flags, sub) = if sub.starts_with('(') {
             let end = expansion::balanced(sub, '(', ')')?;
