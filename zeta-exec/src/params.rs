@@ -1342,6 +1342,22 @@ impl Shell<'_> {
             param.data = Data::default();
         }
         let index = match (&param.data, index) {
+            // Numeric setters evaluate the entire expression. The subscript
+            // still has to be evaluated and validated before the write.
+            (Data::Scalar(value), Some(sub)) if !matches!(param.number, Numeric::None) => {
+                if matches!(data, Data::Array(_)) {
+                    return Err(Fault::error(format!(
+                        "{name}: attempt to assign array value to non-array"
+                    )));
+                }
+                if append {
+                    return Err(Fault::error(
+                        "attempt to add to slice of a numeric variable",
+                    ));
+                }
+                self.resolve_indices(sub, value.len(), Some(name))?;
+                None
+            }
             (Data::Array(_), Some("@" | "*")) => {
                 data = Data::Array(data.fields());
                 None
@@ -1396,11 +1412,6 @@ impl Shell<'_> {
                             "{name}: attempt to assign array value to non-array"
                         )));
                     }
-                    if append && !matches!(param.number, Numeric::None) {
-                        return Err(Fault::error(
-                            "attempt to add to slice of a numeric variable",
-                        ));
-                    }
                     let mut values = if scalar {
                         characters(&current.clone().scalar())
                     } else if matches!(current, Data::Array(_)) {
@@ -1408,7 +1419,7 @@ impl Shell<'_> {
                     } else {
                         vec![]
                     };
-                    let (mut start, end) = self.indices(index, values.len())?;
+                    let (mut start, end) = self.resolve_indices(index, values.len(), Some(name))?;
                     if start < 0 && end < 0 && index.trim_start().starts_with('-') {
                         values.splice(0..0, data.fields());
                         *current = if scalar {
@@ -1455,7 +1466,11 @@ impl Shell<'_> {
                 }
             }
         } else {
-            if matches!(data, Data::Array(_)) && !matches!(param.number, Numeric::None) {
+            if matches!(data, Data::Array(_)) {
+                if matches!(param.data, Data::Scalar(_)) {
+                    param.case = None;
+                    param.justification = None;
+                }
                 param.number = Numeric::None;
                 param.numeric_value = None;
             }
@@ -1557,6 +1572,15 @@ impl Shell<'_> {
     }
 
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
+        self.resolve_indices(sub, len, None)
+    }
+
+    fn resolve_indices(
+        &mut self,
+        sub: &str,
+        len: usize,
+        assignment: Option<&str>,
+    ) -> Result<(i64, i64)> {
         let (first, last) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
         if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
             return Err(Fault::error("invalid subscript"));
@@ -1574,13 +1598,25 @@ impl Shell<'_> {
                 n - 1
             }
         };
-        let start = index(self.math(first)?.integer());
+        let start = self.math(first)?.integer();
         let end = if let Some(s) = last {
-            index(self.math(s)?.integer())
+            self.math(s)?.integer()
         } else {
             start
         };
-        Ok((start, end))
+        // Reject zero before append normalizes the end position. Negative
+        // subscripts may resolve to the same offset but allow insertion.
+        if let Some(name) = assignment
+            && start == 0
+            && end == 0
+            && !ksh
+            && !zero
+        {
+            return Err(Fault::error(format!(
+                "{name}: assignment to invalid subscript range"
+            )));
+        }
+        Ok((index(start), index(end)))
     }
     pub(super) fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
         // A subscript consumes escapes for paired delimiters and substitutions.

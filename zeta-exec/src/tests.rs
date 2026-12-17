@@ -2401,6 +2401,56 @@ fn array_append_converts_an_integer() {
 }
 
 #[test]
+fn a06_association_append_merges_pairs_and_concatenates_elements() {
+    expect(
+        "typeset -A h; h+=(north red east blue); h+=(east green west gold); h+=()
+         key=east; h[$key]+=ish; h[south]+=new; h[north]+=der
+         print ${(t)h} $h[north] $h[east] $h[west] $h[south]",
+        0,
+        "association redder greenish gold new\n",
+    );
+    expect(
+        "typeset -A h; h=(a one b two); h+=([b]+=! [c]=three); print $h[a] $h[b] $h[c]",
+        0,
+        "one two! three\n",
+    );
+}
+
+#[test]
+fn a06_append_rejects_invalid_operands() {
+    expect(
+        "setopt ksharrays; a=(one two); a[0]+=s; print ${a[0]} ${a[1]}",
+        0,
+        "ones two\n",
+    );
+    let pairs = "bad set of key/value pairs for associative array";
+    let slice = "h: attempt to set slice of associative array";
+    let invalid = "a: assignment to invalid subscript range";
+    for (code, diagnostic) in [
+        ("typeset -A h; h=(k v); h+=(other)", pairs),
+        ("typeset -A h; h+=(a b c)", pairs),
+        ("typeset -A h; h[k]+=(x y)", slice),
+        ("typeset -A h; h[(I)*o*]+=suffix", slice),
+        ("a=(red blue); a[missing]+=x", invalid),
+        ("a=abc; a[0]+=z", invalid),
+        ("a=(red blue); a[0]+=(x y)", invalid),
+        (
+            "a=abc; a[2]+=(x y)",
+            "a: attempt to assign array value to non-array",
+        ),
+    ] {
+        let (status, out, err) = eval(code);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{code}: {err}");
+        assert!(err.trim_end().ends_with(diagnostic), "{code}: {err}");
+    }
+    expect(
+        "a=(red blue); k=2; a[k]+=s; setopt kshzerosubscript; a[0]+=s; print $a",
+        0,
+        "reds blues\n",
+    );
+}
+
+#[test]
 fn scalar_append_discards_an_association() {
     expect(
         "typeset -A h; h=(one 1); h+=two; print ${(t)h} $h; h+=more; print $h",
@@ -2592,6 +2642,107 @@ fn local_options_associations_shadow_the_live_table_until_return() {
         0,
         "0\n",
     );
+}
+
+// Run the fork's self-contained assignment cases in a function, as in
+// ztst, so declarations have local scope. Only literal stdout records
+// are handled here. Error cases use the diagnostic assertions above.
+#[test]
+fn upstream_a06_and_d04_assignments() {
+    for (suite, titles) in [
+        (
+            "A06assign.ztst",
+            &[
+                "add to empty association",
+                "add to association",
+                "add empty array to association",
+                "append to association element",
+                "append to non-existent association element",
+            ][..],
+        ),
+        ("D04parameter.ztst", &["::= respects expansion flags"][..]),
+    ] {
+        let source = fs::read_to_string(xtask::test_dir().join(suite)).unwrap();
+        let lines: Vec<_> = source.lines().collect();
+        for title in titles {
+            let end = lines
+                .iter()
+                .position(|line| line.strip_prefix("0:") == Some(title))
+                .unwrap_or_else(|| panic!("missing {suite} case {title}"));
+            let start = lines[..end]
+                .iter()
+                .rposition(|line| !line.starts_with([' ', '\t']))
+                .map_or(0, |i| i + 1);
+            let code = lines[start..end].join("\n");
+            let expected: String = lines[end + 1..]
+                .iter()
+                .map_while(|line| line.strip_prefix('>'))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert!(!code.is_empty() && !expected.is_empty(), "{title}");
+            expect(&format!("() {{\n{code}\n}}"), 0, &expected);
+        }
+    }
+}
+
+#[test]
+fn d04_numeric_slice_assignment_updates_arithmetic_and_formatted_values() {
+    expect(
+        "integer n=1234; n[2,3]=72*6; print ${(t)n} $n $((n+1))
+         print ${n[2,3]::=300+56} $n; n+=4; print $n
+         float -F2 f=12.25; f[1]=7/2.0; print ${(t)f} $f
+         print ${f[2,4]::=25/4.0} $f; f+=1; print $f
+         typeset -E3 sci=1; print ${sci[1,4]::=42} $sci ${(t)sci}",
+        0,
+        "integer 432 433\n56 356\n360\nfloat 3.50\n.25 6.25\n7.25\n4.20 4.20e+01 float\n",
+    );
+}
+
+#[test]
+fn d04_array_slices_read_back_after_splicing_and_deduplication() {
+    expect(
+        "typeset -aU a=(a b c d e); a[2,3]=(x x y); print ${(t)a} $a
+         words=(m m n o); print ${(A)a[2,3]::=$words}; print $a
+         typeset -a b=(red blue green gold); print ${(A)b[2,3]::=teal}; print ${(t)b} $b",
+        0,
+        "array-unique a x y d e\nm n\na m n o d e\nteal gold\narray red teal gold\n",
+    );
+}
+
+#[test]
+fn d04_scalar_attributes_apply_before_slice_readback() {
+    expect(
+        "typeset -Z4 z; z=; print ${z[2,3]::=52} $z ${(t)z}
+         typeset -u word=paper; print ${word[2,3]::=in} $word ${(t)word}
+         print ${(A)word::=tiny} $word ${(t)word}
+         typeset -l lower=FOG; lower[1,2]=BI; print $lower ${(t)lower}
+         typeset -L4 left; typeset -R5 right; print ${(t)left} ${(t)right}",
+        0,
+        "05 0052 scalar-right_zeros\nIN PINER scalar-upper\ntiny tiny array\nbig scalar-lower\nscalar-left scalar-right_blanks\n",
+    );
+}
+
+#[test]
+fn d04_numeric_slices_reject_arrays_and_append() {
+    for decl in ["integer n=123", "float -F2 n=3.25"] {
+        for (op, diagnostic) in [
+            (
+                "n[2,3]=(a b)",
+                "n: attempt to assign array value to non-array",
+            ),
+            (
+                "print ${(A)n[1,2]::=x}",
+                "n: attempt to assign array value to non-array",
+            ),
+            ("n[0]=5", "n: assignment to invalid subscript range"),
+            ("n[2]+=5", "attempt to add to slice of a numeric variable"),
+        ] {
+            let code = format!("{decl}; {op}");
+            let (status, out, err) = eval(&code);
+            assert_eq!((status.last, out.as_str()), (1, ""), "{code}: {err}");
+            assert!(err.trim_end().ends_with(diagnostic), "{code}: {err}");
+        }
+    }
 }
 
 #[test]
