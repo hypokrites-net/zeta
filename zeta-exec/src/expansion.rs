@@ -609,7 +609,13 @@ impl Field {
             Ok(())
         }
     }
-    fn expand(self, sh: &mut Shell<'_>, out: &mut Vec<Field>, used: &mut usize) -> Result<()> {
+    fn expand(
+        self,
+        sh: &mut Shell<'_>,
+        out: &mut Vec<Field>,
+        used: &mut usize,
+        fds: &Descriptors,
+    ) -> Result<()> {
         if self.syntax.is_empty() {
             if self.keep || !self.bytes.is_empty() {
                 out.push(self);
@@ -681,18 +687,35 @@ impl Field {
                         }
                     }
                 } else if bytes.starts_with(b"~") && field.syntax.first() == Some(&0) {
-                    let end = bytes.iter().position(|&b| b == b'/').unwrap_or(bytes.len());
+                    // Dynamic names may include slashes.
+                    let dynamic = bytes
+                        .strip_prefix(b"~[")
+                        .and_then(|tail| tail.iter().position(|&b| b == b']').map(|i| i + 3))
+                        .filter(|&end| end == bytes.len() || bytes[end] == b'/');
+                    let end = dynamic.unwrap_or_else(|| {
+                        bytes.iter().position(|&b| b == b'/').unwrap_or(bytes.len())
+                    });
                     let name = &bytes[1..end];
                     let home = match name {
                         b"" => sh.get("HOME"),
                         b"+" => sh.get("PWD"),
                         b"-" => sh.get("OLDPWD"),
+                        _ if dynamic.is_some() => sh
+                            .directory_hook(b"n", &name[1..name.len() - 1], fds)
+                            .and_then(|reply| reply.into_iter().next())
+                            .map(Data::Scalar),
                         _ => sh.named_directory(name).map(Data::Scalar),
                     };
                     let Some(home) = home else {
                         if !sh.options.contains("nomatch") {
                             out.push(field);
                             continue;
+                        }
+                        if dynamic.is_some() {
+                            return Err(Fault::error(format!(
+                                "no directory expansion: ~{}",
+                                String::from_utf8_lossy(name)
+                            )));
                         }
                         return Err(Fault::error(format!(
                             "no such user or named directory: {}",
@@ -1101,7 +1124,7 @@ impl Shell<'_> {
         let mut out = vec![];
         let mut used = Field::total_size(&fields);
         for field in fields {
-            field.expand(self, &mut out, &mut used)?;
+            field.expand(self, &mut out, &mut used, fds)?;
         }
         Ok(out)
     }
@@ -2772,7 +2795,7 @@ impl Shell<'_> {
                 *field = if flags.matches('%').count() > 1 {
                     self.expand_prompt(text.into_owned(), fds)
                 } else {
-                    self.expand_prompt_percent(&text)
+                    self.expand_prompt_percent(&text, fds)
                 }
                 .into_bytes();
             }

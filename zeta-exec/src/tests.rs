@@ -1974,6 +1974,88 @@ fn exporting_a_tie_exports_only_the_scalar() {
 }
 
 #[test]
+fn d01_dynamic_names_expand_both_ways_and_decline_unknown_names() {
+    let (status, out, err) = eval(
+        r#"
+        hash -d start=$PWD
+        zsh_directory_name() {
+            emulate -L zsh
+            setopt extendedglob
+            local -a match mbegin mend
+            if [[ $1 = n && $2 = proj ]]; then
+                reply=(/work/tree)
+            elif [[ $1 = n && $2 = team/lib ]]; then
+                reply=(/other)
+            elif [[ $1 = d && $2 = (#b)(*)/sub ]]; then
+                reply=(proj ${#match[1]})
+            else
+                return 1
+            fi
+        }
+        print ~[proj]/src ~[team/lib]/test
+        cd sub
+        print -P '%~ %c %2~'
+        cd ..
+        print -P %~
+        setopt nonomatch
+        print ~[missing]/src
+        unsetopt nonomatch
+        print ~[missing]/src
+    "#,
+    );
+    assert_eq!(
+        out,
+        "/work/tree/src /other/test\n~[proj]/sub sub ~[proj]/sub\n~start\n~[missing]/src\n"
+    );
+    assert_eq!(status.last, 1);
+    assert!(
+        err.ends_with("no directory expansion: ~[missing]\n"),
+        "{err}"
+    );
+}
+
+#[test]
+fn d01_prompt_measures_the_rendered_name_in_cells() {
+    expect(
+        r#"
+        setopt multibyte
+        zsh_directory_name() { reply=("$label" ${#2}) }
+        label=界
+        print -P '%~%(5l.y.n)%(7l.y.n)'
+        print -P '%4>!>%~'
+        label=é
+        print -P '%~%(5l.y.n)'
+        label=ab
+        print -P '%~%(5l.y.n)'
+    "#,
+        0,
+        "~[界]yn\n~[!\n~[é]n\n~[ab]y\n",
+    );
+}
+
+#[test]
+fn d01_nested_prompt_uses_static_fallback_and_only_runs_selected_hooks() {
+    expect(
+        r#"
+        hash -d base=$PWD
+        zsh_directory_name() { return 1 }
+        zsh_directory_name_functions=(lookup)
+        lookup() {
+            nested=${(%):-%~}
+            (( ++calls ))
+            reply=("$nested" ${#2})
+        }
+        false
+        print -P '%%~ %(?.%~.no) %~ %?'
+        print $calls
+        print ${(%):-%~}
+    "#,
+        0,
+        "%~ no ~[~base] 1\n1\n~[~base]\n",
+    );
+}
+
+#[test]
 fn prompt_print_uses_command_location_status_and_named_directory() {
     expect(
         "SHLVL=1; hash -d here=$PWD\nfalse\nprint -P '%~ %1L %? %N:%i %% %)'",
@@ -7410,4 +7492,35 @@ fn nested_exit_traps_keep_status_and_restore_the_outer_handler() {
             "{script}: {err}"
         );
     }
+}
+
+#[test]
+fn d01_trace_records_hook_comparisons_and_array_assignment() {
+    let (status, out, err) = eval(
+        r#"zsh_directory_name() {
+    [[ $1 = d ]] || return 1
+    [[ $2 = */sub ]] || return 1
+    reply=(leaf ${#2})
+}
+cd sub
+PS4='%N:%i> '
+setopt xtrace
+print -P %~"#,
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "~[leaf]\n");
+    assert!(err.contains("zsh_directory_name:1> [[ d = d ]]\n"), "{err}");
+    assert!(
+        err.contains("zsh_directory_name:2> [[ ") && err.contains("/sub = */sub ]]\n"),
+        "{err}"
+    );
+    assert!(err.contains("zsh_directory_name:3> reply=( leaf "), "{err}");
+}
+
+#[test]
+fn assignment_trace_shows_the_rhs_without_unrelated_elements() {
+    let (status, _, err) =
+        eval("a=(old untouched)\nPS4='> '; setopt xtrace\na[1]=new\na+=(extra)\na=([2]=two)");
+    assert_eq!(status.last, 0);
+    assert_eq!(err, "> a[1]=new\n> a+=( extra )\n> a=( [2]=two )\n");
 }

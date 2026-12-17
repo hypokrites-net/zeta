@@ -138,6 +138,7 @@ fn path_controls_are_printable_inside_styled_prompts() {
 #[derive(Default)]
 pub(super) struct Prompt<'a> {
     pub cwd: &'a str,
+    pub dynamic: Option<&'a dyn Fn() -> Option<String>>,
     pub named: Option<(&'a [u8], usize)>,
     pub script: &'a str,
     pub source: &'a str,
@@ -163,7 +164,10 @@ pub(super) struct Prompt<'a> {
     pub columns: usize,
 }
 impl Prompt<'_> {
-    fn directory(&self) -> String {
+    fn directory(&self, active: bool) -> String {
+        if active && let Some(path) = self.dynamic.and_then(|lookup| lookup()) {
+            return path;
+        }
         if let Some((name, len)) = self.named
             && (len >= self.home.len() || !std::path::Path::new(self.cwd).starts_with(self.home))
         {
@@ -181,14 +185,25 @@ impl Prompt<'_> {
         self.cwd.into()
     }
     pub fn expand(&self, fmt: &str) -> String {
-        self.part(&mut fmt.chars().peekable(), None, 0)
+        self.part(&mut fmt.chars().peekable(), None, 0, true)
     }
-    fn part(&self, it: &mut Peekable<Chars<'_>>, stop: Option<char>, depth: usize) -> String {
+    fn part(
+        &self,
+        it: &mut Peekable<Chars<'_>>,
+        stop: Option<char>,
+        depth: usize,
+        active: bool,
+    ) -> String {
         let mut s = String::new();
+        // Start unknown so even an initial disable reaches the terminal.
+        let mut attributes = [None; 3];
         let mut truncation: Option<Truncation> = None;
         while let Some(c) = it.next() {
             if Some(c) == stop {
                 break;
+            }
+            if c == '\x1b' {
+                attributes.fill(None);
             }
             if c != '%' {
                 s.push(c);
@@ -261,7 +276,7 @@ impl Prompt<'_> {
                     } else if kind == 'x' {
                         self.source.into()
                     } else if matches!(kind, '~' | '.' | 'c') {
-                        self.directory()
+                        self.directory(active)
                     } else {
                         self.cwd.into()
                     };
@@ -333,16 +348,22 @@ impl Prompt<'_> {
                 Some('?') => {
                     let _ = write!(s, "{}", self.status);
                 }
-                Some('B') => s.push_str("\x1b[1m"),
-                Some('b') => s.push_str("\x1b[22m"),
+                Some(kind @ ('B' | 'b' | 'S' | 's' | 'U' | 'u')) => {
+                    let (index, on, off) = match kind {
+                        'B' | 'b' => (0, 1, 22),
+                        'S' | 's' => (1, 7, 27),
+                        _ => (2, 4, 24),
+                    };
+                    let enabled = kind.is_ascii_uppercase();
+                    if attributes[index].replace(enabled) != Some(enabled) {
+                        let _ = write!(s, "\x1b[{}m", if enabled { on } else { off });
+                    }
+                }
                 Some('f') => s.push_str("\x1b[39m"),
                 Some('E') => s.push_str("\x1b[K"),
-                Some('S') => s.push_str("\x1b[7m"),
-                Some('s') => s.push_str("\x1b[27m"),
-                Some('U') => s.push_str("\x1b[4m"),
-                Some('u') => s.push_str("\x1b[24m"),
                 Some('k') => s.push_str("\x1b[49m"),
                 Some('H') => {
+                    attributes.fill(None);
                     if it.next_if_eq(&'{').is_some() {
                         let group = prompt_delimiter(it, '}');
                         if let Some(style) = self
@@ -485,14 +506,15 @@ impl Prompt<'_> {
                             let path = if matches!(test, '/' | 'C') {
                                 self.cwd.into()
                             } else {
-                                self.directory()
+                                self.directory(active)
                             };
                             path.split(['/', '\\']).filter(|s| !s.is_empty()).count() >= n
                         }
                         _ => false,
                     };
-                    let yes = self.part(it, delim, depth + 1);
-                    let no = self.part(it, Some(')'), depth + 1);
+                    let yes = self.part(it, delim, depth + 1, active && pass);
+                    let no = self.part(it, Some(')'), depth + 1, active && !pass);
+                    attributes.fill(None);
                     s.push_str(if pass { &yes } else { &no });
                 }
                 Some('{' | '}' | 'G' | 'r' | 'R') => {}
@@ -1156,4 +1178,12 @@ fn repainting_one_suggested_letter_leaves_the_styled_tail_in_place() {
         Some((tail.len(), 2, String::new()))
     );
     assert_eq!(styled_suffix("\x1b[4m", &old, &new).unwrap().1, 1);
+}
+
+#[test]
+fn prompt_attributes_track_independent_changes_per_expansion() {
+    let p = Prompt::default();
+    assert_eq!(p.expand("%s%u%s"), "\x1b[27m\x1b[24m");
+    assert_eq!(p.expand("%U%Ux%u%u%U"), "\x1b[4mx\x1b[24m\x1b[4m");
+    assert_eq!(p.expand("%B%H%B"), "\x1b[1m\x1b[0m\x1b[1m");
 }
