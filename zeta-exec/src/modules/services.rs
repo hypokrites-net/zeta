@@ -342,6 +342,7 @@ impl Shell<'_> {
     pub(crate) fn module_parameter(&self, name: &str) -> Option<Data> {
         key_span!(ModuleParameter);
         Some(match name {
+            n if n.starts_with("ZFTP_") => return self.modules.ftp.parameter(n),
             "EPOCHSECONDS" => scalar(now().as_secs()),
             "EPOCHREALTIME" => {
                 let t = now();
@@ -785,6 +786,8 @@ impl Shell<'_> {
     ) -> Result<i32> {
         match name {
             "zpty" => self.zpty(args, fds),
+            "ztcp" | "zsocket" => self.socket_builtin(name, args, fds),
+            "zftp" => self.zftp(args, fds),
             "zcurses" => self.zcurses(args, fds),
             "compdescribe" | "compgroups" | "comptags" | "comptry" | "compvalues"
             | "comparguments" | "compfiles" | "compquote" => self.computil(name, args, fds),
@@ -979,7 +982,11 @@ impl Shell<'_> {
                     return Err(Fault::error("read size too large"));
                 }
                 if let Some(t) = timeout
-                    && !platform::ready(platform::file(fds, input)?, t)?
+                    && !if self.modules.sockets.contains_key(&input) {
+                        platform::socket::ready(platform::file(fds, input)?, t)?
+                    } else {
+                        platform::ready(platform::file(fds, input)?, t)?
+                    }
                 {
                     return Ok(4);
                 }

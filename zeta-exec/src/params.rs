@@ -983,6 +983,19 @@ impl Shell<'_> {
                     ..Default::default()
                 };
             }
+            n if n.starts_with("ZFTP_")
+                && !matches!(n, "ZFTP_TMOUT" | "ZFTP_VERBOSE" | "ZFTP_PREFS")
+                && self.modules.available('p', n)
+                && !self.variables.contains_key(n) =>
+            {
+                let data = self.module_parameter(n);
+                return Parameter {
+                    readonly: true,
+                    unset: data.is_none(),
+                    data: data.unwrap_or_else(|| Data::Scalar(Vec::new())),
+                    ..Default::default()
+                };
+            }
             "ZSH_SUBSHELL" => Some(Data::Scalar(self.subshell_level.to_string().into_bytes())),
             "ZSH_EVAL_CONTEXT" => Some(Data::Scalar(self.eval_context.join(":").into_bytes())),
             "zsh_eval_context" => Some(Data::Array(
