@@ -885,13 +885,22 @@ pub(super) fn dollar_quote(s: &[u8], display_control_nul: bool) -> Vec<u8> {
     for chunk in s.utf8_chunks() {
         let valid = chunk.valid().as_bytes();
         for (i, &b) in valid.iter().enumerate() {
+            // q+ uses the quotable control form: BEL is `\C-G`, not `\a`.
+            if display_control_nul && b < 32 && b != b'\n' && b != b'\t' {
+                out.extend(br"\C-");
+                out.push(b + 64);
+                continue;
+            }
+            if display_control_nul && b == 127 {
+                out.extend(br"\C-?");
+                continue;
+            }
             match b {
                 7 => out.extend(br"\a"),
                 8 => out.extend(br"\b"),
                 12 => out.extend(br"\f"),
                 11 => out.extend(br"\v"),
                 27 => out.extend(br"\e"),
-                0 if display_control_nul => out.extend(br"\C-@"),
                 b'\n' => out.extend(b"\\n"),
                 b'\t' => out.extend(b"\\t"),
                 b'\r' => out.extend(b"\\r"),
@@ -1258,8 +1267,13 @@ impl Shell<'_> {
                                 && self.name_len(&tail[1..]) > 0,
                         );
                     let mut n = prefix + self.name_len(&tail[prefix..]);
-                    if !self.options.contains("ksharrays") && tail[n..].starts_with('[') {
-                        n += balanced(&tail[n..], '[', ']')?;
+                    if !self.options.contains("ksharrays") {
+                        if tail[n..].starts_with('[') {
+                            n += balanced(&tail[n..], '[', ']')?;
+                        }
+                        // Unbraced $name:t is a history modifier. KSHARRAYS keeps
+                        // the colon for ${name:offset}, which is in-brace only.
+                        n += unbraced_modifiers(&tail[n..]);
                     }
                     (&tail[..n], n)
                 };
@@ -2814,19 +2828,7 @@ impl Shell<'_> {
         }
         if flags.contains(['o', 'O']) {
             if flags.contains('n') {
-                fields.sort_by(|a, b| {
-                    match (
-                        std::str::from_utf8(a)
-                            .ok()
-                            .and_then(|v| v.parse::<i64>().ok()),
-                        std::str::from_utf8(b)
-                            .ok()
-                            .and_then(|v| v.parse::<i64>().ok()),
-                    ) {
-                        (Some(x), Some(y)) => x.cmp(&y),
-                        _ => a.cmp(b),
-                    }
-                });
+                fields.sort_by(|a, b| super::glob::numeric_cmp(a, b));
             } else if flags.contains('i') {
                 fields.sort_by_cached_key(|s| s.to_ascii_lowercase());
             } else if !flags.contains('a') {
@@ -2850,6 +2852,24 @@ impl Shell<'_> {
         })
     }
 }
+fn unbraced_modifiers(tail: &str) -> usize {
+    let mut n = 0;
+    let bytes = tail.as_bytes();
+    while bytes.get(n) == Some(&b':') {
+        let Some(c) = tail[n + 1..].chars().next() else {
+            break;
+        };
+        if !matches!(
+            c,
+            'a' | 'A' | 'e' | 'h' | 'l' | 'P' | 'q' | 'Q' | 'r' | 't' | 'u' | '&'
+        ) {
+            break;
+        }
+        n += 1 + c.len_utf8();
+    }
+    n
+}
+
 fn word_count(value: &[u8], separator: Option<&[u8]>, ifs: &[u8], count_empty: bool) -> usize {
     if let Some(sep) = separator {
         if sep.is_empty() {
