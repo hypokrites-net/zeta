@@ -646,10 +646,19 @@ fn mode_descriptor(mode: u32, directory: bool, owner: &str, group: &str) -> io::
     let mut sddl = format!(
         "O:{owner}D:P(A;{flags};0x{owner_rights:x};;;{owner})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)"
     );
-    for (sid, mask) in [(group, rights(mode >> 3)), ("WD", rights(mode))] {
+    // When the token's primary group is the owner (common for Microsoft
+    // accounts) the group SID is the owner SID. A second ACE for it would be
+    // unioned by Windows, so chmod 070 would hand the owner rwx. Skip it then;
+    // the owner keeps the owner bits alone.
+    if group != owner {
+        let mask = rights(mode >> 3);
         if mask != 0 {
-            sddl.push_str(&format!("(A;{flags};0x{mask:x};;;{sid})"));
+            sddl.push_str(&format!("(A;{flags};0x{mask:x};;;{group})"));
         }
+    }
+    let mask = rights(mode);
+    if mask != 0 {
+        sddl.push_str(&format!("(A;{flags};0x{mask:x};;;WD)"));
     }
     Descriptor::from_sddl(&sddl)
 }
@@ -722,6 +731,7 @@ mod mode_tests {
             .open(path)
             .unwrap();
         let mut entries = Vec::new();
+        let group_is_owner;
         // SAFETY: the descriptor owns the ACL and SIDs until drop. Only
         // copy masks and SID comparisons out of the descriptor.
         unsafe {
@@ -754,6 +764,7 @@ mod mode_tests {
             );
             assert_ne!(control & SE_DACL_PROTECTED, 0);
             assert!(!acl.is_null());
+            group_is_owner = !owner.is_null() && !group.is_null() && EqualSid(owner, group) != 0;
             for i in 0..(*acl).AceCount {
                 let mut raw = ptr::null_mut();
                 assert_ne!(GetAce(acl, i.into(), &mut raw), 0);
@@ -788,7 +799,9 @@ mod mode_tests {
             }
         }
         let mut expected = vec![("system", 7), ("admins", 7), ("owner", mode >> 6)];
-        if mode & 0o070 != 0 {
+        // A group ACE only exists when the group SID differs from the owner
+        // SID; otherwise the owner carries the owner bits alone.
+        if mode & 0o070 != 0 && !group_is_owner {
             expected.push(("group", mode >> 3 & 7));
         }
         if mode & 7 != 0 {
@@ -841,5 +854,50 @@ mod mode_tests {
         }
         assert_windows_mode(&dir.path().join("locked"), 0);
         assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok\nmore\n");
+    }
+
+    #[test]
+    fn mode_descriptor_omits_group_ace_when_group_is_owner() {
+        let sid = current_sid_string().unwrap();
+        let sd = mode_descriptor(0o070, false, sid, sid).unwrap();
+        let owner = {
+            let name = wide(OsStr::new(sid)).unwrap();
+            let mut raw = ptr::null_mut();
+            // SAFETY: the wide string is NUL-terminated and raw receives a SID
+            // owned by the returned Descriptor.
+            assert_ne!(
+                unsafe { ConvertStringSidToSidW(name.as_ptr(), &mut raw) },
+                0
+            );
+            Descriptor(raw)
+        };
+        // SAFETY: the descriptor stays live; only masks and SID comparisons
+        // are read out of it.
+        unsafe {
+            let (mut present, mut acl, mut defaulted) = (0, ptr::null_mut(), 0);
+            assert_ne!(
+                GetSecurityDescriptorDacl(sd.0, &mut present, &mut acl, &mut defaulted),
+                0
+            );
+            assert_ne!(present, 0);
+            assert!(!acl.is_null());
+            let mut owner_aces = 0;
+            for i in 0..(*acl).AceCount {
+                let mut raw = ptr::null_mut();
+                assert_ne!(GetAce(acl, i.into(), &mut raw), 0);
+                let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+                let ace_sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
+                if EqualSid(ace_sid, owner.0) == 0 {
+                    continue;
+                }
+                owner_aces += 1;
+                assert_eq!(
+                    ace.Mask & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_EXECUTE),
+                    0,
+                    "the owner SID must not carry the group bits"
+                );
+            }
+            assert_eq!(owner_aces, 1, "exactly one ACE for the owner SID");
+        }
     }
 }
