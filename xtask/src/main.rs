@@ -1,5 +1,6 @@
 mod execution;
 mod keybench;
+mod operator_bench;
 mod plugins;
 mod runner;
 mod terminal;
@@ -52,6 +53,7 @@ fn probe(flags: &str) -> io::Result<bool> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Oracle {
+    Bench,
     Keybench,
     Plugins,
     Upstream,
@@ -76,6 +78,7 @@ impl Oracle {
                     names: terminal::names(names)?,
                 })
             }
+            [cmd] if cmd == "bench" => Ok(Self::Bench),
             [cmd] if cmd == "keybench" => Ok(Self::Keybench),
             [cmd] if cmd == "plugins" => Ok(Self::Plugins),
             [cmd] if cmd == "exec-corpus" => Ok(Self::ExecCorpus),
@@ -90,7 +93,7 @@ impl Oracle {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {keybench | plugins | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
+                "usage: cargo run -p xtask -- {bench | keybench | plugins | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
             )),
         }
     }
@@ -122,6 +125,7 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
         Oracle::Exec(custom) => return execution::run(true, custom.clone()),
         Oracle::ExecCorpus => return execution::run(false, None),
         Oracle::Plugins => return plugins::run(),
+        Oracle::Bench => return operator_bench::run(),
         Oracle::Keybench => return keybench::run(),
         Oracle::Upstream => corpus()?,
         Oracle::Cases(path) => case_chunks(&path.to_string_lossy(), &fs::read(path)?),
