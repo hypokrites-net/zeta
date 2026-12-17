@@ -1346,6 +1346,57 @@ fn arithmetic_reports_trailing_parentheses_after_expanding_a_parameter() {
 }
 
 #[test]
+fn d06_pattern_indices_and_search_occurrences_agree() {
+    expect(
+        r#"s=水a水b水c水
+        print ${s[(in:2:)水]} ${s[(In:2:)水]} ${s[(rn:2:)水,(Rn:2:)水]}
+        print ${(SI:2:MBEN)s#水?} ${(SI:2:MBEN)s%水?}
+        print ${(SI:2:BEN)s##水*} ${(SI:2:BEN)s%%水*}
+        a=(水 x 水 y z 水 水)
+        print ${a[(n:2:i)水]} ${a[(n:2:I)水]}
+        a=()
+        print ${a[(i)水]} ${a[(I)水]}"#,
+        0,
+        "3 5 水b水\n水b 3 5 2 水b 3 5 2\n3 8 5 5 8 3\n3 6\n1 0\n",
+    );
+}
+
+#[test]
+fn d07_pattern_endpoints_and_remainders_count_unicode_scalars() {
+    expect(
+        r#"s=é猫🙂猫ß
+        print ${(MRBEN)s#*猫}
+        print ${(MRBEN)s##*猫}
+        print ${(MRBEN)s%猫*}
+        print ${(MRBEN)s%%猫*}
+        print ${(SMBEN)s#猫?} ${(SMBEN)s%猫?}
+        print ${(SI:3:BEN)s%猫} ${(SI:3:BEN)s#猫}
+        s=$'a\u0301猫🙂'
+        print ${(SBEN)s#猫?}"#,
+        0,
+        "é猫 🙂猫ß 1 3 2\né猫🙂猫 ß 1 5 4\n猫ß é猫🙂 4 6 2\n猫🙂猫ß é 2 6 4\n猫🙂 2 4 2 猫ß 4 6 2\n1 1 0 1 1 0\n3 5 2\n",
+    );
+}
+
+#[test]
+fn d07_replacement_occurrences_anchors_and_empty_input() {
+    expect(
+        r#"s=🙂🙂🙂🙂🙂
+        print ${(I:2:)s/🙂🙂/X} ${(I:2:)s//🙂🙂/X}
+        s=é猫🙂猫ß
+        print ${s/#*猫/X} ${(S)s/#*猫/X} ${s/%猫*/Y} ${(S)s/%猫*/Y}
+        print ${s/#%é*ß/Z} ${s/#%é*猫/Z}
+        print ${(S)s//*/+} ${(SI:2:)s//*/+}
+        s=''
+        print "[${s#*}][${s##?}][${s%?}][${s%%*}][${(SM)s%*}]"
+        print ${(BEN)s#*} ${(SBEN)s%%*} ${(SI:2:BEN)s#?}
+        print "[${s/*/a}][${s//*/b}][${s/#%*/c}][${s/?/d}][${(I:2:)s/*/e}]""#,
+        0,
+        "🙂X🙂🙂 🙂🙂X🙂\nXß X🙂猫ß éY é猫🙂Y\nZ é猫🙂猫ß\n+é+猫+🙂+猫+ß é+猫+🙂+猫+ß\n[][][][][]\n1 1 0 1 1 0 1 1 0\n[a][b][c][][]\n",
+    );
+}
+
+#[test]
 fn indexed_pattern_flags_select_overlapping_or_global_matches() {
     expect(
         "s=aaaa; print ${(SI:1+1:BEN)s#aa}; print ${(I:2:)s/aa/X}; print ${(I:2:)s//aa/X}; print ${(SI:8:N)s#aa}",
@@ -2644,7 +2695,43 @@ fn local_options_associations_shadow_the_live_table_until_return() {
     );
 }
 
-// Run the fork's self-contained assignment cases in a function, as in
+#[test]
+fn upstream_d06_and_d07_pattern_searches() {
+    let source = fs::read_to_string(xtask::test_dir().join("D06subscript.ztst")).unwrap();
+    let prep = source
+        .split_once("%prep")
+        .unwrap()
+        .1
+        .split_once("%test")
+        .unwrap()
+        .0;
+    check_literal_cases(
+        &source,
+        &prep.replace("\r\n", "\n"),
+        &[
+            "Scalar pattern subscripts without wildcards",
+            "Scalar pattern subscripts with wildcards",
+            "Scalar pattern subscripts that do not match",
+            "Array pattern subscripts",
+        ],
+    );
+    let source = fs::read_to_string(xtask::test_dir().join("D07multibyte.ztst")).unwrap();
+    check_literal_cases(
+        &source,
+        "setopt multibyte extendedglob; a=ténébreux",
+        &[
+            "Reverse indexing with multibyte characters",
+            "Subscript searching with multibyte characters",
+            "Subscript searching with initial offset",
+            "Subscript searching with count",
+            "Backward subscript searching with multibyte characters",
+            "Parameter #, ##, %, %% with multibyte characters",
+            "Flags B, E, N and S in ${...#...} and ${...%...}",
+        ],
+    );
+}
+
+// Run the fork's cases in a function, as in
 // ztst, so declarations have local scope. Only literal stdout records
 // are handled here. Error cases use the diagnostic assertions above.
 #[test]
@@ -2663,25 +2750,29 @@ fn upstream_a06_and_d04_assignments() {
         ("D04parameter.ztst", &["::= respects expansion flags"][..]),
     ] {
         let source = fs::read_to_string(xtask::test_dir().join(suite)).unwrap();
-        let lines: Vec<_> = source.lines().collect();
-        for title in titles {
-            let end = lines
-                .iter()
-                .position(|line| line.strip_prefix("0:") == Some(title))
-                .unwrap_or_else(|| panic!("missing {suite} case {title}"));
-            let start = lines[..end]
-                .iter()
-                .rposition(|line| !line.starts_with([' ', '\t']))
-                .map_or(0, |i| i + 1);
-            let code = lines[start..end].join("\n");
-            let expected: String = lines[end + 1..]
-                .iter()
-                .map_while(|line| line.strip_prefix('>'))
-                .map(|line| format!("{line}\n"))
-                .collect();
-            assert!(!code.is_empty() && !expected.is_empty(), "{title}");
-            expect(&format!("() {{\n{code}\n}}"), 0, &expected);
-        }
+        check_literal_cases(&source, "", titles);
+    }
+}
+
+fn check_literal_cases(source: &str, prep: &str, titles: &[&str]) {
+    let lines: Vec<_> = source.lines().collect();
+    for title in titles {
+        let end = lines
+            .iter()
+            .position(|line| line.strip_prefix("0:") == Some(title))
+            .unwrap_or_else(|| panic!("missing case {title}"));
+        let start = lines[..end]
+            .iter()
+            .rposition(|line| !line.starts_with([' ', '\t']))
+            .map_or(0, |i| i + 1);
+        let code = lines[start..end].join("\n");
+        let expected: String = lines[end + 1..]
+            .iter()
+            .map_while(|line| line.strip_prefix('>'))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(!code.is_empty() && !expected.is_empty(), "{title}");
+        expect(&format!("{prep}\n() {{\n{code}\n}}"), 0, &expected);
     }
 }
 
