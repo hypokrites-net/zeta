@@ -1182,7 +1182,9 @@ impl Shell<'_> {
             result?;
             let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
             let colors = self.setting("ZLS_COLORS", "");
-            self.with_prompt(false, columns, |prompt| matches.finish(&colors, prompt))
+            self.with_prompt(false, columns, fds, |prompt| {
+                matches.finish(&colors, prompt)
+            })
         } else {
             let Some(mut matches) = self.legacy_matches(&ctx, true, true, fds)?.1 else {
                 self.editor.as_mut().unwrap().message = "Too many matches to complete".into();

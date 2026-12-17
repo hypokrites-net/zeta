@@ -21,6 +21,50 @@ static EMPTY: Script<'static> = Script {
 };
 
 impl Shell<'_> {
+    /// Use the first successful array reply. Skip active hooks because
+    /// their own prompt expansions (including PS4) can re-enter here.
+    pub(super) fn directory_hook(
+        &mut self,
+        mode: &[u8],
+        value: &[u8],
+        fds: &Descriptors,
+    ) -> Option<Vec<Vec<u8>>> {
+        let extra = match self.get("zsh_directory_name_functions") {
+            Some(Data::Array(names)) => names,
+            _ => Vec::new(),
+        };
+        for hook in
+            std::iter::once(b"zsh_directory_name".as_slice()).chain(extra.iter().map(Vec::as_slice))
+        {
+            if !self.functions.contains_key(hook)
+                || self.callstack.iter().any(|frame| frame.name == hook)
+            {
+                continue;
+            }
+            let status = self.last;
+            let pipeline = self.pipeline.clone();
+            let result = self.call_function(hook, &[mode.to_vec(), value.to_vec()], fds);
+            if self.jump.is_some() {
+                return None;
+            }
+            self.last = status;
+            self.pipeline = pipeline;
+            match result {
+                Ok(0) => {
+                    if let Some(Data::Array(reply)) = self.get("reply") {
+                        return Some(reply);
+                    }
+                }
+                Err(error) => {
+                    self.report(error, fds, None);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub(super) fn run_hook(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) {
         // sched and watch run from this hook, ahead of the user's precmd functions.
         if name == "precmd" {

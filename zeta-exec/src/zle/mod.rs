@@ -41,7 +41,10 @@ fn prompt_abbreviates_a_non_utf8_directory_on_byte_boundaries() {
         .shell
         .named_dirs
         .insert(b"base".to_vec(), b"/a\xff".to_vec());
-    assert_eq!(session.shell.expand_prompt_percent("%~"), "~base/sub");
+    assert_eq!(
+        session.shell.expand_prompt_percent("%~", &session.fds),
+        "~base/sub"
+    );
 }
 
 type Paint<'a> = dyn Fn(&Redisplay) -> io::Result<()> + Sync + 'a;
@@ -199,7 +202,7 @@ impl Shell<'_> {
         if !self.options.contains("promptpercent") {
             return (left, right);
         }
-        self.with_prompt(continuation, columns, |prompt| {
+        self.with_prompt(continuation, columns, fds, |prompt| {
             (prompt.expand(&left), prompt.expand(&right))
         })
     }
@@ -229,16 +232,17 @@ impl Shell<'_> {
         if !self.options.contains("promptpercent") {
             return text;
         }
-        self.expand_prompt_percent(&text)
+        self.expand_prompt_percent(&text, fds)
     }
-    pub(super) fn expand_prompt_percent(&mut self, text: &str) -> String {
+    pub(super) fn expand_prompt_percent(&mut self, text: &str, fds: &Descriptors) -> String {
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-        self.with_prompt(false, columns, |prompt| prompt.expand(text))
+        self.with_prompt(false, columns, fds, |prompt| prompt.expand(text))
     }
     fn with_prompt<T>(
         &mut self,
         continuation: bool,
         columns: usize,
+        fds: &Descriptors,
         run: impl FnOnce(&Prompt<'_>) -> T,
     ) -> T {
         let home = self.setting("HOME", "");
@@ -267,27 +271,38 @@ impl Shell<'_> {
                             .is_some_and(|s| s.starts_with(b"/")))
             })
             .max_by_key(|(_, path)| path.len());
-        let prompt = Prompt {
+        let best = named
+            .map_or(0, |(name, path)| path.len().saturating_sub(name.len()))
+            .max(if !home.is_empty() && self.cwd.starts_with(&home) {
+                home.len()
+            } else {
+                0
+            });
+        let named = named.map(|(name, path)| (name.clone(), String::from_utf8_lossy(path).len()));
+        let context = self.prompt_context.clone();
+        let highlights = self
+            .variables
+            .get(".zle.hlgroups")
+            .and_then(|p| match &p.data {
+                crate::Data::Association(map) => Some(map.clone()),
+                _ => None,
+            })
+            .or_else(|| hlgroups.then(|| self.hlgroups.0.clone()));
+        let mut prompt = Prompt {
+            dynamic: None,
             cwd: &String::from_utf8_lossy(&cwd),
             // The prefix was matched in native bytes. Translate its end to
             // the offset in the same lossy UTF-8 representation as cwd.
-            named: named.map(|(name, path)| (name.as_slice(), String::from_utf8_lossy(path).len())),
+            named: named.as_ref().map(|(name, len)| (name.as_slice(), *len)),
             script: self.name,
             source: &self.file_location(self.line).0,
             source_line: self.file_location(self.line).1,
             stack_depth: self.callstack.len(),
             zone,
             tty: &tty,
-            highlights: self
-                .variables
-                .get(".zle.hlgroups")
-                .and_then(|p| match &p.data {
-                    crate::Data::Association(map) => Some(map.as_ref()),
-                    _ => None,
-                })
-                .or_else(|| hlgroups.then_some(self.hlgroups.0.as_ref())),
+            highlights: highlights.as_deref(),
             nearcolor,
-            context: &self.prompt_context,
+            context: &context,
             line: self.line,
             event: self.history.number,
             home: &home,
@@ -302,6 +317,36 @@ impl Shell<'_> {
             continuation,
             columns,
         };
+        let multibyte = self.options.contains("multibyte");
+        let shell = std::cell::RefCell::new(self);
+        let lookup = || {
+            let reply = shell.borrow_mut().directory_hook(b"d", &cwd, fds)?;
+            let count = std::str::from_utf8(reply.get(1)?)
+                .ok()?
+                .parse::<usize>()
+                .ok()?;
+            // The hook reports a shell string length, not a screen column.
+            let end = if multibyte {
+                std::str::from_utf8(&cwd)
+                    .ok()?
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(cwd.len()))
+                    .nth(count)?
+            } else {
+                count
+            };
+            let tail = cwd.get(end..)?;
+            if end <= best || !(tail.is_empty() || tail.starts_with(b"/")) {
+                return None;
+            }
+            Some(format!(
+                "~[{}]{}",
+                String::from_utf8_lossy(&reply[0]),
+                String::from_utf8_lossy(tail)
+            ))
+        };
+        prompt.dynamic = Some(&lookup);
         run(&prompt)
     }
     /// Paint whatever the editor has staged. `zle -R` redraws the line. `zle -I`
@@ -1685,5 +1730,29 @@ impl Shell<'_> {
             Outcome::Accept => Some(e.line.text.into_iter().collect::<String>().into_bytes()),
             Outcome::Interrupt | Outcome::Eof | Outcome::Editing => None,
         })
+    }
+}
+
+#[test]
+fn dynamic_prefix_uses_shell_characters_and_rejects_bad_lengths() {
+    let mut session =
+        Interactive::with_io("/caf\u{e9}/sub".into(), Descriptors::new(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.evaluate(
+        b"HOME=/elsewhere; setopt multibyte; zsh_directory_name() { reply=(place $count) }",
+        "test",
+        &session.fds,
+    )
+    .unwrap();
+    for (count, expected) in [
+        ("5", "~[place]/sub"),
+        ("9", "~[place]"),
+        ("4", "/caf\u{e9}/sub"),
+        ("99", "/caf\u{e9}/sub"),
+        ("bad", "/caf\u{e9}/sub"),
+    ] {
+        sh.evaluate(format!("count={count}").as_bytes(), "test", &session.fds)
+            .unwrap();
+        assert_eq!(sh.expand_prompt_percent("%~", &session.fds), expected);
     }
 }

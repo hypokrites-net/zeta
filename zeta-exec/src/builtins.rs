@@ -1006,6 +1006,40 @@ impl Shell<'_> {
                     self.variables.remove(base);
                 }
             }
+            if words.is_empty() && self.options.contains("xtrace") {
+                // Trace the expanded RHS only. Reading the parameter after a
+                // subscript assignment would expose unrelated elements.
+                let mut line = name.as_bytes().to_vec();
+                line.extend_from_slice(if append { b"+=" } else { b"=" });
+                match &data {
+                    Initializer::Value(Data::Array(items))
+                    | Initializer::Globbed(Data::Array(items)) => {
+                        line.extend_from_slice(b"( ");
+                        for item in items {
+                            line.extend(params::declaration_word(item));
+                            line.push(b' ');
+                        }
+                        line.push(b')');
+                    }
+                    Initializer::Indexed(items) => {
+                        line.extend_from_slice(b"( ");
+                        for item in items {
+                            if let Some((key, add)) = &item.key {
+                                line.push(b'[');
+                                line.extend(params::declaration_word(key));
+                                line.extend_from_slice(if *add { b"]+=" } else { b"]=" });
+                            }
+                            line.extend(params::declaration_word(&item.value));
+                            line.push(b' ');
+                        }
+                        line.push(b')');
+                    }
+                    Initializer::Value(value) | Initializer::Globbed(value) => {
+                        line.extend(params::declaration_word(&value.clone().scalar()))
+                    }
+                }
+                self.trace_line(&line, fds)?;
+            }
             self.initialize(name, data, append, fds)?;
             if !declaring && !words.is_empty()
                 || self.options.contains("allexport")
@@ -1029,19 +1063,9 @@ impl Shell<'_> {
         })
     }
     pub(super) fn trace_simple(&mut self, cmd: &Prepared, fds: &Descriptors) -> Result<()> {
-        let prompt = self.current("PS4").data.scalar();
-        // Expanding PS4 can itself evaluate commands.
-        self.options.remove("xtrace");
-        let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);
-        self.options.insert("xtrace");
-        let Some(mut out) = self
-            .source_trace_fd
-            .as_deref()
-            .or_else(|| platform::file(fds, 2).ok())
-        else {
+        if cmd.words.is_empty() && cmd.declaration.is_empty() {
             return Ok(());
-        };
-        out.write_all(prefix.as_bytes())?;
+        }
         let mut words = cmd
             .words
             .iter()
@@ -1060,7 +1084,23 @@ impl Shell<'_> {
                 }
             }
         }
-        out.write_all(&words.join(&b' '))?;
+        self.trace_line(&words.join(&b' '), fds)
+    }
+    fn trace_line(&mut self, line: &[u8], fds: &Descriptors) -> Result<()> {
+        let prompt = self.current("PS4").data.scalar();
+        // Expanding PS4 can itself evaluate commands.
+        self.options.remove("xtrace");
+        let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);
+        self.options.insert("xtrace");
+        let Some(mut out) = self
+            .source_trace_fd
+            .as_deref()
+            .or_else(|| platform::file(fds, 2).ok())
+        else {
+            return Ok(());
+        };
+        out.write_all(prefix.as_bytes())?;
+        out.write_all(line)?;
         writeln!(out)?;
         Ok(())
     }
@@ -2664,6 +2704,11 @@ impl Shell<'_> {
                 operator,
                 right,
             } => {
+                if self.options.contains("xtrace")
+                    && let Some(line) = self.source_line(left)
+                {
+                    self.line = line;
+                }
                 let left = self.scalar(left, fds)?;
                 if *operator == "-ex" && self.modules.resolve('C', "ex") {
                     return Ok(b"example".strip_prefix(left.as_slice())
@@ -2685,12 +2730,24 @@ impl Shell<'_> {
                     return self.regex_condition(&left, &pattern, fds);
                 }
                 if matches!(*operator, "=" | "==" | "!=") {
-                    if pattern::plain(right.as_bytes()) {
-                        return Ok((left == right.as_bytes()) != (*operator == "!="));
+                    let source = if pattern::plain(right.as_bytes()) {
+                        std::borrow::Cow::Borrowed(right.as_bytes())
+                    } else {
+                        std::borrow::Cow::Owned(self.pattern_argument(right, fds)?)
+                    };
+                    if self.options.contains("xtrace") {
+                        let text = [
+                            b"[[".as_slice(),
+                            &params::declaration_word(&left),
+                            operator.as_bytes(),
+                            &source,
+                            b"]]",
+                        ]
+                        .join(&b' ');
+                        self.trace_line(&text, fds)?;
                     }
-                    let source = self.pattern_argument(right, fds)?;
                     if pattern::plain(&source) {
-                        return Ok((left == source) != (*operator == "!="));
+                        return Ok((left.as_slice() == source.as_ref()) != (*operator == "!="));
                     }
                     let pattern = self.compile_pattern(&source).map_err(|mut error| {
                         self.abort_expansion();
