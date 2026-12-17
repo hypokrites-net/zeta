@@ -319,7 +319,7 @@ impl FileOpen {
         }
         #[cfg(windows)]
         if (self.create || self.exclusive)
-            && let Some(mask) = environment.creation_mask.filter(|m| m & 0o666 != 0)
+            && let Some(mask) = environment.creation_mask
         {
             return windows::masked_open(path, self, mask);
         }
