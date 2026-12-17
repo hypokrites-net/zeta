@@ -264,6 +264,7 @@ fn measure(
         fs::File::create(&stamps)?;
     }
     let ready = home.path().join("preparing");
+    let functions = std::path::absolute(xtask::test_dir())?;
     let env = [
         ("PATH", Some(path.as_os_str())),
         (
@@ -279,6 +280,9 @@ fn measure(
         ("XDG_CACHE_HOME", Some(cache.as_os_str())),
         ("LOCALAPPDATA", Some(cache.as_os_str())),
         ("ZSH_FORKS", Some(OsStr::new(&plugins))),
+        // Without an installed zsh beside the binary, compinit and the
+        // plugins' autoloads come from the fork's Functions tree.
+        ("ZETA_ZSH_TEST_DIR", Some(functions.as_os_str())),
         ("TERM", Some(OsStr::new("xterm-256color"))),
         ("NO_POWERLINE", (!powerline).then(|| OsStr::new("1"))),
         ("ZETA_TRACE_KEYS", None),
