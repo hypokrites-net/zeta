@@ -151,10 +151,7 @@ fn installed(share: &Path) -> Vec<PathBuf> {
                 .file_name()
                 .is_some_and(|n| n.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
     }) {
-        candidates.push(vec![
-            version.join("functions"),
-            version.join("Completion"),
-        ]);
+        candidates.push(vec![version.join("functions"), version.join("Completion")]);
     }
     for roots in candidates {
         let mut paths = Vec::new();
@@ -274,10 +271,10 @@ mod tests {
             env::var_os("TEMP").map(PathBuf::from),
         ];
         for base in candidates.into_iter().flatten() {
-            if let Ok(tmp) = tempfile::tempdir_in(base) {
-                if trusted_ancestors(tmp.path()) {
-                    return tmp;
-                }
+            if let Ok(tmp) = tempfile::tempdir_in(base)
+                && trusted_ancestors(tmp.path())
+            {
+                return tmp;
             }
         }
         tempfile::tempdir().expect("tempdir")
@@ -285,10 +282,10 @@ mod tests {
 
     #[cfg(windows)]
     fn make_trusted(path: &Path) {
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                make_trusted(parent);
-            }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            make_trusted(parent);
         }
         if !path.exists() {
             crate::platform::fixture_directory(path, "FR");
@@ -311,10 +308,10 @@ mod tests {
 
     #[cfg(windows)]
     fn make_untrusted(path: &Path) {
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                make_trusted(parent);
-            }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            make_trusted(parent);
         }
         // fixture_directory stages a new directory with the given ACL and
         // refuses an existing path (ERROR_ALREADY_EXISTS), so drop the
@@ -549,10 +546,7 @@ mod tests {
         let share = tmp.path().join("share/zeta");
         make_packaged_share(&share);
         make_untrusted(&share);
-        assert_eq!(
-            discover_with(Some(&exe), None, None, None),
-            OsString::new()
-        );
+        assert_eq!(discover_with(Some(&exe), None, None, None), OsString::new());
     }
 
     #[test]
@@ -562,10 +556,7 @@ mod tests {
         let share = tmp.path().join("share/zeta");
         make_packaged_share(&share);
         make_untrusted(&share.join("5.9"));
-        assert_eq!(
-            discover_with(Some(&exe), None, None, None),
-            OsString::new()
-        );
+        assert_eq!(discover_with(Some(&exe), None, None, None), OsString::new());
     }
 
     #[test]
@@ -573,13 +564,8 @@ mod tests {
         let tmp = trusted_tempdir();
         let root = tmp.path().join("zsh-src");
         let (test, _completion) = make_discoverable_test_tree(&root);
-        let paths: Vec<_> = env::split_paths(&discover_with(
-            None,
-            None,
-            Some(test.as_os_str()),
-            None,
-        ))
-        .collect();
+        let paths: Vec<_> =
+            env::split_paths(&discover_with(None, None, Some(test.as_os_str()), None)).collect();
         assert!(!paths.is_empty());
         assert!(paths.iter().any(|p| p.join("compinit").is_file()));
         assert!(paths.iter().any(|p| p.join("is-at-least").is_file()));
@@ -592,13 +578,8 @@ mod tests {
         let (test, completion) = make_discoverable_test_tree(&root);
         make_untrusted(&completion);
         fs::write(completion.join("compinit"), []).unwrap();
-        let paths: Vec<_> = env::split_paths(&discover_with(
-            None,
-            None,
-            Some(test.as_os_str()),
-            None,
-        ))
-        .collect();
+        let paths: Vec<_> =
+            env::split_paths(&discover_with(None, None, Some(test.as_os_str()), None)).collect();
         assert!(!paths.iter().any(|p| p.join("compinit").is_file()));
         assert!(paths.iter().any(|p| p.join("is-at-least").is_file()));
     }
@@ -623,21 +604,11 @@ mod tests {
         let baseline = discover_with(None, None, Some(test.as_os_str()), None);
         assert!(!baseline.is_empty());
         assert_eq!(
-            discover_with(
-                None,
-                None,
-                Some(test.as_os_str()),
-                Some(OsStr::new("")),
-            ),
+            discover_with(None, None, Some(test.as_os_str()), Some(OsStr::new("")),),
             OsString::new()
         );
         assert_eq!(
-            discover_with(
-                None,
-                None,
-                Some(test.as_os_str()),
-                Some(OsStr::new("set")),
-            ),
+            discover_with(None, None, Some(test.as_os_str()), Some(OsStr::new("set")),),
             baseline
         );
     }
@@ -663,7 +634,9 @@ mod tests {
         make_trusted(&dir);
         let file = dir.join("compinit");
         fs::write(&file, b"print ok").unwrap();
-        let automatic = [dir.clone()].into_iter().collect::<std::collections::HashSet<_>>();
+        let automatic = [dir.clone()]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         assert!(open(&file, &automatic).is_ok());
         make_untrusted(&dir);
         assert!(open(&file, &automatic).is_err());
