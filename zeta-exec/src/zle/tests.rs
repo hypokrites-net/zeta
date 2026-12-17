@@ -843,20 +843,80 @@ fn negative_numeric_argument_reverses_character_motion() {
 }
 #[test]
 fn multibyte_key_rebind_and_remove() {
-    let mut s = session();
-    for (setup, expected) in [
-        ("bindkey -s ホ bar", "bar"),
-        ("bindkey -r ホ", "ホ"),
-        ("bindkey ホ self-insert", "ホ"),
-        ("bindkey -r ホ", "ホ"),
-    ] {
-        eval(&mut s, setup);
-        let mut t = Scripted::default();
-        t.keys("ホ".as_bytes());
-        assert_eq!(
-            play(&mut s, &mut t, false),
-            (expected.to_owned(), expected.chars().count())
+    for (key, neighbor, replacement) in [("é", "è", "one"), ("ホ", "ボ", "二x"), ("🦀", "🦁", "Ω")]
+    {
+        let mut s = session();
+        eval(&mut s, "bindkey -e; bindkey -A main shared");
+        eval(
+            &mut s,
+            &format!("alias unbind='bindkey -M shared -r {key}'"),
         );
+        eval(
+            &mut s,
+            &format!("bindkey -s {neighbor} Z {key} {replacement}"),
+        );
+        eval(&mut s, "bindkey -N snapshot main");
+        let original = Binding::String(replacement.as_bytes().to_vec());
+        for (command, binding, inserted) in [
+            (String::new(), Some(original.clone()), replacement),
+            ("unbind".into(), None, key),
+            (
+                format!("bindkey -M shared {key} self-insert"),
+                Some(Binding::name("self-insert")),
+                key,
+            ),
+            ("unbind".into(), None, key),
+            (
+                format!("bindkey -s {key} again"),
+                Some(Binding::String(b"again".to_vec())),
+                "again",
+            ),
+        ] {
+            if !command.is_empty() {
+                eval(&mut s, &command);
+            }
+            // Explicit self-insert and fallback produce identical text.
+            for map in ["main", "shared"] {
+                assert!(
+                    s.shell.keymaps.get(map).unwrap().get(key.as_bytes()) == binding.as_ref(),
+                    "{map} {key} after {command}"
+                );
+            }
+            assert!(
+                s.shell.keymaps.get("snapshot").unwrap().get(key.as_bytes()) == Some(&original)
+            );
+
+            let mut t = Scripted::default();
+            t.keys(format!("a{key}{neighbor}").as_bytes());
+            t.events.push_back(Input::Timeout);
+            t.keys(format!("{key}{key}!\x02\r").as_bytes());
+            let expected = format!("a{inserted}Z{inserted}{inserted}!");
+            let cursor = expected.chars().count() - 1;
+            assert_eq!(
+                play(&mut s, &mut t, false),
+                (expected, cursor),
+                "{key} after {command}"
+            );
+            assert!(t.events.is_empty());
+            assert!(!t.output.contains(&7));
+        }
+    }
+}
+
+#[test]
+fn multibyte_self_insert_completes_a_bound_byte_prefix() {
+    let mut s = session();
+    for (prefix, burst) in [
+        (r"\xe3\x83", "ホボ!"),
+        (r"\xf0\x9f", "🦀🌱?"),
+        (r"\xf0\x9f\xa6", "🦁🦀."),
+    ] {
+        eval(&mut s, &format!("bindkey '{prefix}' self-insert"));
+        let mut t = Scripted::default();
+        t.keys(burst.as_bytes());
+        t.keys(b"\r");
+        assert_eq!(play(&mut s, &mut t, false), (burst.into(), 3), "{prefix}");
+        eval(&mut s, &format!("bindkey -r '{prefix}'"));
     }
 }
 #[test]
@@ -1201,6 +1261,7 @@ fn upstream_x03_sequences() {
         "X03zlebindkey.ztst",
         &[
             "bindkey -s",
+            "bindkey -s multibyte characters",
             "bindkey with multiple definitions associated with prefix",
             "binding to CSI introduction is not used if a full sequence arrives",
             "binding to longer prefix of a CSI sequence is used",
