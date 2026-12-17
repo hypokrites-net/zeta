@@ -726,6 +726,11 @@ impl Layout {
     }
     fn glyph(&mut self, c: char) {
         if c == '\n' {
+            // A line that already filled the screen has wrapped. The newline
+            // is still another row, otherwise the break disappears.
+            if self.col >= self.width {
+                self.newline();
+            }
             self.newline();
             return;
         }
@@ -746,6 +751,12 @@ impl Layout {
         }
         let width = c.width().unwrap_or(0);
         if width > 0 && self.col > 0 && self.col + width > self.width {
+            // Pad to the margin so the following row is a soft wrap. The
+            // highlight pass styles these cells with the glyph's region.
+            while self.col < self.width {
+                self.rows.last_mut().unwrap().push(' ');
+                self.col += 1;
+            }
             self.newline();
         }
         self.rows.last_mut().unwrap().push(c);
@@ -960,6 +971,11 @@ pub(super) struct Display {
     last: Frame,
     regions: Vec<Region>,
     pub(super) at: (usize, usize),
+    /// Columns of the terminal the cursor was last painted for.
+    margin: usize,
+    /// Automargin pending wrap (xterm am+xn). The next graphic lands at `at`;
+    /// a carriage return would remain on the previous row.
+    wrap_pending: bool,
 }
 impl Display {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -978,6 +994,16 @@ impl Display {
             .collect();
     }
     fn go(&mut self, out: &mut String, (row, col): (usize, usize)) {
+        if self.wrap_pending && (row, col) != self.at {
+            // CR cancels the pending wrap onto column 0 of the full row, and
+            // LF then steps onto the logical row. Both automargin models end
+            // at `at` without painting a spacer.
+            out.push_str("\r\n");
+            self.wrap_pending = false;
+        }
+        if self.wrap_pending {
+            return;
+        }
         let (r, c) = self.at;
         if r != row {
             let _ = write!(
@@ -994,6 +1020,37 @@ impl Display {
             }
         }
         self.at = (row, col);
+    }
+    fn note_end(&mut self, row: usize, end_col: usize, wrote_graphic: bool) {
+        if self.wrap_pending && !wrote_graphic {
+            return;
+        }
+        if self.margin > 0 && end_col >= self.margin {
+            self.at = (row + 1, 0);
+            self.wrap_pending = true;
+        } else {
+            self.at = (row, end_col);
+            self.wrap_pending = false;
+        }
+    }
+    fn settle(&mut self, out: &mut String, cursor: (usize, usize), rows: &[String]) {
+        if !self.wrap_pending {
+            self.go(out, cursor);
+            return;
+        }
+        let visible = rows.get(self.at.0).is_some_and(|row| {
+            let mut layout = Layout::new(self.margin.max(1));
+            layout.prompt(row);
+            layout.col > 0
+        });
+        // An empty continuation is the pending-wrap cursor. A row that already
+        // has cells must leave the terminal on column 0, or the next graphic
+        // would overwrite that cell by wrapping.
+        if cursor != self.at || visible {
+            out.push_str("\r\n");
+            self.wrap_pending = false;
+        }
+        self.go(out, cursor);
     }
     pub fn draw(
         &mut self,
@@ -1013,6 +1070,10 @@ impl Display {
             term.size()?,
             &self.regions,
         );
+        if self.margin != next.width {
+            self.wrap_pending = false;
+        }
+        self.margin = next.width;
         let mut out = String::new();
         for i in 0..self.last.rows.len().max(next.rows.len()) {
             let new = next.rows.get(i);
@@ -1020,10 +1081,17 @@ impl Display {
                 continue;
             }
             let line = new.map_or("", String::as_str);
-            if i > 0 && i >= self.last.rows.len() {
-                self.go(&mut out, (i - 1, 0));
-                out.push_str("\r\n");
-                self.at = (i, 0);
+            let entering = self.wrap_pending && self.at.0 == i;
+            if i > 0 && i >= self.last.rows.len() && !entering {
+                if self.wrap_pending {
+                    out.push_str("\r\n");
+                    self.wrap_pending = false;
+                }
+                if self.at != (i, 0) {
+                    self.go(&mut out, (i - 1, 0));
+                    out.push_str("\r\n");
+                    self.at = (i, 0);
+                }
             }
             // Reuse unchanged cells on the current physical row.
             let mut prefix = 0;
@@ -1108,16 +1176,27 @@ impl Display {
                     }
                 }
             }
-            self.go(&mut out, (i, col));
+            let consume_wrap = self.wrap_pending && self.at.0 == i;
+            if consume_wrap {
+                // The first graphic of this row completes the pending wrap.
+                prefix = 0;
+                col = 0;
+                attributes.clear();
+                final_attributes.clear();
+                end = line.len();
+                end_col = metrics.col;
+            } else {
+                self.go(&mut out, (i, col));
+            }
             out.push_str(&attributes);
             out.push_str(&line[prefix..end]);
             out.push_str(&final_attributes);
-            self.at = (i, end_col);
+            self.note_end(i, end_col, end_col > col);
             if old_width > metrics.col && metrics.col < next.width {
                 out.push_str("\x1b[K");
             }
         }
-        self.go(&mut out, next.cursor);
+        self.settle(&mut out, next.cursor, &next.rows);
         self.last = next;
         if !out.is_empty() {
             key_span!(Write);
@@ -1131,6 +1210,10 @@ impl Display {
     /// following line, which the incarg tests record as part of the buffer.
     pub fn suspend(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
         let mut out = String::new();
+        if self.wrap_pending {
+            out.push_str("\r\n");
+            self.wrap_pending = false;
+        }
         let extra = self.last.rows.len();
         for row in 1..extra {
             self.go(&mut out, (row, 0));
@@ -1147,6 +1230,10 @@ impl Display {
     }
     pub fn finish(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
         let mut out = String::new();
+        if self.wrap_pending {
+            out.push_str("\r\n");
+            self.wrap_pending = false;
+        }
         self.go(&mut out, (self.last.rows.len().saturating_sub(1), 0));
         out.push_str("\r\n");
         term.write(out.as_bytes())
@@ -1186,4 +1273,507 @@ fn prompt_attributes_track_independent_changes_per_expansion() {
     assert_eq!(p.expand("%s%u%s"), "\x1b[27m\x1b[24m");
     assert_eq!(p.expand("%U%Ux%u%u%U"), "\x1b[4mx\x1b[24m\x1b[4m");
     assert_eq!(p.expand("%B%H%B"), "\x1b[1m\x1b[0m\x1b[1m");
+}
+
+// Captured writes are applied to an xterm-style automargin with the eat-newline
+// glitch: a graphic in the last column arms a pending wrap, and the next graphic
+// continues on the following row. A carriage return cancels that wrap.
+#[cfg(test)]
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct PaintCell {
+    ch: char,
+    style: String,
+}
+
+#[cfg(test)]
+impl PaintCell {
+    fn blank() -> Self {
+        Self {
+            ch: '\0',
+            style: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+struct FakeTerm {
+    size: (usize, usize),
+    output: Vec<u8>,
+}
+
+#[cfg(test)]
+impl Terminal for FakeTerm {
+    fn enter(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        Ok(self.size)
+    }
+    fn read(&mut self, _: Option<std::time::Duration>) -> io::Result<super::terminal::Input> {
+        Ok(super::terminal::Input::Eof)
+    }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.output.extend(bytes);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+struct Screen {
+    width: usize,
+    rows: Vec<Vec<PaintCell>>,
+    row: usize,
+    col: usize,
+    pending: bool,
+    style: String,
+}
+
+#[cfg(test)]
+impl Screen {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            rows: Vec::new(),
+            row: 0,
+            col: 0,
+            pending: false,
+            style: String::new(),
+        }
+    }
+    fn ensure(&mut self, row: usize) {
+        while self.rows.len() <= row {
+            self.rows.push(vec![PaintCell::blank(); self.width.max(1)]);
+        }
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' {
+                if chars.next() != Some('[') {
+                    continue;
+                }
+                let mut params = String::new();
+                for item in chars.by_ref() {
+                    if ('@'..='~').contains(&item) {
+                        self.csi(&params, item);
+                        break;
+                    }
+                    params.push(item);
+                }
+                continue;
+            }
+            if ch == '\r' {
+                self.col = 0;
+                self.pending = false;
+                continue;
+            }
+            if ch == '\n' {
+                self.pending = false;
+                self.row += 1;
+                self.ensure(self.row);
+                continue;
+            }
+            let width = ch.width().unwrap_or(0);
+            if width == 0 {
+                continue;
+            }
+            if self.pending {
+                self.row += 1;
+                self.col = 0;
+                self.pending = false;
+            }
+            if self.col > 0 && self.col + width > self.width {
+                self.row += 1;
+                self.col = 0;
+            }
+            self.ensure(self.row);
+            self.rows[self.row][self.col] = PaintCell {
+                ch,
+                style: self.style.clone(),
+            };
+            for extra in 1..width {
+                self.rows[self.row][self.col + extra] = PaintCell {
+                    ch: '\0',
+                    style: self.style.clone(),
+                };
+            }
+            self.col += width;
+            if self.col >= self.width {
+                self.pending = true;
+            }
+        }
+    }
+    fn csi(&mut self, params: &str, cmd: char) {
+        match cmd {
+            'm' => {
+                if params.is_empty() || params == "0" {
+                    self.style.clear();
+                } else {
+                    self.style = params.to_owned();
+                }
+            }
+            'K' => {
+                if self.pending {
+                    self.pending = false;
+                    self.col = self.width.saturating_sub(1);
+                }
+                self.ensure(self.row);
+                for cell in &mut self.rows[self.row][self.col.min(self.width)..] {
+                    *cell = PaintCell::blank();
+                }
+            }
+            'A' | 'B' | 'C' | 'D' => {
+                if self.pending {
+                    self.pending = false;
+                    self.col = self.width.saturating_sub(1);
+                }
+                let n = params.parse::<usize>().unwrap_or(1).max(1);
+                match cmd {
+                    'A' => self.row = self.row.saturating_sub(n),
+                    'B' => self.row += n,
+                    'C' => self.col += n,
+                    'D' => self.col = self.col.saturating_sub(n),
+                    _ => {}
+                }
+                self.ensure(self.row);
+            }
+            _ => {}
+        }
+    }
+    fn cursor(&self) -> (usize, usize) {
+        if self.pending {
+            (self.row + 1, 0)
+        } else {
+            (self.row, self.col)
+        }
+    }
+}
+
+#[cfg(test)]
+struct Grid {
+    rows: Vec<Vec<PaintCell>>,
+    cursor: (usize, usize),
+}
+
+#[cfg(test)]
+fn region_style(spec: &str) -> String {
+    parse_highlight_sgr(spec, None, None).unwrap_or_default()
+}
+
+#[cfg(test)]
+fn winning_style(regions: &[&str], index: usize) -> String {
+    regions
+        .iter()
+        .rev()
+        .find_map(|spec| {
+            let mut words = spec.split_ascii_whitespace();
+            let start: usize = words.next()?.parse().ok()?;
+            let end: usize = words.next()?.parse().ok()?;
+            let style = words.next()?;
+            (start..end).contains(&index).then(|| region_style(style))
+        })
+        .unwrap_or_default()
+}
+
+/// Independent layout: soft wrap at the margin, pad a wide glyph that does not
+/// fit, and keep an explicit newline after a row that already wrapped.
+#[cfg(test)]
+fn expected_grid(width: usize, prompt: &str, text: &str, regions: &[&str], cursor: usize) -> Grid {
+    struct Pen {
+        width: usize,
+        rows: Vec<Vec<PaintCell>>,
+        col: usize,
+    }
+    impl Pen {
+        fn newline(&mut self) {
+            self.rows.push(Vec::new());
+            self.col = 0;
+        }
+        fn put(&mut self, ch: char, style: &str, width: usize) {
+            if self.rows.is_empty() {
+                self.rows.push(Vec::new());
+            }
+            if self.col >= self.width {
+                self.newline();
+            }
+            if width > 0 && self.col > 0 && self.col + width > self.width {
+                while self.col < self.width {
+                    self.rows.last_mut().unwrap().push(PaintCell {
+                        ch: ' ',
+                        style: style.to_owned(),
+                    });
+                    self.col += 1;
+                }
+                self.newline();
+            }
+            self.rows.last_mut().unwrap().push(PaintCell {
+                ch,
+                style: style.to_owned(),
+            });
+            self.col += 1;
+            for _ in 1..width {
+                self.rows.last_mut().unwrap().push(PaintCell {
+                    ch: '\0',
+                    style: style.to_owned(),
+                });
+                self.col += 1;
+            }
+        }
+        fn glyph(&mut self, ch: char, style: &str) {
+            if ch == '\n' {
+                if self.col >= self.width {
+                    self.newline();
+                }
+                self.newline();
+                return;
+            }
+            if ch == '\t' {
+                for _ in 0..(8 - self.col % 8) {
+                    self.glyph(' ', style);
+                }
+                return;
+            }
+            if ch.is_control() {
+                self.glyph('^', style);
+                self.glyph(
+                    if ch == '\u{7f}' {
+                        '?'
+                    } else {
+                        char::from_u32((ch as u32 & 31) + 64).unwrap()
+                    },
+                    style,
+                );
+                return;
+            }
+            let width = ch.width().unwrap_or(0);
+            if width == 0 {
+                return;
+            }
+            self.put(ch, style, width);
+        }
+        fn pos(&self) -> (usize, usize) {
+            if self.col >= self.width {
+                (self.rows.len(), 0)
+            } else {
+                (self.rows.len().saturating_sub(1), self.col)
+            }
+        }
+    }
+    let mut pen = Pen {
+        width,
+        rows: vec![Vec::new()],
+        col: 0,
+    };
+    for ch in prompt.chars() {
+        pen.glyph(ch, "");
+    }
+    let mut at = pen.pos();
+    for (index, ch) in text.chars().enumerate() {
+        if index == cursor {
+            at = pen.pos();
+        }
+        pen.glyph(ch, &winning_style(regions, index));
+    }
+    if cursor >= text.chars().count() {
+        at = pen.pos();
+    }
+    let rows = pen
+        .rows
+        .into_iter()
+        .map(|mut row| {
+            row.resize(width, PaintCell::blank());
+            row
+        })
+        .collect();
+    Grid { rows, cursor: at }
+}
+
+#[cfg(test)]
+fn paint(
+    display: &mut Display,
+    width: usize,
+    prompt: &str,
+    text: &str,
+    regions: &[&str],
+    cursor: usize,
+) -> (Vec<u8>, (usize, usize)) {
+    let mut term = FakeTerm {
+        size: (width, 8),
+        output: Vec::new(),
+    };
+    display.set_regions(
+        &regions
+            .iter()
+            .map(|spec| spec.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+    );
+    let chars: Vec<char> = text.chars().collect();
+    display
+        .draw(&mut term, prompt, "", &chars, cursor, "")
+        .unwrap();
+    (term.output, display.at)
+}
+
+#[test]
+fn styled_region_redraw_across_wrapped_rows() {
+    // Widths, prompts, styles and cursors all change. A single canned screen
+    // cannot satisfy every row.
+    let cases = [
+        (6, ">", "abcdeZ", &["0 5 bold"][..], 5usize),
+        (6, ">", "abcdeZ", &["0 6 bold"][..], 6),
+        (5, "", "abcde\nZ", &["0 5 fg=red,memo=keep"][..], 7),
+        (4, "", "ab界c", &["2 3 fg=red"][..], 4),
+        (4, "", "abc界Z", &["3 4 fg=red"][..], 5),
+        (8, "> ", "wxyzPQ", &["0 4 fg=196", "2 5 underline"][..], 3),
+        (7, "$", "abcd\x01Q", &["4 5 bg=blue"][..], 0),
+        (5, "", "ab界", &["0 3 fg=green,bold"][..], 3),
+        (
+            9,
+            "ok ",
+            "stem\nnext",
+            &["0 4 italic", "5 9 fg=magenta"][..],
+            8,
+        ),
+    ];
+    for (width, prompt, text, regions, cursor) in cases {
+        let want = expected_grid(width, prompt, text, regions, cursor);
+        let mut display = Display::default();
+        let (bytes, at) = paint(&mut display, width, prompt, text, regions, cursor);
+        let mut screen = Screen::new(width);
+        screen.feed(&bytes);
+        assert_eq!(at, want.cursor, "{prompt:?} {text:?} cursor {cursor}");
+        assert_eq!(
+            screen.cursor(),
+            want.cursor,
+            "{text:?} terminal cursor from {bytes:?}"
+        );
+        assert!(
+            screen.rows.len() >= want.rows.len(),
+            "{text:?} rows from {bytes:?}"
+        );
+        for (row, expected) in want.rows.iter().enumerate() {
+            assert_eq!(
+                screen.rows.get(row).map(Vec::as_slice).unwrap_or(&[]),
+                expected.as_slice(),
+                "{text:?} row {row} from {bytes:?}"
+            );
+        }
+        for extra in screen.rows.iter().skip(want.rows.len()) {
+            assert!(
+                extra.iter().all(|cell| *cell == PaintCell::blank()),
+                "{text:?} trailed into {bytes:?}"
+            );
+        }
+        // A later row reached by soft wrap must not depend on a newline. An
+        // explicit newline still has to move. Cursor motion after the last
+        // graphic may use a newline only when every content row was painted
+        // without one and the cursor comes back — that still leaves no newline
+        // before the second row's first graphic.
+        let soft = text.chars().all(|ch| ch != '\n')
+            && want
+                .rows
+                .iter()
+                .skip(1)
+                .any(|row| row.iter().any(|cell| cell.ch != '\0'));
+        if soft {
+            assert!(
+                !bytes.contains(&b'\n'),
+                "{text:?} hard-broke a soft wrap: {bytes:?}"
+            );
+        } else if text.contains('\n') {
+            assert!(
+                bytes.contains(&b'\n'),
+                "{text:?} dropped a newline: {bytes:?}"
+            );
+        }
+        if regions
+            .iter()
+            .any(|spec| spec.split_ascii_whitespace().nth(2).is_some())
+        {
+            let styled = text.chars().enumerate().any(|(index, ch)| {
+                !ch.is_control() && ch != '\n' && !winning_style(regions, index).is_empty()
+            });
+            if styled {
+                let flat = String::from_utf8_lossy(&bytes);
+                assert!(
+                    flat.contains("\u{1b}[0m") || flat.contains("\u{1b}[m"),
+                    "{text:?} never resets style: {flat:?}"
+                );
+            }
+        }
+    }
+
+    // Literals so the expected grid cannot drift with the implementation.
+    let (bytes, at) = paint(&mut Display::default(), 6, ">", "abcdeZ", &["0 5 bold"], 5);
+    assert!(!bytes.contains(&b'\n'), "{bytes:?}");
+    assert_eq!(at, (1, 0));
+    let mut screen = Screen::new(6);
+    screen.feed(&bytes);
+    assert_eq!(screen.rows[0][1].ch, 'a');
+    assert_eq!(screen.rows[0][1].style, "1");
+    assert_eq!(screen.rows[0][5].ch, 'e');
+    assert_eq!(screen.rows[0][5].style, "1");
+    assert_eq!(screen.rows[1][0].ch, 'Z');
+    assert_eq!(screen.rows[1][0].style, "");
+    assert_eq!(screen.cursor(), (1, 0));
+
+    let (bytes, at) = paint(
+        &mut Display::default(),
+        5,
+        "",
+        "abcde\nZ",
+        &["0 5 fg=red"],
+        7,
+    );
+    assert!(bytes.contains(&b'\n'), "{bytes:?}");
+    assert_eq!(at, (2, 1));
+    let mut screen = Screen::new(5);
+    screen.feed(&bytes);
+    assert_eq!(screen.rows[0][0].style, "31");
+    assert!(screen.rows[1].iter().all(|cell| cell.ch == '\0'));
+    assert_eq!(screen.rows[2][0].ch, 'Z');
+    assert_eq!(screen.rows[2][0].style, "");
+
+    // "ab" leaves two columns, so 界 fits and c is the wrapped cell. "abc" leaves
+    // one column, so 界 pads that gap in its own style and continues.
+    let (bytes, at) = paint(&mut Display::default(), 4, "", "abc界Z", &["3 4 fg=red"], 5);
+    assert!(!bytes.contains(&b'\n'), "{bytes:?}");
+    assert_eq!(at, (1, 3));
+    let mut screen = Screen::new(4);
+    screen.feed(&bytes);
+    assert_eq!(screen.rows[0][2].ch, 'c');
+    assert_eq!(screen.rows[0][2].style, "");
+    assert_eq!(screen.rows[0][3].ch, ' ');
+    assert_eq!(screen.rows[0][3].style, "31");
+    assert_eq!(screen.rows[1][0].ch, '界');
+    assert_eq!(screen.rows[1][0].style, "31");
+    assert_eq!(screen.rows[1][1].ch, '\0');
+    assert_eq!(screen.rows[1][1].style, "31");
+    assert_eq!(screen.rows[1][2].ch, 'Z');
+    assert_eq!(screen.rows[1][2].style, "");
+    assert_eq!(screen.cursor(), (1, 3));
+
+    let mut display = Display::default();
+    let mut screen = Screen::new(6);
+    let (first, _) = paint(&mut display, 6, ">", "abcdeZ", &["0 5 bold"], 5);
+    screen.feed(&first);
+    let (second, at) = paint(&mut display, 6, ">", "abXdeZ", &["0 5 fg=green"], 2);
+    screen.feed(&second);
+    assert_eq!(at, (0, 3));
+    assert_eq!(screen.cursor(), (0, 3));
+    assert_eq!(screen.rows[0][1].ch, 'a');
+    assert_eq!(screen.rows[0][1].style, "32");
+    assert_eq!(screen.rows[0][3].ch, 'X');
+    assert_eq!(screen.rows[0][3].style, "32");
+    assert_eq!(screen.rows[0][5].ch, 'e');
+    assert_eq!(screen.rows[0][5].style, "32");
+    assert_eq!(screen.rows[1][0].ch, 'Z');
+    assert_eq!(screen.rows[1][0].style, "");
+    // The continuation was not rewritten, so its cells keep the new style only
+    // where this paint wrote them. Z stays unstyled.
+    assert!(!String::from_utf8_lossy(&second).contains('Z'));
 }
