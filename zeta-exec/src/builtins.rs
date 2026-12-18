@@ -2431,6 +2431,7 @@ impl Shell<'_> {
             {
                 let key = &a[..i];
                 if suffix {
+                    self.disabled.suffix.remove(key);
                     self.suffix_aliases.insert(key.into(), a[i + 1..].into());
                     continue;
                 }
@@ -3916,26 +3917,50 @@ pub(super) struct Disabled {
     pub builtins: std::collections::BTreeSet<Vec<u8>>,
     aliases: SharedMap<Vec<u8>, Vec<u8>>,
     global: SharedMap<Vec<u8>, Vec<u8>>,
+    suffix: SharedMap<Vec<u8>, Vec<u8>>,
     pub functions: functions::Functions,
 }
 
 impl Shell<'_> {
     fn toggle(&mut self, enable: bool, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let (kind, names) = match args.split_first() {
-            Some((flag, rest)) if flag.starts_with(b"-") => (
-                match flag.as_slice() {
-                    b"--" => b'b',
-                    b"-a" => b'a',
-                    b"-f" => b'f',
-                    b"-r" => b'r',
-                    b"-p" => b'p',
-                    _ => return Err(Fault::error("invalid enable/disable option")),
-                },
-                rest,
-            ),
-            _ => (b'b', args),
-        };
-        if names.is_empty() {
+        let mut names = args;
+        let mut flags = Vec::new();
+        while let Some((flag, rest)) = names.split_first() {
+            let Some(options) = flag.strip_prefix(b"-") else {
+                break;
+            };
+            names = rest;
+            if options == b"-" || options.is_empty() {
+                break;
+            }
+            if options.iter().any(|c| !b"afmprs".contains(c)) {
+                return Err(Fault::error("invalid enable/disable option"));
+            }
+            flags.extend_from_slice(options);
+        }
+        let kind = b"pfrsa"
+            .iter()
+            .copied()
+            .find(|c| flags.contains(c))
+            .unwrap_or(b'b');
+        // zsh handles pattern operators separately, always as literal tokens.
+        if kind == b'p' && names.is_empty() {
+            let d = &self.disabled;
+            let mut out = platform::file(fds, 1)?;
+            let mut separator = "";
+            for (i, op) in pattern::OPERATORS.iter().enumerate() {
+                if (d.patterns & (1 << i) == 0) == enable {
+                    write!(out, "{separator}'{op}'")?;
+                    separator = " ";
+                }
+            }
+            if !separator.is_empty() {
+                writeln!(out)?;
+            }
+            return Ok(0);
+        }
+
+        let elements = |enable: bool| {
             let mut list = std::collections::BTreeSet::<&[u8]>::new();
             let d = &self.disabled;
             match kind {
@@ -3965,20 +3990,15 @@ impl Shell<'_> {
                         })
                         .map(|s| s.as_bytes()),
                 ),
-                b'p' => {
-                    let mut out = platform::file(fds, 1)?;
-                    let mut separator = "";
-                    for (i, op) in pattern::OPERATORS.iter().enumerate() {
-                        if (d.patterns & (1 << i) == 0) == enable {
-                            write!(out, "{separator}'{op}'")?;
-                            separator = " ";
-                        }
+                b's' => list.extend(
+                    if enable {
+                        &self.suffix_aliases
+                    } else {
+                        &d.suffix
                     }
-                    if !separator.is_empty() {
-                        writeln!(out)?;
-                    }
-                    return Ok(0);
-                }
+                    .keys()
+                    .map(Vec::as_slice),
+                ),
                 _ => list.extend(
                     BUILTINS
                         .iter()
@@ -3989,19 +4009,93 @@ impl Shell<'_> {
                         .filter(|s| d.builtins.contains(*s) != enable),
                 ),
             }
+            list
+        };
+        if names.is_empty() {
+            let d = &self.disabled;
             let mut out = platform::file(fds, 1)?;
-            for n in list {
-                out.write_all(n)?;
+            for n in elements(enable) {
+                match kind {
+                    b'a' | b's' => {
+                        let value = match (kind, enable) {
+                            (b's', true) => &self.suffix_aliases[n],
+                            (b's', false) => &d.suffix[n],
+                            (_, true) => self
+                                .aliases
+                                .get(n)
+                                .unwrap_or_else(|| &self.global_aliases[n]),
+                            (_, false) => d.aliases.get(n).unwrap_or_else(|| &d.global[n]),
+                        };
+                        out.write_all(&expansion::quote_bytes(n))?;
+                        out.write_all(b"=")?;
+                        out.write_all(&expansion::display_quoted(
+                            value,
+                            self.options.contains("extendedglob"),
+                            self.options.contains("rcquotes"),
+                        ))?;
+                    }
+                    b'f' => {
+                        let functions = if enable {
+                            &self.functions
+                        } else {
+                            &d.functions
+                        };
+                        functions[n].print_definition(n, "\t", &mut out)?;
+                    }
+                    _ => out.write_all(n)?,
+                }
                 writeln!(out)?;
             }
             return Ok(0);
         }
+        let command = if enable { "enable" } else { "disable" };
         let mut status = 0;
+        let selected;
+        if flags.contains(&b'm') && kind != b'p' {
+            // Both states count toward success, even for an idempotent toggle.
+            let mut patterns = Vec::new();
+            for arg in names {
+                match self.compile_pattern(arg) {
+                    Ok(pattern) => patterns.push(pattern),
+                    Err(_) => {
+                        writeln!(
+                            platform::file(fds, 2)?,
+                            "{command}: bad pattern : {}",
+                            String::from_utf8_lossy(arg)
+                        )?;
+                        status = 1;
+                    }
+                }
+            }
+            let matches = |name: &&[u8]| patterns.iter().any(|p| p.matches(name));
+            selected = elements(!enable)
+                .into_iter()
+                .filter(matches)
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>();
+            if selected.is_empty() && !elements(enable).iter().any(matches) {
+                return Ok(1);
+            }
+            names = &selected;
+        }
         for key in names {
             let name = String::from_utf8_lossy(key);
             let sh: &mut Runtime = &mut self.state;
             let d = &mut sh.disabled;
             let found = match kind {
+                b's' => {
+                    let (from, to) = if enable {
+                        (&mut d.suffix, &mut sh.suffix_aliases)
+                    } else {
+                        (&mut sh.suffix_aliases, &mut d.suffix)
+                    };
+                    if let Some(value) = from.remove(key) {
+                        to.insert(key.clone(), value);
+                        true
+                    } else {
+                        to.contains_key(key)
+                    }
+                }
                 b'a' => {
                     let mut moved = false;
                     for (active, inactive) in [
@@ -4071,8 +4165,7 @@ impl Shell<'_> {
                 status = 1;
                 writeln!(
                     platform::file(fds, 2)?,
-                    "{}: no such element: {name}",
-                    if enable { "enable" } else { "disable" }
+                    "{command}: no such hash table element: {name}"
                 )?;
             }
         }

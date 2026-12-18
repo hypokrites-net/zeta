@@ -7846,6 +7846,88 @@ fn b07_pattern_scope_and_reset() {
 }
 
 #[test]
+fn toggle_matching_categories() {
+    expect(
+        r#"
+ disable -m 'ec?o' 'absent*'
+ print $?
+ disable -m
+ enable -m 'ec*'
+ echo restored
+ alias aa=print ab=echo
+ alias -g ac=word
+ disable -a -m 'a[ac]'
+ disable -am
+ enable -ma 'a*'
+ eval 'aa ac'
+ demo() { print function; }
+ disable -fm 'dem*'
+ whence -w demo
+ enable -mf 'd?mo'
+ demo
+ disable -rm 'rep*'
+ disable -rm
+ enable -mr 'rep*'
+ whence -w repeat
+ disable -pm '?'
+ disable -pm
+ enable -mp '?'
+ disable -p
+ "#,
+        0,
+        "0\necho\nrestored\naa=print\nac=word\nword\ndemo: none\nfunction\nrepeat\nrepeat: reserved\n'?'\n",
+    );
+}
+
+#[test]
+fn toggle_matching_status() {
+    for command in ["enable", "disable"] {
+        for flags in ["-m", "-am", "-fm", "-rm", "-sm"] {
+            expect(&format!("{command} {flags} 'absent*'"), 1, "");
+        }
+    }
+    expect("alias one=print; disable -am 'o*'; disable -am 'o*'", 0, "");
+    expect("enable -m 'ec*'", 0, "");
+    let (status, out, err) = eval("disable -m '[a' 'ec?o'; print $?; disable -m");
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "1\necho\n");
+    assert_eq!(err, "disable: bad pattern : [a\n");
+    let (status, _, err) = eval("enable -s missing");
+    assert_eq!(status.last, 1);
+    assert_eq!(err, "enable: no such hash table element: missing\n");
+}
+
+#[test]
+fn toggle_suffix_lookup_and_listing() {
+    expect(
+        r#"
+ note.txt() { print fallback; }
+ alias txt=regular
+ alias -s txt='print open' md=echo
+ eval 'note.txt'
+ disable -s txt
+ eval 'note.txt'
+ alias -s txt
+ print $?
+ alias txt
+ disable -sm
+ enable -sm
+ enable -ms 't?t'
+ eval 'note.txt'
+ disable -sm '*'
+ disable -s
+ enable -s txt
+ eval 'note.txt'
+ alias -s md=print
+ disable -s
+ alias -s md
+ "#,
+        0,
+        "open note.txt\nfallback\n1\ntxt=regular\ntxt='print open'\nmd=echo\nopen note.txt\nmd=echo\ntxt='print open'\nopen note.txt\nmd=print\n",
+    );
+}
+
+#[test]
 fn toggle_lookup_and_dispatch() {
     expect(
         r#"
@@ -7971,7 +8053,7 @@ fn toggle_redefinition_replaces_disabled_entries() {
  work
  "#,
         0,
-        "old\nwork\nnew\nchanged\n",
+        "old='print stale'\nwork () {\n\tprint stale\n}\nnew\nchanged\n",
     );
 }
 
