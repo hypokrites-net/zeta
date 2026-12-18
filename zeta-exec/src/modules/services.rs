@@ -545,28 +545,20 @@ impl Shell<'_> {
         })
     }
     pub(crate) fn mapfile_exists(&self, key: &[u8]) -> bool {
-        if key.is_empty() {
-            return false;
-        }
-        let Ok(native) = word::native(key) else {
-            return false;
-        };
-        let path = word::file_path(&self.cwd, native);
-        std::fs::File::open(&path)
-            .ok()
-            .and_then(|file| file.metadata().ok())
-            .is_some_and(|meta| !meta.is_dir())
+        self.mapfile_open(key).is_some()
     }
-    pub(crate) fn mapfile_read(&self, key: &[u8]) -> Option<Vec<u8>> {
+    fn mapfile_open(&self, key: &[u8]) -> Option<(std::fs::File, u64)> {
         if key.is_empty() {
             return None;
         }
         let native = word::native(key).ok()?;
         let path = word::file_path(&self.cwd, native);
         let file = std::fs::File::open(&path).ok()?;
-        if file.metadata().ok()?.is_dir() {
-            return None;
-        }
+        let meta = file.metadata().ok()?;
+        (!meta.is_dir()).then_some((file, meta.len()))
+    }
+    pub(crate) fn mapfile_read(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let (file, _) = self.mapfile_open(key)?;
         zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES).ok()
     }
     pub(crate) fn mapfile_write(&self, key: &[u8], value: &[u8], append: bool) -> Result<()> {
@@ -606,7 +598,18 @@ impl Shell<'_> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().as_encoded_bytes().to_vec();
-            if let Some(content) = self.mapfile_read(&name) {
+            // Avoid opening special files such as FIFOs during enumeration.
+            if !entry.path().is_file() {
+                continue;
+            }
+            let Some((file, size)) = self.mapfile_open(&name) else {
+                continue;
+            };
+            // A readable name remains a key even when its value exceeds the
+            // shell's read limit. Keep the bounded read for growing files.
+            if size > zeta_lex::MAX_SOURCE_BYTES {
+                map.insert(name, Vec::new());
+            } else if let Ok(content) = zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES) {
                 map.insert(name, content);
             }
         }
