@@ -278,8 +278,11 @@ struct Runtime {
     substitution_pipes: Vec<Arc<std::fs::File>>,
     last_pid: u32,
     worker: Option<PathBuf>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     standby: std::collections::VecDeque<Arc<jobs::Standby>>,
+    // Threads still spawning a standby worker; a fork waits for them.
+    #[cfg(target_os = "linux")]
+    standby_launches: jobs::StandbyLaunches,
     #[cfg(windows)]
     launching_substitutions: Vec<Arc<jobs::LaunchingSubstitution>>,
     job_warning_delay: u8,
@@ -810,8 +813,10 @@ fn runtime_from_environment(
         substitution_pipes: Vec::new(),
         last_pid: 0,
         worker: None,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         standby: Default::default(),
+        #[cfg(target_os = "linux")]
+        standby_launches: Default::default(),
         #[cfg(windows)]
         launching_substitutions: Vec::new(),
         job_warning_delay: 0,
@@ -904,9 +909,14 @@ impl<'a> Shell<'a> {
         key_span!(Copy);
         let mut child = self.clone();
         child.widget_refresh = None;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             child.standby.clear();
+        }
+        // Another process's (or no) launch threads: never joined from here.
+        #[cfg(target_os = "linux")]
+        {
+            child.standby_launches = Default::default();
         }
         child.subshell_level += 1;
         child.defer_exit = false;

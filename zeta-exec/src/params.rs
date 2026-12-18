@@ -160,7 +160,7 @@ impl Variables {
     }
 
     /// Skip an entire identical subtree when producing a standby delta.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn changes(
         &self,
         old: &Self,
