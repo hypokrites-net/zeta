@@ -324,11 +324,10 @@ fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<us
     None
 }
 impl Qualifiers {
-    fn parse(mut s: &[u8], mut dots: bool, mut null: bool) -> Result<Self> {
+    fn parse(mut s: &[u8], mut dots: bool, mut null: bool, mut mark_dirs: bool) -> Result<Self> {
         let mut q = Self::default();
         let mut negate = false;
         let mut alternatives = vec![];
-        let mut mark_dirs = false;
         let mut by_time = false;
         let mut reverse_sort = false;
         while let Some((&b, rest)) = s.split_first() {
@@ -846,12 +845,14 @@ impl Shell<'_> {
         let mut source = source.as_slice();
         let dots = self.options.contains("globdots");
         let null = self.options.contains("nullglob");
+        let mark_dirs = self.options.contains("markdirs");
         let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
             let q = Qualifiers::parse(
                 &unquote(spec.strip_prefix(b"#q").unwrap_or(spec)),
                 dots,
                 null,
+                mark_dirs,
             )?;
             source = &source[..start];
             q
@@ -859,6 +860,7 @@ impl Shell<'_> {
             Qualifiers {
                 dots,
                 null,
+                mark_dirs,
                 ..Qualifiers::default()
             }
         };
@@ -986,20 +988,54 @@ impl Shell<'_> {
             ext && !crate::pattern::disabled(self.disabled.patterns, '~'),
         );
         let mut source = sections[0];
-        let mut flags = Flags::filename();
-        flags.ksh = self.options.contains("kshglob");
-        flags.posix_identifiers = self.options.contains("posixidentifiers");
-        // Flags before an absolute path apply from its root.
-        if ext
-            && source.starts_with(b"(#")
-            && let Some(end) = source.windows(2).position(|s| s == b")/")
-            && !source[..end].contains(&b')')
+        let mut native_flags = Flags::filename();
+        native_flags.ksh = self.options.contains("kshglob");
+        native_flags.posix_identifiers = self.options.contains("posixidentifiers");
+        let nocase = !self.options.contains("caseglob");
+        let glob_flags = if nocase {
+            Pattern::compile(b"(#i)", true, native_flags)?.flags
+        } else {
+            native_flags
+        };
+        let flag_end = |part: &[u8]| {
+            if ext
+                && !crate::pattern::disabled(self.disabled.patterns, '(')
+                && !crate::pattern::disabled(self.disabled.patterns, '#')
+                && (part.starts_with(b"(#") || native_flags.ksh && part.starts_with(b"@(#"))
+            {
+                part.iter().position(|&b| b == b')')
+            } else {
+                None
+            }
+        };
+        // zsh consumes one flag group before splitting the path. A leading
+        // (#I) therefore still governs literal components under NO_CASE_GLOB.
+        let mut flags = glob_flags;
+        if let Some(end) = flag_end(source)
+            && end + 1 < source.len()
         {
-            flags = Pattern::compile_in(&source[..=end], true, flags, Some(self))
+            flags = Pattern::compile_in(&source[..=end], ext, flags, Some(self))
                 .map_err(ScanError::Pattern)?
                 .flags;
             source = &source[end + 1..];
         }
+        let compile = |part: &[u8], flags: Flags| {
+            // Pattern components apply NO_CASE_GLOB after their own flags.
+            // Keep other flags and any mid-pattern case changes intact.
+            let folded;
+            let part = if nocase && let Some(end) = flag_end(part) {
+                folded = [&part[..end], b"i", &part[end..]].concat();
+                &folded
+            } else {
+                part
+            };
+            let flags = if nocase && flags != glob_flags {
+                Pattern::compile(b"(#i)", true, flags)?.flags
+            } else {
+                flags
+            };
+            Pattern::compile_in(part, ext, flags, Some(self))
+        };
         let mut prefix = vec![];
         if cfg!(windows)
             && source.len() >= 2
@@ -1018,17 +1054,33 @@ impl Shell<'_> {
             .filter(|s| !s.is_empty())
             .collect();
         let mut segments = vec![];
-        for (i, part) in parts.iter().enumerate() {
-            let segment = if (i + 1 < parts.len() || trailing)
-                && !crate::pattern::disabled(self.disabled.patterns, '*')
-                && matches!(*part, b"**" | b"***")
-            {
-                Segment::Recursive(*part == b"***")
-            } else if magic(part, ext) || flags.scan_literals() {
-                let pat = Pattern::compile_in(part, ext, flags, Some(self))
-                    .map_err(ScanError::Pattern)?;
+        let stars = !crate::pattern::disabled(self.disabled.patterns, '*');
+        let short = self.options.contains("globstarshort");
+        for (i, mut part) in parts.iter().copied().enumerate() {
+            if stars && part.starts_with(b"**") {
+                let follow = part.starts_with(b"***");
+                if (i + 1 < parts.len() || trailing) && matches!(part, b"**" | b"***") {
+                    segments.push(Segment::Recursive(follow));
+                    continue;
+                }
+                if short {
+                    // Keep the last star as the wildcard in **/*.suffix.
+                    segments.push(Segment::Recursive(follow));
+                    part = &part[if follow { 2 } else { 1 }..];
+                }
+            }
+            let segment = if magic(part, ext) {
+                let pat = compile(part, flags).map_err(ScanError::Pattern)?;
                 flags = pat.flags;
                 Segment::Wild(pat)
+            } else if (flags.scan_literals() || cfg!(windows) && flags != native_flags)
+                && !matches!(part, b"." | b"..")
+            {
+                // Windows path lookup alone cannot enforce explicit exact case.
+                Segment::Wild(
+                    Pattern::compile_in(part, ext, flags, Some(self))
+                        .map_err(ScanError::Pattern)?,
+                )
             } else {
                 Segment::Literal(unquote(part))
             };
@@ -1036,7 +1088,7 @@ impl Shell<'_> {
         }
         let except = sections[1..]
             .iter()
-            .map(|s| Pattern::compile_in(s, ext, flags.exclusion(), Some(self)))
+            .map(|s| compile(s, flags.exclusion()))
             .collect::<Result<Vec<_>>>()
             .map_err(ScanError::Pattern)?;
         let mut todo = vec![];
@@ -1068,13 +1120,18 @@ impl Shell<'_> {
                 let Ok(meta) = metadata else {
                     continue;
                 };
-                if trailing && !here.path.is_dir() {
+                let is_dir = (trailing || q.mark_dirs) && here.path.is_dir();
+                if trailing && !is_dir {
                     continue;
                 }
-                if (trailing || q.mark_dirs && here.path.is_dir()) && !here.name.ends_with(b"/") {
+                if trailing && !here.name.ends_with(b"/") {
                     if here.name.is_empty() {
                         here.name.push(b'.');
                     }
+                    here.name.push(b'/');
+                }
+                // MARK_DIRS adds its own slash even after a pattern's trailing slash.
+                if q.mark_dirs && is_dir {
                     here.name.push(b'/');
                 }
                 for (p, pat) in except.iter().zip(&sections[1..]) {
@@ -1264,6 +1321,60 @@ fn glob_names(session: &mut crate::Interactive, fds: &Descriptors, pattern: &str
 fn assert_glob(session: &mut crate::Interactive, fds: &Descriptors, pattern: &str, want: &[&str]) {
     let got = glob_names(session, fds, pattern);
     assert_eq!(got.join(" "), want.join(" "), "{pattern}");
+}
+
+#[cfg(test)]
+mod glob_options {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, crate::Interactive, Descriptors) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Sub")).unwrap();
+        fs::write(dir.path().join("Sub/Note.txt"), b"").unwrap();
+        fs::write(dir.path().join("top.txt"), b"").unwrap();
+        let (session, fds) = aged_shell(dir.path(), 0);
+        (dir, session, fds)
+    }
+
+    #[test]
+    fn case_glob_preserves_matched_spelling() {
+        let (_dir, mut s, fds) = fixture();
+        s.shell.options.insert("nullglob");
+        #[cfg(unix)]
+        assert_glob(&mut s, &fds, "Sub/N*.TXT", &[]);
+        s.shell.options.remove("caseglob");
+        assert_glob(&mut s, &fds, "sub/n*.TXT", &["Sub/Note.txt"]);
+        assert_glob(&mut s, &fds, "./SUB/N*.TXT", &["./Sub/Note.txt"]);
+        s.shell.options.insert("extendedglob");
+        assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &["Sub/Note.txt"]);
+        assert_glob(&mut s, &fds, "(#I)sub/N*.TXT", &[]);
+        assert_glob(&mut s, &fds, "(#I)Sub/N*.TXT", &["Sub/Note.txt"]);
+        s.shell.options.insert("caseglob");
+        assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &[]);
+    }
+
+    #[test]
+    fn mark_dirs_respects_qualifiers() {
+        let (_dir, mut s, fds) = fixture();
+        assert_glob(&mut s, &fds, "*", &["Sub", "top.txt"]);
+        assert_glob(&mut s, &fds, "*/", &["Sub/"]);
+        s.shell.options.insert("markdirs");
+        assert_glob(&mut s, &fds, "*", &["Sub/", "top.txt"]);
+        assert_glob(&mut s, &fds, "*(/)", &["Sub/"]);
+        assert_glob(&mut s, &fds, "*(^M)", &["Sub", "top.txt"]);
+        assert_glob(&mut s, &fds, "*/", &["Sub//"]);
+    }
+
+    #[test]
+    fn glob_star_short_recurses_with_and_without_suffix() {
+        let (_dir, mut s, fds) = fixture();
+        assert_glob(&mut s, &fds, "**", &["Sub", "top.txt"]);
+        s.shell.options.insert("globstarshort");
+        for pattern in ["**", "***", "**/*"] {
+            assert_glob(&mut s, &fds, pattern, &["Sub", "Sub/Note.txt", "top.txt"]);
+        }
+        assert_glob(&mut s, &fds, "**.txt", &["Sub/Note.txt", "top.txt"]);
+    }
 }
 
 #[cfg(test)]
