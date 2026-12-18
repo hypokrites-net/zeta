@@ -905,6 +905,14 @@ fn perform<T: Terminal>(
         }
         return Ok(true);
     }
+    if e.listmax_asking() {
+        let key = match decoder.raw(t, None)? {
+            Input::Byte(b) => Some(b),
+            _ => None,
+        };
+        shell.editor.as_mut().unwrap().answer_listmax(key);
+        return Ok(true);
+    }
     let local = if e.menu.as_ref().is_some_and(|menu| menu.selecting()) {
         Some("menuselect")
     } else if e.named.is_some() {

@@ -137,6 +137,30 @@ impl Menu {
     }
 }
 impl super::Editor {
+    // True while LISTMAX's question waits for its one-key answer.
+    pub(super) fn listmax_asking(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.held.is_some())
+    }
+
+    // Answers LISTMAX's question with one key, as zsh does: y, Y, space or
+    // tab shows the held listing; any other key (n, Enter, ^C, ...) drops it.
+    // The key is never inserted.
+    pub(super) fn answer_listmax(&mut self, key: Option<u8>) {
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let Some(held) = menu.held.take() else {
+            return;
+        };
+        if menu.values.is_empty() {
+            self.menu = None;
+        }
+        self.message.clear();
+        if matches!(key, Some(b'y' | b'Y' | b' ' | b'\t')) {
+            self.listing = held;
+        }
+    }
+
     pub(super) fn menu_key(&mut self, widget: &str) -> bool {
         if !self.menu.as_ref().is_some_and(|m| m.original.is_some()) {
             return false;
@@ -1920,7 +1944,14 @@ mod y01 {
         )));
         let mut out = vec![];
         for w in widgets {
-            let _ = sh.complete(w, Some(b"_item"), &fds).unwrap();
+            // "key:X" answers a waiting question with the one key X.
+            if let Some(k) = w.strip_prefix("key:") {
+                let e = sh.editor.as_mut().unwrap();
+                assert!(e.listmax_asking());
+                e.answer_listmax(k.bytes().next());
+            } else {
+                let _ = sh.complete(w, Some(b"_item"), &fds).unwrap();
+            }
             let e = sh.editor.as_mut().unwrap();
             out.push((
                 e.line.text.iter().collect(),
@@ -2011,5 +2042,28 @@ mod y01 {
         );
         assert!(lines[0].1.is_empty(), "{:?}", lines[0]);
         assert!(lines[0].2.contains("30 possibilities"));
+    }
+
+    #[test]
+    fn listmax_question_reads_one_key() {
+        let setup = "_item() { compadd -- w{1..30}; }; LISTMAX=20";
+        for key in ["y", "Y", " ", "\t"] {
+            let out = run(setup, "print w", &["list-choices", &format!("key:{key}")]);
+            assert!(out[1].1.contains("w30"), "{key:?}");
+            assert!(out[1].2.is_empty());
+            assert_eq!(out[1].0, "print w");
+        }
+        for key in ["n", "\r", "\x03", "x"] {
+            let out = run(
+                setup,
+                "print w",
+                &["list-choices", &format!("key:{key}"), "list-choices"],
+            );
+            assert!(out[1].1.is_empty(), "{key:?}");
+            assert!(out[1].2.is_empty());
+            assert_eq!(out[1].0, "print w");
+            // Dismissed: the next completion asks afresh.
+            assert!(out[2].2.contains("30 possibilities"));
+        }
     }
 }
