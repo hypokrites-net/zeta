@@ -29,37 +29,45 @@ impl Shell<'_> {
         value: &[u8],
         fds: &Descriptors,
     ) -> Option<Vec<Vec<u8>>> {
-        let extra = match self.get("zsh_directory_name_functions") {
-            Some(Data::Array(names)) => names,
-            _ => Vec::new(),
-        };
-        for hook in
-            std::iter::once(b"zsh_directory_name".as_slice()).chain(extra.iter().map(Vec::as_slice))
-        {
-            if !self.functions.contains_key(hook)
-                || self.callstack.iter().any(|frame| frame.name == hook)
+        use std::ops::ControlFlow::{Break, Continue};
+        let try_hook = |sh: &mut Self, hook: &[u8]| {
+            if !sh.functions.contains_key(hook)
+                || sh.callstack.iter().any(|frame| frame.name == hook)
             {
-                continue;
+                return Continue(());
             }
-            let status = self.last;
-            let pipeline = self.pipeline.clone();
-            let result = self.call_function(hook, &[mode.to_vec(), value.to_vec()], fds);
-            if self.jump.is_some() {
-                return None;
+            let status = sh.last;
+            let pipeline = sh.pipeline.clone();
+            let result = sh.call_function(hook, &[mode.to_vec(), value.to_vec()], fds);
+            if sh.jump.is_some() {
+                return Break(None);
             }
-            self.last = status;
-            self.pipeline = pipeline;
+            sh.last = status;
+            sh.pipeline = pipeline;
             match result {
                 Ok(0) => {
-                    if let Some(Data::Array(reply)) = self.get("reply") {
-                        return Some(reply);
+                    if let Some(Data::Array(reply)) = sh.get("reply") {
+                        return Break(Some(reply));
                     }
                 }
                 Err(error) => {
-                    self.report(error, fds, None);
-                    return None;
+                    sh.report(error, fds, None);
+                    return Break(None);
                 }
                 _ => {}
+            }
+            Continue(())
+        };
+        if let Break(reply) = try_hook(self, b"zsh_directory_name") {
+            return reply;
+        }
+        // The primary function can install fallbacks for this lookup.
+        // Snapshot them once so later hooks cannot change the iteration.
+        if let Some(Data::Array(names)) = self.get("zsh_directory_name_functions") {
+            for hook in names {
+                if let Break(reply) = try_hook(self, &hook) {
+                    return reply;
+                }
             }
         }
         None

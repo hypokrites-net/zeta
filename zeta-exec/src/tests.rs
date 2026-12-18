@@ -1995,6 +1995,25 @@ fn exporting_a_tie_exports_only_the_scalar() {
 }
 
 #[test]
+fn d01_primary_hook_can_select_fallback_for_each_direction() {
+    expect(
+        r#"
+        hash -d project=$PWD
+        zsh_directory_name() {
+            zsh_directory_name_functions=(lookup_$1)
+            return 1
+        }
+        lookup_n() { [[ $2 = project ]] && reply=(/dynamic) }
+        lookup_d() { [[ $2 = $PWD ]] && reply=(project ${#2}) }
+        print -P %~
+        print ~[project]/src
+    "#,
+        0,
+        "~[project]\n/dynamic/src\n",
+    );
+}
+
+#[test]
 fn d01_dynamic_names_expand_both_ways_and_decline_unknown_names() {
     let (status, out, err) = eval(
         r#"
