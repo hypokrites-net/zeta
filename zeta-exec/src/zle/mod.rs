@@ -25,7 +25,7 @@ use editor::{Memory, Outcome};
 
 // An empty editor, for tests outside zle that run code as if a line were
 // being edited.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn test_editor() -> crate::Shared<Editor> {
     crate::Shared::new(Editor::new("", "", 1, Memory::default(), false, false))
 }
