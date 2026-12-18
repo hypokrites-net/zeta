@@ -71,7 +71,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("zsh/attr", "b:zgetattr b:zsetattr b:zdelattr b:zlistattr"),
     ("zsh/clone", "b:clone"),
     ("zsh/param/private", "b:private"),
-    ("zsh/stat", "b:stat b:zstat"),
+    (stat::NAME, stat::FEATURES),
     (
         "zsh/files",
         "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync",
@@ -100,13 +100,13 @@ fn derived_autoload_name(module: &str) -> String {
         .unwrap_or(module)
         .replace('/', "_")
 }
-// zsh's mkbltnmlst.sh registers autofeatures at startup only for modules
-// whose .mdd says load=yes. load=no builtins stay out of $builtins until
-// zmodload, while resolve() can still boot them on first use.
-fn registered_before_load(module: &str) -> bool {
+// Most implicit load=no stubs stay hidden until first use. stat has no
+// implicit stubs, so any pending entry for it came from zmodload -ab.
+fn visible_before_load(module: &str) -> bool {
     matches!(
         module,
-        "zsh/compctl"
+        stat::NAME
+            | "zsh/compctl"
             | "zsh/complete"
             | "zsh/complist"
             | "zsh/computil"
@@ -145,7 +145,7 @@ impl Default for Modules {
         for &(module, list) in CATALOG {
             if !matches!(
                 module,
-                "zsh/mathfunc" | "zsh/param/private" | "zsh/stat" | "zsh/files" | "zsh/mapfile"
+                "zsh/mathfunc" | "zsh/param/private" | stat::NAME | "zsh/files" | "zsh/mapfile"
             ) {
                 for f in list.split_ascii_whitespace() {
                     auto.insert(f.into(), module.into());
@@ -257,7 +257,7 @@ impl Modules {
         }
         let pending = self.autoload.get(&feature).is_some_and(|module| {
             !self.loaded.contains_key(module)
-                && registered_before_load(module)
+                && visible_before_load(module)
                 && !self.shadowed_autoloads.contains(&feature)
         });
         pending.then_some("undefined")
@@ -268,7 +268,7 @@ impl Modules {
             .flatten()
             .map(String::as_str)
             .chain(self.autoload.iter().filter_map(|(feature, module)| {
-                (!self.loaded.contains_key(module) && registered_before_load(module))
+                (!self.loaded.contains_key(module) && visible_before_load(module))
                     .then_some(feature.as_str())
             }))
             .filter_map(|f| f.strip_prefix("b:"))
@@ -326,6 +326,7 @@ mod curses;
 mod ftp;
 mod net;
 mod services;
+mod stat;
 mod system;
 pub(super) use services::{fixed_zone, format_time};
 impl Shell<'_> {
