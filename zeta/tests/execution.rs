@@ -15,6 +15,48 @@ fn shell_command() -> Command {
 }
 
 #[test]
+fn zpty_drives_a_child_and_drains_its_reply_through_a_pipe() {
+    use std::time::{Duration, Instant};
+    let mut child = shell_command()
+        .args([
+            "-fc",
+            r#"
+            zmodload zsh/zpty || exit 10
+            zpty p 'print -n READY; read -r line; print -r -- "received=$line"' || exit 11
+            zpty -rm p REPLY '*READY' || exit 12
+            [[ $REPLY == *READY ]] || exit 13
+            zpty -n -w p ab ef || exit 14
+            zpty -w p cd || exit 15
+            { zpty -r p } | while read -r line; do
+                [[ $line == *'received=ab efcd'* ]] && found=yes
+            done
+            [[ $found == yes ]] || exit 16
+            zpty -r p REPLY && exit 17
+            [[ -z $REPLY ]] || exit 18
+            zpty -d p || exit 19
+            zpty p 'print again' || exit 20
+            zpty -r p REPLY '*again' || exit 21
+            zpty -d
+        "#,
+        ])
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "zpty driver exited with {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("zpty driver timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn cli_fixture_discards_parent_history_trace_and_startup_settings() {
     let home = tempdir().unwrap();
     let parent = tempdir().unwrap();

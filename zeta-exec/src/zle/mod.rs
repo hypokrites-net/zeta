@@ -1208,6 +1208,7 @@ impl Interactive {
         let mut initial = String::new();
         let mut memory = Memory::default();
         let mut decoder = Decoder::default();
+        let mut query = term.supports_queries();
         self.shell.options.insert("zle");
         self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
@@ -1265,10 +1266,27 @@ impl Interactive {
             editor.line.event = number;
             self.shell.editor = Some(crate::Shared::new(editor));
             let run = (|| {
+                let extensions = self
+                    .shell
+                    .get(".term.extensions")
+                    .map(|d| d.fields())
+                    .unwrap_or_default();
+                term.bracketed_paste(!extensions.iter().any(|s| s == b"-bracketed-paste"));
                 term.enter()?;
+                if std::mem::take(&mut query) {
+                    terminal::query(term, &mut self.shell, &self.fds, &mut decoder, extensions)?;
+                }
                 let size = term.size()?;
                 self.shell.editor_dimensions(size);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
+                // On a terminal without clear-to-EOL, blank the initial cell
+                // of an empty prompt and return to the editing column.
+                if left.is_empty()
+                    && right.is_empty()
+                    && self.shell.setting("TERM", "unknown").is_empty()
+                {
+                    term.write(b" \r")?;
+                }
                 let mut display = Display::default();
                 let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
                     frame.paint(term, &mut display, &left, &right)
