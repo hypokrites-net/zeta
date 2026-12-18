@@ -223,8 +223,18 @@ impl Shell<'_> {
         Ok(0)
     }
     pub(super) fn dispatch_trap(&mut self, sig: &str, fds: &Descriptors) -> bool {
-        if self.in_trap || self.replaced {
+        if self.replaced || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR" | "EXIT") {
             return false;
+        }
+        let n = NAMES
+            .iter()
+            .position(|&s| s == sig)
+            .unwrap_or(if sig == "ZERR" { 32 } else { 33 });
+        let bit = 1u64 << n;
+        // Consume a self-signal already being handled. Falling through would
+        // send it to the host process instead of the shell.
+        if self.active_traps & bit != 0 {
+            return true;
         }
         let func = format!("TRAP{sig}").into_bytes();
         let body = self.traps.get(sig).cloned();
@@ -234,15 +244,11 @@ impl Shell<'_> {
         let status = self.last;
         let pipeline = self.pipeline.clone();
         let jump = self.jump.take();
-        self.in_trap = true;
+        self.active_traps |= bit;
         self.eval_context.push("trap".into());
         let result = if let Some(body) = body {
             self.evaluate(&body, self.name, fds)
         } else {
-            let n = NAMES
-                .iter()
-                .position(|&s| s == sig)
-                .unwrap_or(if sig == "ZERR" { 32 } else { 33 });
             let r = self.call_function(&func, &[n.to_string().into_bytes()], fds);
             if matches!(r,Ok(n) if n!=0) && sig != "EXIT" && self.jump.is_none() {
                 self.jump = Some(Jump::Return);
@@ -250,7 +256,7 @@ impl Shell<'_> {
             r
         };
         self.eval_context.pop();
-        self.in_trap = false;
+        self.active_traps &= !bit;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
         if matches!(self.jump, None | Some(Jump::Funcnest))
             || sig == "ZERR" && self.jump.is_some_and(Jump::is_expansion_error)
@@ -277,12 +283,12 @@ impl Shell<'_> {
     }
     #[cfg(windows)]
     pub(super) fn child_trap(&mut self, fds: &Descriptors) {
-        if !self.in_trap && self.jobs.completed_children() {
+        if self.active_traps == 0 && self.jobs.completed_children() {
             self.dispatch_trap("CHLD", fds);
         }
     }
     pub(super) fn pending_signals(&mut self, fds: &Descriptors) -> Option<i32> {
-        if self.host.is_none() || self.in_trap {
+        if self.host.is_none() || self.active_traps != 0 {
             return None;
         }
         #[cfg(windows)]

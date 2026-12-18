@@ -268,7 +268,7 @@ struct Runtime {
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     host: Option<signals::Host>,
     traps: Shared<BTreeMap<String, Vec<u8>>>,
-    in_trap: bool,
+    active_traps: u64,
     replaced: bool,
     owns_process: bool,
     suppress_error: ErrorSuppression,
@@ -829,7 +829,7 @@ fn runtime_from_environment(
         fd_handlers: Default::default(),
         host: None,
         traps: Default::default(),
-        in_trap: false,
+        active_traps: 0,
         replaced: false,
         owns_process: false,
         suppress_error: ErrorSuppression::None,
@@ -1079,11 +1079,12 @@ impl<'a> Shell<'a> {
             }
         };
         let line = self.line;
-        let start = if self.in_trap && self.eval_context.last().is_some_and(|s| s == "trap") {
-            self.line
-        } else {
-            1
-        };
+        let start =
+            if self.active_traps != 0 && self.eval_context.last().is_some_and(|s| s == "trap") {
+                self.line
+            } else {
+                1
+            };
         let result = self.evaluate_script(&script, source, name, fds, Some(start), options);
         self.line = line;
         result
@@ -1328,12 +1329,7 @@ impl<'a> Shell<'a> {
                 continue;
             }
             let before = self.options.contains("debugbeforecmd");
-            if before
-                && !self.in_trap
-                && (self.traps.contains_key("DEBUG")
-                    || self.functions.contains_key(b"TRAPDEBUG".as_slice()))
-            {
-                self.line = self.source_line(item.source).unwrap_or(self.line);
+            if before && self.prepare_debug(item.source) {
                 let errexit = self.options.remove("errexit");
                 let command = functions::debug_command(item, self.script, self.encoding);
                 let previous = self.variables.replace(
@@ -1382,15 +1378,12 @@ impl<'a> Shell<'a> {
                     }
                     self.error_handled = false;
                     let checked_in_body = self.eval_pipeline(pipe, effective);
-                    if !before {
-                        self.dispatch_trap("DEBUG", effective);
-                    }
                     self.pending_signals(effective);
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
                         && !checked_in_body
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
-                        && (!self.in_trap || funcnest)
+                        && (self.active_traps == 0 || funcnest)
                         && !self.error_handled
                         && (self.jump.is_none()
                             || self.jump.is_some_and(Jump::is_expansion_error)
@@ -1430,11 +1423,31 @@ impl<'a> Shell<'a> {
                     }
                 }
             }
+            // DEBUG observes one whole sublist. A group or sourced script
+            // may have left the line at its last inner command.
+            if !before && self.prepare_debug(item.source) {
+                self.dispatch_trap("DEBUG", effective);
+                if revision != self.fd_revision {
+                    self.update_descriptors(revision, effective);
+                    revision = self.fd_revision;
+                }
+            }
             if self.jump.is_some() {
                 break;
             }
         }
         self.last
+    }
+
+    fn prepare_debug(&mut self, source: &str) -> bool {
+        if self.active_traps != 0
+            || !(self.traps.contains_key("DEBUG")
+                || self.functions.contains_key(b"TRAPDEBUG".as_slice()))
+        {
+            return false;
+        }
+        self.line = self.source_line(source).unwrap_or(self.line);
+        true
     }
 
     fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> bool {

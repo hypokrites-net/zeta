@@ -2159,6 +2159,54 @@ fn alias_token_boundary_quoted_control() {
 }
 
 #[test]
+fn debug_positions_across_source_and_function() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("lib"), "\nf() {\n  true && true\n}\nf\n").unwrap();
+    for (mode, expected) in [
+        (
+            "setopt",
+            "4 source ./lib\n2 zsh:4 ./lib:0 f () {\n\ttrue && true\n}\n5 zsh:4 ./lib:0 f\n1 ./lib:5 ./lib:2 true && true\n",
+        ),
+        (
+            "unsetopt",
+            "2\n2 zsh:4 ./lib:0\n1 ./lib:5 ./lib:2\n5 zsh:4 ./lib:0\n4\n",
+        ),
+    ] {
+        let script = format!(
+            "{mode} debugbeforecmd\ntrap 'print -r -- $LINENO $funcfiletrace[1] $funcsourcetrace[1] $ZSH_DEBUG_CMD' DEBUG\n\nsource ./lib"
+        );
+        let (status, out, err) = eval_at(&script, dir.path());
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, expected, "{mode}");
+    }
+}
+
+#[test]
+fn debug_positions_after_short_circuit_and_group() {
+    expect(
+        "unsetopt debugbeforecmd\ntrap 'print $LINENO $ZSH_DEBUG_CMD' DEBUG\ntrue && true || false\n{\n  true\n}",
+        0,
+        "2\n3\n5\n4\n",
+    );
+}
+
+#[test]
+fn debug_positions_nested_term() {
+    let dir = tempdir().unwrap();
+    let mut state = new_runtime("zsh", dir.path().into(), &[]);
+    // Interactive shells ignore an unhandled self-TERM even if dispatch regresses.
+    state.options.insert("interactive");
+    let (status, out, err) = eval_in(
+        "trap 'print term $LINENO $ZSH_DEBUG_CMD; kill -TERM $$' TERM\ntrap 'kill -TERM $$; print debug $LINENO $ZSH_DEBUG_CMD' DEBUG\ntrue",
+        state,
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "term 3 true\ndebug 3 true\n", "")
+    );
+}
+
+#[test]
 fn debug_handler_reports_the_calling_function_and_relative_line() {
     expect(
         "f() {\nsetopt localtraps; unsetopt debugbeforecmd\nh() { print $functrace[1] }\ntrap h DEBUG\n:\n}; f",

@@ -720,7 +720,7 @@ impl Shell<'_> {
             }
             let pattern = args.get(1).map(|s| self.compile_pattern(s)).transpose()?;
             let last = args.get(1).and_then(|s| final_literal(s));
-            let interruptible = self.host.is_some() && !self.in_trap;
+            let interruptible = self.host.is_some() && self.active_traps == 0;
             loop {
                 let result = if args.is_empty() {
                     p.copy_output(platform::file(fds, 1)?, has('t'), interruptible)
