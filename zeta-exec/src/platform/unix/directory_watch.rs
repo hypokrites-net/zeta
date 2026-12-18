@@ -95,6 +95,10 @@ impl Queue {
     }
 }
 
+// Test directories that behave like a filesystem without inotify.
+#[cfg(test)]
+pub(crate) static UNWATCHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 pub(crate) struct DirectoryWatch {
     instance: Arc<Instance>,
     wd: i32,
@@ -109,8 +113,21 @@ impl DirectoryWatch {
     }
 
     pub(crate) fn listing(path: &Path) -> Option<(Arc<Self>, std::fs::ReadDir)> {
+        #[cfg(test)]
+        if UNWATCHED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| path.starts_with(p))
+        {
+            return None;
+        }
+        // Resolving a drive path costs a round trip per component.
+        if Self::windows_mount(path) {
+            return None;
+        }
         let resolved = path.canonicalize().ok()?;
-        if Self::windows_mount(&resolved) || Self::windows_mount(path) {
+        if Self::windows_mount(&resolved) {
             return None;
         }
         let name = std::ffi::CString::new(resolved.as_os_str().as_bytes()).ok()?;

@@ -91,6 +91,18 @@ pub fn test_dir() -> PathBuf {
     // The dispatch worktree sits one level below the Liminal source root.
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../zsh-forks/zsh/Test")
 }
+/// The Test directory as zeta reads it from ZETA_ZSH_TEST_DIR. zeta refuses
+/// an fpath root with `..` components, and on Unix `path::absolute` keeps
+/// them, so the default dispatch path is resolved there.
+pub fn shell_test_dir() -> io::Result<PathBuf> {
+    shell_dir(&test_dir())
+}
+fn shell_dir(dir: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    return fs::canonicalize(dir);
+    #[cfg(not(unix))]
+    std::path::absolute(dir)
+}
 pub fn suite_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = vec![];
     for entry in fs::read_dir(dir).map_err(|e| {
@@ -162,6 +174,27 @@ mod tests {
         ] {
             assert_eq!(case_chunks(name, data).len(), count, "{name}");
         }
+    }
+
+    #[test]
+    fn shell_test_dir_has_no_parent_components() {
+        let tmp = tempfile::tempdir().unwrap();
+        let test = tmp.path().join("zsh/Test");
+        fs::create_dir_all(&test).unwrap();
+        fs::create_dir(tmp.path().join("other")).unwrap();
+        let dir = shell_dir(&tmp.path().join("other/../zsh/Test")).unwrap();
+        assert!(dir.is_absolute());
+        assert!(
+            !dir.components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "{}",
+            dir.display()
+        );
+        assert!(dir.ends_with("zsh/Test"));
+        assert_eq!(
+            fs::canonicalize(&dir).unwrap(),
+            fs::canonicalize(&test).unwrap()
+        );
     }
 
     #[test]

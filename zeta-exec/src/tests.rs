@@ -5889,13 +5889,20 @@ fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
         }
         check"#,
         0,
-        concat!(
-            "callee:visible:0:0:0:0:0\n",
-            "vals:16#2A|1.50|two|a b|2|HELLO|world|[abcd]|[  ab]|[0007]|x y z|fixed|p/q\n",
-            "list:typeset -r ro=fixed\n",
-            "up=hello\n",
-            "local readonly ro\n",
-            "noexp:updated:scalar-local\n",
+        &format!(
+            "callee:visible:0:0:0:0:0\n\
+             vals:16#2A|1.50|two|a b|2|HELLO|world|[abcd]|[  ab]|[0007]|x y z|fixed|p/q\n\
+             {}\nup=hello\n{}\nnoexp:updated:scalar-local\n",
+            if cfg!(target_os = "linux") {
+                "list:typeset -rh ro=fixed"
+            } else {
+                "list:typeset -r ro=fixed"
+            },
+            if cfg!(target_os = "linux") {
+                "local hide readonly ro"
+            } else {
+                "local readonly ro"
+            },
         ),
     );
 
@@ -7545,3 +7552,6 @@ fn glob_subst_keeps_native_fpath_separators_for_the_compinit_file_count() {
     );
     assert_eq!((status.last, out.as_str(), err.as_str()), (0, "2\n", ""));
 }
+#[cfg(target_os = "linux")]
+#[path = "linux_tests.rs"]
+mod linux_tests;

@@ -295,10 +295,10 @@ mod tests {
     #[cfg(unix)]
     fn make_trusted(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                make_trusted(parent);
-            }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            make_trusted(parent);
         }
         if !path.exists() {
             fs::create_dir(path).unwrap();
@@ -325,10 +325,10 @@ mod tests {
     #[cfg(unix)]
     fn make_untrusted(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                make_trusted(parent);
-            }
+        if let Some(parent) = path.parent()
+            && !parent.exists()
+        {
+            make_trusted(parent);
         }
         if !path.exists() {
             fs::create_dir(path).unwrap();

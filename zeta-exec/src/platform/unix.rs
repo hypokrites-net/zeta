@@ -1367,6 +1367,43 @@ pub(crate) fn read_event(
 mod directory_watch;
 #[cfg(target_os = "linux")]
 pub(crate) use directory_watch::DirectoryWatch;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use directory_watch::UNWATCHED;
+
+/// A PATH directory's identity and modification time. Creating, deleting or
+/// renaming an entry updates the time, and following a retargeted link
+/// changes the identity. One stat, for directories no watch covers (a
+/// Windows drive under WSL, or a filesystem without inotify).
+/// `Err` when the path does not exist; `Ok(None)` when it is not a directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_stamp(path: &Path) -> Result<Option<u64>, ()> {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let meta = match path.metadata() {
+        Ok(meta) => meta,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(());
+        }
+        Err(_) => return Ok(None),
+    };
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()).hash(&mut hasher);
+    Ok(Some(hasher.finish()))
+}
+
+/// Every Linux directory has a usable stamp (see `directory_stamp`).
+#[cfg(target_os = "linux")]
+pub(crate) fn stamped_volume(_: &Path) -> bool {
+    true
+}
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]

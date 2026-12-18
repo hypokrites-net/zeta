@@ -904,6 +904,10 @@ pub(crate) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Op
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use os::DirectoryWatch;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use unix::UNWATCHED;
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{directory_stamp, stamped_volume};
 #[cfg(windows)]
 pub(crate) use windows::{directory_stamp, stamped_volume};
 #[cfg(not(any(windows, target_os = "linux")))]

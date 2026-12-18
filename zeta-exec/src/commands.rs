@@ -41,11 +41,11 @@ struct Directory {
     observed: Arc<HashSet<Vec<u8>>>,
     // Without a watch, the directory's last-write time when it was listed:
     // an unchanged stamp lets a lookup rule a name out without probing.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     stamp: Option<u64>,
     // The last stamp comparison and when it was made. Shared by the table's
     // clones; a rescan starts a new one.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     verified: Arc<Mutex<Option<(std::time::Instant, bool)>>>,
     // Listed, but nothing tells a later lookup it is unchanged (a remote
     // or non-notifying filesystem).
@@ -85,7 +85,7 @@ impl Directory {
         };
         let mut observed = HashSet::new();
         // Taken before the listing, so a change during it shows as a new stamp.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut stamp = platform::stamped_volume(&self.path)
             .then(|| platform::directory_stamp(&self.path).ok().flatten())
             .flatten();
@@ -103,7 +103,7 @@ impl Directory {
                 budget.charge(0)?;
                 let Ok(file) = file else {
                     watch = None;
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     {
                         stamp = None;
                     }
@@ -112,9 +112,9 @@ impl Directory {
 
                 let name = file.file_name();
                 let path = self.path.join(&name);
-                #[cfg(unix)]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let tracked = watch.is_some();
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 let tracked = watch.is_some() || stamp.is_some();
                 if tracked {
                     #[cfg(unix)]
@@ -172,7 +172,7 @@ impl Directory {
             }
         } else {
             watch = None;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 stamp = None;
             }
@@ -195,7 +195,7 @@ impl Directory {
             self.entries = Arc::new(entries);
             self.scanned = true;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.stamp = if watch.is_some() { None } else { stamp };
             self.verified = Default::default();
@@ -208,7 +208,7 @@ impl Directory {
     // Whether a later lookup can rule names out without probing (a local
     // directory). Anything else is remote or unreadable.
     fn tracked(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.stamp.is_some() {
             return true;
         }
@@ -218,7 +218,7 @@ impl Directory {
     // stamp comparison stays good for STAMP_TRUST: every typed prefix would
     // otherwise query each PATH directory again. A command run from the
     // line, and anything outside the editor, always compares live.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn unchanged(&self, editing: bool) -> bool {
         let mut verified = self.verified.lock().unwrap();
         if editing
@@ -238,11 +238,11 @@ impl Directory {
     // A listed local directory whose stamp moved: list it again so lookups
     // can rule names out without probing.
     fn stale(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.scanned && !self.remote && self.watch.is_none() && !self.unchanged(false)
         }
-        #[cfg(unix)]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             false
         }
@@ -260,11 +260,18 @@ impl Directory {
         if self.observed.contains(key) {
             return false;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.watch.is_none() {
+            // Outside the editor, a Linux directory that was not listed (missing
+            // or unreadable) is probed live. While editing, a missing one is
+            // ruled out like a stamped one, for STAMP_TRUST.
+            #[cfg(target_os = "linux")]
+            if self.stamp.is_none() && (!editing || self.relative.is_some()) {
+                return false;
+            }
             return self.unchanged(editing);
         }
-        #[cfg(unix)]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = editing;
         self.watch.as_ref().is_some_and(|w| !w.changed())
     }
@@ -280,16 +287,65 @@ impl Directory {
         }
     }
 }
-// How long the editor trusts a stamp comparison (see Directory::unchanged).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const STAMP_TRUST: std::time::Duration = std::time::Duration::from_secs(1);
+
+// A Windows drive under WSL answers each stat with a round trip to the host
+// (about a millisecond per PATH directory). Once a clean comparison is older
+// than STAMP_TRUST, one thread compares again for the whole PATH, while the
+// editor keeps the last verdict until it lands. A changed or never compared
+// directory is still compared live.
+#[cfg(target_os = "linux")]
+fn refresh_expired_stamps(directories: &[Directory]) {
+    let now = std::time::Instant::now();
+    let expired: Vec<_> = directories
+        .iter()
+        .filter(|d| d.watch.is_none() && d.scanned && d.relative.is_none())
+        .filter(|d| {
+            let mut verified = d.verified.lock().unwrap();
+            match *verified {
+                Some((when, true)) if when.elapsed() >= STAMP_TRUST => {
+                    // Claimed: a later key keeps the verdict, no second thread.
+                    *verified = Some((now, true));
+                    true
+                }
+                _ => false,
+            }
+        })
+        .map(|d| (d.path.clone(), d.stamp, d.verified.clone()))
+        .collect();
+    if expired.is_empty() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("zeta-path-stamps".into())
+        .spawn(move || {
+            for (path, stamp, verified) in expired {
+                let unchanged = match platform::directory_stamp(&path) {
+                    Ok(now) => stamp.is_some_and(|stamp| now == Some(stamp)),
+                    Err(()) => true,
+                };
+                *verified.lock().unwrap() = Some((std::time::Instant::now(), unchanged));
+            }
+        });
+    if spawned.is_err() {
+        // Without the thread, the next lookup compares live again.
+        for d in directories.iter().filter(|d| d.watch.is_none()) {
+            let mut verified = d.verified.lock().unwrap();
+            if verified.is_some_and(|(when, _)| when == now) {
+                *verified = None;
+            }
+        }
+    }
+}
+
 // While a prompt waits for its first keys, the prefetch thread compares the
 // stamps again before the editor's comparisons expire, for at most this long.
 // The first key after a pause then rules names out without a query per PATH
 // directory (about 5 ms over 100 entries).
 #[cfg(windows)]
 const STAMP_REFRESH_FOR: std::time::Duration = std::time::Duration::from_secs(30);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn verify_stamps(directories: &[Directory]) {
     for dir in directories {
         if dir.scanned && dir.watch.is_none() && dir.relative.is_none() {
@@ -297,6 +353,7 @@ fn verify_stamps(directories: &[Directory]) {
         }
     }
 }
+
 #[cfg(windows)]
 fn fold(name: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(name) {
@@ -328,7 +385,8 @@ struct Table {
 enum Index<'a> {
     Refresh,
     // Background fill before the first key: the local PATH prefix, stopping
-    // after the first directory that cannot be watched (a remote suffix).
+    // after the first directory with neither a watch nor a stamp (a remote
+    // suffix). A stamped Windows drive under WSL is listed too.
     Prefetch,
     Visible,
     All,
@@ -458,6 +516,10 @@ impl Table {
             let key = folded.as_slice();
             #[cfg(not(windows))]
             let key = name.as_encoded_bytes();
+            #[cfg(target_os = "linux")]
+            if sh.editor.is_some() {
+                refresh_expired_stamps(&self.directories);
+            }
             return self.directories.iter().find_map(|dir| {
                 if dir.can_exclude(key, sh.editor.is_some()) {
                     return None;
@@ -566,10 +628,9 @@ impl Shell<'_> {
             // stamp comparisons the first keys would otherwise make.
             if table.exhausted
                 || cfg!(not(windows))
-                    && table
-                        .directories
-                        .iter()
-                        .all(|d| d.scanned || d.relative.is_some())
+                    && table.directories.iter().all(|d| {
+                        d.scanned && (d.watch.is_some() || !d.tracked()) || d.relative.is_some()
+                    })
             {
                 return;
             }
@@ -596,7 +657,7 @@ impl Shell<'_> {
                 let mut snapshot = snapshot;
                 let original = snapshot.directories.clone();
                 snapshot.index(&cx, Index::Prefetch);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 verify_stamps(&snapshot.directories);
                 #[cfg(windows)]
                 let (directories, generation) = (snapshot.directories.clone(), snapshot.prefetches);
@@ -1231,6 +1292,116 @@ mod tests {
         assert!(sh.find_command(OsStr::new("e"), false).is_none());
         assert_eq!(platform::PATH_PROBES.get(), 0);
         assert!(sh.command_parameter(b"last").is_some());
+    }
+
+    // T567: a Windows drive under WSL has no inotify. Its PATH directories are
+    // listed by the prefetch before the first key, and every typed prefix of
+    // a command name is ruled out by their stamps, without a listing or a
+    // probe on the editor's thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unwatched_directories_are_prefetched_and_ruled_out_by_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b", "c"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        tool(&dir.path().join("c").join("last"));
+        platform::UNWATCHED
+            .lock()
+            .unwrap()
+            .push(dir.path().to_owned());
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"path=($PWD/a $PWD/b $PWD/c $PWD/missing); setopt hashlistall",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        sh.prefetch_commands();
+        drop(sh.command_cache.0.1.lock().unwrap());
+        {
+            let guard = sh.command_table();
+            let table = guard.as_ref().unwrap();
+            assert!(
+                table
+                    .directories
+                    .iter()
+                    .all(|d| d.scanned && d.watch.is_none())
+            );
+            // A missing entry is ruled out while editing, probed otherwise.
+            let missing = &table.directories[3];
+            assert!(missing.can_exclude(b"e", true));
+            assert!(!missing.can_exclude(b"e", false));
+        }
+        platform::PATH_PROBES.set(0);
+        for prefix in ["e", "ec", "ech"] {
+            assert!(sh.find_command(OsStr::new(prefix), false).is_none());
+            assert!(sh.command_parameter(prefix.as_bytes()).is_none());
+        }
+        assert_eq!(platform::PATH_PROBES.get(), 3, "only the missing directory");
+        assert!(sh.command_parameter(b"last").is_some());
+        // A new entry moves the stamp, so the name is probed and found.
+        let bin = dir.path().join("a");
+        tool(&bin.join("ech"));
+        assert_eq!(
+            sh.find_command(OsStr::new("ech"), false),
+            Some(bin.join("ech"))
+        );
+        platform::UNWATCHED
+            .lock()
+            .unwrap()
+            .retain(|p| p != dir.path());
+    }
+
+    // T567: after a pause longer than STAMP_TRUST, the next key must not stat
+    // every unwatched PATH directory itself. It keeps the last verdict and one
+    // thread compares again; its result is used from then on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expired_stamps_are_compared_off_the_editor_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        platform::UNWATCHED
+            .lock()
+            .unwrap()
+            .push(dir.path().to_owned());
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD/bin); hash -f", "test", &fds)
+            .unwrap();
+        let verified = {
+            let guard = sh.command_table();
+            let d = &guard.as_ref().unwrap().directories[0];
+            assert!(d.watch.is_none() && d.stamp.is_some());
+            assert!(d.can_exclude(b"new", false));
+            d.verified.clone()
+        };
+        let expired = std::time::Instant::now() - STAMP_TRUST * 2;
+        *verified.lock().unwrap() = Some((expired, true));
+        tool(&bin.join("new"));
+        let directories = sh.command_table().as_ref().unwrap().directories.clone();
+        refresh_expired_stamps(&directories);
+        // The claimed verdict serves the editor until the thread lands.
+        let claimed = verified.lock().unwrap().unwrap();
+        assert!(claimed.0 > expired);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while verified.lock().unwrap().unwrap() == claimed {
+            assert!(std::time::Instant::now() < deadline, "no refresh landed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!directories[0].can_exclude(b"new", true));
+        assert_eq!(
+            sh.find_command(OsStr::new("new"), false),
+            Some(bin.join("new"))
+        );
+        platform::UNWATCHED
+            .lock()
+            .unwrap()
+            .retain(|p| p != dir.path());
     }
 
     #[cfg(windows)]
