@@ -9,6 +9,36 @@ use std::{
 
 const CAPTURE_LIMIT: u64 = 64 << 20;
 
+#[test]
+fn pattern_and_word_split_order() {
+    // zsh Expansion rules 7, 11 and 17. Nesting finishes the inner
+    // split before the outer modifier sees each resulting word.
+    let dir = tempfile::tempdir().unwrap();
+    for (code, expected) in [
+        ("v='xa xb'; print -l -- ${(s: :)v#x}", "a\nxb\n"),
+        ("v='xa xb'; print -l -- ${${(s: :)v}#x}", "a\nb\n"),
+        ("v=xa,xb; print -l -- ${(s:,:)v/x/y}", "ya\nxb\n"),
+        ("v=xa,xb; print -l -- ${${(s:,:)v}/x/y}", "ya\nyb\n"),
+        ("v='ax bx'; print -l -- ${=v%%x}", "ax\nb\n"),
+        ("v='ax bx'; print -l -- ${${=v}%%x}", "a\nb\n"),
+        ("v=$'ax\\nbx'; print -l -- ${(f)v%x}", "ax\nb\n"),
+        ("v=$'ax\\nbx'; print -l -- ${${(f)v}%x}", "a\nb\n"),
+        ("v='xxa xxb'; print -l -- ${(z)v//x/y}", "yya\nyyb\n"),
+        ("v='xa xb'; print -l -- ${${(z)v}#x}", "a\nb\n"),
+        (
+            "v='xa b,xc d'; print -l -- ${(zs:,:)v//x/y}",
+            "ya\nb\nyc\nd\n",
+        ),
+    ] {
+        let (status, out, err) = crate::tests::eval_at(code, dir.path());
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, expected, ""),
+            "{code}"
+        );
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn replacement_visits_terminal_boundary_only_in_an_unfinished_scan() {
@@ -2888,17 +2918,6 @@ impl Shell<'_> {
                 *field = decoded;
             }
         }
-        if flags.contains('z') {
-            let mut words = vec![];
-            for value in fields {
-                let source = zeta_parse::decode_source(&value);
-                for word in zeta_parse::parameter_words(&source, &lex_flags) {
-                    words.push(word::bytes(word, source.encoding()));
-                }
-            }
-            fields = words;
-            separate = true;
-        }
         if let Some(sep) = join {
             fields = vec![fields.join(sep.as_slice())];
         }
@@ -3056,6 +3075,17 @@ impl Shell<'_> {
             } else if flags.contains('q') {
                 *field = quote_parameter(field, self.options.contains("extendedglob"));
             }
+        }
+        if flags.contains('z') {
+            let mut words = vec![];
+            for value in fields {
+                let source = zeta_parse::decode_source(&value);
+                for word in zeta_parse::parameter_words(&source, &lex_flags) {
+                    words.push(word::bytes(word, source.encoding()));
+                }
+            }
+            fields = words;
+            separate = true;
         }
         if left_pad.is_some() || right_pad.is_some() {
             for field in &mut fields {

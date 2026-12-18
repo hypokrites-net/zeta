@@ -441,6 +441,21 @@ pub(super) fn subscript_range(sub: &str) -> Option<(&str, &str)> {
 }
 
 #[test]
+fn word_subscript_pattern_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, out, err) = tests::eval_at(
+        r#"v='猫  beta beak'
+           print -r -- "$v[(wr)b*]" "$v[(wR)b*]" "$v[(wi)b*]" "$v[(wI)b*]" "$v[(wi)x*]"
+           v='one::two words::three'
+           print -r -- "$v[(s[::]r)t*]" "$v[(s[::]rn:2:)t*]"
+           print -r -- "$v[(ws[::]r)t*]" "$v[(ws[::]rn:2:)t*]""#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "beta beak 4 9 0\nt t\ntwo words three\n");
+}
+
+#[test]
 fn word_subscript_ranges_preserve_original_spacing() {
     let dir = tempfile::tempdir().unwrap();
     let (_, out, err) = tests::eval_at(
@@ -527,6 +542,7 @@ impl<'a> SearchFlags<'a> {
 
     fn parse(mut flags: &'a str) -> Option<Self> {
         let mut search = Self::default();
+        let mut word_mode = false;
         let mut escapes = false;
         while !flags.is_empty() {
             let (letter, rest) = flags.split_at_checked(1)?;
@@ -534,7 +550,10 @@ impl<'a> SearchFlags<'a> {
             match letter {
                 "e" => search.exact = true,
                 "r" | "R" | "i" | "I" | "K" | "k" => search.mode = letter,
-                "w" => search.words = Some(WordSplit::Ifs),
+                "w" => {
+                    word_mode = true;
+                    search.words.get_or_insert(WordSplit::Ifs);
+                }
                 "f" => search.words = Some(WordSplit::Lines),
                 "p" => escapes = true,
                 "n" | "b" | "s" => {
@@ -572,9 +591,18 @@ impl<'a> SearchFlags<'a> {
             return None;
         }
         if search.words.is_some()
-            && (!search.mode.is_empty() || search.count.is_some() || search.begin.is_some())
+            && (matches!(search.mode, "k" | "K")
+                || search.mode.is_empty() && (search.count.is_some() || search.begin.is_some()))
         {
             return None;
+        }
+        // A separator alone splits numeric subscripts, but pattern searches
+        // still operate on characters unless (w) selects word mode.
+        if !word_mode
+            && !search.mode.is_empty()
+            && matches!(search.words, Some(WordSplit::Separator(_)))
+        {
+            search.words = None;
         }
         Some(search)
     }
@@ -1917,7 +1945,10 @@ impl Shell<'_> {
             }
             _ => (SearchFlags::default(), ""),
         };
-        if flags.words.is_some() || end_flags.words.is_some() {
+        if (flags.words.is_some() || end_flags.words.is_some())
+            && flag.is_empty()
+            && end_flags.mode.is_empty()
+        {
             let first = range.map_or(sub, |(left, _)| left);
             let end = range.map(|_| end);
             if let Data::Scalar(value) = &data {
@@ -2041,11 +2072,19 @@ impl Shell<'_> {
             }
             return Ok((!found.is_empty()).then_some(Data::Array(found)));
         }
-        let scalar = matches!(&data, Data::Scalar(_));
-        let mut fields = if scalar {
-            characters(&data.scalar())
-        } else {
-            data.fields()
+        // Match whole words like array elements, retaining their source
+        // offsets for (wi)/(wI) and range endpoints.
+        let mut words = None;
+        let scalar = matches!(&data, Data::Scalar(_)) && flags.words.is_none();
+        let mut fields = match (data, &flags.words) {
+            (Data::Scalar(value), Some(split)) => {
+                let ranges = split.ranges(&value, &self.ifs());
+                let fields = ranges.iter().map(|r| value[r.clone()].to_vec()).collect();
+                words = Some((value, ranges));
+                fields
+            }
+            (Data::Scalar(value), None) => characters(&value),
+            (other, _) => other.fields(),
         };
         if !flag.is_empty() {
             let mut key = key;
@@ -2113,12 +2152,18 @@ impl Shell<'_> {
                     .then_some(0)
             });
             return Ok(if index_only || flag.eq_ignore_ascii_case("i") {
-                Some(Data::Scalar(
-                    found
-                        .map_or(if reverse { 0 } else { fields.len() + 1 }, |i| i + 1)
-                        .to_string()
-                        .into_bytes(),
-                ))
+                let index = if let Some((value, ranges)) = words {
+                    found.map_or(0, |i| {
+                        let range = &ranges[i];
+                        let end = endpoint && index_only;
+                        let offset = if end { range.end } else { range.start };
+                        std::str::from_utf8(&value[..offset]).map_or(offset, |s| s.chars().count())
+                            + usize::from(!end)
+                    })
+                } else {
+                    found.map_or(if reverse { 0 } else { fields.len() + 1 }, |i| i + 1)
+                };
+                Some(Data::Scalar(index.to_string().into_bytes()))
             } else {
                 found.map(|i| Data::Scalar(fields[i].clone()))
             });
