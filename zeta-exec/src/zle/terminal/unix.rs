@@ -4,6 +4,7 @@ use std::{mem::MaybeUninit, time::Instant};
 
 #[derive(Default)]
 pub struct Console {
+    pub(super) disable_paste: bool,
     pub(super) saved: Option<libc::termios>,
     pub(super) output: Option<std::fs::File>,
     size: (usize, usize),
@@ -96,6 +97,9 @@ impl Console {
             if ready < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
+                    if timeout.is_some_and(|d| start.elapsed() >= d) {
+                        return Ok(Input::Timeout);
+                    }
                     continue;
                 }
                 return Err(err);

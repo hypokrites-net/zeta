@@ -1391,6 +1391,14 @@ impl Shell<'_> {
                 })
                 .map(|n| (n, None))
                 .collect();
+            // Pattern printing walks zsh's parameter hash buckets (initial size 151).
+            if flags.contains('p') {
+                keys.sort_by_key(|(name, _)| {
+                    name.bytes().fold(0u32, |hash, byte| {
+                        hash.wrapping_mul(33).wrapping_add(u32::from(byte))
+                    }) % 151
+                });
+            }
             flags.retain(|c| c != 'm');
         }
         let tie = if flags.contains('T') {

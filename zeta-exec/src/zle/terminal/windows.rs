@@ -11,6 +11,7 @@ use windows_sys::Win32::{
 
 #[derive(Default)]
 pub struct Console {
+    pub(super) disable_paste: bool,
     pub(super) saved: Option<(u32, u32, u32)>,
     pub(super) output: Option<std::fs::File>,
     pending: VecDeque<u8>,
@@ -213,14 +214,16 @@ impl Console {
             if event.EventType as u32 == WINDOW_BUFFER_SIZE_EVENT {
                 return Ok(Input::Resize);
             }
-            if event.EventType as u32 != KEY_EVENT {
-                continue;
+            if event.EventType as u32 == KEY_EVENT {
+                decode_key(
+                    unsafe { event.Event.KeyEvent },
+                    &mut self.surrogate,
+                    |bytes| self.pending.extend(bytes),
+                );
             }
-            decode_key(
-                unsafe { event.Event.KeyEvent },
-                &mut self.surrogate,
-                |bytes| self.pending.extend(bytes),
-            );
+            if self.pending.is_empty() && timeout.is_some_and(|d| start.elapsed() >= d) {
+                return Ok(Input::Timeout);
+            }
         }
     }
 }
