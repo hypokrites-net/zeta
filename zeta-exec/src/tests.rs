@@ -4967,6 +4967,20 @@ fn extended_patterns_share_captures_and_character_boundaries() {
     );
 }
 #[test]
+fn substituted_pattern_ending_in_backslash_keeps_the_following_alternative() {
+    // comptest's esctest strips `(<FINISH>|$~csi|$~osc|$~dcs|?)`; osc and dcs
+    // end in ESC backslash. That backslash must not escape the next `|`.
+    expect(
+        r#"setopt extendedglob
+        v='q\'; a=$'\r\nX'
+        print -r -- ${#${a##(<F>|$~v|?)}} ${#${a##($~v|?)}}
+        [[ '|' = (q$~v) ]] && print bar || print no
+        [[ 'q\' = $~v ]] && print literal"#,
+        0,
+        "2 2\nno\nliteral\n",
+    );
+}
+#[test]
 fn filenames_expand_after_substitutions_and_before_redirects() {
     expect(
         r#"print *.log $(print old >sub.log); print new >s*.log; <sub.log
