@@ -542,7 +542,11 @@ impl<'a> Parser<'a, '_, '_> {
                             &text[..text.len() - self.rest.len()],
                         )?
                     } else {
-                        self.shell.math_function(&text[..end], &args)?
+                        self.shell.math_function(
+                            &text[..end],
+                            &args,
+                            &text[..text.len() - self.rest.len()],
+                        )?
                     }
                 } else {
                     Int(0)

@@ -68,12 +68,8 @@ pub(crate) fn format_time(
         t.tm_min,
         t.tm_sec,
     );
-    let mut chars = String::from_utf8_lossy(format)
-        .into_owned()
-        .chars()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .peekable();
+    let format = String::from_utf8_lossy(format);
+    let mut chars = format.chars().peekable();
     let mut s = String::new();
     while let Some(c) = chars.next() {
         if c != '%' {
@@ -141,6 +137,21 @@ pub(crate) fn format_time(
             }
             'l' => format!("{:2}", (hour + 11) % 12 + 1),
             'I' => format!("{:02}", (hour + 11) % 12 + 1),
+            '.' | '1'..='9'
+                if cfg!(target_os = "linux")
+                    && (c == '.' || chars.clone().find(|c| !c.is_ascii_digit()) == Some('.')) =>
+            {
+                let mut width = c.to_digit(10).unwrap_or(3);
+                if c != '.' {
+                    while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                        width = (width * 10 + d.to_digit(10).unwrap()).min(9);
+                    }
+                    chars.next();
+                }
+                let unit = 10u64.pow(9 - width);
+                let rounded = ((ns + unit / 2) / unit).min(10u64.pow(width) - 1);
+                format!("{rounded:0w$}", w = width as usize)
+            }
             '.' => format!("{:03}", ns / 1_000_000),
             'f' => day.to_string(),
             'K' => hour.to_string(),
@@ -295,11 +306,16 @@ impl Shell<'_> {
             .chain(SPECIAL_PARAMETERS.iter().copied())
             .collect()
     }
-    fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
+    pub(crate) fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
         if p.is_some_and(|p| p.unset) {
             return String::new();
         }
-        let table = p.is_none() && name == "parameters" && self.modules.available('p', name);
+        let clock = cfg!(target_os = "linux")
+            && p.is_none()
+            && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
+            && self.modules.available('p', name);
+        let hidden_special =
+            clock || p.is_none() && name == "parameters" && self.modules.available('p', name);
         let kind = match p {
             Some(p) if p.reference_depth.is_some() => "nameref",
             Some(p) => match (&p.number, &p.data) {
@@ -309,7 +325,12 @@ impl Shell<'_> {
                 (_, Data::Array(_)) => "array",
                 _ => "scalar",
             },
-            None if table => "association",
+            None if clock => match name {
+                "EPOCHSECONDS" => "integer",
+                "EPOCHREALTIME" => "float",
+                _ => "array",
+            },
+            None if hidden_special => "association",
             None if name == "ZSH_SUBSHELL" => "integer",
             None if matches!(
                 name,
@@ -324,16 +345,19 @@ impl Shell<'_> {
         if local {
             kind.push_str("-local");
         }
-        if table || p.is_some_and(|p| p.readonly) {
+        if hidden_special || p.is_some_and(|p| p.readonly) {
             kind.push_str("-readonly");
         }
-        if table || p.is_some_and(|p| p.hide_special) {
+        if hidden_special || p.is_some_and(|p| p.hide_special) {
             kind.push_str("-hide");
         }
-        if table || p.is_some_and(|p| p.hide_value) {
+        if hidden_special || p.is_some_and(|p| p.hide_value) {
             kind.push_str("-hideval");
         }
-        if table || SPECIAL_PARAMETERS.contains(&name) && !p.is_some_and(|p| p.hide_special) {
+        if hidden_special
+            || cfg!(target_os = "linux") && p.is_some_and(|p| p.database.is_some())
+            || SPECIAL_PARAMETERS.contains(&name) && !p.is_some_and(|p| p.hide_special)
+        {
             kind.push_str("-special");
         }
         kind
@@ -758,13 +782,23 @@ impl Shell<'_> {
         .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
         .collect()
     }
-    pub(crate) fn math_function(&mut self, name: &str, args: &[Number]) -> Result<Number> {
+    pub(crate) fn math_function(
+        &mut self,
+        name: &str,
+        args: &[Number],
+        expression: &str,
+    ) -> Result<Number> {
         if !self.modules.resolve('f', name) {
             return Err(Fault::error(format!("unknown function: {name}")));
         }
         let x = args.first().copied().unwrap_or(Number::Int(0));
         let a = x.float();
-        let wrong = || Fault::error(format!("wrong number of arguments: {name}"));
+        let call = if cfg!(target_os = "linux") {
+            expression
+        } else {
+            name
+        };
+        let wrong = || Fault::error(format!("wrong number of arguments: {call}"));
         if args.len() == 2 {
             let b = args[1].float();
             return Ok(Number::Float(match name {

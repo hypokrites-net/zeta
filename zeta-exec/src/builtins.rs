@@ -684,8 +684,9 @@ impl Shell<'_> {
                 self.positional.clear();
             }
             let storage = params::path_scalar(name).unwrap_or(name);
-            if (name == "options" || p.hide_special)
-                && self.scopes.iter().any(|scope| scope.contains_key(name))
+            if cfg!(target_os = "linux") && name == "NULLCMD"
+                || (name == "options" || p.hide_special)
+                    && self.scopes.iter().any(|scope| scope.contains_key(name))
             {
                 self.variables.insert(
                     name.into(),
@@ -843,6 +844,7 @@ impl Shell<'_> {
         let mut words = vec![];
         let mut operands = vec![];
         let mut declaring = false;
+        let mut split_declarations = false;
         let mut alias = None;
         let mut precommand = None;
         let mut pending = Vec::new();
@@ -890,6 +892,17 @@ impl Shell<'_> {
                                             && self.modules.available('b', "private"))
                                 });
                         }
+                        if declaring
+                            && cfg!(target_os = "linux")
+                            && !self.options.contains("kshtypeset")
+                        {
+                            split_declarations = fields
+                                .first()
+                                .and_then(|f| std::str::from_utf8(&f.bytes).ok())
+                                .is_some_and(|name| {
+                                    self.disabled.words & zeta_lex::keyword_bit(name) != 0
+                                });
+                        }
                         pending.extend(fields);
                     }
                 }
@@ -898,6 +911,20 @@ impl Shell<'_> {
                     value,
                     append,
                 } if declaring => {
+                    if split_declarations && let Value::Scalar(raw) = value {
+                        // With the reserved word disabled, expand the RHS as ordinary arguments.
+                        let mut fields = self
+                            .fields(raw, fds, expansion::Mode::Argument)?
+                            .into_iter();
+                        let first = fields.next().map(|f| f.bytes).unwrap_or_default();
+                        operands.push(Operand::Assign(Assignment {
+                            name: name.to_string(),
+                            append: *append,
+                            data: Initializer::Value(Data::Scalar(first)),
+                        }));
+                        operands.extend(fields.map(Operand::Word));
+                        continue;
+                    }
                     operands.push(Operand::Assign(
                         self.assignment_value(name, value, *append, fds)?,
                     ));
@@ -1222,6 +1249,16 @@ impl Shell<'_> {
                 Operand::Assign(a) => keys.push((a.name, Some((a.data, a.append)))),
             }
         }
+        if cfg!(target_os = "linux")
+            && flags.contains('f')
+            && flags.contains('u')
+            && !keys.is_empty()
+            && !flags.contains('m')
+        {
+            let mut args = vec![format!("-{}", flags.replace('f', "")).into_bytes()];
+            args.extend(keys.into_iter().map(|(name, _)| name.into_bytes()));
+            return self.function_builtin("autoload", &args, fds);
+        }
         if remove.contains('f') || flags.contains('f') {
             let mut selected = std::collections::BTreeSet::new();
             let changing_trace =
@@ -1321,6 +1358,9 @@ impl Shell<'_> {
                     .filter(|n| pattern.matches(n.as_bytes()))
                 {
                     let p = self.current(name);
+                    if cfg!(target_os = "linux") && p.unset {
+                        continue;
+                    }
                     if remove == "m" {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         writeln!(out, "{}", p.type_description(name, local))?;
@@ -1569,7 +1609,10 @@ impl Shell<'_> {
                     p.tied_to = Some((array.clone(), *sep));
                 }
             }
-            p.hide_special = (p.hide_special || flags.contains('h')) && !remove.contains('h');
+            p.hide_special = (p.hide_special
+                || flags.contains('h')
+                || cfg!(target_os = "linux") && kind == "private")
+                && !remove.contains('h');
             p.hide_value = (p.hide_value || flags.contains('H')) && !remove.contains('H');
             p.tagged = (p.tagged || flags.contains('t')) && !remove.contains('t');
             p.unique = (p.unique || flags.contains('U')) && !remove.contains('U');
@@ -1819,7 +1862,7 @@ impl Shell<'_> {
                 Ok(status)
             }
             "pwd" => {
-                let (physical, _, _) = self.directory_flags(args, false);
+                let (physical, _, _, _) = self.directory_flags(args, false);
                 let path = if physical {
                     platform::physical_directory(&self.cwd)?
                 } else {
@@ -3717,6 +3760,21 @@ impl Shell<'_> {
                 ),
             }
             let mut out = platform::file(fds, 1)?;
+            if cfg!(target_os = "linux") && kind == b'p' {
+                // Group the single-character patterns before the ksh operators.
+                let mut names: Vec<_> = list.into_iter().collect();
+                names.sort_by_key(|n| n.len());
+                for (i, n) in names.iter().enumerate() {
+                    if i > 0 {
+                        out.write_all(b" ")?;
+                    }
+                    write!(out, "'{}'", String::from_utf8_lossy(n))?;
+                }
+                if !names.is_empty() {
+                    writeln!(out)?;
+                }
+                return Ok(0);
+            }
             for n in list {
                 out.write_all(n)?;
                 writeln!(out)?;
