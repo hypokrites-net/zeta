@@ -479,14 +479,20 @@ impl<'a> Parser<'a, '_, '_> {
             self.rest = self.rest.strip_prefix('$').unwrap_or(self.rest);
             let text = self.rest;
             let variable = text.starts_with(|c: char| c == '_' || c.is_alphabetic());
+            // In hexadecimal and base# literals E is a digit, not an exponent.
+            let mut decimal = !text.starts_with("0x") && !text.starts_with("0X");
             let mut end = 0;
             for (i, c) in text.char_indices() {
+                if c == '#' {
+                    decimal = false;
+                }
                 if !(c.is_alphanumeric()
                     || c == '_'
                     || !variable
                         && (matches!(c, '.' | '#')
                             || matches!(c, '+' | '-')
-                                && (text[..i].ends_with(['e', 'E']) || text[..i].ends_with('#'))))
+                                && (text[..i].ends_with('#')
+                                    || decimal && text[..i].ends_with(['e', 'E']))))
                 {
                     break;
                 }
@@ -770,6 +776,25 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use crate::tests::eval_at;
+
+    #[test]
+    fn let_requires_an_expression() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at("let; print $?", dir.path());
+        assert_eq!(out, "1\n");
+        assert!(err.contains("not enough arguments"), "{err}");
+    }
+
+    #[test]
+    fn arithmetic_let_radix_and_final_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "let 0; print $?; let 0 1; print $?; let 1 0; print $?; let 'x=16#fe+2' 'y=0xE-1'; print $? $((x)) $((y)); print $((010)); setopt octalzeroes; let 'x=010'; print $? $((x)) $((10#010))",
+            dir.path(),
+        );
+        assert_eq!(out, "1\n0\n1\n0 256 13\n10\n0 8 10\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
 
     #[test]
     fn arithmetic_character_codes() {
