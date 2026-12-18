@@ -989,19 +989,37 @@ impl Shell<'_> {
         );
         let mut source = sections[0];
         let mut flags = Flags::filename();
-        if !self.options.contains("caseglob") {
-            // Start with the same folding as (#i), allowing later flags to override it.
+        let nocase = !self.options.contains("caseglob");
+        if nocase {
             flags = Pattern::compile(b"(#i)", true, flags)?.flags;
         }
         flags.ksh = self.options.contains("kshglob");
         flags.posix_identifiers = self.options.contains("posixidentifiers");
+        let compile = |part: &[u8], flags: Flags| {
+            // zsh applies NO_CASE_GLOB after a component's leading flags.
+            // Keep other flags and any mid-pattern case changes intact.
+            let folded;
+            let part = if nocase
+                && ext
+                && !crate::pattern::disabled(self.disabled.patterns, '(')
+                && !crate::pattern::disabled(self.disabled.patterns, '#')
+                && (part.starts_with(b"(#") || flags.ksh && part.starts_with(b"@(#"))
+                && let Some(end) = part.iter().position(|&b| b == b')')
+            {
+                folded = [&part[..end], b"i", &part[end..]].concat();
+                &folded
+            } else {
+                part
+            };
+            Pattern::compile_in(part, ext, flags, Some(self))
+        };
         // Flags before an absolute path apply from its root.
         if ext
             && source.starts_with(b"(#")
             && let Some(end) = source.windows(2).position(|s| s == b")/")
             && !source[..end].contains(&b')')
         {
-            flags = Pattern::compile_in(&source[..=end], true, flags, Some(self))
+            flags = compile(&source[..=end], flags)
                 .map_err(ScanError::Pattern)?
                 .flags;
             source = &source[end + 1..];
@@ -1042,8 +1060,7 @@ impl Shell<'_> {
             // read_dir never yields the special components . and ..
             let scan_literal = flags.scan_literals() && !matches!(part, b"." | b"..");
             let segment = if magic(part, ext) || scan_literal {
-                let pat = Pattern::compile_in(part, ext, flags, Some(self))
-                    .map_err(ScanError::Pattern)?;
+                let pat = compile(part, flags).map_err(ScanError::Pattern)?;
                 flags = pat.flags;
                 Segment::Wild(pat)
             } else {
@@ -1053,7 +1070,7 @@ impl Shell<'_> {
         }
         let except = sections[1..]
             .iter()
-            .map(|s| Pattern::compile_in(s, ext, flags.exclusion(), Some(self)))
+            .map(|s| compile(s, flags.exclusion()))
             .collect::<Result<Vec<_>>>()
             .map_err(ScanError::Pattern)?;
         let mut todo = vec![];
@@ -1085,13 +1102,18 @@ impl Shell<'_> {
                 let Ok(meta) = metadata else {
                     continue;
                 };
-                if trailing && !here.path.is_dir() {
+                let is_dir = (trailing || q.mark_dirs) && here.path.is_dir();
+                if trailing && !is_dir {
                     continue;
                 }
-                if (trailing || q.mark_dirs && here.path.is_dir()) && !here.name.ends_with(b"/") {
+                if trailing && !here.name.ends_with(b"/") {
                     if here.name.is_empty() {
                         here.name.push(b'.');
                     }
+                    here.name.push(b'/');
+                }
+                // MARK_DIRS adds its own slash even after a pattern's trailing slash.
+                if q.mark_dirs && is_dir {
                     here.name.push(b'/');
                 }
                 for (p, pat) in except.iter().zip(&sections[1..]) {
@@ -1306,6 +1328,9 @@ mod glob_options {
         assert_glob(&mut s, &fds, "sub/n*.TXT", &["Sub/Note.txt"]);
         assert_glob(&mut s, &fds, "./SUB/N*.TXT", &["./Sub/Note.txt"]);
         s.shell.options.insert("extendedglob");
+        assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &["Sub/Note.txt"]);
+        assert_glob(&mut s, &fds, "(#I)sub/N*.TXT", &["Sub/Note.txt"]);
+        s.shell.options.insert("caseglob");
         assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &[]);
     }
 
@@ -1313,11 +1338,12 @@ mod glob_options {
     fn mark_dirs_respects_qualifiers() {
         let (_dir, mut s, fds) = fixture();
         assert_glob(&mut s, &fds, "*", &["Sub", "top.txt"]);
+        assert_glob(&mut s, &fds, "*/", &["Sub/"]);
         s.shell.options.insert("markdirs");
         assert_glob(&mut s, &fds, "*", &["Sub/", "top.txt"]);
         assert_glob(&mut s, &fds, "*(/)", &["Sub/"]);
         assert_glob(&mut s, &fds, "*(^M)", &["Sub", "top.txt"]);
-        assert_glob(&mut s, &fds, "*/", &["Sub/"]);
+        assert_glob(&mut s, &fds, "*/", &["Sub//"]);
     }
 
     #[test]
