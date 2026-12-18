@@ -203,6 +203,10 @@ pub fn base_identifier(s: &str) -> bool {
     if s.starts_with(|c: char| c.is_ascii_digit()) {
         return s.bytes().all(|b| b.is_ascii_digit());
     }
+    // A trailing dot is legal only in the form without a leading dot.
+    if let Some(prefix) = s.strip_suffix('.') {
+        return !prefix.is_empty() && prefix.chars().all(|c| c == '_' || c.is_alphanumeric());
+    }
     let s = s.strip_prefix('.').unwrap_or(s);
     let mut parts = s.split('.');
     parts.clone().count() <= 2
