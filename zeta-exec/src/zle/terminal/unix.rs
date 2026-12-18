@@ -234,12 +234,12 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     assert_eq!(&typed, b"\x1a\x13\x12z");
     // A process started from a helper thread (a standby worker) never reads
     // the tty and leaves the suspend key disabled.
-    std::thread::spawn(crate::platform::apply_deferred_terminal_modes_for_this_thread)
+    std::thread::spawn(crate::platform::apply_deferred_terminal_modes)
         .join()
         .unwrap();
     assert_eq!(modes(fd).c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
     // A child of the shell's thread (or the editor exiting) gets it back.
-    crate::platform::apply_deferred_terminal_modes_for_this_thread();
+    crate::platform::apply_deferred_terminal_modes();
     assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
     assert_eq!(modes(fd).c_lflag & libc::ICANON, libc::ICANON);
     assert_eq!(modes(fd).c_iflag & libc::IXON, libc::IXON);

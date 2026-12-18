@@ -40,8 +40,6 @@ pub(crate) use os::{cpu_times, resource_counters};
 pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set, xattr_system_error};
 #[cfg(all(unix, test))]
 pub(crate) use unix::SIMULATE_FORK;
-#[cfg(all(unix, test))]
-pub(crate) use unix::apply_deferred_terminal_modes_for_this_thread;
 #[cfg(unix)]
 pub(crate) use unix::{
     apply_deferred_terminal_modes, defer_terminal_modes, take_deferred_terminal_modes,
@@ -49,7 +47,7 @@ pub(crate) use unix::{
 /// Give the tty the user's own modes before a builtin reads it or saves them.
 pub(crate) fn user_terminal_modes() {
     #[cfg(unix)]
-    unix::apply_deferred_terminal_modes_for_this_thread();
+    unix::apply_deferred_terminal_modes();
 }
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};

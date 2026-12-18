@@ -66,10 +66,12 @@ pub(super) enum Refresh<'a> {
 /// driven line keeps the editor busy long enough that input written right
 /// after the line can reach the tty after it returned to cooked mode, where
 /// ISIG turns a ^Z or ^C into a signal and drops the byte (T503).
+/// A status message (zle -M) is still painted: the next key clears it.
 fn typeahead(e: &Editor, decoder: &input::Decoder, exiting: bool) -> bool {
     let (buffered, arrived) = e.terminal_pending;
     e.result == Outcome::Editing
         && !exiting
+        && e.message.is_empty()
         && (decoder.queued() > 0 || buffered > 0 || arrived() > 0)
 }
 

@@ -485,7 +485,7 @@ pub(super) fn spawn(
     search: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
-    apply_deferred_terminal_modes_for_this_thread();
+    apply_deferred_terminal_modes();
     let interpreter = ScriptCommand::prepare(path, args, cwd, search);
     let run = |mask| {
         spawn_child(
@@ -838,7 +838,7 @@ pub(crate) fn fork_substitution(
         }
     }
     // Caller owns the process and has checked that no other thread exists.
-    apply_deferred_terminal_modes_for_this_thread();
+    apply_deferred_terminal_modes();
     let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
     #[cfg(test)]
     if SIMULATE_FORK.replace(false) {
@@ -1438,28 +1438,16 @@ pub(crate) fn defer_terminal_modes(fd: libc::c_int, modes: &TerminalModes) -> io
 }
 
 /// The user's modes still owed to the tty, taken so the caller restores them.
+/// Only the thread that deferred them may take them.
 pub(crate) fn take_deferred_terminal_modes() -> Option<(libc::c_int, TerminalModes)> {
-    DEFERRED_MODES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .map(|(fd, modes, _)| (fd, modes))
-}
-
-/// Give the tty the user's full modes when the thread that deferred them
-/// starts a child.
-pub(crate) fn apply_deferred_terminal_modes_for_this_thread() {
-    let owner = DEFERRED_MODES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|d| d.2);
-    if owner == Some(std::thread::current().id()) {
-        apply_deferred_terminal_modes();
+    let mut deferred = DEFERRED_MODES.lock().unwrap_or_else(|e| e.into_inner());
+    if deferred.as_ref()?.2 != std::thread::current().id() {
+        return None;
     }
+    deferred.take().map(|(fd, modes, _)| (fd, modes))
 }
 
-/// Give the tty the user's full modes if the editor deferred them.
+/// Give the tty the user's full modes if this thread's editor deferred them.
 pub(crate) fn apply_deferred_terminal_modes() {
     if let Some((fd, modes)) = take_deferred_terminal_modes() {
         let Ok(_mask) = BlockedSignals::new(&[libc::SIGTTOU]) else {
