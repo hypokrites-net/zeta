@@ -955,8 +955,8 @@ impl Shell<'_> {
                 Ok(0)
             }
             "stat" | "zstat" => self.zstat(name, args, fds),
-            _ if features("zsh/files").unwrap().any(|f| &f[2..] == name) => {
-                self.files_builtin(name, args, fds)
+            _ if let Some(feature) = features("zsh/files").unwrap().find(|f| &f[2..] == name) => {
+                self.files_builtin(&feature[2..], args, fds)
             }
             "pcre_compile" | "pcre_match" | "pcre_study" => self.pcre_builtin(name, args, fds),
             "log" => self.log_builtin(args, fds),

@@ -78,15 +78,18 @@ mod tests {
     fn argument_errors_identify_the_invoked_builtin() {
         let dir = tempfile::tempdir().unwrap();
         for (cmd, message) in [
-            ("zf_mkdir -m 888 bad", "zf_mkdir: invalid octal mode"),
-            ("zf_rm -x file", "zf_rm: bad option: x"),
-            ("zf_mv source", "zf_mv: missing destination"),
-            ("zf_sync file", "zf_sync: too many arguments"),
+            (
+                "zf_mkdir -m 888 bad",
+                "zsh:zf_mkdir:1: invalid mode `888'\n",
+            ),
+            ("zf_rm -x file", "zsh:zf_rm:1: bad option: -x\n"),
+            ("zf_mv source", "zsh:zf_mv:1: not enough arguments\n"),
+            ("zf_sync file", "zsh:zf_sync:1: too many arguments\n"),
         ] {
             let (status, _, err) =
                 eval_at(&format!("zmodload zsh/files && builtin {cmd}"), dir.path());
             assert_eq!(status.last, 1, "{cmd}");
-            assert!(err.contains(message), "{err}");
+            assert_eq!(err, message, "{cmd}");
         }
     }
 
