@@ -439,8 +439,74 @@ pub(super) fn subscript_range(sub: &str) -> Option<(&str, &str)> {
     None
 }
 
+#[test]
+fn word_subscript_ranges_preserve_original_spacing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, out, err) = tests::eval_at(
+        r#"v='α  beta   gamma delta'
+           print -r -- "$v[(w)2,(w)-2]" "$v[1,(w)2]""#,
+        dir.path(),
+    );
+    assert_eq!(err, "");
+    assert_eq!(out, "beta   gamma α  beta\n");
+}
+
+#[test]
+fn word_subscript_custom_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, out, err) = tests::eval_at(
+        r#"v='a:b::two words::last'
+           print -r -- "$v[(s[::])2]" "$v[(s[::])-1]" "$v[(s[::])1,(s[::])2]""#,
+        dir.path(),
+    );
+    assert_eq!(err, "");
+    assert_eq!(out, "two words last a:b::two words\n");
+}
+
+#[test]
+fn word_subscript_escaped_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, out, err) = tests::eval_at(
+        r#"v=$'one\ttwo words\tthree'
+           print -r -- "$v[(ps:\t:)2]""#,
+        dir.path(),
+    );
+    assert_eq!(err, "");
+    assert_eq!(out, "two words\n");
+}
+
+enum WordSplit {
+    Ifs,
+    Lines,
+    Separator(Vec<u8>),
+}
+
+impl WordSplit {
+    fn ranges(&self, value: &[u8], ifs: &[u8]) -> Vec<std::ops::Range<usize>> {
+        let sep = match self {
+            Self::Ifs => return expansion::field_ranges(value, ifs, &[]),
+            Self::Lines => return expansion::field_ranges(value, b"\n", &[]),
+            Self::Separator(sep) => sep,
+        };
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        while start < value.len() {
+            let end = value[start..]
+                .windows(sep.len())
+                .position(|w| w == sep)
+                .map_or(value.len(), |i| start + i);
+            if start < end {
+                ranges.push(start..end);
+            }
+            start = end + sep.len();
+        }
+        ranges
+    }
+}
+
 #[derive(Default)]
 struct SearchFlags<'a> {
+    words: Option<WordSplit>,
     mode: &'a str,
     exact: bool,
     count: Option<&'a str>,
@@ -448,15 +514,29 @@ struct SearchFlags<'a> {
 }
 
 impl<'a> SearchFlags<'a> {
+    fn prefix(sub: &'a str) -> Result<(Self, &'a str)> {
+        if !sub.starts_with('(') {
+            return Ok((Self::default(), sub));
+        }
+        let end = expansion::balanced(sub, '(', ')')?;
+        let flags =
+            Self::parse(&sub[1..end - 1]).ok_or_else(|| Fault::error("invalid subscript flags"))?;
+        Ok((flags, &sub[end..]))
+    }
+
     fn parse(mut flags: &'a str) -> Option<Self> {
         let mut search = Self::default();
+        let mut escapes = false;
         while !flags.is_empty() {
             let (letter, rest) = flags.split_at_checked(1)?;
             flags = rest;
             match letter {
                 "e" => search.exact = true,
-                "r" | "R" | "i" | "I" | "f" | "K" | "k" => search.mode = letter,
-                "n" | "b" => {
+                "r" | "R" | "i" | "I" | "K" | "k" => search.mode = letter,
+                "w" => search.words = Some(WordSplit::Ifs),
+                "f" => search.words = Some(WordSplit::Lines),
+                "p" => escapes = true,
+                "n" | "b" | "s" => {
                     let open = flags.chars().next()?;
                     let close = match open {
                         '(' => ')',
@@ -466,7 +546,18 @@ impl<'a> SearchFlags<'a> {
                         other => other,
                     };
                     let (expr, tail) = flags[open.len_utf8()..].split_once(close)?;
-                    if letter == "n" {
+                    if letter == "s" {
+                        let mut sep = Vec::new();
+                        if escapes {
+                            output::escapes(expr.as_bytes(), &mut sep, false);
+                        } else {
+                            sep.extend_from_slice(expr.as_bytes());
+                        }
+                        if sep.is_empty() {
+                            return None;
+                        }
+                        search.words = Some(WordSplit::Separator(sep));
+                    } else if letter == "n" {
                         search.count = Some(expr);
                     } else {
                         search.begin = Some(expr);
@@ -475,6 +566,14 @@ impl<'a> SearchFlags<'a> {
                 }
                 _ => return None,
             }
+        }
+        if escapes && !matches!(search.words, Some(WordSplit::Separator(_))) {
+            return None;
+        }
+        if search.words.is_some()
+            && (!search.mode.is_empty() || search.count.is_some() || search.begin.is_some())
+        {
+            return None;
         }
         Some(search)
     }
@@ -1655,40 +1754,36 @@ impl Shell<'_> {
         endpoint: bool,
         index_only: bool,
     ) -> Result<Option<Data>> {
-        if let Some(index) = sub.strip_prefix("(w)")
-            && let Data::Scalar(value) = &data
-        {
-            let words = self.split_fields(value);
-            return self.subscript(Data::Array(words), index, fds);
-        }
         let whole = sub;
-        let (flags, sub) = if sub.starts_with('(') {
-            let end = expansion::balanced(sub, '(', ')')?;
-            let flags = SearchFlags::parse(&sub[1..end - 1])
-                .ok_or_else(|| Fault::error("invalid subscript flags"))?;
-            (flags, &sub[end..])
-        } else {
-            (SearchFlags::default(), sub)
-        };
+        let (flags, sub) = SearchFlags::prefix(sub)?;
         let flag = flags.mode;
-        if flag == "f" || subscript_range(sub).is_some_and(|(_, end)| end.starts_with("(f)")) {
-            let (first, end) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
+        let range = subscript_range(sub);
+        let (end_flags, end) = match range {
+            Some((_, right)) if !matches!(data, Data::Association(_)) => {
+                SearchFlags::prefix(right)?
+            }
+            _ => (SearchFlags::default(), ""),
+        };
+        if flags.words.is_some() || end_flags.words.is_some() {
+            let first = range.map_or(sub, |(left, _)| left);
+            let end = range.map(|_| end);
             if let Data::Scalar(value) = &data {
-                let lines = expansion::field_ranges(value, b"\n", &[]);
-                let chars = characters(value);
-                let mut offset = 0;
-                let chars: Vec<_> = chars
-                    .iter()
-                    .map(|c| {
-                        let start = offset;
-                        offset += c.len();
-                        start..offset
-                    })
-                    .collect();
                 let mut locate = |expr: &str,
-                                  line: bool|
+                                  split: Option<&WordSplit>|
                  -> Result<Option<std::ops::Range<usize>>> {
-                    let ranges = if line { &lines } else { &chars };
+                    let ranges = if let Some(split) = split {
+                        split.ranges(value, &self.ifs())
+                    } else {
+                        let mut offset = 0;
+                        characters(value)
+                            .iter()
+                            .map(|c| {
+                                let start = offset;
+                                offset += c.len();
+                                start..offset
+                            })
+                            .collect()
+                    };
                     let text = self.scalar(expr, fds)?;
                     let (index, _) = self.indices(&String::from_utf8_lossy(&text), ranges.len())?;
                     Ok(usize::try_from(index)
@@ -1696,12 +1791,11 @@ impl Shell<'_> {
                         .and_then(|i| ranges.get(i))
                         .cloned())
                 };
-                let Some(start) = locate(first, flag == "f")? else {
+                let Some(start) = locate(first, flags.words.as_ref())? else {
                     return Ok(None);
                 };
                 let last = if let Some(end) = end {
-                    let expr = end.strip_prefix("(f)");
-                    locate(expr.unwrap_or(end), expr.is_some())?.map_or(value.len(), |r| r.end)
+                    locate(end, end_flags.words.as_ref())?.map_or(value.len(), |r| r.end)
                 } else {
                     start.end
                 };
@@ -1710,14 +1804,14 @@ impl Shell<'_> {
                 )));
             }
             let subscript = match end {
-                Some(end) => format!("{first},{}", end.strip_prefix("(f)").unwrap_or(end)),
+                Some(end) => format!("{first},{end}"),
                 None => first.to_owned(),
             };
             return self.subscript(data, &subscript, fds);
         }
         if !index_only
             && !matches!(data, Data::Association(_))
-            && let Some((left, right)) = subscript_range(sub)
+            && let Some((left, right)) = range
             && (!flag.is_empty() || right.starts_with('('))
         {
             let first = &whole[..whole.len() - sub.len() + left.len()];
