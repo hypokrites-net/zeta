@@ -723,6 +723,17 @@ pub(super) struct Table {
     subshell: bool,
 }
 impl Table {
+    #[cfg(unix)]
+    pub(super) fn finish_outputs(&mut self, keep: usize) {
+        while self.order.len() > keep {
+            let id = self.order.pop().unwrap();
+            let job = self.entries.remove(&id).unwrap();
+            // A continued child can report Running before its exit. Process::drop
+            // defers reaping if the consumer stops instead.
+            while matches!(job.state(true), Ok(JobState::Running)) {}
+        }
+    }
+
     fn retire(&mut self, id: usize, status: i32) {
         let job = &self.entries[&id];
         #[cfg(windows)]
@@ -1408,11 +1419,23 @@ impl Shell<'_> {
         let group = self.options.contains("monitor");
         let terminal = substitution_terminal(fds, &self.environment);
         substitution_stdin(&mut output, group, terminal)?;
+        let (child, reader) = self.launch_substitution(code, reader, output, group)?;
+        self.substitution_child(child);
+        Ok(reader)
+    }
+
+    pub(super) fn launch_substitution(
+        &mut self,
+        code: &[u8],
+        outer: std::fs::File,
+        output: Descriptors,
+        group: bool,
+    ) -> Result<(platform::Child, std::fs::File)> {
         #[cfg(unix)]
         if self.owns_process && platform::single_threaded() {
             key_span!(Worker);
-            let (child, reader) = platform::fork_substitution(
-                reader,
+            return Ok(platform::fork_substitution(
+                outer,
                 &output,
                 &self.substitution_pipes,
                 group,
@@ -1431,6 +1454,7 @@ impl Shell<'_> {
                     child.inherited_jobs = true;
                     child.jobs = Table::default();
                     child.substitutions = Table::default();
+                    child.output_substitutions = Table::default();
                     child.ptys = Default::default();
                     child.substitution_files.clear();
                     child.coprocess = None;
@@ -1477,9 +1501,7 @@ impl Shell<'_> {
                         child.last
                     }
                 },
-            )?;
-            self.substitution_child(child);
-            return Ok(reader);
+            )?);
         }
         let launch = if group || cfg!(windows) {
             platform::Launch::Group
@@ -1487,10 +1509,24 @@ impl Shell<'_> {
             platform::Launch::Inherited
         };
         #[cfg(unix)]
-        self.inherit_substitution_pipes(&mut output)?;
+        let output = {
+            let mut inherited = output;
+            self.inherit_substitution_pipes(&mut inherited)?;
+            inherited
+        };
         let child = WorkerLaunch::capture(self, true)?.spawn(code, output, launch, None)?;
-        self.substitution_child(child);
-        Ok(reader)
+        Ok((child, outer))
+    }
+    #[cfg(unix)]
+    pub(super) fn output_child(&mut self, child: platform::Child) {
+        self.modules.procsubst_pid = child.pid();
+        let runtime = &mut *self.state;
+        runtime.output_substitutions.insert(
+            &runtime.cwd,
+            String::new(),
+            Box::new(child),
+            JobState::Running,
+        );
     }
     pub(super) fn substitution_child(&mut self, child: platform::Child) {
         self.modules.procsubst_pid = child.pid();
@@ -2901,6 +2937,54 @@ mod substitution_routes {
         file.write_all(&(job.len() as u32).to_le_bytes()).unwrap();
         file.write_all(job).unwrap();
         file.rewind().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_substitution_enters_the_child_with_stdin_open() {
+        let mut session = parent();
+        let sh = &mut session.shell;
+        sh.owns_process = true;
+        sh.environment.substitution_tty = Some(false);
+        let fds = Descriptors::from([(0, None)]);
+        platform::SIMULATE_FORK.set(true);
+        let error = sh.expand_words(&[">(true <&0)"], &fds).unwrap_err();
+        assert!(error.message.contains("simulated substitution fork"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_substitution_waits_only_for_the_current_command() {
+        struct Consumer(u32, Arc<Mutex<Vec<u32>>>);
+        impl JobBackend for Consumer {
+            fn pid(&self) -> u32 {
+                self.0
+            }
+            fn signal(&self, _: i32) -> io::Result<()> {
+                unreachable!()
+            }
+            fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+                assert!(block);
+                self.1.lock().unwrap().push(self.0);
+                Ok(Some(JobState::Done(7)))
+            }
+        }
+        let mut table = Table::default();
+        let waited = Arc::new(Mutex::new(Vec::new()));
+        for pid in 1..=2 {
+            table.insert(
+                Path::new("."),
+                String::new(),
+                Box::new(Consumer(pid, waited.clone())),
+                JobState::Running,
+            );
+        }
+        table.finish_outputs(1);
+        assert_eq!(table.count(), 1);
+        assert_eq!(*waited.lock().unwrap(), [2]);
+        table.finish_outputs(0);
+        assert_eq!(table.count(), 0);
+        assert_eq!(*waited.lock().unwrap(), [2, 1]);
     }
 
     #[cfg(unix)]
