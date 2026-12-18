@@ -402,6 +402,249 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
     assert_eq!(s.read(true, true, None, false).unwrap().0, b"");
 }
 
+impl Shell<'_> {
+    pub(super) fn zpty(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut flags = String::new();
+        while let Some((s, tail)) = args.split_first() {
+            if !s.starts_with(b"-") {
+                break;
+            }
+            args = tail;
+            if s == b"--" {
+                break;
+            }
+            for &b in &s[1..] {
+                if !(b"bdeLrtwmn".contains(&b) || cfg!(windows) && b == b'f') {
+                    return Err(Fault::error("bad zpty option"));
+                }
+                flags.push(b as char);
+            }
+        }
+        let has = |c| flags.contains(c);
+        let conflict = |active: char, forbid: &str| has(active) && forbid.chars().any(has);
+        if conflict('r', "wdbeL")
+            || conflict('w', "dbetLm")
+            || conflict('n', "bertdLm")
+            || conflict('d', "beLtm")
+            || conflict('L', "bem")
+            || has('f') && !has('d')
+        {
+            return Err(Fault::error("invalid option combination"));
+        }
+        if has('d') {
+            let names = if args.is_empty() {
+                self.ptys.keys().cloned().collect()
+            } else {
+                args.to_vec()
+            };
+            let mut status = 0;
+            for name in names {
+                let fd = {
+                    let Some(p) = self.ptys.get(&name) else {
+                        self.report(
+                            Fault::error(format!(
+                                "no such pty command: {}",
+                                String::from_utf8_lossy(&name)
+                            )),
+                            fds,
+                            None,
+                        );
+                        status = 1;
+                        continue;
+                    };
+                    #[cfg(windows)]
+                    p.close(has('f'), Duration::from_secs(2))?;
+                    #[cfg(unix)]
+                    {
+                        p.closing.store(true, Ordering::Release);
+                        p.state.lock().unwrap().input.take();
+                    }
+                    p.fd
+                };
+                self.ptys.remove(&name);
+                self.persist_descriptor(fd, None);
+            }
+            return Ok(status);
+        }
+        if args.is_empty() {
+            if has('r') || has('w') || has('t') {
+                return Err(Fault::error("missing pty command name"));
+            }
+            for (name, p) in self.ptys.iter() {
+                let mut out = platform::file(fds, 1)?;
+                if has('L') {
+                    write!(
+                        out,
+                        "zpty {}{}",
+                        if p.echo { "-e " } else { "" },
+                        if p.nonblocking { "-b " } else { "" }
+                    )?;
+                } else if let Some(pid) = p.pid()? {
+                    write!(out, "({pid}) ")?;
+                } else {
+                    out.write_all(b"(finished) ")?;
+                }
+                out.write_all(&expansion::quote_bytes(name))?;
+                if !has('L') {
+                    out.write_all(b":")?;
+                }
+                for a in &p.command {
+                    out.write_all(b" ")?;
+                    out.write_all(&expansion::quote_bytes(a))?;
+                }
+                out.write_all(b"\n")?;
+            }
+            return Ok(0);
+        }
+        let (name, args) = args.split_first().unwrap();
+        if has('r') || has('w') || has('t') {
+            let p = self
+                .ptys
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Fault::error("no such pty command"))?;
+            if has('w') {
+                let _writer = p.writer.lock().unwrap();
+                if args.is_empty() {
+                    p.copy_input(platform::file(fds, 0)?)?;
+                } else {
+                    let input = p.input()?;
+                    let mut input = input.as_ref();
+                    for (index, arg) in args.iter().enumerate() {
+                        if index != 0 {
+                            input.write_all(b" ")?;
+                        }
+                        // A zero-length write stops zsh before the implicit newline.
+                        if arg.is_empty() {
+                            return Ok(1);
+                        }
+                        #[cfg(windows)]
+                        if !has('n') && arg.contains(&b'\n') {
+                            let mut data = arg.clone();
+                            data.iter_mut()
+                                .filter(|b| **b == b'\n')
+                                .for_each(|b| *b = b'\r');
+                            input.write_all(&data)?;
+                            continue;
+                        }
+                        input.write_all(arg)?;
+                    }
+                    if !has('n') {
+                        input.write_all(if cfg!(windows) { b"\r" } else { b"\n" })?;
+                    }
+                }
+                return Ok(0);
+            }
+            if !has('r') {
+                return Ok(i32::from(p.pid()?.is_none()));
+            }
+            if args.len() > 2 || has('m') && args.len() != 2 {
+                return Err(Fault::error("zpty -r expects [parameter [pattern]]"));
+            }
+            let pattern = args.get(1).map(|s| self.compile_pattern(s)).transpose()?;
+            let last = args.get(1).and_then(|s| final_literal(s));
+            let interruptible = self.host.is_some() && self.active_traps == 0;
+            loop {
+                let result = if args.is_empty() {
+                    p.copy_output(platform::file(fds, 1)?, has('t'), interruptible)
+                } else {
+                    match p.read(
+                        has('t'),
+                        true,
+                        pattern.as_ref().map(|p| (p, last)),
+                        interruptible,
+                    ) {
+                        Ok((bytes, matched)) => {
+                            let success = !bytes.is_empty() && (!has('m') || matched);
+                            self.assign(
+                                &String::from_utf8_lossy(&args[0]),
+                                Data::Scalar(bytes),
+                                false,
+                                fds,
+                            )?;
+                            Ok(success)
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(1),
+                        Err(e) => Err(e),
+                    }
+                };
+                match result {
+                    Ok(true) => return Ok(0),
+                    Ok(false) => {
+                        return Ok(
+                            if !p.closing.load(Ordering::Acquire) && p.pid()?.is_some() {
+                                1
+                            } else {
+                                2
+                            },
+                        );
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.pending_signals(fds);
+                        if self.jump.is_some() {
+                            return Ok(self.last);
+                        }
+                        if !self
+                            .ptys
+                            .get(name)
+                            .is_some_and(|current| Arc::ptr_eq(current, &p))
+                        {
+                            return Ok(2);
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        if args.is_empty() || self.ptys.contains_key(name) {
+            return Err(Fault::error("missing command or duplicate pty name"));
+        }
+        let (console, output, input) = platform::Pty::open(has('e'))?;
+        #[cfg(windows)]
+        let mut console = console;
+        let mut child_fds = fds.clone();
+        child_fds.retain(|&fd, _| fd > 2);
+        let child = self.spawn_worker(
+            &args.join(&b' '),
+            child_fds,
+            platform::Launch::Pty(&console),
+        )?;
+        let fd = self.unused_descriptor(fds)?;
+        let output = Arc::new(output);
+        self.persist_descriptor(fd, Some(output.clone()));
+        self.ptys.insert(
+            name.clone(),
+            Arc::new(Session {
+                state: Mutex::new(State {
+                    input: Some(Arc::new(input)),
+                    #[cfg(windows)]
+                    stop_writer: console.stop_writer.take(),
+                    console: Some(console),
+                    #[cfg(windows)]
+                    child: Some(Box::new(child)),
+                    #[cfg(unix)]
+                    child: Some(child),
+                }),
+                output,
+                fd,
+                command: args.to_vec(),
+                echo: has('e'),
+                nonblocking: has('b'),
+                partial: Mutex::default(),
+                writer: Mutex::default(),
+                closing: AtomicBool::default(),
+            }),
+        );
+        self.assign(
+            "REPLY",
+            Data::Scalar(fd.to_string().into_bytes()),
+            false,
+            fds,
+        )?;
+        Ok(0)
+    }
+}
+
 #[cfg(test)]
 mod driver_tests {
     use super::*;
@@ -709,247 +952,5 @@ mod close_tests {
                 Ok(WorkerEvent::Released { drained: true })
             );
         }
-    }
-}
-impl Shell<'_> {
-    pub(super) fn zpty(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let mut flags = String::new();
-        while let Some((s, tail)) = args.split_first() {
-            if !s.starts_with(b"-") {
-                break;
-            }
-            args = tail;
-            if s == b"--" {
-                break;
-            }
-            for &b in &s[1..] {
-                if !(b"bdeLrtwmn".contains(&b) || cfg!(windows) && b == b'f') {
-                    return Err(Fault::error("bad zpty option"));
-                }
-                flags.push(b as char);
-            }
-        }
-        let has = |c| flags.contains(c);
-        let conflict = |active: char, forbid: &str| has(active) && forbid.chars().any(has);
-        if conflict('r', "wdbeL")
-            || conflict('w', "dbetLm")
-            || conflict('n', "bertdLm")
-            || conflict('d', "beLtm")
-            || conflict('L', "bem")
-            || has('f') && !has('d')
-        {
-            return Err(Fault::error("invalid option combination"));
-        }
-        if has('d') {
-            let names = if args.is_empty() {
-                self.ptys.keys().cloned().collect()
-            } else {
-                args.to_vec()
-            };
-            let mut status = 0;
-            for name in names {
-                let fd = {
-                    let Some(p) = self.ptys.get(&name) else {
-                        self.report(
-                            Fault::error(format!(
-                                "no such pty command: {}",
-                                String::from_utf8_lossy(&name)
-                            )),
-                            fds,
-                            None,
-                        );
-                        status = 1;
-                        continue;
-                    };
-                    #[cfg(windows)]
-                    p.close(has('f'), Duration::from_secs(2))?;
-                    #[cfg(unix)]
-                    {
-                        p.closing.store(true, Ordering::Release);
-                        p.state.lock().unwrap().input.take();
-                    }
-                    p.fd
-                };
-                self.ptys.remove(&name);
-                self.persist_descriptor(fd, None);
-            }
-            return Ok(status);
-        }
-        if args.is_empty() {
-            if has('r') || has('w') || has('t') {
-                return Err(Fault::error("missing pty command name"));
-            }
-            for (name, p) in self.ptys.iter() {
-                let mut out = platform::file(fds, 1)?;
-                if has('L') {
-                    write!(
-                        out,
-                        "zpty {}{}",
-                        if p.echo { "-e " } else { "" },
-                        if p.nonblocking { "-b " } else { "" }
-                    )?;
-                } else if let Some(pid) = p.pid()? {
-                    write!(out, "({pid}) ")?;
-                } else {
-                    out.write_all(b"(finished) ")?;
-                }
-                out.write_all(&expansion::quote_bytes(name))?;
-                if !has('L') {
-                    out.write_all(b":")?;
-                }
-                for a in &p.command {
-                    out.write_all(b" ")?;
-                    out.write_all(&expansion::quote_bytes(a))?;
-                }
-                out.write_all(b"\n")?;
-            }
-            return Ok(0);
-        }
-        let (name, args) = args.split_first().unwrap();
-        if has('r') || has('w') || has('t') {
-            let p = self
-                .ptys
-                .get(name)
-                .cloned()
-                .ok_or_else(|| Fault::error("no such pty command"))?;
-            if has('w') {
-                let _writer = p.writer.lock().unwrap();
-                if args.is_empty() {
-                    p.copy_input(platform::file(fds, 0)?)?;
-                } else {
-                    let input = p.input()?;
-                    let mut input = input.as_ref();
-                    for (index, arg) in args.iter().enumerate() {
-                        if index != 0 {
-                            input.write_all(b" ")?;
-                        }
-                        // A zero-length write stops zsh before the implicit newline.
-                        if arg.is_empty() {
-                            return Ok(1);
-                        }
-                        #[cfg(windows)]
-                        if !has('n') && arg.contains(&b'\n') {
-                            let mut data = arg.clone();
-                            data.iter_mut()
-                                .filter(|b| **b == b'\n')
-                                .for_each(|b| *b = b'\r');
-                            input.write_all(&data)?;
-                            continue;
-                        }
-                        input.write_all(arg)?;
-                    }
-                    if !has('n') {
-                        input.write_all(if cfg!(windows) { b"\r" } else { b"\n" })?;
-                    }
-                }
-                return Ok(0);
-            }
-            if !has('r') {
-                return Ok(i32::from(p.pid()?.is_none()));
-            }
-            if args.len() > 2 || has('m') && args.len() != 2 {
-                return Err(Fault::error("zpty -r expects [parameter [pattern]]"));
-            }
-            let pattern = args.get(1).map(|s| self.compile_pattern(s)).transpose()?;
-            let last = args.get(1).and_then(|s| final_literal(s));
-            let interruptible = self.host.is_some() && self.active_traps == 0;
-            loop {
-                let result = if args.is_empty() {
-                    p.copy_output(platform::file(fds, 1)?, has('t'), interruptible)
-                } else {
-                    match p.read(
-                        has('t'),
-                        true,
-                        pattern.as_ref().map(|p| (p, last)),
-                        interruptible,
-                    ) {
-                        Ok((bytes, matched)) => {
-                            let success = !bytes.is_empty() && (!has('m') || matched);
-                            self.assign(
-                                &String::from_utf8_lossy(&args[0]),
-                                Data::Scalar(bytes),
-                                false,
-                                fds,
-                            )?;
-                            Ok(success)
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(1),
-                        Err(e) => Err(e),
-                    }
-                };
-                match result {
-                    Ok(true) => return Ok(0),
-                    Ok(false) => {
-                        return Ok(
-                            if !p.closing.load(Ordering::Acquire) && p.pid()?.is_some() {
-                                1
-                            } else {
-                                2
-                            },
-                        );
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                        self.pending_signals(fds);
-                        if self.jump.is_some() {
-                            return Ok(self.last);
-                        }
-                        if !self
-                            .ptys
-                            .get(name)
-                            .is_some_and(|current| Arc::ptr_eq(current, &p))
-                        {
-                            return Ok(2);
-                        }
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        if args.is_empty() || self.ptys.contains_key(name) {
-            return Err(Fault::error("missing command or duplicate pty name"));
-        }
-        let (console, output, input) = platform::Pty::open(has('e'))?;
-        #[cfg(windows)]
-        let mut console = console;
-        let mut child_fds = fds.clone();
-        child_fds.retain(|&fd, _| fd > 2);
-        let child = self.spawn_worker(
-            &args.join(&b' '),
-            child_fds,
-            platform::Launch::Pty(&console),
-        )?;
-        let fd = self.unused_descriptor(fds)?;
-        let output = Arc::new(output);
-        self.persist_descriptor(fd, Some(output.clone()));
-        self.ptys.insert(
-            name.clone(),
-            Arc::new(Session {
-                state: Mutex::new(State {
-                    input: Some(Arc::new(input)),
-                    #[cfg(windows)]
-                    stop_writer: console.stop_writer.take(),
-                    console: Some(console),
-                    #[cfg(windows)]
-                    child: Some(Box::new(child)),
-                    #[cfg(unix)]
-                    child: Some(child),
-                }),
-                output,
-                fd,
-                command: args.to_vec(),
-                echo: has('e'),
-                nonblocking: has('b'),
-                partial: Mutex::default(),
-                writer: Mutex::default(),
-                closing: AtomicBool::default(),
-            }),
-        );
-        self.assign(
-            "REPLY",
-            Data::Scalar(fd.to_string().into_bytes()),
-            false,
-            fds,
-        )?;
-        Ok(0)
     }
 }

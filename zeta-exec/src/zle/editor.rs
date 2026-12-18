@@ -144,7 +144,8 @@ pub(crate) struct Editor {
     replaying: bool,
     vi_undo_start: usize,
     last_yank: Option<Yank>,
-    register: Option<char>,
+    pub(super) register: Option<char>,
+    pub(super) clipboard: Option<Vec<char>>,
     marks: BTreeMap<char, usize>,
     last_find: Option<(String, char)>,
     goal_col: Option<usize>,
@@ -242,6 +243,7 @@ impl Editor {
             insert_start: 0,
             last_yank: None,
             register: None,
+            clipboard: None,
             marks: BTreeMap::new(),
             last_find: None,
             goal_col: None,
@@ -536,7 +538,10 @@ impl Editor {
             self.register = None;
             return true;
         }
-        let item = if let Some(reg) = self.register.take() {
+        let item = if matches!(self.register, Some('*' | '+')) {
+            self.register = None;
+            self.clipboard.take().map(|text| (text, false))
+        } else if let Some(reg) = self.register.take() {
             self.memory
                 .registers
                 .get(&reg.to_ascii_lowercase())
