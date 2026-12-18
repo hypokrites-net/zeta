@@ -17,7 +17,8 @@ pub enum WriteMode {
 enum WritePolicy {
     Export,      // Plain fc -W / -A
     Incremental, // fc -WI / -AI
-    Session,     // Automatic history saves
+    Event,       // INC_APPEND_HISTORY / SHARE_HISTORY
+    Session,     // Shell exit or history stack pop
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,10 +480,14 @@ impl History {
         policy: WritePolicy,
         append: bool,
     ) -> io::Result<()> {
-        let incremental = match policy {
-            WritePolicy::Export => false,
-            WritePolicy::Incremental => true,
-            WritePolicy::Session => append,
+        // zsh rewrites through a SAVEHIST-sized list after a skip-old write.
+        // Per-command appends defer that rewrite until the file is over the margin.
+        let save = self.settings.save;
+        let (incremental, compact) = match policy {
+            WritePolicy::Export => (false, false),
+            WritePolicy::Incremental => (true, true),
+            WritePolicy::Event => (true, records.len() > save.saturating_add(save / 5)),
+            WritePolicy::Session => (append, append),
         };
         let mut prior = records.len();
         let extended = self.settings.extended || self.settings.share;
@@ -495,13 +500,12 @@ impl History {
                 });
             }
         }
-        if incremental && prior == records.len() && append {
+        if policy == WritePolicy::Event && prior == records.len() {
             return Ok(());
         }
-        // Plain fc exports the entire list. For saves, compare the stored
-        // bytes: HIST_REDUCE_BLANKS, if set, already ran at recording time.
+        // A session replacement filters duplicates even without a second pass.
         let original_prior = prior;
-        if policy != WritePolicy::Export && self.save_no_dups {
+        if self.save_no_dups && (compact || policy == WritePolicy::Session) {
             let mut seen = std::collections::HashSet::new();
             let mut index = records.len();
             records.reverse();
@@ -515,15 +519,16 @@ impl History {
             });
             records.reverse();
         }
-        // Only automatic appends defer trimming until the file exceeds
-        // SAVEHIST by 20%. Explicit incremental writes compact immediately.
-        let save = self.settings.save;
-        let margin = save.saturating_add(save / 5);
-        let keep = match policy {
-            WritePolicy::Export => 0,
-            WritePolicy::Session if append && original_prior <= margin => 0,
-            _ => records.len().saturating_sub(save),
+        let keep = if compact {
+            records.len().saturating_sub(save)
+        } else {
+            0
         };
+        // Exit can compact an already appended file with no unwritten events.
+        let append_only = append && prior == original_prior && keep == 0;
+        if append_only && records.len() == prior {
+            return Ok(());
+        }
         let target = &held.path;
         let rewrite = |file: &File| -> io::Result<()> {
             let mut out = io::BufWriter::new(file);
@@ -533,9 +538,7 @@ impl History {
             out.flush()?;
             file.sync_all()
         };
-        if append
-            && prior == original_prior
-            && keep == 0
+        if append_only
             && let Some(mut file) = held.file.as_ref()
             && private_history(file)?
         {
@@ -613,7 +616,7 @@ impl History {
         }
         let number = staged.record(command, start);
         if staged.settings.save > 0 {
-            staged.write_locked(held, &mut records, WritePolicy::Session, true)?;
+            staged.write_locked(held, &mut records, WritePolicy::Event, true)?;
         }
         *self = staged;
         Ok(number)
@@ -953,7 +956,6 @@ mod tests {
         a.accept(b"three", 3).unwrap();
         assert!(a.entries[1].foreign);
         b.accept(b"four", 4).unwrap();
-        b.save().unwrap();
         // SAVEHIST 3 has a zero 20% step, so the fourth line is still appended.
         assert_eq!(
             load(Some(&File::open(&path).unwrap()))
@@ -965,16 +967,15 @@ mod tests {
         );
         assert_eq!(b.entries.len(), 4);
         b.accept(b"five", 5).unwrap();
+        let trimmed = file_commands(&path);
         assert_eq!(
-            load(Some(&File::open(&path).unwrap()))
-                .unwrap()
-                .iter()
-                .map(|r| &*r.command)
-                .collect::<Vec<_>>(),
+            trimmed.iter().map(Vec::as_slice).collect::<Vec<_>>(),
             [&b"three"[..], b"four", b"five"]
         );
         assert_eq!(b.entries.len(), 5);
         assert!(!b.entries.iter().any(|e| e.foreign && e.command == b"two"));
+        b.save().unwrap();
+        assert_eq!(file_commands(&path), trimmed);
     }
 
     fn session(path: &Path, save: usize, size: usize, share: bool, incremental: bool) -> History {
@@ -1006,25 +1007,32 @@ mod tests {
         let path = dir.path().join("hist");
         let mut h = option_history(&path, "histsavenodups", true);
         h.settings.extended = true;
-        h.record(b"first", 1);
-        h.record(b"echo a", 2);
-        h.record(b"middle", 3);
-        h.record(b"echo a", 4);
-        h.write_file(&path, WriteMode::Replace, true).unwrap();
+        h.settings.incremental = true;
+        h.accept(b"first", 1).unwrap();
+        h.accept(b"echo a", 2).unwrap();
+        h.accept(b"middle", 3).unwrap();
+        h.accept(b"echo a", 4).unwrap();
+        // Until the session is saved, each append preserves the earlier events.
+        let export = dir.path().join("export");
+        h.write_file(&export, WriteMode::Replace, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&export).unwrap());
+        h.save().unwrap();
         assert_eq!(h.entries().len(), 4);
         assert_eq!(
             fs::read(&path).unwrap(),
             b": 1:0;first\n: 3:0;middle\n: 4:0;echo a\n"
         );
-        h.record(b"first", 5);
-        h.write_file(&path, WriteMode::Append, true).unwrap();
+        h.settings.save = 3;
+        h.accept(b"first", 5).unwrap();
+        assert_eq!(file_commands(&path).len(), 4);
+        h.save().unwrap();
         assert_eq!(
             fs::read(&path).unwrap(),
             b": 3:0;middle\n: 4:0;echo a\n: 5:0;first\n"
         );
-        h.settings.save = 3;
-        h.record(b"last", 6);
-        h.write_file(&path, WriteMode::Append, true).unwrap();
+        h.accept(b"last", 6).unwrap();
+        assert_eq!(file_commands(&path).len(), 4);
+        h.save().unwrap();
         assert_eq!(
             fs::read(path).unwrap(),
             b": 4:0;echo a\n: 5:0;first\n: 6:0;last\n"
@@ -1058,6 +1066,7 @@ mod tests {
             " fc -A full",
             " SAVEHIST=10",
             " fc -WI new",
+            " HISTFILE=full",
         ] {
             assert!(matches!(
                 shell.submit(line.as_bytes(), false).unwrap(),
@@ -1065,11 +1074,15 @@ mod tests {
             ));
         }
         let all = b"echo a\nmiddle\necho a\nmiddle\n";
-        assert_eq!(fs::read(dir.path().join("full")).unwrap(), all.repeat(2));
+        let full = dir.path().join("full");
+        assert_eq!(fs::read(&full).unwrap(), all.repeat(2));
         assert_eq!(
             fs::read(dir.path().join("new")).unwrap(),
             b"echo a\nmiddle\n"
         );
+        // Even though -WI marked every event written, exit still compacts HISTFILE.
+        shell.close().unwrap();
+        assert_eq!(fs::read(full).unwrap(), b"echo a\nmiddle\n");
     }
 
     #[test]
@@ -1274,6 +1287,10 @@ mod tests {
         for i in 0..9 {
             history.record(format!("replace-{i}").as_bytes(), 30 + i);
         }
+        // Without APPEND_HISTORY the session writes the in-memory list directly.
+        history.settings.append = false;
+        history.save().unwrap();
+        assert_eq!(file_commands(&path).len(), history.entries().len());
         history.write_file(&path, WriteMode::Replace, true).unwrap();
         assert_eq!(history.entries().len(), 9);
         assert_eq!(
