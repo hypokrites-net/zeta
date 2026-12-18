@@ -1404,6 +1404,55 @@ mod tests {
             .retain(|p| p != dir.path());
     }
 
+    // T575: a lookup made while a line is edited hands an expired clean
+    // verdict to the refresh thread and keeps it, instead of comparing the
+    // stamp itself on the editor's thread.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn editor_lookup_hands_expired_stamps_to_the_refresh_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        platform::UNWATCHED
+            .lock()
+            .unwrap()
+            .push(dir.path().to_owned());
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD/bin); hash -f", "test", &fds)
+            .unwrap();
+        let verified = {
+            let guard = sh.command_table();
+            let d = &guard.as_ref().unwrap().directories[0];
+            assert!(d.watch.is_none() && d.stamp.is_some());
+            d.verified.clone()
+        };
+        let expired = std::time::Instant::now() - STAMP_TRUST * 2;
+        *verified.lock().unwrap() = Some((expired, true));
+        tool(&bin.join("new"));
+        sh.editor = Some(crate::zle::test_editor());
+        let table = sh.command_table().as_ref().unwrap().clone();
+        // Ruled out by the kept verdict: no live comparison on this thread.
+        assert_eq!(table.executable(sh, OsStr::new("new")), None);
+        assert!(verified.lock().unwrap().unwrap().0 > expired);
+        // The refresh thread then sees the new entry.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while verified.lock().unwrap().unwrap().1 {
+            assert!(std::time::Instant::now() < deadline, "no refresh landed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            table.executable(sh, OsStr::new("new")),
+            Some(bin.join("new"))
+        );
+        sh.editor = None;
+        platform::UNWATCHED
+            .lock()
+            .unwrap()
+            .retain(|p| p != dir.path());
+    }
+
     #[cfg(windows)]
     #[test]
     fn open_shell_allows_path_parent_rename_and_finds_replacement() {

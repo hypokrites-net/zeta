@@ -10,13 +10,17 @@ use std::{
     time::Duration,
 };
 mod pipeline;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod standby;
 #[cfg(windows)]
-pub(super) use standby::{LaunchingSubstitution, STANDBY_POOL, Standby};
+pub(super) use standby::LaunchingSubstitution;
+#[cfg(target_os = "linux")]
+pub(super) use standby::StandbyLaunches;
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) use standby::{STANDBY_POOL, Standby};
 
 const ASYNC_SUBSTITUTION: u8 = 5;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const STANDBY: u8 = 4;
 const ASYNC_STANDBY: u8 = 6;
 const MONITORED_SUBSTITUTION: u8 = 7;
@@ -988,7 +992,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         });
         platform::pty_stdio(&mut fds, mode == 2)?;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let control = if matches!(mode, STANDBY | ASYNC_STANDBY) {
         let mut take_fd = || -> io::Result<_> {
             fds.remove(&(read_number(&mut bytes)? as i32))
@@ -1030,7 +1034,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
     let cwd = env::current_dir()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let cwd = control.as_ref().map_or(cwd, |(_, _, cwd)| cwd.clone());
     let mut state = new_runtime("zsh", cwd, &[]);
     if !automatic_fpath.is_empty() {
@@ -1066,9 +1070,16 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     restore_worker_functions(&mut shell, definitions)?;
     #[cfg(feature = "trace-keys")]
     crate::keytrace::flush();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if let Some((control, ack, _)) = control {
-        ack.as_ref().write_all(&[1])?;
+        match ack.as_ref().write_all(&[1]) {
+            // Linux: the shell dropped this standby (its baseline went stale)
+            // before the restore finished. Nobody will send a job.
+            Err(e) if cfg!(target_os = "linux") && e.kind() == io::ErrorKind::BrokenPipe => {
+                return Ok(0);
+            }
+            result => result?,
+        }
         drop(ack);
         return standby::run_job(&mut shell, fds, &control, shell_pid);
     }
@@ -1382,6 +1393,15 @@ impl Shell<'_> {
         if self.editor.is_some() {
             return self.editor_substitution(code, fds);
         }
+        // T575: a fork here would make the rest of the key pay a copy-on-write
+        // fault for each page it touches. Without a ready worker, fork.
+        #[cfg(target_os = "linux")]
+        if self.editor.is_some() {
+            if let Some(reader) = self.standby_substitution(code, fds) {
+                return Ok(reader);
+            }
+            self.finish_standby_launches();
+        }
         let (reader, writer) = platform::pipe()?;
         let mut output = fds.clone();
         output.insert(1, Some(Arc::new(writer)));
@@ -1401,6 +1421,12 @@ impl Shell<'_> {
                     // own the parent's fd numbers, jobs, PTYs and temporary paths.
                     let mut child = self.clone();
                     child.widget_refresh = None;
+                    // The parent's idle workers and launch threads stay its own.
+                    #[cfg(target_os = "linux")]
+                    {
+                        child.standby.clear();
+                        child.standby_launches = Default::default();
+                    }
                     child.subshell_level += 1;
                     child.inherited_jobs = true;
                     child.jobs = Table::default();

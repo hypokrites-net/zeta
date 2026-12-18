@@ -41,6 +41,8 @@ pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set, xattr_system
 #[cfg(all(unix, test))]
 pub(crate) use unix::SIMULATE_FORK;
 #[cfg(target_os = "linux")]
+pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};
+#[cfg(target_os = "linux")]
 pub(crate) use unix::{clone_tty, get_limit, set_limit};
 #[cfg(unix)]
 pub(crate) use unix::{primary_group, sync_files};
@@ -383,7 +385,7 @@ impl Environment {
             .filter(|ext| !ext.is_empty())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn same_values(&self, other: &Self) -> bool {
         self.limits == other.limits
             && (Arc::ptr_eq(&self.values, &other.values) || self.values == other.values)
