@@ -1755,6 +1755,17 @@ impl Shell<'_> {
             Data::Scalar(bytes)
         })
     }
+    fn parameter_table(&mut self, name: &str, keys_only: bool) -> Option<Data> {
+        if keys_only
+            && name == "mapfile"
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            return Some(Data::association(self.mapfile_scan(true)));
+        }
+        self.get(name)
+    }
+
     fn parameter(
         &mut self,
         mut expr: &str,
@@ -1975,6 +1986,9 @@ impl Shell<'_> {
         ) && rest.starts_with('[')
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
+        let keys_only = flags.contains('k') && !flags.contains('v');
+        // With (P), the first lookup supplies the target parameter's name.
+        let direct_keys = keys_only && !flags.contains('P');
         let mut target = name;
         let history_lookup = name == "history"
             && rest.starts_with("[(r)")
@@ -2011,7 +2025,7 @@ impl Shell<'_> {
             let sub = &rest[1..end - 1];
             let literal = sub.strip_prefix("(e)").filter(|_| !flags.contains('k'));
             if literal.is_none() && (sub.starts_with('(') || matches!(sub, "*" | "@")) {
-                self.get(name)
+                self.parameter_table(name, direct_keys && matches!(sub, "*" | "@"))
             } else {
                 let key = self.association_key(literal.unwrap_or(sub), fds)?;
                 let entry = match name {
@@ -2047,7 +2061,7 @@ impl Shell<'_> {
                         }
                     }),
                     "mapfile" => {
-                        if exists && rest.len() == end {
+                        if (exists || direct_keys) && rest.len() == end {
                             self.mapfile_exists(&key).then(Vec::new)
                         } else {
                             self.mapfile_read(&key)
@@ -2097,7 +2111,7 @@ impl Shell<'_> {
         } else if command {
             Some(Data::Scalar(self.scalar(name, fds)?))
         } else {
-            self.get(name)
+            self.parameter_table(name, direct_keys)
         };
         let mut separate = name == "@" || flags.contains('@');
         if !rest.starts_with('[')
@@ -2165,7 +2179,7 @@ impl Shell<'_> {
                         .flatten()
                 };
             } else {
-                value = self.get(key);
+                value = self.parameter_table(key, keys_only);
                 if value.is_none() && rc_expand {
                     value = Some(Data::Array(Vec::new()));
                 }
