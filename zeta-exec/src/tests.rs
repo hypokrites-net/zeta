@@ -7803,3 +7803,57 @@ fn user_math_functions_shadow_mathfunc_and_string_form_takes_raw_text() {
         "7 0\n",
     );
 }
+
+#[test]
+fn alias_kinds_expand_global_words_introduced_by_regular_aliases() {
+    expect(
+        r#"alias -g G='; print second'; alias show='print first G'; eval 'show G end'; eval 'print "G" \G'"#,
+        0,
+        "first\nsecond\nsecond end\nG G\n",
+    );
+}
+
+#[test]
+fn alias_kinds_suffix_inserts_handler_only_before_command_words() {
+    expect(
+        r#"note.txt() { print fallback; }; .txt() { print hidden; }; alias -s txt='print -- open'; eval 'note.txt more; print note.txt; "note.txt"; .txt'"#,
+        0,
+        "open note.txt more\nnote.txt\nfallback\nhidden\n",
+    );
+}
+
+#[test]
+fn alias_kinds_remove_and_list_independent_tables() {
+    expect(
+        r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias -g txt; alias -s txt; alias txt=regular; unalias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
+        0,
+        "alias -s txt=print\ntxt=print\n1\ntxt=regular\n1\n",
+    );
+}
+
+#[test]
+fn alias_kinds_global_self_reference_is_local_to_its_expansion() {
+    expect(
+        "alias -g G='one G'; alias show='print G'; eval 'show G'",
+        0,
+        "one G one G\n",
+    );
+}
+
+#[test]
+fn alias_kinds_worker_restores_suffix_and_global_with_same_name() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    session
+        .shell
+        .evaluate(b"alias -s txt=print; alias -g txt=word", "parent", &fds)
+        .unwrap();
+    let mut preamble = session.shell.worker_source(&mut Vec::new()).unwrap();
+    preamble.extend(b"alias -s txt; unalias -s txt; eval 'print txt'; alias -s txt; print $?");
+    let (status, out, err) = eval_at(std::str::from_utf8(&preamble).unwrap(), dir.path());
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "txt=print\nword\n1\n", "")
+    );
+}

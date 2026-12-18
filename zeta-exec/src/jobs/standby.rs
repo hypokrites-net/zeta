@@ -71,6 +71,7 @@ impl Baseline {
             || !self.state.functions.same(&sh.functions)
             || self.state.aliases != sh.aliases
             || self.state.global_aliases != sh.global_aliases
+            || self.state.suffix_aliases != sh.suffix_aliases
             || self.state.named_dirs != sh.named_dirs
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.ignored.iter().ne(worker_ignores(sh, true)))
@@ -595,10 +596,12 @@ pub(super) fn run_job(
     if !changes.is_empty() {
         let aliases = std::mem::take(&mut sh.aliases);
         let global = std::mem::take(&mut sh.global_aliases);
+        let suffix = std::mem::take(&mut sh.suffix_aliases);
         sh.evaluate(changes, "zsh", &fds)
             .map_err(|e| io::Error::other(e.message))?;
         sh.aliases = aliases;
         sh.global_aliases = global;
+        sh.suffix_aliases = suffix;
     }
     sh.history.apply_delta(history)?;
     sh.positional.clear();
@@ -944,6 +947,12 @@ mod tests {
             0
         );
         assert_eq!(child.history.entries(), parent.history.entries());
+        parent
+            .evaluate(b"alias -s txt=print", "test", &fds)
+            .unwrap();
+        assert!(base.job(parent, b":").unwrap().is_none());
+        parent.evaluate(b"unalias -s txt", "test", &fds).unwrap();
+        assert!(base.job(parent, b":").unwrap().is_some());
         parent.evaluate(b"f() { return 2; }", "test", &fds).unwrap();
         assert!(base.job(parent, b":").unwrap().is_none());
     }
