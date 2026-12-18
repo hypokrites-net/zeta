@@ -54,6 +54,18 @@ pub(super) enum Refresh<'a> {
     Relay(std::sync::mpsc::Sender<WidgetRefresh>),
 }
 
+/// Like zsh's zlecore, skip the refresh while more input is already waiting:
+/// the next key repaints anyway. Repainting every byte of a pasted or
+/// driven line keeps the editor busy long enough that input written right
+/// after the line can reach the tty after it returned to cooked mode, where
+/// ISIG turns a ^Z or ^C into a signal and drops the byte (T503).
+fn typeahead(e: &Editor, decoder: &input::Decoder, exiting: bool) -> bool {
+    let (buffered, arrived) = e.terminal_pending;
+    e.result == Outcome::Editing
+        && !exiting
+        && (decoder.queued() > 0 || buffered > 0 || arrived() > 0)
+}
+
 pub(super) struct WidgetRefresh {
     frame: Redisplay,
     painted: std::sync::mpsc::SyncSender<io::Result<()>>,
@@ -1259,10 +1271,13 @@ impl Interactive {
                         .modules
                         .available('p', ".zle.hlgroups")
                         .then(|| self.shell.hlgroups.0.clone());
+                    let exiting = self.shell.jump == Some(Jump::Exit);
                     let e = self.shell.editor.as_mut().unwrap();
-                    let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
-                    paint(term, &frame)?;
-                    if e.result != Outcome::Editing || self.shell.jump == Some(Jump::Exit) {
+                    if !typeahead(e, &decoder, exiting) {
+                        let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
+                        paint(term, &frame)?;
+                    }
+                    if e.result != Outcome::Editing || exiting {
                         break;
                     }
                     #[cfg(windows)]
@@ -1688,10 +1703,13 @@ impl Shell<'_> {
                     .modules
                     .available('p', ".zle.hlgroups")
                     .then(|| self.hlgroups.0.clone());
+                let exiting = self.jump == Some(Jump::Exit);
                 let e = self.editor.as_mut().unwrap();
-                let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
-                paint(term, &frame)?;
-                if e.result != Outcome::Editing || self.jump == Some(Jump::Exit) {
+                if !typeahead(e, &decoder, exiting) {
+                    let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
+                    paint(term, &frame)?;
+                }
+                if e.result != Outcome::Editing || exiting {
                     break;
                 }
                 loop {

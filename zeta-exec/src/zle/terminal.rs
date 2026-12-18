@@ -94,5 +94,7 @@ impl Drop for Console {
         if self.saved.is_some() {
             let _ = self.restore();
         }
+        #[cfg(unix)]
+        crate::platform::apply_deferred_terminal_modes();
     }
 }

@@ -123,7 +123,7 @@ impl Session {
         &self,
         test: bool,
         line: bool,
-        pattern: Option<&pattern::Pattern>,
+        pattern: Option<(&pattern::Pattern, Option<u8>)>,
         interruptible: bool,
     ) -> io::Result<(Vec<u8>, bool)> {
         let mut partial = self.partial.lock().unwrap();
@@ -133,7 +133,6 @@ impl Session {
                 *partial = bytes;
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let running = self.pid()?.is_some();
             let once = self.nonblocking || test;
             let ready = platform::ready(
                 &self.output,
@@ -148,6 +147,9 @@ impl Session {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if !ready? {
+                // Ask about the child only when no output is waiting: a
+                // wait4 per byte made a driver fall behind its pty (T503).
+                let running = self.pid()?.is_some();
                 if once || !running {
                     if self.nonblocking && running && pattern.is_some() && !test {
                         *partial = bytes;
@@ -167,8 +169,9 @@ impl Session {
                 }
                 Ok(_) => bytes.push(b[0]),
             }
-            if let Some(p) = pattern {
-                if p.matches(&bytes) {
+            if let Some((p, last)) = pattern {
+                // A match can first appear only on its final literal byte.
+                if last.is_none_or(|c| c == b[0]) && p.matches(&bytes) {
                     return Ok((bytes, true));
                 }
             } else if line && b[0] == b'\n' {
@@ -179,6 +182,60 @@ impl Session {
             }
         }
         Ok((bytes, false))
+    }
+}
+/// The byte every match must end with before its trailing stars, when the
+/// pattern source makes that certain; `None` means test after every byte.
+/// Rematching the whole buffer per byte made `zpty -r -m` quadratic, and a
+/// driver that fell behind its pty raced the child's cooked-mode window
+/// between commands, where a typed-ahead ^Z became SIGTSTP (T503).
+pub(crate) fn final_literal(source: &[u8]) -> Option<u8> {
+    let mut body = source;
+    while let Some(rest) = body.strip_suffix(b"*") {
+        body = rest;
+    }
+    let (&c, before) = body.split_last()?;
+    // Pattern syntax that can change how a match ends (flags, groups,
+    // alternatives, exclusions, repeats, brackets, escapes, quoting) keeps
+    // the per-byte test.
+    if b"\\[]()|~^#?*'\"$`{}".contains(&c) || before.iter().any(|c| b"\\[(|~^#'\"$`{}".contains(c))
+    {
+        return None;
+    }
+    // `>` closes a numeric range such as <1-5> or <->; elsewhere it is literal.
+    if c == b'>'
+        && let Some(open) = before.iter().rposition(|&b| b == b'<')
+        && before[open + 1..].contains(&b'-')
+        && before[open + 1..]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b'-')
+    {
+        return None;
+    }
+    Some(c)
+}
+
+#[test]
+fn final_literal_only_for_patterns_whose_match_ends_on_it() {
+    for (source, expected) in [
+        (&b"*<PROMPT>*"[..], Some(b'>')),
+        (b"*<WIDGET><finish>*<PROMPT>*", Some(b'>')),
+        (b"*prompt>", Some(b'>')),
+        (b"*x<1-5>*", None),
+        (b"*<->", None),
+        (b"*", None),
+        (b"*[ab]*", None),
+        (b"(#i)*abc*", None),
+        (b"*a|b*", None),
+        (b"*a\\*", None),
+        (b"*a?*", None),
+    ] {
+        assert_eq!(
+            final_literal(source),
+            expected,
+            "{}",
+            String::from_utf8_lossy(source)
+        );
     }
 }
 fn pty_eof(e: &io::Error) -> bool {
@@ -333,7 +390,8 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
     };
     let p = pattern::Pattern::compile(b"*prompt>", false, Default::default()).unwrap();
     assert_eq!(
-        s.read(true, true, Some(&p), false).unwrap(),
+        s.read(true, true, Some((&p, final_literal(b"*prompt>"))), false)
+            .unwrap(),
         (b"prompt>".to_vec(), true)
     );
     assert_eq!(s.read(true, true, None, false).unwrap().0, b"next\n");
@@ -661,12 +719,18 @@ impl Shell<'_> {
                 return Err(Fault::error("zpty -r expects [parameter [pattern]]"));
             }
             let pattern = args.get(1).map(|s| self.compile_pattern(s)).transpose()?;
+            let last = args.get(1).and_then(|s| final_literal(s));
             let interruptible = self.host.is_some() && !self.in_trap;
             loop {
                 let result = if args.is_empty() {
                     p.copy_output(platform::file(fds, 1)?, has('t'), interruptible)
                 } else {
-                    match p.read(has('t'), true, pattern.as_ref(), interruptible) {
+                    match p.read(
+                        has('t'),
+                        true,
+                        pattern.as_ref().map(|p| (p, last)),
+                        interruptible,
+                    ) {
                         Ok((bytes, matched)) if !bytes.is_empty() && (!has('m') || matched) => {
                             self.assign(
                                 &String::from_utf8_lossy(&args[0]),

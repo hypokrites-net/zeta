@@ -40,6 +40,10 @@ pub(crate) use os::{cpu_times, resource_counters};
 pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set, xattr_system_error};
 #[cfg(all(unix, test))]
 pub(crate) use unix::SIMULATE_FORK;
+#[cfg(unix)]
+pub(crate) use unix::{
+    apply_deferred_terminal_modes, defer_terminal_modes, take_deferred_terminal_modes,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{clone_tty, get_limit, set_limit};
 #[cfg(unix)]

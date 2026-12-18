@@ -59,11 +59,8 @@ impl Console {
         output.flush()
     }
     pub(super) fn cooked(&mut self) -> io::Result<()> {
-        if let Some(saved) = &self.saved {
-            unsafe {
-                check(libc::tcsetattr(0, libc::TCSANOW, saved))?;
-            }
-            self.saved = None;
+        if let Some(saved) = self.saved.take() {
+            crate::platform::defer_terminal_modes(0, &saved)?;
         }
         Ok(())
     }
@@ -130,7 +127,16 @@ fn editor_modes(fd: libc::c_int) -> io::Result<libc::termios> {
     // through ordinary shell descriptors while the editor owns the tty.
     unsafe {
         check(libc::tcgetattr(fd, modes.as_mut_ptr()))?;
-        let original = modes.assume_init();
+        // Modes still deferred from the last command are the user's own.
+        let original = match crate::platform::take_deferred_terminal_modes() {
+            Some((deferred, saved)) if deferred == fd => saved,
+            other => {
+                if let Some((deferred, saved)) = other {
+                    libc::tcsetattr(deferred, libc::TCSANOW, &saved);
+                }
+                modes.assume_init()
+            }
+        };
         let mut raw = original;
         libc::cfmakeraw(&mut raw);
         raw.c_oflag = original.c_oflag | libc::ONLCR;
@@ -176,4 +182,53 @@ fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
     let mut bytes = [0; b"left\r\nright\r\nx\r\ny\r\n".len()];
     master.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"left\r\nright\r\nx\r\ny\r\n");
+}
+
+/// T503: a ^Z typed ahead while a builtin runs between two prompts must reach
+/// the next prompt as input. With the user's modes restored at once, the
+/// pty's line discipline turned it into SIGTSTP and dropped the byte, and
+/// zpty-driven ZLE suites (X03, X05, X08) waited for it forever.
+#[cfg(test)]
+#[test]
+fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
+    use std::{
+        fs::File,
+        io::{Read, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        ptr,
+    };
+    let (mut master, mut slave) = (-1, -1);
+    // openpty returns two owned descriptors; no process uses this tty.
+    let (mut master, mut slave) = unsafe {
+        check(libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+        ))
+        .unwrap();
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let fd = slave.as_raw_fd();
+    let modes = |fd| unsafe {
+        let mut m = MaybeUninit::uninit();
+        check(libc::tcgetattr(fd, m.as_mut_ptr())).unwrap();
+        m.assume_init()
+    };
+    let mut user = modes(fd);
+    user.c_lflag |= libc::ISIG | libc::ICANON;
+    user.c_cc[libc::VSUSP] = 0x1a;
+    unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &user)).unwrap() };
+    crate::platform::defer_terminal_modes(fd, &user).unwrap();
+    assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
+    assert_eq!(modes(fd).c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
+    // Canonical input is readable once a line ends.
+    master.write_all(b"\x1az\n").unwrap();
+    let mut typed = [0; 3];
+    slave.read_exact(&mut typed).unwrap();
+    assert_eq!(&typed, b"\x1az\n");
+    // A spawned child (or the editor exiting) gets the user's suspend key back.
+    crate::platform::apply_deferred_terminal_modes();
+    assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
 }

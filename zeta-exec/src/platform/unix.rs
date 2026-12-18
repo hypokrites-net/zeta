@@ -360,6 +360,7 @@ pub(super) fn spawn(
     search: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
+    apply_deferred_terminal_modes();
     let interpreter = ScriptCommand::prepare(path, args, cwd, search);
     let run = |mask| {
         spawn_child(
@@ -1256,6 +1257,49 @@ impl Drop for Foreground {
         unsafe {
             libc::tcsetpgrp(self.0.as_raw_fd(), self.1);
             libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, &self.2);
+        }
+    }
+}
+
+/// The user's terminal modes while the editor has handed the tty back for a
+/// command but no process has started yet (T503). In that gap the tty keeps
+/// the user's modes except that the suspend character stays disabled, as in
+/// the editor, so a ^Z typed ahead of the next prompt reaches it as input
+/// instead of becoming a SIGTSTP that the kernel consumes. The full modes
+/// return before any child process starts and when the editor exits.
+static DEFERRED_MODES: std::sync::Mutex<Option<(libc::c_int, TerminalModes)>> =
+    std::sync::Mutex::new(None);
+
+/// Restore `modes` on the tty `fd` except for the suspend character, and
+/// remember them for [`apply_deferred_terminal_modes`].
+pub(crate) fn defer_terminal_modes(fd: libc::c_int, modes: &TerminalModes) -> io::Result<()> {
+    let mut gap = *modes;
+    gap.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+    // SAFETY: gap is an initialized termios copied from the saved modes.
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &gap) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    *DEFERRED_MODES.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, *modes));
+    Ok(())
+}
+
+/// The user's modes still owed to the tty, taken so the caller restores them.
+pub(crate) fn take_deferred_terminal_modes() -> Option<(libc::c_int, TerminalModes)> {
+    DEFERRED_MODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Give the tty the user's full modes if the editor deferred them.
+pub(crate) fn apply_deferred_terminal_modes() {
+    if let Some((fd, modes)) = take_deferred_terminal_modes() {
+        let Ok(_mask) = BlockedSignals::new(&[libc::SIGTTOU]) else {
+            return;
+        };
+        // SAFETY: modes is a previously captured initialized termios value.
+        unsafe {
+            libc::tcsetattr(fd, libc::TCSANOW, &modes);
         }
     }
 }
