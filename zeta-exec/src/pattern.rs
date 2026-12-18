@@ -10,9 +10,15 @@ pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 /// Treating it as one dropped every separator, so compaudit's file count was
 /// 0 and compinit rebuilt its dump on every start (T502). A backslash before a
 /// pattern byte (`draft\(v2\)` from completion quoting) still escapes it.
+/// A backslash that ends the value has nothing of its own to quote and is
+/// literal, as in zsh: it must not escape the `|` or `)` that follows the
+/// substitution in the word (`(<F>|$~osc|?)` with `osc` ending in ESC `\`,
+/// where the escaped `|` dropped the `?` branch and comptest's esctest loop
+/// never consumed a CR, hanging X07termcontrol on Linux).
 pub(crate) fn subst_meta(value: &[u8], i: usize) -> bool {
     let b = value[i];
     META.contains(&b)
+        && !(b == b'\\' && i + 1 == value.len())
         && !(cfg!(windows)
             && b == b'\\'
             && !value.get(i + 1).is_some_and(|next| META.contains(next)))
