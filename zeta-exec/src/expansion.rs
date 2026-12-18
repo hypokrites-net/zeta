@@ -2700,8 +2700,7 @@ impl Shell<'_> {
         }
         if flags.contains('t') {
             let param = self.current(name);
-            if cfg!(target_os = "linux")
-                && !self.variables.contains_key(name)
+            if !self.variables.contains_key(name)
                 && self.modules.available('p', name)
                 && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
             {
@@ -2741,7 +2740,7 @@ impl Shell<'_> {
             if param.exported {
                 text.push_str("-export");
             }
-            if cfg!(target_os = "linux") && param.database.is_some() {
+            if param.database.is_some() {
                 text.push_str("-special");
             }
             if param.unique {
