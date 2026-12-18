@@ -6,6 +6,7 @@ use super::editor::Line;
 use super::listing::{Alignment, Candidate, Group, Matches, file_kind};
 use crate::*;
 use std::ops::Range;
+mod commands;
 mod legacy;
 pub(crate) use legacy::Control;
 
@@ -947,11 +948,7 @@ impl Shell<'_> {
             }
             return Some(files);
         }
-        if (source == Some('c') || source.is_none() && ctx.current == 0)
-            && ctx.redirect.is_none()
-            && ctx.array.is_none()
-            && !p.contains(['/', '\\'])
-        {
+        if ctx.command_position(source) {
             // The caller sorts and deduplicates the retained names.
             for cmd in builtins::BUILTINS
                 .iter()
@@ -961,12 +958,13 @@ impl Shell<'_> {
             {
                 keep(cmd.to_owned())?;
             }
-            for key in self.functions.keys().chain(self.command_paths().keys()) {
+            for key in self.functions.keys() {
                 let cmd = String::from_utf8_lossy(key);
                 if cmd.starts_with(p) && cmd.ends_with(&ctx.suffix) {
                     keep(cmd.into_owned())?;
                 }
             }
+            self.external_commands(ctx, keep)?;
             return Some(files);
         }
         let split = p
