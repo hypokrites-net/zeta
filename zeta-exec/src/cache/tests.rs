@@ -161,6 +161,8 @@ fn parse_state_and_raw_source_select_distinct_entries() {
         ("alias -g ARG=one", 0),
         ("alias -g ARG=one", 1),
         ("alias -g ARG=two", 0),
+        ("alias -s ARG=two", 0),
+        ("alias ARG=two", 0),
         ("alias -g ARG=two; setopt KSH_ARRAYS", 0),
         ("alias -g ARG=two; setopt SH_GLOB", 0),
         ("alias -g ARG=two; setopt RC_QUOTES", 0),

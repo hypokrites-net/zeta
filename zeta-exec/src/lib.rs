@@ -313,6 +313,7 @@ struct Runtime {
     callstack: Shared<Vec<CallFrame>>,
     aliases: SharedMap<Vec<u8>, Vec<u8>>,
     global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
+    suffix_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     active_aliases: HashSet<Vec<u8>>,
     no_alias: bool,
     optchar: usize,
@@ -632,10 +633,10 @@ pub(crate) fn run(
     };
     if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
-        if shell.global_aliases.is_empty() {
+        if !shell.has_aliases() {
             shell.list(&script.list, &fds);
         } else {
-            // Startup files and worker state can define global aliases after
+            // Startup files and worker state can define aliases after
             // the caller has parsed the command. Reparse only on substitution.
             match shell.alias_input(&word::bytes(source, encoding)) {
                 Ok(std::borrow::Cow::Owned(expanded)) => {
@@ -874,6 +875,7 @@ fn runtime_from_environment(
         callstack: Default::default(),
         aliases: Default::default(),
         global_aliases: Default::default(),
+        suffix_aliases: Default::default(),
         active_aliases: HashSet::new(),
         no_alias: false,
         optchar: 0,
@@ -1052,16 +1054,7 @@ impl<'a> Shell<'a> {
     fn evaluate(&mut self, bytes: &[u8], name: &str, fds: &Descriptors) -> Result<i32> {
         let bytes = self.alias_input(bytes)?;
         let decoded = zeta_parse::decode_source(&bytes);
-        let expanded = self.expand_command_aliases(&decoded, decoded.encoding())?;
-        let expanded_bytes;
-        let expanded_source;
-        let source = if let Some(text) = &expanded {
-            expanded_bytes = word::bytes(text, decoded.encoding());
-            expanded_source = zeta_parse::decode_source(&expanded_bytes);
-            &expanded_source
-        } else {
-            &decoded
-        };
+        let source = &decoded;
         let options = self.parser_options();
         let parsed = {
             key_span!(Parse);
