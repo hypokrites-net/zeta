@@ -686,7 +686,11 @@ impl Shell<'_> {
             while let Some(i) = rest.find(['#', '$', '`', '"', '\'', '\\']) {
                 word.push_str(&rest[..i]);
                 rest = &rest[i..];
-                if let Some(tail) = character_tail(rest) {
+                if let Some(tail) = rest.strip_prefix(r"#\\") {
+                    // Quote removal leaves a single backslash for the #\ prefix.
+                    word.push_str(r"#\\");
+                    rest = tail;
+                } else if let Some(tail) = character_tail(rest) {
                     word.push_str("##");
                     rest = tail;
                 } else {
@@ -775,7 +779,7 @@ mod tests {
             (r"#\c", 99),
             (r"#\n", 110),
             (r"#\c + ${digits#\*}", 101),
-            (r"#\\n", 10),
+            (r"#\\n", 110),
             (r"##\n", 10),
             ("##^A+2", 3),
             ("##^?", 127),
