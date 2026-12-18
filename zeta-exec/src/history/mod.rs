@@ -70,6 +70,9 @@ pub enum Direction {
 #[derive(Default, Clone)]
 pub struct History {
     pub settings: Settings,
+    save_no_dups: bool,
+    no_functions: bool,
+    rewrite_in_place: bool,
     entries: std::sync::Arc<Vec<Entry>>,
     pub(crate) number: usize,
     pub(crate) substitution: Option<(Vec<u8>, Vec<u8>)>,
@@ -85,6 +88,13 @@ pub(super) fn now() -> u64 {
 }
 
 impl History {
+    /// Refresh the history filters and rewrite policy from canonical option names.
+    pub fn configure_save_options(&mut self, enabled: impl Fn(&str) -> bool) {
+        self.save_no_dups = enabled("histsavenodups");
+        self.no_functions = enabled("histnofunctions");
+        self.rewrite_in_place = !enabled("histsavebycopy");
+    }
+
     // A spawned subshell inherits the history list, including event numbers
     // and word boundaries. Replaying print -s would tokenize each event and
     // truncate the list using the worker's initial HISTSIZE.
@@ -298,6 +308,9 @@ impl History {
             return None;
         }
         self.discard_temporary();
+        if !injected && self.no_functions && defines_function(command) {
+            return None;
+        }
         let temporary = !injected
             && (self.settings.ignore_space && command.starts_with(b" ")
                 || self.settings.no_store && history_builtin(command));
@@ -395,6 +408,17 @@ impl History {
 
 fn equal_command(a: &[u8], b: &[u8]) -> bool {
     a == b || reduce_blanks(a) == reduce_blanks(b)
+}
+
+fn defines_function(command: &[u8]) -> bool {
+    zeta_parse::parse(&zeta_parse::decode_source(command)).is_ok_and(|script| {
+        script.list.iter().any(|item| {
+            std::iter::once(&item.first)
+                .chain(item.rest.iter().map(|(_, pipeline)| pipeline))
+                .flat_map(|pipeline| &pipeline.commands)
+                .any(|cmd| matches!(&cmd.form, zeta_parse::ast::Form::Function { names, .. } if !names.is_empty()))
+        })
+    })
 }
 
 fn history_builtin(command: &[u8]) -> bool {

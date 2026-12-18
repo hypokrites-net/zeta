@@ -443,7 +443,7 @@ impl History {
             return Ok(());
         }
         let append = mode == WriteMode::Append;
-        let held = lock(path, append)?;
+        let held = lock(path, append || self.rewrite_in_place)?;
         let mut records = if append {
             load(held.file.as_ref())?
         } else {
@@ -458,7 +458,7 @@ impl History {
         incremental: bool,
         append: bool,
     ) -> io::Result<()> {
-        let prior = records.len();
+        let mut prior = records.len();
         let extended = self.settings.extended || self.settings.share;
         for e in self.entries.iter() {
             if !e.temporary && !(incremental && e.written) {
@@ -472,18 +472,44 @@ impl History {
         if incremental && prior == records.len() && append {
             return Ok(());
         }
+        // Filter the combined file and session before applying SAVEHIST. Track
+        // surviving file records so their original timestamp format is retained.
+        let original_prior = prior;
+        if self.save_no_dups {
+            let mut seen = std::collections::HashSet::new();
+            let mut index = records.len();
+            records.reverse();
+            records.retain(|r| {
+                index -= 1;
+                let unique = seen.insert(super::reduce_blanks(&r.command));
+                if !unique && index < original_prior {
+                    prior -= 1;
+                }
+                unique
+            });
+            records.reverse();
+        }
         // Appended files may pass SAVEHIST by SAVEHIST/5. A write that finds
         // the file already past that margin rewrites the newest SAVEHIST lines.
         // Replacing the file has no margin.
         let save = self.settings.save;
         let margin = save.saturating_add(save / 5);
-        let keep = if !append || prior > margin {
+        let keep = if !append || original_prior > margin {
             records.len().saturating_sub(save)
         } else {
             0
         };
         let target = &held.path;
+        let rewrite = |file: &File| -> io::Result<()> {
+            let mut out = io::BufWriter::new(file);
+            for (i, r) in records.iter().enumerate().skip(keep) {
+                encode(&mut out, r, if i < prior { r.start != 0 } else { extended })?;
+            }
+            out.flush()?;
+            file.sync_all()
+        };
         if append
+            && prior == original_prior
             && keep == 0
             && let Some(mut file) = held.file.as_ref()
             && private_history(file)?
@@ -507,6 +533,14 @@ impl History {
             }
             held.validate()?;
             append_data(file, &data, File::sync_data)?;
+        } else if self.rewrite_in_place
+            && let Some(mut file) = held.file.as_ref()
+            && private_history(file)?
+        {
+            held.validate()?;
+            file.rewind()?;
+            file.set_len(0)?;
+            rewrite(file)?;
         } else {
             let metadata = held.file.as_ref().map(File::metadata).transpose()?;
             let parent = target
@@ -517,15 +551,8 @@ impl History {
             if metadata.is_some() {
                 crate::platform::check_history_replacement(target)?;
             }
-            let mut file = private_temp(parent, metadata.as_ref())?;
-            {
-                let mut out = io::BufWriter::new(file.as_file_mut());
-                for (i, r) in records.iter().enumerate().skip(keep) {
-                    encode(&mut out, r, if i < prior { r.start != 0 } else { extended })?;
-                }
-                out.flush()?;
-            }
-            file.as_file().sync_all()?;
+            let file = private_temp(parent, metadata.as_ref())?;
+            rewrite(file.as_file())?;
             held.publish(file)?;
         }
         for e in std::sync::Arc::make_mut(&mut self.entries) {
@@ -934,6 +961,75 @@ mod tests {
         history.settings.incremental = incremental;
         history.settings.extended = false;
         history
+    }
+
+    fn option_history(path: &Path, option: &str, enabled: bool) -> History {
+        let mut h = session(path, 10, 20, false, false);
+        h.configure_save_options(|name| {
+            if name == option {
+                enabled
+            } else {
+                name == "histsavebycopy"
+            }
+        });
+        h
+    }
+
+    #[test]
+    fn save_no_dups_keeps_newest_before_trimming_and_across_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = option_history(&path, "histsavenodups", true);
+        h.settings.save = 3;
+        h.settings.extended = true;
+        h.record(b"first", 1);
+        h.record(b"echo  a", 2);
+        h.record(b"middle", 3);
+        h.record(b"echo a", 4);
+        h.write_file(&path, WriteMode::Replace, true).unwrap();
+        assert_eq!(h.entries().len(), 4);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b": 1:0;first\n: 3:0;middle\n: 4:0;echo a\n"
+        );
+        h.record(b"first", 5);
+        h.write_file(&path, WriteMode::Append, true).unwrap();
+        assert_eq!(
+            fs::read(path).unwrap(),
+            b": 3:0;middle\n: 4:0;echo a\n: 5:0;first\n"
+        );
+    }
+
+    #[test]
+    fn no_functions_skips_definitions_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = option_history(&path, "histnofunctions", true);
+        h.settings.incremental = true;
+        assert_eq!(h.accept(b" f () { echo ok; }", 1).unwrap(), None);
+        assert_eq!(h.accept(b"function g {\n :\n}", 2).unwrap(), None);
+        assert_eq!(h.accept(b"echo 'f() { :; }'", 3).unwrap(), Some(1));
+        assert_eq!(fs::read(&path).unwrap(), b"echo 'f() { :; }'\n");
+        let mut normal = option_history(&path, "histnofunctions", false);
+        assert_eq!(normal.record(b"f() { :; }", 4), Some(1));
+    }
+
+    #[test]
+    fn save_by_copy_controls_whether_replacement_breaks_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        for copy in [true, false] {
+            let path = dir.path().join(format!("hist-{copy}"));
+            let link = path.with_extension("link");
+            let mut h = option_history(&path, "histsavebycopy", copy);
+            h.record(b"long original", 1);
+            h.write_file(&path, WriteMode::Replace, true).unwrap();
+            fs::hard_link(&path, &link).unwrap();
+            h.record(b"new", 2);
+            h.write_file(&path, WriteMode::Replace, true).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"new\n");
+            let expected: &[u8] = if copy { b"long original\n" } else { b"new\n" };
+            assert_eq!(fs::read(link).unwrap(), expected);
+        }
     }
 
     fn file_commands(path: &Path) -> Vec<Vec<u8>> {
