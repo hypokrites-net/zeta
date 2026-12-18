@@ -621,6 +621,8 @@ fn local_calendar(field: char, zone: Option<&(i64, String)>) -> Option<usize> {
 }
 #[derive(Default)]
 struct Frame {
+    // Byte offsets before the padding and the visible right prompt.
+    right: Option<(usize, usize)>,
     rows: Vec<String>,
     cursor: (usize, usize),
     width: usize,
@@ -937,13 +939,16 @@ impl Frame {
         if cursor >= buf.len() {
             pos = grid.pos();
         }
+        let mut right_span = None;
         if !right.is_empty() && !right.contains('\t') {
             let mut r = Layout::new(width);
             r.prompt(right);
             let mut first = Layout::new(width);
             first.prompt(&grid.rows[0]);
             if r.rows.len() == 1 && first.col + r.col + 1 < width {
+                let body = grid.rows[0].len();
                 grid.rows[0].extend(std::iter::repeat_n(' ', width - 1 - first.col - r.col));
+                right_span = Some((body, grid.rows[0].len()));
                 grid.rows[0].push_str(&r.rows[0]);
             }
         }
@@ -957,6 +962,7 @@ impl Frame {
         let top = pos.0.saturating_add(1).saturating_sub(height.max(1));
         Self {
             width,
+            right: if top == 0 { right_span } else { None },
             rows: grid
                 .rows
                 .into_iter()
@@ -970,6 +976,7 @@ impl Frame {
 
 #[derive(Default)]
 pub(super) struct Display {
+    pub(super) mark_right: bool,
     last: Frame,
     regions: Vec<Region>,
     pub(super) at: (usize, usize),
@@ -1191,7 +1198,31 @@ impl Display {
                 self.go(&mut out, (i, col));
             }
             out.push_str(&attributes);
-            out.push_str(&line[prefix..end]);
+            if self.mark_right
+                && i == 0
+                && self.last.rows.is_empty()
+                && let Some((body, start)) = next.right
+                && prefix <= body
+                && start < end
+            {
+                // Keep the marker out of the cached cells. Save the input
+                // position while drawing a right prompt beside an empty line.
+                out.push_str(&line[prefix..body]);
+                let save = buf.is_empty() && next.cursor.0 == 0 && status.is_empty();
+                if save {
+                    out.push_str("\x1b7");
+                }
+                out.push_str(&line[body..start]);
+                out.push_str("\x1b]133;P;k=r\x1b\\");
+                out.push_str(&line[start..end]);
+                if save {
+                    out.push_str("\x1b8");
+                    self.at = next.cursor;
+                    continue;
+                }
+            } else {
+                out.push_str(&line[prefix..end]);
+            }
             out.push_str(&final_attributes);
             self.note_end(i, end_col, end_col > col);
             if old_width > metrics.col && metrics.col < next.width {
