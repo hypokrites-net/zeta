@@ -838,6 +838,7 @@ pub(crate) fn fork_substitution(
         }
     }
     // Caller owns the process and has checked that no other thread exists.
+    apply_deferred_terminal_modes_for_this_thread();
     let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
     #[cfg(test)]
     if SIMULATE_FORK.replace(false) {
@@ -1404,22 +1405,29 @@ impl Drop for Foreground {
 }
 
 /// The user's terminal modes while the editor has handed the tty back for a
-/// command but no process has started yet (T503). In that gap the tty keeps
-/// the user's modes except that the suspend character stays disabled, as in
-/// the editor, so a ^Z typed ahead of the next prompt reaches it as input
-/// instead of becoming a SIGTSTP that the kernel consumes. The full modes
-/// return before the shell's own thread starts a child and when the editor
-/// exits. Helper threads (standby workers, T575) start processes that never
-/// read the tty, and must not hand the suspend key back early.
+/// command but no process has started yet (T503). In that gap the tty has
+/// the user's output modes and ^C still interrupts a builtin, but input typed
+/// ahead of the next prompt is left for the editor: no SIGTSTP for ^Z or
+/// SIGQUIT for ^\, no flow control for ^S/^Q, no line editing (^R, ^W, ^U,
+/// ^V, ^O) and no echo. A slow line acceptance (T567's PATH stamps under WSL)
+/// otherwise let the kernel take those keys. The full modes return before the
+/// shell's own thread starts a child or a builtin reads the tty, and when the
+/// editor exits. Helper threads (standby workers, T575) start processes that
+/// never read the tty, and must not hand the modes back early.
 static DEFERRED_MODES: std::sync::Mutex<
     Option<(libc::c_int, TerminalModes, std::thread::ThreadId)>,
 > = std::sync::Mutex::new(None);
 
-/// Restore `modes` on the tty `fd` except for the suspend character, and
+/// Give the tty `fd` the gap modes derived from `modes`, and
 /// remember them for [`apply_deferred_terminal_modes`].
 pub(crate) fn defer_terminal_modes(fd: libc::c_int, modes: &TerminalModes) -> io::Result<()> {
     let mut gap = *modes;
     gap.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+    gap.c_cc[libc::VQUIT] = libc::_POSIX_VDISABLE;
+    gap.c_iflag &= !(libc::IXON | libc::IXOFF);
+    gap.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
+    gap.c_cc[libc::VMIN] = 1;
+    gap.c_cc[libc::VTIME] = 0;
     // SAFETY: gap is an initialized termios copied from the saved modes.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &gap) } < 0 {
         return Err(io::Error::last_os_error());

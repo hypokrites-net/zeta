@@ -1976,6 +1976,7 @@ impl<'a> Shell<'a> {
             }
             Form::Time(pipe) => self.timed(pipe.as_deref(), fds),
             Form::Select { name, words, body } => {
+                platform::user_terminal_modes();
                 let choices = match words {
                     Some(words) => self.loop_header(fds, |sh, fds| sh.expand_words(words, fds))?,
                     None => self.positional.clone(),

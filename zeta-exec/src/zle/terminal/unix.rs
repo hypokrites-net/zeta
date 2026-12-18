@@ -184,8 +184,8 @@ fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
     assert_eq!(&bytes, b"left\r\nright\r\nx\r\ny\r\n");
 }
 
-/// T503: a ^Z typed ahead while a builtin runs between two prompts must reach
-/// the next prompt as input. With the user's modes restored at once, the
+/// T503: keys typed ahead while a builtin runs between two prompts (^Z, ^S,
+/// ^R) must reach the next prompt as input. With the user's modes restored at once, the
 /// pty's line discipline turned it into SIGTSTP and dropped the byte, and
 /// zpty-driven ZLE suites (X03, X05, X08) waited for it forever.
 #[cfg(test)]
@@ -217,17 +217,21 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
         m.assume_init()
     };
     let mut user = modes(fd);
-    user.c_lflag |= libc::ISIG | libc::ICANON;
+    user.c_lflag |= libc::ISIG | libc::ICANON | libc::ECHO | libc::IEXTEN;
+    user.c_iflag |= libc::IXON;
     user.c_cc[libc::VSUSP] = 0x1a;
     unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &user)).unwrap() };
     crate::platform::defer_terminal_modes(fd, &user).unwrap();
     assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
     assert_eq!(modes(fd).c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
-    // Canonical input is readable once a line ends.
-    master.write_all(b"\x1az\n").unwrap();
-    let mut typed = [0; 3];
+    assert_eq!(modes(fd).c_cc[libc::VQUIT], libc::_POSIX_VDISABLE);
+    // ^C still interrupts a builtin; flow control and line editing are off.
+    assert_eq!(modes(fd).c_lflag & (libc::ICANON | libc::ECHO), 0);
+    assert_eq!(modes(fd).c_iflag & libc::IXON, 0);
+    master.write_all(b"\x1a\x13\x12z").unwrap();
+    let mut typed = [0; 4];
     slave.read_exact(&mut typed).unwrap();
-    assert_eq!(&typed, b"\x1az\n");
+    assert_eq!(&typed, b"\x1a\x13\x12z");
     // A process started from a helper thread (a standby worker) never reads
     // the tty and leaves the suspend key disabled.
     std::thread::spawn(crate::platform::apply_deferred_terminal_modes_for_this_thread)
@@ -236,6 +240,7 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     assert_eq!(modes(fd).c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
     // A child of the shell's thread (or the editor exiting) gets it back.
     crate::platform::apply_deferred_terminal_modes_for_this_thread();
-    crate::platform::apply_deferred_terminal_modes();
     assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
+    assert_eq!(modes(fd).c_lflag & libc::ICANON, libc::ICANON);
+    assert_eq!(modes(fd).c_iflag & libc::IXON, libc::IXON);
 }

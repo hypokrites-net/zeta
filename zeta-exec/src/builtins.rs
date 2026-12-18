@@ -3243,6 +3243,7 @@ impl Shell<'_> {
             return Ok(0);
         }
         if freeze {
+            platform::user_terminal_modes();
             self.tty_frozen = true;
             self.saved_tty = platform::current_terminal_modes();
         }
@@ -3260,6 +3261,7 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         key_span!(BuiltinRead);
+        platform::user_terminal_modes();
         let getln = cmd == "getln";
         let mut timeout = None;
         let mut from_stack = getln;

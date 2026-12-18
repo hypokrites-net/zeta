@@ -46,6 +46,11 @@ pub(crate) use unix::apply_deferred_terminal_modes_for_this_thread;
 pub(crate) use unix::{
     apply_deferred_terminal_modes, defer_terminal_modes, take_deferred_terminal_modes,
 };
+/// Give the tty the user's own modes before a builtin reads it or saves them.
+pub(crate) fn user_terminal_modes() {
+    #[cfg(unix)]
+    unix::apply_deferred_terminal_modes_for_this_thread();
+}
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};
 #[cfg(target_os = "linux")]
