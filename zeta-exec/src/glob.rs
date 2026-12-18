@@ -324,11 +324,10 @@ fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<us
     None
 }
 impl Qualifiers {
-    fn parse(mut s: &[u8], mut dots: bool, mut null: bool) -> Result<Self> {
+    fn parse(mut s: &[u8], mut dots: bool, mut null: bool, mut mark_dirs: bool) -> Result<Self> {
         let mut q = Self::default();
         let mut negate = false;
         let mut alternatives = vec![];
-        let mut mark_dirs = false;
         let mut by_time = false;
         let mut reverse_sort = false;
         while let Some((&b, rest)) = s.split_first() {
@@ -846,12 +845,14 @@ impl Shell<'_> {
         let mut source = source.as_slice();
         let dots = self.options.contains("globdots");
         let null = self.options.contains("nullglob");
+        let mark_dirs = self.options.contains("markdirs");
         let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
             let q = Qualifiers::parse(
                 &unquote(spec.strip_prefix(b"#q").unwrap_or(spec)),
                 dots,
                 null,
+                mark_dirs,
             )?;
             source = &source[..start];
             q
@@ -859,6 +860,7 @@ impl Shell<'_> {
             Qualifiers {
                 dots,
                 null,
+                mark_dirs,
                 ..Qualifiers::default()
             }
         };
@@ -987,6 +989,10 @@ impl Shell<'_> {
         );
         let mut source = sections[0];
         let mut flags = Flags::filename();
+        if !self.options.contains("caseglob") {
+            // Start with the same folding as (#i), allowing later flags to override it.
+            flags = Pattern::compile(b"(#i)", true, flags)?.flags;
+        }
         flags.ksh = self.options.contains("kshglob");
         flags.posix_identifiers = self.options.contains("posixidentifiers");
         // Flags before an absolute path apply from its root.
@@ -1018,13 +1024,24 @@ impl Shell<'_> {
             .filter(|s| !s.is_empty())
             .collect();
         let mut segments = vec![];
-        for (i, part) in parts.iter().enumerate() {
-            let segment = if (i + 1 < parts.len() || trailing)
-                && !crate::pattern::disabled(self.disabled.patterns, '*')
-                && matches!(*part, b"**" | b"***")
-            {
-                Segment::Recursive(*part == b"***")
-            } else if magic(part, ext) || flags.scan_literals() {
+        let stars = !crate::pattern::disabled(self.disabled.patterns, '*');
+        let short = self.options.contains("globstarshort");
+        for (i, mut part) in parts.iter().copied().enumerate() {
+            if stars && part.starts_with(b"**") {
+                let follow = part.starts_with(b"***");
+                if (i + 1 < parts.len() || trailing) && matches!(part, b"**" | b"***") {
+                    segments.push(Segment::Recursive(follow));
+                    continue;
+                }
+                if short {
+                    // Keep the last star as the wildcard in **/*.suffix.
+                    segments.push(Segment::Recursive(follow));
+                    part = &part[if follow { 2 } else { 1 }..];
+                }
+            }
+            // read_dir never yields the special components . and ..
+            let scan_literal = flags.scan_literals() && !matches!(part, b"." | b"..");
+            let segment = if magic(part, ext) || scan_literal {
                 let pat = Pattern::compile_in(part, ext, flags, Some(self))
                     .map_err(ScanError::Pattern)?;
                 flags = pat.flags;
@@ -1264,6 +1281,55 @@ fn glob_names(session: &mut crate::Interactive, fds: &Descriptors, pattern: &str
 fn assert_glob(session: &mut crate::Interactive, fds: &Descriptors, pattern: &str, want: &[&str]) {
     let got = glob_names(session, fds, pattern);
     assert_eq!(got.join(" "), want.join(" "), "{pattern}");
+}
+
+#[cfg(test)]
+mod glob_options {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, crate::Interactive, Descriptors) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Sub")).unwrap();
+        fs::write(dir.path().join("Sub/Note.txt"), b"").unwrap();
+        fs::write(dir.path().join("top.txt"), b"").unwrap();
+        let (session, fds) = aged_shell(dir.path(), 0);
+        (dir, session, fds)
+    }
+
+    #[test]
+    fn case_glob_preserves_matched_spelling() {
+        let (_dir, mut s, fds) = fixture();
+        s.shell.options.insert("nullglob");
+        #[cfg(unix)]
+        assert_glob(&mut s, &fds, "Sub/N*.TXT", &[]);
+        s.shell.options.remove("caseglob");
+        assert_glob(&mut s, &fds, "sub/n*.TXT", &["Sub/Note.txt"]);
+        assert_glob(&mut s, &fds, "./SUB/N*.TXT", &["./Sub/Note.txt"]);
+        s.shell.options.insert("extendedglob");
+        assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &[]);
+    }
+
+    #[test]
+    fn mark_dirs_respects_qualifiers() {
+        let (_dir, mut s, fds) = fixture();
+        assert_glob(&mut s, &fds, "*", &["Sub", "top.txt"]);
+        s.shell.options.insert("markdirs");
+        assert_glob(&mut s, &fds, "*", &["Sub/", "top.txt"]);
+        assert_glob(&mut s, &fds, "*(/)", &["Sub/"]);
+        assert_glob(&mut s, &fds, "*(^M)", &["Sub", "top.txt"]);
+        assert_glob(&mut s, &fds, "*/", &["Sub/"]);
+    }
+
+    #[test]
+    fn glob_star_short_recurses_with_and_without_suffix() {
+        let (_dir, mut s, fds) = fixture();
+        assert_glob(&mut s, &fds, "**", &["Sub", "top.txt"]);
+        s.shell.options.insert("globstarshort");
+        for pattern in ["**", "***", "**/*"] {
+            assert_glob(&mut s, &fds, pattern, &["Sub", "Sub/Note.txt", "top.txt"]);
+        }
+        assert_glob(&mut s, &fds, "**.txt", &["Sub/Note.txt", "top.txt"]);
+    }
 }
 
 #[cfg(test)]
