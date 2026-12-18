@@ -501,16 +501,18 @@ impl<'a> Parser<'a, '_, '_> {
                     .shell
                     .math_functions
                     .get(&text[..end])
-                    .is_some_and(|f| f.string)
+                    .map_or(&text[..end] == "rand48", |f| f.string)
             {
                 let len = crate::expansion::balanced(self.rest, '(', ')')?;
                 let arg = crate::word::bytes(&self.rest[1..len - 1], self.shell.encoding);
                 self.rest = &self.rest[len..];
-                Operand::Number(if active {
+                Operand::Number(if !active {
+                    Int(0)
+                } else if self.shell.math_functions.contains_key(&text[..end]) {
                     self.shell
                         .call_math(&text[..end], &[arg], &text[..end + len])?
                 } else {
-                    Int(0)
+                    self.shell.rand48(text[end + 1..end + len - 1].trim())?
                 })
             } else if variable && self.rest.starts_with('(') {
                 self.rest = &self.rest[1..];
