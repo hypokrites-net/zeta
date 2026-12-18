@@ -89,6 +89,10 @@ impl Number {
         })
     }
 }
+fn character_tail(text: &str) -> Option<&str> {
+    text.strip_prefix("##").or_else(|| text.strip_prefix("#\\"))
+}
+
 fn bad(detail: &str) -> Fault {
     Fault::error(format!("bad math expression: {detail}"))
 }
@@ -399,7 +403,9 @@ impl<'a> Parser<'a, '_, '_> {
             self.format.update(spec)?;
             self.rest = rest.trim_start();
         }
-        let mut lhs = if let Some(tail) = self.rest.strip_prefix("##") {
+        let mut lhs = if let Some(tail) = character_tail(self.rest) {
+            let control = tail.starts_with('^') && tail.len() > 1;
+            let tail = if control { &tail[1..] } else { tail };
             let (code, used) = if let Some(key) = tail.strip_prefix('\\') {
                 let (code, used) = zeta_lex::heredoc::escaped_character(key, self.shell.encoding)
                     .ok_or_else(|| bad("bad character after ##"))?;
@@ -412,6 +418,11 @@ impl<'a> Parser<'a, '_, '_> {
                 (u32::from(c), c.len_utf8())
             };
             self.rest = &tail[used..];
+            let code = match (control, code) {
+                (true, 0x3f) => 0x7f, // ^? is DEL
+                (true, _) => code & 0x9f,
+                _ => code,
+            };
             Operand::Number(Int(i64::from(code)))
         } else if let Some(tail) = self.rest.strip_prefix('#') {
             let n = tail
@@ -426,11 +437,16 @@ impl<'a> Parser<'a, '_, '_> {
             } else {
                 vec![]
             };
-            let code = std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|s| s.chars().next())
-                .map(|c| c as u32)
-                .unwrap_or_else(|| u32::from(bytes.first().copied().unwrap_or(0)));
+            let first = bytes.first().copied().unwrap_or(0);
+            let code = if self.shell.options.contains("multibyte") {
+                bytes
+                    .utf8_chunks()
+                    .next()
+                    .and_then(|chunk| chunk.valid().chars().next())
+                    .map_or(u32::from(first), u32::from)
+            } else {
+                u32::from(first)
+            };
             Operand::Number(Int(i64::from(code)))
         } else if let Some(tail) = self.rest.strip_prefix('(') {
             self.rest = tail;
@@ -662,8 +678,30 @@ impl Shell<'_> {
             return self.math_output(expr);
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
+        let mut word = String::from(" ");
+        // Preserve the alternate character prefix through quote removal.
+        // A backslash after ## already belongs to the character itself.
+        if expr.contains("#\\") {
+            let mut rest = expr;
+            while let Some(i) = rest.find(['#', '$', '`', '"', '\'', '\\']) {
+                word.push_str(&rest[..i]);
+                rest = &rest[i..];
+                if let Some(tail) = character_tail(rest) {
+                    word.push_str("##");
+                    rest = tail;
+                } else {
+                    let n = zeta_parse::word_part_end(rest, self.encoding)
+                        .map_err(|e| Fault::error(e.message))?;
+                    word.push_str(&rest[..n]);
+                    rest = &rest[n..];
+                }
+            }
+            word.push_str(rest);
+        } else {
+            word.push_str(expr);
+        }
         let bytes = self
-            .fields(&format!(" {expr}"), fds, crate::expansion::Mode::Arithmetic)?
+            .fields(&word, fds, crate::expansion::Mode::Arithmetic)?
             .into_iter()
             .map(|field| field.bytes)
             .collect::<Vec<_>>()
@@ -722,5 +760,60 @@ impl Shell<'_> {
             self.last_math = number;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::eval_at;
+
+    #[test]
+    fn arithmetic_character_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (expr, expected) in [
+            ("##c", 99),
+            (r"#\c", 99),
+            (r"#\n", 110),
+            (r"#\c + ${digits#\*}", 101),
+            (r"#\\n", 10),
+            (r"##\n", 10),
+            ("##^A+2", 3),
+            ("##^?", 127),
+            (r"##\M-a", 225),
+            (r"##\C-a", 1),
+            ("##界+1", 30029),
+            (r"#\界+1", 30029),
+            ("#name+1", 128579),
+            ("#empty", 0),
+        ] {
+            let source =
+                format!("LC_ALL=C.UTF-8; name=🙂abc; empty=''; digits='*2'; print $(({expr}))");
+            let (_, out, err) = eval_at(&source, dir.path());
+            assert_eq!(out, format!("{expected}\n"), "{expr}: {err}");
+            assert!(err.is_empty(), "{expr}: {err}");
+        }
+    }
+
+    #[test]
+    fn parameter_code_reads_only_the_first_character() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r"LC_ALL=C.UTF-8; name=é$'\xff'; print $((#name)); unsetopt multibyte; print $((#name))",
+            dir.path(),
+        );
+        assert_eq!(out, "233\n195\n", "{err}");
+    }
+
+    #[test]
+    fn missing_arithmetic_character() {
+        let dir = tempfile::tempdir().unwrap();
+        for prefix in ["##", r"#\"] {
+            let source = format!("expr='{prefix}'; print $((expr))");
+            let (_, _, err) = eval_at(&source, dir.path());
+            assert!(
+                err.contains("bad math expression: character missing after ##"),
+                "{prefix}: {err}"
+            );
+        }
     }
 }
