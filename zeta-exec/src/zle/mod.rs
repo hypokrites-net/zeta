@@ -1279,6 +1279,14 @@ impl Interactive {
                 let size = term.size()?;
                 self.shell.editor_dimensions(size);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
+                // On a terminal without clear-to-EOL, blank the initial cell
+                // of an empty prompt and return to the editing column.
+                if left.is_empty()
+                    && right.is_empty()
+                    && self.shell.setting("TERM", "unknown").is_empty()
+                {
+                    term.write(b" \r")?;
+                }
                 let mut display = Display::default();
                 let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
                     frame.paint(term, &mut display, &left, &right)

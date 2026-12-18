@@ -69,7 +69,7 @@ impl Terminal for Scripted {
     }
     fn read(&mut self, wait: Option<Duration>) -> io::Result<Input> {
         self.waits.push(wait);
-        if self.fail {
+        if self.fail && self.events.is_empty() {
             return Err(io::Error::other("lost terminal"));
         }
         Ok(self.events.pop_front().unwrap_or(Input::Eof))
@@ -1906,4 +1906,83 @@ fn terminal_query_accepts_short_colors_missing_st_and_negative_rgb() {
     assert_eq!(s.shell.setting(".term.fg", ""), "#ffeedd");
     assert_eq!(s.shell.setting(".term.version", ""), "2026-04");
     assert!(s.shell.get(".term.extensions").is_none());
+}
+
+const FOOT: &[u8] = b"\x1b]11;rgb:ffff/ffff/dddd\x1b\\\x1b]10;rgb:0000/0000/0000\x1b\\\x1b[?0u\x1bP1+r524742=38\x1b\\\x1bP>|foot(1.20.2)\x1b\\\x1b[?62;4;22;28c";
+
+#[test]
+fn terminal_query_commits_each_reply_before_the_next_read() {
+    let mut s = session();
+    let mut t = Scripted {
+        fail: true,
+        ..Default::default()
+    };
+    let mut rest = FOOT;
+    for (suffix, name, value) in [
+        (&b"\x1b\\"[..], ".term.bg", "#ffffdd"),
+        (b"\x1b\\", ".term.fg", "#000000"),
+        (b"u", ".term.extensions", "modkeys-kitty"),
+        (b"\x1b\\", ".term.extensions", "truecolor"),
+        (b"\x1b\\", ".term.version", "1.20.2"),
+    ] {
+        let end = rest
+            .windows(suffix.len())
+            .position(|w| w == suffix)
+            .unwrap()
+            + suffix.len();
+        t.keys(&rest[..end]);
+        rest = &rest[end..];
+        let extensions = s
+            .shell
+            .get(".term.extensions")
+            .map(|d| d.fields())
+            .unwrap_or_default();
+        let result = terminal::query(
+            &mut t,
+            &mut s.shell,
+            &s.fds,
+            &mut Decoder::default(),
+            extensions,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            s.shell.get(name).unwrap().fields().last().unwrap(),
+            value.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn terminal_query_foot_and_fragmented_console_input() {
+    for width in [FOOT.len(), 7, 1] {
+        let mut s = session();
+        let dir = tempdir().unwrap();
+        s.shell.cwd = dir.path().into();
+        s.disable_editor();
+        eval(
+            &mut s,
+            "export PS1= PS2= COLORTERM= TERM=; .term.extensions=( -bracketed-paste -integration ); setopt zle",
+        );
+        assert!(s.editor_enabled());
+        let mut t = Scripted {
+            queries: true,
+            ..Default::default()
+        };
+        for fragment in FOOT.chunks(width) {
+            t.keys(fragment);
+            if width < FOOT.len() {
+                t.events.push_back(Input::Resize);
+            }
+        }
+        t.keys(b"typeset -p -m .term.\\*\nexit\n");
+        s.edit(&mut t).unwrap();
+        let (_, transcript) = t
+            .output
+            .split_at(t.output.iter().position(|&b| b == b'\r').unwrap() + 1);
+        assert!(transcript.starts_with(b" \r"));
+        assert_eq!(
+            output(&s, 1),
+            "typeset .term.id=foot\ntypeset .term.fg='#000000'\ntypeset .term.bg='#ffffdd'\ntypeset .term.version=1.20.2\ntypeset .term.mode=light\ntypeset -a .term.extensions=( -bracketed-paste -integration modkeys-kitty truecolor )\n"
+        );
+    }
 }

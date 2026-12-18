@@ -177,9 +177,8 @@ pub(super) fn query(
         .unwrap_or(50)
         .clamp(1, 100);
     let deadline = std::time::Instant::now() + Duration::from_millis(wait * 10);
-    let mut bytes = Vec::new();
-    let mut start = 0;
-    while bytes.len() < 8192 {
+    let mut replies = Replies::default();
+    for _ in 0..8192 {
         let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
         };
@@ -187,31 +186,64 @@ pub(super) fn query(
             Input::Timeout | Input::Eof => break,
             Input::Resize => continue,
             Input::Byte(b) => {
-                if b == 27 {
-                    start = bytes.len();
-                }
-                bytes.push(b);
-                if b == b'c' && attributes(&bytes[start..]) {
-                    bytes.truncate(start);
+                if replies.feed(b, shell, fds, &mut extensions) {
                     break;
                 }
             }
         }
     }
-    let mut keys = Vec::new();
-    let mut rest = bytes.as_slice();
-    while let Some((&b, tail)) = rest.split_first() {
-        if b == 27
-            && let Some(n) = reply(tail, shell, fds, &mut extensions)
-        {
-            rest = &tail[n..];
-        } else {
-            keys.push(b);
-            rest = tail;
-        }
-    }
-    decoder.push(&keys);
+    decoder.push(&replies.keys);
     Ok(())
+}
+
+#[derive(Default)]
+struct Replies {
+    // Keep unfinished sequences with typeahead until positively identified.
+    keys: Vec<u8>,
+    start: usize,
+}
+
+impl Replies {
+    /// Return true only for DA1. An ESC inside OSC or DCS may start ST,
+    /// so wait for its second byte even across terminal reads.
+    fn feed(
+        &mut self,
+        b: u8,
+        shell: &mut Shell,
+        fds: &Descriptors,
+        extensions: &mut Vec<Vec<u8>>,
+    ) -> bool {
+        const ESC: u8 = 27;
+        // A new introducer cancels an unterminated string. Keep its prefix
+        // as input and start parsing again at the embedded ESC.
+        let pending = &self.keys[self.start..];
+        if matches!(pending, [ESC, b']' | b'P', .., ESC]) && !matches!(b, b'\\' | ESC) {
+            self.start = self.keys.len() - 1;
+        }
+        self.keys.push(b);
+        let seq = &self.keys[self.start..];
+        let complete = match seq {
+            [ESC] | [ESC, b'[' | b']' | b'P'] | [ESC, b'[', b'?'] => false,
+            [ESC, b'[', b'?', ..] => !b.is_ascii_digit() && b != b';',
+            [ESC, b']' | b'P', ..] => b == 7 || seq[seq.len() - 2] == ESC,
+            _ => true,
+        };
+        if !complete && seq.len() < 514 {
+            return false;
+        }
+        if attributes(seq) {
+            self.keys.truncate(self.start);
+            return true;
+        }
+        if seq.starts_with(&[ESC])
+            && let Some(n) = reply(&seq[1..], shell, fds, extensions)
+        {
+            self.keys.drain(self.start..self.start + 1 + n);
+        }
+        // A malformed or short terminator may already include the next ESC.
+        self.start = self.keys.len() - usize::from(self.keys.last() == Some(&ESC));
+        false
+    }
 }
 
 fn reply(
