@@ -7,7 +7,7 @@ impl<'a> Parser<'a> {
         let mut otherwise = None;
         let keyword = self.peek(Command)?;
         self.expect(Command, "if")?;
-        if cfg!(target_os = "linux") && self.peek(Command)?.kind == Kind::End {
+        if self.peek(Command)?.kind == Kind::End {
             // Retain the EOF offset for incremental input.
             return Err(Error::new(
                 self.peek(Command)?.start,

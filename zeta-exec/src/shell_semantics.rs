@@ -74,8 +74,27 @@ fn style_listing_escapes_controls() {
 }
 
 #[test]
-fn disabled_patterns_are_one_quoted_list() {
-    expect("disable -p '*' '(' '['; disable -p", 0, "'(' '*' '['\n");
+fn pattern_lists_follow_operator_table_order() {
+    expect(
+        r"disable -p; disable -p '@(' '*' '(' '[' '|' '\!(' '#'; disable -p; enable -p; enable -p '|'; disable -p",
+        0,
+        "'|' '(' '*' '[' '#' '\\!(' '@('\n'~' '?' '<' '^' '?(' '*(' '+(' '!('\n'(' '*' '[' '#' '\\!(' '@('\n",
+    );
+}
+
+#[test]
+fn quoted_bang_has_an_independent_ksh_pattern_slot() {
+    expect(
+        r"setopt kshglob
+        disable -p '!('
+        [[ other = \!(word) ]] && print quoted
+        disable -p '\!('
+        [[ other != \!(word) ]] && print disabled
+        enable -p '!('
+        [[ other = !(word) ]] && print plain",
+        0,
+        "quoted\ndisabled\nplain\n",
+    );
 }
 
 #[test]
