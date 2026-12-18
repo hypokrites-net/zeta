@@ -1217,6 +1217,14 @@ impl Shell<'_> {
             };
             let var = var.filter(|(_, n)| n.chars().all(|c| c == '_' || c.is_alphanumeric()));
             let (iprefix, prefix) = var.unwrap_or(("", &ctx.prefix));
+            // A closing bracket already to the right of the cursor belongs
+            // to the surrounding reference, not the text being matched.
+            let (suffix, isuffix) = if ctx.prefix.starts_with("~[") && !ctx.prefix.contains(']') {
+                ctx.suffix
+                    .split_at(ctx.suffix.find(']').unwrap_or(ctx.suffix.len()))
+            } else {
+                (ctx.suffix.as_str(), "")
+            };
             let state = BTreeMap::from([
                 (
                     b"context".to_vec(),
@@ -1272,9 +1280,9 @@ impl Shell<'_> {
                     Data::Scalar((ctx.current + 1).to_string().into_bytes()),
                 ),
                 ("PREFIX", Data::Scalar(prefix.as_bytes().into())),
-                ("SUFFIX", Data::Scalar(ctx.suffix.as_bytes().into())),
+                ("SUFFIX", Data::Scalar(suffix.as_bytes().into())),
                 ("IPREFIX", Data::Scalar(iprefix.as_bytes().into())),
-                ("ISUFFIX", Data::default()),
+                ("ISUFFIX", Data::Scalar(isuffix.as_bytes().into())),
                 ("QIPREFIX", Data::default()),
                 ("QISUFFIX", Data::default()),
                 ("compstate", Data::association(state)),
@@ -2009,6 +2017,17 @@ mod y01 {
         );
         // Typed escapes are removed before matching, braces included.
         assert_eq!(Context::new(&line("print a\\{b")).prefix, "a{b");
+    }
+
+    #[test]
+    fn dynamic_directory_keeps_closing_bracket() {
+        let out = run_at(
+            "_item() { compset -p 2; compadd -- place1 place2; }",
+            ": ~[]",
+            4,
+            &["complete-word"],
+        );
+        assert_eq!(out[0].0, ": ~[place]");
     }
 
     #[test]

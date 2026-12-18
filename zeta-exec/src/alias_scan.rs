@@ -101,6 +101,20 @@ pub(super) fn expand(
         let context = cursor.context();
         let seen = match look(&frames, context, options, encoding) {
             Ok(seen) => seen,
+            // The parser normally locates the end of $(...). When aliases
+            // supply grammar tokens the body may not parse until expanded.
+            Err(_) if frames.len() == 1 && !frames[0].alias => {
+                let tail = &frames[0].text[frames[0].pos..];
+                if let Some((start, end, body)) = expand_substitution(shell, tail, encoding)? {
+                    output.push_str(&tail[..start]);
+                    output.push_str(&body);
+                    frames[0].pos += end;
+                    cursor.command = false;
+                    changed = true;
+                    continue;
+                }
+                return Ok(changed.then(|| output + tail));
+            }
             Err(_) if !changed => return Ok(None),
             Err(error) => return Err(Fault::error(error.message)),
         };
@@ -160,6 +174,39 @@ pub(super) fn expand(
         return Ok(None);
     }
     Ok(Some(output))
+}
+
+fn expand_substitution(
+    shell: &Shell<'_>,
+    text: &str,
+    encoding: SourceEncoding,
+) -> Result<Option<(usize, usize, String)>> {
+    let mut quote = None;
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => {
+                chars.next();
+            }
+            c if quote == Some(c) => quote = None,
+            '\'' | '"' | '`' if quote.is_none() => quote = Some(c),
+            '$' if quote != Some('\'') && text[i + 1..].starts_with('(') => {
+                let Ok(n) = expansion::balanced(&text[i + 1..], '(', ')') else {
+                    break;
+                };
+                let body = &text[i + 2..i + n];
+                // Do not recurse on malformed or deeply nested substitutions.
+                if !body.contains("$(")
+                    && let Some(expanded) = expand(shell, body, encoding)?
+                {
+                    return Ok(Some((i + 2, i + n, expanded)));
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 impl Shell<'_> {

@@ -2983,7 +2983,7 @@ fn file_time_predicates_require_both_files_and_compare_timestamps() {
             .unwrap()
             .set_times(
                 fs::FileTimes::new()
-                    .set_accessed(timestamp)
+                    .set_accessed(timestamp + std::time::Duration::from_secs(1))
                     .set_modified(timestamp),
             )
             .unwrap();

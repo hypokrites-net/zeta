@@ -10,6 +10,7 @@ fn run(
     stdin: impl Read,
     mut stdout: impl Write,
 ) -> Result<i32, (u8, String)> {
+    let mut startup = zeta_exec::StartupOptions::default();
     let mut check = false;
     let mut command = false;
     let mut dump = false;
@@ -20,6 +21,20 @@ fn run(
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
+            Some("--emulate") => {
+                let Some((mode, rest)) = tail.split_first() else {
+                    return Err((1, "zeta: --emulate requires an argument".into()));
+                };
+                startup.emulation = Some(match mode.to_str() {
+                    Some("bash" | "sh") => "sh",
+                    Some("ksh") => "ksh",
+                    Some("zsh") => "zsh",
+                    Some("csh") => "csh",
+                    _ => return Err((1, "zeta: invalid emulation".into())),
+                });
+                args = rest;
+                continue;
+            }
             Some("--clear-cache") => {
                 let path =
                     zeta_exec::clear_cache().map_err(|e| (1, format!("zeta: clear cache: {e}")))?;
@@ -51,8 +66,9 @@ fn run(
             Some(s)
                 if s.starts_with('-')
                     && s.len() > 1
-                    && s[1..].bytes().all(|b| b"cfginsV".contains(&b)) =>
+                    && s[1..].bytes().all(|b| b"cfginsVx".contains(&b)) =>
             {
+                startup.xtrace |= s.contains('x');
                 interactive |= s.contains('i');
                 if s.contains('i') {
                     script_input = false;
@@ -79,9 +95,9 @@ fn run(
     if !command && args.is_empty() && !(check || dump) {
         script_input |= !interactive && !io::stdin().is_terminal();
         let mut session = if script_input {
-            zeta_exec::Interactive::start_script(rcs)
+            zeta_exec::Interactive::start_script_with(rcs, startup)
         } else {
-            zeta_exec::Interactive::start(ignore_space, rcs)
+            zeta_exec::Interactive::start_with(ignore_space, rcs, startup)
         }
         .map_err(io_error)?;
         session.allow_process_replacement();
@@ -194,6 +210,7 @@ fn run(
             rcs,
             interactive,
             zeta_exec::CliInvocation {
+                startup,
                 owns_process: true,
                 input: if command && args.len() == 1 {
                     zeta_exec::CliInput::CommandWithProcessName
@@ -278,6 +295,13 @@ mod tests {
         );
         assert_eq!(zeta_exec::ZSH_VERSION, "5.9.999.3-test");
         assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+    }
+    #[test]
+    fn emulation_and_trace_are_startup_options() {
+        for mode in ["bash", "sh", "zsh", "ksh", "csh"] {
+            check(&["--emulate", mode, "-fxn", "-c", "emulate"], b"").unwrap();
+        }
+        assert!(check(&["--emulate", "bad", "-n"], b"").is_err());
     }
     #[test]
     fn check_without_execution() {

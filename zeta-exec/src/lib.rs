@@ -116,6 +116,7 @@ enum Stage {
 struct Fault {
     code: i32,
     message: String,
+    location: Option<SourceLocation>,
     fatal: bool,
     builtin: Option<&'static str>,
 }
@@ -125,6 +126,7 @@ impl Fault {
         Self {
             code: 1,
             message: message.into(),
+            location: None,
             fatal: false,
             builtin: None,
         }
@@ -330,7 +332,7 @@ struct Runtime {
     line: usize,
     options: builtins::ShellOptions,
     seconds: std::time::Instant,
-    seconds_offset: i64,
+    seconds_offset: f64,
     math_depth: usize,
     math_calls: usize,
     math_functions: Shared<BTreeMap<String, functions::MathFunction>>,
@@ -482,9 +484,30 @@ pub enum CliInput {
     CommandWithProcessName,
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct StartupOptions {
+    pub emulation: Option<&'static str>,
+    pub xtrace: bool,
+}
+
+impl StartupOptions {
+    fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
+        if let Some(mode) = self.emulation {
+            shell
+                .emulate(&[b"-R".to_vec(), mode.as_bytes().to_vec()], fds)
+                .map_err(|e| io::Error::other(e.message))?;
+        }
+        if self.xtrace {
+            shell.options.insert("xtrace");
+        }
+        Ok(())
+    }
+}
+
 /// Select process replacement only when the caller owns the entire process.
 pub struct CliInvocation {
     pub input: CliInput,
+    pub startup: StartupOptions,
     pub owns_process: bool,
 }
 
@@ -492,6 +515,7 @@ impl From<CliInput> for CliInvocation {
     fn from(input: CliInput) -> Self {
         Self {
             input,
+            startup: Default::default(),
             owns_process: false,
         }
     }
@@ -527,6 +551,7 @@ pub fn execute_cli_input(
     invocation: impl Into<CliInvocation>,
 ) -> io::Result<Status> {
     let CliInvocation {
+        startup,
         input,
         owns_process,
     } = invocation.into();
@@ -552,6 +577,7 @@ pub fn execute_cli_input(
         state: ShellState::Borrowed(&mut state),
         widget_refresh: None,
     };
+    startup.apply(&mut shell, &fds)?;
     if !rcs {
         shell.options.insert("norcs");
     }
@@ -869,7 +895,7 @@ fn runtime_from_environment(
             .map(str::to_owned)
             .collect(),
         seconds: std::time::Instant::now(),
-        seconds_offset: 0,
+        seconds_offset: 0.0,
         math_depth: 0,
         math_calls: 0,
         math_functions: Default::default(),
@@ -1149,6 +1175,10 @@ impl<'a> Shell<'a> {
             return e.code;
         }
         if let Ok(mut err) = platform::file(fds, 2) {
+            if let Some((name, line)) = &e.location {
+                let _ = writeln!(err, "{name}:{line}: {}", e.message);
+                return e.code;
+            }
             if self.options.contains("interactive") && self.name == "zsh" {
                 let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or(self.name), e.message);
                 if e.fatal {
@@ -1231,7 +1261,7 @@ impl<'a> Shell<'a> {
 
     fn persist_descriptor(&mut self, fd: i32, file: Option<Arc<std::fs::File>>) {
         self.forget_socket(fd);
-        if self.modules.locks.contains(&fd) {
+        if self.modules.locks.contains_key(&fd) {
             Arc::make_mut(&mut self.modules.locks).remove(&fd);
         }
         self.fd_revision += 1;
