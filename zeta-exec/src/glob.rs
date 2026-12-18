@@ -988,42 +988,54 @@ impl Shell<'_> {
             ext && !crate::pattern::disabled(self.disabled.patterns, '~'),
         );
         let mut source = sections[0];
-        let mut flags = Flags::filename();
+        let mut native_flags = Flags::filename();
+        native_flags.ksh = self.options.contains("kshglob");
+        native_flags.posix_identifiers = self.options.contains("posixidentifiers");
         let nocase = !self.options.contains("caseglob");
-        if nocase {
-            flags = Pattern::compile(b"(#i)", true, flags)?.flags;
-        }
-        flags.ksh = self.options.contains("kshglob");
-        flags.posix_identifiers = self.options.contains("posixidentifiers");
-        let compile = |part: &[u8], flags: Flags| {
-            // zsh applies NO_CASE_GLOB after a component's leading flags.
-            // Keep other flags and any mid-pattern case changes intact.
-            let folded;
-            let part = if nocase
-                && ext
+        let glob_flags = if nocase {
+            Pattern::compile(b"(#i)", true, native_flags)?.flags
+        } else {
+            native_flags
+        };
+        let flag_end = |part: &[u8]| {
+            if ext
                 && !crate::pattern::disabled(self.disabled.patterns, '(')
                 && !crate::pattern::disabled(self.disabled.patterns, '#')
-                && (part.starts_with(b"(#") || flags.ksh && part.starts_with(b"@(#"))
-                && let Some(end) = part.iter().position(|&b| b == b')')
+                && (part.starts_with(b"(#") || native_flags.ksh && part.starts_with(b"@(#"))
             {
+                part.iter().position(|&b| b == b')')
+            } else {
+                None
+            }
+        };
+        // zsh consumes one flag group before splitting the path. A leading
+        // (#I) therefore still governs literal components under NO_CASE_GLOB.
+        let mut flags = glob_flags;
+        if let Some(end) = flag_end(source)
+            && end + 1 < source.len()
+        {
+            flags = Pattern::compile_in(&source[..=end], ext, flags, Some(self))
+                .map_err(ScanError::Pattern)?
+                .flags;
+            source = &source[end + 1..];
+        }
+        let compile = |part: &[u8], flags: Flags| {
+            // Pattern components apply NO_CASE_GLOB after their own flags.
+            // Keep other flags and any mid-pattern case changes intact.
+            let folded;
+            let part = if nocase && let Some(end) = flag_end(part) {
                 folded = [&part[..end], b"i", &part[end..]].concat();
                 &folded
             } else {
                 part
             };
+            let flags = if nocase && flags != glob_flags {
+                Pattern::compile(b"(#i)", true, flags)?.flags
+            } else {
+                flags
+            };
             Pattern::compile_in(part, ext, flags, Some(self))
         };
-        // Flags before an absolute path apply from its root.
-        if ext
-            && source.starts_with(b"(#")
-            && let Some(end) = source.windows(2).position(|s| s == b")/")
-            && !source[..end].contains(&b')')
-        {
-            flags = compile(&source[..=end], flags)
-                .map_err(ScanError::Pattern)?
-                .flags;
-            source = &source[end + 1..];
-        }
         let mut prefix = vec![];
         if cfg!(windows)
             && source.len() >= 2
@@ -1057,12 +1069,18 @@ impl Shell<'_> {
                     part = &part[if follow { 2 } else { 1 }..];
                 }
             }
-            // read_dir never yields the special components . and ..
-            let scan_literal = flags.scan_literals() && !matches!(part, b"." | b"..");
-            let segment = if magic(part, ext) || scan_literal {
+            let segment = if magic(part, ext) {
                 let pat = compile(part, flags).map_err(ScanError::Pattern)?;
                 flags = pat.flags;
                 Segment::Wild(pat)
+            } else if (flags.scan_literals() || cfg!(windows) && flags != native_flags)
+                && !matches!(part, b"." | b"..")
+            {
+                // Windows path lookup alone cannot enforce explicit exact case.
+                Segment::Wild(
+                    Pattern::compile_in(part, ext, flags, Some(self))
+                        .map_err(ScanError::Pattern)?,
+                )
             } else {
                 Segment::Literal(unquote(part))
             };
@@ -1329,7 +1347,8 @@ mod glob_options {
         assert_glob(&mut s, &fds, "./SUB/N*.TXT", &["./Sub/Note.txt"]);
         s.shell.options.insert("extendedglob");
         assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &["Sub/Note.txt"]);
-        assert_glob(&mut s, &fds, "(#I)sub/N*.TXT", &["Sub/Note.txt"]);
+        assert_glob(&mut s, &fds, "(#I)sub/N*.TXT", &[]);
+        assert_glob(&mut s, &fds, "(#I)Sub/N*.TXT", &["Sub/Note.txt"]);
         s.shell.options.insert("caseglob");
         assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &[]);
     }
