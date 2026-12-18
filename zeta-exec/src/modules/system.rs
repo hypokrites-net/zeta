@@ -153,10 +153,15 @@ impl Shell<'_> {
         if unlock {
             let fd = i32::try_from(self.math(&String::from_utf8_lossy(path))?.integer())
                 .map_err(|_| Fault::error("invalid descriptor"))?;
-            if !self.modules.locks.contains(&fd) {
+            if !self.modules.locks.contains_key(&fd) {
                 return Err(Fault::error("not a lock descriptor"));
             }
-            platform::file(fds, fd)?.unlock()?;
+            let locked = platform::file(fds, fd)?;
+            if !self.modules.locks.keys().any(|&other| {
+                other != fd && platform::file(fds, other).is_ok_and(|f| std::ptr::eq(f, locked))
+            }) {
+                locked.unlock()?;
+            }
             self.persist_descriptor(fd, None);
             return Ok(0);
         }
@@ -165,35 +170,66 @@ impl Shell<'_> {
             .read(true)
             .write(!shared)
             .open(self.cwd.join(word::native(path)?))?;
-        if let Some(limit) = timeout {
-            let start = Instant::now();
-            loop {
-                match if shared {
-                    file.try_lock_shared()
-                } else {
-                    file.try_lock()
-                } {
-                    Ok(()) => break,
-                    Err(TryLockError::Error(e)) => return Err(e.into()),
-                    Err(TryLockError::WouldBlock) => {
-                        let left = limit.saturating_sub(start.elapsed());
-                        if left.is_zero() {
-                            return Ok(2);
-                        }
-                        std::thread::sleep(interval.min(left));
-                    }
+        // Reacquiring our exclusive lock through another open file description
+        // would block on ourselves. Keep the lock alive until the last alias closes.
+        let owner = (std::process::id(), shared);
+        let mut existing = None;
+        if !shared {
+            for (&other, &held) in self.modules.locks.iter() {
+                if held != owner {
+                    continue;
+                }
+                let Some(Some(open)) = fds.get(&other) else {
+                    continue;
+                };
+                #[cfg(unix)]
+                let same = {
+                    use std::os::unix::fs::MetadataExt;
+                    let (a, b) = (open.metadata()?, file.metadata()?);
+                    (a.dev(), a.ino()) == (b.dev(), b.ino())
+                };
+                #[cfg(windows)]
+                let same = platform::same_history_file(open, &file)?;
+                if same {
+                    existing = Some(open.clone());
+                    break;
                 }
             }
-        } else if shared {
-            file.lock_shared()?
-        } else {
-            file.lock()?
         }
+        let file = if let Some(open) = existing {
+            open
+        } else {
+            if let Some(limit) = timeout {
+                let start = Instant::now();
+                loop {
+                    match if shared {
+                        file.try_lock_shared()
+                    } else {
+                        file.try_lock()
+                    } {
+                        Ok(()) => break,
+                        Err(TryLockError::Error(e)) => return Err(e.into()),
+                        Err(TryLockError::WouldBlock) => {
+                            let left = limit.saturating_sub(start.elapsed());
+                            if left.is_zero() {
+                                return Ok(2);
+                            }
+                            std::thread::sleep(interval.min(left));
+                        }
+                    }
+                }
+            } else if shared {
+                file.lock_shared()?
+            } else {
+                file.lock()?
+            }
+            Arc::new(file)
+        };
         if let Some(var) = dest {
             self.assign(var, Data::Scalar(fd.to_string().into_bytes()), false, fds)?;
         }
-        self.persist_descriptor(fd, Some(Arc::new(file)));
-        Arc::make_mut(&mut self.modules.locks).insert(fd);
+        self.persist_descriptor(fd, Some(file));
+        Arc::make_mut(&mut self.modules.locks).insert(fd, owner);
         Ok(0)
     }
 

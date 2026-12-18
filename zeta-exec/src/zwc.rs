@@ -1,7 +1,7 @@
 // Zeta's own compiled-function digests. The bytes are not zsh wordcode.
 // Header: 8-byte magic `ZETAZWC\0`, then a little-endian u32 version (byte 8
 // is the low byte). Version 1 stores each function's name, flag byte, source
-// path and body.
+// path and body. Version 2 appends a BLAKE3 checksum over those bytes.
 use super::*;
 use std::{
     fs::{self, File},
@@ -11,7 +11,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"ZETAZWC\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const NO_ALIAS: u8 = 1;
 const KSH: u8 = 2;
 const MAPPED: u8 = 4;
@@ -564,6 +564,24 @@ fn stale_message(path: &Path) -> String {
     format!("{}: compiled function file is out of date", path.display())
 }
 
+/// Inspect only current, regular Zeta sidecars. Sourcing still reads the
+/// requested script, so a writable sibling cannot replace its contents.
+pub(super) fn damaged_sidecar(plain: &Path) -> bool {
+    let mut name = plain.as_os_str().to_owned();
+    name.push(".zwc");
+    let path = Path::new(&name);
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) || !preferred(path, plain) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(bytes) = read_file(file, path) else {
+        return false;
+    };
+    bytes.starts_with(MAGIC) && parse(&bytes).is_err()
+}
+
 fn preferred(zwc: &Path, plain: &Path) -> bool {
     let Ok(zwc_meta) = fs::metadata(zwc) else {
         return false;
@@ -622,6 +640,7 @@ fn encode(entries: &[Entry]) -> Result<Vec<u8>> {
         write_chunk(&mut out, &entry.source)?;
         write_chunk(&mut out, &entry.body)?;
     }
+    out.extend_from_slice(blake3::hash(&out).as_bytes());
     Ok(out)
 }
 
@@ -643,11 +662,18 @@ fn parse(bytes: &[u8]) -> std::result::Result<Digest, ()> {
         return Err(());
     }
     let version = cursor.u32().ok_or(())?;
-    if version != VERSION {
+    if version == VERSION {
+        let end = bytes.len().checked_sub(blake3::OUT_LEN).ok_or(())?;
+        let (payload, sum) = bytes.split_at(end);
+        if blake3::hash(payload).as_bytes() != sum {
+            return Err(());
+        }
+        cursor.bytes = payload;
+    } else if version != 1 {
         return Err(());
     }
     let count = cursor.u32().ok_or(())? as usize;
-    if count > MAX_ENTRIES {
+    if count > MAX_ENTRIES || count > (cursor.bytes.len() - cursor.at) / 14 {
         return Err(());
     }
     let mut entries = Vec::with_capacity(count);
@@ -808,7 +834,7 @@ mod tests {
         assert!(out.is_empty(), "{out}");
 
         let mut version = good;
-        version[8] = 2;
+        version[8] = 0xff;
         std::fs::write(root.join("version.zwc"), version).unwrap();
         let (status, out, err) = crate::tests::eval_at("zcompile -t version.zwc", root);
         assert_eq!(status.last, 1, "{out}{err}");
