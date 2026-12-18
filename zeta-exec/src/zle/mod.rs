@@ -1157,6 +1157,17 @@ fn perform<T: Terminal>(
     if w == "send-break" && e.keys == [3] {
         shell.dispatch_trap("INT", fds);
     }
+    if matches!(
+        w.trim_start_matches('.'),
+        "vi-put-after" | "vi-put-before" | "put-replace-selection"
+    ) && let Some(reg @ ('*' | '+')) = shell.editor.as_ref().unwrap().register
+        && !shell.widgets.contains_key(&w)
+        && !shell.completion_widgets.contains_key(&w)
+    {
+        let selection = if reg == '*' { 'p' } else { 'c' };
+        let text = terminal::clipboard(t, shell, decoder, selection)?;
+        shell.editor.as_mut().unwrap().clipboard = text;
+    }
     let status = shell.last;
     let pipeline = shell.pipeline.clone();
     if w == "bracketed-paste" && !shell.widgets.contains_key(&w) {

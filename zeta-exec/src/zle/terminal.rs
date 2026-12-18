@@ -171,12 +171,28 @@ pub(super) fn query(
     // Primary device attributes delimit the replies. Erase stray query text.
     request.push_str("\x1b[c  \r");
     term.write(request.as_bytes())?;
+    let wait = query_wait(shell);
+    read_query(term, decoder, wait, |replies, b| {
+        replies.feed(b, shell, fds, &mut extensions)
+    })
+}
+
+fn query_wait(shell: &mut Shell) -> Duration {
     let wait = shell
         .setting(".term.querywait", "50")
         .parse::<u64>()
         .unwrap_or(50)
         .clamp(1, 100);
-    let deadline = std::time::Instant::now() + Duration::from_millis(wait * 10);
+    Duration::from_millis(wait * 10)
+}
+
+fn read_query(
+    term: &mut dyn Terminal,
+    decoder: &mut super::Decoder,
+    wait: Duration,
+    mut feed: impl FnMut(&mut Replies, u8) -> bool,
+) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + wait;
     let mut replies = Replies::default();
     for _ in 0..8192 {
         let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
@@ -186,7 +202,7 @@ pub(super) fn query(
             Input::Timeout | Input::Eof => break,
             Input::Resize => continue,
             Input::Byte(b) => {
-                if replies.feed(b, shell, fds, &mut extensions) {
+                if feed(&mut replies, b) {
                     break;
                 }
             }
@@ -194,6 +210,76 @@ pub(super) fn query(
     }
     decoder.push(&replies.keys);
     Ok(())
+}
+
+pub(super) fn clipboard(
+    term: &mut dyn Terminal,
+    shell: &mut Shell,
+    decoder: &mut super::Decoder,
+    selection: char,
+) -> io::Result<Option<Vec<char>>> {
+    if !term.supports_queries() {
+        return Ok(None);
+    }
+    let prefix = format!("\x1b]52;{selection};");
+    term.write(format!("{prefix}?\x1b\\").as_bytes())?;
+    let mut text = None;
+    read_query(term, decoder, query_wait(shell), |r, b| {
+        // An ESC can introduce a new reply or be the first byte of ST.
+        if b == 27 {
+            r.keys.push(b);
+            return false;
+        }
+        if r.keys.last() == Some(&27) && b != b'\\' {
+            r.start = r.keys.len() - 1;
+        }
+        r.keys.push(b);
+        let seq = &r.keys[r.start..];
+        let Some(payload) = seq
+            .strip_suffix(b"\x07")
+            .or_else(|| seq.strip_suffix(b"\x1b\\"))
+            .and_then(|body| body.strip_prefix(prefix.as_bytes()))
+        else {
+            return false;
+        };
+        text = decode_clipboard(payload);
+        r.keys.truncate(r.start);
+        true
+    })?;
+    Ok(text)
+}
+
+fn decode_clipboard(encoded: &[u8]) -> Option<Vec<char>> {
+    let mut bytes = Vec::new();
+    let mut bits = 0;
+    let mut acc = 0u16;
+    let end = encoded
+        .iter()
+        .position(|&b| b == b'=')
+        .unwrap_or(encoded.len());
+    if end % 4 == 1
+        || (end < encoded.len()
+            && (!encoded.len().is_multiple_of(4) || !matches!(&encoded[end..], b"=" | b"==")))
+    {
+        return None;
+    }
+    for &b in &encoded[..end] {
+        let value = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u16::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((acc >> bits) as u8);
+        }
+    }
+    Some(String::from_utf8(bytes).ok()?.chars().collect())
 }
 
 #[derive(Default)]
