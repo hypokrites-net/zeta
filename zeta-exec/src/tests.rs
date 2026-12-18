@@ -7615,6 +7615,11 @@ mod linux_tests;
 
 #[test]
 fn math_function_argument_counts_follow_the_declaration() {
+    // A lone minimum also sets the maximum, zero included.
+    let (_, out, err) =
+        eval("z() { (( 7 )); }; functions -M z 0; print $(( z() )); print $(( z(1) ))");
+    assert_eq!(out, "7\n", "{err}");
+    assert!(err.contains("wrong number of arguments: z(1)"), "{err}");
     let (_, out, err) = eval(
         "two() { (( $1 * $2 )); }; functions -M two 1 2; print $(( two(3) )) $(( two(3,4) )); print $(( two() ))",
     );
