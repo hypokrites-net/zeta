@@ -268,6 +268,7 @@ impl Shell<'_> {
         let mut insensitive = false;
         let mut nul = false;
         let mut columns = None;
+        let mut auto_columns = false;
         let mut tab_stops = None;
         let mut across = false;
         let mut abbreviate = false;
@@ -286,9 +287,10 @@ impl Shell<'_> {
             if args.first().is_some_and(|a| a == b"--") {
                 args = &args[1..];
             }
-            let (f, a) = args
-                .split_first()
-                .ok_or_else(|| Fault::error("format string required"))?;
+            let (f, a) = args.split_first().ok_or_else(|| Fault {
+                builtin: Some("printf"),
+                ..Fault::error("not enough arguments")
+            })?;
             fmt = Some(f.as_slice());
             args = a;
         } else {
@@ -311,6 +313,7 @@ impl Shell<'_> {
                         b'p' => coprocess = Some(self.coprocess_fd(true)?),
                         b'N' => nul = true,
                         b'a' => across = true,
+                        b'c' => auto_columns = true,
                         b'C' | b'x' | b'X' => {
                             let mut count = &flags[i + 1..];
                             if count.is_empty() {
@@ -399,15 +402,9 @@ impl Shell<'_> {
                 return Ok(0);
             }
         }
-        if sort {
-            if insensitive {
-                values.sort_by_key(|s| s.to_ascii_lowercase());
-            } else {
-                values.sort();
-            }
-            if reverse {
-                values.reverse();
-            }
+        let column_mode = auto_columns || columns.is_some();
+        if column_mode && (history || editor_stack) {
+            return Err(Fault::error("-c or -C not allowed with -s, -S, or -z"));
         }
         if explicit_fd && coprocess.is_none() && platform::file(fds, fd).is_err() {
             return Err(Fault {
@@ -415,21 +412,42 @@ impl Shell<'_> {
                 ..Fault::error(format!("bad file number: {fd}"))
             });
         }
+        let raw = mode.contains(&b'r');
+        if fmt.is_none() && !raw && (sort || prompt || column_mode) {
+            for (i, value) in values.iter_mut().enumerate() {
+                let mut decoded = vec![];
+                let stop = escapes(value, &mut decoded, false);
+                *value = decoded;
+                if stop {
+                    values.truncate(i + 1);
+                    mode.push(b'n');
+                    break;
+                }
+            }
+            mode.push(b'r');
+        }
         if prompt {
             for value in &mut values {
-                if !mode.contains(&b'r') {
-                    let mut decoded = vec![];
-                    escapes(value, &mut decoded, false);
-                    *value = decoded;
-                }
                 *value = self
                     .expand_prompt(String::from_utf8_lossy(value).into_owned(), fds)
                     .into_bytes();
             }
-            mode.push(b'r');
         }
         if abbreviate {
             self.abbreviate_home(&mut values);
+        }
+        if sort {
+            if fmt.is_some() && values.is_empty() {
+                return Ok(0);
+            }
+            if insensitive {
+                values.sort_by_cached_key(|s| s.to_ascii_lowercase());
+            } else {
+                values.sort();
+            }
+            if reverse {
+                values.reverse();
+            }
         }
         if history && fmt.is_none() {
             if !mode.contains(&b'r') {
@@ -447,9 +465,18 @@ impl Shell<'_> {
             return Ok(0);
         }
         let mode_no_newline = mode.contains(&b'n');
+        let mut fields = destination
+            .filter(|key| {
+                fmt.is_some()
+                    && matches!(
+                        self.get(&String::from_utf8_lossy(key)),
+                        Some(Data::Array(_))
+                    )
+            })
+            .map(|_| Vec::new());
         let bytes = if let Some(fmt) = fmt {
             let mut bytes = vec![];
-            let result = self.printf(fmt, &values, fds, &mut bytes);
+            let result = self.printf(fmt, &values, fds, &mut bytes, raw, fields.as_mut());
             if let Ok(code) = result {
                 status = code;
             } else if let Err(e) = result {
@@ -462,41 +489,52 @@ impl Shell<'_> {
                 return Err(e);
             }
             bytes
-        } else if let Some(count) = columns {
-            let count = String::from_utf8_lossy(count);
-            let cols = count
-                .parse::<i32>()
-                .map_err(|_| Fault::error(format!("number expected after -C: {count}")))?;
-            if cols <= 0 {
-                return Err(Fault::error(format!("invalid number of columns: {count}")));
-            }
-            for value in &mut values {
-                if !mode.contains(&b'r') {
-                    let mut decoded = vec![];
-                    escapes(value, &mut decoded, false);
-                    *value = decoded;
-                }
-            }
+        } else if column_mode {
+            let multibyte = self.options.contains("multibyte");
             let widths: Vec<_> = values
                 .iter()
-                .map(|v| unicode_width::UnicodeWidthStr::width(String::from_utf8_lossy(v).as_ref()))
-                .collect();
-            let cols = cols as usize;
-            let rows = values.len().div_ceil(cols);
-            let width = widths
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    if across {
-                        i % cols + 1 < cols
+                .map(|v| {
+                    if multibyte {
+                        unicode_width::UnicodeWidthStr::width(String::from_utf8_lossy(v).as_ref())
                     } else {
-                        i / rows + 1 < cols
+                        v.len()
                     }
                 })
-                .map(|(_, w)| *w)
-                .max()
-                .unwrap_or(0)
-                + 2;
+                .collect();
+            let (cols, width) = if let Some(count) = columns {
+                let count = String::from_utf8_lossy(count);
+                let cols = count
+                    .parse::<i32>()
+                    .map_err(|_| Fault::error(format!("number expected after -C: {count}")))?;
+                if cols <= 0 {
+                    return Err(Fault::error(format!("invalid number of columns: {count}")));
+                }
+                let cols = cols as usize;
+                let rows = values.len().div_ceil(cols);
+                // Only cells before the final column need padding.
+                let width = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        if across {
+                            i % cols + 1 < cols
+                        } else {
+                            i / rows + 1 < cols
+                        }
+                    })
+                    .map(|(_, w)| *w)
+                    .max()
+                    .unwrap_or(0)
+                    + 2;
+                (cols, width)
+            } else {
+                let screen = String::from_utf8_lossy(&self.current("COLUMNS").data.scalar())
+                    .parse::<usize>()
+                    .unwrap_or(80);
+                let cell = widths.iter().max().copied().unwrap_or(0) + 2;
+                ((screen.saturating_add(1) / cell).max(1), cell)
+            };
+            let rows = values.len().div_ceil(cols);
             let mut out = Vec::new();
             for row in 0..rows {
                 for col in 0..cols {
@@ -586,14 +624,20 @@ impl Shell<'_> {
             }
         } else if editor_stack || destination.is_some() {
             let mut v = bytes;
-            if fmt.is_none() && !mode_no_newline && v.last() == Some(&b'\n') {
+            if fmt.is_none() && !column_mode && !mode_no_newline && v.last() == Some(&b'\n') {
                 v.pop();
             }
             if editor_stack {
                 let cursor = String::from_utf8_lossy(&v).chars().count();
                 self.line_stack().push((v, cursor));
             } else if let Some(key) = destination {
-                self.assign(&String::from_utf8_lossy(key), Data::Scalar(v), false, fds)?;
+                let data = if let Some(mut fields) = fields.filter(|f| !f.is_empty()) {
+                    fields.push(v);
+                    Data::Array(fields)
+                } else {
+                    Data::Scalar(v)
+                };
+                self.assign(&String::from_utf8_lossy(key), data, false, fds)?;
             }
         } else if let Some(mut out) = coprocess.as_deref() {
             out.write_all(&bytes)?;
@@ -608,6 +652,8 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
         out: &mut Vec<u8>,
+        once: bool,
+        mut fields: Option<&mut Vec<Vec<u8>>>,
     ) -> Result<i32> {
         let mut status = 0;
         let mut offset = 0;
@@ -685,7 +731,8 @@ impl Shell<'_> {
                 let mut stop = false;
                 let mut text = match spec {
                     b's' => arg.to_vec(),
-                    b'q' => expansion::quote_bytes(arg),
+                    b'q' if field < remaining.len() => expansion::quote_bytes(arg),
+                    b'q' => Vec::new(),
                     b'b' => {
                         let mut out = vec![];
                         stop = decode_escapes(arg, &mut out, EscapeMode::PercentB);
@@ -784,7 +831,10 @@ impl Shell<'_> {
                     }
                 };
                 let mut length = text.len();
-                if matches!(spec, b's' | b'b') {
+                if spec == b'q' {
+                    text.truncate(precision.unwrap_or(usize::MAX));
+                    length = text.len();
+                } else if matches!(spec, b's' | b'b') {
                     let limit = precision.unwrap_or(usize::MAX);
                     if self.options.contains("multibyte") && (width != 0 || precision.is_some()) {
                         let units = text.utf8_chunks().flat_map(|chunk| {
@@ -828,11 +878,83 @@ impl Shell<'_> {
                     return Ok(status);
                 }
             }
-            if used == 0 || used >= remaining.len() {
+            if once || used == 0 || used >= remaining.len() {
                 break;
+            }
+            // Array destinations get one element per pass only when the format repeats.
+            if let Some(fields) = &mut fields {
+                fields.push(std::mem::take(out));
             }
             offset += used;
         }
         Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn check(script: &str, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at(script, dir.path());
+        assert_eq!((status.last, out.as_str(), err.as_str()), (0, expected, ""));
+    }
+
+    #[test]
+    fn columns_use_terminal_and_display_widths() {
+        check(
+            "COLUMNS=7; print -c a bb c 界 e; print -ac a bb c 界 e; COLUMNS=1; print -c a bb",
+            "a   界\nbb  e\nc\na   bb\nc   界\ne   \na\nbb\n",
+        );
+    }
+
+    #[test]
+    fn fixed_columns_preserve_row_endings_and_respect_byte_mode() {
+        check(
+            r#"unsetopt multibyte
+               print -v result -C2 界 x long last
+               printf '<%s>' "$result""#,
+            "<界  long\nx    last\n>",
+        );
+    }
+
+    #[test]
+    fn order_decoded_arguments_before_column_layout() {
+        check(
+            r#"print -ioC2 '\x7a' B a c; print -iaOC2 '\x7a' B a c; print -o '\x7a' a B"#,
+            "a  c\nB  z\nz  c\nB  a\nB a z\n",
+        );
+    }
+
+    #[test]
+    fn formatted_print_overrides_columns_and_raw_limits_reuse() {
+        check(
+            r#"print -cC2 -f '<%2$b:%1$q>' 'a b' '\101' '' '\0123'
+               print -rf '[%s]' first second"#,
+            "<A:a\\ b><S:''>[first]",
+        );
+    }
+
+    #[test]
+    fn printf_requires_a_format_after_the_option_terminator() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at("eval 'printf --'", dir.path());
+        assert_eq!(status.last, 1);
+        assert!(out.is_empty());
+        assert_eq!(err, "(eval):printf:1: not enough arguments\n");
+    }
+
+    #[test]
+    fn quote_precision_and_missing_argument_on_reuse() {
+        check(r#"printf '<%.4q:%q>' 'a bcd' '' last"#, "<a\\ b:''><last:>");
+    }
+
+    #[test]
+    fn array_capture_splits_at_positional_format_reuse() {
+        check(
+            r#"typeset -a fields
+               print -v fields -f '%2$b=%1$q' 'a b' '\101' x '\102'
+               print -rl -- "${fields[@]}""#,
+            "A=a\\ b\nB=x\n",
+        );
     }
 }
