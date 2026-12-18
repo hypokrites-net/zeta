@@ -78,14 +78,17 @@ impl Session {
             if interruptible && signals::pending() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let running = self.pid()?.is_some();
             let timeout = if once {
                 Duration::ZERO
             } else {
                 Duration::from_millis(25)
             };
             if !platform::ready(&self.output, timeout)? {
-                if once || !running {
+                // A descendant can still hold the slave, and ConPTY can
+                // still be flushing. Only the output stream tells us EOF.
+                #[cfg(windows)]
+                self.pid()?;
+                if once {
                     break;
                 }
                 continue;
@@ -147,13 +150,14 @@ impl Session {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if !ready? {
-                // Ask about the child only when no output is waiting: a
-                // wait4 per byte made a driver fall behind its pty (T503).
-                let running = self.pid()?.is_some();
-                if once || !running {
-                    if self.nonblocking && running && pattern.is_some() && !test {
+                // Reaping triggers ConPTY's final flush. Wait for that
+                // output even if the worker has already exited.
+                #[cfg(windows)]
+                self.pid()?;
+                if once {
+                    if self.nonblocking && pattern.is_some() && !test {
                         *partial = bytes;
-                        return Ok((vec![], false));
+                        return Err(io::ErrorKind::WouldBlock.into());
                     }
                     break;
                 }
@@ -398,6 +402,116 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
     assert_eq!(s.read(true, true, None, false).unwrap().0, b"");
 }
 
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+
+    // Model a worker whose child still has the slave open after it exits.
+    fn driver() -> (Runtime, File, File) {
+        let (input, write) = platform::pipe().unwrap();
+        let (read, output) = platform::pipe().unwrap();
+        let mut runtime = new_runtime("zsh", std::env::current_dir().unwrap(), &[]);
+        runtime.ptys.insert(
+            b"p".to_vec(),
+            Arc::new(Session {
+                state: Mutex::new(State {
+                    input: Some(Arc::new(write)),
+                    #[cfg(windows)]
+                    stop_writer: None,
+                    console: None,
+                    child: None,
+                }),
+                output: Arc::new(read),
+                fd: 10,
+                command: vec![],
+                echo: false,
+                nonblocking: false,
+                partial: Mutex::default(),
+                writer: Mutex::default(),
+                closing: AtomicBool::default(),
+            }),
+        );
+        (runtime, input, output)
+    }
+
+    #[test]
+    fn pattern_and_pipeline_wait_for_the_stream() {
+        let (mut runtime, mut input, mut output) = driver();
+        runtime.options.insert("monitor");
+        runtime.options.insert("interactive");
+        runtime.worker = Some("zeta".into());
+        let child = thread::spawn(move || {
+            output.write_all(b"\x1bquery").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            output.write_all(b"\rfirst\n").unwrap();
+            let mut reply = [0; 5];
+            for byte in &mut reply {
+                assert!(platform::ready(&input, Duration::from_secs(3)).unwrap());
+                input.read_exact(std::slice::from_mut(byte)).unwrap();
+            }
+            assert_eq!(&reply, b"a b\0c");
+            thread::sleep(Duration::from_millis(100));
+            output.write_all(b"second\n").unwrap();
+        });
+        let (status, out, err) = tests::eval_in(
+            r#"
+            zmodload zsh/zpty
+            setopt extendedglob
+            zpty -r p REPLY $'\e*\r'
+            print -r -- "$?-$REPLY"
+            zpty -n -w p a $'b\0c'
+            { zpty -r p } | while read -r line; do print -r -- "$line"; done
+            zpty -d
+        "#,
+            runtime,
+        );
+        child.join().unwrap();
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "0-\x1bquery\r\nfirst\nsecond\n", "{err}");
+    }
+
+    #[test]
+    fn failed_match_assigns_the_collected_bytes_and_eof_clears_them() {
+        let (runtime, _, mut output) = driver();
+        output.write_all(b"unfinished").unwrap();
+        drop(output);
+        let (_, out, err) = tests::eval_in(
+            r#"
+            zmodload zsh/zpty
+            REPLY=old
+            zpty -rm p REPLY '*end'
+            print "$?-$REPLY"
+            zpty -r p REPLY
+            print "$?-$REPLY"
+        "#,
+            runtime,
+        );
+        assert_eq!(out, "2-unfinished\n2-\n", "{err}");
+    }
+
+    #[test]
+    fn empty_argument_stops_write_and_missing_name_does_not_stop_delete() {
+        let (runtime, mut input, output) = driver();
+        drop(output);
+        let (_, out, err) = tests::eval_in(
+            r#"
+            zmodload zsh/zpty
+            zpty -n -w p one '' two
+            print $?
+            zpty -d missing p
+            print $?
+            zpty
+        "#,
+            runtime,
+        );
+        assert_eq!(out, "1\n1\n", "{err}");
+        assert!(err.contains("missing"));
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"one ");
+    }
+}
+
 #[cfg(all(test, windows))]
 mod close_tests {
     use super::*;
@@ -632,12 +746,21 @@ impl Shell<'_> {
             } else {
                 args.to_vec()
             };
+            let mut status = 0;
             for name in names {
                 let fd = {
-                    let p = self
-                        .ptys
-                        .get(&name)
-                        .ok_or_else(|| Fault::error("no such pty command"))?;
+                    let Some(p) = self.ptys.get(&name) else {
+                        self.report(
+                            Fault::error(format!(
+                                "no such pty command: {}",
+                                String::from_utf8_lossy(&name)
+                            )),
+                            fds,
+                            None,
+                        );
+                        status = 1;
+                        continue;
+                    };
                     #[cfg(windows)]
                     p.close(has('f'), Duration::from_secs(2))?;
                     #[cfg(unix)]
@@ -650,7 +773,7 @@ impl Shell<'_> {
                 self.ptys.remove(&name);
                 self.persist_descriptor(fd, None);
             }
-            return Ok(0);
+            return Ok(status);
         }
         if args.is_empty() {
             if has('r') || has('w') || has('t') {
@@ -696,16 +819,25 @@ impl Shell<'_> {
                 } else {
                     let input = p.input()?;
                     let mut input = input.as_ref();
-                    let data = args.join(&b' ');
-                    #[cfg(windows)]
-                    let data = if has('n') {
-                        data
-                    } else {
-                        data.into_iter()
-                            .map(|b| if b == b'\n' { b'\r' } else { b })
-                            .collect()
-                    };
-                    input.write_all(&data)?;
+                    for (index, arg) in args.iter().enumerate() {
+                        if index != 0 {
+                            input.write_all(b" ")?;
+                        }
+                        // A zero-length write stops zsh before the implicit newline.
+                        if arg.is_empty() {
+                            return Ok(1);
+                        }
+                        #[cfg(windows)]
+                        if !has('n') && arg.contains(&b'\n') {
+                            let mut data = arg.clone();
+                            data.iter_mut()
+                                .filter(|b| **b == b'\n')
+                                .for_each(|b| *b = b'\r');
+                            input.write_all(&data)?;
+                            continue;
+                        }
+                        input.write_all(arg)?;
+                    }
                     if !has('n') {
                         input.write_all(if cfg!(windows) { b"\r" } else { b"\n" })?;
                     }
@@ -731,16 +863,17 @@ impl Shell<'_> {
                         pattern.as_ref().map(|p| (p, last)),
                         interruptible,
                     ) {
-                        Ok((bytes, matched)) if !bytes.is_empty() && (!has('m') || matched) => {
+                        Ok((bytes, matched)) => {
+                            let success = !bytes.is_empty() && (!has('m') || matched);
                             self.assign(
                                 &String::from_utf8_lossy(&args[0]),
                                 Data::Scalar(bytes),
                                 false,
                                 fds,
                             )?;
-                            return Ok(0);
+                            Ok(success)
                         }
-                        Ok(_) => Ok(false),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(1),
                         Err(e) => Err(e),
                     }
                 };

@@ -10,6 +10,7 @@ use tempfile::{tempdir, tempfile};
 
 #[derive(Default)]
 struct Scripted {
+    queries: bool,
     size: Option<(usize, usize)>,
     events: VecDeque<Input>,
     on_paint: Option<Box<dyn Fn() + Send>>,
@@ -27,6 +28,9 @@ impl Scripted {
     }
 }
 impl Terminal for Scripted {
+    fn supports_queries(&self) -> bool {
+        self.queries
+    }
     fn pending_input(&self) -> (usize, fn() -> usize) {
         (
             self.events
@@ -65,7 +69,7 @@ impl Terminal for Scripted {
     }
     fn read(&mut self, wait: Option<Duration>) -> io::Result<Input> {
         self.waits.push(wait);
-        if self.fail {
+        if self.fail && self.events.is_empty() {
             return Err(io::Error::other("lost terminal"));
         }
         Ok(self.events.pop_front().unwrap_or(Input::Eof))
@@ -1830,4 +1834,155 @@ fn status_message_is_cleared_before_a_widget_prints_the_buffer() {
     let kept = &fields[1..fields.len() - 1];
     assert_eq!(kept, ["BUFFER: 0", "CURSOR: 1"]);
     assert!(!region.contains("unsupported"));
+}
+
+#[test]
+fn terminal_query_at_start_preserves_interleaved_typing() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    eval(&mut s, ".term.extensions=( -bracketed-paste -integration )");
+    let mut t = Scripted {
+        queries: true,
+        ..Default::default()
+    };
+    t.keys(b"echo ab\x1b]11;rgb:ff00/ffff/aaaa\x1b\\c\x1b]10;rgb:A/B/C\x07d\n\x1b[?0u\x1bP1+r524742=38\x1b\\\x1bP>|Example(2.3)\x1b\\\x1b[?62;4c");
+    t.keys(b"typeset -p -m .term.\\*\nexit\n");
+    s.edit(&mut t).unwrap();
+    assert_eq!(
+        output(&s, 1),
+        "abcd\ntypeset .term.id=Example\ntypeset .term.fg='#0a0b0c'\ntypeset .term.bg='#ffffaa'\ntypeset .term.version=2.3\ntypeset .term.mode=light\ntypeset -a .term.extensions=( -bracketed-paste -integration modkeys-kitty truecolor )\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&t.output).matches("\x1b[c").count(),
+        1
+    );
+}
+
+#[test]
+fn terminal_query_timeout_preserves_input_and_uses_one_deadline() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    eval(
+        &mut s,
+        ".term.querywait=2; .term.extensions=( -query-bg query-modkeys-kitty )",
+    );
+    let mut t = Scripted {
+        queries: true,
+        ..Default::default()
+    };
+    t.keys(b"echo waiting\n");
+    t.events.push_back(Input::Timeout);
+    t.keys(b"exit\n");
+    s.edit(&mut t).unwrap();
+    assert_eq!(output(&s, 1), "waiting\n");
+    let waits = &t.waits[..=b"echo waiting\n".len()];
+    assert!(
+        waits
+            .iter()
+            .all(|d| d.is_some_and(|v| v <= Duration::from_millis(20)))
+    );
+    assert!(waits.windows(2).all(|pair| pair[1] <= pair[0]));
+    let out = String::from_utf8_lossy(&t.output);
+    assert!(!out.contains("\x1b]11;?"));
+    assert!(out.contains("\x1b[?u"));
+    assert!(s.shell.get(".term.id").is_none());
+}
+
+#[test]
+fn terminal_query_accepts_short_colors_missing_st_and_negative_rgb() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    let mut t = Scripted {
+        queries: true,
+        ..Default::default()
+    };
+    t.keys(b"\x1b]11;rgb:0/0/0\x1b\x1b]10;rgb:ff/ee/dd\x1b\x1bP0+r524742\x1b\\\x1bP>|Demo 2026-04\x1b\\\x1b[?1;2c");
+    t.keys(b"exit\n");
+    s.edit(&mut t).unwrap();
+    assert_eq!(s.shell.setting(".term.mode", ""), "dark");
+    assert_eq!(s.shell.setting(".term.fg", ""), "#ffeedd");
+    assert_eq!(s.shell.setting(".term.version", ""), "2026-04");
+    assert!(s.shell.get(".term.extensions").is_none());
+}
+
+const FOOT: &[u8] = b"\x1b]11;rgb:ffff/ffff/dddd\x1b\\\x1b]10;rgb:0000/0000/0000\x1b\\\x1b[?0u\x1bP1+r524742=38\x1b\\\x1bP>|foot(1.20.2)\x1b\\\x1b[?62;4;22;28c";
+
+#[test]
+fn terminal_query_commits_each_reply_before_the_next_read() {
+    let mut s = session();
+    let mut t = Scripted {
+        fail: true,
+        ..Default::default()
+    };
+    let mut rest = FOOT;
+    for (suffix, name, value) in [
+        (&b"\x1b\\"[..], ".term.bg", "#ffffdd"),
+        (b"\x1b\\", ".term.fg", "#000000"),
+        (b"u", ".term.extensions", "modkeys-kitty"),
+        (b"\x1b\\", ".term.extensions", "truecolor"),
+        (b"\x1b\\", ".term.version", "1.20.2"),
+    ] {
+        let end = rest
+            .windows(suffix.len())
+            .position(|w| w == suffix)
+            .unwrap()
+            + suffix.len();
+        t.keys(&rest[..end]);
+        rest = &rest[end..];
+        let extensions = s
+            .shell
+            .get(".term.extensions")
+            .map(|d| d.fields())
+            .unwrap_or_default();
+        let result = terminal::query(
+            &mut t,
+            &mut s.shell,
+            &s.fds,
+            &mut Decoder::default(),
+            extensions,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            s.shell.get(name).unwrap().fields().last().unwrap(),
+            value.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn terminal_query_foot_and_fragmented_console_input() {
+    for width in [FOOT.len(), 7, 1] {
+        let mut s = session();
+        let dir = tempdir().unwrap();
+        s.shell.cwd = dir.path().into();
+        s.disable_editor();
+        eval(
+            &mut s,
+            "export PS1= PS2= COLORTERM= TERM=; .term.extensions=( -bracketed-paste -integration ); setopt zle",
+        );
+        assert!(s.editor_enabled());
+        let mut t = Scripted {
+            queries: true,
+            ..Default::default()
+        };
+        for fragment in FOOT.chunks(width) {
+            t.keys(fragment);
+            if width < FOOT.len() {
+                t.events.push_back(Input::Resize);
+            }
+        }
+        t.keys(b"typeset -p -m .term.\\*\nexit\n");
+        s.edit(&mut t).unwrap();
+        let (_, transcript) = t
+            .output
+            .split_at(t.output.iter().position(|&b| b == b'\r').unwrap() + 1);
+        assert!(transcript.starts_with(b" \r"));
+        assert_eq!(
+            output(&s, 1),
+            "typeset .term.id=foot\ntypeset .term.fg='#000000'\ntypeset .term.bg='#ffffdd'\ntypeset .term.version=1.20.2\ntypeset .term.mode=light\ntypeset -a .term.extensions=( -bracketed-paste -integration modkeys-kitty truecolor )\n"
+        );
+    }
 }

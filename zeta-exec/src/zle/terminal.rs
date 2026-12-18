@@ -10,6 +10,11 @@ pub enum Input {
 }
 
 pub trait Terminal {
+    /// Hosts without a VT response channel can opt out.
+    fn supports_queries(&self) -> bool {
+        false
+    }
+    fn bracketed_paste(&mut self, _enabled: bool) {}
     /// A transferable writer allows a widget to paint directly, including from
     /// a nested evaluation stack. Thread-affine host terminals use the relay.
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
@@ -40,6 +45,12 @@ mod windows;
 pub use windows::{Console, performance_nanos};
 
 impl Terminal for Console {
+    fn supports_queries(&self) -> bool {
+        true
+    }
+    fn bracketed_paste(&mut self, enabled: bool) {
+        self.disable_paste = !enabled;
+    }
     fn pending_input(&self) -> (usize, fn() -> usize) {
         #[cfg(windows)]
         let buffered = self.buffered_bytes();
@@ -56,11 +67,17 @@ impl Terminal for Console {
     }
     fn enter(&mut self) -> io::Result<()> {
         self.raw()?;
+        if self.disable_paste {
+            return Ok(());
+        }
         self.write(b"\x1b[?2004h")
     }
     fn restore(&mut self) -> io::Result<()> {
         if self.saved.is_none() {
             return Ok(());
+        }
+        if self.disable_paste {
+            return self.cooked();
         }
         let paste = self.write(b"\x1b[?2004l");
         self.cooked().and(paste)
@@ -97,4 +114,228 @@ impl Drop for Console {
         #[cfg(unix)]
         crate::platform::apply_deferred_terminal_modes();
     }
+}
+
+use crate::{Data, Descriptors, Shell};
+
+fn attributes(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1b[?")
+        && bytes.ends_with(b"c")
+        && bytes.len() > 4
+        && bytes[3..bytes.len() - 1]
+            .iter()
+            .all(|b| b.is_ascii_digit() || *b == b';')
+}
+
+pub(super) fn query(
+    term: &mut dyn Terminal,
+    shell: &mut Shell,
+    fds: &Descriptors,
+    decoder: &mut super::Decoder,
+    mut extensions: Vec<Vec<u8>>,
+) -> io::Result<()> {
+    if extensions.iter().any(|s| s == b"-query") {
+        return Ok(());
+    }
+    let mut request = String::new();
+    for (feature, code) in [
+        ("bg", "\x1b]11;?\x1b\\"),
+        ("fg", "\x1b]10;?\x1b\\"),
+        ("cursorcolor", "\x1b]12;?\x1b\\"),
+        ("modkeys-kitty", "\x1b[?u"),
+        ("truecolor", "\x1bP+q524742\x1b\\"),
+        ("id", "\x1b[>0q"),
+    ] {
+        let enabled = extensions
+            .iter()
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .find_map(|s| {
+                if s.strip_prefix("query-") == Some(feature) {
+                    Some(true)
+                } else if s.strip_prefix("-query-") == Some(feature)
+                    || s.trim_start_matches('-') == feature
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(feature != "modkeys-kitty");
+        if enabled {
+            request.push_str(code);
+        }
+    }
+    if request.is_empty() {
+        return Ok(());
+    }
+    // Primary device attributes delimit the replies. Erase stray query text.
+    request.push_str("\x1b[c  \r");
+    term.write(request.as_bytes())?;
+    let wait = shell
+        .setting(".term.querywait", "50")
+        .parse::<u64>()
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let deadline = std::time::Instant::now() + Duration::from_millis(wait * 10);
+    let mut replies = Replies::default();
+    for _ in 0..8192 {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        match term.read(Some(left))? {
+            Input::Timeout | Input::Eof => break,
+            Input::Resize => continue,
+            Input::Byte(b) => {
+                if replies.feed(b, shell, fds, &mut extensions) {
+                    break;
+                }
+            }
+        }
+    }
+    decoder.push(&replies.keys);
+    Ok(())
+}
+
+#[derive(Default)]
+struct Replies {
+    // Keep unfinished sequences with typeahead until positively identified.
+    keys: Vec<u8>,
+    start: usize,
+}
+
+impl Replies {
+    /// Return true only for DA1. An ESC inside OSC or DCS may start ST,
+    /// so wait for its second byte even across terminal reads.
+    fn feed(
+        &mut self,
+        b: u8,
+        shell: &mut Shell,
+        fds: &Descriptors,
+        extensions: &mut Vec<Vec<u8>>,
+    ) -> bool {
+        const ESC: u8 = 27;
+        // A new introducer cancels an unterminated string. Keep its prefix
+        // as input and start parsing again at the embedded ESC.
+        let pending = &self.keys[self.start..];
+        if matches!(pending, [ESC, b']' | b'P', .., ESC]) && !matches!(b, b'\\' | ESC) {
+            self.start = self.keys.len() - 1;
+        }
+        self.keys.push(b);
+        let seq = &self.keys[self.start..];
+        let complete = match seq {
+            [ESC] | [ESC, b'[' | b']' | b'P'] | [ESC, b'[', b'?'] => false,
+            [ESC, b'[', b'?', ..] => !b.is_ascii_digit() && b != b';',
+            [ESC, b']' | b'P', ..] => b == 7 || seq[seq.len() - 2] == ESC,
+            _ => true,
+        };
+        if !complete && seq.len() < 514 {
+            return false;
+        }
+        if attributes(seq) {
+            self.keys.truncate(self.start);
+            return true;
+        }
+        if seq.starts_with(&[ESC])
+            && let Some(n) = reply(&seq[1..], shell, fds, extensions)
+        {
+            self.keys.drain(self.start..self.start + 1 + n);
+        }
+        // A malformed or short terminator may already include the next ESC.
+        self.start = self.keys.len() - usize::from(self.keys.last() == Some(&ESC));
+        false
+    }
+}
+
+fn reply(
+    bytes: &[u8],
+    shell: &mut Shell,
+    fds: &Descriptors,
+    extensions: &mut Vec<Vec<u8>>,
+) -> Option<usize> {
+    let mut set = |name, value: &str| {
+        let _ = shell.assign(name, Data::Scalar(value.as_bytes().to_vec()), false, fds);
+    };
+    let (feature, used) = if let Some(flags) = bytes.strip_prefix(b"[?") {
+        let n = flags.iter().take_while(|b| b.is_ascii_digit()).count();
+        if n == 0 || flags.get(n) != Some(&b'u') {
+            return None;
+        }
+        ("modkeys-kitty", n + 3)
+    } else {
+        let end = bytes.iter().take(512).position(|b| matches!(b, 7 | 27))?;
+        let body = std::str::from_utf8(&bytes[..end]).ok()?;
+        let st = bytes[end..].starts_with(b"\x1b\\");
+        let used = end + 1 + usize::from(st);
+        if let Some(color) = body.strip_prefix(']') {
+            // Some terminals omit the backslash of ST for OSC colors.
+            let (code, rgb) = color.split_once(";rgb:")?;
+            let name = match code {
+                "10" => ".term.fg",
+                "11" => ".term.bg",
+                "12" => ".term.cursor",
+                _ => return None,
+            };
+            let mut parts = rgb.split('/');
+            let mut component = || {
+                let s = parts.next()?;
+                if !(1..=4).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                u8::from_str_radix(&s[..s.len().min(2)], 16).ok()
+            };
+            let (r, g, b) = (component()?, component()?, component()?);
+            if parts.next().is_some() {
+                return None;
+            }
+            set(name, &format!("#{r:02x}{g:02x}{b:02x}"));
+            if code == "11" {
+                let brightness = 2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b);
+                set(
+                    ".term.mode",
+                    if brightness <= 1270000 {
+                        "dark"
+                    } else {
+                        "light"
+                    },
+                );
+            }
+            return Some(used);
+        }
+        if !st {
+            return None;
+        }
+        if let Some(version) = body.strip_prefix("P>|") {
+            if version.is_empty() || !version.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+                return None;
+            }
+            if let Some((id, v)) = version.split_once(['(', ' ']) {
+                set(".term.id", id);
+                set(".term.version", v.trim_end_matches(')'));
+            } else {
+                set(".term.id", version);
+            }
+            return Some(used);
+        }
+        if matches!(body, "P0+r" | "P0+r524742") {
+            return Some(used);
+        }
+        let rgb = body.strip_prefix("P1+r524742=")?;
+        if rgb.is_empty() || !rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        ("truecolor", used)
+    };
+    if !extensions
+        .iter()
+        .any(|s| s.strip_prefix(b"-").unwrap_or(s) == feature.as_bytes())
+    {
+        extensions.push(feature.as_bytes().to_vec());
+        let _ = shell.assign(
+            ".term.extensions",
+            Data::Array(extensions.clone()),
+            false,
+            fds,
+        );
+    }
+    Some(used)
 }
