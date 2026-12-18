@@ -2303,48 +2303,24 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-    pub(super) fn alias_input<'s>(&self, source: &'s [u8]) -> Result<std::borrow::Cow<'s, [u8]>> {
-        if self.no_alias || !self.options.contains("aliases") || self.global_aliases.is_empty() {
-            return Ok(source.into());
-        }
-        self.expand_global_aliases(source, &mut vec![])
+    pub(super) fn has_aliases(&self) -> bool {
+        !self.no_alias
+            && self.options.contains("aliases")
+            && !(self.aliases.is_empty()
+                && self.global_aliases.is_empty()
+                && self.suffix_aliases.is_empty())
     }
-    fn expand_global_aliases<'s>(
-        &self,
-        source: &'s [u8],
-        active: &mut Vec<Vec<u8>>,
-    ) -> Result<std::borrow::Cow<'s, [u8]>> {
-        let decoded = zeta_parse::decode_source(source);
-        let mut output = Vec::new();
-        let mut last = 0;
-        for token in zeta_parse::history_tokens(&decoded, true).words {
-            let key = &source[token.clone()];
-            if let Some(value) = self.global_aliases.get(key)
-                && !active.iter().any(|k| k == key)
-            {
-                if active.len() >= 64 || output.len() > 16 * 1024 * 1024 {
-                    return Err(Fault::error("alias expansion too large"));
-                }
-                output.extend_from_slice(&source[last..token.start]);
-                active.push(key.to_vec());
-                output.extend_from_slice(&self.expand_global_aliases(value, active)?);
-                active.pop();
-                last = token.end;
+
+    pub(super) fn alias_input<'s>(&self, source: &'s [u8]) -> Result<std::borrow::Cow<'s, [u8]>> {
+        if self.has_aliases() {
+            let decoded = zeta_parse::decode_source(source);
+            if let Some(text) = crate::alias_scan::expand(self, &decoded, decoded.encoding())? {
+                return Ok(word::bytes(&text, decoded.encoding()).into());
             }
         }
-        if last == 0 {
-            return Ok(source.into());
-        }
-        output.extend_from_slice(&source[last..]);
-        Ok(output.into())
+        Ok(source.into())
     }
-    pub(super) fn expand_command_aliases(
-        &self,
-        source: &str,
-        encoding: SourceEncoding,
-    ) -> Result<Option<String>> {
-        crate::alias_scan::expand(self, source, encoding)
-    }
+
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         while let Some((flag, tail)) = args.split_first() {
@@ -2355,18 +2331,30 @@ impl Shell<'_> {
             if flag == b"--" {
                 break;
             }
-            if flag[1..].iter().any(|b| !b"Lmga".contains(b)) {
+            if flag[1..].iter().any(|b| !b"Lmgasr".contains(b)) {
                 return Err(Fault::error("invalid alias option"));
             }
             flags.push_str(&String::from_utf8_lossy(&flag[1..]));
         }
+        let suffix = flags.contains('s');
+        let global = flags.contains('g');
+        let regular = flags.contains('r');
+        if [suffix, global, regular].into_iter().filter(|v| *v).count() > 1 {
+            return Err(Fault::error("conflicting alias options"));
+        }
         let mut status = 0;
         let mut names = vec![];
         if args.is_empty() && (cmd == "alias" || flags.contains('a')) {
-            if !flags.contains('g') {
-                names.extend(self.aliases.keys().cloned());
+            if suffix {
+                names.extend(self.suffix_aliases.keys().cloned());
+            } else {
+                if !global {
+                    names.extend(self.aliases.keys().cloned());
+                }
+                if !regular {
+                    names.extend(self.global_aliases.keys().cloned());
+                }
             }
-            names.extend(self.global_aliases.keys().cloned());
             names.sort();
         }
         for a in args {
@@ -2375,9 +2363,13 @@ impl Shell<'_> {
                 && let Some(i) = a.iter().position(|&b| b == b'=')
             {
                 let key = &a[..i];
+                if suffix {
+                    self.suffix_aliases.insert(key.into(), a[i + 1..].into());
+                    continue;
+                }
                 self.disabled.aliases.remove(key);
                 self.disabled.global.remove(key);
-                if flags.contains('g') {
+                if global {
                     self.aliases.remove(key);
                     self.global_aliases.insert(key.into(), a[i + 1..].into());
                 } else {
@@ -2388,40 +2380,40 @@ impl Shell<'_> {
             }
             if flags.contains('m') {
                 let p = self.compile_pattern(a)?;
-                if !flags.contains('g') {
-                    names.extend(self.aliases.keys().filter(|k| p.matches(k)).cloned());
+                if suffix {
+                    names.extend(self.suffix_aliases.keys().filter(|k| p.matches(k)).cloned());
+                } else {
+                    if !global {
+                        names.extend(self.aliases.keys().filter(|k| p.matches(k)).cloned());
+                    }
+                    if !regular {
+                        names.extend(self.global_aliases.keys().filter(|k| p.matches(k)).cloned());
+                    }
                 }
-                names.extend(self.global_aliases.keys().filter(|k| p.matches(k)).cloned());
             } else {
                 names.push(a.clone());
             }
         }
+        let extended = self.options.contains("extendedglob");
+        let rc_quotes = self.options.contains("rcquotes");
         for n in names {
+            let (table, prefix) = if suffix {
+                (&mut self.suffix_aliases, "alias -s ")
+            } else if global || (!regular && self.global_aliases.contains_key(&n)) {
+                (&mut self.global_aliases, "alias -g ")
+            } else {
+                (&mut self.aliases, "alias ")
+            };
             if cmd == "unalias" {
-                status |= i32::from(
-                    self.global_aliases.remove(&n).is_none()
-                        && (flags.contains('g') || self.aliases.remove(&n).is_none()),
-                );
-            } else if let Some(v) = self
-                .global_aliases
-                .get(&n)
-                .or_else(|| self.aliases.get(&n).filter(|_| !flags.contains('g')))
-            {
+                status |= i32::from(table.remove(&n).is_none());
+            } else if let Some(v) = table.get(&n) {
                 let mut out = platform::file(fds, 1)?;
                 if flags.contains('L') {
-                    out.write_all(if self.global_aliases.contains_key(&n) {
-                        b"alias -g "
-                    } else {
-                        b"alias "
-                    })?;
+                    out.write_all(prefix.as_bytes())?;
                 }
                 out.write_all(&expansion::quote_bytes(&n))?;
                 out.write_all(b"=")?;
-                out.write_all(&expansion::display_quoted(
-                    v,
-                    self.options.contains("extendedglob"),
-                    self.options.contains("rcquotes"),
-                ))?;
+                out.write_all(&expansion::display_quoted(v, extended, rc_quotes))?;
                 writeln!(out)?;
             } else {
                 status = 1;

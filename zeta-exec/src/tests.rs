@@ -2159,6 +2159,54 @@ fn alias_token_boundary_quoted_control() {
 }
 
 #[test]
+fn debug_positions_across_source_and_function() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("lib"), "\nf() {\n  true && true\n}\nf\n").unwrap();
+    for (mode, expected) in [
+        (
+            "setopt",
+            "4 source ./lib\n2 zsh:4 ./lib:0 f () {\n\ttrue && true\n}\n5 zsh:4 ./lib:0 f\n1 ./lib:5 ./lib:2 true && true\n",
+        ),
+        (
+            "unsetopt",
+            "2\n2 zsh:4 ./lib:0\n1 ./lib:5 ./lib:2\n5 zsh:4 ./lib:0\n4\n",
+        ),
+    ] {
+        let script = format!(
+            "{mode} debugbeforecmd\ntrap 'print -r -- $LINENO $funcfiletrace[1] $funcsourcetrace[1] $ZSH_DEBUG_CMD' DEBUG\n\nsource ./lib"
+        );
+        let (status, out, err) = eval_at(&script, dir.path());
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, expected, "{mode}");
+    }
+}
+
+#[test]
+fn debug_positions_after_short_circuit_and_group() {
+    expect(
+        "unsetopt debugbeforecmd\ntrap 'print $LINENO $ZSH_DEBUG_CMD' DEBUG\ntrue && true || false\n{\n  true\n}",
+        0,
+        "2\n3\n5\n4\n",
+    );
+}
+
+#[test]
+fn debug_positions_nested_term() {
+    let dir = tempdir().unwrap();
+    let mut state = new_runtime("zsh", dir.path().into(), &[]);
+    // Interactive shells ignore an unhandled self-TERM even if dispatch regresses.
+    state.options.insert("interactive");
+    let (status, out, err) = eval_in(
+        "trap 'print term $LINENO $ZSH_DEBUG_CMD; kill -TERM $$' TERM\ntrap 'kill -TERM $$; print debug $LINENO $ZSH_DEBUG_CMD' DEBUG\ntrue",
+        state,
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "term 3 true\ndebug 3 true\n", "")
+    );
+}
+
+#[test]
 fn debug_handler_reports_the_calling_function_and_relative_line() {
     expect(
         "f() {\nsetopt localtraps; unsetopt debugbeforecmd\nh() { print $functrace[1] }\ntrap h DEBUG\n:\n}; f",
@@ -7817,6 +7865,15 @@ fn typeset_attrs_shadow_and_restore() {
 }
 
 #[test]
+fn alias_kinds_expand_global_words_introduced_by_regular_aliases() {
+    expect(
+        r#"alias -g G='; print second'; alias show='print first G'; eval 'show G end'; eval 'print "G" \G'"#,
+        0,
+        "first\nsecond\nsecond end\nG G\n",
+    );
+}
+
+#[test]
 fn typeset_attrs_remove_type_and_case() {
     expect(
         "float -F2 f=1; float -E3 e=2; typeset +F f; typeset +E e; typeset -l a=Hi; typeset +l a; f=one; e=two; print $f $e $a",
@@ -7834,6 +7891,15 @@ fn typeset_attrs_remove_type_and_case() {
 }
 
 #[test]
+fn alias_kinds_suffix_inserts_handler_only_before_command_words() {
+    expect(
+        r#"note.txt() { print fallback; }; .txt() { print hidden; }; alias -s txt='print -- open'; eval 'note.txt more; print note.txt; "note.txt"; .txt'"#,
+        0,
+        "open note.txt more\nnote.txt\nfallback\nhidden\n",
+    );
+}
+
+#[test]
 fn typeset_attrs_tie_uses_its_own_scope() {
     let (status, out, err) = eval("typeset -T LIST=a,b items ','; typeset -p");
     assert_eq!(status.last, 0, "{err}");
@@ -7845,6 +7911,15 @@ fn typeset_attrs_tie_uses_its_own_scope() {
         "typeset -T LIST=a,b items ','; f() { local items=other; typeset -p LIST; }; f; typeset -p items",
         0,
         "typeset -g -T LIST items=( a b ) ,\ntypeset -aT LIST items=( a b ) ,\n",
+    );
+}
+
+#[test]
+fn alias_kinds_remove_and_list_independent_tables() {
+    expect(
+        r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias -g txt; alias -s txt; alias txt=regular; unalias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
+        0,
+        "alias -s txt=print\ntxt=print\n1\ntxt=regular\n1\n",
     );
 }
 
@@ -7866,4 +7941,31 @@ fn typeset_attrs_readonly_status() {
         assert_eq!(status.last, 1, "{command}");
         assert!(err.contains("read-only variable: n"), "{command}: {err}");
     }
+}
+
+#[test]
+fn alias_kinds_global_self_reference_is_local_to_its_expansion() {
+    expect(
+        "alias -g G='one G'; alias show='print G'; eval 'show G'",
+        0,
+        "one G one G\n",
+    );
+}
+
+#[test]
+fn alias_kinds_worker_restores_suffix_and_global_with_same_name() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    session
+        .shell
+        .evaluate(b"alias -s txt=print; alias -g txt=word", "parent", &fds)
+        .unwrap();
+    let mut preamble = session.shell.worker_source(&mut Vec::new()).unwrap();
+    preamble.extend(b"alias -s txt; unalias -s txt; eval 'print txt'; alias -s txt; print $?");
+    let (status, out, err) = eval_at(std::str::from_utf8(&preamble).unwrap(), dir.path());
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "txt=print\nword\n1\n", "")
+    );
 }

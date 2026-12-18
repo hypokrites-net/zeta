@@ -422,16 +422,6 @@ impl Interactive {
             interactive_comments: sh.options.contains("interactivecomments"),
             ..sh.parser_options()
         };
-        // A reserved word may be a command alias. Resolve it before asking
-        // the editor for a continuation of an apparent compound command.
-        let expanded = match sh.expand_command_aliases(&source, source.encoding()) {
-            Ok(text) => text.map(|s| word::bytes(&s, source.encoding())),
-            Err(err) => {
-                sh.last = sh.report(err, &self.fds, None);
-                return Ok(InputResult::Complete);
-            }
-        };
-        let source = zeta_parse::decode_source(expanded.as_deref().unwrap_or(&input));
         let parsed = zeta_parse::parse_with(&source, options);
         if !eof
             && (line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1

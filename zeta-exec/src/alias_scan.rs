@@ -16,7 +16,7 @@ struct Frame {
     text: String,
     pos: usize,
     /// This frame is alias text, as opposed to an inserted separator.
-    alias: bool,
+    alias: Option<Vec<u8>>,
 }
 
 enum ForHeader {
@@ -63,9 +63,6 @@ pub(super) fn expand(
     source: &str,
     encoding: SourceEncoding,
 ) -> Result<Option<String>> {
-    if shell.no_alias || !shell.options.contains("aliases") || shell.aliases.is_empty() {
-        return Ok(None);
-    }
     let options = shell.parser_options();
     let mut cursor = Cursor {
         command: true,
@@ -83,7 +80,7 @@ pub(super) fn expand(
     let mut frames = vec![Frame {
         text: source.to_string(),
         pos: 0,
-        alias: false,
+        alias: None,
     }];
     let mut output = String::new();
     let mut chain = HashSet::new();
@@ -103,7 +100,7 @@ pub(super) fn expand(
             Ok(seen) => seen,
             // The parser normally locates the end of $(...). When aliases
             // supply grammar tokens the body may not parse until expanded.
-            Err(_) if frames.len() == 1 && !frames[0].alias => {
+            Err(_) if frames.len() == 1 && frames[0].alias.is_none() => {
                 let tail = &frames[0].text[frames[0].pos..];
                 if let Some((start, end, body)) = expand_substitution(shell, tail, encoding)? {
                     output.push_str(&tail[..start]);
@@ -127,39 +124,58 @@ pub(super) fn expand(
         }
         let alias_more = consume(&mut frames, seen.start);
         let key = word::bytes(&seen.raw, encoding);
-        if cursor.can_expand(seen.kind, alias_more) && shell.alias_eligible(&seen.raw, &key) {
-            if chain.contains(&key) || shell.active_aliases.contains(&key) {
-                // Fall through and emit the word.
-            } else {
-                let value = shell
-                    .aliases
-                    .get(&key)
-                    .cloned()
-                    .ok_or_else(|| Fault::error("alias expansion too large"))?;
-                if frames.len() >= MAX_FRAMES || chain.len() >= MAX_FRAMES {
-                    return Err(Fault::error("alias expansion too large"));
+        let replacement = shell
+            .global_aliases
+            .get(&key)
+            .map(|v| (v, false))
+            .or_else(|| {
+                if !cursor.can_expand(seen.kind, alias_more) || !shell.alias_eligible(&seen.raw) {
+                    return None;
                 }
-                output.push_str(&seen.gap);
-                consume(&mut frames, seen.raw.len());
-                if !seen.next_blank {
-                    frames.push(Frame {
-                        text: " ".to_string(),
-                        pos: 0,
-                        alias: false,
-                    });
+                if let Some(v) = shell.aliases.get(&key) {
+                    return Some((v, false));
                 }
-                let text = zeta_parse::decode_source(&value).to_string();
-                if !text.is_empty() {
-                    frames.push(Frame {
-                        text,
-                        pos: 0,
-                        alias: true,
-                    });
+                if !cursor.command || seen.raw.contains(['\\', '\'', '"', '`']) {
+                    return None;
                 }
-                chain.insert(key);
-                changed = true;
-                continue;
+                let dot = key.iter().rposition(|&b| b == b'.')?;
+                if dot == 0 {
+                    return None;
+                }
+                shell.suffix_aliases.get(&key[dot + 1..]).map(|v| (v, true))
+            });
+        if let Some((value, suffix)) = replacement
+            && !chain.contains(&key)
+            && !shell.active_aliases.contains(&key)
+            && !frames.iter().any(|f| f.alias.as_ref() == Some(&key))
+        {
+            if frames.len() >= MAX_FRAMES || chain.len() >= MAX_FRAMES {
+                return Err(Fault::error("alias expansion too large"));
             }
+            output.push_str(&seen.gap);
+            consume(&mut frames, seen.raw.len());
+            if !seen.next_blank {
+                frames.push(Frame {
+                    text: " ".to_string(),
+                    pos: 0,
+                    alias: None,
+                });
+            }
+            let mut text = zeta_parse::decode_source(value).to_string();
+            if suffix {
+                text.push(' ');
+                text.push_str(&seen.raw);
+            }
+            if !text.is_empty() {
+                frames.push(Frame {
+                    text,
+                    pos: 0,
+                    alias: Some(key.clone()),
+                });
+            }
+            chain.insert(key);
+            changed = true;
+            continue;
         }
         output.push_str(&seen.gap);
         output.push_str(&seen.raw);
@@ -210,7 +226,7 @@ fn expand_substitution(
 }
 
 impl Shell<'_> {
-    fn alias_eligible(&self, raw: &str, key: &[u8]) -> bool {
+    fn alias_eligible(&self, raw: &str) -> bool {
         if self.options.contains("posixaliases")
             && (zeta_lex::reserved_word(raw) || raw.contains(['\\', '\'', '"', '`', '$']))
         {
@@ -219,7 +235,7 @@ impl Shell<'_> {
         if self.parser_options().assignment(raw).is_some() {
             return false;
         }
-        self.aliases.contains_key(key)
+        true
     }
 }
 
@@ -292,7 +308,7 @@ fn consume(frames: &mut Vec<Frame>, mut n: usize) -> bool {
         }
         n -= avail;
         let done = frames.pop().unwrap();
-        if done.alias && done.text.ends_with(' ') {
+        if done.alias.is_some() && done.text.ends_with(' ') {
             alias_more = true;
         }
     }

@@ -245,9 +245,12 @@ impl Entry {
         flags.push(u8::from(aliases));
         field(&mut hash, &flags);
         if aliases {
-            for (name, value) in shell.global_aliases.iter() {
-                field(&mut hash, name);
-                field(&mut hash, value);
+            for table in [&shell.aliases, &shell.global_aliases, &shell.suffix_aliases] {
+                field(&mut hash, &(table.len() as u64).to_le_bytes());
+                for (name, value) in table.iter() {
+                    field(&mut hash, name);
+                    field(&mut hash, value);
+                }
             }
         }
         field(&mut hash, raw);
