@@ -364,7 +364,10 @@ impl Shell<'_> {
             let (s, dest) = s.split_once('=').map_or((s, array), |(s, p)| (s, Some(p)));
             let (key, suffix) = s.split_at(s.find(['+', ':']).unwrap_or(s.len()));
             if !key.is_empty() && key != "-" && dest.is_none() && assoc.is_none() {
-                return Err(Fault::error(format!("no default array defined: {key}")));
+                return Err(Fault {
+                    builtin: Some("zparseopts"),
+                    ..Fault::error(format!("no default array defined: {key}"))
+                });
             }
             if let Some(p) = dest {
                 arrays.insert(p, vec![]);
@@ -373,7 +376,10 @@ impl Shell<'_> {
             listed.push((key, suffix, dest));
         }
         if table.is_empty() {
-            return Err(Fault::error("missing option descriptions"));
+            return Err(Fault {
+                builtin: Some("zparseopts"),
+                ..Fault::error("missing option descriptions")
+            });
         }
         let argv = if let Some(p) = source {
             match self.get(p) {
@@ -575,5 +581,47 @@ impl Shell<'_> {
             }
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::eval_at;
+
+    #[test]
+    fn style_listing_quotes_nul_in_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            r"zstyle $'a\0b' $'c\0d' $'e\0f' tail; zstyle -L",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "zstyle $'a\\C-@b' $'c\\C-@d' $'e\\C-@f' tail\n");
+    }
+
+    #[test]
+    fn empty_specs_accept_terminators_and_preserve_bad_options() {
+        let dir = tempfile::tempdir().unwrap();
+        for spec in ["''", "- ''", "- -"] {
+            let call = format!("() {{ zparseopts -DF {spec}; print -r -- $? $@ }}");
+            let (status, out, err) = eval_at(&format!("{call} - tail; {call} -x"), dir.path());
+            assert_eq!(status.last, 0);
+            assert_eq!(out, "0 tail\n1 -x\n");
+            assert_eq!(err, "(anon): bad option: -x\n");
+        }
+    }
+
+    #[test]
+    fn missing_specs_and_destinations_are_builtin_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, _, err) = eval_at(
+            "() { zparseopts -F -- } -x; () { zparseopts -F a } -x",
+            dir.path(),
+        );
+        assert_eq!(status.last, 1);
+        assert_eq!(
+            err,
+            "(anon):zparseopts: missing option descriptions\n(anon):zparseopts: no default array defined: a\n"
+        );
     }
 }

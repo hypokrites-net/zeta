@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Handles UTC aliases and POSIX `NAME[+-]hh[:mm[:ss]]` without a DST part; anything
 /// else returns None and the host's local time applies.
 pub(crate) fn fixed_zone(tz: &[u8]) -> Option<(i64, String)> {
+    if tz.is_empty() {
+        return Some((0, "UTC".into()));
+    }
     let tz = std::str::from_utf8(tz).ok()?;
     let tz = tz.strip_prefix(':').unwrap_or(tz);
     if matches!(
@@ -786,6 +789,55 @@ impl Shell<'_> {
         .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
         .collect()
     }
+    pub(crate) fn rand48(&mut self, name: &str) -> Result<Number> {
+        if !self.modules.resolve('f', "rand48") {
+            return Err(Fault::error("unknown function: rand48"));
+        }
+        // zsh stores the three erand48 words low first, each as four hex digits.
+        let seed = if name.is_empty() {
+            self.modules.rand48_seed
+        } else {
+            if !params::identifier(name) {
+                return Err(Fault::error(format!("not an identifier: {name}")));
+            }
+            self.get(name).and_then(|value| {
+                let bytes = value.scalar();
+                let digits = bytes.get(..12)?;
+                if !digits.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                digits
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .rev()
+                    .try_fold(0u64, |acc, word| {
+                        let part = u64::from_str_radix(std::str::from_utf8(word).ok()?, 16).ok()?;
+                        Some((acc << 16) | part)
+                    })
+            })
+        };
+        let seed = seed.unwrap_or_else(|| {
+            (0..3).fold(0, |acc, i| {
+                acc | (u64::from(self.next_random()) << (16 * i))
+            })
+        });
+        const MODULUS: u64 = 1 << 48;
+        let next = seed.wrapping_mul(0x5deece66d).wrapping_add(11) & (MODULUS - 1);
+        if name.is_empty() {
+            self.modules.rand48_seed = Some(next);
+        } else {
+            let value = format!(
+                "{:04x}{:04x}{:04x}",
+                next as u16,
+                (next >> 16) as u16,
+                next >> 32
+            );
+            self.assign(name, scalar(value), false, &self.math_fds.clone())?;
+        }
+        Ok(Number::Float(next as f64 / MODULUS as f64))
+    }
+
     pub(crate) fn math_function(
         &mut self,
         name: &str,
@@ -835,6 +887,7 @@ impl Shell<'_> {
             "exp" => a.exp(),
             "expm1" => a.exp_m1(),
             "floor" => a.floor(),
+            "gamma" | "lgamma" => platform::gamma(a, name == "lgamma"),
             "log" => a.ln(),
             "log1p" => a.ln_1p(),
             "log2" => a.log2(),
@@ -1900,5 +1953,56 @@ impl Shell<'_> {
             }
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_tz_selects_utc() {
+        assert_eq!(fixed_zone(b""), Some((0, "UTC".into())));
+    }
+
+    #[test]
+    fn gamma_and_log_gamma_handle_negative_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let shell = &mut session.shell;
+        assert!(shell.modules.load("zsh/mathfunc", true));
+        let magnitude = 2.0 * std::f64::consts::PI.sqrt();
+        assert!((shell.math("gamma(-0.5)").unwrap().float() + magnitude).abs() < 1e-14);
+        assert!((shell.math("lgamma(-0.5)").unwrap().float() - magnitude.ln()).abs() < 1e-14);
+    }
+
+    #[test]
+    fn default_rand48_seeds_once_and_advances() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let shell = &mut session.shell;
+        assert!(shell.modules.load("zsh/mathfunc", true));
+        shell.random = 42;
+        let first = shell.math("rand48()").unwrap().float();
+        let state = shell.random;
+        assert_ne!(state, 42);
+        assert!((0.0..1.0).contains(&first));
+        assert_ne!(first, shell.math("rand48()").unwrap().float());
+        assert_eq!(state, shell.random);
+    }
+
+    #[test]
+    fn named_rand48_uses_low_word_first_and_writes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let shell = &mut session.shell;
+        assert!(shell.modules.load("zsh/mathfunc", true));
+        shell.evaluate(b"seed=000100000000", "test", &fds).unwrap();
+        let next = shell.math("rand48(seed)").unwrap().float();
+        assert_eq!(next, 0x5deece678_u64 as f64 / (1u64 << 48) as f64);
+        assert_eq!(shell.get("seed").unwrap().scalar(), b"e678deec0005");
     }
 }
