@@ -690,6 +690,11 @@ impl Shell<'_> {
         result
     }
 
+    pub(crate) fn next_random(&mut self) -> u32 {
+        self.random = self.random.wrapping_mul(1103515245).wrapping_add(12345);
+        (self.random >> 16) & 32767
+    }
+
     pub(crate) fn get(&mut self, name: &str) -> Option<Data> {
         if self
             .variables
@@ -815,10 +820,7 @@ impl Shell<'_> {
                     _ => self.elapsed_seconds().to_string(),
                 }
             }
-            "RANDOM" => {
-                self.random = self.random.wrapping_mul(1103515245).wrapping_add(12345);
-                ((self.random >> 16) & 32767).to_string()
-            }
+            "RANDOM" => self.next_random().to_string(),
             "PWD" | "OLDPWD" if name == "PWD" || self.old_cwd.is_some() => {
                 let dir = if name == "PWD" {
                     &self.cwd

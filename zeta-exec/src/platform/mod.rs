@@ -27,6 +27,30 @@ mod windows;
 #[cfg(windows)]
 use windows as os;
 mod logins;
+// Rust's float_gamma API is still unstable. Use the C math runtime and
+// avoid lgamma's shared signgam on Unix.
+#[allow(unsafe_code)]
+pub(crate) fn gamma(x: f64, logarithmic: bool) -> f64 {
+    #[cfg_attr(unix, link(name = "m"))]
+    unsafe extern "C" {
+        fn tgamma(x: f64) -> f64;
+        #[cfg(windows)]
+        fn lgamma(x: f64) -> f64;
+        #[cfg(unix)]
+        fn lgamma_r(x: f64, sign: *mut libc::c_int) -> f64;
+    }
+    // SAFETY: all floating-point inputs are accepted and the sign output
+    // points to writable storage for the duration of the call.
+    unsafe {
+        if !logarithmic {
+            return tgamma(x);
+        }
+        #[cfg(windows)]
+        return lgamma(x);
+        #[cfg(unix)]
+        return lgamma_r(x, &mut 0);
+    }
+}
 #[allow(unsafe_code)]
 pub(crate) mod pcre;
 #[allow(unsafe_code)]

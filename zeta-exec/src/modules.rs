@@ -47,7 +47,7 @@ const CATALOG: &[(&str, &str)] = &[
     ),
     (
         "zsh/mathfunc",
-        "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:exp f:expm1 f:fabs f:float f:floor f:fmod f:hypot f:int f:isinf f:isnan f:ldexp f:log f:log10 f:log1p f:log2 f:rint f:sin f:sinh f:sqrt f:tan f:tanh",
+        "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:exp f:expm1 f:fabs f:float f:floor f:fmod f:gamma f:hypot f:int f:isinf f:isnan f:ldexp f:lgamma f:log f:log10 f:log1p f:log2 f:rand48 f:rint f:sin f:sinh f:sqrt f:tan f:tanh",
     ),
     (
         "zsh/system",
@@ -127,6 +127,7 @@ fn registered_before_load(module: &str) -> bool {
 pub(super) struct Modules {
     curses: Arc<curses::Screen>,
     last_errno: i32,
+    rand48_seed: Option<u64>,
     pub(super) procsubst_pid: u32,
     // Descriptor -> (owner process, shared mode).
     pub(super) locks: Arc<BTreeMap<i32, (u32, bool)>>,
@@ -159,6 +160,7 @@ impl Default for Modules {
             shadowed_autoloads: Arc::default(),
             curses: Arc::default(),
             last_errno: 0,
+            rand48_seed: None,
             procsubst_pid: 0,
             locks: Arc::default(),
             sockets: Arc::default(),
