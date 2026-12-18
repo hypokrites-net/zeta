@@ -903,6 +903,28 @@ impl Shell<'_> {
         self.binding_parameter(peer, self.tied_slot(name, peer))
     }
 
+    pub(super) fn unset_tied_peer(&mut self, name: &str, p: &Parameter) {
+        let Some((peer, _)) = &p.tied_to else {
+            return;
+        };
+        let slot = self.tied_slot(name, peer);
+        if self
+            .binding_parameter(peer, slot)
+            .and_then(|other| other.tied_to.as_ref())
+            .is_some_and(|(target, _)| target == name)
+        {
+            if let Some(i) = slot {
+                // Drop the saved binding without exposing it over a newer local.
+                let saved = self.scopes[i].get_mut(peer).unwrap();
+                saved.parameter = None;
+                saved.environment = None;
+            } else {
+                self.variables.remove(peer);
+                self.environment.remove(peer);
+            }
+        }
+    }
+
     pub fn store_param(
         &mut self,
         name: &str,
