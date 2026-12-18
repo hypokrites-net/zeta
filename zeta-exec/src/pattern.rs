@@ -101,8 +101,10 @@ pub(crate) struct Pattern {
     captures: usize,
     pub(super) flags: Flags,
 }
-pub(super) const OPERATORS: [&str; 14] = [
-    "?", "*", "[", "<", "|", "(", "~", "^", "#", "?(", "*(", "+(", "!(", "@(",
+// enable/disable -p walks zsh's pattern table in slot order (Src/pattern.c,
+// pat_enables). Keep the single-character slots ahead of the ksh groups.
+pub(super) const OPERATORS: [&str; 15] = [
+    "|", "~", "(", "?", "*", "[", "<", "^", "#", "?(", "*(", "+(", "!(", r"\!(", "@(",
 ];
 pub(super) fn disabled(mask: u16, c: char) -> bool {
     mask != 0
@@ -195,6 +197,13 @@ impl Parser<'_> {
                         .iter()
                         .enumerate()
                         .any(|(i, s)| s.starts_with(c) && self.disabled & (1 << (9 + i)) != 0));
+            // zsh gives a quoted bang its own disable slot. Check that
+            // slot before consuming the escape and parsing the same group.
+            let c = if ksh && c == '\\' && self.chars[self.at..].starts_with(&['!', '(']) {
+                self.take()?
+            } else {
+                c
+            };
             let mut node = match c {
                 c if disabled(self.disabled, c) => Node::Atom(Atom::Literal(c), *flags),
                 '@' if ksh && self.extended && self.chars[self.at..].starts_with(&['(', '#']) => {

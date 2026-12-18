@@ -138,8 +138,7 @@ pub(crate) fn format_time(
             'l' => format!("{:2}", (hour + 11) % 12 + 1),
             'I' => format!("{:02}", (hour + 11) % 12 + 1),
             '.' | '1'..='9'
-                if cfg!(target_os = "linux")
-                    && (c == '.' || chars.clone().find(|c| !c.is_ascii_digit()) == Some('.')) =>
+                if c == '.' || chars.clone().find(|c| !c.is_ascii_digit()) == Some('.') =>
             {
                 let mut width = c.to_digit(10).unwrap_or(3);
                 if c != '.' {
@@ -152,14 +151,10 @@ pub(crate) fn format_time(
                 let rounded = ((ns + unit / 2) / unit).min(10u64.pow(width) - 1);
                 format!("{rounded:0w$}", w = width as usize)
             }
-            '.' => format!("{:03}", ns / 1_000_000),
             'f' => day.to_string(),
             'K' => hour.to_string(),
             'L' => ((hour + 11) % 12 + 1).to_string(),
             'N' => format!("{ns:09}"),
-            '1'..='9' if chars.next_if_eq(&'.').is_some() => {
-                format!("{ns:09}")[..c.to_digit(10).unwrap() as usize].into()
-            }
             _ => platform::calendar_field(&t, c).unwrap_or_else(|| format!("%{c}")),
         };
         if strip && matches!(c, 'd' | 'e' | 'm' | 'H' | 'k' | 'l' | 'M' | 'S' | 'y') {
@@ -310,8 +305,7 @@ impl Shell<'_> {
         if p.is_some_and(|p| p.unset) {
             return String::new();
         }
-        let clock = cfg!(target_os = "linux")
-            && p.is_none()
+        let clock = p.is_none()
             && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
             && self.modules.available('p', name);
         let hidden_special =
@@ -355,7 +349,7 @@ impl Shell<'_> {
             kind.push_str("-hideval");
         }
         if hidden_special
-            || cfg!(target_os = "linux") && p.is_some_and(|p| p.database.is_some())
+            || p.is_some_and(|p| p.database.is_some())
             || SPECIAL_PARAMETERS.contains(&name) && !p.is_some_and(|p| p.hide_special)
         {
             kind.push_str("-special");
@@ -803,12 +797,7 @@ impl Shell<'_> {
         }
         let x = args.first().copied().unwrap_or(Number::Int(0));
         let a = x.float();
-        let call = if cfg!(target_os = "linux") {
-            expression
-        } else {
-            name
-        };
-        let wrong = || Fault::error(format!("wrong number of arguments: {call}"));
+        let wrong = || Fault::error(format!("wrong number of arguments: {expression}"));
         if args.len() == 2 {
             let b = args[1].float();
             return Ok(Number::Float(match name {

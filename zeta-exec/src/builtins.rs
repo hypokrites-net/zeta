@@ -684,7 +684,7 @@ impl Shell<'_> {
                 self.positional.clear();
             }
             let storage = params::path_scalar(name).unwrap_or(name);
-            if cfg!(target_os = "linux") && name == "NULLCMD"
+            if name == "NULLCMD"
                 || (name == "options" || p.hide_special)
                     && self.scopes.iter().any(|scope| scope.contains_key(name))
             {
@@ -892,10 +892,7 @@ impl Shell<'_> {
                                             && self.modules.available('b', "private"))
                                 });
                         }
-                        if declaring
-                            && cfg!(target_os = "linux")
-                            && !self.options.contains("kshtypeset")
-                        {
+                        if declaring && !self.options.contains("kshtypeset") {
                             split_declarations = fields
                                 .first()
                                 .and_then(|f| std::str::from_utf8(&f.bytes).ok())
@@ -1249,12 +1246,7 @@ impl Shell<'_> {
                 Operand::Assign(a) => keys.push((a.name, Some((a.data, a.append)))),
             }
         }
-        if cfg!(target_os = "linux")
-            && flags.contains('f')
-            && flags.contains('u')
-            && !keys.is_empty()
-            && !flags.contains('m')
-        {
+        if flags.contains('f') && flags.contains('u') && !keys.is_empty() && !flags.contains('m') {
             let mut args = vec![format!("-{}", flags.replace('f', "")).into_bytes()];
             args.extend(keys.into_iter().map(|(name, _)| name.into_bytes()));
             return self.function_builtin("autoload", &args, fds);
@@ -1358,7 +1350,7 @@ impl Shell<'_> {
                     .filter(|n| pattern.matches(n.as_bytes()))
                 {
                     let p = self.current(name);
-                    if cfg!(target_os = "linux") && p.unset {
+                    if p.unset {
                         continue;
                     }
                     if remove == "m" {
@@ -1609,9 +1601,7 @@ impl Shell<'_> {
                     p.tied_to = Some((array.clone(), *sep));
                 }
             }
-            p.hide_special = (p.hide_special
-                || flags.contains('h')
-                || cfg!(target_os = "linux") && kind == "private")
+            p.hide_special = (p.hide_special || flags.contains('h') || kind == "private")
                 && !remove.contains('h');
             p.hide_value = (p.hide_value || flags.contains('H')) && !remove.contains('H');
             p.tagged = (p.tagged || flags.contains('t')) && !remove.contains('t');
@@ -3744,13 +3734,20 @@ impl Shell<'_> {
                         })
                         .map(|s| s.as_bytes()),
                 ),
-                b'p' => list.extend(
-                    pattern::OPERATORS
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| (d.patterns & (1 << i) == 0) == enable)
-                        .map(|(_, s)| s.as_bytes()),
-                ),
+                b'p' => {
+                    let mut out = platform::file(fds, 1)?;
+                    let mut separator = "";
+                    for (i, op) in pattern::OPERATORS.iter().enumerate() {
+                        if (d.patterns & (1 << i) == 0) == enable {
+                            write!(out, "{separator}'{op}'")?;
+                            separator = " ";
+                        }
+                    }
+                    if !separator.is_empty() {
+                        writeln!(out)?;
+                    }
+                    return Ok(0);
+                }
                 _ => list.extend(
                     BUILTINS
                         .iter()
@@ -3762,21 +3759,6 @@ impl Shell<'_> {
                 ),
             }
             let mut out = platform::file(fds, 1)?;
-            if cfg!(target_os = "linux") && kind == b'p' {
-                // Group the single-character patterns before the ksh operators.
-                let mut names: Vec<_> = list.into_iter().collect();
-                names.sort_by_key(|n| n.len());
-                for (i, n) in names.iter().enumerate() {
-                    if i > 0 {
-                        out.write_all(b" ")?;
-                    }
-                    write!(out, "'{}'", String::from_utf8_lossy(n))?;
-                }
-                if !names.is_empty() {
-                    writeln!(out)?;
-                }
-                return Ok(0);
-            }
             for n in list {
                 out.write_all(n)?;
                 writeln!(out)?;

@@ -2236,7 +2236,7 @@ impl Parameter {
             // A NUL between printable bytes is a $'...' \C-@ escape. Any other
             // control, including a value that is only NUL, stays in the caret
             // form so a later listing can show '^@' and '\t'.
-            if cfg!(target_os = "linux") && !display && v.contains(&0) {
+            if !display && v.contains(&0) {
                 return expansion::dollar_quote(v, true);
             }
             if display

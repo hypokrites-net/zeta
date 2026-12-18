@@ -6019,21 +6019,9 @@ fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
         }
         check"#,
         0,
-        &format!(
-            "callee:visible:0:0:0:0:0\n\
+        "callee:visible:0:0:0:0:0\n\
              vals:16#2A|1.50|two|a b|2|HELLO|world|[abcd]|[  ab]|[0007]|x y z|fixed|p/q\n\
-             {}\nup=hello\n{}\nnoexp:updated:scalar-local\n",
-            if cfg!(target_os = "linux") {
-                "list:typeset -rh ro=fixed"
-            } else {
-                "list:typeset -r ro=fixed"
-            },
-            if cfg!(target_os = "linux") {
-                "local hide readonly ro"
-            } else {
-                "local readonly ro"
-            },
-        ),
+             list:typeset -rh ro=fixed\nup=hello\nlocal hide readonly ro\nnoexp:updated:scalar-local\n",
     );
 
     for bad in [
@@ -7686,9 +7674,8 @@ fn glob_subst_keeps_native_fpath_separators_for_the_compinit_file_count() {
     );
     assert_eq!((status.last, out.as_str(), err.as_str()), (0, "2\n", ""));
 }
-#[cfg(target_os = "linux")]
-#[path = "linux_tests.rs"]
-mod linux_tests;
+#[path = "shell_semantics.rs"]
+mod shell_semantics;
 
 #[test]
 fn math_function_argument_counts_follow_the_declaration() {

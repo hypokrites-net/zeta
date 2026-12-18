@@ -1656,6 +1656,87 @@ fn compctl_file_glob_command_and_live_expansion() {
 }
 
 #[test]
+fn y01_explicit_hash_after_separators_with_executables_only() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "path=(); setopt HASH_EXECUTABLES_ONLY; hash ztst.zsh=missing.zsh",
+    );
+    for sep in [";", "&&", "||", "|", "\n"] {
+        for space in ["", " "] {
+            let before = format!("print arg{sep}{space}");
+            let mut t = Scripted::default();
+            s.shell
+                .buffer_stack
+                .push((format!("{before}zt").into_bytes(), 0));
+            t.keys(b"\t");
+            assert_eq!(play(&mut s, &mut t, false).0, format!("{before}ztst.zsh "));
+        }
+    }
+}
+
+#[test]
+fn y01_quoted_commands_and_separators() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "path=(); setopt HASH_EXECUTABLES_ONLY; hash 'zt tool=missing'",
+    );
+    for quote in ['\'', '"'] {
+        let mut t = Scripted::default();
+        t.keys(format!("true;{quote}zt{quote}\t").as_bytes());
+        assert_eq!(
+            play(&mut s, &mut t, false).0,
+            format!("true;{quote}zt tool{quote} ")
+        );
+    }
+    for before in [
+        "print '; && || |\n' ",
+        "print \"; && || |\n\" ",
+        "print x\\; ",
+    ] {
+        let mut t = Scripted::default();
+        s.shell
+            .buffer_stack
+            .push((format!("{before}zt").into_bytes(), 0));
+        t.keys(b"\t");
+        assert_eq!(play(&mut s, &mut t, false).0, format!("{before}zt"));
+    }
+}
+
+#[test]
+fn y01_path_executables_only() {
+    let mut s = session();
+    let dir = tempdir().unwrap();
+    s.shell.cwd = dir.path().into();
+    fs::write(dir.path().join("zt.txt"), b"").unwrap();
+    fs::write(dir.path().join("ztTool.ExE"), b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            dir.path().join("ztTool.ExE"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    eval(
+        &mut s,
+        "path=($PWD); PATHEXT=.EXE; setopt HASH_EXECUTABLES_ONLY; rehash",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"true|zt\t");
+    #[cfg(unix)]
+    assert_eq!(play(&mut s, &mut t, false).0, "true|ztTool.ExE ");
+    #[cfg(windows)]
+    {
+        assert_eq!(play(&mut s, &mut t, false).0, "true|ztTool ");
+        let mut t = Scripted::default();
+        t.keys(b"true|zttool.e\t");
+        assert_eq!(play(&mut s, &mut t, false).0, "true|ztTool.ExE ");
+    }
+}
+#[test]
 fn command_completion_ignores_unloaded_module_builtins() {
     let mut s = session();
     let dir = tempdir().unwrap();

@@ -396,7 +396,7 @@ impl Runtime {
                 b"-P" => physical = true,
                 b"-L" => physical = false,
                 b"-q" if allow_quiet => quiet = true,
-                b"-s" if allow_quiet && cfg!(target_os = "linux") => no_symlinks = true,
+                b"-s" if allow_quiet => no_symlinks = true,
                 _ => break,
             }
             args = tail;
@@ -1473,13 +1473,11 @@ impl<'a> Shell<'a> {
                     connected.insert(1, Direction::Output);
                     let mut child = self.subshell(true);
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
-                        let exit_fds = cfg!(target_os = "linux").then(|| fds.clone());
+                        let exit_fds = fds.clone();
                         let (code, _) =
                             child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
-                        if let Some(exit_fds) = exit_fds {
-                            child.last = code;
-                            child.dispatch_trap("EXIT", &exit_fds);
-                        }
+                        child.last = code;
+                        child.dispatch_trap("EXIT", &exit_fds);
                         child.close_redirections()?;
                         Ok::<_, io::Error>((platform::process_status(code), child.jump))
                     })?);
@@ -1606,8 +1604,7 @@ impl<'a> Shell<'a> {
             {
                 let nullcmd = self.get("NULLCMD").map(Data::scalar);
                 if self.options.contains("cshnullcmd")
-                    || cfg!(target_os = "linux")
-                        && self.variables.get("NULLCMD").is_some_and(|p| p.unset)
+                    || self.variables.get("NULLCMD").is_some_and(|p| p.unset)
                     || nullcmd.as_ref().is_some_and(Vec::is_empty)
                 {
                     return Err(Fault::error("redirection with no command"));
