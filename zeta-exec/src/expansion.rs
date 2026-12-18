@@ -841,7 +841,7 @@ fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>
     Ok(Some(values))
 }
 
-fn visible_byte(byte: u8) -> Vec<u8> {
+pub(super) fn visible_byte(byte: u8) -> Vec<u8> {
     let mut out = Vec::new();
     if byte >= 128 {
         out.extend(b"\\M-");
@@ -855,7 +855,9 @@ fn visible_byte(byte: u8) -> Vec<u8> {
 }
 impl Shell<'_> {
     fn name_len(&self, s: &str) -> usize {
-        let posix = self.options.contains("posixidentifiers");
+        // SingleByte uses Latin-1 placeholders for arbitrary source bytes.
+        let posix = self.options.contains("posixidentifiers")
+            || self.encoding == zeta_lex::SourceEncoding::SingleByte;
         if s.starts_with(['?', '#', '@', '*', '!', '$', '-']) {
             1
         } else if s.starts_with(|c: char| c.is_ascii_digit()) {
@@ -951,8 +953,8 @@ fn quote_parameter(word: &[u8], extended: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for chunk in word.utf8_chunks() {
         for c in chunk.valid().chars() {
-            if c.is_ascii_control() {
-                out.extend(dollar_quote(&[c as u8], false));
+            if c.is_control() {
+                out.extend(dollar_quote(c.encode_utf8(&mut [0; 4]).as_bytes(), false));
             } else {
                 if c.is_ascii() && needs_backslash(c as u8, out.is_empty(), extended) {
                     out.push(b'\\');
@@ -985,7 +987,20 @@ pub(super) fn dollar_quote(s: &[u8], display_control_nul: bool) -> Vec<u8> {
     let mut out = b"$'".to_vec();
     for chunk in s.utf8_chunks() {
         let valid = chunk.valid().as_bytes();
-        for (i, &b) in valid.iter().enumerate() {
+        for (i, c) in chunk.valid().char_indices() {
+            if !c.is_ascii() {
+                let bytes = &valid[i..i + c.len_utf8()];
+                if c.is_control() {
+                    // Keep the original encoding so the quoted word round-trips.
+                    for b in bytes {
+                        out.extend(format!("\\{b:03o}").bytes());
+                    }
+                } else {
+                    out.extend(bytes);
+                }
+                continue;
+            }
+            let b = c as u8;
             // q+ uses the quotable control form: BEL is `\C-G`, not `\a`.
             if display_control_nul && b < 32 && b != b'\n' && b != b'\t' {
                 out.extend(br"\C-");
@@ -1001,15 +1016,12 @@ pub(super) fn dollar_quote(s: &[u8], display_control_nul: bool) -> Vec<u8> {
                 8 => out.extend(br"\b"),
                 12 => out.extend(br"\f"),
                 11 => out.extend(br"\v"),
-                27 => out.extend(br"\e"),
                 b'\n' => out.extend(b"\\n"),
                 b'\t' => out.extend(b"\\t"),
                 b'\r' => out.extend(b"\\r"),
                 b'\\' | b'\'' => out.extend([b'\\', b]),
-                0..=31 | 127 if valid.get(i + 1).is_some_and(|c| matches!(c, b'0'..=b'7')) => {
-                    out.extend(format!("\\{b:03o}").bytes())
-                }
-                0..=31 | 127 => out.extend(format!("\\{b:o}").bytes()),
+                0 if !matches!(valid.get(i + 1), Some(b'0'..=b'7')) => out.extend(br"\0"),
+                0..=31 | 127 => out.extend(format!("\\{b:03o}").bytes()),
                 _ => out.push(b),
             }
         }
@@ -1311,11 +1323,10 @@ impl Shell<'_> {
                                     .as_deref(),
                                 Some(b"C" | b"POSIX")
                             );
-                        let (mut bytes, invalid) =
+                        // Conversion already substituted '?' for characters outside
+                        // the locale. Reporting an error too would emit both outcomes.
+                        let (mut bytes, _) =
                             zeta_lex::heredoc::dollar_quoted_in_locale(text, self.encoding, ascii);
-                        if invalid {
-                            self.report(Fault::error("character not in range"), fds, None);
-                        }
                         if self.options.contains("posixstrings")
                             && let Some(end) = bytes.iter().position(|&b| b == 0)
                         {

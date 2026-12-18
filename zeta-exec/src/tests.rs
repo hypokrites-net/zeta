@@ -675,6 +675,52 @@ fn sticky_emulations_share_only_identical_function_settings() {
 }
 
 #[test]
+fn missing_command_displays_invalid_bytes_between_unicode_characters() {
+    let fault = word::command_not_found(b"\xc3\xa9\xe9#\xff\xe3\x83\x9b");
+    assert_eq!(fault.code, 127);
+    assert_eq!(fault.message, r"command not found: é\M-i#\M-^?ホ");
+}
+
+#[test]
+fn malformed_source_byte_does_not_start_a_parameter_name() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("input"), b"v=$\xe9#\nprint -r -- ${(q)v}\n").unwrap();
+    let (status, out, err) = eval_at(". ./input", dir.path());
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(out, "\\$$'\\351'#\n");
+}
+
+#[test]
+fn unrepresentable_unicode_emits_one_line_per_invocation() {
+    expect(
+        r#"LC_ALL=C.UTF-8
+        f() { (LC_ALL=C; print -r -- $'\u00e9') }
+        repeat 2 f 2>&1 | while read line; do print -r -- "$line"; done"#,
+        0,
+        "?\n?\n",
+    );
+}
+
+#[test]
+fn multibyte_quoting_preserves_printable_runs_and_escapes_control_bytes() {
+    expect(
+        r#"LC_ALL=C.UTF-8
+        v=$'\u00e9\u0085\xff\U0001f642\x01\e\xe2\x82'
+        print -r -- ${(q)v}
+        print -r -- ${(qqqq)v}
+        print -r -- $'\ud800\U00110000' '\u00e9'"#,
+        0,
+        concat!(
+            r"é$'\302\205'$'\377'🙂$'\001'$'\033'$'\342'$'\202'",
+            "\n",
+            r"$'é\302\205\377🙂\001\033\342\202'",
+            "\n",
+            "�� \\u00e9\n",
+        ),
+    );
+}
+
+#[test]
 fn character_number_flag_evaluates_each_expression_before_taking_length() {
     expect(
         r#"a=('60+5' 233 128578); print -l ${(#)a}; v=233; print ${(#)#v}
