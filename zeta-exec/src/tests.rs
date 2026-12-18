@@ -8325,3 +8325,131 @@ fn alias_kinds_worker_restores_suffix_and_global_with_same_name() {
         (0, "txt=print\nword\n1\n", "")
     );
 }
+
+#[test]
+fn system_io_open_copy_seek_and_eof() {
+    expect(
+        r#"
+sysopen -w -m 0600 -o cloexec,excl,creat,truncate,nofollow -u fd data
+print $?
+syswrite -c n -o $fd abcdef; print $? $n
+sysopen -a -u 7 data; syswrite -o 7 gh; print $?
+sysopen -r -u 6 data
+sysseek -u 6 -w start 1; print $?
+sysread -c n -t 0 -s 2 -i 6 v; print $? $n $v
+sysseek -u 6 -w current 1; print $?
+sysread -i 6 -o 7 -s 2 -c n v; print $? $n $v
+sysseek -u 6 -w end -2; print $?
+sysread -i 6 v; print $? $v
+sysread -i 6 -c n v; print $? $n x${v}x
+"#,
+        0,
+        "0\n0 6\n0\n0\n0 2 bc\n0\n0 2 bc\n0\n0 ef\n5 0 xx\n",
+    );
+}
+
+#[test]
+fn system_io_errors_preserve_unwritten_data() {
+    expect(
+        r#"
+sysread -i 8 x y 2>/dev/null; print $?
+v=old; n=99; sysread -i 8 -c n v; print $? $n $v
+print -rn hello > data
+sysopen -r -u 6 data
+sysread -i 6 -o 6 -c n v; print $? $n $v
+syswrite -o 6 -c n hi; print $? $n
+sysopen -w -o excl,creat -u 7 data 2>/dev/null; print $?
+syserror -p pre -e a EEXIST; syserror -e b 17; [[ $a = pre$b ]] && print $errnos[17]
+syserror -e a EUNKNOWN; print $?
+sysopen -w -o truncate -u 7 data
+sysread -t 0 -i 6 -c n v; print $? $n x${v}x
+"#,
+        0,
+        "1\n2 -1 old\n3 5 hello\n2 0\n1\nEEXIST\n2\n5 0 xx\n",
+    );
+}
+
+#[test]
+fn system_io_timeout_leaves_variables_alone() {
+    let mut p = prompt(None);
+    let (read, _writer) = platform::pipe().unwrap();
+    p.fds.insert(9, Some(Arc::new(read)));
+    assert_eq!(
+        p.eval("v=old; n=99; sysread -i 9 -c n -t 0 v; print $? $n $v"),
+        0
+    );
+    assert_eq!(p.take_out(), "4 99 old\n");
+}
+
+#[test]
+fn system_io_datetime_reverse_and_nanoseconds() {
+    expect(
+        r#"
+export TZ=UTC
+strftime -s a '%N' 1 12345; print $? $a
+strftime -r -s a '%F %T' '2000-02-29 01:02:03'; print $? $a
+strftime -r '%Y-%m-%d' 1970-01-02
+strftime -r '%F' 1969-12-31
+strftime -r '%F' invalid 2>/dev/null; print $?
+"#,
+        0,
+        "0 000012345\n0 951786123\n86400\n-86400\n1\n",
+    );
+}
+
+#[test]
+fn system_io_attached_options_and_errno() {
+    expect(
+        r#"
+sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 -cn abc; print $? $n
+sysopen -r -u6 data; sysread -i6 -s1 -cn v; print $? $n $v
+sysseek -u6 -wend -- -1; sysread -i6 v; print $? $v
+sysread -i6 -o7 -cn v; print $? $n $v
+sysseek -u6 -w start -1; print $?
+sysread -i8 v; syserror -e a; syserror -e b EBADF; [[ $a = $b ]] && print $errnos[9]
+syserror -e a EWOULDBLOCK; print $?
+syserror -ep -pmsg ENOENT; syserror -e b 2; [[ $p = msg$b ]] && print $errnos[2]
+export TZ=UTC
+strftime -rs a '%F' 1970-01-02; print $? $a
+"#,
+        0,
+        "0 3\n0 1 a\n0 c\n5 0 c\n2\nEBADF\n2\nENOENT\n0 86400\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn system_io_nofollow_protects_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempdir().unwrap();
+    symlink("data", dir.path().join("link")).unwrap();
+    let (status, out, err) = eval_at(
+        "sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 abc; sysopen -w -o nofollow,truncate -u 9 link 2>/dev/null; print $?",
+        dir.path(),
+    );
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "1\n", ""));
+    let path = dir.path().join("data");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+}
+
+#[test]
+fn system_io_creation_access_and_default_reply() {
+    expect(
+        r#"
+sysopen -w -u 5 missing 2>/dev/null; print $?
+sysopen -r -o creat -u 5 other; print $?; syswrite -o5 hey; print $?
+sysread -i5 -c n v; print $? $n
+sysopen -w -o excl -u 4 missing; print $?
+sysread -i4 -c n v; print $? $n
+sysopen -w -o creat -u 7 data; syswrite -o7 abc; sysopen -r -u 6 data
+REPLY=old; sysread -i 6 -o 8 -c n; print $? $n $REPLY
+sysseek -u6 0; sysread -i6; print $? $REPLY
+"#,
+        0,
+        "1\n0\n2\n5 0\n0\n2 -1\n3 3 old\n0 abc\n",
+    );
+}
