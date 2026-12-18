@@ -44,6 +44,8 @@ pub(crate) use unix::SIMULATE_FORK;
 pub(crate) use unix::{clone_tty, get_limit, set_limit};
 #[cfg(unix)]
 pub(crate) use unix::{primary_group, sync_files};
+#[cfg(all(test, windows))]
+pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
 pub(crate) use windows::{chmod, mkdir};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {

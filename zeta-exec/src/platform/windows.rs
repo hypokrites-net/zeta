@@ -242,12 +242,17 @@ impl DirectoryWatch {
     }
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static STAMP_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 /// The last-write time of a PATH directory on a local NTFS or ReFS volume,
 /// where creating, deleting or renaming an entry updates it. One attribute
 /// query, without opening the directory or holding a notification on it.
 /// `Err` when the path or a parent directory does not exist; `Ok(None)` when
 /// it exists but has no usable stamp.
 pub(crate) fn directory_stamp(path: &Path) -> Result<Option<u64>, ()> {
+    key_span!(Stamp);
+    #[cfg(test)]
+    STAMP_QUERIES.set(STAMP_QUERIES.get() + 1);
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesExW,

@@ -1,7 +1,7 @@
 //! A one-shot process substitution with its state restored while ZLE is idle.
 //! The control pipe reaches EOF on cancellation, including parent shutdown.
 use super::*;
-use std::{fs::File, sync::mpsc};
+use std::{collections::VecDeque, fs::File, sync::mpsc};
 
 struct Worker {
     process: platform::Child,
@@ -190,6 +190,40 @@ impl Shell<'_> {
     }
 }
 
+/// How long a request waits for the oldest standby that is still starting.
+/// It started before this request, so it is normally ready well before a
+/// cold launch could restore the same state (about 45 ms on Windows).
+const STANDBY_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Remove and return the first ready worker. When every live standby is still
+/// starting, wait up to `wait` for the oldest one instead of a cold launch.
+fn take_ready<S, W>(
+    pool: &mut VecDeque<S>,
+    ready: impl Fn(&S) -> &Mutex<mpsc::Receiver<W>>,
+    wait: std::time::Duration,
+) -> Option<(S, W)> {
+    let mut index = 0;
+    while index < pool.len() {
+        let polled = ready(&pool[index]).lock().unwrap().try_recv();
+        match polled {
+            Ok(worker) => return Some((pool.remove(index)?, worker)),
+            Err(mpsc::TryRecvError::Empty) => index += 1,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                pool.remove(index);
+            }
+        }
+    }
+    let worker = ready(pool.front()?).lock().unwrap().recv_timeout(wait);
+    match worker {
+        Ok(worker) => Some((pool.pop_front()?, worker)),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            pool.pop_front();
+            None
+        }
+    }
+}
+
 pub(crate) type LaunchingSubstitution = std::sync::OnceLock<platform::Child>;
 
 impl Shell<'_> {
@@ -221,20 +255,7 @@ impl Shell<'_> {
         // compatible ready one. A widget may have changed functions or cwd.
         let mut pool = std::mem::take(&mut self.standby);
         pool.retain(|s| s.matches_fds(fds) && s.base.compatible(self));
-        let mut selected = None;
-        pool.retain(|standby| {
-            if selected.is_some() {
-                return true;
-            }
-            match standby.ready.lock().unwrap().try_recv() {
-                Ok(worker) => {
-                    selected = Some((standby.clone(), worker));
-                    false
-                }
-                Err(mpsc::TryRecvError::Empty) => true,
-                Err(mpsc::TryRecvError::Disconnected) => false,
-            }
-        });
+        let selected = take_ready(&mut pool, |s| &s.ready, STANDBY_WAIT);
         self.standby = pool;
         if let Some((standby, worker)) = selected
             && let Some(job) = standby.job(self, code, fds)
@@ -412,6 +433,51 @@ pub(super) fn run_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_waits_for_a_starting_standby_instead_of_missing_it() {
+        // Every standby is still starting when the request arrives. The oldest
+        // one becomes ready shortly after; the request must take it.
+        let pool_of = |n: usize| {
+            let (senders, receivers): (Vec<_>, VecDeque<_>) = (0..n)
+                .map(|_| {
+                    let (tx, rx) = mpsc::channel::<u32>();
+                    (tx, Mutex::new(rx))
+                })
+                .unzip();
+            (senders, receivers)
+        };
+        let (senders, mut pool) = pool_of(3);
+        let mut senders = senders.into_iter();
+        let oldest = senders.next().unwrap();
+        let rest: Vec<_> = senders.collect();
+        let starter = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(20));
+            oldest.send(7).unwrap();
+        });
+        let (_, worker) = take_ready(&mut pool, |s| s, STANDBY_WAIT)
+            .expect("a standby starting before the request was not used");
+        assert_eq!(worker, 7);
+        assert_eq!(pool.len(), 2);
+        starter.join().unwrap();
+
+        // A ready later standby is taken without waiting; a dead one is dropped.
+        let (senders, mut pool) = pool_of(3);
+        drop(rest);
+        let mut senders = senders.into_iter();
+        drop(senders.next());
+        let _starting = senders.next();
+        senders.next().unwrap().send(9).unwrap();
+        let begin = std::time::Instant::now();
+        let (_, worker) = take_ready(&mut pool, |s| s, STANDBY_WAIT).unwrap();
+        assert_eq!(worker, 9);
+        assert!(begin.elapsed() < STANDBY_WAIT);
+        assert_eq!(pool.len(), 1);
+
+        // Nothing ever becomes ready: give up after the bounded wait.
+        assert!(take_ready(&mut pool, |s| s, std::time::Duration::from_millis(5)).is_none());
+        assert_eq!(pool.len(), 1);
+    }
 
     #[test]
     fn ready_worker_runs_in_job_cwd_with_live_handler_fds() {

@@ -220,7 +220,6 @@ impl Directory {
     // line, and anything outside the editor, always compares live.
     #[cfg(windows)]
     fn unchanged(&self, editing: bool) -> bool {
-        const STAMP_TRUST: std::time::Duration = std::time::Duration::from_secs(1);
         let mut verified = self.verified.lock().unwrap();
         if editing
             && let Some((when, unchanged)) = *verified
@@ -281,6 +280,23 @@ impl Directory {
         }
     }
 }
+// How long the editor trusts a stamp comparison (see Directory::unchanged).
+#[cfg(windows)]
+const STAMP_TRUST: std::time::Duration = std::time::Duration::from_secs(1);
+// While a prompt waits for its first keys, the prefetch thread compares the
+// stamps again before the editor's comparisons expire, for at most this long.
+// The first key after a pause then rules names out without a query per PATH
+// directory (about 5 ms over 100 entries).
+#[cfg(windows)]
+const STAMP_REFRESH_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(windows)]
+fn verify_stamps(directories: &[Directory]) {
+    for dir in directories {
+        if dir.scanned && dir.watch.is_none() && dir.relative.is_none() {
+            dir.unchanged(false);
+        }
+    }
+}
 #[cfg(windows)]
 fn fold(name: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(name) {
@@ -301,6 +317,9 @@ struct Table {
     found_budget: Budget,
     // Indexing a directory and publishing it in the hash are separate operations.
     visible: usize,
+    // Counts prompt prefetches; only the newest one keeps refreshing stamps.
+    #[cfg(windows)]
+    prefetches: usize,
     named: Arc<Entries>,
     found: Arc<Entries>,
     removed: Arc<BTreeMap<Vec<u8>, usize>>,
@@ -554,6 +573,10 @@ impl Shell<'_> {
             {
                 return;
             }
+            #[cfg(windows)]
+            {
+                table.prefetches += 1;
+            }
             // Publication keeps the real table's visible prefix (hashdirs).
             let mut snapshot = table.clone();
             snapshot.visible = snapshot.directories.len();
@@ -574,12 +597,31 @@ impl Shell<'_> {
                 let original = snapshot.directories.clone();
                 snapshot.index(&cx, Index::Prefetch);
                 #[cfg(windows)]
-                for dir in snapshot.directories.iter() {
-                    if dir.scanned && dir.watch.is_none() && dir.relative.is_none() {
-                        dir.unchanged(false);
+                verify_stamps(&snapshot.directories);
+                #[cfg(windows)]
+                let (directories, generation) = (snapshot.directories.clone(), snapshot.prefetches);
+                publish(&cache.0, &original, snapshot);
+                drop(_fill);
+                #[cfg(windows)]
+                {
+                    // Keep the comparisons fresh while these directories are
+                    // still the shell's table and nobody started a newer fill.
+                    let cache = Arc::downgrade(&cache);
+                    let until = std::time::Instant::now() + STAMP_REFRESH_FOR;
+                    loop {
+                        std::thread::sleep(STAMP_TRUST * 3 / 4);
+                        let Some(cache) = cache.upgrade() else { break };
+                        let current = cache.0.lock().unwrap().as_ref().is_some_and(|t| {
+                            t.prefetches == generation
+                                && Arc::ptr_eq(&t.directories.0, &directories.0)
+                        });
+                        let Ok(_fill) = cache.1.try_lock() else { break };
+                        if !current || std::time::Instant::now() >= until {
+                            break;
+                        }
+                        verify_stamps(&directories);
                     }
                 }
-                publish(&cache.0, &original, snapshot);
             });
         if spawned.is_ok() {
             // Return once the thread holds the fill lock, so a key read right
@@ -1121,6 +1163,40 @@ mod tests {
         platform::PATH_PROBES.set(0);
         assert!(sh.find_command(OsStr::new("ec"), false).is_none());
         assert_eq!(platform::PATH_PROBES.get(), 0);
+    }
+
+    // T565: a first key typed after a pause at the prompt must not compare
+    // every PATH directory's stamp itself.
+    #[cfg(windows)]
+    #[test]
+    fn prompt_prefetch_keeps_stamp_comparisons_fresh_for_a_late_first_key() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD/a $PWD/b); setopt hashlistall", "test", &fds)
+            .unwrap();
+        sh.prefetch_commands();
+        drop(sh.command_cache.0.1.lock().unwrap());
+        std::thread::sleep(STAMP_TRUST + STAMP_TRUST / 2);
+        platform::STAMP_QUERIES.set(0);
+        {
+            let guard = sh.command_table();
+            let table = guard.as_ref().unwrap();
+            assert!(table.directories.iter().all(|d| d.scanned));
+            for d in table.directories.iter() {
+                assert!(d.can_exclude(b"ec", true));
+            }
+        }
+        assert_eq!(platform::STAMP_QUERIES.get(), 0);
+        // A changed directory is still seen once the refreshed comparison runs.
+        tool(&dir.path().join("a").join("ec.EXE"));
+        std::thread::sleep(STAMP_TRUST + STAMP_TRUST / 2);
+        let guard = sh.command_table();
+        assert!(!guard.as_ref().unwrap().directories[0].can_exclude(b"ec", true));
     }
 
     // T507: the first key must not list every PATH directory itself.

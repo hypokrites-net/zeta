@@ -265,6 +265,8 @@ fn measure(
     }
     let ready = home.path().join("preparing");
     let functions = std::path::absolute(xtask::test_dir())?;
+    // A trace file named by the caller reaches the shell; otherwise none.
+    let trace = env::var_os("ZETA_TRACE_KEYS");
     let env = [
         ("PATH", Some(path.as_os_str())),
         (
@@ -285,7 +287,7 @@ fn measure(
         ("ZETA_ZSH_TEST_DIR", Some(functions.as_os_str())),
         ("TERM", Some(OsStr::new("xterm-256color"))),
         ("NO_POWERLINE", (!powerline).then(|| OsStr::new("1"))),
-        ("ZETA_TRACE_KEYS", None),
+        ("ZETA_TRACE_KEYS", trace.as_deref()),
         ("ARGV0", None),
     ];
     let start = Instant::now();
