@@ -704,16 +704,31 @@ fn unrepresentable_unicode_reports_one_error_per_invocation() {
 }
 
 #[test]
+fn c_locale_accepts_question_marks_and_byte_escapes() {
+    expect(r"LC_ALL=C; print -r -- $'?\u0041\xc3\xa9'", 0, "?Aé\n");
+}
+
+#[test]
 fn unicode_conversion_failure_sets_command_status() {
-    for (script, expected) in [
-        (r"LC_ALL=C; print $'\u00e9'", ""),
-        (r"LC_ALL=POSIX; print $'\U0001f642\u00e9'", ""),
-        (r"LC_ALL=C; print $'?\u00e9'", "??\n"),
+    for script in [
+        r"LC_ALL=C; print $'\u00e9'",
+        r"LC_ALL=POSIX; print $'\U0001f642\u00e9'",
+        r"LC_ALL=C; print $'?\u00e9'",
+        r"LC_ALL=C; print $'a\u00e9b' x; print next",
+        r"LC_ALL=C; x=$'a\u00e9'; echo st=$? x=$x",
+        "LC_ALL=C; print $'é'",
+        "LC_ALL=C; print $'?é'",
+        "LC_ALL=C; print $'aéb' x; print next",
+        "LC_ALL=C; x=$'aé'; echo st=$? x=$x",
     ] {
         let (status, out, err) = eval(script);
         assert_eq!(status.last, 1, "{script}");
-        assert_eq!(out, expected);
-        assert!(err.contains("character not in range"));
+        assert_eq!(out, "", "{script}");
+        assert_eq!(
+            err.matches("character not in range").count(),
+            1,
+            "{script}: {err}"
+        );
     }
 }
 
