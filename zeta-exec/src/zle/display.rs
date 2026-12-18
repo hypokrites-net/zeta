@@ -363,7 +363,6 @@ impl Prompt<'_> {
                 Some('E') => s.push_str("\x1b[K"),
                 Some('k') => s.push_str("\x1b[49m"),
                 Some('H') => {
-                    attributes.fill(None);
                     if it.next_if_eq(&'{').is_some() {
                         let group = prompt_delimiter(it, '}');
                         if let Some(style) = self
@@ -373,9 +372,11 @@ impl Prompt<'_> {
                             && let Some(sgr) =
                                 parse_highlight_sgr(style, self.highlights, self.nearcolor)
                         {
+                            attributes.fill(None);
                             let _ = write!(s, "\x1b[{sgr}m");
                         }
                     } else {
+                        attributes.fill(None);
                         s.push_str("\x1b[0m");
                     }
                 }
@@ -797,9 +798,7 @@ fn append_highlight_codes(
     if depth >= 16 {
         return false;
     }
-    let mut saw_any = false;
     for attr in spec.split(',').filter(|a| !a.is_empty()) {
-        saw_any = true;
         let code = match attr {
             "none" => "0".into(),
             "bold" => "1".into(),
@@ -847,22 +846,24 @@ fn append_highlight_codes(
                     } else {
                         return false;
                     }
-                } else if let Some(group_spec) = hlgroups
-                    .and_then(|map| map.get(attr.as_bytes()))
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                {
+                } else {
+                    // An absent group contributes no attributes to the enclosing spec.
+                    let Some(group) = hlgroups.and_then(|map| map.get(attr.as_bytes())) else {
+                        continue;
+                    };
+                    let Ok(group_spec) = std::str::from_utf8(group) else {
+                        return false;
+                    };
                     if !append_highlight_codes(group_spec, hlgroups, nearcolor, depth + 1, codes) {
                         return false;
                     }
                     continue;
-                } else {
-                    return false;
                 }
             }
         };
         codes.push(code);
     }
-    saw_any
+    true
 }
 
 pub(crate) fn parse_highlight_sgr(
@@ -871,7 +872,8 @@ pub(crate) fn parse_highlight_sgr(
     nearcolor: Option<NearColor>,
 ) -> Option<String> {
     let mut codes = Vec::new();
-    append_highlight_codes(spec, hlgroups, nearcolor, 0, &mut codes).then(|| codes.join(";"))
+    (append_highlight_codes(spec, hlgroups, nearcolor, 0, &mut codes) && !codes.is_empty())
+        .then(|| codes.join(";"))
 }
 
 struct Region {

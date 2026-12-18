@@ -5433,6 +5433,44 @@ fn mapfile_reads_writes_appends_lists_and_unsets_tempdir_files() {
 }
 
 #[test]
+fn highlight_palette_tracks_terminal_and_truecolor() {
+    expect(
+        r#"unset COLORTERM
+        zmodload zsh/nearcolor
+        zmodload zsh/hlgroup
+        .zle.hlgroups[shade]='fg=#008bcc,bg=#2e2e2e'
+        TERM=xterm-88color
+        print -r -- "${.zle.sgr[shade]}"
+        TERM=xterm-256color
+        print -r -- "${.zle.sgr[shade]}"
+        COLORTERM=24bit
+        print -r -- ${(%):-'%H{shade}x%H'}"#,
+        0,
+        concat!(
+            "38;5;22;48;5;80\n",
+            "38;5;32;48;5;236\n",
+            "\x1b[38;2;0;139;204;48;2;46;46;46mx\x1b[0m\n",
+        ),
+    );
+}
+
+#[test]
+fn highlight_unknown_groups_leave_other_attributes_intact() {
+    expect(
+        r#"zmodload zsh/hlgroup
+        .zle.hlgroups[accent]='fg=cyan'
+        .zle.hlgroups[optional]='missing'
+        .zle.hlgroups[label]='bold,missing,accent,underline'
+        print -r -- ${(%):-'%B%H{missing}%Bx%b'}
+        print -r -- "${.zle.sgr[accent,optional]}|${+.zle.sgr[optional]}"
+        print -r -- "${.zle.sgr[missing,accent]}|${+.zle.sgr[missing]}"
+        print -r -- ${(%):-'%H{missing}a%H{label}b%H'}"#,
+        0,
+        "\x1b[1mx\x1b[22m\n36|0\n36|0\na\x1b[1;36;4mb\x1b[0m\n",
+    );
+}
+
+#[test]
 fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
     expect(
         r#"unset COLORTERM
