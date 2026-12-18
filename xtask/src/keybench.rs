@@ -179,22 +179,33 @@ fn seed_history(home: &Path, repeated: bool) -> io::Result<()> {
     Ok(())
 }
 
+// One record per typed key, written by the plugin's own modify widget.
+// "PID:BUFFER" is a new async request for that buffer. "-:BUFFER:SHOWN" is a
+// key that started no request; that is only right when the suggestion shown
+// before the key already began with the typed character (the plugin then
+// keeps the rest of it, as the completion strategy does for "echo" on Linux).
 fn verify_requests(bytes: &[u8]) -> io::Result<()> {
     let mut requests = bytes.split(|&b| b == b'\n');
     let mut previous = 0;
     for n in 1..=KEYS.len() {
         let record = requests.next().unwrap_or_default();
         let record = record.strip_suffix(b"\r").unwrap_or(record);
-        let request = record.iter().position(|&b| b == b':').and_then(|end| {
-            let pid = std::str::from_utf8(&record[..end])
-                .ok()?
-                .parse::<u32>()
-                .ok()?;
-            let fresh = pid != 0 && pid != previous;
-            previous = pid;
-            fresh.then_some(&record[end + 1..])
-        });
-        if request != Some(&KEYS[..n]) {
+        let ok = if let Some(rest) = record.strip_prefix(b"-:") {
+            rest.strip_prefix(&KEYS[..n])
+                .and_then(|r| r.strip_prefix(b":"))
+                .is_some_and(|shown| shown.first() == Some(&KEYS[n - 1]))
+        } else {
+            record.iter().position(|&b| b == b':').is_some_and(|end| {
+                let pid = std::str::from_utf8(&record[..end])
+                    .ok()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let fresh = pid != 0 && pid != previous;
+                previous = pid;
+                fresh && record[end + 1..] == KEYS[..n]
+            })
+        };
+        if !ok {
             return Err(io::Error::other(format!(
                 "missing autosuggest request at key {n}"
             )));
@@ -228,7 +239,15 @@ impl Trial {
             writeln!(rc, "typeset -ga _keybench_prefixes")?;
             writeln!(
                 rc,
-                "_zsh_autosuggest_async_request() {{ _keybench_request \"$@\" && _keybench_prefixes+=(\"${{_ZSH_AUTOSUGGEST_CHILD_PID}}:$BUFFER\"); }}"
+                "_zsh_autosuggest_async_request() {{ _keybench_request \"$@\" && _keybench_asked=1 && _keybench_prefixes+=(\"${{_ZSH_AUTOSUGGEST_CHILD_PID}}:$BUFFER\"); }}"
+            )?;
+            // A key that follows the shown suggestion asks for nothing new.
+            // Record it with that suggestion, so the check can tell it apart
+            // from a key whose request was skipped.
+            writeln!(rc, "functions -c _zsh_autosuggest_modify _keybench_modify")?;
+            writeln!(
+                rc,
+                "_zsh_autosuggest_modify() {{ local _keybench_shown=$POSTDISPLAY; local -i _keybench_asked=0 _keybench_status; _keybench_modify \"$@\"; _keybench_status=$?; (( _keybench_asked )) || _keybench_prefixes+=(\"-:$BUFFER:$_keybench_shown\"); return _keybench_status; }}"
             )?;
         }
         bench_path(home, self.long_path)
@@ -775,6 +794,15 @@ fn fast_trial_needs_a_new_suggestion_for_each_prefix() {
         .collect::<Vec<_>>()
         .join(&b'\n');
     verify_requests(&all).unwrap();
+    // Key 2 follows a shown "echo" suggestion; key 3 starts a new request.
+    let mut follow = all.split(|&b| b == b'\n').collect::<Vec<_>>();
+    follow[1] = b"-:ec:cho";
+    verify_requests(&follow.join(&b'\n')).unwrap();
+    // The same key without a suggestion that covers it was never asked for.
+    for shown in [b"-:ec:".as_slice(), b"-:ec:ho", b"-:e:cho"] {
+        follow[1] = shown;
+        assert!(verify_requests(&follow.join(&b'\n')).is_err());
+    }
     assert!(verify_requests(&[b"42:e\n42:ec".as_slice(), &all[10..]].concat()).is_err());
     assert!(verify_requests(b"42:e\n").is_err());
     for prefix in [b"0:".as_slice(), b":", b"bad:"] {
@@ -806,6 +834,10 @@ fn measured_trials_wire_history_requests_and_live_path_together() {
         let rc = fs::read_to_string(home.join(".zshrc")).unwrap();
         assert_eq!(
             rc.contains("functions -c _zsh_autosuggest_async_request"),
+            trial.gap_ms < 150
+        );
+        assert_eq!(
+            rc.contains("functions -c _zsh_autosuggest_modify _keybench_modify"),
             trial.gap_ms < 150
         );
         let hist = fs::read_to_string(home.join(".zsh_history")).unwrap();
