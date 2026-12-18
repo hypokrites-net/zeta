@@ -228,7 +228,14 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     let mut typed = [0; 3];
     slave.read_exact(&mut typed).unwrap();
     assert_eq!(&typed, b"\x1az\n");
-    // A spawned child (or the editor exiting) gets the user's suspend key back.
+    // A process started from a helper thread (a standby worker) never reads
+    // the tty and leaves the suspend key disabled.
+    std::thread::spawn(crate::platform::apply_deferred_terminal_modes_for_this_thread)
+        .join()
+        .unwrap();
+    assert_eq!(modes(fd).c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
+    // A child of the shell's thread (or the editor exiting) gets it back.
+    crate::platform::apply_deferred_terminal_modes_for_this_thread();
     crate::platform::apply_deferred_terminal_modes();
     assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
 }

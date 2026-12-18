@@ -485,7 +485,7 @@ pub(super) fn spawn(
     search: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
-    apply_deferred_terminal_modes();
+    apply_deferred_terminal_modes_for_this_thread();
     let interpreter = ScriptCommand::prepare(path, args, cwd, search);
     let run = |mask| {
         spawn_child(
@@ -1408,9 +1408,12 @@ impl Drop for Foreground {
 /// the user's modes except that the suspend character stays disabled, as in
 /// the editor, so a ^Z typed ahead of the next prompt reaches it as input
 /// instead of becoming a SIGTSTP that the kernel consumes. The full modes
-/// return before any child process starts and when the editor exits.
-static DEFERRED_MODES: std::sync::Mutex<Option<(libc::c_int, TerminalModes)>> =
-    std::sync::Mutex::new(None);
+/// return before the shell's own thread starts a child and when the editor
+/// exits. Helper threads (standby workers, T575) start processes that never
+/// read the tty, and must not hand the suspend key back early.
+static DEFERRED_MODES: std::sync::Mutex<
+    Option<(libc::c_int, TerminalModes, std::thread::ThreadId)>,
+> = std::sync::Mutex::new(None);
 
 /// Restore `modes` on the tty `fd` except for the suspend character, and
 /// remember them for [`apply_deferred_terminal_modes`].
@@ -1421,7 +1424,8 @@ pub(crate) fn defer_terminal_modes(fd: libc::c_int, modes: &TerminalModes) -> io
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &gap) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    *DEFERRED_MODES.lock().unwrap_or_else(|e| e.into_inner()) = Some((fd, *modes));
+    *DEFERRED_MODES.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((fd, *modes, std::thread::current().id()));
     Ok(())
 }
 
@@ -1431,6 +1435,20 @@ pub(crate) fn take_deferred_terminal_modes() -> Option<(libc::c_int, TerminalMod
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
+        .map(|(fd, modes, _)| (fd, modes))
+}
+
+/// Give the tty the user's full modes when the thread that deferred them
+/// starts a child.
+pub(crate) fn apply_deferred_terminal_modes_for_this_thread() {
+    let owner = DEFERRED_MODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|d| d.2);
+    if owner == Some(std::thread::current().id()) {
+        apply_deferred_terminal_modes();
+    }
 }
 
 /// Give the tty the user's full modes if the editor deferred them.
