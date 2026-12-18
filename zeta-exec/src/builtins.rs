@@ -2207,6 +2207,8 @@ impl Shell<'_> {
         default_path: bool,
     ) -> Result<i32> {
         let mut verbose = name == "type";
+        let mut csh = name == "which";
+        let mut options = true;
         let mut kind = false;
         let mut external = false;
         let mut symlinks = None;
@@ -2215,7 +2217,11 @@ impl Shell<'_> {
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let n = String::from_utf8_lossy(arg);
-            if let Some(mut width) = arg.strip_prefix(b"-x") {
+            if options && arg == b"--" {
+                options = false;
+                continue;
+            }
+            if options && let Some(mut width) = arg.strip_prefix(b"-x") {
                 if width.is_empty() {
                     width = args
                         .next()
@@ -2224,8 +2230,11 @@ impl Shell<'_> {
                 indent = functions::function_indent(width)?;
                 continue;
             }
-            if n.starts_with('-') {
-                verbose |= n.contains('v');
+            if options && n.starts_with('-') && n != "-" {
+                if n.contains('c') || n.contains('v') {
+                    csh = n.contains('c');
+                    verbose = !csh;
+                }
                 kind |= n.contains('w');
                 external |= n.contains('p');
                 if n.contains('S') {
@@ -2235,6 +2244,7 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            options = false;
             let (category, path) = if !external
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
             {
@@ -2258,19 +2268,13 @@ impl Shell<'_> {
                 && !default_path
                 && let Some(value) = self.explicit_hash(arg)
             {
-                let mut out = platform::file(fds, 1)?;
-                if kind {
-                    writeln!(out, "{n}: hashed")?;
-                } else {
-                    if verbose {
-                        write!(out, "{n} is hashed to ")?;
-                    }
-                    out.write_all(&value)?;
-                    writeln!(out)?;
-                }
-                continue;
-            } else if let Some(p) = self.find_command(word::native(arg)?, default_path) {
-                ("command", Some(p))
+                ("hashed", Some(value))
+            } else if let Some(p) = if external && !default_path {
+                platform::find_executable(word::native(arg)?, &self.cwd, &self.environment)
+            } else {
+                self.find_command(word::native(arg)?, default_path)
+            } {
+                ("command", Some(word::directory_bytes(&p)))
             } else {
                 status = 1;
                 ("none", None)
@@ -2279,26 +2283,31 @@ impl Shell<'_> {
             if kind {
                 writeln!(out, "{n}: {category}")?;
             } else if category == "none" {
-                if verbose || name == "which" {
+                if verbose || csh {
                     writeln!(out, "{n} not found")?;
                 }
             } else if let Some(p) = path {
-                if verbose {
+                if verbose && category == "hashed" {
+                    write!(out, "{n} is hashed to ")?;
+                } else if verbose {
                     write!(out, "{n} is ")?;
                 }
-                out.write_all(&word::directory_bytes(&p))?;
+                out.write_all(&p)?;
                 if let Some(all) = symlinks {
-                    let mut current = p;
+                    let mut current = self.cwd.join(word::native(&p)?);
                     let mut seen = HashSet::new();
                     while let Ok(next) = std::fs::read_link(&current) {
-                        if !seen.insert(current.clone()) {
+                        if seen.len() >= 64 || !seen.insert(current.clone()) {
                             status = 1;
                             break;
                         }
                         current.pop();
                         current.push(next);
                         if !all {
-                            current = platform::physical_path(&current)?;
+                            let Ok(target) = platform::physical_path(&current) else {
+                                break;
+                            };
+                            current = target;
                         }
                         out.write_all(b" -> ")?;
                         out.write_all(&word::directory_bytes(&current))?;
@@ -2308,9 +2317,27 @@ impl Shell<'_> {
                     }
                 }
                 writeln!(out)?;
-            } else if verbose || name == "which" && category == "builtin" {
+            } else if category == "alias" && (verbose || csh) {
+                if csh {
+                    write!(out, "{n}: aliased to ")?;
+                } else {
+                    write!(out, "{n} is an alias for ")?;
+                }
+                out.write_all(
+                    self.aliases
+                        .get(arg)
+                        .unwrap_or_else(|| &self.global_aliases[arg]),
+                )?;
+                writeln!(out)?;
+            } else if verbose && category == "reserved" {
+                writeln!(out, "{n} is a reserved word")?;
+            } else if verbose {
                 writeln!(out, "{n} is a shell {category}")?;
-            } else if name == "which" && category == "function" {
+            } else if csh && category == "builtin" {
+                writeln!(out, "{n}: shell built-in command")?;
+            } else if csh && category == "reserved" {
+                writeln!(out, "{n}: shell reserved word")?;
+            } else if csh && category == "function" {
                 self.functions[arg].print_definition(arg, &indent, &mut out)?;
                 writeln!(out)?;
             } else {

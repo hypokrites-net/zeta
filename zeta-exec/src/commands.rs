@@ -835,7 +835,10 @@ impl Shell<'_> {
                 }
             }
         }
-        let mut status = 0;
+        // Pattern removal succeeds if any pattern matched, with no
+        // per-name diagnostics for unmatched patterns.
+        let pattern_remove = remove && flags.contains(&b'm');
+        let mut status = i32::from(pattern_remove);
         for arg in args {
             if flags.contains(&b'm') || remove {
                 let entries = self.command_table().as_ref().unwrap().list();
@@ -849,7 +852,11 @@ impl Shell<'_> {
                     let mut entries = entries;
                     entries.remove_entry(arg).into_iter().collect()
                 };
-                if matches.is_empty() && remove {
+                if pattern_remove {
+                    if !matches.is_empty() {
+                        status = 0;
+                    }
+                } else if matches.is_empty() && remove {
                     if let Ok(mut err) = platform::file(fds, 2) {
                         writeln!(
                             err,
@@ -921,6 +928,109 @@ impl Shell<'_> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn reporting_function_and_literal_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at(
+            "path=(); greet() { print hello; }; whence -c greet; which -v greet; hash -- -v=literal; whence -- -v",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            out,
+            "greet () {\n\tprint hello\n}\ngreet is a shell function\nliteral\n"
+        );
+    }
+
+    #[test]
+    fn reporting_styles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at(
+            "path=(); alias say='print hi'; type say if; which say print; whence -c print absent; whence -w say if print absent",
+            dir.path(),
+        );
+        assert_eq!(status.last, 1);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            out,
+            "say is an alias for print hi\nif is a reserved word\nsay: aliased to print hi\nprint: shell built-in command\nprint: shell built-in command\nabsent not found\nsay: alias\nif: reserved\nprint: builtin\nabsent: none\n"
+        );
+    }
+
+    #[test]
+    fn reporting_hash_patterns_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = crate::tests::eval_at(
+            "path=(); hash aa=one ab=two keep=three; unhash -m 'a*' 'z*'; print $?; hash; unhash -m 'z*'; print $?; hash -r; hash; hash tmp=value; rehash; hash",
+            dir.path(),
+        );
+        assert_eq!(out, "0\nkeep=three\n1\n");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn reporting_path_search_bypasses_explicit_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        tool(&dir.path().join("other.EXE"));
+        tool(&dir.path().join("sample.EXE"));
+        let (_, out, err) = crate::tests::eval_at(
+            "path=($PWD); PATHEXT=.EXE; hash sample.EXE=$PWD/other.EXE; whence -p sample.EXE; whence -v sample.EXE",
+            dir.path(),
+        );
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            out,
+            format!("{root}/sample.EXE\nsample.EXE is hashed to {root}/other.EXE\n")
+        );
+    }
+
+    #[test]
+    fn reporting_hash_options() {
+        let dir = tempfile::tempdir().unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        tool(&dir.path().join("other.EXE"));
+        let (_, out, err) = crate::tests::eval_at(
+            "path=($PWD); PATHEXT=.EXE; unsetopt hashlistall hashcmds; whence sample.EXE >/dev/null; hash; setopt hashcmds; unsetopt hashdirs; whence sample.EXE >/dev/null; hash -m 'other.EXE'; hash -r; setopt hashdirs; whence sample.EXE >/dev/null; hash -m 'other.EXE'",
+            dir.path(),
+        );
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(out.starts_with("other.EXE="), "{out}");
+    }
+
+    #[test]
+    fn reporting_hashed_links() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = platform::physical_path(dir.path()).unwrap();
+        tool(&root.join("end.EXE"));
+        for (target, link) in [("end.EXE", "mid.EXE"), ("mid.EXE", "start.EXE")] {
+            if let Err(e) = symlink(target, root.join(link)) {
+                if cfg!(windows) && e.raw_os_error() == Some(1314) {
+                    return; // Windows without symlink privilege.
+                }
+                panic!("{e}");
+            }
+        }
+        let (_, out, err) = crate::tests::eval_at(
+            "path=(); hash link=$PWD/start.EXE; whence -s link; which -S link",
+            &root,
+        );
+        let base = root.to_string_lossy().replace('\\', "/");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            out,
+            format!(
+                "{base}/start.EXE -> {base}/end.EXE\n{base}/start.EXE -> {base}/mid.EXE -> {base}/end.EXE\n"
+            )
+        );
+    }
 
     fn tool(path: &Path) {
         fs::write(path, []).unwrap();
