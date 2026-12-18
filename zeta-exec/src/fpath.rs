@@ -284,23 +284,46 @@ mod tests {
     fn autoload_default_path_and_resolution() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("lib")).unwrap();
-        for name in ["fallback", "pinned", "later"] {
+        for name in ["fallback", "pinned", "later", "early"] {
             fs::write(dir.path().join("lib").join(name), format!("print {name}")).unwrap();
         }
+        let check = |script: &str, expected: &str| {
+            let (status, out, err) = crate::tests::eval_at(script, dir.path());
+            assert_eq!(status.last, 0, "{script}: {err}");
+            assert_eq!(out, expected, "{script}: {err}");
+            assert_eq!(err, "", "{script}");
+        };
+        check(
+            r#"fpath=(); autoload -d "$PWD/missing/fallback"; fpath=(lib); fallback"#,
+            "fallback\n",
+        );
+        check(
+            "fpath=(); autoload -r later && print deferred; fpath=(lib); later",
+            "deferred\nlater\n",
+        );
+        check(
+            "fpath=(lib); autoload -r pinned; fpath=(); pinned",
+            "pinned\n",
+        );
+        check(
+            "fpath=(lib); autoload +X early && print ready; fpath=(); early",
+            "ready\nearly\n",
+        );
+        check(
+            "fpath=(lib); autoload pinned; autoload -R pinned; fpath=(); pinned",
+            "pinned\n",
+        );
+    }
+
+    #[test]
+    fn autoload_required_lookup_aborts_only_the_subshell() {
+        let dir = tempfile::tempdir().unwrap();
         let (status, out, err) = crate::tests::eval_at(
-            r#"fpath=()
-autoload -d "$PWD/missing/fallback"
-autoload -r later
-autoload -R absent 2>/dev/null || print missing
-fpath=(lib)
-autoload +X fallback && fallback
-later
-autoload pinned
-autoload -R pinned
-fpath=()
-pinned"#, dir.path());
+            "fpath=(); (autoload -R absent 2>/dev/null || print caught; print continued); print parent $?",
+            dir.path(),
+        );
         assert_eq!(status.last, 0, "{err}");
-        assert_eq!(out, "missing\nfallback\nlater\npinned\n");
+        assert_eq!(out, "parent 1\n");
         assert_eq!(err, "");
     }
 

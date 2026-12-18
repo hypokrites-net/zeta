@@ -576,7 +576,11 @@ impl Shell<'_> {
         else {
             return Ok(entry);
         };
-        let (path, file) = self.autoload_file(name, path.as_deref(), self.functions.fallback.contains(name))?;
+        let (path, file) = self.autoload_file(
+            name,
+            path.as_deref(),
+            self.functions.fallback.contains(name),
+        )?;
         let raw = if zwc::is_digest(&path) {
             zwc::entry_source(file, &path, name)?
         } else {
@@ -868,7 +872,8 @@ impl Shell<'_> {
                 };
                 if registering && !matches!(f.kind, FunctionKind::Pending { .. })
                     || flags.contains('t') && !f.trace.nested
-                    || flags.contains('T') && !f.trace.local {
+                    || flags.contains('T') && !f.trace.local
+                {
                     continue;
                 }
                 let mut out = platform::file(fds, 1)?;
@@ -882,7 +887,10 @@ impl Shell<'_> {
             return Ok(status);
         }
         if flags.contains('X') && !plus {
-            let name = self.callstack.last().map(|frame| frame.name.clone())
+            let name = self
+                .callstack
+                .last()
+                .map(|frame| frame.name.clone())
                 .ok_or_else(|| Fault::error("autoload -X outside function"))?;
             let path = match args {
                 [] => None,
@@ -904,7 +912,9 @@ impl Shell<'_> {
         let mut status = 0;
         for arg in args {
             let file = std::path::Path::new(word::native(arg)?);
-            let name = file.file_name().ok_or_else(|| Fault::error("function name required"))?
+            let name = file
+                .file_name()
+                .ok_or_else(|| Fault::error("function name required"))?
                 .as_encoded_bytes();
             if let Some(f) = self.functions.get_mut(name)
                 && !matches!(f.kind, FunctionKind::Pending { .. })
@@ -915,22 +925,37 @@ impl Shell<'_> {
             }
             let path = (file.components().count() > 1).then(|| self.cwd.join(file));
             self.register_autoload(name, path, &flags)?;
-            if preload {
-                self.load_function(name)?;
+            if preload && let Err(error) = self.load_function(name) {
+                // +X tries every name and leaves unsuccessful entries pending.
+                status = self.report_at(error, fds, self.line);
+                if self.jump.is_some() {
+                    break;
+                }
             }
         }
         Ok(status)
     }
 
-    fn register_autoload(&mut self, name: &[u8], mut path: Option<PathBuf>, flags: &str) -> Result<()> {
-        let mut ksh = flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
+    fn register_autoload(
+        &mut self,
+        name: &[u8],
+        mut path: Option<PathBuf>,
+        flags: &str,
+    ) -> Result<()> {
+        let mut ksh =
+            flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
         let mut no_alias = flags.contains('U');
         let mut fallback = flags.contains('d');
         let mut sticky = self.sticky.clone();
         let mut trace = Trace::default();
         if let Some(f) = self.functions.get(name) {
             trace = f.trace;
-            if let FunctionKind::Pending {path: old, ksh: style, no_alias: unaliased} = &f.kind {
+            if let FunctionKind::Pending {
+                path: old,
+                ksh: style,
+                no_alias: unaliased,
+            } = &f.kind
+            {
                 if path.is_none() {
                     path = old.clone();
                     fallback |= self.functions.fallback.contains(name);
@@ -942,19 +967,31 @@ impl Shell<'_> {
                 sticky = f.sticky.clone();
             }
         }
-        if flags.contains(['r','R']) {
+        if flags.contains(['r', 'R']) {
             match self.autoload_file(name, path.as_deref(), fallback) {
                 Ok((resolved, _)) => path = Some(resolved),
-                Err(e) if flags.contains('R') => return Err(e),
+                Err(e) if flags.contains('R') => {
+                    // A required lookup aborts this input even in an OR list.
+                    self.abort_expansion();
+                    return Err(e);
+                }
                 Err(_) => {}
             }
         }
         trace.set(flags, true);
         let remember = fallback && path.is_some();
-        self.functions.insert(name.to_vec(), Function {
-            kind: FunctionKind::Pending {path, ksh, no_alias},
-            sticky, trace,
-        });
+        self.functions.insert(
+            name.to_vec(),
+            Function {
+                kind: FunctionKind::Pending {
+                    path,
+                    ksh,
+                    no_alias,
+                },
+                sticky,
+                trace,
+            },
+        );
         if remember {
             Arc::make_mut(&mut self.functions.fallback).insert(name.to_vec());
         }
@@ -1218,7 +1255,9 @@ stub second
 fpath=(lib)
 autoload +X lazy
 autoload +X lazy || print defined
-lazy"#, dir.path());
+lazy"#,
+            dir.path(),
+        );
         assert_eq!(status.last, 0, "{err}");
         assert_eq!(out, "first\nsecond\ndefined\nloaded\n", "{err}");
         assert_eq!(err, "");
@@ -1228,7 +1267,11 @@ lazy"#, dir.path());
     fn autoload_copy_preserves_alias_style_and_trace() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("original"), "print ARG $1").unwrap();
-        std::fs::write(dir.path().join("wrapped"), "print init; wrapped() { print $1 }").unwrap();
+        std::fs::write(
+            dir.path().join("wrapped"),
+            "print init; wrapped() { print $1 }",
+        )
+        .unwrap();
         let (status, out, err) = eval_at(
             r#"fpath=(.)
 alias -g ARG=expanded
@@ -1245,7 +1288,9 @@ autoload -k wrapped
 autoload +X wrapped
 print ready
 wrapped one
-wrapped two"#, dir.path());
+wrapped two"#,
+            dir.path(),
+        );
         assert_eq!(status.last, 0, "{err}");
         assert_eq!(out, "ARG quiet\nARG loud\nready\ninit\none\ntwo\n", "{err}");
         assert!(err.contains("loud") && !err.contains("quiet"), "{err}");
