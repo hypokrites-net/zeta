@@ -447,11 +447,12 @@ fn word_subscript_pattern_search() {
         r#"v='猫  beta beak'
            print -r -- "$v[(wr)b*]" "$v[(wR)b*]" "$v[(wi)b*]" "$v[(wI)b*]" "$v[(wi)x*]"
            v='one::two words::three'
-           print -r -- "$v[(s[::]r)t*]" "$v[(s[::]rn:2:)t*]""#,
+           print -r -- "$v[(s[::]r)t*]" "$v[(s[::]rn:2:)t*]"
+           print -r -- "$v[(ws[::]r)t*]" "$v[(ws[::]rn:2:)t*]""#,
         dir.path(),
     );
     assert_eq!((status.last, err.as_str()), (0, ""));
-    assert_eq!(out, "beta beak 4 9 0\ntwo words three\n");
+    assert_eq!(out, "beta beak 4 9 0\nt t\ntwo words three\n");
 }
 
 #[test]
@@ -541,6 +542,7 @@ impl<'a> SearchFlags<'a> {
 
     fn parse(mut flags: &'a str) -> Option<Self> {
         let mut search = Self::default();
+        let mut word_mode = false;
         let mut escapes = false;
         while !flags.is_empty() {
             let (letter, rest) = flags.split_at_checked(1)?;
@@ -548,7 +550,10 @@ impl<'a> SearchFlags<'a> {
             match letter {
                 "e" => search.exact = true,
                 "r" | "R" | "i" | "I" | "K" | "k" => search.mode = letter,
-                "w" => search.words = Some(WordSplit::Ifs),
+                "w" => {
+                    word_mode = true;
+                    search.words.get_or_insert(WordSplit::Ifs);
+                }
                 "f" => search.words = Some(WordSplit::Lines),
                 "p" => escapes = true,
                 "n" | "b" | "s" => {
@@ -590,6 +595,14 @@ impl<'a> SearchFlags<'a> {
                 || search.mode.is_empty() && (search.count.is_some() || search.begin.is_some()))
         {
             return None;
+        }
+        // A separator alone splits numeric subscripts, but pattern searches
+        // still operate on characters unless (w) selects word mode.
+        if !word_mode
+            && !search.mode.is_empty()
+            && matches!(search.words, Some(WordSplit::Separator(_)))
+        {
+            search.words = None;
         }
         Some(search)
     }
