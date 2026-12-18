@@ -264,9 +264,10 @@ fn equal_file_times_count_as_new() {
 }
 #[test]
 fn c_locale_diagnoses_unrepresentable_escapes() {
-    let (_, out, err) =
+    let (status, out, err) =
         eval(r#"LC_ALL=C; print -r -- $'a\u00e9b'; LC_ALL=C.UTF-8; print -r -- $'\u00e9'"#);
-    assert_eq!(out, "a?b\n\u{e9}\n");
+    assert_eq!(status.last, 1);
+    assert_eq!(out, "");
     assert!(err.contains("character not in range"));
 }
 #[test]

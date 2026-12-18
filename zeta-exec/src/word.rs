@@ -1,9 +1,26 @@
 //! Convert source and argument bytes at the native process boundary.
-#[cfg(windows)]
 use crate::Fault;
 use crate::Result;
 use std::ffi::OsStr;
 use zeta_lex::SourceEncoding;
+
+pub(crate) fn command_not_found(name: &[u8]) -> Fault {
+    let mut text = String::from("command not found: ");
+    for chunk in name.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for &byte in chunk.invalid() {
+            text.extend(
+                crate::expansion::visible_byte(byte)
+                    .into_iter()
+                    .map(char::from),
+            );
+        }
+    }
+    Fault {
+        code: 127,
+        ..Fault::error(text)
+    }
+}
 
 pub(crate) fn native(bytes: &[u8]) -> Result<&OsStr> {
     #[cfg(unix)]

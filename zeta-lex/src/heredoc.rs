@@ -167,7 +167,18 @@ pub fn dollar_quoted_in_locale(
     encoding: SourceEncoding,
     ascii: bool,
 ) -> (Vec<u8>, bool) {
-    let mut invalid = false;
+    let (bytes, replacements) = dollar_quoted_with_replacements(contents, encoding, ascii);
+    (bytes, replacements != 0)
+}
+
+/// Return the decoded bytes and the number of one-byte locale substitutions.
+/// Literal question marks are ordinary input and do not count as substitutions.
+pub fn dollar_quoted_with_replacements(
+    contents: &str,
+    encoding: SourceEncoding,
+    ascii: bool,
+) -> (Vec<u8>, usize) {
+    let mut replacements = 0;
     let mut bytes = Vec::new();
     let mut chars = contents.chars().peekable();
     while let Some(c) = chars.next() {
@@ -178,13 +189,13 @@ pub fn dollar_quoted_in_locale(
             if check && !bytes[start..].is_ascii() {
                 bytes.truncate(start);
                 bytes.push(b'?');
-                invalid = true;
+                replacements += 1;
             }
         } else {
             push_char(&mut bytes, c, encoding);
         }
     }
-    (bytes, invalid)
+    (bytes, replacements)
 }
 
 /// Decode one backslash escape for an arithmetic character constant, returning
