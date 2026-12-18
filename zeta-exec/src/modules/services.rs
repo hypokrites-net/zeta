@@ -1966,6 +1966,24 @@ mod tests {
     }
 
     #[test]
+    fn strftime_with_empty_tz_formats_epoch_in_utc() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let shell = &mut session.shell;
+        assert!(shell.modules.load("zsh/datetime", true));
+        let script = b"TZ=''; strftime -s stamp '%F %T %z %Z' 0";
+        assert_eq!(shell.evaluate(script, "test", &fds).unwrap(), 0);
+        // A host already on UTC can produce the same text via localtime.
+        let tz = shell.get("TZ").unwrap().scalar();
+        assert_eq!(fixed_zone(&tz), Some((0, "UTC".into())));
+        assert_eq!(
+            shell.get("stamp").unwrap().scalar(),
+            b"1970-01-01 00:00:00 +0000 UTC"
+        );
+    }
+
+    #[test]
     fn gamma_and_log_gamma_handle_negative_half() {
         let dir = tempfile::tempdir().unwrap();
         let mut session =

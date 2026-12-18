@@ -1,11 +1,11 @@
 //! Command aliases expand while a line is read, at token boundaries.
 //! A raw spelling is the alias key, so a quoted word does not match the
 //! unquoted name. POSIX_ALIASES also leaves reserved words as syntax.
-//! Aliases expanded since the last emitted token stay blocked, which stops
-//! `foo=bar` / `bar=foo` without ending the outer alias before its text is read.
+//! Each alias stays blocked until its replacement and all nested replacements
+//! have been scanned.
 
 use super::*;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use zeta_lex::heredoc::HereDoc;
 use zeta_lex::{Context, Kind};
 
@@ -83,7 +83,6 @@ pub(super) fn expand(
         alias: None,
     }];
     let mut output = String::new();
-    let mut chain = HashSet::new();
     let mut changed = false;
     let mut steps = 0usize;
     loop {
@@ -123,6 +122,7 @@ pub(super) fn expand(
             return Err(Fault::error("alias expansion too large"));
         }
         let alias_more = consume(&mut frames, seen.start);
+        pop_finished(&mut frames);
         let key = word::bytes(&seen.raw, encoding);
         let replacement = shell
             .global_aliases
@@ -145,11 +145,10 @@ pub(super) fn expand(
                 shell.suffix_aliases.get(&key[dot + 1..]).map(|v| (v, true))
             });
         if let Some((value, suffix)) = replacement
-            && !chain.contains(&key)
             && !shell.active_aliases.contains(&key)
             && !frames.iter().any(|f| f.alias.as_ref() == Some(&key))
         {
-            if frames.len() >= MAX_FRAMES || chain.len() >= MAX_FRAMES {
+            if frames.len() >= MAX_FRAMES {
                 return Err(Fault::error("alias expansion too large"));
             }
             output.push_str(&seen.gap);
@@ -170,17 +169,15 @@ pub(super) fn expand(
                 frames.push(Frame {
                     text,
                     pos: 0,
-                    alias: Some(key.clone()),
+                    alias: Some(key),
                 });
             }
-            chain.insert(key);
             changed = true;
             continue;
         }
         output.push_str(&seen.gap);
         output.push_str(&seen.raw);
         consume(&mut frames, seen.raw.len());
-        chain.clear();
         cursor.note(&seen);
         if seen.kind == Kind::Newline {
             cursor.drain_heredocs(&mut frames, &mut output)?;
@@ -302,15 +299,17 @@ fn consume(frames: &mut Vec<Frame>, mut n: usize) -> bool {
             break;
         };
         let avail = frame.text.len() - frame.pos;
-        if n < avail {
+        if n >= avail {
+            alias_more |= frame.alias.is_some() && frame.text.ends_with(' ');
+        }
+        // The last word may itself expand. Keep its parent on the stack
+        // under the replacement until the next token boundary.
+        if n <= avail {
             frame.pos += n;
             break;
         }
         n -= avail;
-        let done = frames.pop().unwrap();
-        if done.alias.is_some() && done.text.ends_with(' ') {
-            alias_more = true;
-        }
+        frames.pop();
     }
     alias_more
 }
@@ -584,4 +583,56 @@ fn keeps_command(raw: &str) -> bool {
             | "}"
             | "always"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_alias_positions_and_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"alias -g G=value P=print", "setup", &fds)
+            .unwrap();
+        for (source, expected) in [
+            ("P G mid G | P G", "print value mid value | print value"),
+            ("P >G G 2>>G < G", "print >value value 2>>value < value"),
+            (r#"P 'G' "G" \G Gx"#, r#"print 'G' "G" \G Gx"#),
+        ] {
+            assert_eq!(
+                sh.alias_input(source.as_bytes()).unwrap().as_ref(),
+                expected.as_bytes()
+            );
+        }
+        sh.evaluate(b"unalias -g 'G'", "remove", &fds).unwrap();
+        assert_eq!(sh.alias_input(b"P G").unwrap().as_ref(), b"print G");
+        sh.evaluate(b"setopt NO_ALIASES", "disable", &fds).unwrap();
+        assert_eq!(sh.alias_input(b"P P").unwrap().as_ref(), b"P P");
+    }
+
+    #[test]
+    fn global_alias_recursion_and_trailing_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"alias -g A=B B='one A ' S='self S' gap=' '; alias tail=expanded",
+            "setup",
+            &fds,
+        )
+        .unwrap();
+        let expanded = sh.alias_input(b"print gap gap A tail S S A tail").unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&expanded)
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            [
+                "print", "one", "A", "expanded", "self", "S", "self", "S", "one", "A", "expanded"
+            ]
+        );
+    }
 }
