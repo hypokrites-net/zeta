@@ -2281,3 +2281,91 @@ fn terminal_query_foot_and_fragmented_console_input() {
         );
     }
 }
+
+// Observed with a zsh 5.9 complete-word widget and COMPLETE_IN_WORD.
+#[test]
+fn completion_specs_at_word_edges() {
+    for (spec, candidate, keys) in [
+        ("b:x=f", "foo", "xoo"),
+        ("b:{a-z}={A-Z}", "Foo", "fo"),
+        ("e:{a-z}={A-Z}", "foO", "foo\x02\x02"),
+        ("e:x=", "foo", "fox\x02\x02"),
+        ("b:=*", "fofoo", "foo"),
+        ("e:x=o", "foo", "fox\x02\x02"),
+        ("b:=*", "zoofoo", "fo"),
+        ("e:=*", "foobar", "foo\x02\x02"),
+        ("l:|=*", "zoofoo", "fo"),
+        ("b:=foo", "foobar", "bar"),
+        ("e:=bar", "foobar", "foo\x02\x02"),
+        ("m:{a-z}={A-Z} r:|[._-]=*", "FOO.bar", "f.b"),
+    ] {
+        let mut s = session();
+        eval(
+            &mut s,
+            &format!(
+                "_item() {{ compadd -M '{spec}' -- {candidate}; }}; zle -C item .complete-word _item; bindkey '^I' item"
+            ),
+        );
+        let mut t = Scripted::default();
+        t.keys(format!("pick {keys}\t").as_bytes());
+        assert_eq!(
+            play(&mut s, &mut t, false).0,
+            format!("pick {candidate} "),
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn compset_ranges_and_occurrences() {
+    for (op, expected) in [
+        ("-p -1", "1|4|pick one two abc end||a:b:c|x:y:z|"),
+        ("-s -1", "1|4|pick one two abc end||a:b:c|x:y:z|"),
+        ("-P 1 '*:'", "0|4|pick one two abc end|a:|b:c|x:y:z|"),
+        ("-P 0 '*:'", "1|4|pick one two abc end||a:b:c|x:y:z|"),
+        ("-S -2 ':*'", "0|4|pick one two abc end||a:b:c|x:y|:z"),
+        ("-S 1 ':*'", "0|4|pick one two abc end||a:b:c|x:y|:z"),
+        ("-n -2 -2", "0|1|abc||a:b:c|x:y:z|"),
+        ("-n 2 3", "1|4|pick one two abc end||a:b:c|x:y:z|"),
+        ("-N one end", "0|2|two abc||a:b:c|x:y:z|"),
+        ("-N one abc", "1|4|pick one two abc end||a:b:c|x:y:z|"),
+        ("-N one z", "0|2|two abc end||a:b:c|x:y:z|"),
+    ] {
+        let mut s = session();
+        eval(
+            &mut s,
+            &format!(
+                r#"_item() {{
+            words=(pick one two abc end); CURRENT=4; PREFIX=a:b:c; SUFFIX=x:y:z
+            compset {op}
+            print -r -- "$?|$CURRENT|$words|$IPREFIX|$PREFIX|$SUFFIX|$ISUFFIX"
+        }}; zle -C item .complete-word _item; bindkey '^I' item"#
+            ),
+        );
+        let mut t = Scripted::default();
+        t.keys(b"pick one two abc\t");
+        play(&mut s, &mut t, false);
+        assert_eq!(output(&s, 1), format!("{expected}\n"), "{op}");
+    }
+}
+
+#[test]
+fn compset_quoted_words() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"_item() {
+        compset -q
+        print -r -- "$?|$CURRENT|$words|$PREFIX|$QIPREFIX"
+        compadd -- checkout
+    }; zle -C item .complete-word _item; bindkey '^I' item"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"pick \"git che\t");
+    let line = play(&mut s, &mut t, false).0;
+    assert_eq!(output(&s, 1), "0|2|git che|che|\"git \n");
+    assert_eq!(line, "pick \"git checkout");
+    let mut t = Scripted::default();
+    t.keys(b"pick \"git che\"\x02\t");
+    assert_eq!(play(&mut s, &mut t, false).0, "pick \"git checkout\"");
+}
