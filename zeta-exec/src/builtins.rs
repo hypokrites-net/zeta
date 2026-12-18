@@ -1562,7 +1562,8 @@ impl Shell<'_> {
                     return Err(Fault::error("invalid named reference"));
                 }
                 let depth = self.scopes.len();
-                p.reference_depth = Some(depth.saturating_sub(usize::from(flags.contains('u'))));
+                p.reference_upscope = flags.contains('u');
+                p.reference_depth = Some(depth.saturating_sub(usize::from(p.reference_upscope)));
                 p.readonly |= flags.contains('r');
                 let uninitialized = value.is_none();
                 let data = match value {

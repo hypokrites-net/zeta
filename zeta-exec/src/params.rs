@@ -353,6 +353,8 @@ pub(crate) struct Parameter {
     pub live_options: bool,
     pub hide_value: bool,
     pub reference_depth: Option<usize>,
+    pub reference_upscope: bool,
+    pub reference_expired: bool,
 }
 
 impl Runtime {
@@ -607,14 +609,20 @@ impl Shell<'_> {
     // A local declared after the reference can hide its referent. The saved
     // binding in the first intervening scope is the one visible to the alias.
     pub(super) fn reference_binding(&self, name: &str) -> Result<(String, Option<usize>)> {
+        self.resolve_reference(name).map(|(n, slot, _)| (n, slot))
+    }
+
+    fn resolve_reference(&self, name: &str) -> Result<(String, Option<usize>, bool)> {
         let mut name = name.to_owned();
         let mut depth = self.scopes.len();
+        let mut expired = false;
         let mut seen = HashSet::new();
         loop {
             let slot = (depth..self.scopes.len()).find(|&i| self.scopes[i].contains_key(&name));
             let p = self.binding_parameter(&name, slot);
-            if let Some((level, target)) =
-                p.and_then(|p| Some((p.reference_depth?, p.data.clone().scalar())))
+            if let Some(p) = p
+                && let Some(level) = p.reference_depth
+                && let target = p.data.clone().scalar()
                 && !target.is_empty()
             {
                 if !seen.insert((name, slot)) {
@@ -622,10 +630,11 @@ impl Shell<'_> {
                 }
                 name = String::from_utf8(target)
                     .map_err(|_| Fault::error("invalid named reference"))?;
+                expired = p.reference_expired;
                 depth = level.min(self.scopes.len());
                 continue;
             }
-            return Ok((name, slot));
+            return Ok((name, slot, expired));
         }
     }
     pub(super) fn binding_parameter(&self, name: &str, slot: Option<usize>) -> Option<&Parameter> {
@@ -1219,7 +1228,15 @@ impl Shell<'_> {
             .get(base)
             .is_some_and(|p| p.reference_depth.is_some())
         {
-            let (target_name, slot) = self.reference_binding(base)?;
+            let (target_name, slot, expired) = self.resolve_reference(base)?;
+            if expired
+                && slot.is_none()
+                && !self.variables.contains_key(&target_name)
+                && self.environment.get(&target_name).is_none()
+            {
+                self.substitution_status = Some(1);
+                return Ok(());
+            }
             if let Some(i) = slot {
                 let saved = &self.scopes[i][&target_name];
                 if saved.parameter.is_none()
@@ -1243,6 +1260,68 @@ impl Shell<'_> {
         self.assign_direct(target, data, append, fds)
     }
 
+    // Only references that survive their target's frame need work on return.
+    fn track_reference(&mut self, name: &str, depth: usize) {
+        if depth > 0
+            && self.scopes[depth - 1]
+                .get(name)
+                .is_none_or(|saved| saved.parameter.is_some())
+        {
+            self.scoped_references
+                .entry(depth)
+                .or_default()
+                .insert(name.into());
+        }
+    }
+
+    pub(super) fn leave_parameter_scope(&mut self) {
+        let depth = self.scopes.len();
+        let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
+        let Some(names) = self.scoped_references.remove(&depth) else {
+            self.restore(scope);
+            return;
+        };
+        let removed: HashSet<_> = scope.keys().cloned().collect();
+        self.restore(scope);
+        for name in names {
+            // A chain may have initialized a reference hidden by a local.
+            for slot in (0..self.scopes.len()).map(Some).chain([None]) {
+                if slot.is_some_and(|i| !self.scopes[i].contains_key(&name)) {
+                    continue;
+                }
+                // A later declaration may have removed or retargeted the reference.
+                let Some(p) = self
+                    .binding_parameter(&name, slot)
+                    .filter(|p| p.reference_depth == Some(depth))
+                else {
+                    continue;
+                };
+                let mut p = p.clone();
+                let target = p.data.clone().scalar();
+                let Ok(target) = std::str::from_utf8(&target) else {
+                    continue;
+                };
+                let outer = self
+                    .scopes
+                    .iter()
+                    .rposition(|s| s.contains_key(target))
+                    .map_or(0, |i| i + 1);
+                p.reference_depth = Some(outer);
+                // A never-defined target can still be created by an assignment.
+                // Only a binding actually removed by this return can expire.
+                p.reference_expired = removed.contains(target)
+                    && !self.variables.contains_key(target)
+                    && self.environment.get(target).is_none();
+                self.track_reference(&name, outer);
+                if let Some(i) = slot {
+                    self.scopes[i].get_mut(&name).unwrap().parameter = Some(p);
+                } else {
+                    self.variables.insert(name.clone(), p);
+                }
+            }
+        }
+    }
+
     pub(super) fn set_reference(
         &mut self,
         name: &str,
@@ -1259,7 +1338,9 @@ impl Shell<'_> {
                 String::from_utf8_lossy(target)
             )));
         }
-        if p.reference_depth == Some(self.scopes.len())
+        // A delayed initializer sees the caller's current locals. Only -u
+        // fixes the lookup boundary at declaration time.
+        if !p.reference_upscope
             && let Ok(target_name) = std::str::from_utf8(target)
             && (self.variables.contains_key(target_name)
                 || self.environment.get(target_name).is_some()
@@ -1276,6 +1357,12 @@ impl Shell<'_> {
                     i + 1
                 }
             }));
+        }
+        p.reference_expired = false;
+        if !target.is_empty()
+            && let Some(depth) = p.reference_depth
+        {
+            self.track_reference(name, depth);
         }
         p.data = value;
         let saved = self.snapshot(name);
