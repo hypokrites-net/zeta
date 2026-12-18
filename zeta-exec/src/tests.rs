@@ -6981,6 +6981,10 @@ fn network_port_range() -> std::ops::RangeInclusive<u16> {
     }
 }
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "ztcp -l listens on 0.0.0.0 like zsh; Windows Firewall asks for every new test binary"
+)]
 fn network_tcp_table() {
     let port = network_port_range()
         .rev()
