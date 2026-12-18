@@ -5362,6 +5362,34 @@ fn mapfile_preserves_binary_and_crlf_and_expands_missing_as_empty() {
 }
 
 #[test]
+#[cfg(windows)]
+fn mapfile_keys_do_not_open_files_for_reading() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("locked");
+    fs::write(&path, b"content").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/mapfile
+        print -r -- ${(k)mapfile}
+        print -r -- ${(ok)mapfile[@]}
+        ref=mapfile
+        print -r -- ${(Pk)ref}
+        print -r -- "<${mapfile[locked]}>""#,
+        dir.path(),
+    );
+    drop(lock);
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "locked\nlocked\nlocked\n<>\n");
+}
+
+#[test]
 fn mapfile_keys_include_files_beyond_the_value_read_limit() {
     let dir = tempdir().unwrap();
     fs::File::create(dir.path().join("large"))
@@ -5371,13 +5399,15 @@ fn mapfile_keys_include_files_beyond_the_value_read_limit() {
     let (status, out, err) = eval_at(
         r#"zmodload zsh/mapfile
         print -r -- ${(ok)mapfile}
+        print -r -- ${(k)mapfile[large]}
         mapfile[new]=value
         print -r -- ${(ok)mapfile}
+        print -r -- ${(kv)mapfile[new]}
         print -r -- ${(v)mapfile}"#,
         dir.path(),
     );
     assert_eq!((status.last, err.as_str()), (0, ""));
-    assert_eq!(out, "large\nlarge new\nvalue\n");
+    assert_eq!(out, "large\nlarge\nlarge new\nnew value\nvalue\n");
 }
 
 #[test]

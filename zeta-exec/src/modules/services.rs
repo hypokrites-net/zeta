@@ -523,7 +523,7 @@ impl Shell<'_> {
             "terminfo" => Data::association(self.terminal_caps()),
             "ZCURSES_WINDOWS" | "zcurses_windows" => self.modules.curses.names(),
             "ZCURSES_ATTRS" | "zcurses_attrs" => curses::attributes(),
-            "mapfile" => Data::association(self.mapfile_scan()),
+            "mapfile" => Data::association(self.mapfile_scan(false)),
             ".zle.hlgroups" => Data::Association(self.hlgroups.0.clone()),
             ".zle.sgr" => Data::association(
                 self.hlgroups
@@ -591,7 +591,7 @@ impl Shell<'_> {
             Err(e) => Err(Fault::path(&String::from_utf8_lossy(key), e)),
         }
     }
-    fn mapfile_scan(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    pub(crate) fn mapfile_scan(&self, keys_only: bool) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut map = BTreeMap::new();
         let Ok(entries) = std::fs::read_dir(&self.cwd) else {
             return map;
@@ -599,7 +599,14 @@ impl Shell<'_> {
         for entry in entries.flatten() {
             let name = entry.file_name().as_encoded_bytes().to_vec();
             // Avoid opening special files such as FIFOs during enumeration.
-            if !entry.path().is_file() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !(kind.is_file() || kind.is_symlink() && entry.path().is_file()) {
+                continue;
+            }
+            if keys_only {
+                map.insert(name, Vec::new());
                 continue;
             }
             let Some((file, size)) = self.mapfile_open(&name) else {
