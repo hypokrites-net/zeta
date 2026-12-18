@@ -630,8 +630,9 @@ fn run_trials(
         if let Some(zsh) = zsh {
             let mut native = Duration::ZERO;
             for _ in 0..3 {
-                native =
-                    native.max(measure(zsh, powerline, false, trials().next().unwrap())?.start);
+                let sample = measure(zsh, powerline, false, trials().next().unwrap())
+                    .map_err(|e| io::Error::other(format!("native zsh {zsh:?}: {e}")))?;
+                native = native.max(sample.start);
             }
             println!("worst startup: zeta {slowest_start:?}, zsh {native:?}");
             pass &= slowest_start <= native;
@@ -868,6 +869,26 @@ fn trial_exit_accepts_the_baseline_and_rejects_a_single_key_regression() {
         .unwrap();
         assert_eq!(outcome, !over);
     }
+}
+
+#[test]
+fn a_failed_native_start_is_an_error_that_names_the_shell() {
+    let error = run_trials(
+        OsStr::new("zeta"),
+        Some(OsStr::new("zsh")),
+        |shell, _, _, _| {
+            if shell == "zsh" {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok(Sample {
+                start: Duration::ZERO,
+                keys: vec![Duration::ZERO; KEYS.len()],
+                child: Some(vec![Duration::ZERO; KEYS.len()]),
+            })
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().starts_with("native zsh \"zsh\": "));
 }
 
 #[test]
