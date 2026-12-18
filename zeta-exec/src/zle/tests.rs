@@ -1837,6 +1837,81 @@ fn status_message_is_cleared_before_a_widget_prints_the_buffer() {
 }
 
 #[test]
+fn vi_clipboard_paste() {
+    for (keys, selection, expected) in [
+        ("\"*p", "p", "echo abc"),
+        ("\"*P", "p", "echoabc "),
+        ("v\"*p", "p", "echoabc"),
+        ("\"+p", "c", "echo abc"),
+    ] {
+        for fragmented in [false, true] {
+            let mut s = session();
+            eval(
+                &mut s,
+                r#"capture() { print -r -- "[$BUFFER]"; BUFFER=''; zle accept-line; }
+                zle -N capture
+                bindkey -M vicmd '^F' capture"#,
+            );
+            let mut t = Scripted {
+                queries: true,
+                ..Default::default()
+            };
+            t.keys(b"\x1b[?0;cbindkey -v\necho \x1b");
+            t.keys(keys.as_bytes());
+            let reply = format!("\x1b]52;{selection};YWJj\x07");
+            for chunk in reply
+                .as_bytes()
+                .chunks(if fragmented { 2 } else { reply.len() })
+            {
+                if fragmented {
+                    t.events.push_back(Input::Resize);
+                }
+                t.keys(chunk);
+            }
+            t.keys(b"\x06exit\n");
+            s.edit(&mut t).unwrap();
+            assert_eq!(output(&s, 1), format!("[{expected}]\n"), "{keys}");
+            assert_eq!(
+                String::from_utf8_lossy(&t.output)
+                    .matches(&format!("\x1b]52;{selection};?"))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn vi_clipboard_typeahead_and_timeout() {
+    for (reply, expected) in [
+        (&b"\x1b]52;p;w6k=\x1b\\"[..], "aé!"),
+        (&b"\x1b]52;p;bad!\x07"[..], "a!"),
+        (&b""[..], "a!"),
+    ] {
+        let mut s = session();
+        eval(&mut s, "bindkey -v; .term.querywait=5");
+        let mut t = Scripted {
+            queries: true,
+            ..Default::default()
+        };
+        t.keys(b"a\x1b\"*pa!");
+        t.keys(reply);
+        if reply.is_empty() {
+            t.events.push_back(Input::Timeout);
+        }
+        t.keys(b"\r");
+        assert_eq!(play(&mut s, &mut t, true).0, expected);
+        let waits = &t.waits[5..t.waits.len() - 1];
+        assert!(
+            waits
+                .iter()
+                .all(|d| d.is_some_and(|v| v <= Duration::from_millis(50)))
+        );
+        assert!(waits.windows(2).all(|pair| pair[1] <= pair[0]));
+    }
+}
+
+#[test]
 fn terminal_query_at_start_preserves_interleaved_typing() {
     let mut s = session();
     let dir = tempdir().unwrap();
