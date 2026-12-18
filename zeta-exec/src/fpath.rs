@@ -258,9 +258,74 @@ fn join(paths: &[PathBuf]) -> OsString {
     env::join_paths(paths.iter().filter_map(|p| super::word::native(p).ok())).unwrap_or_default()
 }
 
+impl super::Shell<'_> {
+    pub(super) fn autoload_file(
+        &mut self,
+        name: &[u8],
+        path: Option<&Path>,
+        fallback: bool,
+    ) -> super::Result<(PathBuf, File)> {
+        if let Some(path) = path {
+            match open(path, &self.automatic_fpath) {
+                Ok(file) => return Ok((path.to_owned(), file)),
+                Err(e) if fallback && e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(super::Fault::path(&path.to_string_lossy(), e)),
+            }
+        }
+        self.function_file(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoload_default_path_and_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("lib")).unwrap();
+        for name in ["fallback", "pinned", "later", "early"] {
+            fs::write(dir.path().join("lib").join(name), format!("print {name}")).unwrap();
+        }
+        let check = |script: &str, expected: &str| {
+            let (status, out, err) = crate::tests::eval_at(script, dir.path());
+            assert_eq!(status.last, 0, "{script}: {err}");
+            assert_eq!(out, expected, "{script}: {err}");
+            assert_eq!(err, "", "{script}");
+        };
+        check(
+            r#"fpath=(); autoload -d "$PWD/missing/fallback"; fpath=(lib); fallback"#,
+            "fallback\n",
+        );
+        check(
+            "fpath=(); autoload -r later && print deferred; fpath=(lib); later",
+            "deferred\nlater\n",
+        );
+        check(
+            "fpath=(lib); autoload -r pinned; fpath=(); pinned",
+            "pinned\n",
+        );
+        check(
+            "fpath=(lib); autoload +X early && print ready; fpath=(); early",
+            "ready\nearly\n",
+        );
+        check(
+            "fpath=(lib); autoload pinned; autoload -R pinned; fpath=(); pinned",
+            "pinned\n",
+        );
+    }
+
+    #[test]
+    fn autoload_required_lookup_aborts_only_the_subshell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at(
+            "fpath=(); (autoload -R absent 2>/dev/null || print caught; print continued); print parent $?",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "parent 1\n");
+        assert_eq!(err, "");
+    }
 
     fn trusted_tempdir() -> tempfile::TempDir {
         let candidates: Vec<Option<PathBuf>> = vec![
