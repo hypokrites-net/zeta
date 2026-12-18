@@ -2445,7 +2445,7 @@ impl<'a> Shell<'a> {
                 let name = String::from_utf8_lossy(name);
                 self.leave_shell(&name, args, fds)
             }
-            Some(b"cd") => self.cd(args, fds).map_err(|e| Fault {
+            Some(b"cd") => self.change_directory("cd", args, fds).map_err(|e| Fault {
                 builtin: Some("cd"),
                 ..e
             }),
@@ -2511,17 +2511,6 @@ impl<'a> Shell<'a> {
         Ok(code)
     }
 
-    fn cd(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let stack = if self.options.contains("autopushd") {
-            let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
-            stack.insert(0, word::directory_bytes(&self.cwd));
-            Some(stack)
-        } else {
-            None
-        };
-        self.change_directory(args, fds, stack)
-    }
-
     fn abbreviate_home(&mut self, entries: &mut [Vec<u8>]) {
         let Some(home) = self.get("HOME").map(Data::scalar).filter(|h| !h.is_empty()) else {
             return;
@@ -2574,27 +2563,12 @@ impl<'a> Shell<'a> {
         Ok(0)
     }
 
-    fn change_directory(
+    fn resolve_directory(
         &mut self,
-        args: &[Vec<u8>],
-        fds: &Descriptors,
-        stack: Option<Vec<Vec<u8>>>,
-    ) -> Result<i32> {
-        let (physical, quiet, no_symlinks, args) = self.directory_flags(args, true);
-        let dest = match args {
-            [] => PathBuf::from(word::native(
-                &self
-                    .get("HOME")
-                    .ok_or_else(|| Fault::error("HOME not set"))?
-                    .scalar(),
-            )?),
-            [s] if s == b"-" => self
-                .old_cwd
-                .clone()
-                .ok_or_else(|| Fault::error("OLDPWD not set"))?,
-            [s] => PathBuf::from(word::native(s)?),
-            _ => return Err(Fault::error("too many arguments")),
-        };
+        dest: PathBuf,
+        physical: bool,
+        no_symlinks: bool,
+    ) -> Result<(PathBuf, bool)> {
         let mut search = vec![];
         if dest.is_relative() && !dest.starts_with(".") && !dest.starts_with("..") {
             if let Some(Parameter {
@@ -2655,28 +2629,14 @@ impl<'a> Shell<'a> {
                 selected = Some((path, self.options.contains("interactive")));
             }
         }
-        let (path, searched) = selected.ok_or_else(|| {
+        selected.ok_or_else(|| {
             Fault::path(
                 &dest.to_string_lossy(),
                 failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()),
             )
-        })?;
-        if let Some(stack) = stack {
-            self.assign("dirstack", Data::Array(stack), false, fds)?;
-        }
-        self.old_cwd = Some(std::mem::replace(&mut self.cwd, path));
-        let old = self.old_cwd.clone().unwrap();
-        let cwd = self.cwd.clone();
-        self.environment.set("OLDPWD", old.as_os_str());
-        self.environment.set("PWD", cwd.as_os_str());
-        if !quiet
-            && !self.options.contains("cdsilent")
-            && (searched || args.first().is_some_and(|s| s == b"-"))
-        {
-            writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;
-        }
-        Ok(0)
+        })
     }
+
     fn external(
         &self,
         name: &[u8],
