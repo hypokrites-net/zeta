@@ -429,15 +429,15 @@ mod tests {
     #[test]
     fn removing_the_owner_mark_fails() {
         let doc = DOC.replace(
-            "| deferred | `example` | **in scope for 1.0**",
-            "| deferred | `example` |",
+            "| deferred | `vared` | **in scope for 1.0**",
+            "| deferred | `vared` |",
         );
         assert_ne!(doc, DOC);
         let problems = problems_for(&doc);
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "example: expected confirmed 1.0 scope"),
+                .any(|problem| problem == "vared: expected confirmed 1.0 scope"),
             "{problems:#?}"
         );
     }
