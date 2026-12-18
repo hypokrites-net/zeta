@@ -786,6 +786,24 @@ mod tests {
     }
 
     #[test]
+    fn damaged_header_warns_at_source_line_and_runs_plain_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("lib")).unwrap();
+        std::fs::write(root.join("lib/task"), "print ran\n").unwrap();
+        let (status, out, err) = crate::tests::eval_at("zcompile lib/task", root);
+        assert_eq!((status.last, out.as_str(), err.as_str()), (0, "", ""));
+        let path = root.join("lib/task.zwc");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let count = super::MAGIC.len() + 4;
+        bytes[count..count + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+        let (status, out, err) = crate::tests::eval_at("eval '( :\n :\n source lib/task )'", root);
+        assert_eq!((status.last, out.as_str()), (0, "ran\n"));
+        assert_eq!(err, "(eval):3: lib/task.zwc: invalid description: task\n");
+    }
+
+    #[test]
     fn zcompile_lists_digests_and_refuses_foreign_or_stale() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
