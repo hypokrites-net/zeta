@@ -117,7 +117,8 @@ impl Shell<'_> {
             .filter(|v| !v.is_empty())
             .map(|p| word::native(&p).map(|n| self.cwd.join(n)))
             .transpose()?;
-        let opt = |s: &str| self.options.contains(s);
+        let options = self.options;
+        let opt = |s: &str| options.contains(s);
         let settings = Settings {
             size: size_limit,
             save,
@@ -138,6 +139,7 @@ impl Shell<'_> {
             self.history.deduplicate();
         }
         self.history.settings = settings;
+        self.history.configure_save_options(opt);
         self.history.resize();
         Ok(())
     }

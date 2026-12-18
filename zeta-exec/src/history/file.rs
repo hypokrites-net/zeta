@@ -12,6 +12,15 @@ pub enum WriteMode {
     Replace,
     Append,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePolicy {
+    Export,      // Plain fc -W / -A
+    Incremental, // fc -WI / -AI
+    Event,       // INC_APPEND_HISTORY / SHARE_HISTORY
+    Session,     // Shell exit or history stack pop
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
     start: u64,
@@ -439,26 +448,48 @@ impl History {
         mode: WriteMode,
         incremental: bool,
     ) -> io::Result<()> {
+        let policy = if incremental {
+            WritePolicy::Incremental
+        } else {
+            WritePolicy::Export
+        };
+        self.write_history(path, mode, policy)
+    }
+    fn write_history(
+        &mut self,
+        path: &Path,
+        mode: WriteMode,
+        policy: WritePolicy,
+    ) -> io::Result<()> {
         if self.settings.save == 0 {
             return Ok(());
         }
         let append = mode == WriteMode::Append;
-        let held = lock(path, append)?;
+        let held = lock(path, append || self.rewrite_in_place)?;
         let mut records = if append {
             load(held.file.as_ref())?
         } else {
             vec![]
         };
-        self.write_locked(held, &mut records, incremental, append)
+        self.write_locked(held, &mut records, policy, append)
     }
     fn write_locked(
         &mut self,
         mut held: HistoryLock,
         records: &mut Vec<Record>,
-        incremental: bool,
+        policy: WritePolicy,
         append: bool,
     ) -> io::Result<()> {
-        let prior = records.len();
+        // zsh rewrites through a SAVEHIST-sized list after a skip-old write.
+        // Per-command appends defer that rewrite until the file is over the margin.
+        let save = self.settings.save;
+        let (incremental, compact) = match policy {
+            WritePolicy::Export => (false, false),
+            WritePolicy::Incremental => (true, true),
+            WritePolicy::Event => (true, records.len() > save.saturating_add(save / 5)),
+            WritePolicy::Session => (append, append),
+        };
+        let mut prior = records.len();
         let extended = self.settings.extended || self.settings.share;
         for e in self.entries.iter() {
             if !e.temporary && !(incremental && e.written) {
@@ -469,22 +500,45 @@ impl History {
                 });
             }
         }
-        if incremental && prior == records.len() && append {
+        if policy == WritePolicy::Event && prior == records.len() {
             return Ok(());
         }
-        // Appended files may pass SAVEHIST by SAVEHIST/5. A write that finds
-        // the file already past that margin rewrites the newest SAVEHIST lines.
-        // Replacing the file has no margin.
-        let save = self.settings.save;
-        let margin = save.saturating_add(save / 5);
-        let keep = if !append || prior > margin {
+        // A session replacement filters duplicates even without a second pass.
+        let original_prior = prior;
+        if self.save_no_dups && (compact || policy == WritePolicy::Session) {
+            let mut seen = std::collections::HashSet::new();
+            let mut index = records.len();
+            records.reverse();
+            records.retain(|r| {
+                index -= 1;
+                let unique = seen.insert(r.command.clone());
+                if !unique && index < original_prior {
+                    prior -= 1;
+                }
+                unique
+            });
+            records.reverse();
+        }
+        let keep = if compact {
             records.len().saturating_sub(save)
         } else {
             0
         };
+        // Exit can compact an already appended file with no unwritten events.
+        let append_only = append && prior == original_prior && keep == 0;
+        if append_only && records.len() == prior {
+            return Ok(());
+        }
         let target = &held.path;
-        if append
-            && keep == 0
+        let rewrite = |file: &File| -> io::Result<()> {
+            let mut out = io::BufWriter::new(file);
+            for (i, r) in records.iter().enumerate().skip(keep) {
+                encode(&mut out, r, if i < prior { r.start != 0 } else { extended })?;
+            }
+            out.flush()?;
+            file.sync_all()
+        };
+        if append_only
             && let Some(mut file) = held.file.as_ref()
             && private_history(file)?
         {
@@ -507,6 +561,14 @@ impl History {
             }
             held.validate()?;
             append_data(file, &data, File::sync_data)?;
+        } else if self.rewrite_in_place
+            && let Some(mut file) = held.file.as_ref()
+            && private_history(file)?
+        {
+            held.validate()?;
+            file.rewind()?;
+            file.set_len(0)?;
+            rewrite(file)?;
         } else {
             let metadata = held.file.as_ref().map(File::metadata).transpose()?;
             let parent = target
@@ -517,15 +579,8 @@ impl History {
             if metadata.is_some() {
                 crate::platform::check_history_replacement(target)?;
             }
-            let mut file = private_temp(parent, metadata.as_ref())?;
-            {
-                let mut out = io::BufWriter::new(file.as_file_mut());
-                for (i, r) in records.iter().enumerate().skip(keep) {
-                    encode(&mut out, r, if i < prior { r.start != 0 } else { extended })?;
-                }
-                out.flush()?;
-            }
-            file.as_file().sync_all()?;
+            let file = private_temp(parent, metadata.as_ref())?;
+            rewrite(file.as_file())?;
             held.publish(file)?;
         }
         for e in std::sync::Arc::make_mut(&mut self.entries) {
@@ -561,7 +616,7 @@ impl History {
         }
         let number = staged.record(command, start);
         if staged.settings.save > 0 {
-            staged.write_locked(held, &mut records, true, true)?;
+            staged.write_locked(held, &mut records, WritePolicy::Event, true)?;
         }
         *self = staged;
         Ok(number)
@@ -569,14 +624,14 @@ impl History {
     pub fn save(&mut self) -> io::Result<()> {
         if let Some(path) = self.settings.file.clone() {
             let append = self.settings.append || self.settings.incremental || self.settings.share;
-            self.write_file(
+            self.write_history(
                 &path,
                 if append {
                     WriteMode::Append
                 } else {
                     WriteMode::Replace
                 },
-                append,
+                WritePolicy::Session,
             )?;
         }
         Ok(())
@@ -668,7 +723,7 @@ mod tests {
         history.record(b"new", 1);
         assert!(
             history
-                .write_locked(held, &mut vec![], false, false)
+                .write_locked(held, &mut vec![], WritePolicy::Export, false)
                 .is_err()
         );
         assert_eq!(fs::read(path).unwrap(), b"replacement\n");
@@ -901,7 +956,6 @@ mod tests {
         a.accept(b"three", 3).unwrap();
         assert!(a.entries[1].foreign);
         b.accept(b"four", 4).unwrap();
-        b.save().unwrap();
         // SAVEHIST 3 has a zero 20% step, so the fourth line is still appended.
         assert_eq!(
             load(Some(&File::open(&path).unwrap()))
@@ -913,16 +967,15 @@ mod tests {
         );
         assert_eq!(b.entries.len(), 4);
         b.accept(b"five", 5).unwrap();
+        let trimmed = file_commands(&path);
         assert_eq!(
-            load(Some(&File::open(&path).unwrap()))
-                .unwrap()
-                .iter()
-                .map(|r| &*r.command)
-                .collect::<Vec<_>>(),
+            trimmed.iter().map(Vec::as_slice).collect::<Vec<_>>(),
             [&b"three"[..], b"four", b"five"]
         );
         assert_eq!(b.entries.len(), 5);
         assert!(!b.entries.iter().any(|e| e.foreign && e.command == b"two"));
+        b.save().unwrap();
+        assert_eq!(file_commands(&path), trimmed);
     }
 
     fn session(path: &Path, save: usize, size: usize, share: bool, incremental: bool) -> History {
@@ -934,6 +987,134 @@ mod tests {
         history.settings.incremental = incremental;
         history.settings.extended = false;
         history
+    }
+
+    fn option_history(path: &Path, option: &str, enabled: bool) -> History {
+        let mut h = session(path, 10, 20, false, false);
+        h.configure_save_options(|name| {
+            if name == option {
+                enabled
+            } else {
+                name == "histsavebycopy"
+            }
+        });
+        h
+    }
+
+    #[test]
+    fn save_no_dups_keeps_newest_across_incremental_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = option_history(&path, "histsavenodups", true);
+        h.settings.extended = true;
+        h.settings.incremental = true;
+        h.accept(b"first", 1).unwrap();
+        h.accept(b"echo a", 2).unwrap();
+        h.accept(b"middle", 3).unwrap();
+        h.accept(b"echo a", 4).unwrap();
+        // Until the session is saved, each append preserves the earlier events.
+        let export = dir.path().join("export");
+        h.write_file(&export, WriteMode::Replace, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&export).unwrap());
+        h.save().unwrap();
+        assert_eq!(h.entries().len(), 4);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b": 1:0;first\n: 3:0;middle\n: 4:0;echo a\n"
+        );
+        h.settings.save = 3;
+        h.accept(b"first", 5).unwrap();
+        assert_eq!(file_commands(&path).len(), 4);
+        h.save().unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b": 3:0;middle\n: 4:0;echo a\n: 5:0;first\n"
+        );
+        h.accept(b"last", 6).unwrap();
+        assert_eq!(file_commands(&path).len(), 4);
+        h.save().unwrap();
+        assert_eq!(
+            fs::read(path).unwrap(),
+            b": 4:0;echo a\n: 5:0;first\n: 6:0;last\n"
+        );
+    }
+
+    #[test]
+    fn save_no_dups_preserves_distinct_spacing_on_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = option_history(&path, "histsavenodups", true);
+        h.settings.incremental = true;
+        h.accept(b"echo  a", 1).unwrap();
+        h.accept(b"echo a", 2).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"echo  a\necho a\n");
+    }
+
+    #[test]
+    fn plain_fc_exports_all_events_even_with_save_no_dups() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell =
+            crate::Interactive::with_io(dir.path().into(), Default::default(), true).unwrap();
+        for line in [
+            " SAVEHIST=2",
+            " setopt hist_save_no_dups",
+            " print -s 'echo a'",
+            " print -s middle",
+            " print -s 'echo a'",
+            " print -s middle",
+            " fc -W full",
+            " fc -A full",
+            " SAVEHIST=10",
+            " fc -WI new",
+            " HISTFILE=full",
+        ] {
+            assert!(matches!(
+                shell.submit(line.as_bytes(), false).unwrap(),
+                crate::InputResult::Complete
+            ));
+        }
+        let all = b"echo a\nmiddle\necho a\nmiddle\n";
+        let full = dir.path().join("full");
+        assert_eq!(fs::read(&full).unwrap(), all.repeat(2));
+        assert_eq!(
+            fs::read(dir.path().join("new")).unwrap(),
+            b"echo a\nmiddle\n"
+        );
+        // Even though -WI marked every event written, exit still compacts HISTFILE.
+        shell.close().unwrap();
+        assert_eq!(fs::read(full).unwrap(), b"echo a\nmiddle\n");
+    }
+
+    #[test]
+    fn no_functions_skips_definitions_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = option_history(&path, "histnofunctions", true);
+        h.settings.incremental = true;
+        assert_eq!(h.accept(b" f () { echo ok; }", 1).unwrap(), None);
+        assert_eq!(h.accept(b"function g {\n :\n}", 2).unwrap(), None);
+        assert_eq!(h.accept(b"echo 'f() { :; }'", 3).unwrap(), Some(1));
+        assert_eq!(fs::read(&path).unwrap(), b"echo 'f() { :; }'\n");
+        let mut normal = option_history(&path, "histnofunctions", false);
+        assert_eq!(normal.record(b"f() { :; }", 4), Some(1));
+    }
+
+    #[test]
+    fn save_by_copy_controls_whether_replacement_breaks_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        for copy in [true, false] {
+            let path = dir.path().join(format!("hist-{copy}"));
+            let link = path.with_extension("link");
+            let mut h = option_history(&path, "histsavebycopy", copy);
+            h.record(b"long original", 1);
+            h.write_file(&path, WriteMode::Replace, true).unwrap();
+            fs::hard_link(&path, &link).unwrap();
+            h.record(b"new", 2);
+            h.write_file(&path, WriteMode::Replace, true).unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"new\n");
+            let expected: &[u8] = if copy { b"long original\n" } else { b"new\n" };
+            assert_eq!(fs::read(link).unwrap(), expected);
+        }
     }
 
     fn file_commands(path: &Path) -> Vec<Vec<u8>> {
@@ -1106,9 +1287,11 @@ mod tests {
         for i in 0..9 {
             history.record(format!("replace-{i}").as_bytes(), 30 + i);
         }
-        history
-            .write_file(&path, WriteMode::Replace, false)
-            .unwrap();
+        // Without APPEND_HISTORY the session writes the in-memory list directly.
+        history.settings.append = false;
+        history.save().unwrap();
+        assert_eq!(file_commands(&path).len(), history.entries().len());
+        history.write_file(&path, WriteMode::Replace, true).unwrap();
         assert_eq!(history.entries().len(), 9);
         assert_eq!(
             file_commands(&path),
@@ -1116,7 +1299,7 @@ mod tests {
                 .map(|i| format!("replace-{i}").into_bytes())
                 .collect::<Vec<_>>()
         );
-        assert!(history.entries().iter().all(|e| !e.written));
+        assert!(history.entries().iter().all(|e| e.written));
     }
 
     #[test]
