@@ -263,11 +263,11 @@ fn equal_file_times_count_as_new() {
     assert_eq!(super::eval_at("[[ -N stamp ]]", dir.path()).0.last, 0);
 }
 #[test]
-fn c_locale_replaces_unrepresentable_escapes() {
+fn c_locale_diagnoses_unrepresentable_escapes() {
     let (_, out, err) =
         eval(r#"LC_ALL=C; print -r -- $'a\u00e9b'; LC_ALL=C.UTF-8; print -r -- $'\u00e9'"#);
     assert_eq!(out, "a?b\n\u{e9}\n");
-    assert_eq!(err, "");
+    assert!(err.contains("character not in range"));
 }
 #[test]
 fn autoload_parse_diagnostic_uses_function_and_eof_line() {

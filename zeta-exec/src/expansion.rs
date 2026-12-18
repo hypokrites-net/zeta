@@ -1323,10 +1323,22 @@ impl Shell<'_> {
                                     .as_deref(),
                                 Some(b"C" | b"POSIX")
                             );
-                        // Conversion already substituted '?' for characters outside
-                        // the locale. Reporting an error too would emit both outcomes.
-                        let (mut bytes, _) =
-                            zeta_lex::heredoc::dollar_quoted_in_locale(text, self.encoding, ascii);
+                        let (mut bytes, replacements) =
+                            zeta_lex::heredoc::dollar_quoted_with_replacements(
+                                text,
+                                self.encoding,
+                                ascii,
+                            );
+                        if replacements != 0 {
+                            let fault = Fault::error("character not in range");
+                            // A wholly failed conversion has no usable argument.
+                            // Preserve the surrounding text on partial conversion.
+                            if replacements == bytes.len() {
+                                return Err(fault);
+                            }
+                            self.report(fault, fds, None);
+                            self.partial_conversion = true;
+                        }
                         if self.options.contains("posixstrings")
                             && let Some(end) = bytes.iter().position(|&b| b == 0)
                         {

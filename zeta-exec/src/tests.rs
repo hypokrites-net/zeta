@@ -691,14 +691,30 @@ fn malformed_source_byte_does_not_start_a_parameter_name() {
 }
 
 #[test]
-fn unrepresentable_unicode_emits_one_line_per_invocation() {
+fn unrepresentable_unicode_reports_one_error_per_invocation() {
     expect(
         r#"LC_ALL=C.UTF-8
         f() { (LC_ALL=C; print -r -- $'\u00e9') }
-        repeat 2 f 2>&1 | while read line; do print -r -- "$line"; done"#,
+        repeat 2 f 2>&1 | while read line; do
+            [[ $line = *"character not in range"* ]] && print diagnosed || print unexpected
+        done"#,
         0,
-        "?\n?\n",
+        "diagnosed\ndiagnosed\n",
     );
+}
+
+#[test]
+fn unicode_conversion_failure_sets_command_status() {
+    for (script, expected) in [
+        (r"LC_ALL=C; print $'\u00e9'", ""),
+        (r"LC_ALL=POSIX; print $'\U0001f642\u00e9'", ""),
+        (r"LC_ALL=C; print $'?\u00e9'", "??\n"),
+    ] {
+        let (status, out, err) = eval(script);
+        assert_eq!(status.last, 1, "{script}");
+        assert_eq!(out, expected);
+        assert!(err.contains("character not in range"));
+    }
 }
 
 #[test]
