@@ -1455,6 +1455,9 @@ impl<'a> Shell<'a> {
             }
             _ if self.monitor_foreground()
                 && self.script.documents.is_empty()
+                // Worker snapshots cannot carry live PTY sessions. Keep
+                // shell stages in scoped subshells while they can use one.
+                && (self.ptys.is_empty() || pipe.commands.iter().all(|cmd| self.native_command(cmd)))
                 && pipe.commands.last().is_some_and(|cmd| self.group_tail(cmd)) =>
             {
                 self.foreground_pipeline(pipe, fds)
