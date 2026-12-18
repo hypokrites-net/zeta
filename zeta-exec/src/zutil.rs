@@ -14,6 +14,9 @@ pub(super) struct Style {
 }
 
 fn quote(s: &str) -> String {
+    if cfg!(target_os = "linux") && s.bytes().any(|b| b.is_ascii_control()) {
+        return String::from_utf8_lossy(&expansion::dollar_quote(s.as_bytes(), true)).into_owned();
+    }
     if !s.is_empty()
         && s.chars()
             .all(|c| c.is_alphanumeric() || "_-/:.".contains(c))
@@ -360,7 +363,11 @@ impl Shell<'_> {
             let s = text(spec)?;
             let (s, dest) = s.split_once('=').map_or((s, array), |(s, p)| (s, Some(p)));
             let (key, suffix) = s.split_at(s.find(['+', ':']).unwrap_or(s.len()));
-            if !key.is_empty() && dest.is_none() && assoc.is_none() {
+            if !key.is_empty()
+                && !(cfg!(target_os = "linux") && key == "-")
+                && dest.is_none()
+                && assoc.is_none()
+            {
                 return Err(Fault::error(format!("no default array defined: {key}")));
             }
             if let Some(p) = dest {

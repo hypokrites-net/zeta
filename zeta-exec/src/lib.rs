@@ -381,20 +381,22 @@ impl Runtime {
         &self,
         mut args: &'args [Vec<u8>],
         allow_quiet: bool,
-    ) -> (bool, bool, &'args [Vec<u8>]) {
+    ) -> (bool, bool, bool, &'args [Vec<u8>]) {
         let mut physical = self.options.contains("chaselinks");
         let mut quiet = false;
+        let mut no_symlinks = false;
         while let Some((first, tail)) = args.split_first() {
             match first.as_slice() {
-                b"--" => return (physical, quiet, tail),
+                b"--" => return (physical, quiet, no_symlinks, tail),
                 b"-P" => physical = true,
                 b"-L" => physical = false,
                 b"-q" if allow_quiet => quiet = true,
+                b"-s" if allow_quiet && cfg!(target_os = "linux") => no_symlinks = true,
                 _ => break,
             }
             args = tail;
         }
-        (physical, quiet, args)
+        (physical, quiet, no_symlinks, args)
     }
 
     fn trap_functions(&self) -> impl Iterator<Item = (&Vec<u8>, &functions::Function)> {
@@ -1457,8 +1459,13 @@ impl<'a> Shell<'a> {
                     connected.insert(1, Direction::Output);
                     let mut child = self.subshell(true);
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                        let exit_fds = cfg!(target_os = "linux").then(|| fds.clone());
                         let (code, _) =
                             child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
+                        if let Some(exit_fds) = exit_fds {
+                            child.last = code;
+                            child.dispatch_trap("EXIT", &exit_fds);
+                        }
                         child.close_redirections()?;
                         Ok::<_, io::Error>((platform::process_status(code), child.jump))
                     })?);
@@ -1578,6 +1585,8 @@ impl<'a> Shell<'a> {
             {
                 let nullcmd = self.get("NULLCMD").map(Data::scalar);
                 if self.options.contains("cshnullcmd")
+                    || cfg!(target_os = "linux")
+                        && self.variables.get("NULLCMD").is_some_and(|p| p.unset)
                     || nullcmd.as_ref().is_some_and(Vec::is_empty)
                 {
                     return Err(Fault::error("redirection with no command"));
@@ -2522,7 +2531,7 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         stack: Option<Vec<Vec<u8>>>,
     ) -> Result<i32> {
-        let (physical, quiet, args) = self.directory_flags(args, true);
+        let (physical, quiet, no_symlinks, args) = self.directory_flags(args, true);
         let dest = match args {
             [] => PathBuf::from(word::native(
                 &self
@@ -2559,10 +2568,15 @@ impl<'a> Shell<'a> {
         }
         let mut failure = None;
         let mut selected = None;
-        let resolve = if physical {
-            platform::physical_directory
-        } else {
-            platform::directory
+        let resolve = |path: &std::path::Path| {
+            if no_symlinks && path.ancestors().any(|p| p.is_symlink()) {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            if physical {
+                platform::physical_directory(path)
+            } else {
+                platform::directory(path)
+            }
         };
         for dir in search {
             let candidate = self.cwd.join(&dir).join(&dest);
