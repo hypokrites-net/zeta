@@ -107,6 +107,43 @@ fn cursor_form_resets_even_on_read_error() {
 }
 
 #[test]
+fn cursor_form_skips_transient_command_mode_on_escape_lookahead() {
+    let mut s = session();
+    eval(&mut s, "bindkey -v; zle_cursorform=(overwrite:underline)");
+    let mut t = Scripted::default();
+    t.keys(b"exit\x1bR\r");
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    assert!(output.contains("\x1b[6 q\x1b[4 q"), "{output:?}");
+    assert_eq!(output.matches("\x1b[0 q").count(), 1);
+}
+
+#[test]
+fn cursor_form_uses_widget_context_until_unset() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"
+        bindkey -v
+        CURSOR_FORM=outer
+        zle_cursorform=( review:underline )
+        review() { CURSOR_FORM=review }
+        resume() { unset CURSOR_FORM }
+        zle -N review
+        zle -N resume
+        bindkey "^Xr" review
+        bindkey "^Xf" resume
+    "#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x18rex\x18fit\r");
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    assert!(output.contains("\x1b[6 q\x1b[4 q\x1b[6 q"), "{output:?}");
+    assert_eq!(s.shell.setting("CURSOR_FORM", ""), "outer");
+}
+
+#[test]
 fn cursor_form_tracks_keymaps_and_pending_input() {
     let mut s = session();
     eval(
@@ -114,7 +151,9 @@ fn cursor_form_tracks_keymaps_and_pending_input() {
         "bindkey -v; POSTEDIT=done; zle_cursorform=(command:block overwrite:blink,underline)",
     );
     let mut t = Scripted::default();
-    t.keys(b"exit\x1bFiR\r");
+    t.keys(b"exit\x1b");
+    t.events.push_back(Input::Timeout);
+    t.keys(b"FiR\r");
     s.edit(&mut t).unwrap();
     let output = String::from_utf8_lossy(&t.output);
     let forms: Vec<_> = t

@@ -1330,7 +1330,7 @@ impl Interactive {
                     if e.result != Outcome::Editing || exiting {
                         break;
                     }
-                    cursor.update(&self.shell, term)?;
+                    cursor.update(&mut self.shell, term)?;
                     #[cfg(any(windows, target_os = "linux"))]
                     if std::mem::take(&mut first_paint) {
                         self.shell.warm_prompt_substitution(&self.fds);

@@ -40,6 +40,7 @@ impl Form {
 }
 
 pub(super) struct Cursor {
+    outer_context: crate::params::Saved,
     forms: HashMap<String, Form>,
     base: Form,
     current: Form,
@@ -49,6 +50,10 @@ pub(super) struct Cursor {
 
 impl Cursor {
     pub(super) fn new(shell: &mut Shell) -> Self {
+        // CURSOR_FORM belongs to one editor invocation, including vared.
+        let outer_context = shell.snapshot("CURSOR_FORM");
+        shell.variables.remove("CURSOR_FORM");
+        shell.environment.remove("CURSOR_FORM");
         let extensions = shell
             .get(".term.extensions")
             .map(|d| d.fields())
@@ -73,6 +78,7 @@ impl Cursor {
             }
         }
         Self {
+            outer_context,
             base: forms
                 .remove("base")
                 .unwrap_or_else(|| Form::parse("steady")),
@@ -83,8 +89,20 @@ impl Cursor {
         }
     }
 
-    pub(super) fn update(&mut self, shell: &Shell, term: &mut dyn Terminal) -> io::Result<()> {
+    pub(super) fn update(&mut self, shell: &mut Shell, term: &mut dyn Terminal) -> io::Result<()> {
+        if !self.forms.is_empty()
+            && let Some(crate::Data::Scalar(name)) = shell.get("CURSOR_FORM")
+            && let Ok(name) = std::str::from_utf8(&name)
+            && let Some(&form) = self.forms.get(name)
+        {
+            return self.apply(term, form);
+        }
         let e = shell.editor.as_ref().unwrap();
+        // ESC can be the prefix of a longer binding. If the decoder already
+        // read the next key, let it resolve the mode before changing the cursor.
+        if e.last == "vi-cmd-mode" && e.queued != 0 {
+            return Ok(());
+        }
         let map = shell.keymaps.map_id(&e.map);
         let active = |name| map.is_some() && map == shell.keymaps.map_id(name);
         let context = if e.pending.is_some() || e.operator.is_some() {
@@ -118,8 +136,10 @@ impl Cursor {
         self.apply(term, form)
     }
 
-    pub(super) fn finish(&mut self, shell: &mut Shell, term: &mut dyn Terminal) -> io::Result<()> {
-        self.apply(term, Form::default())?;
+    pub(super) fn finish(mut self, shell: &mut Shell, term: &mut dyn Terminal) -> io::Result<()> {
+        let reset = self.apply(term, Form::default());
+        shell.restore(HashMap::from([("CURSOR_FORM".into(), self.outer_context)]));
+        reset?;
         // User-supplied terminal restoration must follow ZLE's own reset.
         if let Some(crate::Data::Scalar(bytes)) = shell.get("POSTEDIT") {
             term.write(&bytes)?;
