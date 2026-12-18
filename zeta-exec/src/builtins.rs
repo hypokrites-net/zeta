@@ -1312,7 +1312,12 @@ impl Shell<'_> {
                     }
                     if flags.contains('p') {
                         let mut out = platform::file(fds, 1)?;
-                        out.write_all(&p.declaration(name, precision == Some(1), kind, None))?;
+                        out.write_all(&p.declaration(
+                            name,
+                            precision == Some(1),
+                            kind,
+                            self.tied_peer(name, p),
+                        ))?;
                         writeln!(out)?;
                         continue;
                     }
@@ -1445,10 +1450,7 @@ impl Shell<'_> {
                 } else {
                     "typeset"
                 };
-                let peer = p
-                    .tied_to
-                    .as_ref()
-                    .and_then(|(other, _)| self.variables.get(other));
+                let peer = self.tied_peer(name, &p);
                 out.write_all(&p.declaration(name, precision == Some(1), command, peer))?;
                 writeln!(out)?;
                 continue;
@@ -1515,7 +1517,14 @@ impl Shell<'_> {
                     }
                 }
             }
-            if p.readonly && (value.is_some() || remove.contains('r')) {
+            let numeric_declaration =
+                flags.contains(['i', 'F', 'E']) || matches!(kind, "integer" | "float");
+            if p.readonly
+                && (value.is_some()
+                    || remove.contains(['r', 'i', 'F', 'E'])
+                    || numeric_declaration
+                    || flags.contains(['a', 'A', 'T', 'n']))
+            {
                 return Err(Fault::error(format!("read-only variable: {name}")));
             }
             if remove.contains('T') && p.tied_to.is_some() {
@@ -1613,6 +1622,13 @@ impl Shell<'_> {
             } else if flags.contains('a') && !matches!(p.data, Data::Array(_)) {
                 p.data = Data::Array(vec![]);
             }
+            if matches!(p.number, Numeric::Integer(_)) && remove.contains('i')
+                || matches!(p.number, Numeric::Fixed(_)) && remove.contains('F')
+                || matches!(p.number, Numeric::Scientific(_)) && remove.contains('E')
+            {
+                p.number = Numeric::None;
+                p.numeric_value = None;
+            }
             if flags.contains('i') || kind == "integer" {
                 let base = precision.unwrap_or(match p.number {
                     Numeric::Integer(base) => base as usize,
@@ -1632,6 +1648,11 @@ impl Shell<'_> {
             }
             if flags.contains('E') || kind == "float" && !flags.contains('F') {
                 p.number = Numeric::Scientific(precision);
+            }
+            if p.case == Some(true) && remove.contains('u')
+                || p.case == Some(false) && remove.contains('l')
+            {
+                p.case = None;
             }
             if flags.contains('u') {
                 p.case = Some(true);
@@ -1667,14 +1688,14 @@ impl Shell<'_> {
                 self.store_single(name, p)?;
                 continue;
             }
-            let default_numeric = !matches!(p.number, Numeric::None);
-            let default = p
-                .numeric_value
-                .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()));
+            let default = (numeric_declaration && value.is_none()).then(|| {
+                p.numeric_value
+                    .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()))
+            });
             self.store_param(name, p, fds)?;
             if let Some((v, append)) = value {
                 self.initialize(&target, v, append, fds)?;
-            } else if default_numeric {
+            } else if let Some(default) = default {
                 self.assign(name, default, false, fds)?;
             }
             if readonly {
