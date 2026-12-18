@@ -223,7 +223,6 @@ impl Modules {
     }
     fn enabled(&self, feature: &str) -> bool {
         self.loaded.values().any(|set| set.contains(feature))
-            || (feature.starts_with("b:zf_") && files::prefixed().any(|f| f == feature))
     }
     pub fn available(&self, kind: char, name: &str) -> bool {
         let f = format!("{kind}:{name}");
@@ -268,7 +267,6 @@ impl Modules {
             .values()
             .flatten()
             .map(String::as_str)
-            .chain(files::prefixed().filter(|f| !self.loaded.values().any(|set| set.contains(*f))))
             .chain(self.autoload.iter().filter_map(|(feature, module)| {
                 (!self.loaded.contains_key(module) && visible_before_load(module))
                     .then_some(feature.as_str())
@@ -824,6 +822,7 @@ mod tests {
         let cases = [
             ("zsh/stat", 'b', "zstat"),
             (files::NAME, 'b', "mkdir"),
+            (files::NAME, 'b', "zf_mkdir"),
             ("zsh/param/private", 'b', "private"),
         ];
         for (module, kind, name) in cases {
