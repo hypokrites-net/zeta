@@ -1927,6 +1927,15 @@ mod y01 {
 
     // Returns the line, listing and message after each widget.
     fn run(setup: &str, text: &str, widgets: &[&str]) -> Vec<(String, String, String)> {
+        run_at(setup, text, text.chars().count(), widgets)
+    }
+
+    fn run_at(
+        setup: &str,
+        text: &str,
+        cursor: usize,
+        widgets: &[&str],
+    ) -> Vec<(String, String, String)> {
         let dir = tempfile::tempdir().unwrap();
         let fds: Descriptors = (0..3)
             .map(|i| (i, Some(Arc::new(tempfile::tempfile().unwrap()))))
@@ -1942,6 +1951,7 @@ mod y01 {
             false,
             false,
         )));
+        sh.editor.as_mut().unwrap().line.cursor = cursor;
         let mut out = vec![];
         for w in widgets {
             // "key:X" answers a waiting question with the one key X.
@@ -2011,6 +2021,38 @@ mod y01 {
             &["complete-word"],
         );
         assert_eq!(out[0].0, "print sa");
+    }
+
+    #[test]
+    fn multibyte_path_prefix_preserves_neighbors() {
+        for (before, directory, stem, completion, after) in [
+            ("print 左  ", "café noir/", "é", "été.txt", "  右"),
+            ("print 'a b' ", "日本 語/", "日本", "日本語.md", "\t終"),
+            ("print 🐾 ", "📁 x/", "a🚀", "a🚀 notes", "  'é é'"),
+        ] {
+            // Move the directory to IPREFIX, then match only the typed basename.
+            let setup = format!(
+                "_item() {{ compset -p {} && compadd -- '{completion}' other; }}",
+                directory.chars().count()
+            );
+            for quote in ["'", "\"", ""] {
+                let path = |name: &str| {
+                    let raw = format!("{directory}{name}");
+                    if quote.is_empty() {
+                        raw.replace(' ', "\\ ")
+                    } else {
+                        format!("{quote}{raw}{quote}")
+                    }
+                };
+                let typed = path(stem);
+                let text = format!("{before}{typed}{after}");
+                let cursor = before.chars().count() + typed.chars().count() - quote.len();
+                let out = run_at(&setup, &text, cursor, &["complete-word"]);
+                // A unique completion adds one space before the original whitespace.
+                let expected = format!("{before}{} {after}", path(completion));
+                assert_eq!(out[0].0, expected, "{text:?}");
+            }
+        }
     }
 
     #[test]
