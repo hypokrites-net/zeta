@@ -4369,6 +4369,50 @@ fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
 }
 
 #[test]
+fn namespaced_nameref_dynamic_keys() {
+    expect(
+        "zmodload zsh/hlgroup; typeset -n colors=.zle.sgr groups=.zle.hlgroups
+         groups[accent]=bold; print ${colors[accent]} ${colors[fg=green,bold]}
+         unset 'groups[accent]'; print ${+.zle.hlgroups[accent]}",
+        0,
+        "1 32;1\n0\n",
+    );
+}
+
+#[test]
+fn namespaced_nameref_trailing_dot() {
+    expect(
+        "k.=empty; k.2=test; typeset -n ptr=k.; print $ptr ${k.2}
+         ptr=changed; print ${k.}; unset ptr; print ${+k.}",
+        0,
+        "empty test\nchanged\n0\n",
+    );
+}
+
+#[test]
+fn namespaced_nameref_scalar_operations() {
+    expect(
+        ".ns.var=initial; typeset -n ref=.ns.var; print $ref
+         ref=updated; print ${.ns.var}; unset ref; print ${+.ns.var}
+         typeset -n .zle.ptr=.term.value; .zle.ptr=created; print ${.term.value}",
+        0,
+        "initial\nupdated\n0\ncreated\n",
+    );
+}
+
+#[test]
+fn namespaced_nameref_ksh_subscripts() {
+    expect(
+        ".abc.items=(one two three)
+         () { typeset -n .abc.ptr=.abc.items; emulate -L ksh
+              print ${!.abc.ptr} ${(k).abc.ptr} ${(!).abc.ptr} ${.abc.ptr}
+              print ${!.abc.ptr[2]} ${(k).abc.ptr[2]} ${(!).abc.ptr[2]} ${.abc.ptr[2]} }",
+        0,
+        "one one .abc.items one\n2 2 b three\n",
+    );
+}
+
+#[test]
 fn hidden_nameref_expires_before_its_shadow_is_removed() {
     expect(
         "typeset -n ptr link=ptr

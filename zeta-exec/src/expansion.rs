@@ -2047,8 +2047,23 @@ impl Shell<'_> {
         // Widget probes need one entry, even when compinit has installed
         // hundreds of functions. Flagged and whole-table subscripts use the
         // normal associative array path below.
+        // Computed entries (e.g. highlight specifications) need the target's
+        // lookup function. A snapshot of the association omits those keys.
+        let resolved_table = if rest.starts_with('[')
+            && !flags.contains('!')
+            && self
+                .variables
+                .get(name)
+                .is_some_and(|p| p.reference_depth.is_some())
+            && let (target, None) = self.reference_binding(name)?
+        {
+            Some(target)
+        } else {
+            None
+        };
+        let table = resolved_table.as_deref().unwrap_or(name);
         let keyed_table = matches!(
-            name,
+            table,
             "commands"
                 | "aliases"
                 | "functions"
@@ -2060,8 +2075,8 @@ impl Shell<'_> {
                 | ".zle.sgr"
                 | ".zle.esc"
         ) && rest.starts_with('[')
-            && !self.variables.contains_key(name)
-            && self.modules.resolve('p', name);
+            && !self.variables.contains_key(table)
+            && self.modules.resolve('p', table);
         let keys_only = flags.contains('k') && !flags.contains('v');
         // With (P), the first lookup supplies the target parameter's name.
         let direct_keys = keys_only && !flags.contains('P');
@@ -2104,7 +2119,7 @@ impl Shell<'_> {
                 self.parameter_table(name, direct_keys && matches!(sub, "*" | "@"))
             } else {
                 let key = self.association_key(literal.unwrap_or(sub), fds)?;
-                let entry = match name {
+                let entry = match table {
                     "commands" => self.command_parameter(&key),
                     "aliases" => self.aliases.get(&key).cloned(),
                     "functions" => self.functions.get(&key).map(|f| {
