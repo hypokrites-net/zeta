@@ -955,6 +955,9 @@ impl Shell<'_> {
             args = tail;
         }
         let Some((name, rest)) = args.split_first() else {
+            if local || reset {
+                return Err(Fault::error("not enough arguments"));
+            }
             writeln!(platform::file(fds, 1)?, "{}", self.emulation)?;
             return Ok(0);
         };
@@ -1010,7 +1013,11 @@ impl Shell<'_> {
         }
         if let (Some(code), Some((options, mode, sticky, patterns))) = (command, saved) {
             self.sticky = Some(spec);
-            let result = self.evaluate(code, "(eval)", fds);
+            // Enter the eval frame after installing the mode so EVALLINENO
+            // and nested control flow follow the temporary options.
+            let result = self
+                .builtin(b"eval", std::slice::from_ref(code), fds)
+                .expect("eval is a core builtin");
             self.disabled.patterns = patterns;
             self.options = options;
             self.emulation = mode;
@@ -1154,5 +1161,74 @@ impl Shell<'_> {
             }
         }
         self.emulation = mode.into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::eval_at;
+
+    #[test]
+    fn emulate_flags_require_a_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        for flag in ["-L", "-R", "-LR"] {
+            let (status, out, err) = eval_at(&format!("emulate {flag}"), dir.path());
+            assert_eq!(status.last, 1);
+            assert!(out.is_empty());
+            assert!(err.contains("not enough arguments"));
+        }
+    }
+
+    #[test]
+    fn emulate_command_uses_mode_eval_context_and_restores_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            r#"unsetopt beep
+emulate -R sh -c 'emulate; print "$ZSH_EVAL_CONTEXT $LINENO"; [[ -o beep && -o shwordsplit ]] && print reset; false'
+print "$? $ZSH_EVAL_CONTEXT"
+emulate
+[[ ! -o beep && ! -o shwordsplit ]]"#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "sh\ntoplevel:eval 2\nreset\n1 toplevel\nzsh\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn emulate_local_restores_options_and_traps_after_return() {
+        let dir = tempfile::tempdir().unwrap();
+        for (mode, defaults) in [
+            ("zsh", "on off off off"),
+            ("sh", "off on off off"),
+            ("ksh", "off on on off"),
+            ("csh", "off off off on"),
+        ] {
+            let code = format!(
+                r#"setopt extendedglob
+unsetopt beep
+trap 'print outer' ZERR
+f() {{
+    emulate -L {mode}
+    print "${{options[bareglobqual]}} ${{options[shwordsplit]}} ${{options[kshglob]}} ${{options[cshnullglob]}}"
+    [[ ! -o extendedglob && ! -o beep && -o localpatterns ]] && print local
+    trap 'print inner' ZERR
+    false
+    return 0
+}}
+f
+false
+emulate
+[[ -o extendedglob && ! -o beep && ! -o localoptions && ! -o localtraps ]]"#
+            );
+            let (status, out, err) = eval_at(&code, dir.path());
+            assert_eq!(status.last, 0, "{mode}: {err}");
+            assert_eq!(
+                out,
+                format!("{defaults}\nlocal\ninner\nouter\nzsh\n"),
+                "{mode}"
+            );
+            assert!(err.is_empty(), "{err}");
+        }
     }
 }
