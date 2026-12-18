@@ -1,0 +1,92 @@
+//! Registration for the filesystem operations implemented in crate::files.
+//! The prefixed forms are available without loading the plain command names.
+pub(super) const NAME: &str = "zsh/files";
+pub(super) const FEATURES: &str = "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync";
+
+pub(super) fn prefixed<'a>() -> impl Iterator<Item = &'a str> {
+    FEATURES
+        .split_ascii_whitespace()
+        .filter(|f| f.starts_with("b:zf_"))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::eval_at;
+
+    #[test]
+    fn prefixed_commands_leave_plain_names_unloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            r#"zmodload zsh/parameter
+            print "${builtins[zf_mkdir]}:${+builtins[mkdir]}"
+            builtin zf_mkdir -pm700 one/two
+            print "${+builtins[mkdir]}"
+            zmodload zsh/files
+            print "${builtins[mkdir]}"
+            builtin rmdir one/two
+            zmodload -u zsh/files
+            builtin zf_rmdir one"#,
+            dir.path(),
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, "defined:0\n0\ndefined\n");
+        assert!(!dir.path().join("one").exists());
+    }
+
+    #[test]
+    fn prefixed_operations_and_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("source"), b"data").unwrap();
+        std::fs::write(root.join("answer"), b"n\n").unwrap();
+        let (status, _, err) = eval_at(
+            "builtin zf_mkdir box && builtin zf_ln source box/item && builtin zf_mv box/item box/new && builtin zf_rm -i box/new < answer",
+            root,
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert!(err.contains("rm: remove"), "{err}");
+        assert_eq!(std::fs::read(root.join("box/new")).unwrap(), b"data");
+        let (status, _, err) = eval_at("builtin zf_rm -rf box missing && builtin zf_sync", root);
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert!(!root.join("box").exists());
+        assert!(root.join("source").is_file());
+    }
+
+    #[test]
+    fn argument_errors_identify_the_invoked_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        for (cmd, message) in [
+            ("zf_mkdir -m 888 bad", "zf_mkdir: invalid octal mode"),
+            ("zf_rm -x file", "zf_rm: bad option: x"),
+            ("zf_mv source", "zf_mv: missing destination"),
+            ("zf_sync file", "zf_sync: too many arguments"),
+        ] {
+            let (status, _, err) = eval_at(&format!("builtin {cmd}"), dir.path());
+            assert_eq!(status.last, 1, "{cmd}");
+            assert!(err.contains(message), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissions_and_link_ownership_use_current_ids() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("item");
+        std::fs::write(&file, b"data").unwrap();
+        let (status, _, err) = eval_at(
+            &format!(
+                "builtin zf_chmod 600 item && builtin zf_ln -s item link && builtin zf_chown -h {} link && builtin zf_chgrp -h {} link",
+                crate::platform::identity("EUID"),
+                crate::platform::identity("EGID")
+            ),
+            dir.path(),
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_link(dir.path().join("link")).unwrap(),
+            std::path::Path::new("item")
+        );
+    }
+}

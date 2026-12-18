@@ -72,10 +72,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("zsh/clone", "b:clone"),
     ("zsh/param/private", "b:private"),
     (stat::NAME, stat::FEATURES),
-    (
-        "zsh/files",
-        "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync",
-    ),
+    (files::NAME, files::FEATURES),
     ("zsh/watch", "b:log p:watch p:WATCH p:WATCHFMT p:LOGCHECK"),
     ("zsh/sched", "b:sched"),
     ("zsh/zprof", "b:zprof"),
@@ -145,7 +142,7 @@ impl Default for Modules {
         for &(module, list) in CATALOG {
             if !matches!(
                 module,
-                "zsh/mathfunc" | "zsh/param/private" | stat::NAME | "zsh/files" | "zsh/mapfile"
+                "zsh/mathfunc" | "zsh/param/private" | stat::NAME | files::NAME | "zsh/mapfile"
             ) {
                 for f in list.split_ascii_whitespace() {
                     auto.insert(f.into(), module.into());
@@ -224,9 +221,13 @@ impl Modules {
         }
         true
     }
+    fn enabled(&self, feature: &str) -> bool {
+        self.loaded.values().any(|set| set.contains(feature))
+            || (feature.starts_with("b:zf_") && files::prefixed().any(|f| f == feature))
+    }
     pub fn available(&self, kind: char, name: &str) -> bool {
         let f = format!("{kind}:{name}");
-        self.loaded.values().any(|s| s.contains(&f))
+        self.enabled(&f)
             || self.autoload.get(&f).is_some_and(|m| {
                 (!self.loaded.contains_key(m) || m == "zsh/parameter")
                     && !self.shadowed_autoloads.contains(&f)
@@ -248,11 +249,11 @@ impl Modules {
                     .insert(f.clone());
             }
         }
-        self.loaded.values().any(|s| s.contains(&f))
+        self.enabled(&f)
     }
     pub fn builtin_state(&self, name: &str) -> Option<&'static str> {
         let feature = format!("b:{name}");
-        if self.loaded.values().any(|set| set.contains(&feature)) {
+        if self.enabled(&feature) {
             return Some("defined");
         }
         let pending = self.autoload.get(&feature).is_some_and(|module| {
@@ -267,6 +268,7 @@ impl Modules {
             .values()
             .flatten()
             .map(String::as_str)
+            .chain(files::prefixed().filter(|f| !self.loaded.values().any(|set| set.contains(*f))))
             .chain(self.autoload.iter().filter_map(|(feature, module)| {
                 (!self.loaded.contains_key(module) && visible_before_load(module))
                     .then_some(feature.as_str())
@@ -323,6 +325,7 @@ impl Modules {
 }
 
 mod curses;
+mod files;
 mod ftp;
 mod net;
 mod services;
@@ -820,7 +823,7 @@ mod tests {
     fn excluded_modules_can_be_autoloaded_explicitly() {
         let cases = [
             ("zsh/stat", 'b', "zstat"),
-            ("zsh/files", 'b', "zf_mkdir"),
+            (files::NAME, 'b', "mkdir"),
             ("zsh/param/private", 'b', "private"),
         ];
         for (module, kind, name) in cases {
