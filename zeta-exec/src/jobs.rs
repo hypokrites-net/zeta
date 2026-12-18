@@ -66,6 +66,7 @@ struct WorkerState {
     functions: functions::Functions,
     aliases: SharedMap<Vec<u8>, Vec<u8>>,
     global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
+    suffix_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
 }
 struct WorkerLaunch {
@@ -269,6 +270,7 @@ impl WorkerState {
             functions: sh.functions.clone(),
             aliases: sh.aliases.clone(),
             global_aliases: sh.global_aliases.clone(),
+            suffix_aliases: sh.suffix_aliases.clone(),
             named_dirs: sh.named_dirs.clone(),
         }
     }
@@ -390,14 +392,16 @@ impl WorkerState {
             literal(&mut src, value);
         }
         src.push(b'\n');
-        for (key, val) in self.aliases.iter().chain(self.global_aliases.iter()) {
-            src.extend(if self.global_aliases.contains_key(key) {
-                b"alias -g ".as_slice()
-            } else {
-                b"alias "
-            });
-            literal(&mut src, &[key.as_slice(), b"=", val].concat());
-            src.push(b'\n');
+        for (prefix, table) in [
+            ("alias ", &self.aliases),
+            ("alias -g ", &self.global_aliases),
+            ("alias -s ", &self.suffix_aliases),
+        ] {
+            for (key, val) in table.iter() {
+                src.extend_from_slice(prefix.as_bytes());
+                literal(&mut src, &[key.as_slice(), b"=", val].concat());
+                src.push(b'\n');
+            }
         }
         Ok(src)
     }
