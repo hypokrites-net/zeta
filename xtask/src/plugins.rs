@@ -64,7 +64,7 @@ fn fizsh_layout(source: &Path, home: &Path) -> io::Result<()> {
 pub fn run() -> io::Result<bool> {
     let reference = env::var_os("REFDIR").map(PathBuf::from);
     let zeta = super::build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
-    let test = std::path::absolute(xtask::test_dir())?;
+    let test = xtask::shell_test_dir()?;
     let forks = env::var_os("ZETA_PLUGIN_DIR")
         .map(PathBuf::from)
         .or_else(|| test.parent()?.parent().map(Path::to_owned))

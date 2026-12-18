@@ -264,7 +264,7 @@ fn measure(
         fs::File::create(&stamps)?;
     }
     let ready = home.path().join("preparing");
-    let functions = std::path::absolute(xtask::test_dir())?;
+    let functions = xtask::shell_test_dir()?;
     let env = [
         ("PATH", Some(path.as_os_str())),
         (
