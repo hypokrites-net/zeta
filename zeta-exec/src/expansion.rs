@@ -1667,16 +1667,18 @@ impl Shell<'_> {
                     continue;
                 }
             }
+            // A double quote in a subscript pattern is key data, even when
+            // the enclosing double quotes have removed its escape.
+            if mode == PatternUse::Subscript && tail.starts_with('"') {
+                out.extend(self.scalar(&raw[start..end], fds)?);
+                out.push(b'"');
+                end += 1;
+                start = end;
+                continue;
+            }
             let length = zeta_parse::word_part_end(tail, self.encoding)
                 .map_err(|e| Fault::error(e.message))?;
             if quoted && mode == PatternUse::Subscript {
-                if tail.starts_with('"') {
-                    out.extend(self.scalar(&raw[start..end], fds)?);
-                    out.extend(self.association_key(&tail[..length], fds)?);
-                    start = end + length;
-                    end = start;
-                    continue;
-                }
                 if tail.starts_with("\\\"") {
                     out.extend(self.scalar(&raw[start..end], fds)?);
                     out.extend_from_slice(b"\\\\\"");
@@ -2214,7 +2216,13 @@ impl Shell<'_> {
                 && matches!(value, Some(Data::Association(_)))
                 && sub.contains("\\\"")
             {
-                unescaped = sub.replace("\\\"", "\"");
+                // Keep nested lookups quoted until their own brackets have
+                // been parsed. An unescaped quote could hide the closing ].
+                unescaped = if sub.starts_with('$') {
+                    format!("\"{sub}\"")
+                } else {
+                    sub.replace("\\\"", "\"")
+                };
                 unescaped.as_str()
             } else {
                 sub
