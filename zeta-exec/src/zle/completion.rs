@@ -67,6 +67,7 @@ fn listings_and_menus_show_controls_without_changing_candidates() {
         pending: false,
         replay: None,
         deferred_list: false,
+        held: None,
         range: 0..0,
         line: vec![],
         cursor: 0,
@@ -95,6 +96,8 @@ pub(super) fn widget(w: &str) -> bool {
 #[derive(Clone)]
 pub(super) struct Menu {
     deferred_list: bool,
+    // A listing held back by LISTMAX until the completion key repeats.
+    held: Option<String>,
     replay: Option<Context>,
     original: Option<Line>,
     pending: bool,
@@ -559,6 +562,20 @@ impl Matchers {
     }
 }
 
+// Columns a listing line takes, without its colour sequences.
+fn screen_width(line: &str) -> usize {
+    let mut width = 0;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            chars.by_ref().find(|c| c.is_ascii_alphabetic());
+        } else {
+            width += 1;
+        }
+    }
+    width
+}
+
 fn common_prefix<'a>(mut words: impl Iterator<Item = &'a str>) -> &'a str {
     let Some(mut common) = words.next() else {
         return "";
@@ -687,7 +704,7 @@ fn unquote(chars: &[char], native_paths: bool) -> String {
         } else if c == '\\'
             && quote != Some('\'')
             && chars.peek().is_some_and(|c| {
-                !native_paths || c.is_whitespace() || "'\"\\`$*?[]()|;&<>!#~".contains(*c)
+                !native_paths || c.is_whitespace() || "'\"\\`$*?[]{}()|;&<>!#~".contains(*c)
             })
         {
             result.push(chars.next().unwrap());
@@ -705,6 +722,7 @@ impl Context {
         let mut start = None;
         let mut quote = None;
         let mut escape = false;
+        let mut escaped = None;
         let mut cmd_start = 0;
         let mut redirect_target = None;
         let mut array = None;
@@ -717,12 +735,38 @@ impl Context {
             }
             if escape {
                 escape = false;
+                escaped = Some(i);
                 continue;
             }
             if c == '\\' && quote != Some('\'') {
                 start.get_or_insert(i);
                 escape = true;
                 continue;
+            }
+            // A command substitution open at the cursor starts a new
+            // command, even inside double quotes.
+            if quote != Some('\'') && i < cursor {
+                let end = if c == '(' && i > 0 && buf[i - 1] == '$' && escaped != Some(i - 1) {
+                    Some(
+                        expansion::balanced(&source[byte..], '(', ')').map_or(buf.len(), |len| {
+                            i + source[byte..byte + len].chars().count() - 1
+                        }),
+                    )
+                } else if c == '`' {
+                    Some(source[byte + 1..].find('`').map_or(buf.len(), |n| {
+                        i + 1 + source[byte + 1..byte + 1 + n].chars().count()
+                    }))
+                } else {
+                    None
+                };
+                if let Some(end) = end.filter(|&end| cursor <= end) {
+                    quote = None;
+                    start = None;
+                    cmd_start = ranges.len();
+                    redirect_target = None;
+                    stop = stop.min(end);
+                    continue;
+                }
             }
             if quote == Some(c) {
                 quote = None;
@@ -863,7 +907,7 @@ impl Context {
         };
         let close = dynamic && body.ends_with(']');
         for c in body[..body.len() - usize::from(close)].chars() {
-            if c.is_whitespace() || "'\"\\`*?[]()|;&<>!#".contains(c) || c == '$' && !parameter {
+            if c.is_whitespace() || "'\"\\`*?[]{}()|;&<>!#".contains(c) || c == '$' && !parameter {
                 result.push('\\');
             }
             result.push(c);
@@ -1013,6 +1057,75 @@ impl Shell<'_> {
         base: &str,
         function: Option<&[u8]>,
         fds: &Descriptors,
+    ) -> Result<i32> {
+        let editor = self.editor.as_mut().unwrap();
+        let deletes = base == "delete-char-or-list" && editor.line.cursor < editor.line.text.len();
+        let current = editor.menu.as_ref().is_some_and(|m| {
+            m.held.is_some() && m.line == editor.line.text && m.cursor == editor.line.cursor
+        });
+        if !deletes
+            && current
+            && let Some(menu) = editor.menu.as_mut()
+            && let Some(held) = menu.held.take()
+        {
+            // The repeated key answers LISTMAX's question with yes.
+            if menu.values.is_empty() {
+                editor.menu = None;
+            }
+            editor.listing = held;
+            editor.message.clear();
+            return Ok(0);
+        }
+        let mut count = 0;
+        let status = self.complete_matches(base, function, fds, &mut count)?;
+        let lines = self.setting("LINES", "24").parse::<usize>().unwrap_or(24);
+        let limit = self.setting("LISTMAX", "100").parse::<i64>().unwrap_or(100);
+        let columns = self
+            .setting("COLUMNS", "80")
+            .parse::<usize>()
+            .unwrap_or(80)
+            .max(1);
+        let editor = self.editor.as_mut().unwrap();
+        let rows: usize = editor
+            .listing
+            .lines()
+            .map(|l| screen_width(l).div_ceil(columns).max(1))
+            .sum();
+        let ask = if limit > 0 {
+            count > limit as usize
+        } else {
+            rows + 1 >= lines
+        };
+        if ask && !editor.listing.is_empty() {
+            let held = std::mem::take(&mut editor.listing);
+            let (text, cursor) = (editor.line.text.clone(), editor.line.cursor);
+            editor.message =
+                format!("zsh: do you wish to see all {count} possibilities ({rows} lines)?");
+            let menu = editor.menu.get_or_insert_with(|| Menu {
+                deferred_list: false,
+                held: None,
+                replay: None,
+                original: None,
+                pending: true,
+                values: vec![],
+                index: 0,
+                range: 0..0,
+                line: vec![],
+                cursor: 0,
+            });
+            menu.held = Some(held);
+            menu.line = text;
+            menu.cursor = cursor;
+        }
+        Ok(status)
+    }
+
+    fn complete_matches(
+        &mut self,
+        base: &str,
+        function: Option<&[u8]>,
+        fds: &Descriptors,
+        count: &mut usize,
     ) -> Result<i32> {
         let automenu = self.options.contains("automenu");
         let autolist = self.options.contains("autolist");
@@ -1213,6 +1326,7 @@ impl Shell<'_> {
                 listing,
             )
         };
+        *count = matches.len();
         let editor = self.editor.as_mut().unwrap();
         // _prefix moves the right buffer to ISUFFIX. Keep those original
         // characters in the editor, including during common-prefix insertion.
@@ -1264,8 +1378,9 @@ impl Shell<'_> {
             matches[index].word.clone()
         } else {
             if insert.is_empty()
-                || common.len() < ctx.prefix.len()
-                || common.len() == ctx.prefix.len() && (!split || common == ctx.prefix)
+                || common.chars().count() < ctx.prefix.chars().count()
+                || common.chars().count() == ctx.prefix.chars().count()
+                    && (!split || common == ctx.prefix)
                 || repeated
             {
                 let defer = bashlist && !show_deferred && !repeated;
@@ -1275,6 +1390,7 @@ impl Shell<'_> {
                 if automenu || defer {
                     editor.menu = Some(Menu {
                         deferred_list: defer,
+                        held: None,
                         replay: None,
                         original: None,
                         pending: true,
@@ -1312,6 +1428,7 @@ impl Shell<'_> {
                 pending: true,
                 replay: Some(next_ctx),
                 deferred_list: false,
+                held: None,
                 index: matches.len() - 1,
                 range: ctx.range.start..end,
                 values: menu_values(&mut matches),
@@ -1331,6 +1448,7 @@ impl Shell<'_> {
             }
             let menu = Menu {
                 deferred_list: false,
+                held: None,
                 replay: None,
                 original,
                 pending: false,
@@ -1766,5 +1884,132 @@ impl Shell<'_> {
             )?;
         }
         Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod y01 {
+    use super::super::editor::{Editor, Memory};
+    use super::*;
+    use std::sync::Arc;
+
+    fn line(text: &str) -> Line {
+        Line {
+            text: text.chars().collect(),
+            cursor: text.chars().count(),
+            ..Line::default()
+        }
+    }
+
+    // Returns the line, listing and message after each widget.
+    fn run(setup: &str, text: &str, widgets: &[&str]) -> Vec<(String, String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let fds: Descriptors = (0..3)
+            .map(|i| (i, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .collect();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        assert_eq!(sh.evaluate(setup.as_bytes(), "test", &fds).unwrap(), 0);
+        sh.editor = Some(crate::Shared::new(Editor::new(
+            text,
+            "",
+            1,
+            Memory::default(),
+            false,
+            false,
+        )));
+        let mut out = vec![];
+        for w in widgets {
+            let _ = sh.complete(w, Some(b"_item"), &fds).unwrap();
+            let e = sh.editor.as_mut().unwrap();
+            out.push((
+                e.line.text.iter().collect(),
+                std::mem::take(&mut e.listing),
+                e.message.clone(),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn command_position_inside_substitutions() {
+        for (text, word) in [
+            ("print $(zt", "zt"),
+            ("print \"$(zt", "zt"),
+            ("print `zt", "zt"),
+            ("print $(ls; zt", "zt"),
+            ("print $(a) zt", "$(a) zt"),
+        ] {
+            let ctx = Context::new(&line(text));
+            let command = word == "zt";
+            assert_eq!(ctx.command_position(None), command, "{text}");
+            assert_eq!(ctx.prefix, "zt", "{text}");
+            assert_eq!(ctx.quote, None, "{text}");
+        }
+        let ctx = Context::new(&line("print \\$(zt"));
+        assert!(!ctx.command_position(None));
+        let ctx = Context::new(&line("print '$(zt"));
+        assert!(!ctx.command_position(None));
+    }
+
+    #[test]
+    fn inserted_matches_are_quoted_like_zsh() {
+        let unquoted = Context::new(&line("print a"));
+        assert_eq!(
+            unquoted.render("a b{c}$d;'\"", false, true),
+            r#"a\ b\{c\}\$d\;\'\""#
+        );
+        let single = Context::new(&line("print 'a"));
+        assert_eq!(single.render("a b'c$", false, true), "'a b'\\''c$'");
+        let double = Context::new(&line("print \"a"));
+        assert_eq!(
+            double.render("a b\"$`\\", false, true),
+            "\"a b\\\"\\$\\`\\\\\""
+        );
+        // Typed escapes are removed before matching, braces included.
+        assert_eq!(Context::new(&line("print a\\{b")).prefix, "a{b");
+    }
+
+    #[test]
+    fn multibyte_prefix_counts_characters() {
+        // The typed ß (two bytes) matches s; the common text sa is longer
+        // by characters but has the same number of bytes.
+        let out = run(
+            "_item() { compadd -M 'm:ß=s' -- sa1 sa2; }",
+            "print ß",
+            &["complete-word"],
+        );
+        assert_eq!(out[0].0, "print sa");
+    }
+
+    #[test]
+    fn long_listings_ask_before_showing() {
+        let setup = "_item() { compadd -- w{1..30}; }";
+        let shown = run(
+            &format!("{setup}; LISTMAX=40"),
+            "print w",
+            &["list-choices"],
+        );
+        assert!(shown[0].1.contains("w30"));
+        let out = run(
+            &format!("{setup}; LISTMAX=20"),
+            "print w",
+            &["list-choices", "list-choices"],
+        );
+        assert!(out[0].1.is_empty());
+        assert!(
+            out[0]
+                .2
+                .starts_with("zsh: do you wish to see all 30 possibilities")
+        );
+        assert!(out[1].1.contains("w30"));
+        assert!(out[1].2.is_empty());
+        let lines = run(
+            &format!("{setup}; LISTMAX=0; LINES=3; COLUMNS=10"),
+            "print w",
+            &["list-choices"],
+        );
+        assert!(lines[0].1.is_empty(), "{:?}", lines[0]);
+        assert!(lines[0].2.contains("30 possibilities"));
     }
 }
