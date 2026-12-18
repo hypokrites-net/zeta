@@ -893,7 +893,8 @@ fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
     let unused = writer.into_raw_fd();
     // Reserve real target numbers owned only by this test. Scope the inventory
     // to them so the same remap and sweep can run inside the Rust test process.
-    let target = duplicate(producer.as_raw_fd(), 10).unwrap().into_raw_fd();
+    // Start on the wrong pipe so skipping dup2 cannot pass the output check.
+    let target = duplicate(unused, 10).unwrap().into_raw_fd();
     let closed = duplicate(producer.as_raw_fd(), 10).unwrap().into_raw_fd();
     let fds = Descriptors::from([
         (target, Some(Arc::new(producer))),
@@ -910,8 +911,12 @@ fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
     let mut byte = [0];
     pipes[0].as_ref().read_exact(&mut byte).unwrap();
     assert_eq!(&byte, b"o");
+    // A concurrent fork in another test inherits even CLOEXEC writers until
+    // it closes them or execs. Wait for the last copy on both pipes. A writer
+    // leaked by our sweep stays open in this process and still fails the test.
+    let eof_timeout = std::time::Duration::from_secs(5);
     assert!(
-        ready(&coproc, std::time::Duration::ZERO).unwrap(),
+        ready(&coproc, eof_timeout).unwrap(),
         "coproc still has a writer"
     );
     assert_eq!(coproc.read(&mut [0]).unwrap(), 0);
@@ -923,7 +928,7 @@ fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
     drop(child);
     drop(fds);
     assert!(
-        ready(&output, std::time::Duration::ZERO).unwrap(),
+        ready(&output, eof_timeout).unwrap(),
         "closed redirection survived"
     );
     assert_eq!(output.read(&mut byte).unwrap(), 0);
