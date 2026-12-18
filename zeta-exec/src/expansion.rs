@@ -1787,8 +1787,7 @@ impl Shell<'_> {
         } else {
             None
         };
-        let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
-        self.restore(scope);
+        self.leave_parameter_scope();
         self.substitution_status = Some(status?);
         match self.jump {
             Some(Jump::ErrReturn { trapped }) => {

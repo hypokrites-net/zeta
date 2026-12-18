@@ -325,6 +325,7 @@ struct Runtime {
     active_event: Option<usize>,
     variables: params::Variables,
     scopes: Vec<Shared<HashMap<String, Saved>>>,
+    scoped_references: HashMap<usize, HashSet<String>>,
     positional: Vec<Vec<u8>>,
     argzero: Vec<u8>,
     invocation_name: Vec<u8>,
@@ -884,6 +885,7 @@ fn runtime_from_environment(
         local_trace: false,
         variables,
         scopes: vec![],
+        scoped_references: HashMap::new(),
         positional: args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect(),
         argzero: name.as_bytes().to_vec(),
         invocation_name: name.as_bytes().to_vec(),
@@ -2319,8 +2321,7 @@ impl<'a> Shell<'a> {
         } else {
             self.options.remove("xtrace");
         }
-        let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
-        self.restore(scope);
+        self.leave_parameter_scope();
         self.positional = argv;
         self.argzero = zero;
         self.calls -= 1;
