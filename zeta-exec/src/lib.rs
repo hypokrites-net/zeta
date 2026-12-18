@@ -2674,7 +2674,7 @@ impl<'a> Shell<'a> {
         options: &builtins::ExecOptions,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
-        let native = word::native(name)?;
+        let native = word::native(name).map_err(|_| word::command_not_found(name))?;
         let argv = args
             .iter()
             .map(|arg| word::native(arg))
@@ -2713,20 +2713,14 @@ impl<'a> Shell<'a> {
         };
         let child =
             platform::spawn(native, &argv, &self.cwd, fds, &environment, launch).map_err(|e| {
-                let name = native.to_string_lossy();
-                let (code, message) = if e.kind() == io::ErrorKind::NotFound {
-                    let message = if name.contains('/') || cfg!(windows) && name.contains('\\') {
-                        Fault::path(&name, e).message
-                    } else {
-                        format!("command not found: {name}")
-                    };
-                    (127, message)
-                } else {
-                    (126, Fault::path(&name, e).message)
-                };
+                let missing = e.kind() == io::ErrorKind::NotFound;
+                let path = native.to_string_lossy();
+                if missing && !(path.contains('/') || cfg!(windows) && path.contains('\\')) {
+                    return word::command_not_found(name);
+                }
                 Fault {
-                    code,
-                    ..Fault::error(message)
+                    code: if missing { 127 } else { 126 },
+                    ..Fault::path(&path, e)
                 }
             })?;
         Ok(child)
