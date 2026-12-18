@@ -177,6 +177,131 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     Ok((File::from(OwnedFd::from(r)), File::from(OwnedFd::from(w))))
 }
 
+/// A connected stream socket pair: a control channel that can also carry
+/// descriptors (the reader end first, as with `pipe`).
+#[cfg(target_os = "linux")]
+pub(crate) fn socket_pair() -> io::Result<(File, File)> {
+    let (r, w) = std::os::unix::net::UnixStream::pair()?;
+    Ok((File::from(OwnedFd::from(r)), File::from(OwnedFd::from(w))))
+}
+
+/// An unnamed file in memory, closed on exec unless a spawn maps it.
+#[cfg(target_os = "linux")]
+pub(crate) fn anonymous_file() -> io::Result<File> {
+    // SAFETY: the name is NUL-terminated; a returned fd is owned once.
+    let fd = unsafe { libc::memfd_create(c"zeta-standby".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+// The most descriptors one control message carries.
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_PASSED_FDS: usize = 64;
+
+/// Write all of `bytes` to a socket, attaching `fds` to the first chunk.
+#[cfg(target_os = "linux")]
+pub(crate) fn send_with_fds(socket: &File, bytes: &[u8], fds: &[i32]) -> io::Result<()> {
+    if fds.is_empty() {
+        return io::Write::write_all(&mut &*socket, bytes);
+    }
+    if fds.len() > MAX_PASSED_FDS || bytes.is_empty() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let size = std::mem::size_of_val(fds) as u32;
+    let space = unsafe { libc::CMSG_SPACE(size) } as usize;
+    let mut control = vec![0u8; space];
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut _,
+        iov_len: bytes.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    // SAFETY: the control buffer has room for one header and `fds`.
+    let sent = unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size) as _;
+        ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg).cast(), fds.len());
+        loop {
+            let n = libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+            if n >= 0 {
+                break n as usize;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    };
+    io::Write::write_all(&mut &*socket, &bytes[sent..])
+}
+
+/// Read a control stream to its end, with every descriptor sent along with
+/// it, in order. A file or pipe carries bytes only.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_with_fds(source: &File, limit: u64) -> io::Result<(Vec<u8>, Vec<File>)> {
+    let mut bytes = Vec::new();
+    let mut fds = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let space = unsafe { libc::CMSG_SPACE((MAX_PASSED_FDS * 4) as u32) } as usize;
+    let mut control = vec![0u8; space];
+    loop {
+        let mut iov = libc::iovec {
+            iov_base: chunk.as_mut_ptr().cast(),
+            iov_len: chunk.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        let n = unsafe { libc::recvmsg(source.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ENOTSOCK) if bytes.is_empty() && fds.is_empty() => {
+                    return Ok((zeta_lex::read_bounded(source, limit)?, fds));
+                }
+                _ => return Err(e),
+            }
+        }
+        // SAFETY: the kernel filled msg_control; each SCM_RIGHTS entry holds
+        // descriptors now owned by this process.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data = libc::CMSG_DATA(cmsg).cast::<i32>();
+                    let count = ((*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
+                    for i in 0..count {
+                        fds.push(File::from_raw_fd(ptr::read_unaligned(data.add(i))));
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            return Err(io::Error::other(
+                "too many descriptors in a control message",
+            ));
+        }
+        if n == 0 {
+            return Ok((bytes, fds));
+        }
+        bytes.extend_from_slice(&chunk[..n as usize]);
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::other("control stream too large"));
+        }
+    }
+}
+
 pub(super) fn candidates(path: PathBuf, _: &Environment) -> Vec<PathBuf> {
     vec![path]
 }
@@ -804,6 +929,15 @@ fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
 }
 
 pub(crate) struct Child(libc::pid_t);
+// A stand-in for a live worker in tests that start no process.
+#[cfg(test)]
+const TEST_PID: libc::pid_t = libc::pid_t::MAX;
+#[cfg(test)]
+impl Child {
+    pub(crate) fn test_process() -> Self {
+        Self(TEST_PID)
+    }
+}
 pub(crate) fn identity(name: &str) -> u32 {
     unsafe {
         match name {
@@ -1067,9 +1201,17 @@ impl JobBackend for Child {
         self.0 as u32
     }
     fn signal(&self, sig: i32) -> io::Result<()> {
+        #[cfg(test)]
+        if self.0 == TEST_PID {
+            return Ok(());
+        }
         send_signal(-self.0, sig)
     }
     fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+        #[cfg(test)]
+        if self.0 == TEST_PID {
+            return Ok(None);
+        }
         let mut status = 0;
         let flags = libc::WUNTRACED | libc::WCONTINUED | if block { 0 } else { libc::WNOHANG };
         loop {
@@ -1411,6 +1553,43 @@ pub(crate) fn read_event(
 mod directory_watch;
 #[cfg(target_os = "linux")]
 pub(crate) use directory_watch::DirectoryWatch;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use directory_watch::UNWATCHED;
+
+/// A PATH directory's identity and modification time. Creating, deleting or
+/// renaming an entry updates the time, and following a retargeted link
+/// changes the identity. One stat, for directories no watch covers (a
+/// Windows drive under WSL, or a filesystem without inotify).
+/// `Err` when the path does not exist; `Ok(None)` when it is not a directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_stamp(path: &Path) -> Result<Option<u64>, ()> {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let meta = match path.metadata() {
+        Ok(meta) => meta,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(());
+        }
+        Err(_) => return Ok(None),
+    };
+    if !meta.is_dir() {
+        return Ok(None);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()).hash(&mut hasher);
+    Ok(Some(hasher.finish()))
+}
+
+/// Every Linux directory has a usable stamp (see `directory_stamp`).
+#[cfg(target_os = "linux")]
+pub(crate) fn stamped_volume(_: &Path) -> bool {
+    true
+}
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]

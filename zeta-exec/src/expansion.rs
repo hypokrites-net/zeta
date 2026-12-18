@@ -1499,7 +1499,9 @@ impl Shell<'_> {
                     .saturating_add(Field::total_size(&tails).saturating_mul(values.len()));
                 for value in &values {
                     let offsets = if glob_subst {
-                        value.iter().filter(|b| pattern::META.contains(b)).count()
+                        (0..value.len())
+                            .filter(|&i| pattern::subst_meta(value, i))
+                            .count()
                     } else {
                         0
                     };
@@ -1521,7 +1523,7 @@ impl Shell<'_> {
                             value
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, c)| pattern::META.contains(c))
+                                .filter(|&(i, _)| pattern::subst_meta(&value, i))
                                 .map(|(i, _)| item.bytes.len() + i),
                         );
                     }
@@ -1543,7 +1545,7 @@ impl Shell<'_> {
                         first
                             .iter()
                             .enumerate()
-                            .filter(|(_, b)| pattern::META.contains(b))
+                            .filter(|&(i, _)| pattern::subst_meta(first, i))
                             .map(|(i, _)| i + field.bytes.len()),
                     );
                 }
@@ -1558,7 +1560,7 @@ impl Shell<'_> {
                         syntax: if glob_subst {
                             v.iter()
                                 .enumerate()
-                                .filter(|(_, b)| pattern::META.contains(b))
+                                .filter(|&(i, _)| pattern::subst_meta(v, i))
                                 .map(|(i, _)| i)
                                 .collect()
                         } else {
@@ -2644,6 +2646,15 @@ impl Shell<'_> {
         }
         if flags.contains('t') {
             let param = self.current(name);
+            if cfg!(target_os = "linux")
+                && !self.variables.contains_key(name)
+                && self.modules.available('p', name)
+                && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
+            {
+                return Ok(Data::Scalar(
+                    self.binding_type(name, None, false).into_bytes(),
+                ));
+            }
             let kind = match data {
                 Data::Association(_) => "association",
                 Data::Array(_) => "array",
@@ -2675,6 +2686,9 @@ impl Shell<'_> {
             }
             if param.exported {
                 text.push_str("-export");
+            }
+            if cfg!(target_os = "linux") && param.database.is_some() {
+                text.push_str("-special");
             }
             if param.unique {
                 text.push_str("-unique");

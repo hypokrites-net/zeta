@@ -160,7 +160,7 @@ impl Variables {
     }
 
     /// Skip an entire identical subtree when producing a standby delta.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn changes(
         &self,
         old: &Self,
@@ -2142,6 +2142,9 @@ impl Parameter {
             // A NUL between printable bytes is a $'...' \C-@ escape. Any other
             // control, including a value that is only NUL, stays in the caret
             // form so a later listing can show '^@' and '\t'.
+            if cfg!(target_os = "linux") && !display && v.contains(&0) {
+                return expansion::dollar_quote(v, true);
+            }
             if display
                 && v.contains(&0)
                 && v.iter().any(|b| !b.is_ascii_control())

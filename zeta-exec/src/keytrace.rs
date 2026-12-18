@@ -20,6 +20,8 @@ pub(super) enum Category {
     Spawn,
     #[cfg(windows)]
     ProbeDirectory,
+    #[cfg(windows)]
+    Stamp,
     Compile,
     CacheLoad,
     Parse,

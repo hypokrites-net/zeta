@@ -170,7 +170,7 @@ impl History {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn delta(&self, base: &Self) -> std::io::Result<Vec<u8>> {
         if self.number == base.number && std::sync::Arc::ptr_eq(&self.entries, &base.entries) {
             return Ok(Vec::new());
@@ -195,7 +195,7 @@ impl History {
         Ok(out)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn apply_delta(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
@@ -498,7 +498,7 @@ fn worker_receives_history_gaps_times_and_injected_word_boundaries() {
     assert_eq!(child.number, parent.number);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn standby_delta_handles_eviction_edits_and_number_reuse() {
     let mut base = History::default();

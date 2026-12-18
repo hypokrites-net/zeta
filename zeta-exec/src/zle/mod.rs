@@ -22,6 +22,13 @@ use display::{Display, Prompt};
 pub(crate) use display::{NearColor, parse_highlight_sgr};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
+
+// An empty editor, for tests outside zle that run code as if a line were
+// being edited.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_editor() -> crate::Shared<Editor> {
+    crate::Shared::new(Editor::new("", "", 1, Memory::default(), false, false))
+}
 use input::{Decoder, Key};
 use keymap::Binding;
 pub(crate) use keymap::Keymaps;
@@ -800,8 +807,9 @@ fn perform<T: Terminal>(
     if shell.options.contains("notify") {
         shell.notify_jobs(fds);
     }
-    #[cfg(windows)]
-    if shell.standby.len() < 2 {
+    #[cfg(any(windows, target_os = "linux"))]
+    if shell.standby.len() < crate::jobs::STANDBY_POOL {
+        #[cfg(windows)]
         if let Some(ready) = t.preparation_probe() {
             // The overlap trial queues the first real key immediately before
             // preparing. Its normal decoder and both paints still run.
@@ -1203,6 +1211,7 @@ impl Interactive {
                 }
             }
             self.shell.index_interactive_commands();
+            self.shell.prefetch_commands();
             let timeout = self
                 .shell
                 .setting("KEYTIMEOUT", "40")
@@ -1256,7 +1265,7 @@ impl Interactive {
                 };
                 self.shell
                     .editor_hook("zle-line-init", &self.fds, term, &mut paint);
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 let mut first_paint = true;
                 loop {
                     let editor = self.shell.editor.as_mut().unwrap();
@@ -1280,7 +1289,7 @@ impl Interactive {
                     if e.result != Outcome::Editing || exiting {
                         break;
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if std::mem::take(&mut first_paint) {
                         self.shell.warm_prompt_substitution(&self.fds);
                     }
@@ -1306,6 +1315,9 @@ impl Interactive {
                 display.finish(term)
             })();
             let restore = term.restore();
+            // The accepted line may fork; no standby launch thread may remain.
+            #[cfg(target_os = "linux")]
+            self.shell.finish_standby_launches();
             let e = std::sync::Arc::unwrap_or_clone(self.shell.editor.take().unwrap().0);
             memory = e.memory;
             self.shell.buffer_stack.append(&mut memory.stack);

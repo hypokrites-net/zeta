@@ -179,22 +179,33 @@ fn seed_history(home: &Path, repeated: bool) -> io::Result<()> {
     Ok(())
 }
 
+// One record per typed key, written by the plugin's own modify widget.
+// "PID:BUFFER" is a new async request for that buffer. "-:BUFFER:SHOWN" is a
+// key that started no request; that is only right when the suggestion shown
+// before the key already began with the typed character (the plugin then
+// keeps the rest of it, as the completion strategy does for "echo" on Linux).
 fn verify_requests(bytes: &[u8]) -> io::Result<()> {
     let mut requests = bytes.split(|&b| b == b'\n');
     let mut previous = 0;
     for n in 1..=KEYS.len() {
         let record = requests.next().unwrap_or_default();
         let record = record.strip_suffix(b"\r").unwrap_or(record);
-        let request = record.iter().position(|&b| b == b':').and_then(|end| {
-            let pid = std::str::from_utf8(&record[..end])
-                .ok()?
-                .parse::<u32>()
-                .ok()?;
-            let fresh = pid != 0 && pid != previous;
-            previous = pid;
-            fresh.then_some(&record[end + 1..])
-        });
-        if request != Some(&KEYS[..n]) {
+        let ok = if let Some(rest) = record.strip_prefix(b"-:") {
+            rest.strip_prefix(&KEYS[..n])
+                .and_then(|r| r.strip_prefix(b":"))
+                .is_some_and(|shown| shown.first() == Some(&KEYS[n - 1]))
+        } else {
+            record.iter().position(|&b| b == b':').is_some_and(|end| {
+                let pid = std::str::from_utf8(&record[..end])
+                    .ok()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let fresh = pid != 0 && pid != previous;
+                previous = pid;
+                fresh && record[end + 1..] == KEYS[..n]
+            })
+        };
+        if !ok {
             return Err(io::Error::other(format!(
                 "missing autosuggest request at key {n}"
             )));
@@ -228,7 +239,15 @@ impl Trial {
             writeln!(rc, "typeset -ga _keybench_prefixes")?;
             writeln!(
                 rc,
-                "_zsh_autosuggest_async_request() {{ _keybench_request \"$@\" && _keybench_prefixes+=(\"${{_ZSH_AUTOSUGGEST_CHILD_PID}}:$BUFFER\"); }}"
+                "_zsh_autosuggest_async_request() {{ _keybench_request \"$@\" && _keybench_asked=1 && _keybench_prefixes+=(\"${{_ZSH_AUTOSUGGEST_CHILD_PID}}:$BUFFER\"); }}"
+            )?;
+            // A key that follows the shown suggestion asks for nothing new.
+            // Record it with that suggestion, so the check can tell it apart
+            // from a key whose request was skipped.
+            writeln!(rc, "functions -c _zsh_autosuggest_modify _keybench_modify")?;
+            writeln!(
+                rc,
+                "_zsh_autosuggest_modify() {{ local _keybench_shown=$POSTDISPLAY; local -i _keybench_asked=0 _keybench_status; _keybench_modify \"$@\"; _keybench_status=$?; (( _keybench_asked )) || _keybench_prefixes+=(\"-:$BUFFER:$_keybench_shown\"); return _keybench_status; }}"
             )?;
         }
         bench_path(home, self.long_path)
@@ -264,6 +283,9 @@ fn measure(
         fs::File::create(&stamps)?;
     }
     let ready = home.path().join("preparing");
+    let functions = xtask::shell_test_dir()?;
+    // A trace file named by the caller reaches the shell; otherwise none.
+    let trace = env::var_os("ZETA_TRACE_KEYS");
     let env = [
         ("PATH", Some(path.as_os_str())),
         (
@@ -279,9 +301,12 @@ fn measure(
         ("XDG_CACHE_HOME", Some(cache.as_os_str())),
         ("LOCALAPPDATA", Some(cache.as_os_str())),
         ("ZSH_FORKS", Some(OsStr::new(&plugins))),
+        // Without an installed zsh beside the binary, compinit and the
+        // plugins' autoloads come from the fork's Functions tree.
+        ("ZETA_ZSH_TEST_DIR", Some(functions.as_os_str())),
         ("TERM", Some(OsStr::new("xterm-256color"))),
         ("NO_POWERLINE", (!powerline).then(|| OsStr::new("1"))),
-        ("ZETA_TRACE_KEYS", None),
+        ("ZETA_TRACE_KEYS", trace.as_deref()),
         ("ARGV0", None),
     ];
     let start = Instant::now();
@@ -607,8 +632,9 @@ fn run_trials(
         if let Some(zsh) = zsh {
             let mut native = Duration::ZERO;
             for _ in 0..3 {
-                native =
-                    native.max(measure(zsh, powerline, false, trials().next().unwrap())?.start);
+                let sample = measure(zsh, powerline, false, trials().next().unwrap())
+                    .map_err(|e| io::Error::other(format!("native zsh {zsh:?}: {e}")))?;
+                native = native.max(sample.start);
             }
             println!("worst startup: zeta {slowest_start:?}, zsh {native:?}");
             pass &= slowest_start <= native;
@@ -771,6 +797,15 @@ fn fast_trial_needs_a_new_suggestion_for_each_prefix() {
         .collect::<Vec<_>>()
         .join(&b'\n');
     verify_requests(&all).unwrap();
+    // Key 2 follows a shown "echo" suggestion; key 3 starts a new request.
+    let mut follow = all.split(|&b| b == b'\n').collect::<Vec<_>>();
+    follow[1] = b"-:ec:cho";
+    verify_requests(&follow.join(&b'\n')).unwrap();
+    // The same key without a suggestion that covers it was never asked for.
+    for shown in [b"-:ec:".as_slice(), b"-:ec:ho", b"-:e:cho"] {
+        follow[1] = shown;
+        assert!(verify_requests(&follow.join(&b'\n')).is_err());
+    }
     assert!(verify_requests(&[b"42:e\n42:ec".as_slice(), &all[10..]].concat()).is_err());
     assert!(verify_requests(b"42:e\n").is_err());
     for prefix in [b"0:".as_slice(), b":", b"bad:"] {
@@ -804,6 +839,10 @@ fn measured_trials_wire_history_requests_and_live_path_together() {
             rc.contains("functions -c _zsh_autosuggest_async_request"),
             trial.gap_ms < 150
         );
+        assert_eq!(
+            rc.contains("functions -c _zsh_autosuggest_modify _keybench_modify"),
+            trial.gap_ms < 150
+        );
         let hist = fs::read_to_string(home.join(".zsh_history")).unwrap();
         assert_eq!(hist.contains(";print history-line-400"), trial.gap_ms < 150);
         assert_eq!(trial.check_requests(home).is_err(), trial.gap_ms < 150);
@@ -832,6 +871,26 @@ fn trial_exit_accepts_the_baseline_and_rejects_a_single_key_regression() {
         .unwrap();
         assert_eq!(outcome, !over);
     }
+}
+
+#[test]
+fn a_failed_native_start_is_an_error_that_names_the_shell() {
+    let error = run_trials(
+        OsStr::new("zeta"),
+        Some(OsStr::new("zsh")),
+        |shell, _, _, _| {
+            if shell == "zsh" {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            Ok(Sample {
+                start: Duration::ZERO,
+                keys: vec![Duration::ZERO; KEYS.len()],
+                child: Some(vec![Duration::ZERO; KEYS.len()]),
+            })
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().starts_with("native zsh \"zsh\": "));
 }
 
 #[test]

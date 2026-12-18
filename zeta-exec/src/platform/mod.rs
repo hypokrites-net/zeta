@@ -45,9 +45,13 @@ pub(crate) use unix::{
     apply_deferred_terminal_modes, defer_terminal_modes, take_deferred_terminal_modes,
 };
 #[cfg(target_os = "linux")]
+pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};
+#[cfg(target_os = "linux")]
 pub(crate) use unix::{clone_tty, get_limit, set_limit};
 #[cfg(unix)]
 pub(crate) use unix::{primary_group, sync_files};
+#[cfg(all(test, windows))]
+pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
 pub(crate) use windows::{chmod, mkdir};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
@@ -385,7 +389,7 @@ impl Environment {
             .filter(|ext| !ext.is_empty())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn same_values(&self, other: &Self) -> bool {
         self.limits == other.limits
             && (Arc::ptr_eq(&self.values, &other.values) || self.values == other.values)
@@ -637,7 +641,10 @@ fn finish_driver<T>(
         // partial line before asking the interactive shell to exit.
         let _ = input.write_all(b"\x03exit 1\r");
     }
-    drop(input);
+    // Keep input open while the shell works through its last request. Closing
+    // a ConPTY input pipe hangs up the console, discarding queued input, so a
+    // close right after the final line raced it (T506: status 130).
+    let mut input = Some(input);
     let deadline = std::time::Instant::now() + timeout;
     let mut late = false;
     loop {
@@ -660,7 +667,9 @@ fn finish_driver<T>(
         if !late && std::time::Instant::now() >= deadline {
             // Retain ownership and let the reader drain until the shell and
             // its children have acknowledged exit, even after the deadline.
+            // Now close input, so a shell still reading sees end of input.
             late = true;
+            drop(input.take());
             eprintln!("PTY shutdown timed out, waiting for PID {}", child.pid());
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -669,7 +678,7 @@ fn finish_driver<T>(
 
 #[cfg(all(test, feature = "pty-driver"))]
 #[test]
-fn pty_driver_closes_input_and_waits_for_a_delayed_exit_without_force() {
+fn pty_driver_keeps_input_open_until_exit_or_deadline_without_force() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     struct Delayed {
         closed: AtomicBool,
@@ -700,8 +709,11 @@ fn pty_driver_closes_input_and_waits_for_a_delayed_exit_without_force() {
             panic!("unexpected termination")
         }
         fn event(&self, _: bool) -> io::Result<Option<JobState>> {
-            assert!(self.closed.load(Ordering::SeqCst));
-            Ok((self.events.fetch_add(1, Ordering::SeqCst) == 1).then_some(JobState::Done(0)))
+            // The first poll comes before the deadline: input must still be
+            // open, so the shell can read its queued exit request (T506).
+            let polled = self.events.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(self.closed.load(Ordering::SeqCst), polled == 1);
+            Ok((polled == 1).then_some(JobState::Done(0)))
         }
     }
     for (result, expected) in [
@@ -898,6 +910,12 @@ pub(crate) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Op
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use os::DirectoryWatch;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use unix::UNWATCHED;
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{directory_stamp, stamped_volume};
+#[cfg(windows)]
+pub(crate) use windows::{directory_stamp, stamped_volume};
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) struct DirectoryWatch;
 #[cfg(not(any(windows, target_os = "linux")))]

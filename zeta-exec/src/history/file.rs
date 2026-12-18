@@ -153,7 +153,18 @@ fn open_regular(path: &Path, write: bool, create: bool) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = options.open(path)?;
+    let file = options.open(path).map_err(|e| {
+        // Linux refuses a writable open of a directory with EISDIR before
+        // the metadata check below can run; report it the same way.
+        if e.kind() == io::ErrorKind::IsADirectory {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "history requires a regular file",
+            )
+        } else {
+            e
+        }
+    })?;
     let meta = file.metadata()?;
     if !meta.is_file() || crate::fpath::linked(&meta) {
         return Err(io::Error::new(
