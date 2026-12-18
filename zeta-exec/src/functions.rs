@@ -198,30 +198,43 @@ pub(super) struct MathFunction {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Functions(Arc<BTreeMap<Vec<u8>, Function>>);
+pub(super) struct Functions {
+    entries: Arc<BTreeMap<Vec<u8>, Function>>,
+    // Explicit paths normally pin the file. Only -d permits a second search.
+    fallback: Arc<std::collections::BTreeSet<Vec<u8>>>,
+}
 
 impl std::ops::Deref for Functions {
     type Target = BTreeMap<Vec<u8>, Function>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.entries
     }
 }
 impl std::ops::DerefMut for Functions {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
+        Arc::make_mut(&mut self.entries)
     }
 }
 impl Functions {
+    pub(super) fn insert(&mut self, key: Vec<u8>, function: Function) -> Option<Function> {
+        if self.fallback.contains(&key) {
+            Arc::make_mut(&mut self.fallback).remove(&key);
+        }
+        Arc::make_mut(&mut self.entries).insert(key, function)
+    }
     pub(super) fn remove(&mut self, key: &[u8]) -> Option<Function> {
         if self.contains_key(key) {
-            Arc::make_mut(&mut self.0).remove(key)
+            if self.fallback.contains(key) {
+                Arc::make_mut(&mut self.fallback).remove(key);
+            }
+            Arc::make_mut(&mut self.entries).remove(key)
         } else {
             None
         }
     }
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.entries, &other.entries) && Arc::ptr_eq(&self.fallback, &other.fallback)
     }
 }
 
@@ -563,14 +576,7 @@ impl Shell<'_> {
         else {
             return Ok(entry);
         };
-        let (path, file) = match path {
-            Some(path) => {
-                let file = fpath::open(&path, &self.automatic_fpath)
-                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
-                (path, file)
-            }
-            None => self.function_file(name)?,
-        };
+        let (path, file) = self.autoload_file(name, path.as_deref(), self.functions.fallback.contains(name))?;
         let raw = if zwc::is_digest(&path) {
             zwc::entry_source(file, &path, name)?
         } else {
@@ -843,10 +849,10 @@ impl Shell<'_> {
             }
             return Ok(i32::from(missing));
         }
-        if flags.chars().any(|c| !"UzkXwrRu".contains(c)) {
+        if flags.chars().any(|c| !"UzkXwrRudtT".contains(c)) {
             return Err(Fault::error("invalid function option"));
         }
-        let registering = command == "autoload" || flags.contains('u');
+        let registering = command == "autoload" || flags.contains(['u', 'U']);
         if !registering || args.is_empty() && !flags.contains('X') {
             let mut names: Vec<_> = if args.is_empty() {
                 self.functions.keys().cloned().collect()
@@ -860,7 +866,9 @@ impl Shell<'_> {
                     status = 1;
                     continue;
                 };
-                if registering && !matches!(f.kind, FunctionKind::Pending { .. }) {
+                if registering && !matches!(f.kind, FunctionKind::Pending { .. })
+                    || flags.contains('t') && !f.trace.nested
+                    || flags.contains('T') && !f.trace.local {
                     continue;
                 }
                 let mut out = platform::file(fds, 1)?;
@@ -873,69 +881,84 @@ impl Shell<'_> {
             }
             return Ok(status);
         }
-        let sticky = self.sticky.clone();
-        let ksh =
-            flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
         if flags.contains('X') && !plus {
-            let name = self
-                .callstack
-                .last()
-                .map(|frame| frame.name.clone())
+            let name = self.callstack.last().map(|frame| frame.name.clone())
                 .ok_or_else(|| Fault::error("autoload -X outside function"))?;
-            self.functions.insert(
-                name.clone(),
-                Function {
-                    kind: FunctionKind::Pending {
-                        path: None,
-                        ksh,
-                        no_alias: flags.contains('U'),
-                    },
-                    sticky: sticky.clone(),
-                    trace: Default::default(),
-                },
-            );
+            let path = match args {
+                [] => None,
+                [dir] => Some(self.cwd.join(word::native(dir)?).join(word::native(&name)?)),
+                _ => return Err(Fault::error("too many arguments")),
+            };
+            self.register_autoload(&name, path, &flags)?;
             let f = self.load_function(&name)?;
-            return self.run_function(&name, f, fds);
+            let previous = std::mem::replace(&mut self.no_alias, flags.contains('U'));
+            let result = self.run_function(&name, f, fds);
+            self.no_alias = previous;
+            return result;
         }
         if flags.contains('w') {
             self.autoload_wordcode(args, &flags)?;
             return Ok(0);
         }
+        let preload = flags.contains('X') && plus;
+        let mut status = 0;
         for arg in args {
             let file = std::path::Path::new(word::native(arg)?);
-            let name = file
-                .file_name()
-                .ok_or_else(|| Fault::error("function name required"))?
-                .as_encoded_bytes()
-                .to_vec();
-            if !self.functions.contains_key(&name) {
-                let path = if file.components().count() > 1 {
-                    Some(self.cwd.join(file))
-                } else if flags.contains('R') {
-                    Some(self.function_file(arg)?.0)
-                } else if flags.contains('r') {
-                    self.function_file(arg).ok().map(|(path, _)| path)
-                } else {
-                    None
-                };
-                self.functions.insert(
-                    name.clone(),
-                    Function {
-                        kind: FunctionKind::Pending {
-                            path,
-                            ksh,
-                            no_alias: flags.contains('U'),
-                        },
-                        sticky: sticky.clone(),
-                        trace: Default::default(),
-                    },
-                );
+            let name = file.file_name().ok_or_else(|| Fault::error("function name required"))?
+                .as_encoded_bytes();
+            if let Some(f) = self.functions.get_mut(name)
+                && !matches!(f.kind, FunctionKind::Pending { .. })
+            {
+                f.trace.set(&flags, true);
+                status |= i32::from(preload);
+                continue;
             }
-            if flags.contains('X') && plus {
-                self.load_function(&name)?;
+            let path = (file.components().count() > 1).then(|| self.cwd.join(file));
+            self.register_autoload(name, path, &flags)?;
+            if preload {
+                self.load_function(name)?;
             }
         }
-        Ok(0)
+        Ok(status)
+    }
+
+    fn register_autoload(&mut self, name: &[u8], mut path: Option<PathBuf>, flags: &str) -> Result<()> {
+        let mut ksh = flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
+        let mut no_alias = flags.contains('U');
+        let mut fallback = flags.contains('d');
+        let mut sticky = self.sticky.clone();
+        let mut trace = Trace::default();
+        if let Some(f) = self.functions.get(name) {
+            trace = f.trace;
+            if let FunctionKind::Pending {path: old, ksh: style, no_alias: unaliased} = &f.kind {
+                if path.is_none() {
+                    path = old.clone();
+                    fallback |= self.functions.fallback.contains(name);
+                }
+                if !flags.contains(['z', 'k']) {
+                    ksh = *style;
+                }
+                no_alias |= unaliased;
+                sticky = f.sticky.clone();
+            }
+        }
+        if flags.contains(['r','R']) {
+            match self.autoload_file(name, path.as_deref(), fallback) {
+                Ok((resolved, _)) => path = Some(resolved),
+                Err(e) if flags.contains('R') => return Err(e),
+                Err(_) => {}
+            }
+        }
+        trace.set(flags, true);
+        let remember = fallback && path.is_some();
+        self.functions.insert(name.to_vec(), Function {
+            kind: FunctionKind::Pending {path, ksh, no_alias},
+            sticky, trace,
+        });
+        if remember {
+            Arc::make_mut(&mut self.functions.fallback).insert(name.to_vec());
+        }
+        Ok(())
     }
 
     pub(super) fn emulate(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
@@ -1167,6 +1190,66 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use crate::tests::eval_at;
+
+    #[test]
+    fn autoload_preload_attempts_each_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("available"), "print loaded").unwrap();
+        let (status, out, err) = eval_at(
+            "fpath=(.); autoload +X missing available || print failed; fpath=(); (( $+functions[available] )) && available",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "failed\nloaded\n");
+        assert!(err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn autoload_stub_directory_and_preload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        std::fs::write(dir.path().join("lib/stub"), "print $1").unwrap();
+        std::fs::write(dir.path().join("lib/lazy"), "print loaded").unwrap();
+        let (status, out, err) = eval_at(
+            r#"fpath=()
+stub() { autoload -X "$PWD/lib" }
+stub first
+stub second
+fpath=(lib)
+autoload +X lazy
+autoload +X lazy || print defined
+lazy"#, dir.path());
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "first\nsecond\ndefined\nloaded\n", "{err}");
+        assert_eq!(err, "");
+    }
+
+    #[test]
+    fn autoload_copy_preserves_alias_style_and_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("original"), "print ARG $1").unwrap();
+        std::fs::write(dir.path().join("wrapped"), "print init; wrapped() { print $1 }").unwrap();
+        let (status, out, err) = eval_at(
+            r#"fpath=(.)
+alias -g ARG=expanded
+setopt kshautoload
+autoload original
+autoload -Uz original
+functions -t original
+functions -c original copied
+functions +t original
+original quiet
+copied loud
+unsetopt kshautoload
+autoload -k wrapped
+autoload +X wrapped
+print ready
+wrapped one
+wrapped two"#, dir.path());
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "ARG quiet\nARG loud\nready\ninit\none\ntwo\n", "{err}");
+        assert!(err.contains("loud") && !err.contains("quiet"), "{err}");
+    }
 
     #[test]
     fn emulate_flags_require_a_mode() {

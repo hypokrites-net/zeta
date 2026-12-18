@@ -258,9 +258,51 @@ fn join(paths: &[PathBuf]) -> OsString {
     env::join_paths(paths.iter().filter_map(|p| super::word::native(p).ok())).unwrap_or_default()
 }
 
+impl super::Shell<'_> {
+    pub(super) fn autoload_file(
+        &mut self,
+        name: &[u8],
+        path: Option<&Path>,
+        fallback: bool,
+    ) -> super::Result<(PathBuf, File)> {
+        if let Some(path) = path {
+            match open(path, &self.automatic_fpath) {
+                Ok(file) => return Ok((path.to_owned(), file)),
+                Err(e) if fallback && e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(super::Fault::path(&path.to_string_lossy(), e)),
+            }
+        }
+        self.function_file(name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoload_default_path_and_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("lib")).unwrap();
+        for name in ["fallback", "pinned", "later"] {
+            fs::write(dir.path().join("lib").join(name), format!("print {name}")).unwrap();
+        }
+        let (status, out, err) = crate::tests::eval_at(
+            r#"fpath=()
+autoload -d "$PWD/missing/fallback"
+autoload -r later
+autoload -R absent 2>/dev/null || print missing
+fpath=(lib)
+autoload +X fallback && fallback
+later
+autoload pinned
+autoload -R pinned
+fpath=()
+pinned"#, dir.path());
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "missing\nfallback\nlater\npinned\n");
+        assert_eq!(err, "");
+    }
 
     fn trusted_tempdir() -> tempfile::TempDir {
         let candidates: Vec<Option<PathBuf>> = vec![
