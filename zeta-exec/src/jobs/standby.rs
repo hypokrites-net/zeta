@@ -80,6 +80,11 @@ impl Baseline {
         Ok(Some(job))
     }
 }
+// Idle workers kept for editor substitutions. A Windows worker takes about
+// two typing intervals at 20 ms per key to become ready (process start plus
+// baseline restore), so two would both still be starting during fast typing
+// and the autosuggest request would fall back to a cold launch.
+pub(crate) const STANDBY_POOL: usize = 6;
 pub(crate) struct Standby {
     base: Arc<Baseline>,
     fds: BTreeMap<i32, std::sync::Weak<File>>,
@@ -105,7 +110,7 @@ impl Shell<'_> {
         &self,
         fds: &Descriptors,
     ) -> Option<(Standby, impl FnOnce() -> io::Result<()> + Send + use<>)> {
-        if self.standby.len() >= 2 || !self.owns_process || self.subshell_level != 0 {
+        if self.standby.len() >= STANDBY_POOL || !self.owns_process || self.subshell_level != 0 {
             return None;
         }
         let exe = self.worker.clone()?;

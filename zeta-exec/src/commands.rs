@@ -39,13 +39,39 @@ struct Directory {
     // All observed names, including non-executables and dangling links.
     // This snapshot can be refreshed independently of the published hash.
     observed: Arc<HashSet<Vec<u8>>>,
+    // Without a watch, the directory's last-write time when it was listed:
+    // an unchanged stamp lets a lookup rule a name out without probing.
+    #[cfg(windows)]
+    stamp: Option<u64>,
+    // The last stamp comparison and when it was made. Shared by the table's
+    // clones; a rescan starts a new one.
+    #[cfg(windows)]
+    verified: Arc<Mutex<Option<(std::time::Instant, bool)>>>,
+    // Listed, but nothing tells a later lookup it is unchanged (a remote
+    // or non-notifying filesystem).
+    remote: bool,
     relative: Option<PathBuf>,
     entries: Arc<Entries>,
     #[cfg(windows)]
     folded: Arc<Entries>,
 }
+// What a directory scan reads from the shell, so a scan can also run on a
+// prefetch thread with a snapshot of it.
+#[derive(Clone)]
+struct ScanContext {
+    environment: platform::Environment,
+    executables_only: bool,
+}
+impl ScanContext {
+    fn new(sh: &Shell<'_>) -> Self {
+        Self {
+            environment: sh.environment.clone(),
+            executables_only: sh.options.contains("hashexecutablesonly"),
+        }
+    }
+}
 impl Directory {
-    fn scan(&mut self, shell: &Shell<'_>, budget: &mut Budget) -> Option<()> {
+    fn scan(&mut self, shell: &ScanContext, budget: &mut Budget) -> Option<()> {
         key_span!(Scan);
         let mut entries = Entries::new();
         #[cfg(windows)]
@@ -58,6 +84,11 @@ impl Directory {
                 .map(|s| s.trim_start_matches('.'))
         };
         let mut observed = HashSet::new();
+        // Taken before the listing, so a change during it shows as a new stamp.
+        #[cfg(windows)]
+        let mut stamp = platform::stamped_volume(&self.path)
+            .then(|| platform::directory_stamp(&self.path).ok().flatten())
+            .flatten();
         let (mut watch, listing) = platform::DirectoryWatch::listing(&self.path).map_or_else(
             || (None, self.path.read_dir()),
             |(watch, files)| (Some(watch), Ok(files)),
@@ -66,17 +97,26 @@ impl Directory {
         if extensions().any(|ext| ext.contains(['/', '\\', ':', '.'])) {
             watch = None;
         }
+        let listed = listing.is_ok();
         if let Ok(files) = listing {
             for file in files {
                 budget.charge(0)?;
                 let Ok(file) = file else {
                     watch = None;
+                    #[cfg(windows)]
+                    {
+                        stamp = None;
+                    }
                     continue;
                 };
 
                 let name = file.file_name();
                 let path = self.path.join(&name);
-                if watch.is_some() {
+                #[cfg(unix)]
+                let tracked = watch.is_some();
+                #[cfg(windows)]
+                let tracked = watch.is_some() || stamp.is_some();
+                if tracked {
                     #[cfg(unix)]
                     {
                         budget.charge(name.len())?;
@@ -98,7 +138,7 @@ impl Directory {
                     continue;
                 }
                 #[cfg(unix)]
-                if shell.options.contains("hashexecutablesonly")
+                if shell.executables_only
                     && !(path.is_file() && platform::executable(&path, &shell.environment))
                 {
                     continue;
@@ -113,7 +153,7 @@ impl Directory {
                         && file
                             .file_type()
                             .is_ok_and(|t| t.is_file() || t.is_symlink() && path.is_file());
-                    if shell.options.contains("hashexecutablesonly") && !runnable {
+                    if shell.executables_only && !runnable {
                         continue;
                     }
                     if let (true, Some(rank), Some(stem)) = (runnable, rank, path.file_stem()) {
@@ -132,6 +172,10 @@ impl Directory {
             }
         } else {
             watch = None;
+            #[cfg(windows)]
+            {
+                stamp = None;
+            }
         }
         if !self.scanned {
             #[cfg(windows)]
@@ -151,11 +195,60 @@ impl Directory {
             self.entries = Arc::new(entries);
             self.scanned = true;
         }
+        #[cfg(windows)]
+        {
+            self.stamp = if watch.is_some() { None } else { stamp };
+            self.verified = Default::default();
+        }
         self.watch = watch;
+        self.remote = listed && !self.tracked();
         self.observed = Arc::new(observed);
         Some(())
     }
-    fn can_exclude(&self, key: &[u8]) -> bool {
+    // Whether a later lookup can rule names out without probing (a local
+    // directory). Anything else is remote or unreadable.
+    fn tracked(&self) -> bool {
+        #[cfg(windows)]
+        if self.stamp.is_some() {
+            return true;
+        }
+        self.watch.is_some()
+    }
+    // While the line editor runs (highlighting, autosuggest, completion), a
+    // stamp comparison stays good for STAMP_TRUST: every typed prefix would
+    // otherwise query each PATH directory again. A command run from the
+    // line, and anything outside the editor, always compares live.
+    #[cfg(windows)]
+    fn unchanged(&self, editing: bool) -> bool {
+        const STAMP_TRUST: std::time::Duration = std::time::Duration::from_secs(1);
+        let mut verified = self.verified.lock().unwrap();
+        if editing
+            && let Some((when, unchanged)) = *verified
+            && when.elapsed() < STAMP_TRUST
+        {
+            return unchanged;
+        }
+        let unchanged = match platform::directory_stamp(&self.path) {
+            Ok(now) => self.stamp.is_some_and(|stamp| now == Some(stamp)),
+            // A PATH entry that does not exist cannot hold the command.
+            Err(()) => true,
+        };
+        *verified = Some((std::time::Instant::now(), unchanged));
+        unchanged
+    }
+    // A listed local directory whose stamp moved: list it again so lookups
+    // can rule names out without probing.
+    fn stale(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.scanned && !self.remote && self.watch.is_none() && !self.unchanged(false)
+        }
+        #[cfg(unix)]
+        {
+            false
+        }
+    }
+    fn can_exclude(&self, key: &[u8], editing: bool) -> bool {
         // Windows accepts short names and normalizes some filename spellings.
         #[cfg(windows)]
         if !key
@@ -165,7 +258,16 @@ impl Directory {
         {
             return false;
         }
-        !self.observed.contains(key) && self.watch.as_ref().is_some_and(|w| !w.changed())
+        if self.observed.contains(key) {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.watch.is_none() {
+            return self.unchanged(editing);
+        }
+        #[cfg(unix)]
+        let _ = editing;
+        self.watch.as_ref().is_some_and(|w| !w.changed())
     }
 
     fn lookup(&self, key: &[u8]) -> Option<&Vec<u8>> {
@@ -206,15 +308,23 @@ struct Table {
 #[derive(Clone, Copy)]
 enum Index<'a> {
     Refresh,
+    // Background fill before the first key: the local PATH prefix, stopping
+    // after the first directory that cannot be watched (a remote suffix).
+    Prefetch,
     Visible,
     All,
     Until(&'a [u8]),
 }
+// The table, and a lock held while a prefetch thread fills it, so a lookup
+// waits for that fill instead of scanning the same directories again.
 #[derive(Default)]
-pub(super) struct CommandTable(Mutex<Option<Table>>);
+pub(super) struct CommandTable(Arc<(Mutex<Option<Table>>, Mutex<()>)>);
 impl Clone for CommandTable {
     fn clone(&self) -> Self {
-        Self(Mutex::new(self.0.lock().unwrap().clone()))
+        Self(Arc::new((
+            Mutex::new(self.0.0.lock().unwrap().clone()),
+            Mutex::new(()),
+        )))
     }
 }
 impl Table {
@@ -253,7 +363,7 @@ impl Table {
         }
         table
     }
-    fn index(&mut self, sh: &Shell<'_>, mode: Index<'_>) {
+    fn index(&mut self, sh: &ScanContext, mode: Index<'_>) {
         if self.exhausted {
             return;
         }
@@ -275,10 +385,16 @@ impl Table {
             let scan = match mode {
                 // Do not prefetch a remote suffix just because ZLE started.
                 Index::Refresh => dir.watch.as_ref().is_some_and(|w| w.changed()),
+                // Stamp comparisons cost a query per directory: off the
+                // editor's thread only.
+                Index::Prefetch => !dir.scanned || dir.stale(),
                 _ => !dir.scanned,
             };
             if scan && self.directories[i].scan(sh, &mut self.budget).is_none() {
                 self.exhausted = true;
+                break;
+            }
+            if matches!(mode, Index::Prefetch) && self.directories[i].remote {
                 break;
             }
             if let Some((start, key)) = &target
@@ -324,7 +440,7 @@ impl Table {
             #[cfg(not(windows))]
             let key = name.as_encoded_bytes();
             return self.directories.iter().find_map(|dir| {
-                if dir.can_exclude(key) {
+                if dir.can_exclude(key, sh.editor.is_some()) {
                     return None;
                 }
                 platform::probe_directory(&dir.path, name, &sh.environment)
@@ -358,9 +474,22 @@ impl Table {
         entries
     }
 }
+// Publish only over the same version; leave explicit hashes and live hits alone.
+fn publish(cache: &Mutex<Option<Table>>, original: &Shared<Vec<Directory>>, snapshot: Table) {
+    if Arc::ptr_eq(&original.0, &snapshot.directories.0) {
+        return;
+    }
+    if let Some(table) = cache.lock().unwrap().as_mut()
+        && Arc::ptr_eq(&original.0, &table.directories.0)
+    {
+        table.directories = snapshot.directories;
+        table.budget = snapshot.budget;
+        table.exhausted = snapshot.exhausted;
+    }
+}
 impl Shell<'_> {
     fn command_table(&self) -> MutexGuard<'_, Option<Table>> {
-        let mut table = self.command_cache.0.lock().unwrap();
+        let mut table = self.command_cache.0.0.lock().unwrap();
         if table.as_ref().is_none_or(|t| !t.matches(self)) {
             let mut next = Table::new(self);
             if let Some(previous) = table.take()
@@ -388,6 +517,8 @@ impl Shell<'_> {
         table
     }
     fn index_commands(&self, mode: Index<'_>) {
+        // Wait for a running prefetch; it publishes the directories it scanned.
+        let _fill = self.command_cache.0.1.lock().unwrap();
         let mut snapshot = {
             let mut guard = self.command_table();
             let table = guard.as_mut().unwrap();
@@ -399,15 +530,61 @@ impl Shell<'_> {
         // Poll watches and enumerate outside the mutex. Publish only over
         // the same version; leave explicit hashes and live hits alone.
         let original = snapshot.directories.clone();
-        snapshot.index(self, mode);
-        if !Arc::ptr_eq(&original.0, &snapshot.directories.0) {
+        snapshot.index(&ScanContext::new(self), mode);
+        publish(&self.command_cache.0.0, &original, snapshot);
+    }
+    /// Index the PATH on a background thread while ZLE waits for the first
+    /// key, so the first command lookup (syntax highlighting, autosuggest)
+    /// does not enumerate every PATH directory synchronously.
+    pub(super) fn prefetch_commands(&self) {
+        if !self.options.contains("hashlistall") {
+            return;
+        }
+        let snapshot = {
             let mut guard = self.command_table();
             let table = guard.as_mut().unwrap();
-            if Arc::ptr_eq(&original.0, &table.directories.0) {
-                table.directories = snapshot.directories;
-                table.budget = snapshot.budget;
-                table.exhausted = snapshot.exhausted;
+            // Once everything is scanned, the thread still refreshes the
+            // stamp comparisons the first keys would otherwise make.
+            if table.exhausted
+                || cfg!(not(windows))
+                    && table
+                        .directories
+                        .iter()
+                        .all(|d| d.scanned || d.relative.is_some())
+            {
+                return;
             }
+            // Publication keeps the real table's visible prefix (hashdirs).
+            let mut snapshot = table.clone();
+            snapshot.visible = snapshot.directories.len();
+            snapshot
+        };
+        let cache = self.command_cache.0.clone();
+        let cx = ScanContext::new(self);
+        let (started, ready) = std::sync::mpsc::sync_channel(0);
+        let spawned = std::thread::Builder::new()
+            .name("zeta-path-prefetch".into())
+            .spawn(move || {
+                let Ok(_fill) = cache.1.try_lock() else {
+                    let _ = started.send(());
+                    return;
+                };
+                let _ = started.send(());
+                let mut snapshot = snapshot;
+                let original = snapshot.directories.clone();
+                snapshot.index(&cx, Index::Prefetch);
+                #[cfg(windows)]
+                for dir in snapshot.directories.iter() {
+                    if dir.scanned && dir.watch.is_none() && dir.relative.is_none() {
+                        dir.unchanged(false);
+                    }
+                }
+                publish(&cache.0, &original, snapshot);
+            });
+        if spawned.is_ok() {
+            // Return once the thread holds the fill lock, so a key read right
+            // after this waits for the fill rather than racing it.
+            let _ = ready.recv();
         }
     }
     pub(super) fn index_interactive_commands(&self) {
@@ -884,8 +1061,8 @@ mod tests {
         let check = |expected| {
             let guard = sh.command_table();
             let dirs = &guard.as_ref().unwrap().directories;
-            assert_eq!(dirs[0].can_exclude(b"new"), expected);
-            assert!(!dirs[1].can_exclude(b"new"));
+            assert_eq!(dirs[0].can_exclude(b"new", false), expected);
+            assert!(!dirs[1].can_exclude(b"new", false));
         };
         check(true);
         platform::PATH_PROBES.set(0);
@@ -908,7 +1085,76 @@ mod tests {
                 .lookup(b"new")
                 .is_none()
         );
-        assert!(sh.command_table().as_ref().unwrap().directories[0].can_exclude(b"still-absent"));
+        assert!(
+            sh.command_table().as_ref().unwrap().directories[0].can_exclude(b"still-absent", false)
+        );
+    }
+
+    // T507: every typed prefix of a command name is looked up while the line
+    // is highlighted. Unwatched directories must rule a name out from their
+    // listing (and a missing entry from its absence) without a probe each.
+    #[cfg(windows)]
+    #[test]
+    fn stamped_misses_skip_probes_until_the_directory_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD/bin $PWD/missing); hash -f", "test", &fds)
+            .unwrap();
+        platform::PATH_PROBES.set(0);
+        for prefix in ["e", "ec", "ech"] {
+            assert!(sh.find_command(OsStr::new(prefix), false).is_none());
+        }
+        assert_eq!(platform::PATH_PROBES.get(), 0);
+        let bin = dir.path().join("bin");
+        tool(&bin.join("ech.EXE"));
+        assert_eq!(
+            sh.find_command(OsStr::new("ech"), false),
+            Some(bin.join("ech.EXE"))
+        );
+        // The prefetch at the next prompt lists it again and trusts it.
+        sh.evaluate(b"setopt hashlistall", "test", &fds).unwrap();
+        sh.prefetch_commands();
+        drop(sh.command_cache.0.1.lock().unwrap());
+        platform::PATH_PROBES.set(0);
+        assert!(sh.find_command(OsStr::new("ec"), false).is_none());
+        assert_eq!(platform::PATH_PROBES.get(), 0);
+    }
+
+    // T507: the first key must not list every PATH directory itself.
+    #[cfg(windows)]
+    #[test]
+    fn editor_prefetch_indexes_the_path_before_the_first_key() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b", "c"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        tool(&dir.path().join("c").join("last.EXE"));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"path=($PWD/a $PWD/b $PWD/c); setopt hashlistall",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        sh.prefetch_commands();
+        // The thread holds the fill lock until it has published.
+        drop(sh.command_cache.0.1.lock().unwrap());
+        {
+            let guard = sh.command_table();
+            let table = guard.as_ref().unwrap();
+            assert!(table.directories.iter().all(|d| d.scanned));
+            // Publication leaves the hashdirs-visible prefix alone.
+            assert_eq!(table.visible, 0);
+        }
+        platform::PATH_PROBES.set(0);
+        assert!(sh.find_command(OsStr::new("e"), false).is_none());
+        assert_eq!(platform::PATH_PROBES.get(), 0);
+        assert!(sh.command_parameter(b"last").is_some());
     }
 
     #[cfg(windows)]

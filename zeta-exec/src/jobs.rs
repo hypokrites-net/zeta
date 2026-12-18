@@ -13,7 +13,7 @@ mod pipeline;
 #[cfg(windows)]
 mod standby;
 #[cfg(windows)]
-pub(super) use standby::{LaunchingSubstitution, Standby};
+pub(super) use standby::{LaunchingSubstitution, STANDBY_POOL, Standby};
 
 const ASYNC_SUBSTITUTION: u8 = 5;
 #[cfg(windows)]

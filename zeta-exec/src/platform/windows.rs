@@ -242,6 +242,75 @@ impl DirectoryWatch {
     }
 }
 
+/// The last-write time of a PATH directory on a local NTFS or ReFS volume,
+/// where creating, deleting or renaming an entry updates it. One attribute
+/// query, without opening the directory or holding a notification on it.
+/// `Err` when the path or a parent directory does not exist; `Ok(None)` when
+/// it exists but has no usable stamp.
+pub(crate) fn directory_stamp(path: &Path) -> Result<Option<u64>, ()> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesExW,
+        GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+    };
+    let Ok(name) = wide(path.as_os_str()) else {
+        return Ok(None);
+    };
+    let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+    // SAFETY: the nul-terminated name and the result outlive this call.
+    if unsafe {
+        GetFileAttributesExW(
+            name.as_ptr(),
+            GetFileExInfoStandard,
+            std::ptr::from_mut(&mut data).cast(),
+        )
+    } == 0
+    {
+        return match io::Error::last_os_error().raw_os_error().map(|n| n as u32) {
+            Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => Err(()),
+            _ => Ok(None),
+        };
+    }
+    if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Ok(None);
+    }
+    let time = data.ftLastWriteTime;
+    Ok(Some(
+        u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime),
+    ))
+}
+
+/// Whether `path` is on a local NTFS or ReFS volume (see `directory_stamp`).
+pub(crate) fn stamped_volume(path: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+    };
+    let Ok(name) = wide(path.as_os_str()) else {
+        return false;
+    };
+    let mut root = [0u16; 261];
+    let mut filesystem = [0u16; 64];
+    // SAFETY: every buffer outlives the calls and its length is passed.
+    unsafe {
+        GetVolumePathNameW(name.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+            && GetVolumeInformationW(
+                root.as_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                filesystem.as_mut_ptr(),
+                filesystem.len() as u32,
+            ) != 0
+            && filesystem.iter().position(|&v| v == 0).is_some_and(|end| {
+                local_notification_volume(GetDriveTypeW(root.as_ptr()), &filesystem[..end])
+            })
+    }
+}
+
 pub(super) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Option<PathBuf> {
     find_in_directory(dir, name, env, bare_command(name, env))
 }

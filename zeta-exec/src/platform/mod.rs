@@ -902,6 +902,8 @@ pub(crate) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Op
 
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use os::DirectoryWatch;
+#[cfg(windows)]
+pub(crate) use windows::{directory_stamp, stamped_volume};
 #[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) struct DirectoryWatch;
 #[cfg(not(any(windows, target_os = "linux")))]

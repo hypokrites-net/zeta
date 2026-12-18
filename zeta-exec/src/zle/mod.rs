@@ -789,7 +789,7 @@ fn perform<T: Terminal>(
         shell.notify_jobs(fds);
     }
     #[cfg(windows)]
-    if shell.standby.len() < 2 {
+    if shell.standby.len() < crate::jobs::STANDBY_POOL {
         if let Some(ready) = t.preparation_probe() {
             // The overlap trial queues the first real key immediately before
             // preparing. Its normal decoder and both paints still run.
@@ -1191,6 +1191,7 @@ impl Interactive {
                 }
             }
             self.shell.index_interactive_commands();
+            self.shell.prefetch_commands();
             let timeout = self
                 .shell
                 .setting("KEYTIMEOUT", "40")

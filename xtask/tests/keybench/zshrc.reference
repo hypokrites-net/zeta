@@ -84,8 +84,12 @@ fi
 # Powerline prompt (the fork, not pip-installed), only when it actually
 # renders; otherwise the vcs_info prompt above stays. Its scripts start
 # with "#!/usr/bin/env python", which many systems lack, so call them
-# through python3 with small functions.
-_pl_py()     { "${commands[python3]:-python}" "$@"; }
+# through python3 with small functions. A Windows App Execution Alias
+# stub for python3 (WindowsApps) only prints a Store hint, so prefer an
+# installed python there.
+_pl_python=${commands[python3]:-python}
+[[ $_pl_python == */WindowsApps/* && -n ${commands[python]} ]] && _pl_python=${commands[python]}
+_pl_py()     { "$_pl_python" "$@"; }
 _pl_config() { _pl_py "$ZSH_FORKS/powerline/scripts/powerline-config" "$@"; }
 _pl_render() { _pl_py "$ZSH_FORKS/powerline/scripts/powerline-render" "$@"; }
 if [[ -z $NO_POWERLINE && -r $ZSH_FORKS/powerline/powerline/bindings/zsh/powerline.zsh ]] &&
