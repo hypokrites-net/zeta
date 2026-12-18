@@ -2204,6 +2204,101 @@ fn equals_uses_the_shell_path_only_for_unquoted_words() {
 }
 
 #[test]
+fn directory_stack_rotation_and_indexed_cd() {
+    // zsh 5.9 counts PWD as +0. Only pushd rotates the skipped entries.
+    expect(
+        r#"HOME=$PWD; dirs left "$PWD/sub" right
+        pushd +2; dirs
+        cd -1; dirs
+        dirs right "$PWD/sub" left; setopt PUSHD_MINUS; pushd +1; dirs
+        setopt AUTO_PUSHD; cd -2; dirs"#,
+        0,
+        "~/sub right ~ left\n~ right left\n~/sub left ~ right\n~ ~/sub left right\n",
+    );
+}
+
+#[test]
+fn directory_stack_reverse_rotation_and_quiet_hooks() {
+    expect(
+        r#"HOME=$PWD; dirs a "$PWD/sub" b
+        chpwd() { dirs; }
+        pushd -1; cd +2
+        pushd -q sub; popd -q; dirs"#,
+        0,
+        "~/sub b ~ a\n~ b a\n~ b a\n",
+    );
+}
+
+#[test]
+fn directory_stack_default_push_and_failed_pop() {
+    expect(
+        r#"HOME=$PWD; cd sub; pushd; dirs
+        dirs missing "$HOME/sub" ; popd 2>/dev/null; print $?; dirs
+        popd +0; dirs"#,
+        0,
+        "~ ~/sub\n1\n~ ~/sub\n~/sub\n",
+    );
+}
+
+#[test]
+fn directory_stack_pop_selects_from_either_end() {
+    expect(
+        r#"HOME=$PWD; dirs a b c "$PWD/sub"
+        popd +2; dirs; popd -1; dirs
+        setopt PUSHD_MINUS; popd -1; dirs; popd -q -0; dirs
+        [[ $OLDPWD = $HOME ]]"#,
+        0,
+        "~ a c ~/sub\n~ a ~/sub\n~ ~/sub\n~/sub\n",
+    );
+}
+
+#[test]
+fn directory_stack_limits_and_duplicate_removal() {
+    expect(
+        r#"HOME=$PWD; setopt AUTO_PUSHD PUSHD_IGNORE_DUPS
+        cd sub; cd ..; dirs
+        DIRSTACKSIZE=3; dirs a b c; pushd sub; dirs
+        DIRSTACKSIZE=1; cd ..; dirs
+        DIRSTACKSIZE=0; unsetopt PUSHD_IGNORE_DUPS; pushd sub; pushd ..; dirs"#,
+        0,
+        "~ ~/sub\n~/sub ~ a\n~ ~/sub\n~ ~/sub ~ ~/sub\n",
+    );
+}
+
+#[test]
+fn directory_stack_rejects_invalid_indices_without_rotation() {
+    expect(
+        r#"HOME=$PWD; dirs missing "$PWD/sub"
+        pushd +1 2>/dev/null; print $?
+        popd -3 2>/dev/null; print $?
+        cd +999999999999999999999999 2>/dev/null; print $?
+        dirs -pv ignored; dirs -c; dirs"#,
+        0,
+        "1\n1\n1\n0\t~\n1\tmissing\n2\t~/sub\n~\n",
+    );
+}
+
+#[test]
+fn directory_stack_interactive_output() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let fds = Descriptors::from([(1, Some(Arc::new(tempfile().unwrap())))]);
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let shell = &mut session.shell;
+    shell.options.insert("interactive");
+    let code = br#"HOME=$PWD; pushd sub; popd -q
+        setopt PUSHD_SILENT; pushd sub; unsetopt PUSHD_SILENT; popd
+        dirs "$HOME/sub"; dirs -lp; cd +1; cd -q .."#;
+    assert_eq!(shell.evaluate(code, "test", &fds).unwrap(), 0);
+    let mut file = platform::file(&fds, 1).unwrap();
+    file.rewind().unwrap();
+    let mut output = String::new();
+    file.read_to_string(&mut output).unwrap();
+    let home = String::from_utf8(word::directory_bytes(&shell.cwd)).unwrap();
+    assert_eq!(output, format!("~/sub ~\n~\n{home}\n{home}/sub\n~/sub\n"));
+}
+
+#[test]
 fn pushd_swaps_the_top_entry_and_preserves_stack_on_failure() {
     expect(
         "start=$PWD; pushd sub; pushd missing 2>/dev/null; pushd; [[ $PWD == $start ]] || exit 3; popd; [[ $PWD == $start/sub ]]",

@@ -1684,6 +1684,172 @@ impl Shell<'_> {
         Ok(status)
     }
 
+    // Index the displayed list, including PWD, without interpreting ordinary
+    // paths such as "-1foo" as stack references.
+    fn directory_index(&self, arg: &[u8], last: usize) -> Result<Option<usize>> {
+        let [sign @ (b'+' | b'-'), digits @ ..] = arg else {
+            return Ok(None);
+        };
+        if self.options.contains("posixcd")
+            || digits.is_empty()
+            || !digits.iter().all(u8::is_ascii_digit)
+        {
+            return Ok(None);
+        }
+        let n = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n <= last)
+            .ok_or_else(|| Fault::error("no such entry in dir stack"))?;
+        Ok(Some(
+            if (*sign == b'-') ^ self.options.contains("pushdminus") {
+                last - n
+            } else {
+                n
+            },
+        ))
+    }
+
+    pub(super) fn change_directory(
+        &mut self,
+        name: &str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let (physical, quiet, no_symlinks, args) = if name == "popd" {
+            let rest = args
+                .iter()
+                .take_while(|arg| arg.as_slice() == b"-q")
+                .count();
+            let tail = &args[rest..];
+            let tail = match tail {
+                [end, tail @ ..] if end == b"--" => tail,
+                _ => tail,
+            };
+            (self.options.contains("chaselinks"), rest != 0, false, tail)
+        } else {
+            self.directory_flags(args, true)
+        };
+        if args.len() > 1 {
+            return Err(Fault::error("too many arguments"));
+        }
+        let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
+        let index = match args {
+            [arg] => self.directory_index(arg, stack.len())?,
+            _ => None,
+        };
+        let current = word::directory_bytes(&self.cwd);
+        let mut searched = false;
+        let path = if name == "popd" {
+            let n = match (args, index) {
+                ([], _) => 0,
+                (_, Some(n)) => n,
+                _ => return Err(Fault::error("expected a directory stack index")),
+            };
+            if stack.is_empty() {
+                return Err(Fault::error("directory stack empty"));
+            }
+            if n == 0 {
+                let dest = PathBuf::from(word::native(&stack.remove(0))?);
+                match self.resolve_directory(dest, physical, no_symlinks) {
+                    Ok((path, _)) => path,
+                    Err(error) => {
+                        // zsh discards an inaccessible entry when popping it.
+                        self.assign("dirstack", Data::Array(stack), false, fds)?;
+                        return Err(error);
+                    }
+                }
+            } else {
+                stack.remove(n - 1);
+                self.cwd.clone()
+            }
+        } else {
+            let push = name == "pushd";
+            let retain = push || self.options.contains("autopushd");
+            let dest = if let Some(n) = index {
+                stack.insert(0, current);
+                if push {
+                    stack.rotate_left(n);
+                }
+                let entry = stack.remove(if push { 0 } else { n });
+                if !retain && !stack.is_empty() {
+                    stack.remove(0);
+                }
+                PathBuf::from(word::native(&entry)?)
+            } else {
+                let dest = match args {
+                    [] if push && !stack.is_empty() && !self.options.contains("pushdtohome") => {
+                        PathBuf::from(word::native(&stack.remove(0))?)
+                    }
+                    [] => PathBuf::from(word::native(
+                        &self
+                            .get("HOME")
+                            .ok_or_else(|| Fault::error("HOME not set"))?
+                            .scalar(),
+                    )?),
+                    [s] if s == b"-" => self
+                        .old_cwd
+                        .clone()
+                        .ok_or_else(|| Fault::error("OLDPWD not set"))?,
+                    [s] => PathBuf::from(word::native(s)?),
+                    _ => unreachable!(),
+                };
+                if retain {
+                    stack.insert(0, current);
+                }
+                dest
+            };
+            let result = self.resolve_directory(dest, physical, no_symlinks)?;
+            searched = result.1;
+            result.0
+        };
+        let pwd = word::directory_bytes(&path);
+        if self.options.contains("pushdignoredups")
+            && let Some(i) = stack.iter().position(|dir| dir == &pwd)
+        {
+            stack.remove(i);
+        }
+        if !stack.is_empty() || self.get("dirstack").is_some() {
+            self.assign("dirstack", Data::Array(stack), false, fds)?;
+        }
+        self.environment.set("PWD", path.as_os_str());
+        let old = std::mem::replace(&mut self.cwd, path);
+        self.environment.set("OLDPWD", old.as_os_str());
+
+        self.old_cwd = Some(old);
+        let interactive = self.options.contains("interactive");
+        if interactive && name != "cd" && !quiet && !self.options.contains("pushdsilent") {
+            self.dirs(&[], fds)?;
+        }
+        if name == "cd" && !quiet && !self.options.contains("cdsilent") {
+            if index.is_some() && interactive {
+                let mut entries = [pwd];
+                self.abbreviate_home(&mut entries);
+                let mut out = platform::file(fds, 1)?;
+                out.write_all(&entries[0])?;
+                out.write_all(b"\n")?;
+            } else if searched || args.first().is_some_and(|s| s == b"-") {
+                writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;
+            }
+        }
+        if !quiet {
+            self.run_hook("chpwd", &[], fds);
+        }
+        // zsh counts PWD and always allows one saved directory. Hooks
+        // see the untrimmed stack and can change the limit or the entries.
+        if let Some(size) = self
+            .get("DIRSTACKSIZE")
+            .map(|v| params::imported_integer(&v.scalar()))
+            && size > 0
+            && let Some(Data::Array(mut entries)) = self.get("dirstack")
+            && entries.len() >= size.max(2) as usize
+        {
+            entries.truncate((size.max(2) - 1) as usize);
+            self.assign("dirstack", Data::Array(entries), false, fds)?;
+        }
+        Ok(0)
+    }
+
     pub fn builtin(
         &mut self,
         name: &[u8],
@@ -1707,31 +1873,7 @@ impl Shell<'_> {
         };
         Some((|| match name {
             "dirs" => self.dirs(args, fds),
-            "pushd" => {
-                let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
-                let default;
-                let args = if args.is_empty() {
-                    if stack.is_empty() {
-                        return Err(Fault::error("directory stack empty"));
-                    }
-                    default = [stack.remove(0)];
-                    &default
-                } else {
-                    args
-                };
-                stack.insert(0, word::directory_bytes(&self.cwd));
-                self.change_directory(args, fds, Some(stack))
-            }
-            "popd" => {
-                if !args.is_empty() {
-                    return Err(Fault::unsupported("popd with arguments"));
-                }
-                let stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
-                let (first, rest) = stack
-                    .split_first()
-                    .ok_or_else(|| Fault::error("directory stack empty"))?;
-                self.change_directory(&[b"--".to_vec(), first.clone()], fds, Some(rest.to_vec()))
-            }
+            "pushd" | "popd" => self.change_directory(name, args, fds),
             #[cfg(any(windows, target_os = "linux"))]
             "umask" => self.umask(args, fds),
             "zmodload" => self.zmodload(args, fds).map_err(|e| Fault {
