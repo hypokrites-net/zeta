@@ -128,11 +128,13 @@ pub(super) struct Modules {
     curses: Arc<curses::Screen>,
     last_errno: i32,
     pub(super) procsubst_pid: u32,
-    pub(super) locks: Arc<BTreeSet<i32>>,
+    // Descriptor -> (owner process, shared mode).
+    pub(super) locks: Arc<BTreeMap<i32, (u32, bool)>>,
     sockets: Arc<BTreeMap<i32, net::Entry>>,
     ftp: Arc<ftp::Sessions>,
     pub(super) pcre: Option<Arc<platform::pcre::Code>>,
     pub(super) loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
+    dependencies: Arc<BTreeMap<String, BTreeSet<String>>>,
     autoload: Arc<BTreeMap<String, String>>,
     shadowed_autoloads: Arc<BTreeSet<String>>,
 }
@@ -152,6 +154,7 @@ impl Default for Modules {
         Self {
             pcre: None,
             loaded: Arc::new(BTreeMap::from([("zsh/main".into(), BTreeSet::new())])),
+            dependencies: Arc::default(),
             autoload: Arc::new(auto),
             shadowed_autoloads: Arc::default(),
             curses: Arc::default(),
@@ -168,7 +171,45 @@ impl Modules {
         let Some(features) = features(name) else {
             return false;
         };
-        if let Some(dep) = dependency(name)
+        // Resolve the graph before changing any loaded features.
+        if !self.dependencies.is_empty() {
+            let mut pending = vec![(name, false)];
+            let mut visiting = BTreeSet::new();
+            let mut ordered = Vec::new();
+            let mut done = BTreeSet::new();
+            while let Some((m, exit)) = pending.pop() {
+                if exit {
+                    visiting.remove(m);
+                    done.insert(m);
+                    ordered.push(m);
+                } else if !done.contains(m) {
+                    if self::features(m).is_none() || !visiting.insert(m) {
+                        return false;
+                    }
+                    pending.push((m, true));
+                    pending.extend(
+                        dependency(m)
+                            .into_iter()
+                            .chain(
+                                self.dependencies
+                                    .get(m)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(String::as_str),
+                            )
+                            .map(|d| (d, false)),
+                    );
+                }
+            }
+            for m in ordered {
+                if m != name && !self.loaded.contains_key(m) {
+                    Arc::make_mut(&mut self.loaded).insert(
+                        m.into(),
+                        self::features(m).unwrap().map(str::to_string).collect(),
+                    );
+                }
+            }
+        } else if let Some(dep) = dependency(name)
             && !self.loaded.contains_key(dep)
         {
             self.load(dep, true);
@@ -314,7 +355,7 @@ impl Shell<'_> {
                 break;
             }
             for f in flags.chars() {
-                if !"lLuisabcpfFeP".contains(f) {
+                if !"dlLuisabcpfFeP".contains(f) {
                     return Err(Fault::error(format!("bad option: {f}")));
                 }
                 if f == 'P' {
@@ -329,6 +370,40 @@ impl Shell<'_> {
         }
         let opt = |c| opts.contains(c);
         let mut out = platform::file(fds, 1)?;
+        if opt('d') {
+            let table = Arc::make_mut(&mut self.modules.dependencies);
+            if let [module, deps @ ..] = rest
+                && (opt('u') || !deps.is_empty())
+            {
+                if opt('u') {
+                    if let Some(set) = table.get_mut(*module) {
+                        set.retain(|d| !deps.is_empty() && !deps.contains(&d.as_str()));
+                        if set.is_empty() {
+                            table.remove(*module);
+                        }
+                    }
+                } else {
+                    table
+                        .entry((*module).into())
+                        .or_default()
+                        .extend(deps.iter().map(|d| d.to_string()));
+                }
+            } else {
+                for (m, deps) in table
+                    .iter()
+                    .filter(|(m, _)| rest.is_empty() || rest.contains(&m.as_str()))
+                {
+                    writeln!(
+                        out,
+                        "{}{m}{} {}",
+                        if opt('L') { "zmodload -d " } else { "" },
+                        if opt('L') { "" } else { ":" },
+                        deps.iter().cloned().collect::<Vec<_>>().join(" ")
+                    )?;
+                }
+            }
+            return Ok(0);
+        }
         if opt('a') || opts.contains(['b', 'c', 'p', 'f']) {
             let kind = opts.chars().find(|c| "bcpf".contains(*c)).unwrap_or('b');
             let label = match kind {
@@ -495,11 +570,14 @@ impl Shell<'_> {
                             .scopes
                             .iter()
                             .any(|scope| scope.values().any(|saved| saved.private))
-                    || self
-                        .modules
-                        .loaded
-                        .keys()
-                        .any(|n| dependency(n) == Some(module))
+                    || self.modules.loaded.keys().any(|n| {
+                        dependency(n) == Some(module)
+                            || self
+                                .modules
+                                .dependencies
+                                .get(n)
+                                .is_some_and(|deps| deps.contains(module))
+                    })
                 {
                     return Err(Fault::error(format!("module in use: {module}")));
                 }

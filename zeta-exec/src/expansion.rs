@@ -1301,8 +1301,21 @@ impl Shell<'_> {
                     if n == '\\' {
                         it.next();
                     } else if n == '\'' {
-                        let mut bytes =
-                            zeta_lex::heredoc::dollar_quoted_bytes(&tail[1..j + 1], self.encoding);
+                        let text = &tail[1..j + 1];
+                        let ascii = text.contains(['u', 'U'])
+                            && matches!(
+                                ["LC_ALL", "LC_CTYPE", "LANG"]
+                                    .into_iter()
+                                    .filter_map(|name| self.get(name).map(Data::scalar))
+                                    .find(|s| !s.is_empty())
+                                    .as_deref(),
+                                Some(b"C" | b"POSIX")
+                            );
+                        let (mut bytes, invalid) =
+                            zeta_lex::heredoc::dollar_quoted_in_locale(text, self.encoding, ascii);
+                        if invalid {
+                            self.report(Fault::error("character not in range"), fds, None);
+                        }
                         if self.options.contains("posixstrings")
                             && let Some(end) = bytes.iter().position(|&b| b == 0)
                         {
@@ -1657,6 +1670,20 @@ impl Shell<'_> {
             let length = zeta_parse::word_part_end(tail, self.encoding)
                 .map_err(|e| Fault::error(e.message))?;
             if quoted && mode == PatternUse::Subscript {
+                if tail.starts_with('"') {
+                    out.extend(self.scalar(&raw[start..end], fds)?);
+                    out.extend(self.association_key(&tail[..length], fds)?);
+                    start = end + length;
+                    end = start;
+                    continue;
+                }
+                if tail.starts_with("\\\"") {
+                    out.extend(self.scalar(&raw[start..end], fds)?);
+                    out.extend_from_slice(b"\\\\\"");
+                    start = end + length;
+                    end = start;
+                    continue;
+                }
                 out.extend(self.scalar(&raw[start..end], fds)?);
                 for byte in self.scalar(&tail[..length], fds)? {
                     if pattern::META.contains(&byte) && !tail.starts_with(r"\\") {
@@ -1938,7 +1965,7 @@ impl Shell<'_> {
                 } else if matches!(c, 'C' | 'U' | 'L') {
                     flags.retain(|flag| !matches!(flag, 'C' | 'U' | 'L'));
                     flags.push(c);
-                } else if "Akv@qQXPoit%OnMRSBENzVu~paebcmwW#".contains(c)
+                } else if "!Akv@qQXPoit%OnMRSBENzVu~paebcmwW#".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -1972,6 +1999,14 @@ impl Shell<'_> {
             expr.starts_with('#') && expr.len() > 1 && !(expr.starts_with("##") && expr.len() > 2);
         let exists = expr.starts_with('+') && expr.len() > 1;
         if length || exists {
+            expr = &expr[1..];
+        }
+        if self.options.contains("ksharrays")
+            && expr.starts_with('!')
+            && expr.len() > 1
+            && expr[1..].starts_with(|c: char| c == '.' || c == '_' || c.is_alphabetic())
+        {
+            flags.push('k');
             expr = &expr[1..];
         }
         // Unbraced expansion has already stopped at the first dot. Inside
@@ -2151,7 +2186,16 @@ impl Shell<'_> {
         } else if command {
             Some(Data::Scalar(self.scalar(name, fds)?))
         } else {
-            self.parameter_table(name, direct_keys)
+            if flags.contains('!')
+                && let Some(p) = self
+                    .variables
+                    .get(name)
+                    .filter(|p| p.reference_depth.is_some())
+            {
+                Some(p.data.clone())
+            } else {
+                self.parameter_table(name, direct_keys)
+            }
         };
         let mut separate = name == "@" || flags.contains('@');
         if !rest.starts_with('[')
@@ -2164,11 +2208,31 @@ impl Shell<'_> {
         while rest.starts_with('[') {
             let end = balanced(rest, '[', ']')?;
             let sub = &rest[1..end - 1];
+            // The surrounding double quotes consume one layer of escaping.
+            let unescaped;
+            let sub = if explicitly_quoted
+                && matches!(value, Some(Data::Association(_)))
+                && sub.contains("\\\"")
+            {
+                unescaped = sub.replace("\\\"", "\"");
+                unescaped.as_str()
+            } else {
+                sub
+            };
             separate |= sub == "@";
             rest = &rest[end..];
             target = &expr[..expr.len() - rest.len()];
             value = if sub == "*" || sub == "@" {
                 value
+            } else if flags.contains('k')
+                && self.options.contains("ksharrays")
+                && matches!(value, Some(Data::Array(_)))
+                && !sub.starts_with('(')
+                && !sub.contains(',')
+            {
+                Some(Data::Scalar(
+                    self.math(sub)?.integer().to_string().into_bytes(),
+                ))
             } else if flags.contains('k')
                 && !sub.starts_with('(')
                 && let Some(Data::Association(map)) = &value

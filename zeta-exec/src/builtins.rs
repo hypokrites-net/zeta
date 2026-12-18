@@ -1954,7 +1954,8 @@ impl Shell<'_> {
                 };
                 // funcstack names this frame `(eval)` even when evallineno
                 // keeps the outer script name for error lines.
-                self.push_frame(b"(eval)", (name.into(), 0));
+                let (file, line) = self.file_location(self.line);
+                self.push_frame(b"(eval)", (file, line.saturating_sub(1)));
                 let result = self.evaluate(&args.join(&b' '), name, fds);
                 self.callstack.pop();
                 self.eval_line = saved_line;
@@ -1998,6 +1999,14 @@ impl Shell<'_> {
                 } else {
                     path.to_string_lossy()
                 };
+                if zwc::damaged_sidecar(&path) {
+                    let base = path.file_name().unwrap_or_default().to_string_lossy();
+                    self.report(
+                        Fault::error(format!("{label}.zwc: invalid description: {base}")),
+                        fds,
+                        None,
+                    );
+                }
                 let result = self.evaluate_file(code, &label, file, fds);
                 if let Some(old) = old {
                     self.positional = old;
@@ -3056,7 +3065,7 @@ impl Shell<'_> {
                             _ => gid == platform::identity("EGID"),
                         }),
                     b"-N" => path.metadata().is_ok_and(
-                        |m| matches!((m.modified(), m.accessed()), (Ok(w), Ok(r)) if w > r),
+                        |m| matches!((m.modified(), m.accessed()), (Ok(w), Ok(r)) if w >= r),
                     ),
                     b"-d" => path.is_dir(),
                     b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),

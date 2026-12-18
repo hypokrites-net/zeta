@@ -144,11 +144,15 @@ impl Interactive {
     }
     /// Start a noninteractive session that shares stdin with its commands.
     pub fn start_script(rcs: bool) -> io::Result<Self> {
+        Self::start_script_with(rcs, Default::default())
+    }
+    pub fn start_script_with(rcs: bool, startup: StartupOptions) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
         s.shell.options.remove("interactive");
         s.shell.options.remove("hashdirs");
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
+        startup.apply(&mut s.shell, &s.fds)?;
         if !rcs {
             s.shell.options.insert("norcs");
         }
@@ -244,11 +248,15 @@ impl Interactive {
         })
     }
     pub fn start(ignore_space: bool, rcs: bool) -> io::Result<Self> {
+        Self::start_with(ignore_space, rcs, Default::default())
+    }
+    pub fn start_with(ignore_space: bool, rcs: bool, startup: StartupOptions) -> io::Result<Self> {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
+        startup.apply(&mut s.shell, &s.fds)?;
         if !rcs {
             s.shell.options.insert("norcs");
         }
@@ -414,6 +422,16 @@ impl Interactive {
             interactive_comments: sh.options.contains("interactivecomments"),
             ..sh.parser_options()
         };
+        // A reserved word may be a command alias. Resolve it before asking
+        // the editor for a continuation of an apparent compound command.
+        let expanded = match sh.expand_command_aliases(&source, source.encoding()) {
+            Ok(text) => text.map(|s| word::bytes(&s, source.encoding())),
+            Err(err) => {
+                sh.last = sh.report(err, &self.fds, None);
+                return Ok(InputResult::Complete);
+            }
+        };
+        let source = zeta_parse::decode_source(expanded.as_deref().unwrap_or(&input));
         let parsed = zeta_parse::parse_with(&source, options);
         if !eof
             && (line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1

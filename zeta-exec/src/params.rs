@@ -357,8 +357,7 @@ pub(crate) struct Parameter {
 
 impl Runtime {
     pub(super) fn elapsed_seconds(&self) -> i64 {
-        self.seconds_offset
-            .wrapping_add(self.seconds.elapsed().as_secs() as i64)
+        (self.seconds_offset as i64).wrapping_add(self.seconds.elapsed().as_secs() as i64)
     }
 }
 
@@ -404,7 +403,7 @@ pub(crate) struct Saved {
 
 #[derive(Clone)]
 enum Special {
-    Seconds(std::time::Instant, i64),
+    Seconds(std::time::Instant, f64),
     Random(u32),
     OldPwd(Option<PathBuf>),
     Argv(Vec<Vec<u8>>),
@@ -599,6 +598,7 @@ pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
     match name {
         "path" => Some("PATH"),
         "fpath" => Some("FPATH"),
+        "manpath" => Some("MANPATH"),
         _ => None,
     }
 }
@@ -694,6 +694,9 @@ impl Shell<'_> {
                 return None;
             }
         }
+        if name == "manpath" && self.get_direct("MANPATH").is_none() {
+            return None;
+        }
         if path_scalar(name).is_some() {
             return Some(self.current(name).data);
         }
@@ -767,7 +770,14 @@ impl Shell<'_> {
                 }
                 .into()
             }
-            "SECONDS" => self.elapsed_seconds().to_string(),
+            "SECONDS" => {
+                let elapsed = self.seconds_offset + self.seconds.elapsed().as_secs_f64();
+                match self.current(name).number {
+                    Numeric::Fixed(p) => format!("{elapsed:.p$}"),
+                    Numeric::Scientific(p) => format!("{:.*e}", p.saturating_sub(1), elapsed),
+                    _ => self.elapsed_seconds().to_string(),
+                }
+            }
             "RANDOM" => {
                 self.random = self.random.wrapping_mul(1103515245).wrapping_add(12345);
                 ((self.random >> 16) & 32767).to_string()
@@ -910,6 +920,11 @@ impl Shell<'_> {
         }
         if let Some(storage) = path_scalar(name) {
             let components = param.data.fields();
+            if storage == "MANPATH" {
+                let mut upper = self.current(storage);
+                upper.data = Data::Scalar(components.join(&b':'));
+                return self.store_param(storage, upper, fds);
+            }
             let paths: Result<Vec<_>> = components.iter().map(|s| word::native(s)).collect();
             let joined = env::join_paths(paths?).map_err(|e| Fault::error(e.to_string()))?;
             let mut upper = self.current(storage);
@@ -1161,7 +1176,9 @@ impl Shell<'_> {
         if let Some(storage) = path_scalar(name) {
             let mut p = self.current(storage);
             let value = p.data.scalar();
-            p.data = Data::Array(if value.is_empty() {
+            p.data = Data::Array(if storage == "MANPATH" && !value.is_empty() {
+                value.split(|b| *b == b':').map(Vec::from).collect()
+            } else if value.is_empty() {
                 vec![]
             } else {
                 word::native(&value)
@@ -1196,6 +1213,17 @@ impl Shell<'_> {
             .get(base)
             .is_some_and(|p| p.reference_depth.is_some())
         {
+            let (target_name, slot) = self.reference_binding(base)?;
+            if let Some(i) = slot {
+                let saved = &self.scopes[i][&target_name];
+                if saved.parameter.is_none()
+                    && saved.environment.is_none()
+                    && saved.special.is_none()
+                {
+                    self.substitution_status = Some(1);
+                    return Ok(());
+                }
+            }
             return self.with_reference(base, |s, n| {
                 if s.variables
                     .get(n)
@@ -1641,11 +1669,13 @@ impl Shell<'_> {
                     }
                 }
                 "SECONDS" => {
-                    self.seconds_offset = self
-                        .math(&String::from_utf8_lossy(&data.scalar()))?
-                        .integer();
+                    let n = self.math(&String::from_utf8_lossy(&data.clone().scalar()))?;
+                    self.seconds_offset = match param.number {
+                        Numeric::Fixed(_) | Numeric::Scientific(_) => n.float(),
+                        _ => n.integer() as f64,
+                    };
                     self.seconds = std::time::Instant::now();
-                    return Ok(());
+                    param.numeric_value = None;
                 }
                 "RANDOM" => {
                     self.random = self
@@ -1720,17 +1750,23 @@ impl Shell<'_> {
     pub(super) fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
         // A subscript consumes escapes for paired delimiters and substitutions.
         // Other escaped characters, including wildcards, keep their backslash.
-        if !sub.contains('\\') {
+        if !sub.contains(['\\', '"']) || sub.starts_with('$') {
             return self.scalar(sub, fds);
         }
         let mut spelling = String::new();
         let mut chars = sub.chars();
         while let Some(c) = chars.next() {
+            if c == '"' {
+                spelling.push('\\');
+            }
             spelling.push(c);
             if c == '\\'
                 && let Some(next) = chars.next()
             {
                 if !"[]{}()\\$\x60\n".contains(next) {
+                    spelling.push('\\');
+                }
+                if next == '"' {
                     spelling.push('\\');
                 }
                 spelling.push(next);

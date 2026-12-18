@@ -157,16 +157,34 @@ fn push_char(bytes: &mut Vec<u8>, c: char, encoding: SourceEncoding) {
 
 /// Decode the contents between the delimiters of a parsed $'...' quote.
 pub fn dollar_quoted_bytes(contents: &str, encoding: SourceEncoding) -> Vec<u8> {
+    dollar_quoted_in_locale(contents, encoding, false).0
+}
+
+/// In the C locale, only ASCII code points can be converted to characters.
+/// Raw input bytes and octal/hex byte escapes are independent of the locale.
+pub fn dollar_quoted_in_locale(
+    contents: &str,
+    encoding: SourceEncoding,
+    ascii: bool,
+) -> (Vec<u8>, bool) {
+    let mut invalid = false;
     let mut bytes = Vec::new();
     let mut chars = contents.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
+            let check = ascii && matches!(chars.peek(), Some('u' | 'U'));
+            let start = bytes.len();
             ansi_escape(&mut chars, &mut bytes, encoding);
+            if check && !bytes[start..].is_ascii() {
+                bytes.truncate(start);
+                bytes.push(b'?');
+                invalid = true;
+            }
         } else {
             push_char(&mut bytes, c, encoding);
         }
     }
-    bytes
+    (bytes, invalid)
 }
 
 /// Decode one backslash escape for an arithmetic character constant, returning

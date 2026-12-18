@@ -580,13 +580,9 @@ impl Shell<'_> {
         let compiled = self.compile_file(raw, &path.to_string_lossy(), no_alias)?;
         let bytes = compiled.bytes;
         let options = self.parser_options();
-        let tree = compiled.tree.map_err(|e| {
-            Fault::error(format!(
-                "{}:{}: {}",
-                path.display(),
-                e.preceding_lines,
-                e.message
-            ))
+        let tree = compiled.tree.map_err(|e| Fault {
+            location: Some((String::from_utf8_lossy(name).into_owned(), e.line)),
+            ..Fault::error(e.message)
         })?;
         // A file containing just its own definition is accepted in both styles.
         let file = String::from_utf8_lossy(&word::directory_bytes(&path)).into_owned();
