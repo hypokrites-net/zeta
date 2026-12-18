@@ -1570,11 +1570,27 @@ impl Shell<'_> {
         Ok(false)
     }
     pub(super) fn hangup_jobs(&self, fds: &Descriptors) {
+        #[cfg(unix)]
+        let resume = Some(libc::SIGCONT);
+        #[cfg(windows)]
+        let resume = None;
+        self.hangup_jobs_with(fds, resume);
+    }
+    fn hangup_jobs_with(&self, fds: &Descriptors, resume: Option<i32>) {
         if self.options.contains("interactive") && self.options.contains("hup") {
             let mut signalled = 0;
             for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
-                if matches!(job.state(false), Ok(JobState::Running)) && job.signal(1).is_ok() {
+                let follow_up = match job.state(false) {
+                    Ok(JobState::Running) => None,
+                    Ok(JobState::Stopped(_)) if resume.is_some() => resume,
+                    _ => continue,
+                };
+                if job.signal(1).is_ok() {
                     signalled += 1;
+                    // A stopped group needs SIGCONT to process its pending HUP.
+                    if let Some(sig) = follow_up {
+                        let _ = job.signal(sig);
+                    }
                 }
             }
             if signalled > 0
@@ -2407,6 +2423,9 @@ mod tests {
         sh.notify_jobs(fds);
         assert_eq!(transcript(fds, 2), "");
         sh.options.remove("checkjobs");
+        #[cfg(unix)]
+        sh.job_builtin("disown", &[b"-h".to_vec(), b"%1".to_vec()], fds)
+            .unwrap();
         sh.hangup_jobs(fds);
         assert!(first.trace.lock().unwrap().is_empty());
         assert!(third.trace.lock().unwrap().is_empty());
@@ -2567,6 +2586,82 @@ mod tests {
         assert!(sh.jobs.recent_job("1001").is_none());
         assert!(sh.jobs.recent_job("%1").is_none());
     }
+    #[test]
+    fn exit_warns_once_then_honors_status_and_no_hup() {
+        let mut session = monitored_session();
+        let job = Simulated::insert(&mut session.shell.jobs, 71, "reader", None);
+        session.shell.options.remove("hup");
+        assert!(matches!(
+            session.submit(b"exit 7\n", false).unwrap(),
+            InputResult::Complete
+        ));
+        assert!(matches!(
+            session.submit(b"exit 7\n", false).unwrap(),
+            InputResult::Exit
+        ));
+        assert_eq!(transcript(&session.fds, 2), "zsh: you have running jobs.\n");
+        assert_eq!(session.close().unwrap(), 7);
+        assert!(job.trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn eof_checks_stopped_jobs_even_without_check_running_jobs() {
+        let mut session = monitored_session();
+        let job = Simulated::insert(&mut session.shell.jobs, 71, "reader", None);
+        session.shell.options.remove("checkrunningjobs");
+        assert!(session.confirm_eof().unwrap());
+        job.emit(Stopped(20));
+        session.shell.options.remove("checkjobs");
+        assert!(session.confirm_eof().unwrap());
+        session.shell.options.insert("checkjobs");
+        assert!(!session.confirm_eof().unwrap());
+        assert!(session.confirm_eof().unwrap());
+        assert_eq!(
+            transcript(&session.fds, 2),
+            "zsh: you have suspended jobs.\n"
+        );
+        job.emit(Done(0));
+        session.close().unwrap();
+        assert!(job.trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exit_hangup_continues_only_stopped_owned_jobs() {
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        for (pid, state) in [
+            (30, Stopped(19)),
+            (31, Running),
+            (32, Stopped(19)),
+            (33, Done(0)),
+        ] {
+            sh.jobs.insert(
+                Path::new("."),
+                pid.to_string(),
+                Box::new(Controlled {
+                    pid,
+                    state: Mutex::new(state),
+                    signals: signals.clone(),
+                }),
+                state,
+            );
+        }
+        sh.job_builtin("disown", &[b"%3".to_vec()], fds).unwrap();
+        #[cfg(unix)]
+        {
+            sh.hangup_jobs(fds);
+            assert_eq!(*signals.lock().unwrap(), [1, libc::SIGCONT, 1]);
+        }
+        #[cfg(windows)]
+        {
+            // Exercise the Unix sequence with a simulated backend on Windows too.
+            sh.hangup_jobs_with(fds, Some(18));
+            assert_eq!(*signals.lock().unwrap(), [1, 18, 1]);
+        }
+        assert_eq!(transcript(fds, 2), "zsh: warning: 2 jobs SIGHUPed\n");
+    }
+
     #[test]
     fn job_builtins_filter_resume_wait_and_disown() {
         use tempfile::tempfile;
