@@ -75,6 +75,91 @@ impl Terminal for Scripted {
         Ok(self.events.pop_front().unwrap_or(Input::Eof))
     }
 }
+#[test]
+fn cursor_form_follows_prompt_and_resets_before_postedit() {
+    let mut s = session();
+    eval(&mut s, "bindkey -v; PS1=ready; POSTEDIT=done");
+    let mut t = Scripted::default();
+    t.events.push_back(Input::Resize);
+    t.keys(b"exit\r");
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    let (prompt, editing) = output.split_once("\x1b[6 q").unwrap();
+    assert!(prompt.contains("ready"), "{output:?}");
+    assert!(!editing.contains("\x1b[6 q"));
+    assert!(editing.ends_with("\x1b[0 q\x1b[?12ldone"), "{output:?}");
+}
+
+#[test]
+fn cursor_form_resets_even_on_read_error() {
+    let mut s = session();
+    eval(&mut s, "TERM=xterm; bindkey -v");
+    let mut t = Scripted {
+        fail: true,
+        ..Default::default()
+    };
+    t.keys(b"abc");
+    assert!(s.edit(&mut t).is_err());
+    let output = String::from_utf8_lossy(&t.output);
+    assert_eq!(output.matches("\x1b[6 q").count(), 1);
+    assert!(output.ends_with("\x1b[0 q\x1b[?12l"));
+    assert!(!t.raw);
+}
+
+#[test]
+fn cursor_form_tracks_keymaps_and_pending_input() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "bindkey -v; POSTEDIT=done; zle_cursorform=(command:block overwrite:blink,underline)",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"exit\x1bFiR\r");
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    let forms: Vec<_> = t
+        .output
+        .windows(5)
+        .filter(|s| s.starts_with(b"\x1b[") && s.ends_with(b" q"))
+        .map(|s| s[2])
+        .collect();
+    assert_eq!(forms, b"624230", "{output:?}");
+    assert!(output.ends_with("\x1b[0 q\x1b[?12ldone"));
+}
+
+#[test]
+fn cursor_form_respects_base_and_extensions() {
+    for (config, extensions, start, end) in [
+        ("base:blink", "", "\x1b[5 q", "\x1b[0 q\x1b[?12h"),
+        ("base:none", "", "\x1b[6 q", "\x1b[0 q"),
+        (
+            "insert:hidden,underline,color=#803030",
+            "-cursor-shape",
+            "\x1b[?25l\x1b]12;rgb:8000/3000/3000\x1b\\",
+            "\x1b[?25h\x1b[?12l\x1b]112;\x1b\\",
+        ),
+        ("none", "", "", ""),
+        ("insert:bar", "-cursor", "", ""),
+    ] {
+        let mut s = session();
+        eval(
+            &mut s,
+            &format!("bindkey -v; zle_cursorform=( {config} ); .term.extensions=( {extensions} )"),
+        );
+        let mut t = Scripted::default();
+        t.keys(b"exit\r");
+        s.edit(&mut t).unwrap();
+        let output = String::from_utf8_lossy(&t.output);
+        assert!(
+            output.starts_with(start) && output.ends_with(end),
+            "{output:?}"
+        );
+        if start.is_empty() {
+            assert!(!output.contains(" q"), "{output:?}");
+        }
+    }
+}
+
 fn session() -> Interactive {
     let fds = (0..3)
         .map(|i| (i, Some(Arc::new(tempfile().unwrap()))))

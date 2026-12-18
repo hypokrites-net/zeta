@@ -3,6 +3,7 @@
 mod completion;
 pub(crate) use completion::Control;
 mod computil;
+mod cursor;
 mod defaults;
 mod display;
 mod editor;
@@ -1276,6 +1277,7 @@ impl Interactive {
             }
             editor.line.event = number;
             self.shell.editor = Some(crate::Shared::new(editor));
+            let mut cursor = cursor::Cursor::new(&mut self.shell);
             let run = (|| {
                 let extensions = self
                     .shell
@@ -1328,6 +1330,7 @@ impl Interactive {
                     if e.result != Outcome::Editing || exiting {
                         break;
                     }
+                    cursor.update(&self.shell, term)?;
                     #[cfg(any(windows, target_os = "linux"))]
                     if std::mem::take(&mut first_paint) {
                         self.shell.warm_prompt_substitution(&self.fds);
@@ -1353,7 +1356,7 @@ impl Interactive {
                     .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
                 display.finish(term)
             })();
-            let restore = term.restore();
+            let restore = cursor.finish(&mut self.shell, term).and(term.restore());
             // The accepted line may fork; no standby launch thread may remain.
             #[cfg(target_os = "linux")]
             self.shell.finish_standby_launches();
@@ -1717,6 +1720,7 @@ impl Shell<'_> {
         );
         editor.ignore_eof = !edit.allow_eof;
         self.editor = Some(crate::Shared::new(editor));
+        let mut cursor = cursor::Cursor::new(self);
         let mut decoder = Decoder::default();
         let run = (|| -> io::Result<()> {
             term.enter()?;
@@ -1763,6 +1767,7 @@ impl Shell<'_> {
                 if e.result != Outcome::Editing || exiting {
                     break;
                 }
+                cursor.update(self, term)?;
                 loop {
                     match perform(self, fds, term, &mut decoder, wait, &mut paint) {
                         Ok(false) => continue,
@@ -1783,7 +1788,7 @@ impl Shell<'_> {
             }
             display.finish(term)
         })();
-        let restore = term.restore();
+        let restore = cursor.finish(self, term).and(term.restore());
         let e = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
         if let Some(history) = saved_history {
             self.history = history;
