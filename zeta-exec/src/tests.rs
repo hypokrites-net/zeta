@@ -552,7 +552,7 @@ fn justified_declarations_preserve_raw_values_and_measure_characters() {
         typeset -L 6 -F 2 c=3.456; print "[$c]"; typeset -p c; typeset +m c
         typeset -R3 d=abcde; typeset +m d; typeset +L a; print "[$a]"; }; f"#,
         0,
-        "[éxy]\n[2   ]\n[3.46  ]\ntypeset -FL6 c=3.46\nfloat local left justified 6 c\nlocal right justified 3 d\n[  éxyz]\n",
+        "[éxy]\n[2   ]\n[3.46  ]\ntypeset -F2 -L6 c=3.46\nfloat local left justified 6 c\nlocal right justified 3 d\n[  éxyz]\n",
     );
 }
 
@@ -7853,11 +7853,40 @@ fn user_math_functions_shadow_mathfunc_and_string_form_takes_raw_text() {
 }
 
 #[test]
+fn typeset_attrs_shadow_and_restore() {
+    expect(
+        r#"declare -i16 n=15; export n
+        f() { local -F2 n=1.25; n+=2; typeset -p n
+              float -E3 n; typeset -p n; }
+        f; n+=1; typeset -p n; print $n"#,
+        0,
+        "typeset -F2 n=3.25\ntypeset -E3 n=3.25e+00\nexport -i16 n=16\n16#10\n",
+    );
+}
+
+#[test]
 fn alias_kinds_expand_global_words_introduced_by_regular_aliases() {
     expect(
         r#"alias -g G='; print second'; alias show='print first G'; eval 'show G end'; eval 'print "G" \G'"#,
         0,
         "first\nsecond\nsecond end\nG G\n",
+    );
+}
+
+#[test]
+fn typeset_attrs_remove_type_and_case() {
+    expect(
+        "float -F2 f=1; float -E3 e=2; typeset +F f; typeset +E e; typeset -l a=Hi; typeset +l a; f=one; e=two; print $f $e $a",
+        0,
+        "one two Hi\n",
+    );
+    expect(
+        r#"integer n=3; typeset +i n; n=2+3
+        typeset -lL4 a=Ab; typeset -uR4 b=Ab; typeset -Z4 c=12
+        typeset -p n a b c; print "[$a][$b][$c]"
+        typeset +u b; print "[$b]""#,
+        0,
+        "typeset n=2+3\ntypeset -L4 -l a=Ab\ntypeset -R4 -u b=Ab\ntypeset -Z4 c=12\n[ab  ][  AB][0012]\n[  Ab]\n",
     );
 }
 
@@ -7871,12 +7900,47 @@ fn alias_kinds_suffix_inserts_handler_only_before_command_words() {
 }
 
 #[test]
+fn typeset_attrs_tie_uses_its_own_scope() {
+    let (status, out, err) = eval("typeset -T LIST=a,b items ','; typeset -p");
+    assert_eq!(status.last, 0, "{err}");
+    assert!(
+        out.lines()
+            .any(|line| line == "typeset -T LIST items=( a b ) ,")
+    );
+    expect(
+        "typeset -T LIST=a,b items ','; f() { local items=other; typeset -p LIST; }; f; typeset -p items",
+        0,
+        "typeset -g -T LIST items=( a b ) ,\ntypeset -aT LIST items=( a b ) ,\n",
+    );
+}
+
+#[test]
 fn alias_kinds_remove_and_list_independent_tables() {
     expect(
         r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias -g txt; alias -s txt; alias txt=regular; unalias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
         0,
         "alias -s txt=print\ntxt=print\n1\ntxt=regular\n1\n",
     );
+}
+
+#[test]
+fn typeset_attrs_readonly_status() {
+    expect(
+        "integer n=7; readonly n; export n; typeset -p n",
+        0,
+        "export -ri n=7\n",
+    );
+    for command in [
+        "n=8",
+        "unset n",
+        "typeset +r n",
+        "declare -a n",
+        "typeset -F2 n",
+    ] {
+        let (status, _, err) = eval(&format!("readonly n=7; {command}"));
+        assert_eq!(status.last, 1, "{command}");
+        assert!(err.contains("read-only variable: n"), "{command}: {err}");
+    }
 }
 
 #[test]

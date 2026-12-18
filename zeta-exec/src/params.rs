@@ -875,6 +875,25 @@ impl Shell<'_> {
             self.report_at(warning, fds, self.line);
         }
     }
+    // A local can hide one half of a tie. Resolve the other half at the
+    // declaring scope for both assignments and declaration listings.
+    fn tied_slot(&self, name: &str, peer: &str) -> Option<usize> {
+        let depth = self
+            .scopes
+            .iter()
+            .rposition(|s| s.contains_key(name))
+            .map_or(0, |i| i + 1);
+        self.scopes[depth..]
+            .iter()
+            .position(|s| s.contains_key(peer))
+            .map(|i| depth + i)
+    }
+
+    pub(super) fn tied_peer(&self, name: &str, p: &Parameter) -> Option<&Parameter> {
+        let (peer, _) = p.tied_to.as_ref()?;
+        self.binding_parameter(peer, self.tied_slot(name, peer))
+    }
+
     pub fn store_param(
         &mut self,
         name: &str,
@@ -939,21 +958,8 @@ impl Shell<'_> {
         }
         self.normalize_watch_assignment(name, &mut param);
         if let Some((peer, sep)) = &param.tied_to {
-            // The tie belongs to one scope. A local with the peer's name can
-            // hide its binding without breaking the tie in the outer scope.
-            let depth = self
-                .scopes
-                .iter()
-                .rposition(|s| s.contains_key(name))
-                .map_or(0, |i| i + 1);
-            let hidden = self.scopes[depth..]
-                .iter()
-                .position(|s| s.contains_key(peer))
-                .map(|i| depth + i);
-            let other = match hidden {
-                Some(i) => self.scopes[i][peer].parameter.clone(),
-                None => self.variables.get(peer).cloned(),
-            };
+            let hidden = self.tied_slot(name, peer);
+            let other = self.binding_parameter(peer, hidden).cloned();
             if let Some(mut other) = other
                 && other.tied_to.as_ref().is_some_and(|(n, _)| n == name)
             {
@@ -2210,17 +2216,20 @@ impl Parameter {
                     flags.push_str(&base.to_string());
                 }
             }
-            Numeric::Fixed(_) => flags.push('F'),
-            Numeric::Scientific(_) => flags.push('E'),
+            Numeric::Fixed(p) => flags.push_str(&format!("F{p}")),
+            Numeric::Scientific(p) => flags.push_str(&format!("E{p}")),
             _ => {}
         }
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
         if let Some(j) = self.justification {
-            out.push(b'-');
             if matches!(self.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
-                out.push(flags.pop().unwrap() as u8);
+                out.push(b'-');
+                out.extend(flags.bytes());
+                out.push(b' ');
+                flags.clear();
             }
+            out.push(b'-');
             if j.left {
                 out.push(b'L');
             }
