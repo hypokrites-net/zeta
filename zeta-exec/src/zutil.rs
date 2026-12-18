@@ -30,51 +30,73 @@ fn text(v: &[u8]) -> Result<&str> {
     std::str::from_utf8(v).map_err(|_| Fault::error("invalid UTF-8 name"))
 }
 
-// GNU long options match `name` or `name=arg`. A single-character option that
-// takes an argument also matches a cuddled argument. Other words fall through
-// to one short option per character.
-fn gnu_match<'a>(
-    specs: &[(&'a str, &'a str, Option<&'a str>)],
-    body: &'a str,
-) -> Option<(&'a str, &'a str, Option<&'a str>, &'a str)> {
-    if let Some(&(key, suffix, dest)) = specs.iter().find(|s| s.0 == body) {
-        return Some((key, suffix, dest, ""));
+fn spec_error(message: impl Into<String>) -> Fault {
+    Fault {
+        builtin: Some("zparseopts"),
+        ..Fault::error(message.into())
     }
-    if let Some(&(key, suffix, dest)) = specs.iter().find(|s| {
-        s.0.len() > 1
-            && s.1.contains(':')
-            && body.starts_with(s.0)
-            && body.as_bytes().get(s.0.len()) == Some(&b'=')
-    }) {
-        return Some((key, suffix, dest, &body[key.len()..]));
-    }
-    if let Some(&(key, suffix, dest)) = specs
-        .iter()
-        .find(|s| s.0.len() == 1 && s.1.contains(':') && body.starts_with(s.0) && body.len() > 1)
-    {
-        return Some((key, suffix, dest, &body[key.len()..]));
-    }
-    None
 }
 
-/// Attached GNU argument. `Some(None)` is a bare flag or a missing optional
-/// argument. `Some(Some(v))` is an argument in the same word. `None` means a
-/// required argument still has to come from the next word.
-fn gnu_attached(gnu_long: bool, inline: &str, suffix: &str) -> Option<Option<Vec<u8>>> {
-    if !suffix.contains(':') {
-        return Some(None);
+struct OptionSpec<'a> {
+    name: String,
+    suffix: &'a str,
+    dest: Option<&'a str>,
+    mapping: Option<&'a str>,
+}
+
+impl<'a> OptionSpec<'a> {
+    fn parse(raw: &'a str, targets: &ZparseTargets<'a>) -> Result<Self> {
+        let mut name = String::new();
+        let mut chars = raw.char_indices();
+        let mut rest = "";
+        while let Some((i, ch)) = chars.next() {
+            if !name.is_empty() && matches!(ch, '+' | ':' | '=') {
+                rest = &raw[i..];
+                break;
+            }
+            name.push(if ch == '\\' {
+                chars.next().map_or(ch, |(_, escaped)| escaped)
+            } else {
+                ch
+            });
+        }
+        let (suffix, explicit) = rest
+            .split_once('=')
+            .map_or((rest, None), |(s, p)| (s, Some(p)));
+        // Also accept the trailing '+' spelling used by GNU-style callers.
+        let form = suffix
+            .strip_prefix('+')
+            .or_else(|| {
+                suffix
+                    .strip_suffix('+')
+                    .filter(|_| targets.flags.contains('G'))
+            })
+            .unwrap_or(suffix);
+        if name.is_empty() || !matches!(form, "" | ":" | ":-" | "::" | "::-") {
+            return Err(spec_error(format!("invalid option description: {raw}")));
+        }
+        let dest = explicit.or(targets.array);
+        if dest.is_none() && targets.assoc.is_none() {
+            return Err(spec_error(format!("no default array defined: {raw}")));
+        }
+        Ok(Self {
+            name,
+            suffix,
+            dest,
+            mapping: explicit.filter(|_| targets.flags.contains('M')),
+        })
     }
-    if gnu_long && let Some(arg) = inline.strip_prefix('=') {
-        return Some(Some(arg.as_bytes().to_vec()));
+
+    fn takes_arg(&self) -> bool {
+        self.suffix.contains(':')
     }
-    if !inline.is_empty() {
-        return Some(Some(inline.as_bytes().to_vec()));
+
+    fn matches(&self, body: &str, gnu: bool) -> bool {
+        body.strip_prefix(&self.name).is_some_and(|tail| {
+            tail.is_empty()
+                || self.takes_arg() && (!gnu || self.name.len() == 1 || tail.starts_with('='))
+        })
     }
-    // -G optional arguments are never taken from the next word.
-    if suffix.contains("::") {
-        return Some(None);
-    }
-    None
 }
 
 struct ZparseTargets<'a> {
@@ -276,35 +298,40 @@ impl Shell<'_> {
                 break;
             }
             args = tail;
-            match a.as_slice() {
-                b"-" | b"--" => break,
-                b"-A" | b"-a" | b"-v" | b"-n" => {
-                    let (p, rest) = args.split_first().ok_or_else(|| {
-                        Fault::error(if a.as_slice() == b"-n" {
-                            "missing program name"
+            if matches!(a.as_slice(), b"-" | b"--") {
+                break;
+            }
+            let mut opts = text(&a[1..])?.chars();
+            while let Some(opt) = opts.next() {
+                match opt {
+                    'A' | 'a' | 'v' | 'n' => {
+                        let p = if opts.as_str().is_empty() {
+                            let (p, rest) = args
+                                .split_first()
+                                .ok_or_else(|| spec_error(format!("argument expected: -{opt}")))?;
+                            args = rest;
+                            text(p)?
                         } else {
-                            "missing parameter name"
-                        })
-                    })?;
-                    if a.as_slice() == b"-n" && p.is_empty() {
-                        return Err(Fault::error("missing program name"));
+                            opts.as_str()
+                        };
+                        if p.is_empty() {
+                            let kind = if opt == 'n' { "program" } else { "array" };
+                            return Err(spec_error(format!("missing {kind} name for -{opt}")));
+                        }
+                        match opt {
+                            'A' => assoc = Some(p),
+                            'a' => array = Some(p),
+                            'n' => prog = Some(p),
+                            _ => source = Some(p),
+                        }
+                        break;
                     }
-                    let target = Some(text(p)?);
-                    match a.as_slice() {
-                        b"-A" => assoc = target,
-                        b"-a" => array = target,
-                        b"-n" => prog = target.map(str::to_owned),
-                        _ => source = target,
-                    }
-                    args = rest;
+                    'D' | 'E' | 'F' | 'G' | 'K' | 'M' => flags.push(opt),
+                    _ => return Err(spec_error(format!("bad option: -{opt}"))),
                 }
-                _ if a.starts_with(b"-") && a[1..].iter().all(|b| b"DEFGKM".contains(b)) => {
-                    flags.push_str(text(&a[1..])?)
-                }
-                _ => return Err(Fault::error("invalid zparseopts option")),
             }
         }
-        let prog = prog.as_deref().unwrap_or(self.name);
+        let prog = prog.unwrap_or(self.name);
         self.parse_option_specs(
             args.iter().map(Vec::as_slice),
             ZparseTargets {
@@ -323,23 +350,6 @@ impl Shell<'_> {
         Ok(1)
     }
 
-    /// `Ok(None)` means the missing-argument message was already written.
-    fn gnu_required_argument(
-        &self,
-        fds: &Descriptors,
-        prog: &str,
-        argv: &[Vec<u8>],
-        i: &mut usize,
-        key: &str,
-    ) -> Result<Option<Vec<u8>>> {
-        let Some(next) = argv.get(*i) else {
-            self.named_option_error(fds, prog, &format!("missing argument for option: -{key}"))?;
-            return Ok(None);
-        };
-        *i += 1;
-        Ok(Some(next.clone()))
-    }
-
     fn parse_option_specs<'v>(
         &mut self,
         specs: impl Iterator<Item = &'v [u8]>,
@@ -354,43 +364,66 @@ impl Shell<'_> {
             prog,
         } = targets;
         let mut table = BTreeMap::new();
-        let mut listed = Vec::new();
+        let mut listed: Vec<OptionSpec> = Vec::new();
         let mut arrays = BTreeMap::new();
         if let Some(p) = array {
             arrays.insert(p, vec![]);
         }
-        for spec in specs {
-            let s = text(spec)?;
-            let (s, dest) = s.split_once('=').map_or((s, array), |(s, p)| (s, Some(p)));
-            let (key, suffix) = s.split_at(s.find(['+', ':']).unwrap_or(s.len()));
-            if !key.is_empty() && key != "-" && dest.is_none() && assoc.is_none() {
-                return Err(Fault {
-                    builtin: Some("zparseopts"),
-                    ..Fault::error(format!("no default array defined: {key}"))
-                });
-            }
-            if let Some(p) = dest {
-                arrays.insert(p, vec![]);
-            }
-            table.insert(key, (suffix, dest));
-            listed.push((key, suffix, dest));
+        let mut specs = specs.peekable();
+        if specs.peek().is_none() {
+            return Err(spec_error("missing option descriptions"));
         }
-        if table.is_empty() {
-            return Err(Fault {
-                builtin: Some("zparseopts"),
-                ..Fault::error("missing option descriptions")
-            });
+        while let Some(bytes) = specs.next() {
+            let raw = text(bytes)?;
+            if listed.is_empty() && specs.peek().is_none() && matches!(raw, "" | "-") {
+                break;
+            }
+            let spec = OptionSpec::parse(raw, &targets)?;
+            let id = listed.len();
+            if table.insert(spec.name.clone(), id).is_some() {
+                return Err(spec_error(format!(
+                    "option defined more than once: {}",
+                    spec.name
+                )));
+            }
+            listed.push(spec);
+            // Only the newly added edge can close a cycle. A self-map names an array.
+            let mut at = id;
+            while let Some(&next) = listed[at].mapping.and_then(|p| table.get(p)) {
+                if next == at {
+                    break;
+                }
+                if next == id {
+                    return Err(spec_error(format!("cyclic option mapping: {raw}")));
+                }
+                at = next;
+            }
         }
+        let destinations: Vec<_> = (0..listed.len())
+            .map(|mut at| {
+                while let Some(&next) = listed[at].mapping.and_then(|p| table.get(p)) {
+                    if next == at {
+                        break;
+                    }
+                    at = next;
+                }
+                if let Some(p) = listed[at].dest {
+                    arrays.insert(p, vec![]);
+                }
+                at
+            })
+            .collect();
         let argv = if let Some(p) = source {
             match self.get(p) {
                 Some(Data::Array(v)) => v,
-                _ => return Err(Fault::error(format!("no such array: {p}"))),
+                _ => return Err(spec_error(format!("no such array: {p}"))),
             }
         } else {
             self.positional.clone()
         };
         let mut kept = vec![];
         let mut parsed = vec![];
+        let mut slots = vec![None; listed.len()];
         let gnu = flags.contains('G');
         let mut i = 0;
         while i < argv.len() {
@@ -414,156 +447,109 @@ impl Shell<'_> {
                 break;
             }
             let body = &word[1..];
-            let mut group = vec![];
-            let mut valid = true;
-            if gnu {
-                if let Some((key, suffix, dest, rest)) = gnu_match(&listed, body) {
-                    let gnu_long = key.len() > 1 && suffix.contains(':');
-                    let value = match gnu_attached(gnu_long, rest, suffix) {
-                        Some(value) => value,
-                        None => {
-                            let Some(next) =
-                                self.gnu_required_argument(fds, prog, &argv, &mut i, key)?
-                            else {
-                                return Ok(1);
-                            };
-                            Some(next)
-                        }
-                    };
-                    group.push((format!("-{key}"), value, suffix, dest, gnu_long));
-                } else {
-                    let mut opt = body;
-                    while !opt.is_empty() && valid {
-                        let ch = opt.chars().next().unwrap();
-                        let len = ch.len_utf8();
-                        let key = &opt[..len];
-                        let Some(&(suffix, dest)) = table.get(key) else {
-                            if flags.contains('F') {
-                                let msg = if ch == '-' && opt.len() == body.len() {
-                                    format!("bad option: -{body}")
-                                } else {
-                                    format!("bad option: -{ch}")
-                                };
-                                return self.named_option_error(fds, prog, &msg);
-                            }
-                            valid = false;
-                            break;
+            // Try the entire word in reverse declaration order before splitting
+            // a short-option cluster. Only the first match can be a long name.
+            let mut whole = listed.iter().rposition(|spec| spec.matches(body, gnu));
+            let mut rest = body;
+            while !rest.is_empty() {
+                let head = &rest[..rest.chars().next().unwrap().len_utf8()];
+                let Some(id) = whole.take().or_else(|| table.get(head).copied()) else {
+                    if flags.contains('F') {
+                        let bad = if rest == body && head == "-" {
+                            body
+                        } else {
+                            head
                         };
-                        opt = &opt[len..];
-                        let value = match gnu_attached(false, opt, suffix) {
-                            Some(value) => value,
-                            None => {
-                                let Some(next) =
-                                    self.gnu_required_argument(fds, prog, &argv, &mut i, key)?
-                                else {
-                                    return Ok(1);
-                                };
-                                Some(next)
-                            }
-                        };
-                        if !opt.is_empty() && suffix.contains(':') {
-                            opt = "";
-                        }
-                        group.push((format!("-{key}"), value, suffix, dest, false));
+                        return self.named_option_error(fds, prog, &format!("bad option: -{bad}"));
                     }
-                }
-            } else {
-                let mut opt = body;
-                valid = !opt.is_empty();
-                while !opt.is_empty() {
-                    let head = &opt[..opt.chars().next().unwrap().len_utf8()];
-                    let key = if table.contains_key(opt) { opt } else { head };
-                    let Some(&(suffix, dest)) = table.get(key) else {
-                        if flags.contains('F') {
-                            return Err(Fault::error(format!("bad option: -{key}")));
-                        }
-                        valid = false;
-                        break;
-                    };
-                    opt = &opt[key.len()..];
-                    let mut value = None;
-                    if suffix.contains(':') {
-                        if !opt.is_empty() {
-                            value = Some(opt.as_bytes().to_vec());
-                            opt = "";
-                        } else if !suffix.contains("::")
-                            || argv.get(i).is_some_and(|v| !v.starts_with(b"-"))
-                        {
-                            value = Some(
-                                argv.get(i)
-                                    .ok_or_else(|| {
-                                        Fault::error(format!("missing argument for -{key}"))
-                                    })?
-                                    .clone(),
-                            );
-                            i += 1;
-                        }
+                    kept.push(argv[start].clone());
+                    if !flags.contains('E') {
+                        kept.extend_from_slice(&argv[i..]);
+                        i = argv.len();
                     }
-                    group.push((format!("-{key}"), value, suffix, dest, false));
-                }
-            }
-            if valid {
-                for item in group {
-                    if !item.2.contains('+') {
-                        parsed.retain(
-                            |(k, _, _, _, _): &(
-                                String,
-                                Option<Vec<u8>>,
-                                &str,
-                                Option<&str>,
-                                bool,
-                            )| { k != &item.0 },
-                        );
-                    }
-                    parsed.push(item);
-                }
-            } else {
-                kept.push(argv[start].clone());
-                if !flags.contains('E') {
-                    kept.extend_from_slice(&argv[start + 1..]);
                     break;
+                };
+                let spec = &listed[id];
+                rest = &rest[spec.name.len()..];
+                let optional = spec.suffix.contains("::");
+                let value = if !spec.takes_arg() {
+                    None
+                } else if !rest.is_empty() {
+                    let inline = if gnu && spec.name.len() > 1 {
+                        rest.strip_prefix('=').unwrap_or(rest)
+                    } else {
+                        rest
+                    };
+                    rest = "";
+                    Some(inline.as_bytes())
+                } else if optional && (gnu || argv.get(i).is_none_or(|v| v.starts_with(b"-"))) {
+                    None
+                } else {
+                    let Some(next) = argv.get(i) else {
+                        return self.named_option_error(
+                            fds,
+                            prog,
+                            &format!("missing argument for option: -{}", spec.name),
+                        );
+                    };
+                    i += 1;
+                    Some(next.as_slice())
+                };
+                // A repeated option replaces its first slot without reordering
+                // intervening options. Aliases share the target's slot.
+                let target = destinations[id];
+                if !listed[target].suffix.contains('+') {
+                    if let Some(index) = slots[target] {
+                        parsed[index] = (id, target, value);
+                        continue;
+                    }
+                    slots[target] = Some(parsed.len());
                 }
-                i = start + 1;
+                parsed.push((id, target, value));
             }
         }
-        let mut map = if flags.contains('K')
-            && let Some(Data::Association(m)) = assoc.and_then(|n| self.get(n))
-        {
-            Arc::unwrap_or_clone(m)
-        } else {
-            BTreeMap::new()
-        };
-        for (k, v, suffix, dest, gnu_long) in parsed {
-            let key = k.into_bytes();
-            if let Some(p) = dest {
+        let mut map = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        for (id, target, value) in parsed {
+            let spec = &listed[target];
+            let key = format!("-{}", spec.name).into_bytes();
+            if let Some(p) = spec.dest {
                 let a = arrays.get_mut(p).unwrap();
-                let glue = suffix.ends_with('-') || suffix.contains("::");
-                // A GNU long option joins its argument with '='. A missing
-                // optional argument still keeps the '=' so callers can see it.
-                if glue && (v.is_some() || gnu_long) {
+                let gnu_long = gnu && spec.name.len() > 1 && spec.takes_arg();
+                if (!spec.takes_arg() || spec.suffix.contains('-') || spec.suffix.contains("::"))
+                    && (value.is_some() || gnu_long)
+                {
                     let mut combined = key.clone();
                     if gnu_long {
                         combined.push(b'=');
                     }
-                    if let Some(v) = &v {
-                        combined.extend(v);
-                    }
+                    combined.extend_from_slice(value.unwrap_or_default());
                     a.push(combined);
                 } else {
-                    a.push(key.clone());
-                    if let Some(v) = &v {
-                        a.push(v.clone());
+                    a.push(format!("-{}", listed[id].name).into_bytes());
+                    if let Some(v) = value {
+                        a.push(v.to_vec());
                     }
                 }
             }
-            map.insert(key, v.unwrap_or_default());
+            map.entry(key)
+                .or_default()
+                .extend_from_slice(value.unwrap_or_default());
         }
         for (p, vals) in arrays {
             if !vals.is_empty() || !flags.contains('K') {
                 self.assign(p, Data::Array(vals), false, fds)?;
             }
         }
-        if let Some(p) = assoc {
+        if let Some(p) = assoc
+            && (!flags.contains('K') || !map.is_empty())
+        {
+            if flags.contains('K')
+                && let Some(Data::Association(old)) = self.get(p)
+            {
+                let mut defaults = Arc::unwrap_or_clone(old);
+                defaults.extend(map);
+                map = defaults;
+            }
             self.store_param(
                 p,
                 Parameter {
@@ -587,6 +573,115 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use crate::tests::eval_at;
+
+    #[test]
+    fn association_keeps_raw_arguments_and_stops_at_unknown_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"set -- -ab1 -c -d --tag=value -e -z
+               local -A opts
+               zparseopts -A opts - a b: c:- -tag: z
+               print -r -- ${+opts[-a]} "${opts[-a]}" $opts[-b] $opts[-c] $opts[--tag] ${+opts[-z]}
+               print -r -- $@"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out, "1  1 -d =value 0\n-ab1 -c -d --tag=value -e -z\n");
+    }
+
+    #[test]
+    fn escaped_names_and_overlapping_specs_follow_declaration_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"set -- -+:= --name=value --foobar
+               zparseopts -DFa out - + : = '-name\=:' -foobar -foo:
+               print -r -- $? $out"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out, "0 -+ -: -= --name= value --foo bar\n");
+    }
+
+    #[test]
+    fn repeated_options_keep_first_slot_and_replace_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"local -A opts=( -b old -z kept )
+               local -a unused=(default)
+               set -- -b1 operand -a -b2 --file=log -c arg -c -d -x -- -a
+               zparseopts -DEKa out -A opts - a b: -file: c+:: d:-=other u=unused
+               print -r -- $? $out / $other / $unused / $@
+               print -r -- ${+opts[-a]} $opts[-b] $opts[--file] $opts[-c] $opts[-d] $opts[-z]"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "0 -b 2 -a --file =log -carg -c / -d-x / default / operand -- -a\n1 2 =log arg -x kept\n"
+        );
+    }
+
+    #[test]
+    fn forward_mapping_preserves_last_spelling_in_array() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"set -- --all first -v -a last
+               zparseopts -M -a out -A opts - a:=-all -all: v
+               print -r -- $? $out / $opts[--all] ${+opts[-a]}"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out, "0 -a last -v / last 0\n");
+    }
+
+    #[test]
+    fn user_errors_leave_all_outputs_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        for (args, msg) in [
+            ("--wrong", "bad option: --wrong"),
+            ("-bx", "bad option: -x"),
+            ("-c", "missing argument for option: -c"),
+        ] {
+            let (_, out, err) = eval_at(
+                &format!(
+                    "out=(old); local -A opts=( -b saved ); set -- -b operand {args}; zparseopts -DEF -nprog -a out -A opts b c:; print -r -- $? $out $opts[-b] $@"
+                ),
+                dir.path(),
+            );
+            assert_eq!(err, format!("prog: {msg}\n"));
+            assert_eq!(out, format!("1 old saved -b operand {args}\n"));
+        }
+    }
+
+    #[test]
+    fn invalid_descriptions_are_builtin_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        for (args, msg) in [
+            ("-A", "argument expected: -A"),
+            ("-a ''", "missing array name for -a"),
+            ("-A opts a a:", "option defined more than once: a"),
+            ("-M a=b b=a", "cyclic option mapping: b=a"),
+            ("-a out a:bad", "invalid option description: a:bad"),
+            ("-a out -v missing a", "no such array: missing"),
+        ] {
+            let (status, _, err) = eval_at(&format!("() {{ zparseopts {args} }}"), dir.path());
+            assert_eq!(status.last, 1);
+            assert_eq!(err, format!("(anon):zparseopts: {msg}\n"));
+        }
+    }
+
+    #[test]
+    fn mapped_options_append_to_the_target_association_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"set -- -a -bx -c y -cz tail
+               zparseopts -DM -A opts a=seen b+: c:=b
+               print -r -- $? $seen ${+opts[-a]} $opts[-b] ${+opts[-c]} $@"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out, "0 -a 1 xyz 0 tail\n");
+    }
 
     #[test]
     fn style_listing_quotes_nul_in_every_field() {
