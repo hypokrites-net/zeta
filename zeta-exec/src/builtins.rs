@@ -2180,10 +2180,10 @@ impl Shell<'_> {
                 };
                 if zwc::damaged_sidecar(&path) {
                     let base = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.report(
+                    self.report_at(
                         Fault::error(format!("{label}.zwc: invalid description: {base}")),
                         fds,
-                        None,
+                        self.line,
                     );
                 }
                 let result = self.evaluate_file(code, &label, file, fds);
