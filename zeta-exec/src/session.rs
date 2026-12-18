@@ -385,6 +385,20 @@ impl Interactive {
         eof: bool,
         mut display: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<InputResult> {
+        self.submit_interactive(input, eof, |event| match event {
+            Some(line) => display(line),
+            None => Ok(()),
+        })
+    }
+
+    // A history expansion can be displayed before the command starts. Only
+    // signal execution once parsing, continuation and recall are resolved.
+    pub(crate) fn submit_interactive(
+        &mut self,
+        input: &[u8],
+        eof: bool,
+        mut display: impl FnMut(Option<&[u8]>) -> io::Result<()>,
+    ) -> io::Result<InputResult> {
         let sh = &mut self.shell;
         let line = input.strip_suffix(b"\n").unwrap_or(input);
         if line.trim_ascii().is_empty() {
@@ -471,8 +485,9 @@ impl Interactive {
             return Ok(InputResult::Print(line.clone()));
         }
         if changed {
-            display(&line)?;
+            display(Some(&line))?;
         }
+        display(None)?;
         let revision = sh.fd_revision;
         sh.run_hook(
             "preexec",

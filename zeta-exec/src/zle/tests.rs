@@ -119,6 +119,96 @@ fn cursor_form_skips_transient_command_mode_on_escape_lookahead() {
 }
 
 #[test]
+fn cursor_form_local_to_nested_widget() {
+    for (forms, keys, expected) in [
+        (
+            "inspect:underline command:block",
+            "\x1bhgi",
+            "\x1b[6 q\x1b[2 q\x1b[4 q\x1b[2 q",
+        ),
+        (
+            "inspect:none command:underline",
+            "\x1bgi",
+            "\x1b[6 q\x1b[0 q\x1b[?12l\x1b[4 q",
+        ),
+        ("command:underline", "\x1bhgia", "\x1b[6 q\x1b[4 q\x1b[6 q"),
+    ] {
+        let mut s = session();
+        eval(
+            &mut s,
+            &format!(
+                r#"
+            bindkey -v
+            PS1=
+            examine() {{ () {{ local CURSOR_FORM=inspect }} }}
+            zle -N examine
+            bindkey -a gi examine
+            zle_cursorform=( {forms} )
+        "#
+            ),
+        );
+        for direct in [true, false] {
+            let mut t = Scripted {
+                direct,
+                ..Default::default()
+            };
+            t.keys(keys.as_bytes());
+            s.edit(&mut t).unwrap();
+            let output = String::from_utf8_lossy(&t.output);
+            assert!(output.starts_with(expected), "{forms}: {output:?}");
+            assert!(output.ends_with("\x1b[0 q\x1b[?12l"), "{forms}: {output:?}");
+        }
+    }
+}
+
+#[test]
+fn clipboard_yanks_use_selected_register() {
+    let mut s = session();
+    eval(&mut s, "bindkey -v; .term.extensions=( -query )");
+    let mut t = Scripted {
+        queries: true,
+        ..Scripted::default()
+    };
+    t.keys(b"123 hello\x1b\"*ybh\"+y0\x03");
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    assert!(output.contains("\x1b]52;p;aGVsbA==\x1b\\"), "{output:?}");
+    assert!(output.contains("\x1b]52;c;MTIz\x1b\\"), "{output:?}");
+}
+
+#[test]
+fn terminal_integration_marks_commands_and_prompts() {
+    let mut s = session();
+    eval(
+        &mut s,
+        ".term.extensions=( -query modkeys-xterm -cursor ); RPROMPT=r; POSTEDIT=end",
+    );
+    let mut t = Scripted {
+        queries: true,
+        ..Scripted::default()
+    };
+    t.keys(b"\r:|\r:\rcd ..\r");
+    s.edit(&mut t).unwrap();
+    let out = String::from_utf8_lossy(&t.output);
+    assert_eq!(out.matches("\x1b]133;C\x1b\\").count(), 2, "{out:?}");
+    assert_eq!(out.matches("\x1b]133;D\x1b\\").count(), 2);
+    assert!(out.contains("\x1b]133;P;k=s\x1b\\"));
+    assert!(out.contains("\x1b]133;P;k=r\x1b\\r\x1b8"));
+    assert_eq!(out.matches("\x1b]133;A;cl=m;aid=z").count(), 4);
+    assert_eq!(out.matches("\x1b]133;P;k=i\x1b\\").count(), 4);
+    assert!(out.contains("\x1b]133;B\x1b\\\x1b[>4;1m"));
+    assert!(out.contains("\x1b[>4mend"));
+    assert!(out.contains("\x1b]7;file://"));
+
+    eval(&mut s, ".term.extensions=( -query -integration )");
+    t.output.clear();
+    t.keys(b"cd ..\r");
+    s.edit(&mut t).unwrap();
+    let out = String::from_utf8_lossy(&t.output);
+    assert!(!out.contains("\x1b]133;") && !out.contains("\x1b]7;") && !out.contains("\x1b[>4"));
+}
+
+#[test]
 fn cursor_form_uses_widget_context_until_unset() {
     let mut s = session();
     eval(
@@ -176,6 +266,12 @@ fn cursor_form_respects_base_and_extensions() {
             "-cursor-shape",
             "\x1b[?25l\x1b]12;rgb:8000/3000/3000\x1b\\",
             "\x1b[?25h\x1b[?12l\x1b]112;\x1b\\",
+        ),
+        (
+            "insert:hidden,underline,blink,color=#803030",
+            "-cursor-color",
+            "\x1b[?25l\x1b[3 q",
+            "\x1b[?25h\x1b[0 q\x1b[?12l",
         ),
         ("none", "", "", ""),
         ("insert:bar", "-cursor", "", ""),

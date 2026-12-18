@@ -1088,6 +1088,9 @@ impl Shell<'_> {
         }
         self.update_prompt_peers(name, &param);
         self.variables.insert(name.to_owned(), param);
+        if name == "CURSOR_FORM" && self.editor.is_some() {
+            self.cursor_context_changed()?;
+        }
         Ok(())
     }
     // The prompt names expose the same text but each binding keeps its own flags.
