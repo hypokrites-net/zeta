@@ -89,6 +89,13 @@ impl Cursor {
         }
     }
 
+    pub(super) fn custom(&mut self, name: &str, term: &mut dyn Terminal) -> io::Result<()> {
+        if let Some(&form) = self.forms.get(name) {
+            self.apply(term, form)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn update(&mut self, shell: &mut Shell, term: &mut dyn Terminal) -> io::Result<()> {
         if !self.forms.is_empty()
             && let Some(crate::Data::Scalar(name)) = shell.get("CURSOR_FORM")
@@ -139,7 +146,7 @@ impl Cursor {
     pub(super) fn finish(mut self, shell: &mut Shell, term: &mut dyn Terminal) -> io::Result<()> {
         let reset = self.apply(term, Form::default());
         shell.restore(HashMap::from([("CURSOR_FORM".into(), self.outer_context)]));
-        reset?;
+        reset.and(term.restore())?;
         // User-supplied terminal restoration must follow ZLE's own reset.
         if let Some(crate::Data::Scalar(bytes)) = shell.get("POSTEDIT") {
             term.write(&bytes)?;

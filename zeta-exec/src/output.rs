@@ -3,6 +3,31 @@
 use crate::{Data, Descriptors, Fault, Result, Shell, expansion, platform};
 use std::io::Write;
 
+fn column_width(bytes: &[u8]) -> usize {
+    let mut width = 0;
+    let mut escaped = false;
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if escaped {
+                escaped = !c.is_ascii_alphabetic();
+            } else if c == '\x1b' {
+                escaped = true;
+            } else {
+                width += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            }
+        }
+        for &b in chunk.invalid() {
+            // A standalone CSI byte starts a sequence just like ESC [.
+            if b == 0x9b {
+                escaped = true;
+            } else if !escaped {
+                width += 1;
+            }
+        }
+    }
+    width
+}
+
 fn expand_tabs(
     bytes: &[u8],
     width: usize,
@@ -109,6 +134,7 @@ pub(super) fn escapes(arg: &[u8], out: &mut Vec<u8>, echo: bool) -> bool {
 pub(super) enum EscapeMode<'a> {
     Print,
     Echo,
+    PrintfFormat,
     PercentB,
     Parameter(&'a [u8]),
 }
@@ -120,8 +146,8 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
     } else {
         None
     };
-    let octal = flags.map_or(!echo, |f| f.contains(&b'o'));
-    let emacs = flags.map_or(!echo, |f| f.contains(&b'e'));
+    let octal = flags.map_or(!echo && mode != EscapeMode::PercentB, |f| f.contains(&b'o'));
+    let emacs = flags.map_or(mode == EscapeMode::Print, |f| f.contains(&b'e'));
     let mut chars = arg.iter().copied().peekable();
     let (mut control, mut meta) = (false, false);
     while let Some(c) = chars.next() {
@@ -145,7 +171,7 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
                 b'b' => 8,
                 b'c' if flags.is_none() => return true,
                 b'e' => 27,
-                b'E' if !echo => 27,
+                b'E' if emacs || flags.is_some() => 27,
                 b'f' => 12,
                 b'n' => 10,
                 b'r' => 13,
@@ -166,7 +192,7 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
                         b'x' => (16, 2, 0),
                         b'u' => (16, 4, 0),
                         b'U' => (16, 8, 0),
-                        _ if !octal || mode == EscapeMode::PercentB && c == b'0' => (8, 3, 0),
+                        _ if !octal => (8, 3, 0),
                         _ => (8, 2, u32::from(c - b'0')),
                     };
                     for _ in 0..max {
@@ -189,7 +215,7 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
                     n as u8
                 }
                 _ => {
-                    if echo || flags.is_some() {
+                    if mode != EscapeMode::Print {
                         out.push(b'\\');
                     }
                     c
@@ -493,13 +519,7 @@ impl Shell<'_> {
             let multibyte = self.options.contains("multibyte");
             let widths: Vec<_> = values
                 .iter()
-                .map(|v| {
-                    if multibyte {
-                        unicode_width::UnicodeWidthStr::width(String::from_utf8_lossy(v).as_ref())
-                    } else {
-                        v.len()
-                    }
-                })
+                .map(|v| if multibyte { column_width(v) } else { v.len() })
                 .collect();
             let (cols, width) = if let Some(count) = columns {
                 let count = String::from_utf8_lossy(count);
@@ -669,7 +689,7 @@ impl Shell<'_> {
                         .iter()
                         .position(|&b| b == b'%')
                         .unwrap_or(fmt.len() - i);
-                    if escapes(&fmt[i..i + n], out, false) {
+                    if decode_escapes(&fmt[i..i + n], out, EscapeMode::PrintfFormat) {
                         return Ok(status);
                     }
                     i += n;
@@ -900,6 +920,31 @@ mod tests {
     }
 
     #[test]
+    fn columns_ignore_color_sequences_and_controls() {
+        check(
+            r#"print -v rows -aC2 x y '\x9b31mz\x9b0m' w; printf '%.4s' "$rows""#,
+            "x  y",
+        );
+        check(
+            r#"print -C2 '\e[31m界\e[0m' 'a\t' x y
+               COLUMNS=7; print -ac '\e[32m界\e[0m' x y"#,
+            "\x1b[31m界\x1b[0m  x\na\t   y\n\x1b[32m界\x1b[0m  x\ny   \n",
+        );
+    }
+
+    #[test]
+    fn printf_reuses_character_fields_and_quoted_byte_fields() {
+        check(
+            r#"printf '%b|' '\E' '\C-x' '\0101' '\101'"#,
+            r"\E|\C-x|A|\101|",
+        );
+        check(
+            r#"printf '\q<%*.*b:%5q>' 3 1 '\u754cx' 'é x' -4 3 '\z!' '' 2 2 'é\c' ignored"#,
+            "\\q<  界:é\\ x>\\q<\\z! :   ''>\\q< é",
+        );
+    }
+
+    #[test]
     fn columns_use_terminal_and_display_widths() {
         check(
             "COLUMNS=7; print -c a bb c 界 e; print -ac a bb c 界 e; COLUMNS=1; print -c a bb",
@@ -930,7 +975,7 @@ mod tests {
         check(
             r#"print -cC2 -f '<%2$b:%1$q>' 'a b' '\101' '' '\0123'
                print -rf '[%s]' first second"#,
-            "<A:a\\ b><S:''>[first]",
+            "<\\101:a\\ b><S:''>[first]",
         );
     }
 
@@ -952,7 +997,7 @@ mod tests {
     fn array_capture_splits_at_positional_format_reuse() {
         check(
             r#"typeset -a fields
-               print -v fields -f '%2$b=%1$q' 'a b' '\101' x '\102'
+               print -v fields -f '%2$b=%1$q' 'a b' '\0101' x '\0102'
                print -rl -- "${fields[@]}""#,
             "A=a\\ b\nB=x\n",
         );

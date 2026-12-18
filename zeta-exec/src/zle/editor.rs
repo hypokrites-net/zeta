@@ -145,6 +145,7 @@ pub(crate) struct Editor {
     vi_undo_start: usize,
     last_yank: Option<Yank>,
     pub(super) register: Option<char>,
+    pub(super) copies: Vec<(char, String)>,
     pub(super) clipboard: Option<Vec<char>>,
     marks: BTreeMap<char, usize>,
     last_find: Option<(String, char)>,
@@ -243,6 +244,7 @@ impl Editor {
             insert_start: 0,
             last_yank: None,
             register: None,
+            copies: Vec::new(),
             clipboard: None,
             marks: BTreeMap::new(),
             last_find: None,
@@ -481,6 +483,9 @@ impl Editor {
         let reg = self.register.take();
         if reg != Some('_') {
             if let Some(reg) = reg {
+                if matches!(reg, '*' | '+') {
+                    self.copies.push((reg, text.iter().collect()));
+                }
                 let entry = self
                     .memory
                     .registers

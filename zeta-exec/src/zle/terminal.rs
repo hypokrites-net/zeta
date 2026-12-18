@@ -29,6 +29,9 @@ pub trait Terminal {
         (0, || 0)
     }
     fn enter(&mut self) -> io::Result<()>;
+    fn start_input(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn restore(&mut self) -> io::Result<()>;
     fn size(&self) -> io::Result<(usize, usize)>;
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input>;
@@ -66,7 +69,9 @@ impl Terminal for Console {
         self.prepare_probe.take()
     }
     fn enter(&mut self) -> io::Result<()> {
-        self.raw()?;
+        self.raw()
+    }
+    fn start_input(&mut self) -> io::Result<()> {
         if self.disable_paste {
             return Ok(());
         }
@@ -209,6 +214,97 @@ fn read_query(
         }
     }
     decoder.push(&replies.keys);
+    Ok(())
+}
+
+/// Semantic markers are for VT terminals, independent of query negotiation.
+#[derive(Default)]
+pub(super) struct Integration {
+    pub prompt: bool,
+    pub output: bool,
+    pub pwd: bool,
+    pub modkeys: bool,
+}
+
+impl Integration {
+    pub fn new(vt: bool, extensions: &[Vec<u8>]) -> Self {
+        let has = |name: &[u8]| extensions.iter().any(|e| e == name);
+        let enabled = vt && !has(b"-integration");
+        Self {
+            prompt: enabled && !has(b"-integration-prompt"),
+            output: enabled && !has(b"-integration-output"),
+            pwd: enabled && !has(b"-integration-pwd"),
+            modkeys: vt && has(b"modkeys-xterm") && !has(b"-modkeys"),
+        }
+    }
+
+    pub fn begin_prompt(&self, term: &mut dyn Terminal, secondary: bool) -> io::Result<()> {
+        if !self.prompt {
+            return Ok(());
+        }
+        if secondary {
+            return term.write(b"\x1b]133;P;k=s\x1b\\");
+        }
+        let id = encode(&std::process::id().to_be_bytes());
+        term.write(
+            format!(
+                "\x1b]133;A;cl=m;aid=z{}\x1b\\\x1b[0m\x1b]133;P;k=i\x1b\\",
+                &id[..6]
+            )
+            .as_bytes(),
+        )
+    }
+
+    pub fn directory(&self, term: &mut dyn Terminal, cwd: &std::path::Path) -> io::Result<()> {
+        use std::fmt::Write;
+        let mut uri = String::from("\x1b]7;file://");
+        let host = super::host_name("");
+        if host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        {
+            uri.push_str(&host);
+        }
+        let path = crate::word::directory_bytes(cwd);
+        if !path.starts_with(b"/") {
+            uri.push('/');
+        }
+        for b in path {
+            if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
+                uri.push(b as char);
+            } else {
+                write!(uri, "%{b:02X}").unwrap();
+            }
+        }
+        uri.push_str("\x1b\\");
+        term.write(uri.as_bytes())
+    }
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut word = [0; 4];
+        word[1..=chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes(word);
+        for i in 0..4 {
+            out.push(if i > chunk.len() {
+                '='
+            } else {
+                BASE64[((bits >> (18 - i * 6)) & 63) as usize] as char
+            });
+        }
+    }
+    out
+}
+
+pub(super) fn copy_clipboard(term: &mut dyn Terminal, reg: char, bytes: &[u8]) -> io::Result<()> {
+    if term.supports_queries() {
+        let selection = if reg == '*' { 'p' } else { 'c' };
+        term.write(format!("\x1b]52;{selection};{}\x1b\\", encode(bytes)).as_bytes())?;
+    }
     Ok(())
 }
 

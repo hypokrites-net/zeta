@@ -223,7 +223,7 @@ impl Shell<'_> {
         Ok(0)
     }
     pub(super) fn dispatch_trap(&mut self, sig: &str, fds: &Descriptors) -> bool {
-        if self.replaced || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR" | "EXIT") {
+        if self.replaced || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR") {
             return false;
         }
         let n = NAMES
@@ -231,14 +231,22 @@ impl Shell<'_> {
             .position(|&s| s == sig)
             .unwrap_or(if sig == "ZERR" { 32 } else { 33 });
         let bit = 1u64 << n;
-        // Consume a self-signal already being handled. Falling through would
-        // send it to the host process instead of the shell.
-        if self.active_traps & bit != 0 {
+        let outer = self.active_traps;
+        let func = format!("TRAP{sig}").into_bytes();
+        let function_trap = self.functions.contains_key(&func);
+        // Direct self-signals bypass pending_signals. Defer function traps to
+        // the same queue, which only the host shell drains between commands.
+        if outer != 0 && n != 0 && self.host.is_some() && function_trap {
+            queue(n as i32);
             return true;
         }
-        let func = format!("TRAP{sig}").into_bytes();
+        // Consume recursive self-signals. EXIT is a synchronous function
+        // boundary with its own handler, even inside another EXIT trap.
+        if outer & bit != 0 && sig != "EXIT" {
+            return true;
+        }
         let body = self.traps.get(sig).cloned();
-        if body.is_none() && !self.functions.contains_key(&func) {
+        if body.is_none() && !function_trap {
             return false;
         }
         let status = self.last;
@@ -256,7 +264,7 @@ impl Shell<'_> {
             r
         };
         self.eval_context.pop();
-        self.active_traps &= !bit;
+        self.active_traps = outer;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
         if matches!(self.jump, None | Some(Jump::Funcnest))
             || sig == "ZERR" && self.jump.is_some_and(Jump::is_expansion_error)
@@ -317,5 +325,63 @@ impl Shell<'_> {
             }
         }
         caught
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_exit_runs_on_return_inside_a_trap_and_restores_handlers() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            br#"
+                trace=
+                TRAPTERM() { trace+=outer }
+                f() {
+                    setopt localoptions localtraps
+                    trap 'trace+=inner' TERM
+                    trap 'trace+=exit$?' EXIT
+                    return 7
+                }
+                trap 'f; trace+=after$?' EXIT
+            "#,
+            "test",
+            &fds,
+        )
+        .unwrap();
+        let outer = sh.traps["EXIT"].clone();
+        assert!(sh.dispatch_trap("EXIT", &fds));
+        assert_eq!(sh.traps["EXIT"], outer);
+        assert!(!sh.traps.contains_key("TERM"));
+        assert!(sh.functions.contains_key(b"TRAPTERM".as_slice()));
+        assert_eq!(sh.get("trace").unwrap().scalar(), b"exit7after7");
+    }
+
+    #[test]
+    fn term_waits_for_the_running_trap_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"trace=; TRAPTERM() { trace+=term }", "test", &fds)
+            .unwrap();
+        sh.host = Some(Default::default());
+        // Enter at the self-signal dispatch boundary without sending an OS signal.
+        for active in ["USR1", "TERM"] {
+            sh.evaluate(b"trace=", "test", &fds).unwrap();
+            sh.active_traps = 1 << number(active).unwrap();
+            assert!(sh.dispatch_trap("TERM", &fds));
+            assert_eq!(sh.pending_signals(&fds), None);
+            assert_eq!(sh.get("trace").unwrap().scalar(), b"");
+            sh.active_traps = 0;
+            assert_eq!(sh.pending_signals(&fds), Some(15));
+            assert_eq!(sh.get("trace").unwrap().scalar(), b"term");
+            assert_eq!(sh.pending_signals(&fds), None);
+        }
     }
 }

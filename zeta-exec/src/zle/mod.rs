@@ -83,7 +83,9 @@ pub(super) struct WidgetRefresh {
 
 // Consume pending screen changes once, whether the paint was requested by a
 // widget or by the editor loop.
+#[derive(Default)]
 pub(super) struct Redisplay {
+    context: Option<String>,
     redraw: bool,
     clear_screen: bool,
     trash: bool,
@@ -122,6 +124,7 @@ impl Redisplay {
         let mut buffer = e.line.text.clone();
         buffer.extend(e.postdisplay.chars());
         Self {
+            context: None,
             redraw: std::mem::take(&mut e.redraw),
             clear_screen: std::mem::take(&mut e.clear_screen),
             trash: std::mem::take(&mut e.trash),
@@ -392,6 +395,28 @@ impl Shell<'_> {
             hlgroups,
             nearcolor,
         );
+        Self::send_refresh(output, frame)
+    }
+
+    // A local binding can disappear before the next key or even before a
+    // blocking read in the widget. Deliver it synchronously like zle -R.
+    pub(crate) fn cursor_context_changed(&mut self) -> Result<()> {
+        if let Some(output) = self.widget_refresh.clone()
+            && let Some(crate::Data::Scalar(name)) = self.get("CURSOR_FORM")
+            && let Ok(context) = String::from_utf8(name)
+        {
+            Self::send_refresh(
+                output,
+                Redisplay {
+                    context: Some(context),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn send_refresh(output: Refresh<'_>, frame: Redisplay) -> Result<()> {
         match output {
             Refresh::Direct(draw) => draw(&frame)?,
             Refresh::Relay(output) => {
@@ -1196,6 +1221,9 @@ fn perform<T: Terminal>(
     shell.last = status;
     shell.pipeline = pipeline;
     let e = shell.editor.as_mut().unwrap();
+    for (reg, text) in e.copies.drain(..) {
+        terminal::copy_clipboard(t, reg, text.as_bytes())?;
+    }
     if !matches!(w.trim_start_matches('.'), "undo" | "redo" | "vi-cmd-mode") {
         e.remember(old);
     }
@@ -1277,13 +1305,16 @@ impl Interactive {
             }
             editor.line.event = number;
             self.shell.editor = Some(crate::Shared::new(editor));
-            let mut cursor = cursor::Cursor::new(&mut self.shell);
+            let cursor = std::sync::Mutex::new(cursor::Cursor::new(&mut self.shell));
+            let mut integration = terminal::Integration::default();
+            let mut modkeys = false;
             let run = (|| {
                 let extensions = self
                     .shell
                     .get(".term.extensions")
                     .map(|d| d.fields())
                     .unwrap_or_default();
+                integration = terminal::Integration::new(term.supports_queries(), &extensions);
                 term.bracketed_paste(!extensions.iter().any(|s| s == b"-bracketed-paste"));
                 term.enter()?;
                 if std::mem::take(&mut query) {
@@ -1292,6 +1323,7 @@ impl Interactive {
                 let size = term.size()?;
                 self.shell.editor_dimensions(size);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
+                integration.begin_prompt(term, !pre.is_empty())?;
                 // On a terminal without clear-to-EOL, blank the initial cell
                 // of an empty prompt and return to the editing column.
                 if left.is_empty()
@@ -1301,12 +1333,15 @@ impl Interactive {
                     term.write(b" \r")?;
                 }
                 let mut display = Display::default();
+                display.mark_right = integration.prompt;
                 let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
+                    if let Some(name) = &frame.context {
+                        return cursor.lock().unwrap().custom(name, term);
+                    }
                     frame.paint(term, &mut display, &left, &right)
                 };
                 self.shell
                     .editor_hook("zle-line-init", &self.fds, term, &mut paint);
-                #[cfg(any(windows, target_os = "linux"))]
                 let mut first_paint = true;
                 loop {
                     let editor = self.shell.editor.as_mut().unwrap();
@@ -1323,18 +1358,26 @@ impl Interactive {
                         .then(|| self.shell.hlgroups.0.clone());
                     let exiting = self.shell.jump == Some(Jump::Exit);
                     let e = self.shell.editor.as_mut().unwrap();
-                    if !typeahead(e, &decoder, exiting) {
+                    if (first_paint && integration.prompt) || !typeahead(e, &decoder, exiting) {
                         let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
                         paint(term, &frame)?;
                     }
                     if e.result != Outcome::Editing || exiting {
                         break;
                     }
-                    cursor.update(&mut self.shell, term)?;
-                    #[cfg(any(windows, target_os = "linux"))]
                     if std::mem::take(&mut first_paint) {
+                        term.start_input()?;
+                        if integration.prompt {
+                            term.write(b"\x1b]133;B\x1b\\")?;
+                        }
+                        if integration.modkeys {
+                            modkeys = true;
+                            term.write(b"\x1b[>4;1m")?;
+                        }
+                        #[cfg(any(windows, target_os = "linux"))]
                         self.shell.warm_prompt_substitution(&self.fds);
                     }
+                    cursor.lock().unwrap().update(&mut self.shell, term)?;
                     self.shell.update_descriptors(0, &mut self.fds);
                     loop {
                         match perform(
@@ -1356,7 +1399,12 @@ impl Interactive {
                     .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
                 display.finish(term)
             })();
-            let restore = cursor.finish(&mut self.shell, term).and(term.restore());
+            let keys = if modkeys {
+                term.write(b"\x1b[>4m")
+            } else {
+                Ok(())
+            };
+            let restore = keys.and(cursor.into_inner().unwrap().finish(&mut self.shell, term));
             // The accepted line may fork; no standby launch thread may remain.
             #[cfg(target_os = "linux")]
             self.shell.finish_standby_launches();
@@ -1386,10 +1434,26 @@ impl Interactive {
                 }
                 _ => {}
             }
-            match self.submit_with(pre.as_bytes(), e.result == Outcome::Eof, |s| {
-                term.write(s)?;
-                term.write(b"\r\n")
-            })? {
+            let cwd = integration.pwd.then(|| self.shell.cwd.clone());
+            let mut started = false;
+            let submitted =
+                self.submit_interactive(pre.as_bytes(), e.result == Outcome::Eof, |event| {
+                    if let Some(s) = event {
+                        term.write(s)?;
+                        term.write(b"\r\n")?;
+                    } else if integration.output {
+                        term.write(b"\x1b]133;C\x1b\\")?;
+                        started = true;
+                    }
+                    Ok(())
+                });
+            if cwd.as_ref().is_some_and(|path| *path != self.shell.cwd) {
+                integration.directory(term, &self.shell.cwd)?;
+            }
+            if started {
+                term.write(b"\x1b]133;D\x1b\\")?;
+            }
+            match submitted? {
                 InputResult::Continue => continue,
                 InputResult::Exit => break,
                 InputResult::Recall(s) => initial = String::from_utf8_lossy(&s).into_owned(),
@@ -1720,10 +1784,11 @@ impl Shell<'_> {
         );
         editor.ignore_eof = !edit.allow_eof;
         self.editor = Some(crate::Shared::new(editor));
-        let mut cursor = cursor::Cursor::new(self);
+        let cursor = std::sync::Mutex::new(cursor::Cursor::new(self));
         let mut decoder = Decoder::default();
         let run = (|| -> io::Result<()> {
             term.enter()?;
+            term.start_input()?;
             let size = term.size()?;
             self.editor_dimensions(size);
             let left = edit
@@ -1736,6 +1801,9 @@ impl Shell<'_> {
                 .unwrap_or_default();
             let mut display = Display::default();
             let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
+                if let Some(name) = &frame.context {
+                    return cursor.lock().unwrap().custom(name, term);
+                }
                 frame.paint(term, &mut display, &left, &right)
             };
             if let Some(widget) = edit.init_widget.as_deref() {
@@ -1767,7 +1835,7 @@ impl Shell<'_> {
                 if e.result != Outcome::Editing || exiting {
                     break;
                 }
-                cursor.update(self, term)?;
+                cursor.lock().unwrap().update(self, term)?;
                 loop {
                     match perform(self, fds, term, &mut decoder, wait, &mut paint) {
                         Ok(false) => continue,
@@ -1788,7 +1856,7 @@ impl Shell<'_> {
             }
             display.finish(term)
         })();
-        let restore = cursor.finish(self, term).and(term.restore());
+        let restore = cursor.into_inner().unwrap().finish(self, term);
         let e = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
         if let Some(history) = saved_history {
             self.history = history;
