@@ -29,6 +29,7 @@ pub(super) const BUILTINS: &[&str] = &[
     ".",
     "type",
     "which",
+    "where",
     "whence",
     "pwd",
     "dirs",
@@ -2195,7 +2196,7 @@ impl Shell<'_> {
                 }
                 result
             }
-            "type" | "which" | "whence" => self.describe_commands(name, args, fds, false),
+            "type" | "which" | "where" | "whence" => self.describe_commands(name, args, fds, false),
             _ => self.module_builtin(name, args, fds),
         })())
     }
@@ -2207,7 +2208,8 @@ impl Shell<'_> {
         default_path: bool,
     ) -> Result<i32> {
         let mut verbose = name == "type";
-        let mut csh = name == "which";
+        let mut csh = matches!(name, "which" | "where");
+        let mut all = name == "where";
         let mut options = true;
         let mut kind = false;
         let mut external = false;
@@ -2235,6 +2237,7 @@ impl Shell<'_> {
                     csh = n.contains('c');
                     verbose = !csh;
                 }
+                all |= n.contains('a');
                 kind |= n.contains('w');
                 external |= n.contains('p');
                 if n.contains('S') {
@@ -2245,103 +2248,124 @@ impl Shell<'_> {
                 continue;
             }
             options = false;
-            let (category, path) = if !external
+            let mut matches = Vec::new();
+            if !external
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
             {
-                ("alias", None)
-            } else if !external
+                matches.push(("alias", None));
+            }
+            if (all || matches.is_empty())
+                && !external
                 && !DECLARATIONS.contains(&n.as_ref())
                 && zeta_lex::reserved_word(&n)
                 && self.disabled.words & zeta_lex::keyword_bit(&n) == 0
             {
-                ("reserved", None)
-            } else if !external && self.functions.contains_key(arg) {
-                ("function", None)
-            } else if !external
+                matches.push(("reserved", None));
+            }
+            if (all || matches.is_empty()) && !external && self.functions.contains_key(arg) {
+                matches.push(("function", None));
+            }
+            if (all || matches.is_empty())
+                && !external
                 && !self.disabled.builtins.contains(arg)
                 && (BUILTINS.contains(&&*n)
                     || DECLARATIONS.contains(&&*n)
                     || self.modules.available('b', &n))
             {
-                ("builtin", None)
-            } else if !external
+                matches.push(("builtin", None));
+            }
+            if !all
+                && matches.is_empty()
+                && !external
                 && !default_path
                 && let Some(value) = self.explicit_hash(arg)
             {
-                ("hashed", Some(value))
-            } else if let Some(p) = if external && !default_path {
-                platform::find_executable(word::native(arg)?, &self.cwd, &self.environment)
-            } else {
-                self.find_command(word::native(arg)?, default_path)
-            } {
-                ("command", Some(word::directory_bytes(&p)))
-            } else {
-                status = 1;
-                ("none", None)
-            };
-            let mut out = platform::file(fds, 1)?;
-            if kind {
-                writeln!(out, "{n}: {category}")?;
-            } else if category == "none" {
-                if verbose || csh {
-                    writeln!(out, "{n} not found")?;
-                }
-            } else if let Some(p) = path {
-                if verbose && category == "hashed" {
-                    write!(out, "{n} is hashed to ")?;
-                } else if verbose {
-                    write!(out, "{n} is ")?;
-                }
-                out.write_all(&p)?;
-                if let Some(all) = symlinks {
-                    let mut current = self.cwd.join(word::native(&p)?);
-                    let mut seen = HashSet::new();
-                    while let Ok(next) = std::fs::read_link(&current) {
-                        if seen.len() >= 64 || !seen.insert(current.clone()) {
-                            status = 1;
-                            break;
-                        }
-                        current.pop();
-                        current.push(next);
-                        if !all {
-                            let Ok(target) = platform::physical_path(&current) else {
-                                break;
-                            };
-                            current = target;
-                        }
-                        out.write_all(b" -> ")?;
-                        out.write_all(&word::directory_bytes(&current))?;
-                        if !all {
-                            break;
-                        }
+                matches.push(("hashed", Some(value)));
+            }
+            if all {
+                for path in platform::paths(word::native(arg)?, &self.cwd, &self.environment) {
+                    if path.is_file() && platform::executable(&path, &self.environment) {
+                        matches.push(("command", Some(word::directory_bytes(&path))));
                     }
                 }
-                writeln!(out)?;
-            } else if category == "alias" && (verbose || csh) {
-                if csh {
-                    write!(out, "{n}: aliased to ")?;
+            } else if matches.is_empty()
+                && let Some(p) = if external && !default_path {
+                    platform::find_executable(word::native(arg)?, &self.cwd, &self.environment)
                 } else {
-                    write!(out, "{n} is an alias for ")?;
+                    self.find_command(word::native(arg)?, default_path)
                 }
-                out.write_all(
-                    self.aliases
-                        .get(arg)
-                        .unwrap_or_else(|| &self.global_aliases[arg]),
-                )?;
-                writeln!(out)?;
-            } else if verbose && category == "reserved" {
-                writeln!(out, "{n} is a reserved word")?;
-            } else if verbose {
-                writeln!(out, "{n} is a shell {category}")?;
-            } else if csh && category == "builtin" {
-                writeln!(out, "{n}: shell built-in command")?;
-            } else if csh && category == "reserved" {
-                writeln!(out, "{n}: shell reserved word")?;
-            } else if csh && category == "function" {
-                self.functions[arg].print_definition(arg, &indent, &mut out)?;
-                writeln!(out)?;
-            } else {
-                writeln!(out, "{n}")?;
+            {
+                matches.push(("command", Some(word::directory_bytes(&p))));
+            }
+            if matches.is_empty() {
+                status = 1;
+                matches.push(("none", None));
+            }
+            let mut out = platform::file(fds, 1)?;
+            for (category, path) in matches {
+                if kind {
+                    writeln!(out, "{n}: {category}")?;
+                } else if category == "none" {
+                    if verbose || csh {
+                        writeln!(out, "{n} not found")?;
+                    }
+                } else if let Some(p) = path {
+                    if verbose && category == "hashed" {
+                        write!(out, "{n} is hashed to ")?;
+                    } else if verbose {
+                        write!(out, "{n} is ")?;
+                    }
+                    out.write_all(&p)?;
+                    if let Some(all) = symlinks {
+                        let mut current = self.cwd.join(word::native(&p)?);
+                        let mut seen = HashSet::new();
+                        while let Ok(next) = std::fs::read_link(&current) {
+                            if seen.len() >= 64 || !seen.insert(current.clone()) {
+                                status = 1;
+                                break;
+                            }
+                            current.pop();
+                            current.push(next);
+                            if !all {
+                                let Ok(target) = platform::physical_path(&current) else {
+                                    break;
+                                };
+                                current = target;
+                            }
+                            out.write_all(b" -> ")?;
+                            out.write_all(&word::directory_bytes(&current))?;
+                            if !all {
+                                break;
+                            }
+                        }
+                    }
+                    writeln!(out)?;
+                } else if category == "alias" && (verbose || csh) {
+                    if csh {
+                        write!(out, "{n}: aliased to ")?;
+                    } else {
+                        write!(out, "{n} is an alias for ")?;
+                    }
+                    out.write_all(
+                        self.aliases
+                            .get(arg)
+                            .unwrap_or_else(|| &self.global_aliases[arg]),
+                    )?;
+                    writeln!(out)?;
+                } else if verbose && category == "reserved" {
+                    writeln!(out, "{n} is a reserved word")?;
+                } else if verbose {
+                    writeln!(out, "{n} is a shell {category}")?;
+                } else if csh && category == "builtin" {
+                    writeln!(out, "{n}: shell built-in command")?;
+                } else if csh && category == "reserved" {
+                    writeln!(out, "{n}: shell reserved word")?;
+                } else if csh && category == "function" {
+                    self.functions[arg].print_definition(arg, &indent, &mut out)?;
+                    writeln!(out)?;
+                } else {
+                    writeln!(out, "{n}")?;
+                }
             }
         }
         Ok(status)
