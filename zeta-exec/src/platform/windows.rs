@@ -315,6 +315,28 @@ pub(super) fn probe_directory(dir: &Path, name: &OsStr, env: &Environment) -> Op
     find_in_directory(dir, name, env, bare_command(name, env))
 }
 
+// How many name.* matches a bare-command probe reads before it falls back
+// to probing each PATHEXT suffix.
+const SUFFIX_LISTING: usize = 4096;
+
+// For a listed match of name.*: Some(Some(ext)) for name.ext, Some(None) for
+// the bare name, None when the long name does not start with name (a match
+// through the short name).
+fn suffix_of<'a>(name: &OsStr, found: &'a OsStr) -> Option<Option<&'a str>> {
+    let (name, found) = (name.to_str()?, found.to_str()?);
+    if found.len() < name.len() || !found.is_char_boundary(name.len()) {
+        return None;
+    }
+    let (head, rest) = found.split_at(name.len());
+    if !head.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(None);
+    }
+    rest.strip_prefix('.').map(Some)
+}
+
 pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBuf> {
     let mut paths = vec![path.clone()];
     if path.extension().is_none() {
@@ -354,7 +376,8 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
     use windows_sys::Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
         Storage::FileSystem::{
-            FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+            FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+            WIN32_FIND_DATAW,
         },
     };
     let path = dir.join(name);
@@ -375,7 +398,50 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
                 )
             };
             if handle != INVALID_HANDLE_VALUE {
+                // The listing names every match, so a directory crowded with
+                // name.* files that carry no PATHEXT suffix needs no per-suffix
+                // probe. Anything unclear (a short-name match, a long listing)
+                // still goes through the probes below.
+                let mut runnable = false;
+                let mut clear = true;
+                let mut listed = false;
+                for _ in 0..SUFFIX_LISTING {
+                    let found = OsString::from_wide(
+                        &entry.cFileName[..entry
+                            .cFileName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.cFileName.len())],
+                    );
+                    match suffix_of(name, &found) {
+                        Some(Some(ext)) => {
+                            if env
+                                .path_extensions()
+                                .any(|e| ext.eq_ignore_ascii_case(e.trim_start_matches('.')))
+                            {
+                                runnable = true;
+                                break;
+                            }
+                        }
+                        Some(None) => {}
+                        None => {
+                            clear = false;
+                            break;
+                        }
+                    }
+                    // SAFETY: the handle is open and the result outlives this call.
+                    if unsafe { FindNextFileW(handle, &mut entry) } == 0 {
+                        listed = io::Error::last_os_error().raw_os_error()
+                            == Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES as i32);
+                        break;
+                    }
+                }
+                let exhausted = !runnable && clear && listed;
+                // SAFETY: the handle came from FindFirstFileExW above.
                 unsafe { FindClose(handle) };
+                if exhausted {
+                    return None;
+                }
             } else if matches!(
                 io::Error::last_os_error().raw_os_error().map(|n| n as u32),
                 Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
@@ -396,8 +462,43 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
         {
             return false;
         }
+        #[cfg(test)]
+        SUFFIX_PROBES.set(SUFFIX_PROBES.get() + 1);
         candidate.is_file()
     })
+}
+#[cfg(test)]
+thread_local! { static SUFFIX_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[test]
+fn crowded_bare_name_matches_without_pathext_skip_suffix_probes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut env = Environment::default();
+    env.set("PATHEXT", OsStr::new(".COM;.EXE;.BAT;.CMD"));
+    for n in 0..64 {
+        std::fs::write(tmp.path().join(format!("tool.fixture-{n}")), []).unwrap();
+    }
+    std::fs::write(tmp.path().join("tool"), []).unwrap();
+    std::fs::write(tmp.path().join("tool.exe.txt"), []).unwrap();
+    let probe = || probe_directory(tmp.path(), OsStr::new("tool"), &env);
+    SUFFIX_PROBES.set(0);
+    assert_eq!(probe(), None);
+    assert_eq!(SUFFIX_PROBES.get(), 0);
+    let cmd = tmp.path().join("tool.CMD");
+    std::fs::write(&cmd, []).unwrap();
+    assert_eq!(probe(), Some(cmd.clone()));
+    let exe = tmp.path().join("tool.EXE");
+    std::fs::write(&exe, []).unwrap();
+    assert_eq!(probe(), Some(exe));
+    assert_eq!(
+        suffix_of(OsStr::new("tool"), OsStr::new("TOOL.cmd")),
+        Some(Some("cmd"))
+    );
+    assert_eq!(suffix_of(OsStr::new("tool"), OsStr::new("toolx.cmd")), None);
+    assert_eq!(
+        suffix_of(OsStr::new("tool"), OsStr::new("Tool")),
+        Some(None)
+    );
 }
 
 #[test]
