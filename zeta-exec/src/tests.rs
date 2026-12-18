@@ -2434,6 +2434,48 @@ fn eval(source: &str) -> (Status, String, String) {
 }
 
 #[test]
+fn tied_pair_recreation_drops_both_bindings_before_reuse() {
+    expect(
+        r#"f() {
+            local LABELS=one:two
+            typeset -T LABELS labels
+            unset LABELS
+            print ${+labels}
+            set -A labels three four
+            print ${+LABELS} $labels
+            LABELS=five:six
+            typeset -T LABELS labels
+            print $LABELS $labels
+            unset labels
+            print ${+LABELS}
+            LABELS=seven:eight
+            print $LABELS ${+labels}
+        }; f"#,
+        0,
+        "0\n0 three four\nfive:six five six\n0\nseven:eight 0\n",
+    );
+}
+
+#[test]
+fn tied_pair_recreation_leaves_shadowing_local_alone() {
+    expect(
+        "typeset -T LIST=a:b items; f() { local items=inner; unset LIST; print $items; }; f; print ${+items}",
+        0,
+        "inner\n0\n",
+    );
+}
+
+#[test]
+fn tied_pair_recreation_rejects_reversed_roles() {
+    let (status, out, err) = eval(
+        "typeset -T LIST=a:b items\ntypeset -T LIST items\ntypeset -T items LIST\nprint $? $LIST $items",
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(out, "1 a:b a b\n");
+    assert_eq!(err, "zsh:typeset:3: already tied as non-scalar: items\n");
+}
+
+#[test]
 fn tied_scalar_updates_the_array_hidden_by_a_local() {
     expect(
         "typeset -T LIST items=(one two one); f() { local -i items=7; typeset -gU LIST; print $items; }; f; print $LIST; print -l $items; items+=(three two); print $LIST",
