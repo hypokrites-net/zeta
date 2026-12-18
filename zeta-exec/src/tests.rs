@@ -4369,6 +4369,59 @@ fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
 }
 
 #[test]
+fn hidden_nameref_expires_before_its_shadow_is_removed() {
+    expect(
+        "typeset -n ptr link=ptr
+         bindref() { local v=inner; link=v; print $link }
+         shadow() { local ptr=other; bindref; print $ptr }
+         sibling() { local v=second; ptr=wrong; print $? $v }
+         shadow; sibling",
+        0,
+        "inner\nother\n1 second\n",
+    );
+}
+
+#[test]
+fn delayed_nameref_binds_where_initialized_unless_upscope() {
+    expect(
+        "v=outer
+         start() { local -n ptr; local -nu up; bindref; print $ptr $up }
+         bindref() { local v=inner; ptr=v; up=v; print $ptr $up }
+         start",
+        0,
+        "inner outer\nouter outer\n",
+    );
+    expect(
+        "typeset -n ptr; bindref() { local v=inner; ptr=v }; bindref; ptr=wrong; print $? ${+v}",
+        0,
+        "1 0\n",
+    );
+}
+
+#[test]
+fn nameref_does_not_follow_a_reused_function_scope() {
+    expect(
+        "bindref() { local v=first; typeset -gn ptr=v; print $ptr }
+         sibling() { local v=second; ptr=wrong; print $? $v }
+         bindref; sibling; ptr=wrong; print $? ${+v}",
+        0,
+        "first\n1 second\n1 0\n",
+    );
+    expect(
+        "v=outer; bindref() { local v=first; typeset -gn ptr=v }
+         sibling() { local v=second; ptr=updated; print $? $v }
+         bindref; sibling; print $v",
+        0,
+        "0 second\nupdated\n",
+    );
+    expect(
+        "bindref() { typeset -gn ptr=missing }; bindref; ptr=created; print $? $missing",
+        0,
+        "0 created\n",
+    );
+}
+
+#[test]
 fn named_references_follow_the_declaring_scope() {
     expect(
         "v=outer; f() { local v=inner; local -nu ref=v; ref+=x; print $ref $v }; f; typeset -n a=v; typeset -n b=a; b+=y; print $v",
