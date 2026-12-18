@@ -5324,6 +5324,63 @@ fn reverse_order_and_owner_qualifiers_are_accepted() {
 }
 
 #[test]
+fn mapfile_without_module_is_an_ordinary_array() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("1"), b"disk").unwrap();
+    let (status, out, err) = eval_at(
+        r#"mapfile[1]=memory
+        print -r -- "${mapfile[1]}"
+        unset 'mapfile[1]'
+        zmodload -e zsh/mapfile || print unloaded"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "memory\nunloaded\n");
+    assert_eq!(fs::read(dir.path().join("1")).unwrap(), b"disk");
+}
+
+#[test]
+fn mapfile_preserves_binary_and_crlf_and_expands_missing_as_empty() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("input"), b"\xff\0\r\n").unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/mapfile
+        print -r -- "<${mapfile[missing]}>"
+        mapfile[copy]="${mapfile[input]}"
+        mapfile[copy]+="${mapfile[input]}"
+        unset 'mapfile[input]'"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "<>\n");
+    assert_eq!(
+        fs::read(dir.path().join("copy")).unwrap(),
+        b"\xff\0\r\n\xff\0\r\n"
+    );
+    assert!(!dir.path().join("input").exists());
+    assert!(!dir.path().join("missing").exists());
+}
+
+#[test]
+fn mapfile_keys_include_files_beyond_the_value_read_limit() {
+    let dir = tempdir().unwrap();
+    fs::File::create(dir.path().join("large"))
+        .unwrap()
+        .set_len(zeta_lex::MAX_SOURCE_BYTES + 1)
+        .unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/mapfile
+        print -r -- ${(ok)mapfile}
+        mapfile[new]=value
+        print -r -- ${(ok)mapfile}
+        print -r -- ${(v)mapfile}"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "large\nlarge new\nvalue\n");
+}
+
+#[test]
 fn mapfile_reads_writes_appends_lists_and_unsets_tempdir_files() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("seed.txt"), b"line1\nline2\n").unwrap();
@@ -6924,6 +6981,10 @@ fn network_port_range() -> std::ops::RangeInclusive<u16> {
     }
 }
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "ztcp -l listens on 0.0.0.0 like zsh; Windows Firewall asks for every new test binary"
+)]
 fn network_tcp_table() {
     let port = network_port_range()
         .rev()
@@ -7555,3 +7616,35 @@ fn glob_subst_keeps_native_fpath_separators_for_the_compinit_file_count() {
 #[cfg(target_os = "linux")]
 #[path = "linux_tests.rs"]
 mod linux_tests;
+
+#[test]
+fn math_function_argument_counts_follow_the_declaration() {
+    // A lone minimum also sets the maximum, zero included.
+    let (_, out, err) =
+        eval("z() { (( 7 )); }; functions -M z 0; print $(( z() )); print $(( z(1) ))");
+    assert_eq!(out, "7\n", "{err}");
+    assert!(err.contains("wrong number of arguments: z(1)"), "{err}");
+    let (_, out, err) = eval(
+        "two() { (( $1 * $2 )); }; functions -M two 1 2; print $(( two(3) )) $(( two(3,4) )); print $(( two() ))",
+    );
+    assert_eq!(out, "0 12\n", "{err}");
+    assert!(err.contains("wrong number of arguments: two()"), "{err}");
+    let (_, out, err) = eval(
+        "any() { (( $# )); }; functions -M any 0 -1; print $(( any() )) $(( any(1,2,3,4,5) ))",
+    );
+    assert_eq!(out, "0 5\n", "{err}");
+}
+
+#[test]
+fn user_math_functions_shadow_mathfunc_and_string_form_takes_raw_text() {
+    expect(
+        "sq() { (( 42 )); }; functions -M sqrt 1 1 sq; zmodload zsh/mathfunc; print $(( sqrt(4) )) $(( int(cbrt(27)) )); functions +M sqrt; print $(( sqrt(16) ))",
+        0,
+        "42 3\n4.\n",
+    );
+    expect(
+        "len() { (( ${#1} )); }; functions -Ms len; print $(( len(a b, c) + 1 )) $(( len() ))",
+        0,
+        "7 0\n",
+    );
+}

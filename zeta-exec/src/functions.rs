@@ -806,7 +806,8 @@ impl Shell<'_> {
             let max = match bounds.get(1) {
                 Some(v) if v == b"-1" => None,
                 Some(v) => Some(count(v)?),
-                None => (min != 0).then_some(min),
+                None if bounds.is_empty() => None,
+                None => Some(min),
             };
             let math_name = String::from_utf8_lossy(name);
             if bounds.len() > 3 || max.is_some_and(|n| n < min) || !params::identifier(&math_name) {

@@ -207,7 +207,8 @@ fn verify_requests(bytes: &[u8]) -> io::Result<()> {
         };
         if !ok {
             return Err(io::Error::other(format!(
-                "missing autosuggest request at key {n}"
+                "missing autosuggest request at key {n}: {:?}",
+                String::from_utf8_lossy(bytes)
             )));
         }
     }

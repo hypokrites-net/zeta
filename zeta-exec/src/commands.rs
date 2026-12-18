@@ -599,7 +599,26 @@ impl Shell<'_> {
     }
     fn index_commands(&self, mode: Index<'_>) {
         // Wait for a running prefetch; it publishes the directories it scanned.
-        let _fill = self.command_cache.0.1.lock().unwrap();
+        let fill = self.command_cache.0.1.lock().unwrap();
+        self.index_commands_holding(mode, fill);
+    }
+    // While the line editor runs, a prefetch still listing PATH (about 25 ms
+    // right after the prompt) must not hold up a key: the lookup probes live
+    // instead and the fill lands for later keys. Returns false then.
+    fn try_index_commands(&self, mode: Index<'_>) -> bool {
+        let fill = if self.editor.is_some() {
+            match self.command_cache.0.1.try_lock() {
+                Ok(fill) => fill,
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            }
+        } else {
+            self.command_cache.0.1.lock().unwrap()
+        };
+        self.index_commands_holding(mode, fill);
+        true
+    }
+    fn index_commands_holding(&self, mode: Index<'_>, _fill: MutexGuard<'_, ()>) {
         let mut snapshot = {
             let mut guard = self.command_table();
             let table = guard.as_mut().unwrap();
@@ -708,8 +727,8 @@ impl Shell<'_> {
         if let Some(p) = t.named.get(key).or_else(|| t.found.get(key)) {
             return Some(p.clone());
         }
-        let path = if self.options.contains("hashlistall") {
-            self.index_commands(Index::Until(key));
+        let hashlistall = self.options.contains("hashlistall");
+        let path = if hashlistall && self.try_index_commands(Index::Until(key)) {
             t = self.command_table().as_ref()?.clone();
             let hit = t.indexed(key);
             if hit.is_some() || !t.exhausted || t.removed.contains_key(key) {
@@ -722,9 +741,13 @@ impl Shell<'_> {
                 return None;
             }
             platform::hash_executable(name, &self.environment)?
-        } else if let Some(hit) = t.indexed(key) {
+        } else if let Some(hit) = t.indexed(key).filter(|_| !hashlistall) {
             return Some(hit);
+        } else if hashlistall && t.removed.contains_key(key) {
+            return t.indexed(key);
         } else {
+            // Without hashlistall, or while a prefetch fills the table: PATH
+            // order, live probes where a directory cannot rule the name out.
             t.executable(self, word::native(key).ok()?)?
         };
         drop(t);
@@ -906,6 +929,48 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    // T603: a key typed while the prompt's prefetch still lists PATH must not
+    // wait for it (keybench gap=20 missed autosuggest requests: the first key
+    // took about 40 ms, so the next keys were already pending).
+    #[test]
+    fn editor_lookup_does_not_wait_for_a_running_prefetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let name = if cfg!(windows) { "tool.EXE" } else { "tool" };
+        tool(&bin.join(name));
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"path=($PWD/bin); setopt hashlistall", "test", &fds)
+            .unwrap();
+        // A fill in progress: another thread holds the fill lock for a while.
+        let cache = sh.command_cache.0.clone();
+        let (held, wait) = std::sync::mpsc::channel();
+        let filler = std::thread::spawn(move || {
+            let _fill = cache.1.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+        wait.recv().unwrap();
+        sh.editor = Some(crate::zle::test_editor());
+        let begin = std::time::Instant::now();
+        let found = sh.command_parameter(name.as_bytes());
+        let elapsed = begin.elapsed();
+        sh.editor = None;
+        filler.join().unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the key waited {elapsed:?} for the fill"
+        );
+        assert_eq!(found, Some(word::directory_bytes(&bin.join(name))));
+        // Outside the editor the lookup still waits and indexes as before.
+        assert_eq!(
+            sh.command_parameter(name.as_bytes()),
+            Some(word::directory_bytes(&bin.join(name)))
+        );
     }
 
     #[test]
