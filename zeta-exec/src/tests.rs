@@ -709,6 +709,14 @@ fn c_locale_accepts_question_marks_and_byte_escapes() {
 }
 
 #[test]
+fn c_locale_preserves_literal_non_ascii_in_dollar_quotes() {
+    expect("LC_ALL=C; print $'é'", 0, "é\n");
+    expect("LC_ALL=C; print $'?é'", 0, "?é\n");
+    expect("LC_ALL=C; print $'aéb' x; print next", 0, "aéb x\nnext\n");
+    expect("LC_ALL=C; x=$'aé'; echo st=$? x=$x", 0, "st=0 x=aé\n");
+}
+
+#[test]
 fn unicode_conversion_failure_sets_command_status() {
     for script in [
         r"LC_ALL=C; print $'\u00e9'",
@@ -716,10 +724,6 @@ fn unicode_conversion_failure_sets_command_status() {
         r"LC_ALL=C; print $'?\u00e9'",
         r"LC_ALL=C; print $'a\u00e9b' x; print next",
         r"LC_ALL=C; x=$'a\u00e9'; echo st=$? x=$x",
-        "LC_ALL=C; print $'é'",
-        "LC_ALL=C; print $'?é'",
-        "LC_ALL=C; print $'aéb' x; print next",
-        "LC_ALL=C; x=$'aé'; echo st=$? x=$x",
     ] {
         let (status, out, err) = eval(script);
         assert_eq!(status.last, 1, "{script}");

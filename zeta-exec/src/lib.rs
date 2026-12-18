@@ -296,7 +296,6 @@ struct Runtime {
     // Descriptors this simple command redirected. A later write to one of
     // them is this command's own redirection, not an inherited closed output.
     command_redirections: std::collections::BTreeSet<i32>,
-    partial_conversion: bool,
     fd_revision: u64,
     styles: Shared<Vec<zutil::Style>>,
     keymaps: zle::Keymaps,
@@ -857,7 +856,6 @@ fn runtime_from_environment(
         persistent_relays: Default::default(),
         permanent_fds: Default::default(),
         command_redirections: Default::default(),
-        partial_conversion: false,
         fd_revision: 0,
         styles: Default::default(),
         keymaps: zle::Keymaps::default(),
@@ -1566,12 +1564,7 @@ impl<'a> Shell<'a> {
             self.substitution_pipes.len(),
             self.output_substitutions.count(),
         );
-        let outer_conversion = std::mem::take(&mut self.partial_conversion);
-        let mut result = self.command_inner(cmd, fds, connected, pipe_err);
-        if self.partial_conversion && result.0 == 0 {
-            result.0 = 1;
-        }
-        self.partial_conversion = outer_conversion;
+        let result = self.command_inner(cmd, fds, connected, pipe_err);
         self.substitution_files.truncate(files);
         #[cfg(unix)]
         {

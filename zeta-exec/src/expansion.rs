@@ -1314,9 +1314,7 @@ impl Shell<'_> {
                         it.next();
                     } else if n == '\'' {
                         let text = &tail[1..j + 1];
-                        let unicode_text =
-                            self.encoding == zeta_lex::SourceEncoding::Utf8 && !text.is_ascii();
-                        let ascii = (unicode_text || text.contains(['u', 'U']))
+                        let ascii = text.contains(['u', 'U'])
                             && matches!(
                                 ["LC_ALL", "LC_CTYPE", "LANG"]
                                     .into_iter()
@@ -1327,8 +1325,7 @@ impl Shell<'_> {
                             );
                         let (mut bytes, substituted) =
                             zeta_lex::heredoc::dollar_quoted_in_locale(text, self.encoding, ascii);
-                        // Check literal characters in the source so byte escapes stay valid.
-                        if substituted || (ascii && unicode_text) {
+                        if substituted {
                             return Err(Fault::error("character not in range"));
                         }
                         if self.options.contains("posixstrings")
