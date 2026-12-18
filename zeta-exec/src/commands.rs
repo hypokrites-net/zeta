@@ -930,6 +930,40 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn where_reports_all_matches_like_whence_ca() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        tool(&dir.path().join("sample.EXE"));
+        tool(&dir.path().join("bin/sample.EXE"));
+        let root = dir.path().to_string_lossy().replace('\\', "/");
+        for cmd in ["where", "whence -ca"] {
+            let (status, out, err) = crate::tests::eval_at(
+                &format!(
+                    "path=($PWD $PWD/bin); PATHEXT=.EXE; greet() {{ print hello; }}; alias say='print hi'; {cmd} greet say print sample.EXE"
+                ),
+                dir.path(),
+            );
+            assert_eq!(status.last, 0, "{cmd}: {err}");
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(
+                out,
+                format!(
+                    "greet () {{\n\tprint hello\n}}\nsay: aliased to print hi\nprint: shell built-in command\n{root}/sample.EXE\n{root}/bin/sample.EXE\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn where_missing_command_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at("path=(); where absent", dir.path());
+        assert_eq!(status.last, 1);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "absent not found\n");
+    }
+
+    #[test]
     fn reporting_function_and_literal_option() {
         let dir = tempfile::tempdir().unwrap();
         let (status, out, err) = crate::tests::eval_at(
