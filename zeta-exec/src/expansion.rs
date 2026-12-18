@@ -148,14 +148,43 @@ fn substitution_capture_drains_a_pipe_with_a_live_duplicate_and_rejects_excess()
 }
 
 #[cfg(unix)]
+fn output_pipe(fds: &Descriptors) -> Result<(std::fs::File, Descriptors)> {
+    let (reader, writer) = platform::pipe()?;
+    let mut input = fds.clone();
+    input.insert(0, Some(Arc::new(reader)));
+    Ok((writer, input))
+}
+
+#[cfg(unix)]
+#[test]
+fn output_substitution_path_writes_to_child_stdin_and_preserves_stdout() {
+    let mut runtime = new_runtime("zsh", std::env::current_dir().unwrap(), &[]);
+    let stdout = Arc::new(tempfile::tempfile().unwrap());
+    let fds = Descriptors::from([(0, None), (1, Some(stdout.clone()))]);
+    let (writer, input) = output_pipe(&fds).unwrap();
+    assert!(Arc::ptr_eq(input[&1].as_ref().unwrap(), &stdout));
+    assert!(fds[&0].is_none());
+    let path = runtime.substitution_pipe_path(&writer, &fds).unwrap();
+    drop(writer);
+    std::fs::write(std::str::from_utf8(&path).unwrap(), b"data\0").unwrap();
+    runtime.substitution_pipes.clear();
+    let mut bytes = Vec::new();
+    platform::file(&input, 0)
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"data\0");
+}
+
+#[cfg(unix)]
 impl Runtime {
     pub(super) fn substitution_pipe_path(
         &mut self,
-        read: &std::fs::File,
+        endpoint: &std::fs::File,
         fds: &Descriptors,
     ) -> Result<Vec<u8>> {
         use std::os::fd::AsRawFd;
-        let file = platform::substitution_fd(read, fds)?;
+        let file = platform::substitution_fd(endpoint, fds)?;
         let path = format!("/dev/fd/{}", file.as_raw_fd()).into_bytes();
         self.substitution_pipes.push(Arc::new(file));
         Ok(path)
@@ -1057,7 +1086,18 @@ impl Shell<'_> {
             let read = self.substitution_reader(code, fds)?;
             return self.substitution_pipe_path(&read, fds);
         }
-        Err(Fault::unsupported("process substitution"))
+        #[cfg(unix)]
+        if kind == '>' {
+            let (writer, input) = output_pipe(fds)?;
+            let group = self.options.contains("monitor");
+            let (child, writer) = self.launch_substitution(code, writer, input, group)?;
+            self.output_child(child);
+            return self.substitution_pipe_path(&writer, fds);
+        }
+        Err(Fault::unsupported(format!(
+            "{kind}(...) process substitution on {}",
+            std::env::consts::OS
+        )))
     }
 
     fn capture(&mut self, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {

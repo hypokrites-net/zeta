@@ -4855,13 +4855,18 @@ fn literal_words_and_unsupported_expansions() {
         0,
         "*\na[bc]\na\nb\n2\n",
     );
-    for raw in [">(echo x)"]
-        .into_iter()
-        .chain(cfg!(windows).then_some("<(echo x)"))
-    {
+}
+
+#[cfg(windows)]
+#[test]
+fn process_substitution_paths_report_windows_limitation() {
+    for raw in [">(echo x)", "<(echo x)"] {
         let (status, out, err) = eval(&format!("! print {raw}; echo lost"));
         assert_eq!((status.last, out.as_str()), (1, ""), "{raw}");
-        assert!(err.contains("not yet supported"), "{raw}: {err}");
+        assert!(
+            err.contains("process substitution on windows: not yet supported"),
+            "{raw}: {err}"
+        );
     }
 }
 #[test]

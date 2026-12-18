@@ -275,6 +275,8 @@ struct Runtime {
     substitutions: jobs::Table,
     substitution_files: Vec<Arc<tempfile::TempPath>>,
     #[cfg(unix)]
+    output_substitutions: jobs::Table,
+    #[cfg(unix)]
     substitution_pipes: Vec<Arc<std::fs::File>>,
     last_pid: u32,
     worker: Option<PathBuf>,
@@ -809,6 +811,8 @@ fn runtime_from_environment(
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
         substitution_files: Vec::new(),
+        #[cfg(unix)]
+        output_substitutions: jobs::Table::default(),
         #[cfg(unix)]
         substitution_pipes: Vec::new(),
         last_pid: 0,
@@ -1517,11 +1521,18 @@ impl<'a> Shell<'a> {
     ) -> (i32, bool) {
         let files = self.substitution_files.len();
         #[cfg(unix)]
-        let pipes = self.substitution_pipes.len();
+        let (pipes, outputs) = (
+            self.substitution_pipes.len(),
+            self.output_substitutions.count(),
+        );
         let result = self.command_inner(cmd, fds, connected, pipe_err);
         self.substitution_files.truncate(files);
         #[cfg(unix)]
-        self.substitution_pipes.truncate(pipes);
+        {
+            // Close every writer before waiting so each consumer can see EOF.
+            self.substitution_pipes.truncate(pipes);
+            self.output_substitutions.finish_outputs(outputs);
+        }
         result
     }
 
