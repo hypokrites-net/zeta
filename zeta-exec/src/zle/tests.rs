@@ -1472,6 +1472,10 @@ fn first_paint_precedes_standby_preparation() {
         on_paint: Some(Box::new(move || painted.store(true, Ordering::Release))),
         ..Default::default()
     };
+    // Nothing is typed ahead at the first prompt, so it is painted (T503
+    // skips the paint while keys are pending). With all keys queued up front
+    // the preparation thread raced the paint of the accepted line.
+    t.events.push_back(Input::Timeout);
     t.keys(b":\r:\r\x04");
     s.edit(&mut t).unwrap();
     assert!(t.entries >= 3);
