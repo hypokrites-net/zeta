@@ -6,8 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.to_owned())
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 fn octal(bytes: &[u8]) -> io::Result<u32> {
     std::str::from_utf8(bytes)
@@ -15,7 +15,10 @@ fn octal(bytes: &[u8]) -> io::Result<u32> {
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|s| u32::from_str_radix(s, 8).ok())
         .filter(|m| *m <= 0o7777)
-        .ok_or_else(|| invalid("invalid octal mode"))
+        .ok_or_else(|| {
+            let mode = String::from_utf8_lossy(bytes);
+            invalid(format!("invalid mode `{mode}'"))
+        })
 }
 
 #[cfg(unix)]
@@ -78,12 +81,15 @@ fn take<'a>(args: &mut &'a [Vec<u8>]) -> io::Result<&'a [u8]> {
 impl Shell<'_> {
     pub(super) fn files_builtin(
         &self,
-        name: &str,
+        name: &'static str,
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
         self.run_files(name.strip_prefix("zf_").unwrap_or(name), args, fds)
-            .map_err(|e| Fault::error(format!("{name}: {e}")))
+            .map_err(|e| Fault {
+                builtin: Some(name),
+                ..Fault::error(e.to_string())
+            })
     }
 
     fn run_files(&self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> io::Result<i32> {
@@ -114,7 +120,7 @@ impl Shell<'_> {
             }
             for (i, &b) in arg.iter().enumerate().skip(1) {
                 if !allowed.contains(b as char) {
-                    return Err(invalid(&format!("bad option: {}", b as char)));
+                    return Err(invalid(format!("bad option: -{}", b as char)));
                 }
                 if b == b'm' {
                     op.mode = Some(octal(if i + 1 == arg.len() {
@@ -167,13 +173,13 @@ impl Shell<'_> {
                 return Err(invalid("invalid filename"));
             }
             Ok(PathBuf::from(
-                word::native(arg).map_err(|e| invalid(&e.message))?,
+                word::native(arg).map_err(|e| invalid(e.message))?,
             ))
         };
         let dest = if matches!(cmd, "mv" | "ln") {
             let (last, rest) = args.split_last().unwrap();
             if rest.is_empty() {
-                return Err(invalid("missing destination"));
+                return Err(invalid("not enough arguments"));
             }
             args = rest;
             let path = self.cwd.join(native(last)?);
