@@ -683,6 +683,7 @@ impl Shell<'_> {
             if name == "argv" {
                 self.positional.clear();
             }
+            self.unset_tied_peer(name, &p);
             let storage = params::path_scalar(name).unwrap_or(name);
             if name == "NULLCMD"
                 || (name == "options" || p.hide_special)
@@ -1611,6 +1612,12 @@ impl Shell<'_> {
                 declare_unset = false;
             }
             if let Some((scalar, array, sep)) = &tie {
+                if name == scalar && p.tied_to.is_some() && !matches!(p.data, Data::Scalar(_)) {
+                    return Err(Fault {
+                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        ..Fault::error(format!("already tied as non-scalar: {name}"))
+                    });
+                }
                 if name == array {
                     let val = self.current(scalar).data.scalar();
                     p.data = Data::Array(val.split(|c| c == sep).map(<[u8]>::to_vec).collect());
