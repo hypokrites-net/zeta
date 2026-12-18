@@ -1708,6 +1708,27 @@ fn debug_trap_can_inspect_a_logical_list_and_return_from_its_function() {
 }
 
 #[test]
+fn quoted_association_keys() {
+    expect(
+        r#"typeset -A a; a['one ] two']=first; a["three ] four"]=second
+           key='five ] six'; a["$key"]=third
+           print -r -- $a['one ] two'] ${a["three ] four"]} $a[$key] $a["$key"]"#,
+        0,
+        "first second third third\n",
+    );
+}
+
+#[test]
+fn nested_association_keys_preserve_escaped_quotes() {
+    expect(
+        r#"typeset -A a; typeset -g "a[x\"y]"=plain; typeset -g 'a[x\"y]'=escaped
+           print -r -- "$a[x\"y]" $a[x\"y] $a[$a[(i)x\"y]] "$a[$a[(i)x\"y]]""#,
+        0,
+        "plain escaped escaped plain\n",
+    );
+}
+
+#[test]
 fn literal_association_keys_keep_escaped_wildcards() {
     expect(
         r#"typeset -A map; map[(e)*]=wild; map[\*]=escaped; map[\]]=bracket; print -r -- $map[(e)*] $map[\*] $map[\]]"#,

@@ -1756,7 +1756,7 @@ impl Shell<'_> {
     pub(super) fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
         // A subscript consumes escapes for paired delimiters and substitutions.
         // Other escaped characters, including wildcards, keep their backslash.
-        if !sub.contains(['\\', '"']) || sub.starts_with('$') {
+        if !sub.contains(['\\', '"']) || sub.starts_with('$') || sub.starts_with("\"$") {
             return self.scalar(sub, fds);
         }
         let mut spelling = String::new();
