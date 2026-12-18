@@ -142,7 +142,7 @@ impl Default for Modules {
         for &(module, list) in CATALOG {
             if !matches!(
                 module,
-                "zsh/mathfunc" | "zsh/param/private" | "zsh/stat" | "zsh/files"
+                "zsh/mathfunc" | "zsh/param/private" | "zsh/stat" | "zsh/files" | "zsh/mapfile"
             ) {
                 for f in list.split_ascii_whitespace() {
                     auto.insert(f.into(), module.into());

@@ -5324,6 +5324,63 @@ fn reverse_order_and_owner_qualifiers_are_accepted() {
 }
 
 #[test]
+fn mapfile_without_module_is_an_ordinary_array() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("1"), b"disk").unwrap();
+    let (status, out, err) = eval_at(
+        r#"mapfile[1]=memory
+        print -r -- "${mapfile[1]}"
+        unset 'mapfile[1]'
+        zmodload -e zsh/mapfile || print unloaded"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "memory\nunloaded\n");
+    assert_eq!(fs::read(dir.path().join("1")).unwrap(), b"disk");
+}
+
+#[test]
+fn mapfile_preserves_binary_and_crlf_and_expands_missing_as_empty() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("input"), b"\xff\0\r\n").unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/mapfile
+        print -r -- "<${mapfile[missing]}>"
+        mapfile[copy]="${mapfile[input]}"
+        mapfile[copy]+="${mapfile[input]}"
+        unset 'mapfile[input]'"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "<>\n");
+    assert_eq!(
+        fs::read(dir.path().join("copy")).unwrap(),
+        b"\xff\0\r\n\xff\0\r\n"
+    );
+    assert!(!dir.path().join("input").exists());
+    assert!(!dir.path().join("missing").exists());
+}
+
+#[test]
+fn mapfile_keys_include_files_beyond_the_value_read_limit() {
+    let dir = tempdir().unwrap();
+    fs::File::create(dir.path().join("large"))
+        .unwrap()
+        .set_len(zeta_lex::MAX_SOURCE_BYTES + 1)
+        .unwrap();
+    let (status, out, err) = eval_at(
+        r#"zmodload zsh/mapfile
+        print -r -- ${(ok)mapfile}
+        mapfile[new]=value
+        print -r -- ${(ok)mapfile}
+        print -r -- ${(v)mapfile}"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(out, "large\nlarge new\nvalue\n");
+}
+
+#[test]
 fn mapfile_reads_writes_appends_lists_and_unsets_tempdir_files() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("seed.txt"), b"line1\nline2\n").unwrap();
