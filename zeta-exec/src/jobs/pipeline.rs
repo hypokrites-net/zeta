@@ -436,8 +436,14 @@ impl Shell<'_> {
                     .words
                     .split_first()
                     .ok_or_else(|| Fault::error("missing command"))?;
-                let result =
-                    shell.launch_external(name, args, &io.fds, &Default::default(), launch);
+                let result = shell.launch_external(
+                    name,
+                    args,
+                    &io.fds,
+                    &Default::default(),
+                    shell.child_environment(),
+                    launch,
+                );
                 if result.is_ok() {
                     // Stage expansion runs in a short-lived clone. Keep its new
                     // paths until the whole pipeline has finished.

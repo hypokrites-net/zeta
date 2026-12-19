@@ -9,6 +9,27 @@ use std::{
 
 const CAPTURE_LIMIT: u64 = 64 << 20;
 
+// Windows cannot hand an arbitrary command a /dev/fd path. Keep a private
+// file open for reading and run the consumer after the command closes its
+// writers. A subshell owns only the consumers it creates itself.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct OutputSpools(pub(super) Vec<OutputSpool>);
+
+#[cfg(windows)]
+impl Clone for OutputSpools {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct OutputSpool {
+    state: Box<Runtime>,
+    code: Vec<u8>,
+    input: Descriptors,
+}
+
 #[test]
 fn pattern_and_word_split_order() {
     // zsh Expansion rules 7, 11 and 17. Nesting finishes the inner
@@ -487,6 +508,13 @@ pub(super) enum PatternUse {
 const FIELD_BYTES: usize = 16 * 1024 * 1024;
 const FIELD_COUNT: usize = 100_000;
 
+#[derive(Default)]
+struct ParameterSyntax {
+    operand: Option<Vec<Field>>,
+    glob: Option<bool>,
+    join_offsets: Vec<usize>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Field {
     pub(super) bytes: Vec<u8>,
@@ -933,6 +961,8 @@ impl Shell<'_> {
         }
     }
 }
+pub(super) const DEFAULT_IFS: &[u8] = b" \t\n\0";
+
 pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
     quote_word(s, false)
 }
@@ -1126,15 +1156,35 @@ impl Shell<'_> {
     ) -> Result<Vec<u8>> {
         let mut fields = self.fields(word, fds, mode)?.into_iter();
         let mut value = fields.next().map(|f| f.bytes).unwrap_or_default();
-        for field in fields {
-            value.push(b' ');
-            value.extend(field.bytes);
+        if !fields.as_slice().is_empty() {
+            let sep = if mode == Mode::Scalar {
+                self.join_separator()
+            } else {
+                vec![b' ']
+            };
+            for field in fields {
+                value.extend_from_slice(&sep);
+                value.extend(field.bytes);
+            }
         }
         Ok(value)
     }
+    fn join_separator(&mut self) -> Vec<u8> {
+        let mut sep = self.ifs();
+        let width = if self.options.contains_id(opt!("multibyte")) {
+            sep.utf8_chunks()
+                .next()
+                .and_then(|chunk| chunk.valid().chars().next())
+                .map_or(1, char::len_utf8)
+        } else {
+            1
+        };
+        sep.truncate(width);
+        sep
+    }
     pub fn ifs(&mut self) -> Vec<u8> {
         self.get("IFS")
-            .map_or_else(|| b" \t\n\0".to_vec(), Data::scalar)
+            .map_or_else(|| DEFAULT_IFS.to_vec(), Data::scalar)
     }
     pub fn split_fields(&mut self, s: &[u8]) -> Vec<Vec<u8>> {
         field_ranges(s, &self.ifs(), &[])
@@ -1142,7 +1192,53 @@ impl Shell<'_> {
             .map(|r| s[r].to_vec())
             .collect()
     }
+    #[cfg(windows)]
+    pub(super) fn finish_output_spools(&mut self, start: usize) {
+        for spool in self.output_spools.0.split_off(start) {
+            let mut child = Shell {
+                script: self.script,
+                source: self.source,
+                line_index: self.line_index,
+                first_line: self.first_line,
+                parse_options: self.parse_options,
+                encoding: self.encoding,
+                name: self.name,
+                state: ShellState::Owned(spool.state),
+                widget_refresh: None,
+            };
+            child.last = child
+                .evaluate(&spool.code, self.name, &spool.input)
+                .unwrap_or_else(|e| child.report(e, &spool.input, None));
+            child.dispatch_trap("EXIT", &spool.input);
+            if let Err(e) = child.close_redirections() {
+                child.report(e.into(), &spool.input, None);
+            }
+        }
+    }
+
     fn substitution_path(&mut self, kind: char, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
+        #[cfg(windows)]
+        if kind == '>' {
+            if self.output_spools.0.len() >= 64 {
+                return Err(Fault::error("too many output substitutions"));
+            }
+            let (reader, path) = tempfile::NamedTempFile::new()?.into_parts();
+            let mut input = fds.clone();
+            input.insert(0, Some(Arc::new(reader)));
+            let mut child = self.subshell(false);
+            child.eval_context.push("insubst".into());
+            let ShellState::Owned(state) = child.state else {
+                unreachable!("subshell owns its runtime")
+            };
+            self.output_spools.0.push(OutputSpool {
+                state,
+                code: code.to_vec(),
+                input,
+            });
+            let name = word::directory_bytes(&path);
+            self.substitution_files.push(Arc::new(path));
+            return Ok(name);
+        }
         // Windows has no /dev/fd. An embedded shell without a worker
         // cannot launch a pipe producer either. In both cases spool input
         // to a private path with the same command lifetime as =(...).
@@ -1174,7 +1270,10 @@ impl Shell<'_> {
         if kind == '>' {
             let (writer, input) = output_pipe(fds)?;
             let group = self.options.contains_id(opt!("monitor"));
-            let (child, writer) = self.launch_substitution(code, writer, input, group)?;
+            self.eval_context.push("insubst".into());
+            let result = self.launch_substitution(code, writer, input, group);
+            self.eval_context.pop();
+            let (child, writer) = result?;
             self.output_child(child);
             return self.substitution_pipe_path(&writer, fds);
         }
@@ -1251,7 +1350,13 @@ impl Shell<'_> {
         let mut out = vec![];
         let mut used = Field::total_size(&fields);
         for field in fields {
-            field.expand(self, &mut out, &mut used, fds)?;
+            if mode == Mode::SplitOperand && field.bytes.is_empty() {
+                // Keep an edge split until the surrounding word has attached
+                // its prefix and suffix. Unattached empty fields then vanish.
+                out.push(field);
+            } else {
+                field.expand(self, &mut out, &mut used, fds)?;
+            }
         }
         Ok(out)
     }
@@ -1420,6 +1525,16 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            // The lexer retains the source spelling. A continuation between
+            // an unquoted dollar and '(' belongs to the substitution opener.
+            let mut tail = tail;
+            if c == '$' && quote.is_none() {
+                let joined = tail.trim_start_matches("\\\n");
+                if joined.starts_with('(') {
+                    i += tail.len() - joined.len();
+                    tail = joined;
+                }
+            }
             let quoted = (quote.is_some() || single) && mode != Mode::EvalArgument;
             let mut cross = false;
             let mut glob_subst = matches!(c, '$' | '`')
@@ -1442,15 +1557,14 @@ impl Shell<'_> {
                     }
                     self.capture(&word::bytes(&code, self.encoding), fds)?
                 } else {
-                    let arithmetic = tail.starts_with("((")
-                        && balanced(tail, '(', ')').ok().is_some_and(|n| {
-                            tail[..n].ends_with("))")
-                                && balanced(&tail[1..], '(', ')').ok() == Some(n - 2)
-                        });
-                    if arithmetic {
-                        let n = balanced(tail, '(', ')')?;
+                    let inner = tail[1..].trim_start_matches("\\\n");
+                    if inner.starts_with('(')
+                        && let Ok(end) = balanced(inner, '(', ')')
+                        && inner[end..].starts_with(')')
+                    {
+                        let n = tail.len() - inner.len() + end + 1;
                         i += n;
-                        let text = self.math_text(&tail[2..n - 2], fds)?;
+                        let text = self.math_text(&inner[1..end - 1], fds)?;
                         field.bytes.extend(text.bytes());
                         continue;
                     }
@@ -1480,7 +1594,9 @@ impl Shell<'_> {
                         .take_while(|c| matches!(c, b'~' | b'^' | b'='))
                         .count()
                         + usize::from(
-                            (tail.starts_with('#') || tail.starts_with('+'))
+                            (tail.starts_with('#')
+                                && !self.options.contains_id(opt!("posixidentifiers"))
+                                || tail.starts_with('+'))
                                 && self.name_len(&tail[1..]) > 0,
                         );
                     let mut n = prefix + self.name_len(&tail[prefix..]);
@@ -1505,20 +1621,6 @@ impl Shell<'_> {
                         mode == Mode::Argument && self.options.contains_id(opt!("rcexpandparam"));
                     expr
                 };
-                let force_glob = expr.starts_with('~');
-                let expr = if let Some(name) = expr.strip_prefix('~') {
-                    glob_subst = quote.is_none();
-                    name
-                } else {
-                    expr
-                };
-                if expr.starts_with('(')
-                    && expr
-                        .split_once(')')
-                        .is_some_and(|(flags, tail)| flags.contains('~') || tail.starts_with('~'))
-                {
-                    glob_subst = quote.is_none();
-                }
                 if expr.starts_with('(')
                     && expr
                         .split_once(')')
@@ -1526,7 +1628,7 @@ impl Shell<'_> {
                 {
                     cross = mode == Mode::Argument;
                 }
-                let mut operand = None;
+                let mut syntax = ParameterSyntax::default();
                 let nested_mode = if matches!(mode, Mode::SplitOperand | Mode::EvalArgument) {
                     Mode::Argument
                 } else {
@@ -1537,11 +1639,14 @@ impl Shell<'_> {
                     quote.is_some() && mode != Mode::EvalArgument,
                     nested_mode,
                     fds,
-                    &mut operand,
+                    &mut syntax,
                 )?;
-                if !force_glob
+                if let Some(enabled) = syntax.glob {
+                    glob_subst = enabled && quote.is_none();
+                }
+                if syntax.glob != Some(true)
                     && !cross
-                    && let Some(parts) = operand
+                    && let Some(parts) = syntax.operand
                 {
                     let mut parts = parts.into_iter();
                     if let Some(first) = parts.next() {
@@ -1555,6 +1660,14 @@ impl Shell<'_> {
                     continue;
                 }
                 cross &= matches!(value, Data::Array(_) | Data::Association(_));
+                if !glob_subst && quote.is_none() && !cross && mode != Mode::SplitOperand {
+                    field.syntax.extend(
+                        syntax
+                            .join_offsets
+                            .into_iter()
+                            .map(|i| field.bytes.len() + i),
+                    );
+                }
                 let words = value.fields();
                 if mode == Mode::SplitOperand && quote.is_none() {
                     words.iter().flat_map(|s| self.split_fields(s)).collect()
@@ -1591,7 +1704,11 @@ impl Shell<'_> {
                     continue;
                 }
                 if quote.is_none() && split_ifs.as_ref().is_some_and(|s| s.contains(c)) {
-                    if !c.is_whitespace() || !field.bytes.is_empty() || field.keep {
+                    if !c.is_whitespace()
+                        || !field.bytes.is_empty()
+                        || field.keep
+                        || first_split.is_none()
+                    {
                         field.keep |= !c.is_whitespace();
                         first_split.get_or_insert(fields.len());
                         fields.push(Field::default());
@@ -1902,7 +2019,7 @@ impl Shell<'_> {
             _ => {}
         }
         if let Some(name) = parameter {
-            return self.parameter(name, quoted, mode, fds, &mut None);
+            return self.parameter(name, quoted, mode, fds, &mut ParameterSyntax::default());
         }
         let bytes = if let Some(out) = output {
             drop(redirected);
@@ -1941,7 +2058,7 @@ impl Shell<'_> {
         quoted: bool,
         mode: Mode,
         fds: &Descriptors,
-        operand_fields: &mut Option<Vec<Field>>,
+        syntax: &mut ParameterSyntax,
     ) -> Result<Data> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
@@ -1952,7 +2069,10 @@ impl Shell<'_> {
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
         let mut flags = String::new();
+        let mut signed_sort = false;
         let mut join = None;
+        let mut pattern_args = false;
+        let mut pattern_join = false;
         let mut split = None;
         let mut getkeys = None;
         let mut lex_flags = String::new();
@@ -2029,7 +2149,10 @@ impl Shell<'_> {
                     }
                     if c == 'Z' {
                         if !sep.bytes().all(|f| b"cCn".contains(&f)) {
-                            return Err(Fault::error("error in flags"));
+                            let position = expr.len() - it.as_str().len() + 1;
+                            return Err(Fault::error(format!(
+                                "error in flags near position {position} in '${{{expr}}}'"
+                            )));
                         }
                         lex_flags = sep;
                         flags.push('z');
@@ -2055,6 +2178,7 @@ impl Shell<'_> {
                     };
                     if c == 'j' {
                         join = Some(sep);
+                        pattern_join = pattern_args;
                     } else {
                         split = Some(sep);
                     }
@@ -2064,10 +2188,18 @@ impl Shell<'_> {
                     split = Some(vec![0]);
                 } else if c == 'F' {
                     join = Some(vec![b'\n']);
+                    pattern_join = false;
+                } else if c == '~' {
+                    // Inside (...) tilde toggles pattern syntax only for
+                    // subsequent flag arguments, never for the array items.
+                    pattern_args = !pattern_args;
                 } else if matches!(c, 'C' | 'U' | 'L') {
                     flags.retain(|flag| !matches!(flag, 'C' | 'U' | 'L'));
                     flags.push(c);
-                } else if "!Akv@qQXPoit%OnMRSBENzVu~paebcmwW#".contains(c)
+                } else if c == '-' && !flags.ends_with('q') {
+                    signed_sort = true;
+                    flags.push('n');
+                } else if "!Akv@qQXPoit%OnMRSBENzVupaebcmwW#".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
@@ -2076,7 +2208,13 @@ impl Shell<'_> {
                 }
             }
         }
-        expr = expr.strip_prefix('~').unwrap_or(expr);
+        if let Some(name) = expr.strip_prefix("~~") {
+            syntax.glob = Some(false);
+            expr = name;
+        } else if let Some(name) = expr.strip_prefix('~') {
+            syntax.glob = Some(true);
+            expr = name;
+        }
         // ${^spec} forces the array product. An unset indirect name then
         // contributes no words, so the surrounding text is dropped.
         let rc_expand = expr.starts_with('^') && !expr.starts_with("^^");
@@ -2130,7 +2268,14 @@ impl Shell<'_> {
         }
         let command = expr.starts_with("$(");
         let nested = expr.starts_with("${");
-        if n == 0 && !nested && !command && !expr.starts_with(":-") {
+        if n == 0
+            && !nested
+            && !command
+            && !expr.starts_with(":-")
+            && !expr.starts_with(":|")
+            && !expr.starts_with(":*")
+            && unbraced_modifiers(expr) == 0
+        {
             return Err(Fault::error("bad substitution"));
         }
         let n = if nested {
@@ -2300,7 +2445,7 @@ impl Shell<'_> {
                 explicitly_quoted || quoted_nested,
                 Mode::Argument,
                 fds,
-                &mut None,
+                &mut ParameterSyntax::default(),
             );
             self.expand_depth -= 1;
             Some(result?)
@@ -2419,6 +2564,9 @@ impl Shell<'_> {
         separate |= forced_split;
         let indirect_name;
         if flags.contains('P') {
+            if matches!(&value, Some(Data::Array(names)) if names.len() > 1) {
+                return Err(Fault::error("parameter name reference used with array"));
+            }
             let key = value.unwrap_or_default().scalar();
             indirect_name = String::from_utf8_lossy(&key).into_owned();
             target = &indirect_name;
@@ -2501,6 +2649,7 @@ impl Shell<'_> {
                             },
                         )?
                         .into_iter()
+                        .filter(|f| f.keep || !f.bytes.is_empty())
                         .map(|f| f.bytes)
                         .collect(),
                     )
@@ -2516,8 +2665,12 @@ impl Shell<'_> {
                     // expansion enables GLOB_SUBST. An explicit ~ can override it.
                     split_words = false;
                     let parts = self.fields(&rest[op.len()..], fds, nested_mode)?;
-                    let mut words: Vec<_> = parts.iter().map(|f| f.bytes.clone()).collect();
-                    *operand_fields = Some(parts);
+                    let mut words: Vec<_> = parts
+                        .iter()
+                        .filter(|f| f.keep || !f.bytes.is_empty())
+                        .map(|f| f.bytes.clone())
+                        .collect();
+                    syntax.operand = Some(parts);
                     if words.len() <= 1 {
                         Data::Scalar(words.pop().unwrap_or_default())
                     } else {
@@ -2565,6 +2718,30 @@ impl Shell<'_> {
             } else if kind == b'+' {
                 data = Data::default();
             }
+        } else if let Some(rhs) = rest.strip_prefix(":^") {
+            let repeat = rhs.starts_with('^');
+            let rhs = rhs.strip_prefix('^').unwrap_or(rhs);
+            if !params::identifier(rhs) {
+                return Err(Fault::error(format!("not an identifier: {rhs}")));
+            }
+            let right = self.get(rhs);
+            if self.options.contains_id(opt!("nounset")) && (!set || right.is_none()) {
+                let missing = if !set { name } else { rhs };
+                return Err(Fault::error(format!("{missing}: parameter not set")));
+            }
+            // Quotes join the left operand before zipping unless (@) was
+            // supplied. The resulting pairs are still separate words.
+            let left = if explicitly_quoted && !separate {
+                vec![data.scalar()]
+            } else {
+                data.fields()
+            };
+            separate = true;
+            data = Data::Array(zip_fields(
+                left,
+                right.unwrap_or_default().fields(),
+                repeat,
+            )?);
         } else if let Some(n) = rest.strip_prefix(":|").or_else(|| rest.strip_prefix(":*")) {
             let values = self.get(n).map(Data::fields).unwrap_or_default();
             let fields = if !set {
@@ -2640,26 +2817,7 @@ impl Shell<'_> {
             // zsh reads a letter after the colon as a history-style modifier chain.
             let array = matches!(data, Data::Array(_));
             let mut values = data.fields();
-            for v in &mut values {
-                #[cfg(windows)]
-                v.iter_mut()
-                    .filter(|b| **b == b'\\')
-                    .for_each(|b| *b = b'/');
-                for m in rest[1..].split(':') {
-                    match m {
-                        "P" | "A" | "a" | "h" | "t" | "r" | "e" => {
-                            glob::path_modifier(v, m.as_bytes()[0], self)?
-                        }
-                        "l" => *v = convert_case(v, false),
-                        "u" => *v = convert_case(v, true),
-                        "q" => *v = quote_bytes(v),
-                        "Q" => *v = unquote(v, false)?,
-                        _ => {
-                            return Err(Fault::error(format!("unrecognized modifier `{m}'")));
-                        }
-                    }
-                }
-            }
+            self.apply_modifiers(rest, &mut values, fds)?;
             data = if array {
                 Data::Array(values)
             } else {
@@ -2670,13 +2828,22 @@ impl Shell<'_> {
                 .split_once(':')
                 .map_or((offset, None), |(o, l)| (o, Some(l)));
             let off = self.scalar(off, fds)?;
-            let offset = self.math(&String::from_utf8_lossy(&off))?.integer();
+            let mut offset = self.math(&String::from_utf8_lossy(&off))?.integer();
             let scalar = matches!(data, Data::Scalar(_));
-            let fields = if scalar {
+            let mut fields = if scalar {
                 params::characters(&data.scalar())
             } else {
                 data.fields()
             };
+            // Positional slices count from $1, with $0 included only for
+            // offset zero. Negative offsets still count from the end.
+            if !scalar && matches!(name, "@" | "*" | "argv") {
+                if offset == 0 {
+                    fields.insert(0, self.argzero.clone());
+                } else if offset > 0 {
+                    offset -= 1;
+                }
+            }
             let size = fields.len() as i64;
             let start = if offset < 0 {
                 size.saturating_add(offset)
@@ -3028,6 +3195,39 @@ impl Shell<'_> {
             }
         }
         if let Some(sep) = join {
+            let separators = fields.len().saturating_sub(1);
+            let joined_len = fields
+                .iter()
+                .fold(sep.len().saturating_mul(separators), |n, item| {
+                    n.saturating_add(item.len())
+                });
+            if joined_len > FIELD_BYTES {
+                return Err(Fault::error("array expansion too large"));
+            }
+            if pattern_join
+                && separators != 0
+                && !explicitly_quoted
+                && !split_words
+                && split.is_none()
+                && !flags.contains(['e', 'b', '%', 'C', 'U', 'L', 'Q', 'V', 'q', 'z', 'l', 'r'])
+            {
+                // Keep separator escapes local to the separator. In particular
+                // a trailing backslash must not quote the next array item.
+                let active = (0..sep.len()).filter(|&i| pattern::subst_meta(&sep, i));
+                let count = active.clone().count().saturating_mul(separators);
+                if count > (FIELD_BYTES - joined_len) / size_of::<usize>() {
+                    return Err(Fault::error("array expansion too large"));
+                }
+                syntax.join_offsets.reserve(count);
+                let mut offset = 0;
+                for item in &fields[..separators] {
+                    offset += item.len();
+                    syntax
+                        .join_offsets
+                        .extend(active.clone().map(|i| offset + i));
+                    offset += sep.len();
+                }
+            }
             fields = vec![fields.join(sep.as_slice())];
         }
         if let Some(sep) = split {
@@ -3081,7 +3281,7 @@ impl Shell<'_> {
                 *field = field
                     .iter()
                     .flat_map(|&b| {
-                        pattern::META
+                        pattern::QUOTE_META
                             .contains(&b)
                             .then_some(b'\\')
                             .into_iter()
@@ -3197,7 +3397,11 @@ impl Shell<'_> {
             let mut words = vec![];
             for value in fields {
                 let source = zeta_parse::decode_source(&value);
-                for word in zeta_parse::parameter_words(&source, &lex_flags) {
+                for word in zeta_parse::parameter_words_with_options(
+                    &source,
+                    &lex_flags,
+                    self.parser_options(),
+                ) {
                     words.push(word::bytes(word, source.encoding()));
                 }
             }
@@ -3247,9 +3451,9 @@ impl Shell<'_> {
             let mut seen = HashSet::new();
             fields.retain(|f| seen.insert(f.clone()));
         }
-        if flags.contains(['o', 'O']) {
+        if flags.contains(['o', 'O', 'n']) {
             if flags.contains('n') {
-                fields.sort_by(|a, b| super::glob::numeric_cmp(a, b));
+                fields.sort_by(|a, b| glob::numeric_cmp(a, b, signed_sort));
             } else if flags.contains('i') {
                 fields.sort_by_cached_key(|s| s.to_ascii_lowercase());
             } else if !flags.contains('a') {
@@ -3260,10 +3464,7 @@ impl Shell<'_> {
             }
         }
         if quoted && !separate {
-            let sep = self.get("IFS").map_or_else(
-                || b" ".to_vec(),
-                |d| d.scalar().into_iter().take(1).collect(),
-            );
+            let sep = self.join_separator();
             return Ok(Data::Scalar(fields.join(sep.as_slice())));
         }
         Ok(if array {
@@ -3272,12 +3473,184 @@ impl Shell<'_> {
             Data::Scalar(fields.concat())
         })
     }
+
+    fn apply_modifiers(
+        &mut self,
+        mut rest: &str,
+        values: &mut [Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let mut budget = FIELD_BYTES;
+        while let Some(raw) = rest.strip_prefix(':') {
+            let (repeat, raw) = if let Some(tail) = raw.strip_prefix('f') {
+                (usize::MAX, tail)
+            } else if let Some(tail) = raw.strip_prefix('F') {
+                let mut it = tail.char_indices();
+                let (_, open) = it
+                    .next()
+                    .ok_or_else(|| Fault::error("missing repetition count"))?;
+                let expr = flag_arg(&mut it, open)?;
+                let count = self.scalar(&expr, fds)?;
+                let count = self.math(&String::from_utf8_lossy(&count))?.integer();
+                (count.max(0) as usize, it.as_str())
+            } else {
+                (1, raw)
+            };
+            let (words, raw) = word_modifier(raw)?;
+            let modifier = raw.split(':').next().unwrap();
+            rest = &raw[modifier.len()..];
+            let Some((&m, suffix)) = modifier.as_bytes().split_first() else {
+                return Err(Fault::error("unrecognized modifier"));
+            };
+            let components = if matches!(m, b'h' | b't') && !suffix.is_empty() {
+                modifier[1..]
+                    .parse::<usize>()
+                    .map_err(|_| Fault::error("invalid component count"))?
+            } else if suffix.is_empty() && b"PAahtreluqQ".contains(&m) {
+                0
+            } else {
+                return Err(Fault::error(format!("unrecognized modifier `{modifier}'")));
+            };
+            let mut transform = |v: &mut Vec<u8>| -> Result<()> {
+                #[cfg(windows)]
+                if b"PAahtre".contains(&m) {
+                    v.iter_mut()
+                        .filter(|b| **b == b'\\')
+                        .for_each(|b| *b = b'/');
+                }
+                for _ in 0..repeat {
+                    // Bound work for non-converging modifiers such as :fq.
+                    let before = if repeat > 1 {
+                        budget = budget
+                            .checked_sub(v.len() + 1)
+                            .ok_or_else(|| Fault::error("modifier repetition too large"))?;
+                        Some(v.clone())
+                    } else {
+                        None
+                    };
+                    match m {
+                        b'l' => *v = convert_case(v, false),
+                        b'u' => *v = convert_case(v, true),
+                        b'q' => *v = quote_bytes(v),
+                        b'Q' => *v = unquote(v, false)?,
+                        _ => glob::path_modifier(v, m, components, self)?,
+                    }
+                    if before.as_ref() == Some(v) {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            for v in &mut *values {
+                if let Some(separator) = &words {
+                    *v = separator.map_words(v, &mut transform)?;
+                } else {
+                    transform(v)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
+
+fn zip_fields(left: Vec<Vec<u8>>, right: Vec<Vec<u8>>, repeat: bool) -> Result<Vec<Vec<u8>>> {
+    if repeat && (left.is_empty() || right.is_empty()) {
+        return Ok(if left.is_empty() { right } else { left });
+    }
+    let pairs = if repeat {
+        left.len().max(right.len())
+    } else {
+        left.len().min(right.len())
+    };
+    if pairs > FIELD_COUNT / 2 {
+        return Err(Fault::error("array expansion too large"));
+    }
+    let mut budget = FIELD_BYTES;
+    let mut out = Vec::with_capacity(pairs * 2);
+    for (a, b) in left.iter().cycle().zip(right.iter().cycle()).take(pairs) {
+        budget = budget
+            .checked_sub(a.len() + b.len())
+            .ok_or_else(|| Fault::error("array expansion too large"))?;
+        out.push(a.clone());
+        out.push(b.clone());
+    }
+    Ok(out)
+}
+
+enum WordSeparator {
+    Whitespace,
+    Literal(String),
+}
+
+impl WordSeparator {
+    fn map_words(
+        &self,
+        mut tail: &[u8],
+        transform: &mut impl FnMut(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let mut result = Vec::new();
+        // Preserve the separators. Empty spans have no word to transform,
+        // even when the modifier itself quotes empty strings.
+        while !tail.is_empty() {
+            let (end, width) = match self {
+                Self::Whitespace => tail
+                    .iter()
+                    .position(u8::is_ascii_whitespace)
+                    .map(|i| (i, 1)),
+                Self::Literal(s) if !s.is_empty() => tail
+                    .windows(s.len())
+                    .position(|w| w == s.as_bytes())
+                    .map(|i| (i, s.len())),
+                Self::Literal(_) => None,
+            }
+            .unwrap_or((tail.len(), 0));
+            let mut word = tail[..end].to_vec();
+            if !word.is_empty() {
+                transform(&mut word)?;
+            }
+            if result.len() + word.len() + width > FIELD_BYTES {
+                return Err(Fault::error("modifier result too large"));
+            }
+            result.extend(word);
+            result.extend_from_slice(&tail[end..end + width]);
+            tail = &tail[end + width..];
+        }
+        Ok(result)
+    }
+}
+
+// Parse the separator before looking for the next modifier colon, since
+// the colon can itself delimit the argument of W.
+fn word_modifier(raw: &str) -> Result<(Option<WordSeparator>, &str)> {
+    if let Some(tail) = raw.strip_prefix('w') {
+        return Ok((Some(WordSeparator::Whitespace), tail));
+    }
+    if let Some(tail) = raw.strip_prefix('W') {
+        let mut it = tail.char_indices();
+        let (_, open) = it
+            .next()
+            .ok_or_else(|| Fault::error("missing word separator"))?;
+        let sep = flag_arg(&mut it, open)?;
+        return Ok((Some(WordSeparator::Literal(sep)), it.as_str()));
+    }
+    Ok((None, raw))
+}
+
 fn unbraced_modifiers(tail: &str) -> usize {
     let mut n = 0;
     let bytes = tail.as_bytes();
     while bytes.get(n) == Some(&b':') {
-        let Some(c) = tail[n + 1..].chars().next() else {
+        let raw = &tail[n + 1..];
+        if raw.starts_with('s') || raw.starts_with("gs") || raw.starts_with("fs") {
+            if let Ok((_, rest)) = modifiers::Substitution::parse(raw) {
+                n = tail.len() - rest.len();
+            }
+            break;
+        }
+        let Ok((_, suffix)) = word_modifier(raw) else {
+            break;
+        };
+        let Some(c) = suffix.chars().next() else {
             break;
         };
         if !matches!(
@@ -3286,7 +3659,7 @@ fn unbraced_modifiers(tail: &str) -> usize {
         ) {
             break;
         }
-        n += 1 + c.len_utf8();
+        n += 1 + raw.len() - suffix.len() + c.len_utf8();
     }
     n
 }

@@ -155,13 +155,21 @@ pub fn history_tokens(source: &DecodedSource<'_>, comments: bool) -> HistoryToke
 
 /// Lex parameter (z)/(Z) words, preserving quoting and incomplete input.
 pub fn parameter_words<'a>(source: &'a DecodedSource<'_>, flags: &str) -> Vec<&'a str> {
+    parameter_words_with_options(source, flags, Options::default())
+}
+
+pub fn parameter_words_with_options<'a>(
+    source: &'a DecodedSource<'_>,
+    flags: &str,
+    options: Options,
+) -> Vec<&'a str> {
     let mut lexer = Lexer {
         source,
         encoding: source.encoding(),
         pos: 0,
         options: Options {
             interactive: true,
-            ..Default::default()
+            ..options
         },
         depth: 0,
         depth_limit: 16,
@@ -188,9 +196,24 @@ pub fn parameter_words<'a>(source: &'a DecodedSource<'_>, flags: &str) -> Vec<&'
             continue;
         }
         let math_for = for_header && raw.starts_with("((");
-        let Ok(token) = lexer.next(if math_for { Command } else { context }) else {
-            words.push(raw);
-            break;
+        let start = lexer.pos;
+        let token = match lexer.next(if math_for { Command } else { context }) {
+            Ok(token) => token,
+            // CSH_JUNKIE_QUOTES ends an unmatched quote at the newline.
+            // Keep that fragment and let the normal newline rule handle (Z+n+).
+            Err(err)
+                if options.csh_junkie_quotes
+                    && err.offset > start
+                    && source.as_bytes().get(err.offset) == Some(&b'\n') =>
+            {
+                words.push(&source[start..err.offset]);
+                lexer.pos = err.offset;
+                continue;
+            }
+            Err(_) => {
+                words.push(raw);
+                break;
+            }
         };
         if token.kind == Kind::End {
             break;

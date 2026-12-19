@@ -1267,6 +1267,7 @@ fn file_substitution_preserves_bytes_scope_and_command_lifetime() {
 fn recursive_qualifiers_and_file_substitutions_reach_their_depth_checks() {
     for (call, expected) in [
         (": *(Ne:f:)", "glob qualifier nested too deeply"),
+        (": *(No+f)", "glob qualifier nested too deeply"),
         (": =(f)", "substitution nested too deeply"),
     ] {
         let (_, _, err) = eval(&format!(
@@ -1979,6 +1980,27 @@ fn literal_association_keys_keep_escaped_wildcards() {
         0,
         "wild escaped bracket\n",
     );
+}
+
+#[test]
+fn math_callback_adds_one_frame_and_restores_the_caller() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    let outer = sh.eval_context.clone();
+    sh.evaluate(
+        b"capture_frames() { frames=( $zsh_eval_context ); }; functions -M capture_frames; capture_frames",
+        "test",
+        &fds,
+    ).unwrap();
+    let direct = sh.get("frames").unwrap().fields();
+    sh.math("capture_frames()").unwrap();
+    let mut callback = sh.get("frames").unwrap().fields();
+    assert_eq!(sh.eval_context, outer);
+    assert_eq!(callback.len(), direct.len() + 1);
+    callback.remove(outer.len());
+    assert_eq!(callback, direct);
 }
 
 #[test]
@@ -3431,6 +3453,431 @@ fn upstream_a06_and_d04_assignments() {
     }
 }
 
+// Literal records shared by zsh 5.9 and the fork. Run these without the
+// external suite driver so a failure in an earlier case can't hide them.
+fn d04_cases(titles: &[&str]) {
+    let source = fs::read_to_string(xtask::test_dir().join("D04parameter.ztst")).unwrap();
+    check_literal_cases(&source, "", titles);
+}
+
+#[test]
+fn upstream_d04_globsubst() {
+    d04_cases(&[
+        "globsubst with backslashes",
+        "GLOBSUBST only on parameter substitution arguments",
+    ]);
+}
+
+// Captured with zsh 5.9 -f in an empty directory.
+#[test]
+fn d04_globsubst_literal_backslashes() {
+    expect(
+        r#"setopt globsubst nonomatch
+        p='\foo*'
+        [[ '\foo' = $p ]]; print $?
+        [[ foo = $p ]]; print $?
+        [[ '\foo' = "$p" ]]; print $?
+        [[ '\foo' = $~p ]]; print $?
+        p='\\foo*'
+        [[ '\foo' = $p ]]; print $?
+        p='\\\foo*'
+        [[ '\\foo' = $p ]]; print $?
+        p='\*'
+        [[ '*' = $p ]]; print $?
+        p='a\:b'
+        [[ 'a\:b' = $p ]]; print $?
+        p='a\+b'
+        [[ 'a\+b' = $p ]]; print $?
+        p='a\@b'
+        [[ 'a\@b' = $p ]]; print $?"#,
+        0,
+        "0\n1\n1\n0\n0\n0\n0\n0\n0\n0\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn d04_globsubst_backslash_filenames() {
+    expect(
+        r#"setopt globsubst nonomatch
+        : >'\foo\'
+        : >'foo'
+        : >'\\'
+        p='\foo*'
+        print -r -- "$p"
+        print -r -- $p
+        p='\\*\\'
+        print -r -- "$p"
+        print -r -- $p"#,
+        0,
+        "\\foo*\n\\foo\\\n\\\\*\\\\\n\\\\ \\foo\\\n",
+    );
+}
+
+#[test]
+fn d04_external_shell_level() {
+    // Inspect the child environment without launching the command. Values
+    // from SHLVL=1 zsh -fc with printenv SHLVL at the indicated positions.
+    let dir = tempdir().unwrap();
+    for (source, explicit, expected) in [
+        ("env", false, "1"),
+        ("(env)", false, "1"),
+        ("( (env))", false, "1"),
+        ("(env); exit", false, "2"),
+        ("(exec env); exit", true, "2"),
+        ("( (env); exit)", false, "2"),
+        ("exec env; :", true, "1"),
+        ("env | cat", false, "2"),
+    ] {
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("zsh", dir.path().into(), &[]);
+        state.environment.set("SHLVL", "2".as_ref());
+        state.eval_context = vec!["cmdarg".into()];
+        let mut command = &script.list[0].first.commands[0];
+        while let Form::Subshell(body) = &command.form {
+            command = &body[0].first.commands[0];
+            state.subshell_level += 1;
+        }
+        let shell = Shell {
+            script: &script,
+            source,
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding: source.source().1,
+            name: "zsh",
+            state: ShellState::Borrowed(&mut state),
+            widget_refresh: None,
+        };
+        let env = shell.external_environment(Some(command), explicit);
+        assert_eq!(env.get("SHLVL").unwrap(), expected, "{source}");
+        assert_eq!(shell.environment.get("SHLVL").unwrap(), "2");
+    }
+}
+
+#[test]
+fn d04_recreated_shlvl() {
+    expect(
+        r#"SHLVL=7
+        unset SHLVL
+        print ${+SHLVL}
+        (( SHLVL++ ))
+        typeset -p SHLVL
+        unset SHLVL
+        SHLVL=5+2
+        typeset -p SHLVL"#,
+        0,
+        "0\nexport -i SHLVL=1\nexport -i SHLVL=7\n",
+    );
+}
+
+#[test]
+fn d04_csh_quoted_words() {
+    expect(
+        r#"b=$'# \' single\n# \" double\n# ` backtick\nword'
+        setopt cshjunkiequotes
+        printf ': %s\n' "${(@Z+n+)b}"
+        v=$'one "bad\ntwo\nthree'
+        printf ': %s\n' "${(@z)v}""#,
+        0,
+        ": #\n: ' single\n: #\n: \" double\n: #\n: ` backtick\n: word\n: one\n: \"bad\n: ;\n: two\n: ;\n: three\n",
+    );
+}
+
+#[test]
+fn d04_rprompt_indent() {
+    expect(
+        r#"print ${ZLE_RPROMPT_INDENT-unset}
+        ZLE_RPROMPT_INDENT=
+        print ${ZLE_RPROMPT_INDENT-unset}
+        ZLE_RPROMPT_INDENT=1+2
+        print $ZLE_RPROMPT_INDENT
+        ZLE_RPROMPT_INDENT=-1
+        print $ZLE_RPROMPT_INDENT
+        unset ZLE_RPROMPT_INDENT
+        print ${ZLE_RPROMPT_INDENT-unset}"#,
+        0,
+        "unset\n0\n3\n-1\nunset\n",
+    );
+}
+
+#[test]
+fn d04_continued_substitution_openers() {
+    for source in ["$(", "$\\\n("] {
+        let err = zeta_parse::parse(source).unwrap_err();
+        assert_eq!(err.offset, source.len());
+        assert_eq!(err.message, "parse error near `$('");
+    }
+    expect(
+        r#"print $\
+(printf '%d\n' $(( 4 + 2 )) )
+print $\
+(( 14 / 2 ))
+print $(\
+( 15 / 3 ))
+print "$\
+(printf word)"
+print '$\
+(literal)'"#,
+        0,
+        "6\n7\n5\n$(printf word)\n$\n(literal)\n",
+    );
+}
+
+#[test]
+fn d04_mixed_associative_syntax() {
+    for code in [
+        "typeset -A h; h=(a b [c]=d e f)",
+        "typeset -A h; h=([a]=b c d)",
+        "typeset -A h; h+=(a b [c]=d)",
+    ] {
+        let (status, out, err) = eval(code);
+        assert_eq!((status.last, out.as_str()), (1, ""));
+        assert!(
+            err.ends_with("bad [key]=value syntax for associative array\n"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn d04_pattern_quote_round_trip() {
+    expect(
+        r#"v='*?[]\()|^~#!-:@+<>'
+        print -r -- ${(b)v}
+        [[ $v = ${~${(b)v}} ]]; print $?"#,
+        0,
+        "\\*\\?\\[\\]\\\\\\(\\)\\|\\^\\~\\#!-:@+\\<\\>\n0\n",
+    );
+}
+
+#[test]
+fn d04_multibyte_join_separator() {
+    expect(
+        r#"set -- a b
+        IFS=$'\xc3\xa9'
+        x="$@"; print -r -- "$x" "$*""#,
+        0,
+        "aéb aéb\n",
+    );
+}
+
+#[test]
+fn d04_scalar_ifs_join() {
+    expect(
+        r#"print -r -- ${(q+)IFS}
+        set -- one 'two three' four
+        for IFS in : ''; do
+          a=$@; b="$@"
+          print -r -- "[$a][$b]"
+        done
+        unset IFS
+        print ${+IFS}
+        a="$@"; print -r -- "[$a]""#,
+        0,
+        "$' \\t\\n\\C-@'\n[one:two three:four][one:two three:four]\n[onetwo threefour][onetwo threefour]\n0\n[one two three four]\n",
+    );
+}
+
+#[test]
+fn upstream_d04_backslash_round_trip() {
+    // D04's (b) round-trip invariant applies inside a word as well as at
+    // the end. Compare the two spellings directly, including both slashes.
+    let (status, out, err) = eval(
+        r#"setopt globsubst nonomatch
+        p='\\*\\'
+        print -r -- "$p"
+        print -r -- $p
+        text='\foo\'
+        [[ $text = ${(b)text} ]]"#,
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let (quoted, unquoted) = out.trim_end().split_once('\n').unwrap();
+    assert_eq!((quoted, unquoted), (r"\\*\\", r"\\*\\"));
+    // Both bytes of a pair must stay active, including before plain text.
+    // Otherwise the Windows filename pass rewrites the second one as '/'.
+    let pattern = unquoted.as_bytes();
+    let with_suffix = [pattern, b"tail"].concat();
+    for i in 0..pattern.len() {
+        assert_eq!(
+            pattern::subst_meta(&with_suffix, i),
+            pattern::subst_meta(pattern, i)
+        );
+    }
+}
+
+#[test]
+fn upstream_d04_positional_offsets() {
+    d04_cases(&[
+        "Bash-style offsets, Bourne-style indexing",
+        "Bash-style offsets, quoted array",
+    ]);
+}
+
+#[test]
+fn upstream_d04_empty_set_operands() {
+    d04_cases(&["Intersection and disjunction with empty parameters"]);
+}
+
+#[test]
+fn upstream_d04_zip() {
+    d04_cases(&[
+        "Zipping arrays, correct output",
+        "Zipping arrays, one or both inputs empty",
+        "Zipping arrays, scalar input",
+    ]);
+}
+
+#[test]
+fn upstream_d04_array_limits() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.assign("items", Data::Array(vec![vec![b'x']; 1024]), false, &fds)
+        .unwrap();
+    sh.assign("large", Data::Scalar(vec![b'y'; 16385]), false, &fds)
+        .unwrap();
+    for raw in [
+        format!("${{(j.{}.)items}}", "a".repeat(16401)),
+        format!("${{(~j.{}.)items}}", "*".repeat(4096)),
+        "${items:^^large}".to_owned(),
+    ] {
+        assert!(matches!(sh.fields(&raw, &fds, expansion::Mode::Argument),
+            Err(e) if e.message == "array expansion too large"));
+    }
+}
+
+#[test]
+fn upstream_d04_zip_errors() {
+    for (expr, message) in [
+        ("foo:^^^bar", "not an identifier: ^bar"),
+        ("foo:^noexist", "noexist: parameter not set"),
+        ("noexist:^foo", "noexist: parameter not set"),
+    ] {
+        let (status, out, err) = eval(&format!("setopt nounset; foo=(a b c); print ${{{expr}}}"));
+        assert_eq!((status.last, out.as_str()), (1, ""));
+        assert!(err.trim_end().ends_with(message), "{err}");
+    }
+}
+
+#[test]
+fn upstream_d04_braceless_posix() {
+    d04_cases(&["Avoid confusion after overloaded characters in braceless substitution in sh"]);
+}
+
+#[test]
+fn upstream_d04_split_operand() {
+    d04_cases(&["We Love SH_WORD_SPLIT Day celebrated with space at start of internal subst"]);
+}
+
+#[test]
+fn upstream_d04_indirect_array() {
+    let (status, out, err) = eval(
+        r#"s1=foo s2=bar
+        val=(s1)
+        print ${${(P)val}[1,3]}
+        val+=(s2)
+        print ${${(P)val}[1,3]}"#,
+    );
+    assert_eq!((status.last, out.as_str()), (1, "foo\n"));
+    assert!(
+        err.trim_end()
+            .ends_with("parameter name reference used with array"),
+        "{err}"
+    );
+}
+
+#[test]
+fn upstream_d04_invalid_flag_argument() {
+    let (status, out, err) = eval(": ${(zZ+x+):-}");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert!(
+        err.trim_end()
+            .ends_with("error in flags near position 7 in '${(zZ+x+):-}'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn upstream_d04_modifier_repetition() {
+    d04_cases(&["Modifiers with repetition"]);
+}
+
+#[test]
+fn word_modifiers_apply_the_scalar_operation_to_each_nonempty_span() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    for (prefix, sep, op) in [("w", " ", "q"), ("W_B_", "B", "l"), ("W:--:", "--", "u")] {
+        let parts = ["", "a*", "", "MiXeD", ""];
+        let input = parts.join(sep);
+        let mut mapped = vec![];
+        for part in parts {
+            sh.assign("piece", Data::Scalar(part.into()), false, &fds)
+                .unwrap();
+            mapped.push(if part.is_empty() {
+                vec![]
+            } else {
+                sh.scalar(&format!("$piece:{op}"), &fds).unwrap()
+            });
+        }
+        sh.assign("v", Data::Scalar(input.into_bytes()), false, &fds)
+            .unwrap();
+        for raw in [format!("$v:{prefix}{op}"), format!("${{v:{prefix}{op}}}")] {
+            assert_eq!(
+                sh.scalar(&raw, &fds).unwrap(),
+                mapped.join(sep.as_bytes()),
+                "{raw}"
+            );
+        }
+    }
+    sh.assign("v", Data::Scalar(vec![]), false, &fds).unwrap();
+    for raw in ["${v:wq}", "${:wq}"] {
+        assert_eq!(
+            sh.scalar(raw, &fds).unwrap(),
+            sh.scalar("$v", &fds).unwrap()
+        );
+    }
+}
+
+#[test]
+fn upstream_d04_search_patterns() {
+    d04_cases(&["Bad patterns should never match array elements"]);
+}
+
+#[test]
+fn upstream_d04_numeric_sort() {
+    d04_cases(&["Numeric sorting"]);
+}
+
+#[test]
+fn upstream_d04_signed_sort() {
+    d04_cases(&["Numeric sorting of signed integers"]);
+}
+
+#[test]
+fn upstream_d04_rc_expand() {
+    d04_cases(&["Lookup failures on elements of arrays with RC_EXPAND_PARAM"]);
+}
+
+#[test]
+fn upstream_d04_unbraced_substitution() {
+    d04_cases(&["History modifier works the same for scalar and array substitution"]);
+}
+
+#[test]
+fn upstream_d04_path_components() {
+    d04_cases(&[
+        "t with trailing digits",
+        "h with trailing digits",
+        "Combinations of :h and :t with and without trailing digits",
+        "Multiple slashes are treated as one in :h and :t but are not removed",
+        "Modifiers :h and :t remove trailing slashes before examining path",
+    ]);
+}
+
 fn check_literal_cases(source: &str, prep: &str, titles: &[&str]) {
     let lines: Vec<_> = source.lines().collect();
     for title in titles {
@@ -3445,7 +3892,8 @@ fn check_literal_cases(source: &str, prep: &str, titles: &[&str]) {
         let code = lines[start..end].join("\n");
         let expected: String = lines[end + 1..]
             .iter()
-            .map_while(|line| line.strip_prefix('>'))
+            .take_while(|line| line.starts_with(['>', '#']))
+            .filter_map(|line| line.strip_prefix('>'))
             .map(|line| format!("{line}\n"))
             .collect();
         assert!(!code.is_empty() && !expected.is_empty(), "{title}");
@@ -5588,13 +6036,25 @@ fn literal_words_and_unsupported_expansions() {
 
 #[cfg(windows)]
 #[test]
-fn output_process_substitution_path_reports_windows_limitation() {
-    let (status, out, err) = eval("! print >(echo x); echo lost");
-    assert_eq!((status.last, out.as_str()), (1, ""));
-    assert!(
-        err.contains("process substitution on windows: not yet supported"),
-        "{err}"
+fn output_substitution_spools_are_scoped_to_the_writing_command() {
+    let (status, out, err) = eval(
+        r#"
+        value=before
+        () {
+            saved=$1
+            value=after
+            print -r -- "$value" > "$1"
+            print -r -- "$value" > >(read -r nested; print -r -- "$nested")
+        } >(read -r line; print -r -- "$value $line")
+        print -r -- "$value"
+        print -r -- "before $value"
+        [[ ! -e $saved ]]
+    "#,
     );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[..2], lines[2..]);
 }
 #[test]
 fn echo_and_print_modes() {

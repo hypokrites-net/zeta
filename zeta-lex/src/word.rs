@@ -73,12 +73,21 @@ impl Lexer<'_> {
     }
     fn dollar(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;
+        if context == DollarContext::Word {
+            let joined = self.rest().trim_start_matches("\\\n");
+            if joined.starts_with('(') {
+                self.pos += self.rest().len() - joined.len();
+            }
+        }
         if self.rest().starts_with("((") && self.try_arithmetic(depth + 1)? {
             return Ok(());
         }
         match self.rest().chars().next() {
             Some('(') => {
                 self.pos += 1;
+                if self.rest().is_empty() {
+                    return Err(Error::new(self.pos, "parse error near `$('"));
+                }
                 self.command_sub(depth)?;
             }
             Some('{') => {

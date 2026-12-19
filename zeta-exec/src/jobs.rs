@@ -1419,6 +1419,17 @@ impl Shell<'_> {
         code: &[u8],
         fds: &Descriptors,
     ) -> Result<std::fs::File> {
+        self.eval_context.push("outsubst".into());
+        let result = self.start_substitution_reader(code, fds);
+        self.eval_context.pop();
+        result
+    }
+
+    fn start_substitution_reader(
+        &mut self,
+        code: &[u8],
+        fds: &Descriptors,
+    ) -> Result<std::fs::File> {
         #[cfg(windows)]
         if self.editor.is_some() {
             return self.editor_substitution(code, fds);
@@ -2931,6 +2942,43 @@ mod substitution_routes {
     #[test]
     fn spawned_substitution_carries_the_launch_dispositions_and_worker_mode() {
         check_spawned_route(false);
+    }
+
+    #[test]
+    fn substitution_worker_captures_one_extra_context_without_changing_parent() {
+        let mut session = parent();
+        let sh = &mut session.shell;
+        sh.owns_process = false;
+        let outer = sh.eval_context.clone();
+        sh.environment.worker_probe = Some(Arc::new(|args, _, fds, _, _| {
+            let state = args[1].to_str().unwrap().parse().unwrap();
+            assert_eq!(execute_worker_with(state, fds.clone(), false).unwrap(), 0);
+            Err(io::Error::other("simulated worker launch"))
+        }));
+        for op in ["<"].into_iter().chain(cfg!(unix).then_some(">")) {
+            let log = Arc::new(tempfile::tempfile().unwrap());
+            let fds = Descriptors::from([(9, Some(log.clone()))]);
+            let code = "print -rl -- $zsh_eval_context >&9";
+            let error = if op == "<" {
+                sh.substitution_reader(code.as_bytes(), &fds).unwrap_err()
+            } else {
+                sh.fields(
+                    &format!(">({code})"),
+                    &fds,
+                    crate::expansion::Mode::Argument,
+                )
+                .err()
+                .unwrap()
+            };
+            assert!(error.message.contains("simulated worker launch"));
+            assert_eq!(sh.eval_context, outer);
+            log.as_ref().rewind().unwrap();
+            let mut output = String::new();
+            log.as_ref().read_to_string(&mut output).unwrap();
+            let frames = output.lines().collect::<Vec<_>>();
+            assert_eq!(frames.len(), outer.len() + 1);
+            assert_eq!(frames[..outer.len()], outer);
+        }
     }
 
     #[test]
