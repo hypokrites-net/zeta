@@ -173,9 +173,39 @@ fn timeout(value: Option<&OsStr>) -> io::Result<Duration> {
         .ok_or_else(|| io::Error::other("ZETA_SUITE_TIMEOUT_SECS requires positive whole seconds"))
 }
 
+fn object_root<'a>(native: &'a Path, source: &'a Path) -> io::Result<&'a Path> {
+    let Some(root) = native
+        .parent()
+        .filter(|p| p.ends_with("Src"))
+        .and_then(Path::parent)
+        .filter(|p| p.is_absolute())
+    else {
+        // An installed zsh has its own module path outside the source tree.
+        return Ok(source);
+    };
+    let modules = root.join("Test/Modules");
+    if !modules.is_dir() {
+        return Err(io::Error::other(format!(
+            "missing zsh modules directory {} for ZETA_ORACLE_ZSH. \
+             Run `make MODDIR=\"$PWD/Test/Modules\" install.modules` in the zsh build root",
+            shell_path(&modules)
+        )));
+    }
+    Ok(root)
+}
+
+fn configure_driver(cmd: &mut Command, work: &Path) {
+    runner::isolate(cmd, work);
+    // Let ztst report later cases after a mismatch. Its final status and
+    // completion record still decide the suite verdict.
+    cmd.env("ZTST_verbose", "1").env("ZTST_continue", "1");
+}
+
 pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let limit = timeout(env::var_os("ZETA_SUITE_TIMEOUT_SECS").as_deref())?;
     let dir = fs::canonicalize(xtask::test_dir())?;
+    let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
+    let objroot = object_root(Path::new(&native), dir.parent().unwrap())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
     let bins = build_bins(false)?;
     let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
@@ -189,7 +219,6 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
         std::os::unix::fs::symlink(&port, &link)?;
         link
     };
-    let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
     // The host interpreter drives zpty. The executable in that pty is
     // selected separately, so a native-only pass cannot count for zeta.
     let host = if cfg!(windows) && !compare {
@@ -197,12 +226,6 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     } else {
         &native
     };
-    let objroot = Path::new(&native)
-        .parent()
-        .filter(|p| p.ends_with("Src"))
-        .and_then(Path::parent)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| dir.parent().unwrap());
     run_suites(
         suites,
         |suite| {
@@ -262,7 +285,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 };
                 #[cfg(unix)]
                 let mut cmd = Command::new(interpreter);
-                runner::isolate(&mut cmd, work.path());
+                configure_driver(&mut cmd, work.path());
                 cmd.arg("-f")
                     .arg(&script)
                     .arg(shell_path(&test))
@@ -272,7 +295,6 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     .env("ZETA_TEST_OBJROOT", shell_path(objroot))
                     .env("ZETA_TEST_WORK", shell_path(work.path()))
                     .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
-                    .env("ZTST_verbose", "1")
                     .stdin(Stdio::null());
                 let Some(output) = runner::suite_output(&mut cmd, start, limit)? else {
                     return Ok(Outcome::TimedOut(start.elapsed()));
@@ -326,6 +348,40 @@ enum Outcome {
     Passed,
     Skipped,
     Failed,
+}
+
+#[test]
+fn build_tree_requires_its_own_test_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let build = dir.path().join("build/zsh");
+    let native = build.join("Src/zsh");
+    fs::create_dir_all(source.join("Test/Modules")).unwrap();
+    let error = object_root(&native, &source).unwrap_err().to_string();
+    assert!(error.contains(&shell_path(&build.join("Test/Modules"))));
+    assert!(error.contains("install.modules"));
+    fs::create_dir_all(build.join("Test/Modules")).unwrap();
+    assert_eq!(object_root(&native, &source).unwrap(), build);
+}
+
+#[test]
+fn installed_shell_does_not_require_a_build_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    for native in [Path::new("zsh"), &dir.path().join("bin/zsh")] {
+        assert_eq!(object_root(native, dir.path()).unwrap(), dir.path());
+    }
+}
+
+#[test]
+fn driver_reports_cases_and_continues_after_a_mismatch() {
+    let mut cmd = Command::new("driver");
+    configure_driver(&mut cmd, Path::new("work"));
+    for name in ["ZTST_verbose", "ZTST_continue"] {
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == name && value == Some(OsStr::new("1")))
+        );
+    }
 }
 
 #[test]
