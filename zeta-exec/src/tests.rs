@@ -1933,6 +1933,37 @@ fn tied_declaration_arity_and_local_subscript_errors_name_the_builtin() {
 }
 
 #[test]
+fn hidden_local_path_array_leaves_path_alone() {
+    // Expected values from zsh 5.9.
+    expect(
+        "PATH=/usr/bin\nf() { typeset -h path; print -r \"[$path] $PATH\"; path=(a b); print -r \"$path|$PATH\"; }; f; print -r \"$PATH|$path\"",
+        0,
+        "[] /usr/bin\na b|/usr/bin\n/usr/bin|/usr/bin\n",
+    );
+}
+
+#[test]
+fn special_ties_refuse_a_hidden_or_foreign_partner() {
+    // Expected values from zsh 5.9.
+    let (_, out, err) = eval(
+        "PATH=/usr/bin:/bin\nf() { typeset -h path; typeset -T PATH path=(x); print st=$?; }; f; print P=$PATH\ng() { typeset -h fpath; local -T fpath FPATH; print st=$?; typeset -h MANPATH; typeset -T MANPATH manpath; print st=$?; }; g\ntypeset -T PATH foo; print st=$?\nh() { typeset -h path; typeset -T FOO path=(x); print st=$? $FOO; }; h; print P=$PATH\nk() { typeset -h cdpath; typeset -T CDPATH cdpath=(x); print st=$?; typeset -h module_path; typeset -T MODULE_PATH module_path=(x); print st=$?; }; k",
+    );
+    assert_eq!(
+        out,
+        "st=1\nP=/usr/bin:/bin\nst=1\nst=1\nst=1\nst=0 x\nP=/usr/bin:/bin\nst=1\nst=1\n"
+    );
+    assert_eq!(
+        err,
+        "f:typeset: PATH special parameter can only be tied to special parameter path\n\
+         g:local: FPATH special parameter can only be tied to special parameter fpath\n\
+         g:typeset: manpath special parameter can only be tied to special parameter MANPATH\n\
+         zsh:typeset:4: PATH special parameter can only be tied to special parameter path\n\
+         k:typeset: CDPATH special parameter can only be tied to special parameter cdpath\n\
+         k:typeset: MODULE_PATH special parameter can only be tied to special parameter module_path\n"
+    );
+}
+
+#[test]
 fn subscript_ranges_leave_commas_inside_math_calls_and_expansions() {
     expect(
         "delta() { (( $1 - $2 )); }; functions -M delta 2 2; a=(nee bee sea); keys=(a bee); print ${a[1,delta(5,3)]} ${a[(i)${keys[2,2]}]}",

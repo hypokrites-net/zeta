@@ -1807,7 +1807,30 @@ impl Shell<'_> {
                 });
             }
             let sep = tie_separator.unwrap_or(b':');
-            Some((keys[0].0.clone(), keys[1].0.clone(), sep))
+            let (scalar, array) = (&keys[0].0, &keys[1].0);
+            // A special tied pair ties only to its own partner, and a name a
+            // local hides with -h is no longer special.
+            let special = |name: &str| {
+                params::special_tie_partner(name)
+                    .filter(|_| !self.variables.get(name).is_some_and(|p| p.hide_special))
+            };
+            for (name, other) in [(scalar, array), (array, scalar)] {
+                if let Some(partner) = special(name) {
+                    if other != partner || special(other).is_none() {
+                        return Err(Fault {
+                            builtin: DECLARATIONS
+                                .iter()
+                                .copied()
+                                .find(|&cmd| cmd == kind)
+                                .or_else(|| (kind == "private").then_some("private")),
+                            ..Fault::error(format!(
+                                "{name} special parameter can only be tied to special parameter {partner}"
+                            ))
+                        });
+                    }
+                }
+            }
+            Some((scalar.clone(), array.clone(), sep))
         } else {
             None
         };

@@ -633,6 +633,25 @@ pub(super) fn prompt_names(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// The other half of a special tied pair, as zsh 5.9 pairs them.
+pub(super) fn special_tie_partner(name: &str) -> Option<&'static str> {
+    const PAIRS: [(&str, &str); 8] = [
+        ("PATH", "path"),
+        ("FPATH", "fpath"),
+        ("MANPATH", "manpath"),
+        ("CDPATH", "cdpath"),
+        ("MODULE_PATH", "module_path"),
+        ("FIGNORE", "fignore"),
+        ("MAILPATH", "mailpath"),
+        ("PSVAR", "psvar"),
+    ];
+    PAIRS.iter().find_map(|&(s, a)| match name {
+        _ if name == s => Some(a),
+        _ if name == a => Some(s),
+        _ => None,
+    })
+}
+
 pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
     match name {
         "path" => Some("PATH"),
@@ -925,6 +944,11 @@ impl Shell<'_> {
         }
     }
     fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, entry: Saved) {
+        // A hidden local path array lives under its own name; the saved
+        // value belongs to the scalar.
+        if path_scalar(&name).is_some() {
+            self.variables.remove(&*name);
+        }
         let storage = match path_scalar(&name) {
             Some(storage) => std::borrow::Cow::Borrowed(storage),
             None => name,
@@ -1050,7 +1074,9 @@ impl Shell<'_> {
         {
             return result;
         }
-        if let Some(storage) = path_scalar(name) {
+        if !param.hide_special
+            && let Some(storage) = path_scalar(name)
+        {
             let components = param.data.fields();
             if storage == "MANPATH" {
                 let mut upper = self.current(storage);
