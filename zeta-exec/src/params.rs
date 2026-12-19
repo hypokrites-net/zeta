@@ -2183,7 +2183,11 @@ impl Shell<'_> {
                         }
                     }
                 }
-                return Ok((!selected.is_empty()).then_some(Data::association(selected)));
+                // Uppercase searches return a collection even for zero hits.
+                // RC_EXPAND_PARAM distinguishes that from a missing scalar.
+                return Ok(
+                    (flag == "R" || !selected.is_empty()).then_some(Data::association(selected))
+                );
             }
             let mut found = vec![];
             for (field, _) in Arc::unwrap_or_clone(map) {
@@ -2194,7 +2198,7 @@ impl Shell<'_> {
                     }
                 }
             }
-            return Ok((!found.is_empty()).then_some(Data::Array(found)));
+            return Ok((flag == "I" || !found.is_empty()).then_some(Data::Array(found)));
         }
         // Match whole words like array elements, retaining their source
         // offsets for (wi)/(wI) and range endpoints.
@@ -2217,7 +2221,9 @@ impl Shell<'_> {
             } else if scalar {
                 key.push(b'*');
             }
-            let pattern = self.compile_pattern(&key)?;
+            // Invalid search patterns have the same index and range semantics
+            // as a valid pattern with no hits.
+            let pattern = self.compile_pattern(&key).ok();
             let count = match flags.count {
                 Some(expr) => self.math(expr)?.integer(),
                 None => 1,
@@ -2246,6 +2252,9 @@ impl Shell<'_> {
                 (pattern::chars(&joined), ends)
             });
             let test = |&i: &usize| {
+                let Some(pattern) = &pattern else {
+                    return false;
+                };
                 if let (true, Some((all, ends))) = (scalar, &decoded) {
                     let start = if i == 0 { 0 } else { ends[i - 1] };
                     pattern.matches_chars(if endpoint {

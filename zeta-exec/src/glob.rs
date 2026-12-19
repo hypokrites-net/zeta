@@ -621,15 +621,42 @@ fn modify(
                 continue;
             }
         };
-        path_modifier(&mut name, *m, shell)?;
+        path_modifier(&mut name, *m, 0, shell)?;
     }
     Ok(name)
 }
 
 // zsh's byte-wise :h :t :r :e :a :A :P rules, shared by glob qualifiers and ${name:mod}.
-pub(crate) fn path_modifier(name: &mut Vec<u8>, m: u8, shell: &Shell<'_>) -> Result<()> {
+pub(crate) fn path_modifier(
+    name: &mut Vec<u8>,
+    m: u8,
+    components: usize,
+    shell: &Shell<'_>,
+) -> Result<()> {
     while name.len() > 1 && name.ends_with(b"/") {
         name.pop();
+    }
+    if matches!(m, b'h' | b't') {
+        // Slice at component boundaries so runs of slashes inside the
+        // retained part survive. The root counts as one leading component.
+        let mut starts = (1..name.len()).filter(|&i| name[i - 1] == b'/' && name[i] != b'/');
+        if m == b't' {
+            if let Some(start) = starts.nth_back(components.saturating_sub(1)) {
+                name.drain(..start);
+            }
+        } else if components == 0 {
+            if let Some(start) = starts.next_back() {
+                name.truncate(start);
+            } else if !name.starts_with(b"/") {
+                *name = b".".to_vec();
+            }
+        } else if let Some(start) = starts.nth(components - 1) {
+            name.truncate(start);
+        }
+        while name.len() > 1 && name.ends_with(b"/") {
+            name.pop();
+        }
+        return Ok(());
     }
     let tail = name.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
     let dot = name[tail..]
@@ -659,16 +686,6 @@ pub(crate) fn path_modifier(name: &mut Vec<u8>, m: u8, shell: &Shell<'_>) -> Res
             out.extend(parts.join(&b'/'));
             *name = out;
         }
-        b't' => {
-            name.drain(..tail);
-        }
-        b'h' => {
-            if tail == 0 {
-                *name = b".".to_vec();
-            } else {
-                name.truncate((tail - 1).max(1));
-            }
-        }
         b'r' => {
             if let Some(i) = dot {
                 name.truncate(i);
@@ -683,7 +700,7 @@ pub(crate) fn path_modifier(name: &mut Vec<u8>, m: u8, shell: &Shell<'_>) -> Res
 }
 
 // Compare digit runs as integers without overflowing on long filenames.
-pub(super) fn numeric_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+pub(super) fn numeric_cmp(a: &[u8], b: &[u8], signed: bool) -> std::cmp::Ordering {
     let lexical = a.cmp(b);
     let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let start = a[..common]
@@ -705,10 +722,14 @@ pub(super) fn numeric_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     }
     let x = digits(a);
     let y = digits(b);
-    x.len()
-        .cmp(&y.len())
-        .then_with(|| a[x].cmp(&b[y]))
-        .then(lexical)
+    let magnitude = x.len().cmp(&y.len()).then_with(|| a[x].cmp(&b[y]));
+    // A minus on just one side already sorts before a digit. When the
+    // sign is shared, compare the magnitudes in the opposite direction.
+    if signed && start > 0 && a[start - 1] == b'-' {
+        magnitude.reverse().then(lexical)
+    } else {
+        magnitude.then(lexical)
+    }
 }
 
 pub(super) fn magic(s: &[u8], extended: bool) -> bool {
@@ -877,7 +898,7 @@ impl Shell<'_> {
             let order = if q.by_time {
                 b.1.cmp(&a.1)
             } else if numeric {
-                numeric_cmp(&a.0, &b.0)
+                numeric_cmp(&a.0, &b.0, false)
             } else {
                 a.0.cmp(&b.0)
             };

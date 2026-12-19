@@ -66,15 +66,12 @@ pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 /// never consumed a CR, hanging X07termcontrol on Linux).
 pub(crate) fn subst_meta(value: &[u8], i: usize) -> bool {
     let b = value[i];
-    if b == b'\\' && i + 1 == value.len() {
-        // Paired backslashes quote each other. Only an unpaired final
-        // backslash must be protected from the rest of the word.
+    if b == b'\\' && (i + 1 == value.len() || cfg!(windows) && !META.contains(&value[i + 1])) {
+        // Count only at the end of a run. A paired backslash is part of
+        // the escape even before ordinary text in a Windows pattern.
         return value[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1;
     }
     META.contains(&b)
-        && !(cfg!(windows)
-            && b == b'\\'
-            && !value.get(i + 1).is_some_and(|next| META.contains(next)))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

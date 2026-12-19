@@ -3431,6 +3431,182 @@ fn upstream_a06_and_d04_assignments() {
     }
 }
 
+// Literal records shared by zsh 5.9 and the fork. Run these without the
+// external suite driver so a failure in an earlier case can't hide them.
+fn d04_cases(titles: &[&str]) {
+    let source = fs::read_to_string(xtask::test_dir().join("D04parameter.ztst")).unwrap();
+    check_literal_cases(&source, "", titles);
+}
+
+#[test]
+fn upstream_d04_globsubst() {
+    d04_cases(&[
+        "globsubst with backslashes",
+        "GLOBSUBST only on parameter substitution arguments",
+    ]);
+}
+
+#[test]
+fn upstream_d04_backslash_round_trip() {
+    // D04's (b) round-trip invariant applies inside a word as well as at
+    // the end. Compare the two spellings directly, including both slashes.
+    let (status, out, err) = eval(
+        r#"setopt globsubst nonomatch
+        p='\\*\\'
+        print -r -- "$p"
+        print -r -- $p
+        text='\foo\'
+        [[ $text = ${(b)text} ]]"#,
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let (quoted, unquoted) = out.trim_end().split_once('\n').unwrap();
+    assert_eq!(quoted, unquoted);
+    // Both bytes of a pair must stay active, including before plain text.
+    // Otherwise the Windows filename pass rewrites the second one as '/'.
+    let pattern = unquoted.as_bytes();
+    let with_suffix = [pattern, b"tail"].concat();
+    for i in 0..pattern.len() {
+        assert_eq!(
+            pattern::subst_meta(&with_suffix, i),
+            pattern::subst_meta(pattern, i)
+        );
+    }
+}
+
+#[test]
+fn upstream_d04_positional_offsets() {
+    d04_cases(&[
+        "Bash-style offsets, Bourne-style indexing",
+        "Bash-style offsets, quoted array",
+    ]);
+}
+
+#[test]
+fn upstream_d04_empty_set_operands() {
+    d04_cases(&["Intersection and disjunction with empty parameters"]);
+}
+
+#[test]
+fn upstream_d04_zip() {
+    d04_cases(&[
+        "Zipping arrays, correct output",
+        "Zipping arrays, one or both inputs empty",
+        "Zipping arrays, scalar input",
+    ]);
+}
+
+#[test]
+fn upstream_d04_array_limits() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.assign("items", Data::Array(vec![vec![b'x']; 1024]), false, &fds)
+        .unwrap();
+    sh.assign("large", Data::Scalar(vec![b'y'; 16385]), false, &fds)
+        .unwrap();
+    for raw in [
+        format!("${{(j.{}.)items}}", "a".repeat(16401)),
+        format!("${{(~j.{}.)items}}", "*".repeat(4096)),
+        "${items:^^large}".to_owned(),
+    ] {
+        assert!(matches!(sh.fields(&raw, &fds, expansion::Mode::Argument),
+            Err(e) if e.message == "array expansion too large"));
+    }
+}
+
+#[test]
+fn upstream_d04_zip_errors() {
+    for (expr, message) in [
+        ("foo:^^^bar", "not an identifier: ^bar"),
+        ("foo:^noexist", "noexist: parameter not set"),
+        ("noexist:^foo", "noexist: parameter not set"),
+    ] {
+        let (status, out, err) = eval(&format!("setopt nounset; foo=(a b c); print ${{{expr}}}"));
+        assert_eq!((status.last, out.as_str()), (1, ""));
+        assert!(err.trim_end().ends_with(message), "{err}");
+    }
+}
+
+#[test]
+fn upstream_d04_braceless_posix() {
+    d04_cases(&["Avoid confusion after overloaded characters in braceless substitution in sh"]);
+}
+
+#[test]
+fn upstream_d04_split_operand() {
+    d04_cases(&["We Love SH_WORD_SPLIT Day celebrated with space at start of internal subst"]);
+}
+
+#[test]
+fn upstream_d04_indirect_array() {
+    let (status, out, err) = eval(
+        r#"s1=foo s2=bar
+        val=(s1)
+        print ${${(P)val}[1,3]}
+        val+=(s2)
+        print ${${(P)val}[1,3]}"#,
+    );
+    assert_eq!((status.last, out.as_str()), (1, "foo\n"));
+    assert!(
+        err.trim_end()
+            .ends_with("parameter name reference used with array"),
+        "{err}"
+    );
+}
+
+#[test]
+fn upstream_d04_invalid_flag_argument() {
+    let (status, out, err) = eval(": ${(zZ+x+):-}");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert!(
+        err.trim_end()
+            .ends_with("error in flags near position 7 in '${(zZ+x+):-}'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn upstream_d04_modifier_repetition() {
+    d04_cases(&["Modifiers with repetition"]);
+}
+
+#[test]
+fn upstream_d04_search_patterns() {
+    d04_cases(&["Bad patterns should never match array elements"]);
+}
+
+#[test]
+fn upstream_d04_numeric_sort() {
+    d04_cases(&["Numeric sorting"]);
+}
+
+#[test]
+fn upstream_d04_signed_sort() {
+    d04_cases(&["Numeric sorting of signed integers"]);
+}
+
+#[test]
+fn upstream_d04_rc_expand() {
+    d04_cases(&["Lookup failures on elements of arrays with RC_EXPAND_PARAM"]);
+}
+
+#[test]
+fn upstream_d04_unbraced_substitution() {
+    d04_cases(&["History modifier works the same for scalar and array substitution"]);
+}
+
+#[test]
+fn upstream_d04_path_components() {
+    d04_cases(&[
+        "t with trailing digits",
+        "h with trailing digits",
+        "Combinations of :h and :t with and without trailing digits",
+        "Multiple slashes are treated as one in :h and :t but are not removed",
+        "Modifiers :h and :t remove trailing slashes before examining path",
+    ]);
+}
+
 fn check_literal_cases(source: &str, prep: &str, titles: &[&str]) {
     let lines: Vec<_> = source.lines().collect();
     for title in titles {
@@ -3445,7 +3621,8 @@ fn check_literal_cases(source: &str, prep: &str, titles: &[&str]) {
         let code = lines[start..end].join("\n");
         let expected: String = lines[end + 1..]
             .iter()
-            .map_while(|line| line.strip_prefix('>'))
+            .take_while(|line| line.starts_with(['>', '#']))
+            .filter_map(|line| line.strip_prefix('>'))
             .map(|line| format!("{line}\n"))
             .collect();
         assert!(!code.is_empty() && !expected.is_empty(), "{title}");
