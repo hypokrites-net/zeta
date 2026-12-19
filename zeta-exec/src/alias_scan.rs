@@ -63,6 +63,17 @@ pub(super) fn expand(
     source: &str,
     encoding: SourceEncoding,
 ) -> Result<Option<String>> {
+    scan(shell, source, encoding, None)
+}
+
+// A speculative scan inside $(...) only commits aliases that change where
+// the caller's tokens end. Ordinary aliases are looked up again at execution.
+fn scan(
+    shell: &Shell<'_>,
+    source: &str,
+    encoding: SourceEncoding,
+    mut boundary: Option<&mut usize>,
+) -> Result<Option<String>> {
     let options = shell.parser_options();
     let mut cursor = Cursor {
         command: true,
@@ -85,6 +96,17 @@ pub(super) fn expand(
     let mut output = String::new();
     let mut changed = false;
     let mut steps = 0usize;
+    let mut split_math = Vec::new();
+    let mut parens = 0usize;
+    let mut alias_start = (0, 0);
+    let mut probe_bytes = 0usize;
+    let probe = boundary.is_none()
+        && source.contains("$(")
+        && shell
+            .aliases
+            .values()
+            .chain(shell.global_aliases.values())
+            .any(|v| v.iter().any(|b| matches!(b, b'(' | b')' | b'`' | b'{')));
     loop {
         pop_finished(&mut frames);
         if frames.is_empty() {
@@ -95,8 +117,44 @@ pub(super) fn expand(
             return Err(Fault::error("alias expansion too large"));
         }
         let context = cursor.context();
-        let seen = match look(&frames, context, options, encoding) {
+        let mut token = look(&frames, context, options, encoding);
+        if probe && frames.len() == 1 && frames[0].alias.is_none() {
+            let mut resume = 0;
+            loop {
+                let frame = &mut frames[0];
+                let tail = &frame.text[frame.pos..];
+                let limit = token.as_ref().map_or(tail.len(), |t| t.end);
+                let Some(start) = substitution_starts(&tail[..limit])
+                    .find(|&at| at > resume && !tail[at..].starts_with('('))
+                else {
+                    break;
+                };
+                resume = start;
+                // Each speculative scan owns a copy of the remaining input.
+                // Bound total work even for a word with many substitutions.
+                probe_bytes = probe_bytes.saturating_add(tail.len() - start);
+                if probe_bytes > MAX_BYTES {
+                    return Err(Fault::error("alias expansion too large"));
+                }
+                let mut consumed = 0;
+                let Some(body) = scan(shell, &tail[start..], encoding, Some(&mut consumed))? else {
+                    continue;
+                };
+                if frame.text.len() - consumed + body.len() > MAX_BYTES {
+                    return Err(Fault::error("alias expansion too large"));
+                }
+                let end = start + consumed;
+                resume = start + body.len();
+                frame
+                    .text
+                    .replace_range(frame.pos + start..frame.pos + end, &body);
+                token = look(&frames, context, options, encoding);
+                changed = true;
+            }
+        }
+        let seen = match token {
             Ok(seen) => seen,
+            Err(_) if boundary.is_some() => return Ok(None),
             // The parser normally locates the end of $(...). When aliases
             // supply grammar tokens the body may not parse until expanded.
             Err(_) if frames.len() == 1 && frames[0].alias.is_none() => {
@@ -120,6 +178,44 @@ pub(super) fn expand(
         }
         if seen.end == seen.start {
             return Err(Fault::error("alias expansion too large"));
+        }
+        if let Some(end) = boundary.as_deref_mut() {
+            let root = &frames[0];
+            let inserted = frames[1..]
+                .iter()
+                .map(|f| f.text.len() - f.pos)
+                .sum::<usize>();
+            if seen.start < inserted && seen.end > inserted {
+                *end = root.pos + seen.end - inserted;
+                output.push_str(&seen.gap);
+                output.push_str(&seen.raw);
+                output.replace_range(..alias_start.1, &source[..alias_start.0]);
+                return Ok(Some(output));
+            }
+            if seen.kind == Kind::Operator {
+                match seen.raw.as_str() {
+                    "(" => parens += 1,
+                    ")" if parens > 0 => parens -= 1,
+                    ")" if cursor.case_stack.is_empty() => {
+                        if seen.start < inserted {
+                            // zsh retains the spelling read before the alias
+                            // supplied the substitution terminator.
+                            if output.len() == alias_start.1 {
+                                return Ok(None);
+                            }
+                            *end = root.pos;
+                            output.push_str(&joined(&frames[1..]));
+                            output.replace_range(..alias_start.1, &source[..root.pos]);
+                            return Ok(Some(output));
+                        }
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if context == Context::Command && seen.raw == "(" && !seen.next_blank {
+            split_math.push(output.len() + seen.gap.len());
         }
         let alias_more = consume(&mut frames, seen.start);
         pop_finished(&mut frames);
@@ -152,6 +248,9 @@ pub(super) fn expand(
                 return Err(Fault::error("alias expansion too large"));
             }
             output.push_str(&seen.gap);
+            if frames.len() == 1 {
+                alias_start = (frames[0].pos, output.len());
+            }
             consume(&mut frames, seen.raw.len());
             if !seen.next_blank {
                 frames.push(Frame {
@@ -178,15 +277,47 @@ pub(super) fn expand(
         output.push_str(&seen.gap);
         output.push_str(&seen.raw);
         consume(&mut frames, seen.raw.len());
-        cursor.note(&seen);
+        if !(context == Context::Command && options.assignment(&seen.raw).is_some()) {
+            cursor.note(&seen);
+        }
         if seen.kind == Kind::Newline {
             cursor.drain_heredocs(&mut frames, &mut output)?;
         }
     }
-    if !changed {
+    if !changed || boundary.is_some() {
         return Ok(None);
     }
+    // A failed arithmetic scan falls back to two subshells. Expanding
+    // their contents must not turn the opening tokens back into arithmetic.
+    for at in split_math {
+        if let Some(rest) = output.get(at..).filter(|s| s.starts_with("(("))
+            && zeta_parse::next_token(rest, Context::Command, options, encoding)
+                .is_ok_and(|t| t.kind == Kind::Arithmetic)
+        {
+            return Err(Fault::error("parse error in arithmetic expression"));
+        }
+    }
     Ok(Some(output))
+}
+
+fn substitution_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut quote = None;
+    let mut escaped = false;
+    text.char_indices().filter_map(move |(i, c)| {
+        if std::mem::take(&mut escaped) {
+            return None;
+        }
+        match c {
+            '\\' if quote != Some('\'') => escaped = true,
+            c if quote == Some(c) => quote = None,
+            '\'' | '"' | '`' if quote.is_none() => quote = Some(c),
+            '$' if !matches!(quote, Some('\'' | '`')) && text[i..].starts_with("$(") => {
+                return Some(i + 2);
+            }
+            _ => {}
+        }
+        None
+    })
 }
 
 fn expand_substitution(
@@ -194,29 +325,16 @@ fn expand_substitution(
     text: &str,
     encoding: SourceEncoding,
 ) -> Result<Option<(usize, usize, String)>> {
-    let mut quote = None;
-    let mut chars = text.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '\\' if quote != Some('\'') => {
-                chars.next();
-            }
-            c if quote == Some(c) => quote = None,
-            '\'' | '"' | '`' if quote.is_none() => quote = Some(c),
-            '$' if quote != Some('\'') && text[i + 1..].starts_with('(') => {
-                let Ok(n) = expansion::balanced(&text[i + 1..], '(', ')') else {
-                    break;
-                };
-                let body = &text[i + 2..i + n];
-                // Do not recurse on malformed or deeply nested substitutions.
-                if !body.contains("$(")
-                    && let Some(expanded) = expand(shell, body, encoding)?
-                {
-                    return Ok(Some((i + 2, i + n, expanded)));
-                }
-                break;
-            }
-            _ => {}
+    if let Some(start) = substitution_starts(text).next()
+        && let Ok(n) = expansion::balanced(&text[start - 1..], '(', ')')
+    {
+        let end = start + n - 2;
+        let body = &text[start..end];
+        // Do not recurse on malformed or deeply nested substitutions.
+        if !body.contains("$(")
+            && let Some(expanded) = expand(shell, body, encoding)?
+        {
+            return Ok(Some((start, end, expanded)));
         }
     }
     Ok(None)
