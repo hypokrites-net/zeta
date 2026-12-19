@@ -219,6 +219,43 @@ impl Redirections {
         }
     }
     pub fn apply(&mut self, shell: &mut Shell<'_>, redirects: &[Redirect<'_>]) -> Result<()> {
+        if redirects.is_empty() {
+            return Ok(());
+        }
+        let producer = self.connected.get(&1) == Some(&Direction::Output);
+        let saved_stderr = if producer {
+            None
+        } else {
+            self.fds.get(&2).and_then(Clone::clone)
+        };
+        self.apply_inner(shell, redirects, saved_stderr.as_ref())?;
+        // A producer runs in its own subshell. Closing its pipe leaves no
+        // saved stdout to restore, so a builtin must report a failed write.
+        if producer && self.fds.get(&1).is_some_and(Option::is_none) {
+            self.changed.remove(&1);
+        }
+        Ok(())
+    }
+
+    pub fn apply_stage(
+        &mut self,
+        shell: &mut Shell<'_>,
+        redirects: &[Redirect<'_>],
+        pipe_err: bool,
+    ) -> Result<()> {
+        self.apply_inner(shell, redirects, None)?;
+        if pipe_err {
+            self.pipe_stderr()?;
+        }
+        Ok(())
+    }
+
+    fn apply_inner(
+        &mut self,
+        shell: &mut Shell<'_>,
+        redirects: &[Redirect<'_>],
+        saved_stderr: Option<&Arc<File>>,
+    ) -> Result<()> {
         for redir in redirects {
             let input = redir.operator.starts_with('<');
             let fd = match redir.fd {
@@ -265,7 +302,6 @@ impl Redirections {
                     .ok_or_else(|| Fault::unsupported(format!("descriptor {s}")))?,
                 None => i32::from(!input),
             };
-            self.changed.insert(fd);
             let mut both = redir.operator.starts_with("&>")
                 || redir.operator.starts_with(">>&")
                 || matches!(redir.operator, ">&|" | ">&!");
@@ -319,16 +355,13 @@ impl Redirections {
                     }
                     ">&" | "<&" if name == "p" => shell.coprocess_fd(!input)?,
                     ">&" | "<&" if name == "-" => {
+                        self.changed.insert(fd);
                         self.fds.insert(fd, None);
                         self.connected.remove(&fd);
                         continue;
                     }
-                    ">&" | "<&" if name.parse::<i32>().is_ok() => {
-                        let from = name.parse::<i32>().unwrap();
-                        self.fds
-                            .get(&from)
-                            .and_then(Clone::clone)
-                            .ok_or_else(|| Fault::error(format!("bad file descriptor: {name}")))?
+                    ">&" | "<&" if let Ok(from) = name.parse::<i32>() => {
+                        self.duplicate(from, saved_stderr)?
                     }
                     ">&" => {
                         both = true;
@@ -350,6 +383,7 @@ impl Redirections {
         input: bool,
         both: bool,
     ) -> Result<()> {
+        self.changed.insert(fd);
         if !shell.options.contains("multios") {
             self.connected.remove(&fd);
         }
@@ -372,12 +406,20 @@ impl Redirections {
         Ok(())
     }
 
+    fn duplicate(&mut self, from: i32, saved_stderr: Option<&Arc<File>>) -> Result<Arc<File>> {
+        if let Some(Some(file)) = self.fds.get(&from) {
+            return Ok(file.clone());
+        }
+        // zsh unwinds earlier stderr redirections before reporting a failed
+        // dup. A separate pipeline stage has no saved stderr to restore.
+        if self.changed.contains(&2) {
+            self.fds.insert(2, saved_stderr.cloned());
+        }
+        Err(Fault::error(format!("{from}: bad file descriptor")))
+    }
+
     pub fn pipe_stderr(&mut self) -> Result<()> {
-        let stdout = self
-            .fds
-            .get(&1)
-            .and_then(Clone::clone)
-            .ok_or_else(|| Fault::error("bad file descriptor: 1"))?;
+        let stdout = self.duplicate(1, None)?;
         self.connect(2, stdout, Direction::Output)
     }
 
@@ -428,10 +470,8 @@ impl Redirections {
 
 /// Write `bytes` to `fd`.
 ///
-/// A closed descriptor that this simple command did not itself redirect is the
-/// A04 case: zsh warns `write error: bad file descriptor` and keeps the
-/// command status. Closing the descriptor on the command (`print x >&-`)
-/// discards the write with no diagnostic.
+/// An inherited close or a closed pipeline output warns without changing
+/// status. A temporary close on the builtin itself discards the write.
 pub(crate) fn write_fd(
     shell: &mut Shell<'_>,
     fds: &Descriptors,
@@ -532,6 +572,93 @@ mod tests {
             "print local >&-\necho local >&-\nexec >&-\nprint hidden >&-\necho hidden >&-\ntrue",
         );
         assert_eq!((status, out, err), (0, String::new(), String::new()));
+    }
+
+    // Status, stdout and stderr from zsh 5.9 -fc.
+    fn check_output(source: &str, expected: (i32, &str, &str)) {
+        let (status, out, err) = run_with_pipes(source);
+        assert_eq!((status, out.as_str(), err.as_str()), expected, "{source}");
+    }
+
+    #[test]
+    fn closed_stdout_duplication_fails_before_execution() {
+        for source in [
+            "{ print x } >&- 2>&1",
+            "print hi >&- 2>&01",
+            "print hi 1>&- 0<&1",
+            "print hi 2>&1 >&- 3>&1",
+            "print hi 2>&- >&- 3>&1",
+        ] {
+            check_output(source, (1, "", "zsh:1: 1: bad file descriptor\n"));
+        }
+        check_output(
+            "f() { print hi 2>&1 }; f >&-",
+            (1, "", "f: 1: bad file descriptor\n"),
+        );
+        check_output(
+            "{ print x } 2>&1 >&-",
+            (0, "zsh:1: write error: bad file descriptor\n", ""),
+        );
+    }
+
+    #[test]
+    fn closed_stdout_distinguishes_writes_from_explicit_fd_selection() {
+        check_output("print hi >&-", (0, "", ""));
+        check_output(
+            "print -u1 hi >&-",
+            (1, "", "zsh:print:1: bad file number: 1\n"),
+        );
+        check_output(
+            "exec >&-; printf foo",
+            (0, "", "zsh:1: write error: bad file descriptor\n"),
+        );
+        check_output(
+            "f() { print hi; false }; f >&-",
+            (1, "", "f: write error: bad file descriptor\n"),
+        );
+    }
+
+    #[test]
+    fn closed_stdout_on_a_pipe_warns_only_for_a_producer_write() {
+        for source in [
+            "print hi >&- | :; print $pipestatus",
+            "echo hi >&- | :; print $pipestatus",
+            "printf hi >&- | :; print $pipestatus",
+        ] {
+            check_output(
+                source,
+                (0, "0 0\n", "zsh:1: write error: bad file descriptor\n"),
+            );
+        }
+        for source in [
+            ": | print hi >&-; print $pipestatus",
+            "{ print hi >&- } | :; print $pipestatus",
+            "print -n >&- | :; print $pipestatus",
+        ] {
+            check_output(source, (0, "0 0\n", ""));
+        }
+        check_output(
+            "print hi 2>&1 >&- | read x; print $pipestatus $x",
+            (0, "0 0 zsh:1: write error: bad file descriptor\n", ""),
+        );
+    }
+
+    #[test]
+    fn closed_stdout_pipe_stderr_matches_explicit_duplication() {
+        for source in [
+            "print hi >&- |& read x; print $pipestatus",
+            "print hi >&- 2>&1 | read x; print $pipestatus",
+        ] {
+            check_output(source, (0, "1 1\n", "zsh:1: 1: bad file descriptor\n"));
+        }
+        check_output(
+            "print hi 2>&1 >&- |& read x; print $pipestatus $x",
+            (0, "1 1\n", ""),
+        );
+        check_output(
+            "setopt pipefail; print hi >&- |& :",
+            (1, "", "zsh:1: 1: bad file descriptor\n"),
+        );
     }
 
     #[test]
