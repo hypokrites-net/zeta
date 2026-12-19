@@ -1035,6 +1035,8 @@ impl Shell<'_> {
             "zsh/net/tcp" => self.unload_sockets(module),
             "zsh/curses" => self.modules.curses = Arc::default(),
             "zsh/sched" => self.sched_events.clear(),
+            // A reloaded module's specials start hidden again.
+            "zsh/datetime" => self.unhidden_specials.clear(),
             "zsh/zprof" => {
                 self.profile.clear();
                 self.profile_stack.clear();

@@ -297,6 +297,9 @@ struct Runtime {
     #[cfg(windows)]
     launching_substitutions: Vec<Arc<jobs::LaunchingSubstitution>>,
     job_warning_delay: u8,
+    // Module specials (EPOCHSECONDS...) whose hide flag `typeset +h` removed:
+    // a local of one then keeps the special and its readonly attribute.
+    unhidden_specials: std::collections::BTreeSet<String>,
     modules: modules::Modules,
     persistent_relays: Arc<redirect::PersistentRelays>,
     permanent_fds: SharedMap<i32, (u64, Option<Arc<std::fs::File>>)>,
@@ -863,6 +866,7 @@ fn runtime_from_environment(
         pattern_cache: Default::default(),
         command_cache: Default::default(),
         automatic_fpath: Arc::new(automatic_fpath),
+        unhidden_specials: Default::default(),
         named_dirs: Default::default(),
         hlgroups: Default::default(),
         prompt_context: vec![],

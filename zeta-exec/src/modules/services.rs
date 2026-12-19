@@ -533,7 +533,9 @@ impl Shell<'_> {
         if hidden_special || p.is_some_and(|p| p.readonly) {
             kind.push_str("-readonly");
         }
-        if hidden_special || p.is_some_and(|p| p.hide_special) {
+        if hidden_special && !self.unhidden_specials.contains(name)
+            || p.is_some_and(|p| p.hide_special)
+        {
             kind.push_str("-hide");
         }
         if hidden_special || p.is_some_and(|p| p.hide_value) {

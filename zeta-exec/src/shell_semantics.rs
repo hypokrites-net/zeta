@@ -429,3 +429,29 @@ fn startup_installs_the_mode_and_traces_from_the_first_command() {
     file.read_to_string(&mut trace).unwrap();
     assert!(trace.contains("+./trace:2> print hello"), "{trace}");
 }
+
+#[test]
+fn unhidden_module_special_stays_readonly_when_made_local() {
+    let (status, stdout, stderr) = eval(
+        "zmodload zsh/datetime; typeset +h EPOCHSECONDS; print ${(t)EPOCHSECONDS}\nf() {\n  local EPOCHSECONDS=x\n  print after\n}\nf",
+    );
+    assert_eq!(
+        (status.last, stdout.as_str()),
+        (1, "integer-readonly-hideval-special\n")
+    );
+    assert!(
+        stderr.ends_with("f:1: read-only variable: EPOCHSECONDS\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn rehidden_or_reloaded_module_special_can_be_made_local() {
+    expect(
+        "zmodload zsh/datetime; f() { local EPOCHSECONDS=x; print $EPOCHSECONDS; }
+        typeset +h EPOCHSECONDS; typeset -h EPOCHSECONDS; print ${(t)EPOCHSECONDS}; f
+        typeset +h EPOCHSECONDS; zmodload -u zsh/datetime; zmodload zsh/datetime; f",
+        0,
+        "integer-readonly-hide-hideval-special\nx\nx\n",
+    );
+}

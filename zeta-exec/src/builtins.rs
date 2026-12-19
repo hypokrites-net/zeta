@@ -1797,6 +1797,26 @@ impl Shell<'_> {
             if !params::identifier(name) {
                 return Err(Fault::error(format!("not an identifier: {name}")));
             }
+            // A module's clock special lives outside `variables`; its hide flag
+            // is all `typeset [+-]h` may change.
+            let module_special = !self.variables.contains_key(name)
+                && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
+                && self.modules.available('p', name);
+            if module_special
+                && value.is_none()
+                && kind == "typeset"
+                && matches!(
+                    (flags.replace('g', "").as_str(), remove.as_str()),
+                    ("h", "") | ("", "h")
+                )
+            {
+                if remove == "h" {
+                    self.unhidden_specials.insert(name.to_owned());
+                } else {
+                    self.unhidden_specials.remove(name);
+                }
+                continue;
+            }
             let mut p = self.current(name);
             if flags.contains('p') {
                 if !self.variables.contains_key(name) && self.get(name).is_none() {
@@ -1871,6 +1891,15 @@ impl Shell<'_> {
                     && !remove.contains('g')
                     && self.options.contains_id(opt!("globalexport"));
             if !self.scopes.is_empty() && !global {
+                // An unhidden special stays special, and readonly, when made local.
+                if module_special
+                    && value.is_some()
+                    && self.unhidden_specials.contains(name)
+                    && !flags.contains('h')
+                {
+                    self.abort_expansion();
+                    return Err(Fault::error(format!("read-only variable: {name}")));
+                }
                 if target != name && !self.scopes.last().unwrap().contains_key(name) {
                     return Err(Fault {
                         builtin: DECLARATIONS
