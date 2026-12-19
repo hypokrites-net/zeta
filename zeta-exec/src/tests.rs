@@ -2331,6 +2331,89 @@ fn global_alias_reparses_pipeline_but_preserves_quoted_operands() {
 }
 
 #[test]
+fn alias_after_substitution_assignment_is_read_with_function() {
+    expect(
+        r#"alias a='print yes'
+eval 'f() { x=$(print hi) a arg; x=`print hi` a arg; x=${zz:-hi} a arg; x=$((1+2)) a arg; $(print print) a; }; unalias a; f'"#,
+        0,
+        "yes arg\nyes arg\nyes arg\nyes arg\na\n",
+    );
+}
+
+#[test]
+fn aliases_in_substitutions_use_execution_time_definitions() {
+    for source in [
+        "alias echo='print new'; print $(echo old) `echo old`",
+        "f() { alias echo='print new'; print $(echo old) `echo old`; }; f",
+    ] {
+        expect(source, 0, "new old new old\n");
+    }
+    expect(
+        "alias echo='print new'\neval 'f() { print $(echo old) `echo old`; }; unalias echo; f'",
+        0,
+        "old old\n",
+    );
+}
+
+#[test]
+fn nested_alias_delimiters_close_in_caller() {
+    for (source, expected) in [
+        (
+            "alias a='print $('\neval 'print \"$(a print left))$(a print right))\"'",
+            "leftright\n",
+        ),
+        ("alias a='print `'\neval 'a print yes`'", "yes\n"),
+        ("alias a='print ${zz:-'\neval 'a yes}'", " yes\n"),
+        ("alias a='(( x ='\neval 'a 4 )); print $x'", "4\n"),
+        (
+            "alias a='print $('\neval 'print $(a print inner) more)'",
+            "inner more\n",
+        ),
+        (
+            "alias a='print $('\neval 'print \"$(a print inner))\"'",
+            "inner\n",
+        ),
+        (
+            "alias a='print `'\neval 'print $(a print inner`)'",
+            "inner\n",
+        ),
+        ("alias a='(( x ='\neval 'print $(a 4 )); print $x)'", "4\n"),
+    ] {
+        expect(source, 0, expected);
+    }
+}
+
+#[test]
+fn alias_closing_delimiters() {
+    expect(
+        "alias -g E='hi) tail'\neval 'print $(print ok E; print end'",
+        0,
+        "ok Ehi tail\nend\n",
+    );
+    expect(
+        r#"alias a='print ok)'; aprint() { print got "$@"; }
+eval 'print $(print prev; a; print end'"#,
+        0,
+        "prev got ok\nend\n",
+    );
+    expect(
+        "alias -g E='hi)'\neval 'print $(print ok E; print end'",
+        0,
+        "ok Ehi\nend\n",
+    );
+    for source in [
+        "alias a='print ok`'\neval 'print `a'",
+        "alias -g E='}'\neval 'print ${zz:-hi E'",
+        "alias -g E=')'\neval 'print $(print hi E; print end'",
+        "alias -g E='))'\neval '(( x=4 E; print $x'",
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}: {err}");
+        assert!(!err.is_empty());
+    }
+}
+
+#[test]
 fn alias_token_boundary_substitution_closed_by_caller() {
     let (status, out, err) = eval("alias foo='echo $('\neval 'foo echo this just works, OK\\?)'");
     assert_eq!(
