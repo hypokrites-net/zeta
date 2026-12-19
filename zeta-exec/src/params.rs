@@ -612,6 +612,11 @@ impl<'a> SearchFlags<'a> {
     }
 }
 
+/// A subscript led by a search flag such as (i) or (r).
+pub(super) fn search_subscript(sub: &str) -> bool {
+    SearchFlags::prefix(sub).is_ok_and(|(f, _)| !f.mode.is_empty())
+}
+
 pub(super) fn subscript_flag(flag: &str) -> bool {
     SearchFlags::parse(flag).is_some()
 }
@@ -1944,7 +1949,7 @@ impl Shell<'_> {
         self.resolve_indices(sub, len, None, None)
     }
 
-    fn resolve_indices(
+    pub(super) fn resolve_indices(
         &mut self,
         sub: &str,
         len: usize,

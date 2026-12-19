@@ -3492,8 +3492,14 @@ impl Shell<'_> {
                     if i > 0 {
                         self.cond_note(&[b" ||"]);
                     }
-                    if self.condition(v, fds)? {
-                        return Ok(true);
+                    match self.condition(v, fds) {
+                        Ok(true) => return Ok(true),
+                        Ok(false) => {}
+                        // A status-3 left side warns and falls through to the right.
+                        Err(fault) if fault.code == 3 && i + 1 < list.len() => {
+                            self.report_at(fault, fds, self.line);
+                        }
+                        Err(fault) => return Err(fault),
                     }
                 }
                 Ok(false)
@@ -3512,16 +3518,29 @@ impl Shell<'_> {
                     && self.modules.resolve('c', name)
                 {
                     if name == "len" {
-                        let [word, rest @ ..] = arguments.as_slice() else {
+                        if let Some(first) = arguments.first() {
+                            self.cond_line(first);
+                        }
+                        let mut values = Vec::new();
+                        for w in arguments {
+                            values.push(self.scalar(w, fds)?);
+                        }
+                        if self.cond_trace.is_some() {
+                            let mut text = vec![b' '];
+                            text.extend_from_slice(operator.as_bytes());
+                            for value in &values {
+                                text.push(b' ');
+                                text.extend(params::declaration_word(value));
+                            }
+                            self.cond_note(&[&text]);
+                        }
+                        let [word, rest @ ..] = values.as_slice() else {
                             return Err(Fault::error("argument required"));
                         };
-                        let len = self.scalar(word, fds)?.len() as i64;
+                        let len = word.len() as i64;
                         return match rest {
                             [] => Ok(len == 0),
-                            [n] => {
-                                let value = self.scalar(n, fds)?;
-                                Ok(len == self.math(&String::from_utf8_lossy(&value))?.integer())
-                            }
+                            [n] => Ok(len == self.math(&String::from_utf8_lossy(n))?.integer()),
                             _ => Err(Fault::error("too many arguments")),
                         };
                     }
@@ -3543,7 +3562,13 @@ impl Shell<'_> {
                     }
                     self.cond_note(&[&text]);
                 }
-                self.test(&args, None, fds)
+                let result = self.test(&args, None, fds);
+                if matches!(&result, Err(f) if f.code == 3)
+                    && let Some(line) = arguments.first().and_then(|w| self.source_line(w))
+                {
+                    self.line = line;
+                }
+                result
             }
             Condition::Binary {
                 left,
@@ -3557,8 +3582,9 @@ impl Shell<'_> {
                 }
                 let left = self.scalar(left, fds)?;
                 if *operator == "-ex" && self.modules.resolve('C', "ex") {
-                    return Ok(b"example".strip_prefix(left.as_slice())
-                        == Some(self.scalar(right, fds)?.as_slice()));
+                    let value = self.scalar(right, fds)?;
+                    self.cond_binary_note(&left, operator, &params::declaration_word(&value));
+                    return Ok(b"example".strip_prefix(left.as_slice()) == Some(value.as_slice()));
                 }
                 if *operator == "-pcre-match"
                     || (*operator == "=~" && self.options.contains_id(opt!("rematchpcre")))
@@ -3605,6 +3631,17 @@ impl Shell<'_> {
                     let hit = self.match_pattern(&pattern, &left, fds)?;
                     Ok(hit != (*operator == "!="))
                 } else {
+                    if operator.starts_with('-')
+                        && !matches!(
+                            *operator,
+                            "-nt" | "-ot" | "-ef" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+                        )
+                    {
+                        return Err(Fault {
+                            code: 2,
+                            ..Fault::error(format!("unknown condition: {operator}"))
+                        });
+                    }
                     let value = self.scalar(right, fds)?;
                     self.cond_binary_note(&left, operator, &params::declaration_word(&value));
                     self.test(&[left, operator.as_bytes().into(), value], None, fds)
@@ -3770,6 +3807,10 @@ impl Shell<'_> {
         if builtin.is_none() || args.len() <= 2 {
             return self.test_atom(args, builtin, fds);
         }
+        // bin_test: four arguments led by "!" negate the three-argument test.
+        if args.len() == 4 && args[0] == b"!" {
+            return Ok(!self.test(&args[1..], builtin, fds)?);
+        }
         let invalid = |message| Fault {
             code: 2,
             builtin,
@@ -3807,7 +3848,11 @@ impl Shell<'_> {
                     );
                 let width = if binary {
                     3
-                } else if first == b"!" && args.len() > 1 {
+                } else if first == b"!"
+                    && args.len() > 1
+                    // par_cond_2: "! -a ..." and "! -o ..." take "!" as a string.
+                    && !(args.len() > 2 && matches!(args[1].as_slice(), b"-a" | b"-o"))
+                {
                     invert = !invert;
                     args = &args[1..];
                     continue;
@@ -3880,16 +3925,36 @@ impl Shell<'_> {
                 .is_some_and(std::io::IsTerminal::is_terminal)),
             [op, v] if op == b"-v" => {
                 let name = text(v);
-                let Some((base, sub)) = name.strip_suffix(']').and_then(|n| n.split_once('['))
-                else {
+                let Some((base, rest)) = name.split_once('[') else {
                     return Ok(self.get(&name).is_some());
                 };
+                // issetvar(): text after the one subscript means unset.
+                let mut depth = 1;
+                let Some(close) = rest.bytes().position(|c| {
+                    depth += i32::from(c == b'[') - i32::from(c == b']');
+                    depth == 0
+                }) else {
+                    return Ok(false);
+                };
+                if close + 1 != rest.len() {
+                    return Ok(false);
+                }
+                let sub = &rest[..close];
                 let Some(data) = self.get(base) else {
                     return Ok(false);
                 };
                 match (data, sub) {
                     (_, "*") => Ok(true),
-                    (Data::Association(map), key) => Ok(map.contains_key(key.as_bytes())),
+                    (data @ Data::Association(_), key) => {
+                        Ok(self.subscript(data, key, fds)?.is_some())
+                    }
+                    (data @ Data::Array(_), index) if params::search_subscript(index) => {
+                        // A search yields an element number; it must name one.
+                        let len = data.length() as i64;
+                        let (_, end) =
+                            self.resolve_indices(index, data.length(), None, Some((&data, fds)))?;
+                        Ok((0..len).contains(&end))
+                    }
                     (Data::Array(values), index) if index != "@" => {
                         let len = values.len() as i64;
                         let (start, end) = self.indices(index, values.len())?;
@@ -3939,10 +4004,25 @@ impl Shell<'_> {
                     b"-o" => {
                         let key = text(v).to_ascii_lowercase().replace('_', "");
                         let (name, invert) = option_key(&key);
+                        if !OPTION_NAMES.contains(&name) {
+                            // cond.c: status 3 unless POSIX_BUILTINS.
+                            if self.options.contains_id(opt!("posixbuiltins")) {
+                                return Ok(false);
+                            }
+                            return Err(Fault {
+                                code: 3,
+                                ..Fault::error(format!("no such option: {}", text(v)))
+                            });
+                        }
                         self.options.contains(name) != invert
                     }
 
-                    _ => return Err(Fault::error(format!("unknown condition: {}", text(op)))),
+                    _ => {
+                        return Err(Fault {
+                            code: 2,
+                            ..Fault::error(format!("unknown condition: {}", text(op)))
+                        });
+                    }
                 })
             }
             [a, op, b] if matches!(op.as_slice(), b"-nt" | b"-ot") => {

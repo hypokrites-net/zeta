@@ -9601,3 +9601,75 @@ fn functions_parameter_assignment_defines_functions() {
         "g\n0\n",
     );
 }
+
+#[test]
+fn condition_option_test_on_an_unknown_name_returns_three_and_warns() {
+    // Expected from zsh 5.9 (C02cond "-o invalidoption").
+    let (_, out, err) = eval(concat!(
+        "(setopt posixbuiltins; [[ -o invalidoption ]]; echo set: $?)\n",
+        "(unsetopt posixbuiltins; [[ -o invalidoption ]]; echo unset: $?)\n",
+        "[[ -o invalidoption || -n nonempty ]]; echo \"in disjunction, true: $?\"\n",
+        "[[ -o invalidoption || -z nonempty ]]; echo \"in disjunction, false: $?\"\n",
+        "[[ ! -o invalidoption ]]; echo \"negated: $?\"\n",
+        "[[ -o invalidoption && -n nonempty ]] || echo \"in conjunction: $?\"",
+    ));
+    assert_eq!(
+        out,
+        "set: 1\nunset: 3\nin disjunction, true: 0\nin disjunction, false: 1\nnegated: 3\nin conjunction: 3\n"
+    );
+    let lines: Vec<_> = err.lines().collect();
+    assert_eq!(lines.len(), 5, "{err}");
+    for (line, n) in lines.iter().zip(2..) {
+        assert!(
+            line.ends_with(&format!(":{n}: no such option: invalidoption")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn unknown_prefix_and_infix_conditions_return_two() {
+    // Expected from zsh 5.9 (C02cond "Error message for unknown ... condition").
+    let (_, out, err) = eval("[[ -fail badly ]]; echo $?\n[[ really -fail badly ]]; echo $?");
+    assert_eq!(out, "2\n2\n");
+    assert_eq!(err.matches("unknown condition: -fail").count(), 2, "{err}");
+}
+
+#[test]
+fn set_condition_checks_array_and_association_subscripts() {
+    // Expected from zsh 5.9 (C02cond "-v cond with array/association").
+    let (_, out, err) = eval(concat!(
+        "arr=( 1 2 3 4 ) empty=()\n",
+        "for s in arr 'arr[1,4]' 'arr[1]' 'arr[4]' 'arr[-4]' 'arr[(i)3]' 'arr[(i)x]' 'arr[0]' 'arr[5]' 'arr[-5]' 'arr[2][1]' 'arr[3]extra' empty 'empty[1]'; do\n",
+        "  [[ -v $s ]]; print -n $?\ndone\necho\n",
+        "typeset -A assoc=( key val num 4 )\n",
+        "for s in assoc 'assoc[key]' 'assoc[(i)*]' 'assoc[(I)*]' 'assoc[x]' 'assoc[key][1]'; do\n",
+        "  [[ -v $s ]]; print -n $?\ndone\necho",
+    ));
+    assert_eq!(err, "");
+    assert_eq!(out, "00000011111101\n000011\n");
+}
+
+#[test]
+fn test_builtin_reads_bang_before_and_or_as_a_string() {
+    // Expected from zsh 5.9 (C02cond "test compatibility weirdness").
+    let (_, out, _) = eval(concat!(
+        "for w in '! -a !' '! -o !' '! -a' '! -o' '! -a ! -a !' '! = !' '! !' '= -a o' '! = -a o'; do\n",
+        "  eval test $w; print -n $?\ndone",
+    ));
+    assert_eq!(out, "001100101");
+}
+
+#[test]
+fn module_conditions_appear_in_the_condition_trace() {
+    // Expected from zsh 5.9 (C02cond "module condition name untokenised in xtrace output").
+    let (_, _, err) = eval(concat!(
+        "zmodload zsh/example\n",
+        "function -T { [[ -len foo 3 ]] }\n",
+        "function -T { [[ ex -ex ample ]] }",
+    ));
+    assert_eq!(
+        err,
+        "+(anon):0> [[ -len foo 3 ]]\n+(anon):0> [[ ex -ex ample ]]\n"
+    );
+}

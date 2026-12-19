@@ -2101,7 +2101,14 @@ impl<'a> Shell<'a> {
                 if let Some(text) = text {
                     self.trace_line(&[b"[[".as_slice(), &text, b" ]]"].concat(), fds)?;
                 }
-                Ok(i32::from(!result?))
+                match result {
+                    // cond.c warns where the condition ran and returns status 3.
+                    Err(fault) if fault.code == 3 => {
+                        self.report_at(fault, fds, self.line);
+                        Ok(3)
+                    }
+                    result => Ok(i32::from(!result?)),
+                }
             }
             Form::Always { body, cleanup } => {
                 let code = self.list_in_place(body, fds);
