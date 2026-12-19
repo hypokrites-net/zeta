@@ -874,6 +874,12 @@ impl Shell<'_> {
                         && !self.no_alias
                         && self.options.contains("aliases")
                         && self.aliases.contains_key(w.as_bytes())
+                        // eval and -c read one complete string. An alias set
+                        // during execution only applies to newly read input.
+                        && !matches!(
+                            self.eval_context.last().map(String::as_str),
+                            Some("eval" | "cmdarg")
+                        )
                         && !self.active_aliases.contains(w.as_bytes())
                     {
                         alias = Some(w.as_bytes().to_vec());
