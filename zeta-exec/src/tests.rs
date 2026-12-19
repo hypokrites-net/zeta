@@ -2234,6 +2234,53 @@ fn pattern_subscripts_search_for_each_endpoint_and_occurrence() {
 }
 
 #[test]
+fn missing_search_endpoints_span_the_array() {
+    expect(
+        r#"a=(a b c)
+        print -r -- "[$a[(R)x,(r)y]]" "[$a[(R)x,(r)a]]" "[$a[(R)c,(r)y]]"
+        a[(R)x,(r)y]=(new pair)
+        print -r -- $a
+        a=()
+        print -r -- "[$a[(R)x,(r)y]]"
+        a[(R)x,(r)y]=(a b c)
+        print -r -- $a"#,
+        0,
+        "[a b c] [a] [c]\nnew pair\n[]\na b c\n",
+    );
+}
+
+#[test]
+fn missing_search_endpoints_with_ksh_zero_subscript() {
+    expect(
+        r#"a=(a b c)
+        setopt kshzerosubscript
+        print -r -- "[$a[(R)x,(r)y]]" "[$a[1,(R)y]]" "[$a[(R)x,(R)y]]" "[$a[(R)a,(R)y]]"
+        a[1,(R)y]=new
+        print -r -- $a"#,
+        0,
+        "[a b c] [] [a] []\nnew a b c\n",
+    );
+}
+
+#[test]
+fn missing_search_endpoints_with_ksh_arrays() {
+    expect(
+        r#"setopt ksharrays
+        a=(a b c)
+        print -r -- "[${a[(R)x,(r)y]}]" "[${a[0,(R)y]}]" "[${a[(R)x,(R)y]}]" "[${a[(R)b,(r)y]}]" "[${a[(R)x,(r)b]}]"
+        print -r -- ${a[(i)b]} ${a[(I)x]} ${a[(i)y]} ${a[(I)b]}
+        a[(R)x,(r)b]=(front)
+        print -r -- ${a[@]}
+        a[(R)c,(r)y]=(back)
+        print -r -- ${a[@]}
+        a[(r)x,(r)y]=(new)
+        print -r -- ${a[@]}"#,
+        0,
+        "[a b c] [] [] [b c] [a b]\n1 0 3 1\nfront c\nfront back\nfront back new\n",
+    );
+}
+
+#[test]
 fn approximate_patterns_count_edits_and_ksh_groups_are_scoped() {
     expect(
         "setopt extendedglob kshglob; [[ abcd == (#a2)abXX && dcba != (#a2)abcd && dcba == (#a3)abcd ]] || exit 3; [[ ababa == *(ab)?(a) && xy != +(x) && p == !(x) ]]",
