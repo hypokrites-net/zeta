@@ -9673,3 +9673,68 @@ fn module_conditions_appear_in_the_condition_trace() {
         "+(anon):0> [[ -len foo 3 ]]\n+(anon):0> [[ ex -ex ample ]]\n"
     );
 }
+
+// T978: expected listings are zsh 5.9's own `which` output (text.c layout).
+#[test]
+fn function_listing_deparses_if_and_assignments() {
+    expect(
+        "crashme() {\n    if [[ $1 =~ ^http:* ]]\n    then\n      url=${1#*=}\n    fi\n  }\nwhich crashme",
+        0,
+        "crashme () {\n\tif [[ $1 =~ ^http:* ]]\n\tthen\n\t\turl=${1#*=} \n\tfi\n}\n",
+    );
+    expect(
+        "g() { if a; b; then c; elif d; then e; f; else g; fi; if a; then; fi }; which g",
+        0,
+        "g () {\n\tif a\n\t\tb\n\tthen\n\t\tc\n\telif d\n\tthen\n\t\te\n\t\tf\n\telse\n\t\tg\n\tfi\n\tif a\n\tthen\n\t\t\n\tfi\n}\n",
+    );
+}
+
+#[test]
+fn function_listing_deparses_loops() {
+    expect(
+        "g() { while a; b; do c; done; until x; do y; done; for x; do :; done; for a b in 1 2; do :; done; for x (a b) :; for (( i=0 ; i<3 ; i++ )) { :; }; repeat 3 echo; select v in a; do a; b; done }; which g",
+        0,
+        "g () {\n\twhile a\n\t\tb\n\tdo\n\t\tc\n\tdone\n\tuntil x\n\tdo\n\t\ty\n\tdone\n\tfor x\n\tdo\n\t\t:\n\tdone\n\tfor a b in 1 2\n\tdo\n\t\t:\n\tdone\n\tfor x in a b\n\tdo\n\t\t:\n\tdone\n\tfor ((i=0 ; i<3 ; i++ )) do\n\t\t:\n\tdone\n\trepeat 3\n\tdo\n\t\techo\n\tdone\n\tselect v in a\n\tdo\n\ta\n\t\tb\n\tdone\n}\n",
+    );
+}
+
+#[test]
+fn function_listing_deparses_case() {
+    expect(
+        "g() { case $x in a|b) ;; (*) x; y;; c) z;| (d) case y in (b) c;; esac;& esac }; which g",
+        0,
+        "g () {\n\tcase $x in\n\t\t(a | b)  ;;\n\t\t(*) x\n\t\t\ty ;;\n\t\t(c) z ;|\n\t\t(d) case y in\n\t\t\t\t(b) c ;;\n\t\t\tesac ;&\n\tesac\n}\n",
+    );
+}
+
+#[test]
+fn function_listing_deparses_conditions_and_arithmetic() {
+    expect(
+        "g() { [[ ! -f x && ( a == b || c != d ) ]]; [[ a && b || c ]]; [[ a || ( b && c ) ]]; [[ ! ( a && b ) ]]; [[ ( a ) ]]; ((  y = 2  )) }; which g",
+        0,
+        "g () {\n\t[[ ! -f x && ( a == b || c != d ) ]]\n\t[[ ( -n a && -n b ) || -n c ]]\n\t[[ -n a || ( -n b && -n c ) ]]\n\t[[ ! ( -n a && -n b ) ]]\n\t[[ -n a ]]\n\t((  y = 2  ))\n}\n",
+    );
+}
+
+#[test]
+fn function_listing_deparses_redirections_and_here_documents() {
+    expect(
+        "g() { >f echo hi; a >| b >> c < d <> e 2>&- >&2 &> g &>> h <<< \"str\" 3<&0 2>&1; a 1>x; a 0<y; a >>& b; a >& b; { a; } 2>/dev/null; if a; then b; fi > out }; which g",
+        0,
+        "g () {\n\techo hi > f\n\ta >| b >> c < d <> e 2>&- >&2 &> g &>> h <<< \"str\" 3<&0 2>&1\n\ta > x\n\ta < y\n\ta &>> b\n\ta >&b\n\t{\n\t\ta\n\t} 2> /dev/null\n\tif a\n\tthen\n\t\tb\n\tfi > out\n}\n",
+    );
+    expect(
+        "g() { cat <<-X; cat <<A <<\"B\"\n\ttab\n\tX\na\nA\nb\nB\nif cat <<Y; then\ny\nY\nfi\n}; which g",
+        0,
+        "g () {\n\tcat <<X\ntab\nX\n\tcat <<A <<\"B\"\na\nA\nb\nB\n\tif cat <<Y\ny\nY\n\tthen\n\t\t\n\tfi\n}\n",
+    );
+}
+
+#[test]
+fn function_listing_deparses_simple_commands_and_pipelines() {
+    expect(
+        "g() { local a=1 b; typeset c; x=1 y=(1\n2); x=1 cmd; a=1 local b=2; nocorrect ls; a |& b; a & b &! ; time { a; b }; ! { a }; (a; b) }; which g",
+        0,
+        "g () {\n\tlocal a=1 b \n\ttypeset c\n\tx=1 y=(1 2) \n\tx=1 cmd\n\ta=1 local b=2 \n\tls\n\ta 2>&1 | b\n\ta &\n\tb &|\n\ttime {\n\t\t\ta\n\t\t\tb\n\t\t}\n\t! {\n\t\ta\n\t}\n\t(\n\t\ta\n\t\tb\n\t)\n}\n",
+    );
+}

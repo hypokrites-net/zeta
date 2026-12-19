@@ -390,7 +390,446 @@ impl Function {
     }
 }
 
-// zsh Src/text.c indents syntax, leaving whitespace inside words untouched.
+// Function text follows zsh Src/text.c (getpermtext): the parsed tree is
+// printed in zsh's layout, words keep their source spelling.
+struct Text<'s, 'd> {
+    out: &'s mut String,
+    unit: &'s str,
+    indent: usize,
+    documents: &'s mut [Option<&'d zeta_lex::heredoc::HereDoc>],
+    pending: Vec<String>,
+}
+
+impl Text<'_, '_> {
+    // taddnl: pending here-documents go out before the line break.
+    fn newline(&mut self) {
+        self.flush();
+        self.out.push('\n');
+        for _ in 0..self.indent {
+            self.out.push_str(self.unit);
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            self.out.push('\n');
+            self.out.push_str(&self.pending.join("\n"));
+            self.pending.clear();
+        }
+    }
+
+    fn push(&mut self, s: &str) {
+        self.out.push_str(s);
+    }
+
+    fn list(&mut self, list: &[ListItem<'_>]) {
+        for (i, item) in list.iter().enumerate() {
+            if i > 0 {
+                self.newline();
+            }
+            self.item(item);
+        }
+    }
+
+    fn item(&mut self, item: &ListItem<'_>) {
+        self.pipeline(&item.first);
+        for (logic, pipe) in &item.rest {
+            self.push(if *logic == Logic::And { " && " } else { " || " });
+            self.pipeline(pipe);
+        }
+        match item.end {
+            Terminator::Async => self.push(" &"),
+            Terminator::Disown => self.push(" &|"),
+            Terminator::Sync => {}
+        }
+    }
+
+    fn pipeline(&mut self, pipe: &Pipeline<'_>) {
+        if let Some(prefix) = &pipe.prefix {
+            self.push(match prefix {
+                Prefix::Not => "!",
+                Prefix::Coproc => "coproc",
+            });
+            if !pipe.commands.is_empty() {
+                self.push(" ");
+            }
+        }
+        for (i, cmd) in pipe.commands.iter().enumerate() {
+            if i > 0 {
+                self.push(" | ");
+            }
+            // `a |& b` is `a 2>&1 | b` in the tree.
+            let merge = pipe.pipes.get(i) == Some(&Pipe::StdoutStderr);
+            self.command(cmd, merge);
+        }
+    }
+
+    fn block(&mut self, open: &str, body: &[ListItem<'_>], close: &str) {
+        self.push(open);
+        self.indent += 1;
+        self.newline();
+        self.list(body);
+        self.indent -= 1;
+        self.newline();
+        self.push(close);
+    }
+
+    fn do_done(&mut self, body: &[ListItem<'_>]) {
+        self.newline();
+        self.block("do", body, "done");
+    }
+
+    fn command(&mut self, cmd: &Command<'_>, merge: bool) {
+        if self.indent >= 32 {
+            // Deep nesting keeps the source text rather than the stack.
+            self.push(cmd.source);
+            return;
+        }
+        match &cmd.form {
+            Form::Simple(parts) => self.simple(parts),
+            Form::Group(body) => self.block("{", body, "}"),
+            Form::Subshell(body) => self.block("(", body, ")"),
+            Form::Always { body, cleanup } => {
+                self.block("{", body, "} always {");
+                self.indent += 1;
+                self.newline();
+                self.list(cleanup);
+                self.indent -= 1;
+                self.newline();
+                self.push("}");
+            }
+            Form::If {
+                branches,
+                otherwise,
+            } => {
+                for (i, (condition, body)) in branches.iter().enumerate() {
+                    if i > 0 {
+                        self.newline();
+                    }
+                    self.push(if i == 0 { "if " } else { "elif " });
+                    self.indent += 1;
+                    self.list(condition);
+                    self.indent -= 1;
+                    self.newline();
+                    self.push("then");
+                    self.indent += 1;
+                    self.newline();
+                    self.list(body);
+                    self.indent -= 1;
+                }
+                if let Some(otherwise) = otherwise {
+                    self.newline();
+                    self.push("else");
+                    self.indent += 1;
+                    self.newline();
+                    self.list(otherwise);
+                    self.indent -= 1;
+                }
+                self.newline();
+                self.push("fi");
+            }
+            Form::While {
+                until,
+                condition,
+                body,
+            } => {
+                self.push(if *until { "until " } else { "while " });
+                self.indent += 1;
+                self.list(condition);
+                self.indent -= 1;
+                self.do_done(body);
+            }
+            Form::Repeat { count, body } => {
+                self.push("repeat ");
+                self.push(count);
+                self.do_done(body);
+            }
+            Form::For { header, body } => {
+                self.push("for ");
+                match header {
+                    Iteration::Words { names, words } => {
+                        self.push(&names.join(" "));
+                        if let Some(words) = words {
+                            self.push(" in ");
+                            self.push(&words.join(" "));
+                        }
+                        self.do_done(body);
+                    }
+                    Iteration::Arithmetic([init, test, step]) => {
+                        self.push("((");
+                        self.push(init.trim_start());
+                        self.push("; ");
+                        self.push(test.trim_start());
+                        self.push("; ");
+                        self.push(step.trim_start());
+                        self.block(")) do", body, "done");
+                    }
+                }
+            }
+            Form::Select { name, words, body } => {
+                self.push("select ");
+                self.push(name);
+                if let Some(words) = words {
+                    self.push(" in ");
+                    self.push(&words.join(" "));
+                }
+                // zsh indents the body only after its first line.
+                self.newline();
+                self.push("do");
+                self.newline();
+                self.indent += 1;
+                self.list(body);
+                self.indent -= 1;
+                self.newline();
+                self.push("done");
+            }
+            Form::Case { subject, arms } => {
+                self.push("case ");
+                self.push(subject);
+                self.push(" in");
+                if arms.is_empty() {
+                    self.newline();
+                } else {
+                    self.indent += 1;
+                    for arm in arms {
+                        self.newline();
+                        self.push("(");
+                        self.push(&arm.patterns.join(" | "));
+                        self.push(") ");
+                        self.indent += 1;
+                        self.list(&arm.body);
+                        self.indent -= 1;
+                        self.push(match arm.action {
+                            CaseAction::Stop => " ;;",
+                            CaseAction::FallThrough => " ;&",
+                            CaseAction::Retest => " ;|",
+                        });
+                    }
+                    self.indent -= 1;
+                    self.newline();
+                }
+                self.push("esac");
+            }
+            Form::Test(condition) => {
+                self.push("[[ ");
+                self.condition(condition);
+                self.push(" ]]");
+            }
+            Form::Arithmetic(expr) => {
+                self.push("((");
+                self.push(expr);
+                self.push("))");
+            }
+            Form::Time(pipe) => {
+                self.push("time");
+                if let Some(pipe) = pipe {
+                    self.push(" ");
+                    self.indent += 1;
+                    self.pipeline(pipe);
+                    self.indent -= 1;
+                }
+            }
+            Form::Function {
+                names,
+                body,
+                traced: false,
+                arguments,
+                ..
+            } => {
+                if names.len() > 1 {
+                    self.push("function ");
+                }
+                self.push(&names.join(" "));
+                let open = match names.len() {
+                    0 => "() {",
+                    1 => " () {",
+                    _ => " {",
+                };
+                self.block(open, body, "}");
+                for arg in arguments {
+                    self.push(" ");
+                    self.push(arg);
+                }
+            }
+            Form::Function { .. } => self.push(cmd.source),
+        }
+        if !cmd.redirections.is_empty() || merge {
+            for redir in &cmd.redirections {
+                self.push(" ");
+                self.redirect(redir);
+            }
+            if merge {
+                self.push(" 2>&1");
+            }
+        }
+    }
+
+    // Assignments end in a blank (taddassign); so does a typeset with any.
+    fn simple(&mut self, parts: &[Part<'_>]) {
+        let mut declaration = false;
+        let mut assigned = false;
+        let mut first = true;
+        let mut trailing = false;
+        for part in parts {
+            let word = match part {
+                Part::Precommand(w)
+                    if *w == "nocorrect" || w.replace("\\\n", "") == "nocorrect" =>
+                {
+                    continue;
+                }
+                Part::Word(w) | Part::Precommand(w) => {
+                    if !declaration && !assigned {
+                        declaration = matches!(
+                            *w,
+                            "typeset"
+                                | "local"
+                                | "integer"
+                                | "float"
+                                | "export"
+                                | "readonly"
+                                | "declare"
+                                | "private"
+                        );
+                    }
+                    trailing = false;
+                    w.to_string()
+                }
+                Part::Assignment {
+                    name,
+                    append,
+                    value,
+                } => {
+                    if declaration {
+                        assigned = true;
+                    }
+                    trailing = true;
+                    let mut text = format!("{name}{}=", if *append { "+" } else { "" });
+                    match value {
+                        Value::Scalar(v) => text.push_str(v),
+                        Value::Array(words) => {
+                            text.push('(');
+                            text.push_str(&words.join(" "));
+                            text.push(')');
+                        }
+                    }
+                    text
+                }
+            };
+            if !first {
+                self.push(" ");
+            }
+            first = false;
+            self.push(&word);
+        }
+        if trailing || assigned {
+            self.push(" ");
+        }
+    }
+
+    fn redirect(&mut self, redir: &Redirect<'_>) {
+        let (op, input) = match redir.operator {
+            ">!" | ">|" => (">|", false),
+            ">>!" | ">>|" => (">>|", false),
+            "&>" => ("&>", false),
+            "&>!" | "&>|" | ">&!" | ">&|" => ("&>|", false),
+            "&>>" | ">>&" => ("&>>", false),
+            "&>>!" | "&>>|" | ">>&!" | ">>&|" => ("&>>|", false),
+            "<<" | "<<-" => ("<<", true),
+            op @ ("<" | "<>" | "<<<" | "<&") => (op, true),
+            op => (op, false),
+        };
+        if let Some(fd) = redir.fd
+            && (fd.starts_with('{') || fd != if input { "0" } else { "1" })
+        {
+            self.push(fd);
+        }
+        self.push(op);
+        if !matches!(op, "<&" | ">&") {
+            self.push(" ");
+        }
+        if op == "<<" {
+            // `<<X` keeps the delimiter word as written.
+            self.out.pop();
+            self.push(redir.target);
+            if let Some(doc) = redir.document.and_then(|i| self.documents[i].take()) {
+                let mut text = doc.text.clone();
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&doc.delimiter);
+                self.pending.push(text);
+            }
+            return;
+        }
+        self.push(redir.target);
+    }
+
+    // text.c parenthesizes an && under || (and the reverse) and whatever
+    // follows `!` when it is itself a !, && or ||.
+    fn condition(&mut self, condition: &Condition<'_>) {
+        match condition {
+            Condition::Word(w) => {
+                self.push("-n ");
+                self.push(w);
+            }
+            Condition::Prefix {
+                operator,
+                arguments,
+            } => {
+                self.push(operator);
+                for arg in arguments {
+                    self.push(" ");
+                    self.push(arg);
+                }
+            }
+            Condition::Binary {
+                left,
+                operator,
+                right,
+            } => {
+                self.push(left);
+                self.push(" ");
+                self.push(operator);
+                self.push(" ");
+                self.push(right);
+            }
+            Condition::Not(inner) => {
+                self.push("! ");
+                if matches!(
+                    **inner,
+                    Condition::Not(_) | Condition::And(_) | Condition::Or(_)
+                ) {
+                    self.push("( ");
+                    self.condition(inner);
+                    self.push(" )");
+                } else {
+                    self.condition(inner);
+                }
+            }
+            Condition::And(items) | Condition::Or(items) => {
+                let and = matches!(condition, Condition::And(_));
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        self.push(if and { " && " } else { " || " });
+                    }
+                    let other = if and {
+                        matches!(item, Condition::Or(_))
+                    } else {
+                        matches!(item, Condition::And(_))
+                    };
+                    if other {
+                        self.push("( ");
+                        self.condition(item);
+                        self.push(" )");
+                    } else {
+                        self.condition(item);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn list_text(
     list: &[ListItem<'_>],
     indent: &str,
@@ -398,33 +837,16 @@ fn list_text(
     documents: &mut [Option<&zeta_lex::heredoc::HereDoc>],
     out: &mut String,
 ) {
-    for item in list {
-        out.push('\n');
-        out.push_str(&indent.repeat(depth));
-        pipeline_text(&item.first, indent, depth, documents, out);
-        for (logic, pipe) in &item.rest {
-            out.push_str(if *logic == Logic::And { " && " } else { " || " });
-            pipeline_text(pipe, indent, depth, documents, out);
-        }
-        match item.end {
-            Terminator::Async => out.push_str(" &"),
-            Terminator::Disown => out.push_str(" &|"),
-            Terminator::Sync => {}
-        }
-        for &i in &item.pending_documents {
-            // An outer list can still have the same document pending when
-            // nested commands end on the same physical line.
-            let Some(doc) = documents[i].take() else {
-                continue;
-            };
-            out.push('\n');
-            out.push_str(&doc.text);
-            if !doc.text.is_empty() && !doc.text.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&doc.delimiter);
-        }
-    }
+    let mut text = Text {
+        out,
+        unit: indent,
+        indent: depth,
+        documents,
+        pending: vec![],
+    };
+    text.newline();
+    text.list(list);
+    text.flush();
 }
 
 pub(super) fn debug_command(
@@ -435,103 +857,7 @@ pub(super) fn debug_command(
     let mut docs = script.documents.iter().map(Some).collect::<Vec<_>>();
     let mut source = String::new();
     list_text(std::slice::from_ref(item), "\t", 0, &mut docs, &mut source);
-    if item.rest.is_empty()
-        && matches!(item.first.commands.as_slice(), [cmd]
-        if matches!(&cmd.form, Form::Simple(parts) if !parts.is_empty() && parts.iter().all(|p| matches!(p, Part::Assignment { .. }))))
-    {
-        source.push(' ');
-    }
     word::bytes(source.strip_prefix('\n').unwrap_or(&source), encoding)
-}
-
-fn pipeline_text(
-    pipe: &Pipeline<'_>,
-    indent: &str,
-    depth: usize,
-    documents: &mut [Option<&zeta_lex::heredoc::HereDoc>],
-    out: &mut String,
-) {
-    if let Some(prefix) = &pipe.prefix {
-        out.push_str(match prefix {
-            Prefix::Not => "!",
-            Prefix::Coproc => "coproc",
-        });
-        if !pipe.commands.is_empty() {
-            out.push(' ');
-        }
-    }
-    for (i, cmd) in pipe.commands.iter().enumerate() {
-        if i > 0 {
-            out.push_str(if pipe.pipes[i - 1] == Pipe::Stdout {
-                " | "
-            } else {
-                " |& "
-            });
-        }
-        if !cmd.redirections.is_empty() || depth >= 32 {
-            let mut start = 0;
-            for redir in &cmd.redirections {
-                let token = redir.fd.unwrap_or(redir.operator);
-                let offset = token.as_ptr() as usize - cmd.source.as_ptr() as usize;
-                out.push_str(&cmd.source[start..offset]);
-                if offset > 0 && !cmd.source.as_bytes()[offset - 1].is_ascii_whitespace() {
-                    out.push(' ');
-                }
-                start = offset;
-            }
-            out.push_str(&cmd.source[start..]);
-            continue;
-        }
-        let (body, close) = match &cmd.form {
-            Form::Group(body) => {
-                out.push('{');
-                (body, '}')
-            }
-            Form::Always { body, cleanup } => {
-                out.push('{');
-                list_text(body, indent, depth + 1, documents, out);
-                out.push('\n');
-                out.push_str(&indent.repeat(depth));
-                out.push_str("} always {");
-                (cleanup, '}')
-            }
-            Form::Subshell(body) => {
-                out.push('(');
-                (body, ')')
-            }
-            Form::Function {
-                names,
-                body,
-                traced: false,
-                ..
-            } => {
-                if names.len() > 1 {
-                    out.push_str("function ");
-                }
-                out.push_str(&names.join(" "));
-                out.push_str(match names.len() {
-                    0 => "() {",
-                    1 => " () {",
-                    _ => " {",
-                });
-                (body, '}')
-            }
-            _ => {
-                out.push_str(cmd.source);
-                continue;
-            }
-        };
-        list_text(body, indent, depth + 1, documents, out);
-        out.push('\n');
-        out.push_str(&indent.repeat(depth));
-        out.push(close);
-        if let Form::Function { arguments, .. } = &cmd.form {
-            for arg in arguments {
-                out.push(' ');
-                out.push_str(arg);
-            }
-        }
-    }
 }
 
 pub(super) fn function_indent(width: &[u8]) -> Result<String> {
