@@ -1687,7 +1687,7 @@ impl Shell<'_> {
                         "attempt to add to slice of a numeric variable",
                     ));
                 }
-                self.resolve_indices(sub, value.len(), Some(name))?;
+                self.resolve_indices(sub, value.len(), Some(name), None)?;
                 None
             }
             (Data::Array(_), Some("@" | "*")) => {
@@ -1752,11 +1752,11 @@ impl Shell<'_> {
                     } else {
                         vec![]
                     };
-                    let range = self.search_indices(current, index, fds)?;
                     let (mut start, end) = self.resolve_indices(
-                        range.as_deref().unwrap_or(index),
+                        index,
                         values.len(),
                         Some(name),
+                        Some((current, fds)),
                     )?;
                     if start < 0 && end < 0 && index.trim_start().starts_with('-') {
                         values.splice(0..0, data.fields());
@@ -1912,7 +1912,7 @@ impl Shell<'_> {
     }
 
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
-        self.resolve_indices(sub, len, None)
+        self.resolve_indices(sub, len, None, None)
     }
 
     fn resolve_indices(
@@ -1920,6 +1920,7 @@ impl Shell<'_> {
         sub: &str,
         len: usize,
         assignment: Option<&str>,
+        search: Option<(&Data, &Descriptors)>,
     ) -> Result<(i64, i64)> {
         let (first, last) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
         if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
@@ -1927,35 +1928,54 @@ impl Shell<'_> {
         }
         let ksh = self.options.contains_id(opt!("ksharrays"));
         let zero = self.options.contains_id(opt!("kshzerosubscript"));
-        let index = |n: i64| {
-            if n < 0 {
-                (len as i64).saturating_add(n)
-            } else if ksh {
-                n
-            } else if zero && n == 0 {
-                0
-            } else {
-                n - 1
+        // Keep searches one-based until both endpoints are known. Zero is
+        // before the first element, even when KSH_ARRAYS numbers it zero.
+        let mut position = |expr: &str, endpoint| -> Result<i64> {
+            if let Some((data, fds)) = search
+                && expr.starts_with('(')
+                && SearchFlags::prefix(expr).is_ok_and(|(f, _)| !f.mode.is_empty())
+            {
+                let value = self
+                    .subscript_part(data.clone(), expr, fds, endpoint, true)?
+                    .unwrap_or_default()
+                    .scalar();
+                return String::from_utf8_lossy(&value)
+                    .parse()
+                    .map_err(|_| Fault::error("invalid subscript"));
             }
+            let n = if let Some((_, fds)) = search
+                && assignment.is_none()
+            {
+                let text = self.scalar(expr, fds)?;
+                self.math(&String::from_utf8_lossy(&text))?.integer()
+            } else {
+                self.math(expr)?.integer()
+            };
+            Ok(if ksh && n >= 0 {
+                n.saturating_add(1)
+            } else {
+                n
+            })
         };
-        let start = self.math(first)?.integer();
+        let start = position(first, false)?;
         let end = if let Some(s) = last {
-            self.math(s)?.integer()
+            position(s, true)?
         } else {
             start
         };
-        // Reject zero before append normalizes the end position. Negative
-        // subscripts may resolve to the same offset but allow insertion.
-        if let Some(name) = assignment
-            && start == 0
-            && end == 0
-            && !ksh
-            && !zero
-        {
-            return Err(Fault::error(format!(
-                "{name}: assignment to invalid subscript range"
-            )));
+        // KSH_ZERO_SUBSCRIPT aliases [0,0] to [1,1], but [1,0] stays
+        // empty. A reverse miss at the end must not consume element one.
+        if start == 0 && end == 0 {
+            if zero {
+                return Ok((0, 0));
+            }
+            if let Some(name) = assignment {
+                return Err(Fault::error(format!(
+                    "{name}: assignment to invalid subscript range"
+                )));
+            }
         }
+        let index = |n: i64| if n < 0 { len as i64 + n } else { n - 1 };
         Ok((index(start), index(end)))
     }
     pub(super) fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
@@ -1986,40 +2006,6 @@ impl Shell<'_> {
         self.scalar(&spelling, fds)
     }
 
-    // Reads and writes use the same forward/reverse searches, including
-    // the positions just outside the array when a pattern is absent.
-    fn search_indices(
-        &mut self,
-        data: &Data,
-        sub: &str,
-        fds: &Descriptors,
-    ) -> Result<Option<String>> {
-        let (left, right) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
-        let mut search = |expr: &str, endpoint| -> Result<Option<String>> {
-            if !expr.starts_with('(')
-                || !SearchFlags::prefix(expr).is_ok_and(|(f, _)| !f.mode.is_empty())
-            {
-                return Ok(None);
-            }
-            let value = self
-                .subscript_part(data.clone(), expr, fds, endpoint, true)?
-                .unwrap_or_default()
-                .scalar();
-            Ok(Some(String::from_utf8_lossy(&value).into_owned()))
-        };
-        let start = search(left, false)?;
-        let Some(right) = right else { return Ok(start) };
-        let end = search(right, true)?;
-        if start.is_none() && end.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(format!(
-            "{},{}",
-            start.as_deref().unwrap_or(left),
-            end.as_deref().unwrap_or(right)
-        )))
-    }
-
     // Plain numeric indices need only the requested span. As in characters(),
     // invalid UTF-8 makes each byte a separate element for subscripting.
     pub(super) fn numeric_subscript(
@@ -2032,8 +2018,18 @@ impl Shell<'_> {
         let len = data.length();
         let (first, last) = self.indices(&String::from_utf8_lossy(&key), len)?;
         let single = subscript_range(sub).is_none();
+        Ok(Self::subscript_slice(data, len, first, last, single))
+    }
+
+    fn subscript_slice(
+        data: &Data,
+        len: usize,
+        first: i64,
+        last: i64,
+        single: bool,
+    ) -> Option<Data> {
         if single && !(0..len as i64).contains(&first) {
-            return Ok(None);
+            return None;
         }
         let start = first.clamp(0, len as i64) as usize;
         let end = if single {
@@ -2041,7 +2037,7 @@ impl Shell<'_> {
         } else {
             last.saturating_add(1).clamp(start as i64, len as i64) as usize
         };
-        Ok(Some(match data {
+        Some(match data {
             Data::Array(values) if single => Data::Scalar(values[start].clone()),
             Data::Array(values) => Data::Array(values[start..end].to_vec()),
             Data::Scalar(bytes) => {
@@ -2055,7 +2051,7 @@ impl Shell<'_> {
                 Data::Scalar(span.to_vec())
             }
             Data::Association(_) => unreachable!(),
-        }))
+        })
     }
 
     pub fn subscript(&mut self, data: Data, sub: &str, fds: &Descriptors) -> Result<Option<Data>> {
@@ -2134,9 +2130,11 @@ impl Shell<'_> {
         if !index_only
             && !matches!(data, Data::Association(_))
             && range.is_some()
-            && let Some(range) = self.search_indices(&data, whole, fds)?
+            && (!flag.is_empty() || !end_flags.mode.is_empty())
         {
-            return self.subscript(data, &range, fds);
+            let len = data.length();
+            let (first, last) = self.resolve_indices(whole, len, None, Some((&data, fds)))?;
+            return Ok(Self::subscript_slice(&data, len, first, last, false));
         }
         let key = if flags.exact && !flag.is_empty() {
             let mut key = Vec::new();
@@ -2283,7 +2281,8 @@ impl Shell<'_> {
                     .nth(skip as usize)
             };
             let found = found.or_else(|| {
-                (flag == "R"
+                (!index_only
+                    && flag == "R"
                     && self.options.contains_id(opt!("kshzerosubscript"))
                     && !fields.is_empty())
                 .then_some(0)
@@ -2299,6 +2298,11 @@ impl Shell<'_> {
                     })
                 } else {
                     found.map_or(if reverse { 0 } else { fields.len() + 1 }, |i| i + 1)
+                };
+                let index = if !index_only && self.options.contains_id(opt!("ksharrays")) {
+                    index.saturating_sub(1)
+                } else {
+                    index
                 };
                 Some(Data::Scalar(index.to_string().into_bytes()))
             } else {
