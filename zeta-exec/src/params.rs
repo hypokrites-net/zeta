@@ -314,6 +314,8 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
+pub(super) const DEFAULT_FLOAT_PRECISION: usize = 10;
+
 #[derive(PartialEq, Default, Clone, Copy)]
 pub(crate) enum Numeric {
     #[default]
@@ -2409,6 +2411,8 @@ impl Parameter {
                     flags.push_str(&base.to_string());
                 }
             }
+            Numeric::Fixed(DEFAULT_FLOAT_PRECISION) => flags.push('F'),
+            Numeric::Scientific(DEFAULT_FLOAT_PRECISION) => flags.push('E'),
             Numeric::Fixed(p) => flags.push_str(&format!("F{p}")),
             Numeric::Scientific(p) => flags.push_str(&format!("E{p}")),
             _ => {}
