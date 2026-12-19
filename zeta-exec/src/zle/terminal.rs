@@ -242,13 +242,11 @@ impl Integration {
         if !self.prompt {
             return Ok(());
         }
-        if secondary {
-            return term.write(b"\x1b]133;P;k=s\x1b\\");
-        }
         let id = encode(&std::process::id().to_be_bytes());
+        let kind = if secondary { 's' } else { 'i' };
         term.write(
             format!(
-                "\x1b]133;A;cl=m;aid=z{}\x1b\\\x1b[0m\x1b]133;P;k=i\x1b\\",
+                "\x1b]133;A;cl=m;aid=z{}\x1b\\\x1b[0m\x1b]133;P;k={kind}\x1b\\",
                 &id[..6]
             )
             .as_bytes(),

@@ -190,12 +190,36 @@ fn terminal_integration_marks_commands_and_prompts() {
     t.keys(b"\r:|\r:\rcd ..\r");
     s.edit(&mut t).unwrap();
     let out = String::from_utf8_lossy(&t.output);
-    assert_eq!(out.matches("\x1b]133;C\x1b\\").count(), 2, "{out:?}");
-    assert_eq!(out.matches("\x1b]133;D\x1b\\").count(), 2);
-    assert!(out.contains("\x1b]133;P;k=s\x1b\\"));
+    // Each prompt starts with the same application ID and a style reset,
+    // including the continuation between the two halves of the pipeline.
+    let markers: Vec<_> = out
+        .split("\x1b]133;")
+        .skip(1)
+        .map(|part| {
+            let (marker, tail) = part.split_once("\x1b\\").unwrap();
+            if let Some(id) = marker.strip_prefix("A;cl=m;aid=z") {
+                assert_eq!(id.len(), 6);
+                assert!(tail.starts_with("\x1b[0m"));
+            }
+            marker
+        })
+        .collect();
+    let start = markers[0];
+    assert!(start.starts_with("A;cl=m;aid=z"));
+    let primary = [start, "P;k=i", "P;k=r", "B"];
+    assert_eq!(
+        markers,
+        [
+            &primary[..],
+            &primary,
+            &[start, "P;k=s", "B", "C", "D"],
+            &primary,
+            &["C", "D"],
+            &primary,
+        ]
+        .concat()
+    );
     assert!(out.contains("\x1b]133;P;k=r\x1b\\r\x1b8"));
-    assert_eq!(out.matches("\x1b]133;A;cl=m;aid=z").count(), 4);
-    assert_eq!(out.matches("\x1b]133;P;k=i\x1b\\").count(), 4);
     assert!(out.contains("\x1b]133;B\x1b\\\x1b[>4;1m"));
     assert!(out.contains("\x1b[>4mend"));
     assert!(out.contains("\x1b]7;file://"));
