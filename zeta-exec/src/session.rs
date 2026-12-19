@@ -3,6 +3,7 @@
 mod tests;
 use super::*;
 use history::{Action, Expansion, History, Settings};
+use std::path::Path;
 
 pub enum InputResult {
     Complete,
@@ -21,6 +22,91 @@ static EMPTY: Script<'static> = Script {
 };
 
 impl Shell<'_> {
+    fn source_rc(&mut self, fds: &mut Descriptors, path: PathBuf) -> io::Result<()> {
+        let source = match std::fs::File::open(&path)
+            .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
+        {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let revision = self.fd_revision;
+        let outer = std::mem::take(&mut self.eval_context);
+        let result = self.evaluate_file(
+            source,
+            &path.to_string_lossy(),
+            &word::directory_bytes(&path),
+            fds,
+        );
+        self.eval_context = outer;
+        if let Err(f) = result {
+            self.report(f, fds, None);
+        }
+        self.update_descriptors(revision, fds);
+        if !matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+            self.jump = None;
+        }
+
+        Ok(())
+    }
+
+    fn rc_file(
+        &mut self,
+        fds: &mut Descriptors,
+        etc: &Path,
+        file: &str,
+        global: bool,
+    ) -> io::Result<()> {
+        if self.options.contains("norcs")
+            || matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit))
+        {
+            return Ok(());
+        }
+        if global {
+            if self.options.contains("globalrcs") {
+                self.source_rc(fds, etc.join(file))?;
+            }
+        } else if let Some(dir) = self.get("ZDOTDIR").or_else(|| self.get("HOME")) {
+            let bytes = dir.scalar();
+            // An empty setting must never select the current directory.
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let dir = word::native(&bytes).map_err(|e| io::Error::other(e.message))?;
+            self.source_rc(fds, self.cwd.join(dir).join(format!(".{file}")))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn startup_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
+        // The system zshenv is unconditional, even under -f or -d.
+        self.source_rc(fds, etc.join("zshenv"))?;
+        self.rc_file(fds, etc, "zshenv", false)?;
+        for (option, file) in [
+            ("login", "zprofile"),
+            ("interactive", "zshrc"),
+            ("login", "zlogin"),
+        ] {
+            if self.options.contains(option) {
+                self.rc_file(fds, etc, file, true)?;
+                self.rc_file(fds, etc, file, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn exit_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
+        self.dispatch_trap("EXIT", fds);
+        if self.options.contains("interactive") && self.options.contains("login") {
+            let status = self.last;
+            self.jump = None;
+            self.rc_file(fds, etc, "zlogout", false)?;
+            self.rc_file(fds, etc, "zlogout", true)?;
+            self.last = status;
+        }
+        Ok(())
+    }
+
     /// Use the first successful array reply. Skip active hooks because
     /// their own prompt expansions (including PS4) can re-enter here.
     pub(super) fn directory_hook(
@@ -157,16 +243,16 @@ impl Interactive {
         Self::start_script_with(rcs, Default::default())
     }
     pub fn start_script_with(rcs: bool, startup: StartupOptions) -> io::Result<Self> {
+        Self::start_script_with_options(startup.session(false, rcs, true))
+    }
+    pub fn start_script_with_options(startup: SessionOptions) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
         s.shell.options.remove("interactive");
         s.shell.options.remove("hashdirs");
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
-        if !rcs {
-            s.shell.options.insert("norcs");
-        }
-        s.shell.startup(&mut s.fds)?;
+        s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
         Ok(s)
     }
     pub fn read_script_input(&mut self) -> io::Result<()> {
@@ -261,15 +347,15 @@ impl Interactive {
         Self::start_with(ignore_space, rcs, Default::default())
     }
     pub fn start_with(ignore_space: bool, rcs: bool, startup: StartupOptions) -> io::Result<Self> {
+        Self::start_with_options(ignore_space, startup.session(false, rcs, true))
+    }
+    pub fn start_with_options(ignore_space: bool, startup: SessionOptions) -> io::Result<Self> {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
-        if !rcs {
-            s.shell.options.insert("norcs");
-        }
         let mode = s
             .shell
             .get("VISUAL")
@@ -292,7 +378,7 @@ impl Interactive {
             s.shell.modules.resolve('b', "zle");
         }
         s.shell.initialize_signals()?;
-        s.shell.startup(&mut s.fds)?;
+        s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
         s.shell
             .history_settings()
             .map_err(|e| io::Error::other(e.message))?;
@@ -525,7 +611,7 @@ impl Interactive {
         Ok(InputResult::Complete)
     }
     pub fn close(mut self) -> io::Result<i32> {
-        self.shell.dispatch_trap("EXIT", &self.fds);
+        self.shell.exit_files(&mut self.fds, Path::new("/etc"))?;
         self.shell.hangup_jobs(&self.fds);
         while !self.shell.history_stack.is_empty() {
             self.shell
@@ -536,5 +622,128 @@ impl Interactive {
         self.fds.clear();
         self.shell.close_redirections()?;
         Ok(self.shell.last)
+    }
+}
+
+pub struct SessionOptions {
+    startup: StartupOptions,
+    login: bool,
+    rcs: bool,
+    global_rcs: bool,
+}
+
+impl StartupOptions {
+    pub fn session(self, login: bool, rcs: bool, global_rcs: bool) -> SessionOptions {
+        SessionOptions {
+            startup: self,
+            login,
+            rcs,
+            global_rcs,
+        }
+    }
+}
+
+impl SessionOptions {
+    pub(super) fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
+        self.startup.apply(shell, fds)?;
+        if self.login {
+            shell.options.insert("login");
+        }
+        if !self.rcs {
+            shell.options.insert("norcs");
+        }
+        if !self.global_rcs {
+            shell.options.remove("globalrcs");
+        }
+        Ok(())
+    }
+
+    /// Run a command or script in the standalone CLI process.
+    pub fn execute(
+        self,
+        script: &Script<'_>,
+        source: &impl ParseSource,
+        name: &str,
+        args: &[std::ffi::OsString],
+        interactive: bool,
+        input: CliInput,
+    ) -> io::Result<i32> {
+        let mut fds = platform::inherited()?;
+        let (src, encoding) = source.source();
+        let process_name = (input == CliInput::CommandWithProcessName)
+            .then(|| env::args_os().next())
+            .flatten();
+        let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
+        let mut state = new_runtime(
+            argzero.as_deref().unwrap_or(name),
+            env::current_dir()?,
+            args,
+        );
+        let mut shell = Shell {
+            script,
+            source: src,
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding,
+            name,
+            state: ShellState::Borrowed(&mut state),
+            widget_refresh: None,
+        };
+        self.apply(&mut shell, &fds)?;
+        if interactive {
+            shell.options.insert("interactive");
+            shell.options.insert("hashdirs");
+        }
+        shell.worker = Some(env::current_exe()?);
+        shell.host = Some(Default::default());
+        shell.owns_process = true;
+        if interactive {
+            shell.initialize_signals()?;
+        }
+        let input_parameter = match input {
+            CliInput::Command | CliInput::CommandWithProcessName => {
+                Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding)))
+            }
+            CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
+            CliInput::Stdin => None,
+        };
+        if let Some((key, value)) = input_parameter {
+            let mut p = shell.current(key);
+            p.data = Data::Scalar(value);
+            shell
+                .store_param(key, p, &fds)
+                .map_err(|e| io::Error::other(e.message))?;
+        }
+        shell.startup_files(&mut fds, Path::new("/etc"))?;
+        if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
+            shell.eval_context = vec!["cmdarg".into()];
+        }
+
+        // Noninteractive shells never source logout files.
+        if !interactive {
+            return Ok(run(script, source, name, &mut shell.state, fds).last);
+        }
+        if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+            let revision = shell.fd_revision;
+            let result = if shell.has_aliases() {
+                shell.evaluate(&word::bytes(src, encoding), name, &fds)
+            } else {
+                shell.evaluate_script(script, source, name, &fds, Some(1), shell.parser_options())
+            };
+            shell.last = match result {
+                Ok(status) => status,
+                Err(err) => shell.report_at(err, &fds, 1),
+            };
+            shell.update_descriptors(revision, &mut fds);
+        }
+        shell.exit_files(&mut fds, Path::new("/etc"))?;
+        shell.hangup_jobs(&fds);
+        drop(fds);
+        Ok(if shell.close_redirections().is_err() {
+            1
+        } else {
+            shell.last
+        })
     }
 }

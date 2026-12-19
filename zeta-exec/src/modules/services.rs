@@ -171,6 +171,194 @@ pub(crate) fn format_time(
     Ok(s)
 }
 
+fn option_value<'a>(tail: &'a [u8], args: &mut &'a [Vec<u8>]) -> Result<&'a [u8]> {
+    if !tail.is_empty() {
+        return Ok(tail);
+    }
+    args.split_off_first()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Fault::error("missing option argument"))
+}
+
+fn write_bytes(fds: &Descriptors, fd: i32, bytes: &[u8]) -> (usize, Option<io::Error>) {
+    let mut written = 0;
+    while written < bytes.len() {
+        match platform::file(fds, fd).and_then(|mut file| file.write(&bytes[written..])) {
+            Ok(0) => return (written, Some(io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return (written, Some(e)),
+        }
+    }
+    (written, None)
+}
+
+fn system_open(
+    mut opts: platform::FileOpen,
+    path: &std::path::Path,
+    env: &platform::Environment,
+    nofollow: bool,
+) -> io::Result<std::fs::File> {
+    // Exclusive creation cannot follow a final symlink. Keep the platform's
+    // mask and ACL handling for new files, then open existing files separately.
+    if opts.create || opts.exclusive {
+        let create = platform::FileOpen {
+            exclusive: true,
+            write: true,
+            read: opts.read,
+            append: opts.append,
+            mode: opts.mode,
+            ..Default::default()
+        };
+        #[cfg(windows)]
+        let mut masked;
+        #[cfg(windows)]
+        let env = if opts.mode.is_some() && env.creation_mask.is_none() {
+            masked = env.clone();
+            masked.creation_mask = Some(0);
+            &masked
+        } else {
+            env
+        };
+        match create.open(path, env) {
+            Ok(file) if opts.write => return Ok(file),
+            Ok(_) => {}
+            Err(e) if !opts.exclusive && e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        opts.create = false;
+        opts.exclusive = false;
+    }
+    if !(nofollow || opts.truncate && opts.append) {
+        return opts.open(path, env);
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(opts.read).write(opts.write).append(opts.append);
+    #[cfg(unix)]
+    if nofollow {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    if nofollow {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = open.open(path)?;
+    #[cfg(windows)]
+    if nofollow {
+        use std::os::windows::fs::MetadataExt;
+        if file.metadata()?.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+    }
+    if opts.truncate {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+// Parse numeric calendar fields with the same fixed-zone convention as format_time.
+// Missing fields default to midnight on January 1, 1900.
+fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<i64> {
+    fn digits(input: &mut &[u8], width: usize, min: i64, max: i64) -> Option<i64> {
+        let len = input
+            .iter()
+            .take(width)
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        let v = std::str::from_utf8(input.split_off(..len)?)
+            .ok()?
+            .parse()
+            .ok()?;
+        (min..=max).contains(&v).then_some(v)
+    }
+    fn civil_seconds(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i64 {
+        let prior = year - 1;
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = prior * 365 + prior.div_euclid(4) - prior.div_euclid(100)
+            + prior.div_euclid(400)
+            + [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][month as usize - 1]
+            + i64::from(leap && month > 2)
+            + day
+            - 1
+            - 719162;
+        days * 86400 + hour * 3600 + min * 60 + sec
+    }
+    let (mut y, mut m, mut d, mut h, mut min, mut sec) = (1900, 1, 1, 0, 0, 0);
+    let mut chars = format.iter().copied();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            value = value.trim_ascii_start();
+            continue;
+        }
+        if c != b'%' {
+            value = value.strip_prefix(&[c])?;
+            continue;
+        }
+        match chars.next()? {
+            b'%' => value = value.strip_prefix(b"%")?,
+            b'Y' => y = digits(&mut value, 4, 0, 9999)?,
+            b'y' => {
+                let v = digits(&mut value, 2, 0, 99)?;
+                y = v + if v < 69 { 2000 } else { 1900 };
+            }
+            b'm' => m = digits(&mut value, 2, 1, 12)?,
+            b'd' | b'e' => {
+                value = value.trim_ascii_start();
+                d = digits(&mut value, 2, 1, 31)?;
+            }
+            b'H' => h = digits(&mut value, 2, 0, 23)?,
+            b'M' => min = digits(&mut value, 2, 0, 59)?,
+            b'S' => sec = digits(&mut value, 2, 0, 60)?,
+            b'F' => {
+                y = digits(&mut value, 4, 0, 9999)?;
+                value = value.strip_prefix(b"-")?;
+                m = digits(&mut value, 2, 1, 12)?;
+                value = value.strip_prefix(b"-")?;
+                d = digits(&mut value, 2, 1, 31)?;
+            }
+            field @ (b'T' | b'R') => {
+                h = digits(&mut value, 2, 0, 23)?;
+                value = value.strip_prefix(b":")?;
+                min = digits(&mut value, 2, 0, 59)?;
+                if field == b'T' {
+                    value = value.strip_prefix(b":")?;
+                    sec = digits(&mut value, 2, 0, 60)?;
+                }
+            }
+            b's' if format == b"%s" => return digits(&mut value, 19, 0, i64::MAX),
+            _ => return None,
+        }
+    }
+    let civil = civil_seconds(y, m, d, h, min, sec);
+    if let Some(offset) = zone {
+        return Some(civil - offset);
+    }
+    // Resolve the local offset at the requested date, including seasonal changes.
+    let mut stamp = civil;
+    for _ in 0..3 {
+        let t = platform::calendar_time(stamp.max(0) as u64, false)?;
+        let local = civil_seconds(
+            i64::from(t.tm_year) + 1900,
+            i64::from(t.tm_mon) + 1,
+            i64::from(t.tm_mday),
+            i64::from(t.tm_hour),
+            i64::from(t.tm_min),
+            i64::from(t.tm_sec),
+        );
+        let next = civil - (local - stamp.max(0));
+        if next == stamp {
+            break;
+        }
+        stamp = next;
+    }
+    Some(stamp)
+}
+
 fn now() -> std::time::Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -967,6 +1155,7 @@ impl Shell<'_> {
     }
     fn sysopen(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut opts = platform::FileOpen::default();
+        let mut nofollow = false;
         let mut write = false;
         let mut read = false;
         let mut dest = None;
@@ -978,7 +1167,7 @@ impl Shell<'_> {
             if flag == b"--" {
                 break;
             }
-            for &f in &flag[1..] {
+            for (index, &f) in flag.iter().enumerate().skip(1) {
                 match f {
                     b'r' => read = true,
                     b'w' => write = true,
@@ -987,10 +1176,7 @@ impl Shell<'_> {
                         write = true;
                     }
                     b'u' | b'o' | b'm' => {
-                        let (v, tail) = args
-                            .split_first()
-                            .ok_or_else(|| Fault::error("missing option argument"))?;
-                        args = tail;
+                        let v = option_value(&flag[index + 1..], &mut args)?;
                         let s = std::str::from_utf8(v)
                             .map_err(|_| Fault::error("invalid option argument"))?;
                         if f == b'u' {
@@ -999,15 +1185,12 @@ impl Shell<'_> {
                             let mode = u32::from_str_radix(s, 8)
                                 .map_err(|_| Fault::error("invalid mode"))?;
                             opts.mode = Some(mode);
-                            #[cfg(windows)]
-                            {
-                                if mode != 0o666 {
-                                    return Err(Fault::unsupported("POSIX creation permissions"));
-                                }
-                            }
                         } else {
                             for key in s.split(',') {
                                 match key {
+                                    // Rust opens non-inheritable host handles by default.
+                                    "cloexec" => {}
+                                    "nofollow" => nofollow = true,
                                     "creat" | "create" => {
                                         opts.create = true;
                                     }
@@ -1018,13 +1201,12 @@ impl Shell<'_> {
                                         opts.exclusive = true;
                                     }
                                     _ => {
-                                        return Err(Fault::unsupported(format!(
-                                            "sysopen option {key}"
-                                        )));
+                                        return Err(Fault::error(format!("sysopen option {key}")));
                                     }
                                 }
                             }
                         }
+                        break;
                     }
                     _ => return Err(Fault::error("bad sysopen option")),
                 }
@@ -1050,7 +1232,7 @@ impl Shell<'_> {
         let path = self.cwd.join(word::native(path)?);
         opts.read = read || !write;
         opts.write = write;
-        let file = opts.open(&path, &self.environment).map_err(|e| {
+        let file = system_open(opts, &path, &self.environment, nofollow).map_err(|e| {
             let errno = match e.kind() {
                 io::ErrorKind::NotFound => libc::ENOENT,
                 io::ErrorKind::PermissionDenied => libc::EACCES,
@@ -1058,10 +1240,7 @@ impl Shell<'_> {
                 _ => e.raw_os_error().unwrap_or(libc::EIO),
             };
             self.modules.last_errno = errno;
-            Fault {
-                code: 2,
-                ..Fault::path(&path.to_string_lossy(), e)
-            }
+            Fault::path(&path.to_string_lossy(), e)
         })?;
         if variable {
             self.assign(target, scalar(fd), false, fds)?;
@@ -1076,103 +1255,170 @@ impl Shell<'_> {
         let mut count = None;
         let mut whence = b"start".as_slice();
         let mut timeout = None;
-        while let [flag, val, rest @ ..] = args {
-            match flag.as_slice() {
-                b"-i" | b"-u" => input = self.math(&String::from_utf8_lossy(val))?.integer() as i32,
-                b"-o" => output = Some(self.math(&String::from_utf8_lossy(val))?.integer() as i32),
-                b"-s" => {
-                    size = std::str::from_utf8(val)
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or_else(|| Fault::error("invalid size"))?
+        while let Some([b'-', flag, tail @ ..]) = args.first().map(Vec::as_slice) {
+            if name == "sysseek" && flag.is_ascii_digit() {
+                break;
+            }
+            args = &args[1..];
+            if *flag == b'-' && tail.is_empty() {
+                break;
+            }
+            let val = option_value(tail, &mut args)?;
+            let text = std::str::from_utf8(val).map_err(|_| Fault::error("invalid argument"))?;
+            match (name, *flag) {
+                ("sysread", b'i') | ("sysseek", b'u') => {
+                    input = text
+                        .parse()
+                        .map_err(|_| Fault::error("invalid descriptor"))?
                 }
-                b"-c" => {
-                    count = Some(
-                        std::str::from_utf8(val)
-                            .map_err(|_| Fault::error("invalid parameter name"))?,
+                ("sysread" | "syswrite", b'o') => {
+                    output = Some(
+                        text.parse()
+                            .map_err(|_| Fault::error("invalid descriptor"))?,
                     )
                 }
-                b"-t" if name == "sysread" => {
-                    let seconds = self.math(&String::from_utf8_lossy(val))?.float();
-                    timeout = Some(
-                        std::time::Duration::try_from_secs_f64(seconds)
-                            .map_err(|_| Fault::error("invalid timeout"))?,
-                    );
+                ("sysread", b's') => {
+                    size = text.parse().map_err(|_| Fault::error("invalid size"))?
                 }
-                b"-w" => whence = val,
-                _ => break,
+                ("sysread" | "syswrite", b'c') if params::identifier(text) => count = Some(text),
+                ("sysread", b't') => {
+                    timeout = Some(
+                        std::time::Duration::try_from_secs_f64(self.math(text)?.float())
+                            .map_err(|_| Fault::error("invalid timeout"))?,
+                    )
+                }
+                ("sysseek", b'w') => whence = val,
+                _ => return Err(Fault::error("invalid option")),
             }
-            args = rest;
         }
+        let mut status = 0;
         let n = match (name, args) {
-            ("syswrite", [v]) => platform::file(fds, output.unwrap())?.write(v)?,
+            ("syswrite", [v]) => {
+                let (written, error) = write_bytes(fds, output.unwrap(), v);
+                if let Some(e) = error {
+                    status = self.io_failure(e);
+                }
+                written as i64
+            }
             ("sysread", [] | [_]) => {
                 if size > 64 * 1024 * 1024 {
                     return Err(Fault::error("read size too large"));
                 }
-                if let Some(t) = timeout
-                    && !if self.modules.sockets.contains_key(&input) {
-                        platform::socket::ready(platform::file(fds, input)?, t)?
-                    } else {
-                        platform::ready(platform::file(fds, input)?, t)?
-                    }
-                {
-                    return Ok(4);
-                }
+                let p = match args.first() {
+                    Some(v) => std::str::from_utf8(v)
+                        .ok()
+                        .filter(|v| params::identifier(v))
+                        .ok_or_else(|| Fault::error("invalid parameter name"))?,
+                    None => "REPLY",
+                };
                 let mut data = vec![0; size];
-                let n = platform::file(fds, input)?.read(&mut data)?;
-                data.truncate(n);
-                if let Some(fd) = output {
-                    platform::file(fds, fd)?.write_all(&data)?;
-                } else {
-                    let p = match args.first() {
-                        Some(v) => std::str::from_utf8(v)
-                            .map_err(|_| Fault::error("invalid parameter name"))?,
-                        None => "REPLY",
-                    };
-                    self.assign(p, Data::Scalar(data), false, fds)?;
+                let read = (|| -> io::Result<Option<usize>> {
+                    let mut file = platform::file(fds, input)?;
+                    if let Some(t) = timeout
+                        && !if self.modules.sockets.contains_key(&input) {
+                            platform::socket::ready(file, t)?
+                        } else {
+                            platform::ready(file, t)?
+                        }
+                    {
+                        return Ok(None);
+                    }
+                    file.read(&mut data).map(Some)
+                })();
+                match read {
+                    Ok(None) => return Ok(4),
+                    Err(e) => {
+                        status = self.io_failure(e);
+                        -1
+                    }
+                    Ok(Some(n)) => {
+                        data.truncate(n);
+                        if n == 0 {
+                            status = 5;
+                        }
+                        if let Some(fd) = output {
+                            let (written, error) = write_bytes(fds, fd, &data);
+                            if let Some(e) = error {
+                                self.io_failure(e);
+                                status = 3;
+                                if !args.is_empty() {
+                                    self.assign(
+                                        p,
+                                        Data::Scalar(data.split_off(written)),
+                                        false,
+                                        fds,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            self.assign(p, Data::Scalar(data), false, fds)?;
+                        }
+                        n as i64
+                    }
                 }
-                n
             }
             ("sysseek", [v]) => {
                 let n = self.math(&String::from_utf8_lossy(v))?.integer();
                 let pos = match whence {
-                    b"start" => {
-                        SeekFrom::Start(n.try_into().map_err(|_| Fault::error("negative offset"))?)
+                    b"start" if n < 0 => {
+                        self.modules.last_errno = libc::EINVAL;
+                        return Ok(2);
                     }
+                    b"start" => SeekFrom::Start(n as u64),
                     b"current" => SeekFrom::Current(n),
                     b"end" => SeekFrom::End(n),
                     _ => return Err(Fault::error("invalid seek origin")),
                 };
-                platform::file(fds, input)?.seek(pos)?;
-                return Ok(0);
+                return Ok(
+                    match platform::file(fds, input).and_then(|mut f| f.seek(pos)) {
+                        Ok(_) => 0,
+                        Err(e) => self.io_failure(e),
+                    },
+                );
             }
             _ => return Err(Fault::error("invalid arguments")),
         };
         if let Some(p) = count {
             self.assign(p, scalar(n), false, fds)?;
         }
-        Ok(if name == "sysread" && n == 0 { 5 } else { 0 })
+        Ok(status)
+    }
+
+    fn io_failure(&mut self, e: io::Error) -> i32 {
+        self.modules.last_errno = match e.kind() {
+            io::ErrorKind::PermissionDenied => libc::EBADF,
+            io::ErrorKind::InvalidInput => libc::EINVAL,
+            io::ErrorKind::BrokenPipe => libc::EPIPE,
+            _ => e.raw_os_error().unwrap_or(libc::EBADF),
+        };
+        2
     }
     fn strftime(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut dest = None;
+        let mut reverse = false;
         let mut newline = true;
-        while let Some((a, tail)) = args.split_first() {
-            match a.as_slice() {
-                b"-n" => {
-                    newline = false;
-                    args = tail;
+        while let Some([b'-', flags @ ..]) = args.first().map(Vec::as_slice) {
+            if flags.is_empty() || !matches!(flags[0], b'n' | b'r' | b's' | b'-') {
+                break;
+            }
+            args = &args[1..];
+            if flags == b"-" {
+                break;
+            }
+            for (i, flag) in flags.iter().enumerate() {
+                match flag {
+                    b'n' => newline = false,
+                    b'r' => reverse = true,
+                    b's' => {
+                        let p = option_value(&flags[i + 1..], &mut args)?;
+                        dest = Some(
+                            std::str::from_utf8(p)
+                                .map_err(|_| Fault::error("invalid parameter"))?,
+                        );
+                        break;
+                    }
+                    _ => return Err(Fault::error("invalid strftime option")),
                 }
-                b"-s" => {
-                    let (p, rest) = tail
-                        .split_first()
-                        .ok_or_else(|| Fault::error("parameter required"))?;
-                    dest = Some(
-                        std::str::from_utf8(p).map_err(|_| Fault::error("invalid parameter"))?,
-                    );
-                    args = rest;
-                }
-                _ => break,
             }
         }
         let [format, stamps @ ..] = args else {
@@ -1181,32 +1427,41 @@ impl Shell<'_> {
         if stamps.len() > 2 {
             return Err(Fault::error("too many arguments"));
         }
-        let parse = |v: &Vec<u8>| {
-            std::str::from_utf8(v)
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| Fault::error("invalid time"))
-        };
-        let time = now();
-        let sec = stamps
-            .first()
-            .map(parse)
-            .transpose()?
-            .unwrap_or(time.as_secs());
-        let ns = stamps
-            .get(1)
-            .map(parse)
-            .transpose()?
-            .unwrap_or(if stamps.is_empty() {
-                u64::from(time.subsec_nanos())
-            } else {
-                0
-            });
-        if ns >= 1_000_000_000 {
-            return Err(Fault::error("invalid nanoseconds"));
-        }
         let zone = self.get("TZ").and_then(|v| fixed_zone(&v.scalar()));
-        let s = format_time(format, sec, ns, zone.as_ref())?;
+        let s = if reverse {
+            let [value] = stamps else {
+                return Err(Fault::error("time string required"));
+            };
+            reverse_time(format, value, zone.as_ref().map(|z| z.0))
+                .ok_or_else(|| Fault::error("format not matched"))?
+                .to_string()
+        } else {
+            let parse = |v: &Vec<u8>| {
+                std::str::from_utf8(v)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| Fault::error("invalid time"))
+            };
+            let time = now();
+            let sec = stamps
+                .first()
+                .map(parse)
+                .transpose()?
+                .unwrap_or(time.as_secs());
+            let ns = stamps
+                .get(1)
+                .map(parse)
+                .transpose()?
+                .unwrap_or(if stamps.is_empty() {
+                    u64::from(time.subsec_nanos())
+                } else {
+                    0
+                });
+            if ns >= 1_000_000_000 {
+                return Err(Fault::error("invalid nanoseconds"));
+            }
+            format_time(format, sec, ns, zone.as_ref())?
+        };
         if let Some(p) = dest {
             self.assign(p, scalar(s), false, fds)?;
         } else {

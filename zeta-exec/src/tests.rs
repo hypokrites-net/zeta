@@ -6,6 +6,100 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn empty_zdotdir_skips_user_startup_files() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".zshenv"), "marker=work").unwrap();
+    let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+    s.shell
+        .evaluate(b"HOME=.; ZDOTDIR=''; marker=initial", "test", &s.fds)
+        .unwrap();
+    s.shell.startup_files(&mut s.fds, dir.path()).unwrap();
+    assert_eq!(s.shell.get("marker").unwrap().scalar(), b"initial");
+}
+
+#[test]
+fn login_startup_order() {
+    let dir = tempdir().unwrap();
+    for file in ["zshenv", "zprofile", "zshrc", "zlogin", "zlogout"] {
+        fs::write(
+            dir.path().join(format!(".{file}")),
+            format!("marker+={file}"),
+        )
+        .unwrap();
+    }
+    let etc = dir.path().join("etc");
+    fs::create_dir(&etc).unwrap();
+    for file in ["zshenv", "zprofile", "zshrc", "zlogin", "zlogout"] {
+        fs::write(etc.join(file), format!("marker+=/{file}/")).unwrap();
+    }
+    let check = |login, interactive: bool, rcs, global, expected: &str| {
+        let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        if !interactive {
+            s.shell.options.remove("interactive");
+        }
+        StartupOptions::default()
+            .session(login, rcs, global)
+            .apply(&mut s.shell, &s.fds)
+            .unwrap();
+        s.shell
+            .evaluate(b"ZDOTDIR=.; marker=", "test", &s.fds)
+            .unwrap();
+        s.shell.startup_files(&mut s.fds, &etc).unwrap();
+        s.shell
+            .evaluate(b"marker+=body; exit 7", "test", &s.fds)
+            .unwrap();
+        s.shell.exit_files(&mut s.fds, &etc).unwrap();
+        assert_eq!(s.shell.last, 7);
+        assert_eq!(
+            String::from_utf8(s.shell.get("marker").unwrap().scalar()).unwrap(),
+            expected
+        );
+    };
+    check(
+        true,
+        true,
+        true,
+        true,
+        "/zshenv/zshenv/zprofile/zprofile/zshrc/zshrc/zlogin/zloginbodyzlogout/zlogout/",
+    );
+    check(
+        true,
+        false,
+        true,
+        true,
+        "/zshenv/zshenv/zprofile/zprofile/zlogin/zloginbody",
+    );
+    check(false, true, true, true, "/zshenv/zshenv/zshrc/zshrcbody");
+    check(true, true, false, true, "/zshenv/body");
+    check(
+        true,
+        true,
+        true,
+        false,
+        "/zshenv/zshenvzprofilezshrczloginbodyzlogout",
+    );
+    fs::write(
+        dir.path().join(".zshenv"),
+        "marker+=zshenv; unsetopt globalrcs",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".zprofile"),
+        "marker+=zprofile; setopt globalrcs; ZDOTDIR=next",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("next")).unwrap();
+    fs::write(dir.path().join("next/.zshrc"), "marker+=next; unsetopt rcs").unwrap();
+    check(
+        true,
+        true,
+        true,
+        true,
+        "/zshenv/zshenvzprofile/zshrc/nextbody",
+    );
+}
+
+#[test]
 fn function_copies_keep_their_tree_until_the_last_name_is_removed() {
     let dir = tempdir().unwrap();
     let fds = Descriptors::new();
@@ -2234,6 +2328,89 @@ fn global_alias_reparses_pipeline_but_preserves_quoted_operands() {
         0,
         "marker\nsend\nsend\n",
     );
+}
+
+#[test]
+fn alias_after_substitution_assignment_is_read_with_function() {
+    expect(
+        r#"alias a='print yes'
+eval 'f() { x=$(print hi) a arg; x=`print hi` a arg; x=${zz:-hi} a arg; x=$((1+2)) a arg; $(print print) a; }; unalias a; f'"#,
+        0,
+        "yes arg\nyes arg\nyes arg\nyes arg\na\n",
+    );
+}
+
+#[test]
+fn aliases_in_substitutions_use_execution_time_definitions() {
+    for source in [
+        "alias echo='print new'; print $(echo old) `echo old`",
+        "f() { alias echo='print new'; print $(echo old) `echo old`; }; f",
+    ] {
+        expect(source, 0, "new old new old\n");
+    }
+    expect(
+        "alias echo='print new'\neval 'f() { print $(echo old) `echo old`; }; unalias echo; f'",
+        0,
+        "old old\n",
+    );
+}
+
+#[test]
+fn nested_alias_delimiters_close_in_caller() {
+    for (source, expected) in [
+        (
+            "alias a='print $('\neval 'print \"$(a print left))$(a print right))\"'",
+            "leftright\n",
+        ),
+        ("alias a='print `'\neval 'a print yes`'", "yes\n"),
+        ("alias a='print ${zz:-'\neval 'a yes}'", " yes\n"),
+        ("alias a='(( x ='\neval 'a 4 )); print $x'", "4\n"),
+        (
+            "alias a='print $('\neval 'print $(a print inner) more)'",
+            "inner more\n",
+        ),
+        (
+            "alias a='print $('\neval 'print \"$(a print inner))\"'",
+            "inner\n",
+        ),
+        (
+            "alias a='print `'\neval 'print $(a print inner`)'",
+            "inner\n",
+        ),
+        ("alias a='(( x ='\neval 'print $(a 4 )); print $x)'", "4\n"),
+    ] {
+        expect(source, 0, expected);
+    }
+}
+
+#[test]
+fn alias_closing_delimiters() {
+    expect(
+        "alias -g E='hi) tail'\neval 'print $(print ok E; print end'",
+        0,
+        "ok Ehi tail\nend\n",
+    );
+    expect(
+        r#"alias a='print ok)'; aprint() { print got "$@"; }
+eval 'print $(print prev; a; print end'"#,
+        0,
+        "prev got ok\nend\n",
+    );
+    expect(
+        "alias -g E='hi)'\neval 'print $(print ok E; print end'",
+        0,
+        "ok Ehi\nend\n",
+    );
+    for source in [
+        "alias a='print ok`'\neval 'print `a'",
+        "alias -g E='}'\neval 'print ${zz:-hi E'",
+        "alias -g E=')'\neval 'print $(print hi E; print end'",
+        "alias -g E='))'\neval '(( x=4 E; print $x'",
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}: {err}");
+        assert!(!err.is_empty());
+    }
 }
 
 #[test]
@@ -8323,5 +8500,133 @@ fn alias_kinds_worker_restores_suffix_and_global_with_same_name() {
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
         (0, "txt=print\nword\n1\n", "")
+    );
+}
+
+#[test]
+fn system_io_open_copy_seek_and_eof() {
+    expect(
+        r#"
+sysopen -w -m 0600 -o cloexec,excl,creat,truncate,nofollow -u fd data
+print $?
+syswrite -c n -o $fd abcdef; print $? $n
+sysopen -a -u 7 data; syswrite -o 7 gh; print $?
+sysopen -r -u 6 data
+sysseek -u 6 -w start 1; print $?
+sysread -c n -t 0 -s 2 -i 6 v; print $? $n $v
+sysseek -u 6 -w current 1; print $?
+sysread -i 6 -o 7 -s 2 -c n v; print $? $n $v
+sysseek -u 6 -w end -2; print $?
+sysread -i 6 v; print $? $v
+sysread -i 6 -c n v; print $? $n x${v}x
+"#,
+        0,
+        "0\n0 6\n0\n0\n0 2 bc\n0\n0 2 bc\n0\n0 ef\n5 0 xx\n",
+    );
+}
+
+#[test]
+fn system_io_errors_preserve_unwritten_data() {
+    expect(
+        r#"
+sysread -i 8 x y 2>/dev/null; print $?
+v=old; n=99; sysread -i 8 -c n v; print $? $n $v
+print -rn hello > data
+sysopen -r -u 6 data
+sysread -i 6 -o 6 -c n v; print $? $n $v
+syswrite -o 6 -c n hi; print $? $n
+sysopen -w -o excl,creat -u 7 data 2>/dev/null; print $?
+syserror -p pre -e a EEXIST; syserror -e b 17; [[ $a = pre$b ]] && print $errnos[17]
+syserror -e a EUNKNOWN; print $?
+sysopen -w -o truncate -u 7 data
+sysread -t 0 -i 6 -c n v; print $? $n x${v}x
+"#,
+        0,
+        "1\n2 -1 old\n3 5 hello\n2 0\n1\nEEXIST\n2\n5 0 xx\n",
+    );
+}
+
+#[test]
+fn system_io_timeout_leaves_variables_alone() {
+    let mut p = prompt(None);
+    let (read, _writer) = platform::pipe().unwrap();
+    p.fds.insert(9, Some(Arc::new(read)));
+    assert_eq!(
+        p.eval("v=old; n=99; sysread -i 9 -c n -t 0 v; print $? $n $v"),
+        0
+    );
+    assert_eq!(p.take_out(), "4 99 old\n");
+}
+
+#[test]
+fn system_io_datetime_reverse_and_nanoseconds() {
+    expect(
+        r#"
+export TZ=UTC
+strftime -s a '%N' 1 12345; print $? $a
+strftime -r -s a '%F %T' '2000-02-29 01:02:03'; print $? $a
+strftime -r '%Y-%m-%d' 1970-01-02
+strftime -r '%F' 1969-12-31
+strftime -r '%F' invalid 2>/dev/null; print $?
+"#,
+        0,
+        "0 000012345\n0 951786123\n86400\n-86400\n1\n",
+    );
+}
+
+#[test]
+fn system_io_attached_options_and_errno() {
+    expect(
+        r#"
+sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 -cn abc; print $? $n
+sysopen -r -u6 data; sysread -i6 -s1 -cn v; print $? $n $v
+sysseek -u6 -wend -- -1; sysread -i6 v; print $? $v
+sysread -i6 -o7 -cn v; print $? $n $v
+sysseek -u6 -w start -1; print $?
+sysread -i8 v; syserror -e a; syserror -e b EBADF; [[ $a = $b ]] && print $errnos[9]
+syserror -e a EWOULDBLOCK; print $?
+syserror -ep -pmsg ENOENT; syserror -e b 2; [[ $p = msg$b ]] && print $errnos[2]
+export TZ=UTC
+strftime -rs a '%F' 1970-01-02; print $? $a
+"#,
+        0,
+        "0 3\n0 1 a\n0 c\n5 0 c\n2\nEBADF\n2\nENOENT\n0 86400\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn system_io_nofollow_protects_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempdir().unwrap();
+    symlink("data", dir.path().join("link")).unwrap();
+    let (status, out, err) = eval_at(
+        "sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 abc; sysopen -w -o nofollow,truncate -u 9 link 2>/dev/null; print $?",
+        dir.path(),
+    );
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "1\n", ""));
+    let path = dir.path().join("data");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+}
+
+#[test]
+fn system_io_creation_access_and_default_reply() {
+    expect(
+        r#"
+sysopen -w -u 5 missing 2>/dev/null; print $?
+sysopen -r -o creat -u 5 other; print $?; syswrite -o5 hey; print $?
+sysread -i5 -c n v; print $? $n
+sysopen -w -o excl -u 4 missing; print $?
+sysread -i4 -c n v; print $? $n
+sysopen -w -o creat -u 7 data; syswrite -o7 abc; sysopen -r -u 6 data
+REPLY=old; sysread -i 6 -o 8 -c n; print $? $n $REPLY
+sysseek -u6 0; sysread -i6; print $? $REPLY
+"#,
+        0,
+        "1\n0\n2\n5 0\n0\n2 -1\n3 3 old\n0 abc\n",
     );
 }

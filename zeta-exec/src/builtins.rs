@@ -2098,6 +2098,10 @@ impl Shell<'_> {
                 Ok(0)
             }
             "shift" => self.shift(args, fds),
+            "let" if args.is_empty() => Err(Fault {
+                builtin: Some("let"),
+                ..Fault::error("not enough arguments")
+            }),
             "let" => {
                 let mut truth = false;
                 for arg in args {
@@ -2119,7 +2123,7 @@ impl Shell<'_> {
                 } else {
                     args
                 };
-                Ok(i32::from(!self.test(args, builtin)?))
+                Ok(i32::from(!self.test(args, builtin, fds)?))
             }
             "eval" => {
                 self.check_nested_input()?;
@@ -2962,7 +2966,7 @@ impl Shell<'_> {
                 for w in arguments {
                     args.push(self.scalar(w, fds)?);
                 }
-                self.test(&args, None)
+                self.test(&args, None, fds)
             }
             Condition::Binary {
                 left,
@@ -3023,7 +3027,7 @@ impl Shell<'_> {
                     Ok(hit != (*operator == "!="))
                 } else {
                     let value = self.scalar(right, fds)?;
-                    self.test(&[left, operator.as_bytes().into(), value], None)
+                    self.test(&[left, operator.as_bytes().into(), value], None, fds)
                 }
             }
         }
@@ -3160,9 +3164,14 @@ impl Shell<'_> {
         Ok(())
     }
 
-    fn test(&mut self, mut args: &[Vec<u8>], builtin: Option<&'static str>) -> Result<bool> {
+    fn test(
+        &mut self,
+        mut args: &[Vec<u8>],
+        builtin: Option<&'static str>,
+        fds: &Descriptors,
+    ) -> Result<bool> {
         if builtin.is_none() || args.len() <= 2 {
-            return self.test_atom(args, builtin);
+            return self.test_atom(args, builtin, fds);
         }
         let invalid = |message| Fault {
             code: 2,
@@ -3222,7 +3231,7 @@ impl Shell<'_> {
                 } else {
                     1
                 };
-                let atom = self.test_atom(&args[..width], builtin)?;
+                let atom = self.test_atom(&args[..width], builtin, fds)?;
                 args = &args[width..];
                 break atom;
             };
@@ -3255,13 +3264,43 @@ impl Shell<'_> {
         }
     }
 
-    fn test_atom(&mut self, args: &[Vec<u8>], builtin: Option<&'static str>) -> Result<bool> {
+    fn test_atom(
+        &mut self,
+        args: &[Vec<u8>],
+        builtin: Option<&'static str>,
+        fds: &Descriptors,
+    ) -> Result<bool> {
         let text = |v: &[u8]| String::from_utf8_lossy(v).into_owned();
         match args {
             [] => Ok(false),
             [v] => Ok(!v.is_empty()),
             [op, v] if matches!(op.as_slice(), b"!" | b"-z") => Ok(v.is_empty()),
             [op, v] if op == b"-n" => Ok(!v.is_empty()),
+            [op, v] if op == b"-t" => Ok(text(v)
+                .parse::<i32>()
+                .ok()
+                .and_then(|fd| platform::file(fds, fd).ok())
+                .is_some_and(std::io::IsTerminal::is_terminal)),
+            [op, v] if op == b"-v" => {
+                let name = text(v);
+                let Some((base, sub)) = name.strip_suffix(']').and_then(|n| n.split_once('['))
+                else {
+                    return Ok(self.get(&name).is_some());
+                };
+                let Some(data) = self.get(base) else {
+                    return Ok(false);
+                };
+                match (data, sub) {
+                    (_, "*") => Ok(true),
+                    (Data::Association(map), key) => Ok(map.contains_key(key.as_bytes())),
+                    (Data::Array(values), index) if index != "@" => {
+                        let len = values.len() as i64;
+                        let (start, end) = self.indices(index, values.len())?;
+                        Ok(start < len && end >= 0 && len > 0)
+                    }
+                    _ => Ok(false),
+                }
+            }
             [op, v] => {
                 let path = self.cwd.join(word::native(v)?);
                 Ok(match op.as_slice() {
@@ -3277,6 +3316,11 @@ impl Shell<'_> {
                             _ => m.file_type().is_socket(),
                         })
                     }
+                    // Windows has no POSIX device types, mode bits or effective UID/GID.
+                    // Synthetic IDs from the permissions adapter cannot prove ownership.
+                    #[cfg(windows)]
+                    b"-b" | b"-c" | b"-p" | b"-S" | b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => false,
+                    #[cfg(unix)]
                     b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => path
                         .metadata()
                         .and_then(|m| platform::file_access(&path, &m, true))
@@ -3300,7 +3344,7 @@ impl Shell<'_> {
                         let (name, invert) = option_key(&key);
                         self.options.contains(name) != invert
                     }
-                    b"-v" => self.get(&text(v)).is_some(),
+
                     _ => return Err(Fault::error(format!("unknown condition: {}", text(op)))),
                 })
             }
@@ -3315,6 +3359,22 @@ impl Shell<'_> {
                 };
                 Ok(
                     matches!((modified(a)?, modified(b)?), (Some(l), Some(r)) if if op == b"-nt" { l > r } else { l < r }),
+                )
+            }
+            #[cfg(windows)]
+            [a, op, b] if op == b"-ef" => {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+                // Query identity without read access, including for directories.
+                let open = |value: &[u8]| -> Result<_> {
+                    Ok(std::fs::OpenOptions::new()
+                        .access_mode(0)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                        .open(self.cwd.join(word::native(value)?))
+                        .ok())
+                };
+                Ok(
+                    matches!((open(a)?, open(b)?), (Some(l), Some(r)) if platform::same_history_file(&l,&r).unwrap_or(false)),
                 )
             }
             #[cfg(unix)]
@@ -3344,8 +3404,24 @@ impl Shell<'_> {
                     b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge"
                 ) =>
             {
-                let l = self.math(&text(a))?;
-                let r = self.math(&text(b))?;
+                // Only [[ ... ]] evaluates arithmetic expressions.
+                let mut operand = |raw: &[u8]| {
+                    let value = text(raw);
+                    if builtin.is_none() {
+                        return self.math(&value);
+                    }
+                    value
+                        .trim_ascii_start()
+                        .parse::<i64>()
+                        .map(arithmetic::Number::Int)
+                        .map_err(|_| Fault {
+                            code: 2,
+                            builtin,
+                            ..Fault::error(format!("integer expression expected: {value}"))
+                        })
+                };
+                let l = operand(a)?;
+                let r = operand(b)?;
                 Ok(l.binary(
                     match op.as_slice() {
                         b"-eq" => "==",
@@ -4170,5 +4246,81 @@ impl Shell<'_> {
             }
         }
         Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::eval_at;
+
+    #[test]
+    fn test_integer_operands_are_decimal_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "test 10 = 010; print $?; setopt octalzeroes; [ 010 -eq 10 ]; print $?; test abc -eq 0; print $?; [ 1 -eq 1+2 ]; print $?",
+            dir.path(),
+        );
+        assert_eq!(out, "1\n0\n2\n2\n", "{err}");
+        assert!(
+            err.contains("integer expression expected: abc")
+                && err.contains("integer expression expected: 1+2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_parameter_elements() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "a=(x ''); typeset -A m; m[k]=''; s=ab; for n in a 'a[0]' 'a[1]' 'a[2]' 'a[3]' 'a[-1]' 'a[1+1]' 'a[*]' 'a[@]' 'm[k]' 'm[z]' 's[1]'; do test -v $n; print $?; done",
+            dir.path(),
+        );
+        assert_eq!(out, "0\n1\n0\n0\n1\n0\n0\n0\n1\n0\n1\n1\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn test_file_predicates() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let early = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let late = early + Duration::from_secs(60);
+        for (name, modified, accessed) in [("old", early, late), ("new", late, early)] {
+            File::create(path.join(name))
+                .unwrap()
+                .set_times(
+                    FileTimes::new()
+                        .set_modified(modified)
+                        .set_accessed(accessed),
+                )
+                .unwrap();
+        }
+        std::fs::hard_link(path.join("new"), path.join("link")).unwrap();
+        for (expr, expected) in [
+            ("-t 1", 1),
+            ("-t 9", 1),
+            ("-t abc", 1),
+            ("-N missing", 1),
+            (". -ef .", 0),
+            #[cfg(windows)]
+            ("-S new", 1),
+            ("-N new", 0),
+            ("-N old", 1),
+            ("new -ef link", 0),
+            ("new -ef old", 1),
+            ("new -nt old", 0),
+            ("old -ot new", 0),
+            ("new -nt missing", 1),
+            ("missing -ot new", 1),
+            ("missing -ef missing", 1),
+            ("-O new", i32::from(cfg!(windows))),
+            ("-G new", i32::from(cfg!(windows))),
+        ] {
+            let (_, out, err) = eval_at(&format!("[ {expr} ]; print $?"), path);
+            assert_eq!(out, format!("{expected}\n"), "{expr}: {err}");
+            assert!(err.is_empty(), "{expr}: {err}");
+        }
     }
 }

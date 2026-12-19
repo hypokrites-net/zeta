@@ -290,17 +290,17 @@ impl Shell<'_> {
     pub(super) fn syserror(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut dest = None;
         let mut msg = Vec::new();
-        while let Some(arg) = args.first() {
-            match arg.as_slice() {
-                b"-p" => {
-                    args = &args[1..];
-                    msg = operand(&mut args)?.to_vec()
-                }
-                b"-e" => {
-                    args = &args[1..];
-                    dest = Some(name(operand(&mut args)?)?)
-                }
-                _ => break,
+        while let Some([b'-', flag @ (b'p' | b'e'), tail @ ..]) = args.first().map(Vec::as_slice) {
+            args = &args[1..];
+            let value = if tail.is_empty() {
+                operand(&mut args)?
+            } else {
+                tail
+            };
+            if *flag == b'p' {
+                msg = value.to_vec();
+            } else {
+                dest = Some(name(value)?);
             }
         }
         let code = match args {
@@ -398,15 +398,13 @@ pub(super) fn errnos() -> Vec<Vec<u8>> {
         ENOTRECOVERABLE,
         ENOTSOCK,
         EOPNOTSUPP,
-        ENOTSUP,
         EOVERFLOW,
         EOWNERDEAD,
         EPROTO,
         EPROTONOSUPPORT,
         EPROTOTYPE,
         ETIMEDOUT,
-        ETXTBSY,
-        EWOULDBLOCK
+        ETXTBSY
     );
     #[cfg(any(windows, target_os = "linux"))]
     include_errors!(ENODATA, ENOSR, ENOSTR, ETIME);
