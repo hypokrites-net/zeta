@@ -216,6 +216,24 @@ impl std::ops::DerefMut for Functions {
     }
 }
 impl Functions {
+    pub(super) fn sources(&self) -> Data {
+        Data::association(
+            self.iter()
+                .map(|(name, function)| {
+                    let source = match &function.kind {
+                        FunctionKind::Pending { path, .. } => path
+                            .as_deref()
+                            .map(word::directory_bytes)
+                            .unwrap_or_default(),
+                        FunctionKind::Defined(def) => def.location.0.as_bytes().to_vec(),
+                        FunctionKind::Body { location, .. } => location.0.as_bytes().to_vec(),
+                    };
+                    (name.clone(), source)
+                })
+                .collect(),
+        )
+    }
+
     pub(super) fn insert(&mut self, key: Vec<u8>, function: Function) -> Option<Function> {
         if self.fallback.contains(&key) {
             Arc::make_mut(&mut self.fallback).remove(&key);

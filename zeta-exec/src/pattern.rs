@@ -17,8 +17,12 @@ pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 /// never consumed a CR, hanging X07termcontrol on Linux).
 pub(crate) fn subst_meta(value: &[u8], i: usize) -> bool {
     let b = value[i];
+    if b == b'\\' && i + 1 == value.len() {
+        // Paired backslashes quote each other. Only an unpaired final
+        // backslash must be protected from the rest of the word.
+        return value[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1;
+    }
     META.contains(&b)
-        && !(b == b'\\' && i + 1 == value.len())
         && !(cfg!(windows)
             && b == b'\\'
             && !value.get(i + 1).is_some_and(|next| META.contains(next)))
@@ -72,13 +76,13 @@ impl Flags {
 
 #[derive(Debug)]
 enum Member {
-    Range(char, char),
+    Range(Unit, Unit),
     Class(String),
-    ShellCharacters(Vec<char>),
+    ShellCharacters(Vec<Unit>),
 }
 #[derive(Debug)]
 enum Atom {
-    Literal(char),
+    Literal(Unit),
     Any,
     Class(bool, Vec<Member>),
 }
@@ -91,7 +95,7 @@ enum Node {
     Sequence(Vec<Node>),
     Alternatives(Vec<Node>),
     LiteralChoices {
-        words: std::collections::HashMap<Vec<char>, usize>,
+        words: std::collections::HashMap<Vec<Unit>, usize>,
         longest: usize,
     },
     Exclude(Box<Node>, Vec<Node>),
@@ -122,7 +126,7 @@ pub(super) fn disabled(mask: u16, c: char) -> bool {
 struct Parser<'a> {
     disabled: u16,
     shell: Option<&'a Runtime>,
-    chars: Vec<char>,
+    chars: Vec<Unit>,
     at: usize,
     extended: bool,
     captures: usize,
@@ -131,7 +135,9 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.at).copied()
+        self.chars
+            .get(self.at)
+            .map(|c| c.scalar().unwrap_or(char::REPLACEMENT_CHARACTER))
     }
     fn take(&mut self) -> Option<char> {
         let c = self.peek()?;
@@ -182,7 +188,7 @@ impl Parser<'_> {
         self.extended
             && !disabled(self.disabled, '~')
             && self.peek() == Some('~')
-            && !matches!(self.chars.get(self.at + 1), None | Some(')' | '|'))
+            && !matches!(self.chars.get(self.at + 1), None | Some(Scalar(')' | '|')))
     }
     fn sequence(&mut self, flags: &mut Flags, depth: usize) -> Option<Node> {
         if depth > 64 {
@@ -205,14 +211,20 @@ impl Parser<'_> {
                         .any(|(i, s)| s.starts_with(c) && self.disabled & (1 << (9 + i)) != 0));
             // zsh gives a quoted bang its own disable slot. Check that
             // slot before consuming the escape and parsing the same group.
-            let c = if ksh && c == '\\' && self.chars[self.at..].starts_with(&['!', '(']) {
+            let c = if ksh
+                && c == '\\'
+                && self.chars[self.at..].starts_with(&[Scalar('!'), Scalar('(')])
+            {
                 self.take()?
             } else {
                 c
             };
             let mut node = match c {
-                c if disabled(self.disabled, c) => Node::Atom(Atom::Literal(c), *flags),
-                '@' if ksh && self.extended && self.chars[self.at..].starts_with(&['(', '#']) => {
+                c if disabled(self.disabled, c) => Node::Atom(Atom::Literal(Scalar(c)), *flags),
+                '@' if ksh
+                    && self.extended
+                    && self.chars[self.at..].starts_with(&[Scalar('('), Scalar('#')]) =>
+                {
                     continue;
                 }
                 '@' | '!' | '+' | '*' | '?' if ksh && self.eat('(') => {
@@ -280,14 +292,17 @@ impl Parser<'_> {
                 }
                 '[' => Node::Atom(self.class()?, *flags),
                 '#' if self.extended => return None,
-                '\\' => Node::Atom(Atom::Literal(self.take().unwrap_or('\\')), *flags),
-                c => Node::Atom(Atom::Literal(c), *flags),
+                '\\' => {
+                    self.take();
+                    Node::Atom(Atom::Literal(self.chars[self.at - 1]), *flags)
+                }
+                _ => Node::Atom(Atom::Literal(self.chars[self.at - 1]), *flags),
             };
             if self.extended && !disabled(self.disabled, '#') && self.eat('#') {
                 node = Node::Repeat(Box::new(node), self.eat('#'));
             } else if self.extended
                 && !disabled(self.disabled, '#')
-                && self.chars[self.at..].starts_with(&['(', '#', 'c'])
+                && self.chars[self.at..].starts_with(&[Scalar('('), Scalar('#'), Scalar('c')])
             {
                 self.at += 3;
                 let min = self.decimal();
@@ -308,9 +323,10 @@ impl Parser<'_> {
         }
         Some(Node::Sequence(seq))
     }
-    fn class_char(&mut self) -> Option<char> {
-        let c = self.take()?;
-        if c == '\\' { self.take() } else { Some(c) }
+    fn class_char(&mut self) -> Option<Unit> {
+        self.eat('\\');
+        self.take()?;
+        Some(self.chars[self.at - 1])
     }
     fn decimal(&mut self) -> Option<u64> {
         let mut value: Option<u64> = None;
@@ -325,7 +341,7 @@ impl Parser<'_> {
         }
         value
     }
-    fn shell_characters(&self, class: &str) -> Vec<char> {
+    fn shell_characters(&self, class: &str) -> Vec<Unit> {
         let (name, default): (_, &[u8]) = if class == "WORD" {
             ("WORDCHARS", b"*?_-.[]~=/&;!#$%^(){}<>")
         } else {
@@ -353,7 +369,7 @@ impl Parser<'_> {
         let mut whitespace = Vec::new();
         let mut it = values.into_iter().peekable();
         while let Some(c) = it.next() {
-            if matches!(c, ' ' | '\n' | '\t') && it.next_if_eq(&c).is_none() {
+            if matches!(c, Scalar(' ' | '\n' | '\t')) && it.next_if_eq(&c).is_none() {
                 whitespace.push(c);
             }
         }
@@ -365,17 +381,20 @@ impl Parser<'_> {
         let mut members = vec![];
         loop {
             if self.peek() == Some(']')
-                && (!members.is_empty() || !self.chars[self.at + 1..].contains(&']'))
+                && (!members.is_empty() || !self.chars[self.at + 1..].contains(&Scalar(']')))
                 && self.eat(']')
             {
                 break;
             }
-            if self.chars[self.at..].starts_with(&['[', ':'])
+            if self.chars[self.at..].starts_with(&[Scalar('['), Scalar(':')])
                 && let Some(len) = self.chars[self.at + 2..]
                     .windows(2)
-                    .position(|s| s == [':', ']'])
+                    .position(|s| s == [Scalar(':'), Scalar(']')])
             {
-                let name: String = self.chars[self.at + 2..self.at + 2 + len].iter().collect();
+                let name: String = self.chars[self.at + 2..self.at + 2 + len]
+                    .iter()
+                    .map(|u| u.scalar())
+                    .collect::<Option<_>>()?;
                 if matches!(name.as_str(), "IFS" | "IFSSPACE" | "WORD") {
                     members.push(Member::ShellCharacters(self.shell_characters(&name)));
                 }
@@ -385,7 +404,9 @@ impl Parser<'_> {
                 self.at += len + 4;
             } else {
                 let start = self.class_char()?;
-                let end = if self.peek() == Some('-') && self.chars.get(self.at + 1) != Some(&']') {
+                let end = if self.peek() == Some('-')
+                    && self.chars.get(self.at + 1) != Some(&Scalar(']'))
+                {
                     self.at += 1;
                     self.class_char()?
                 } else {
@@ -418,14 +439,22 @@ fn class_contains(name: &str, c: char) -> bool {
     }
 }
 impl Atom {
-    fn accepts(&self, c: char, flags: Flags) -> bool {
+    fn accepts(&self, input: &[Unit], flags: Flags) -> bool {
+        let Some(&c) = input.first() else {
+            return false;
+        };
         let case = flags.case;
         let lower = |c: char| c.to_lowercase().next().unwrap();
-        let in_range = |a: char, b: char| {
-            (a..=b).contains(&c)
-                || (matches!(case, Case::Fold | Case::Filesystem)
-                    || matches!(case, Case::Lower) && a.is_lowercase() && b.is_lowercase())
-                    && (lower(a)..=lower(b)).contains(&lower(c))
+        let in_range = |a: Unit, b: Unit| {
+            if (a..=b).contains(&c) {
+                return true;
+            }
+            let (Scalar(a), Scalar(b), Scalar(c)) = (a, b, c) else {
+                return false;
+            };
+            (matches!(case, Case::Fold | Case::Filesystem)
+                || matches!(case, Case::Lower) && a.is_lowercase() && b.is_lowercase())
+                && (lower(a)..=lower(b)).contains(&lower(c))
         };
         match self {
             Self::Any => true,
@@ -438,17 +467,24 @@ impl Atom {
                                 || matches!(case, Case::Filesystem) && in_range(*a, *b)
                         }
                         Member::ShellCharacters(chars) => chars.contains(&c),
-                        Member::Class(name) if name == "WORD" => {
-                            c.is_alphanumeric()
-                                || !c.is_ascii()
-                                    && unicode_width::UnicodeWidthChar::width(c) == Some(0)
-                                    && !c.is_control()
+                        Member::Class(name) if name == "INCOMPLETE" => incomplete(input),
+                        Member::Class(name) if name == "INVALID" => {
+                            matches!(c, Unit::Invalid(_)) && !incomplete(input)
                         }
-                        Member::Class(name) if name == "IDENT" => {
-                            c == '_'
-                                || c.is_alphanumeric() && (!flags.posix_identifiers || c.is_ascii())
-                        }
-                        Member::Class(name) => class_contains(name, c),
+                        Member::Class(name) => c.scalar().is_some_and(|c| match name.as_str() {
+                            "WORD" => {
+                                c.is_alphanumeric()
+                                    || !c.is_ascii()
+                                        && unicode_width::UnicodeWidthChar::width(c) == Some(0)
+                                        && !c.is_control()
+                            }
+                            "IDENT" => {
+                                c == '_'
+                                    || c.is_alphanumeric()
+                                        && (!flags.posix_identifiers || c.is_ascii())
+                            }
+                            _ => class_contains(name, c),
+                        }),
                     })
             }
         }
@@ -499,7 +535,7 @@ impl MatchBudget {
 #[test]
 fn approximate_transitions_emit_each_state_once() {
     let atom = Node::Atom(
-        Atom::Literal('a'),
+        Atom::Literal(Scalar('a')),
         Flags {
             approximate: 64,
             ..Default::default()
@@ -513,13 +549,13 @@ fn approximate_transitions_emit_each_state_once() {
         groups: vec![],
     };
     let states = atom
-        .advance(&['a'; 64], initial.clone(), &mut MatchBudget(512))
+        .advance(&[Scalar('a'); 64], initial.clone(), &mut MatchBudget(512))
         .unwrap();
     let keys: HashSet<_> = states.iter().map(State::key).collect();
     assert_eq!(states.len(), keys.len());
     assert!(keys.contains(&(64, 63, false)));
     assert!(keys.contains(&(1, 1, true)));
-    let result = atom.advance(&['a'; 64], initial, &mut MatchBudget(32));
+    let result = atom.advance(&[Scalar('a'); 64], initial, &mut MatchBudget(32));
     assert!(matches!(result, Err(e) if e.message == "pattern match too large"));
 }
 
@@ -561,7 +597,7 @@ impl Node {
             Self::Alternatives(branches)
         }
     }
-    fn advance(&self, input: &[char], s: State, work: &mut MatchBudget) -> Result<Vec<State>> {
+    fn advance(&self, input: &[Unit], s: State, work: &mut MatchBudget) -> Result<Vec<State>> {
         work.charge(1)?;
         let initial_dot = s.protect_dot && s.pos == 0;
         Ok(match self {
@@ -571,7 +607,9 @@ impl Node {
                 let mut out = vec![];
                 if !s.pending {
                     for (offset, c) in input[s.pos..].iter().enumerate() {
-                        let Some(digit) = c.to_digit(10) else { break };
+                        let Some(digit) = c.scalar().and_then(|c| c.to_digit(10)) else {
+                            break;
+                        };
                         value = value.saturating_mul(10).saturating_add(u64::from(digit));
                         if high.is_some_and(|hi| value > hi) {
                             break;
@@ -585,10 +623,16 @@ impl Node {
                 out.reverse();
                 out
             }
-            Self::Atom(atom, _) if initial_dot && !matches!(atom, Atom::Literal('.')) => vec![],
+            Self::Atom(atom, _) if initial_dot && !matches!(atom, Atom::Literal(Scalar('.'))) => {
+                vec![]
+            }
             Self::Atom(atom, flags) => {
                 let pos = s.pos;
-                let accepts = |i| input.get(i).is_some_and(|&c| atom.accepts(c, *flags));
+                let accepts = |i: usize| {
+                    input
+                        .get(i..)
+                        .is_some_and(|tail| atom.accepts(tail, *flags))
+                };
                 if s.pending {
                     return Ok(if matches!(atom, Atom::Literal(_)) && accepts(pos - 1) {
                         vec![State {
@@ -832,7 +876,7 @@ impl Node {
 
     fn advance_all(
         &self,
-        input: &[char],
+        input: &[Unit],
         states: impl IntoIterator<Item = State>,
         work: &mut MatchBudget,
     ) -> Result<Vec<State>> {
@@ -849,30 +893,64 @@ impl Node {
     }
 }
 
-pub(crate) fn chars(bytes: &[u8]) -> Vec<char> {
-    std::str::from_utf8(bytes).map_or_else(
-        |_| bytes.iter().copied().map(char::from).collect(),
-        |s| s.chars().collect(),
-    )
+// Keep malformed bytes distinct from every Unicode scalar, including U+FFFD.
+// A valid sequence after a malformed byte still counts as one character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Unit {
+    Scalar(char),
+    Invalid(u8),
+}
+use Unit::Scalar;
+
+impl Unit {
+    fn scalar(self) -> Option<char> {
+        match self {
+            Scalar(c) => Some(c),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
+// Only a truncated sequence at the end of the subject is incomplete.
+// The same leading byte followed by a non-continuation is invalid.
+fn incomplete(input: &[Unit]) -> bool {
+    let mut bytes = [0; 3];
+    if input.len() > bytes.len() {
+        return false;
+    }
+    for (dest, unit) in bytes.iter_mut().zip(input) {
+        let Unit::Invalid(b) = unit else { return false };
+        *dest = *b;
+    }
+    std::str::from_utf8(&bytes[..input.len()]).is_err_and(|err| err.error_len().is_none())
+}
+
+pub(crate) fn chars(bytes: &[u8]) -> Vec<Unit> {
+    let mut units = Vec::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        units.extend(chunk.valid().chars().map(Scalar));
+        units.extend(chunk.invalid().iter().copied().map(Unit::Invalid));
+    }
+    units
 }
 pub(super) struct Subject<'a> {
     bytes: &'a [u8],
-    chars: Vec<char>,
+    chars: Vec<Unit>,
     offsets: Vec<usize>,
 }
 impl<'a> Subject<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        let offsets = match std::str::from_utf8(bytes) {
-            Ok(s) => s
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain([bytes.len()])
-                .collect(),
-            Err(_) => (0..=bytes.len()).collect(),
-        };
+        let chars = chars(bytes);
+        let mut offsets = Vec::with_capacity(chars.len() + 1);
+        let mut offset = 0;
+        for unit in &chars {
+            offsets.push(offset);
+            offset += unit.scalar().map_or(1, char::len_utf8);
+        }
+        offsets.push(offset);
         Self {
             bytes,
-            chars: chars(bytes),
+            chars,
             offsets,
         }
     }
@@ -965,7 +1043,7 @@ impl Pattern {
     }
     fn matched(
         &self,
-        input: &[char],
+        input: &[Unit],
         start: usize,
         end: End,
         edits: usize,
@@ -1008,10 +1086,10 @@ impl Pattern {
         matches!(self.filename_match(input, 0, false), Ok(Some(_)))
     }
     /// `matches` on input already decoded the way `chars` decodes it.
-    pub(crate) fn matches_chars(&self, input: &[char]) -> bool {
+    pub(crate) fn matches_chars(&self, input: &[Unit]) -> bool {
         matches!(self.matched(input, 0, End::Full, 0, false), Ok(Some(_)))
     }
-    pub fn prefix_end(&self, input: &[char], start: usize) -> Option<usize> {
+    pub fn prefix_end(&self, input: &[Unit], start: usize) -> Option<usize> {
         self.matched(input, start, End::Longest, 0, false)
             .ok()?
             .map(|state| state.pos)
