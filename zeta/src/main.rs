@@ -5,7 +5,12 @@ use std::{
 };
 use zeta_parse::{decode_source, parse};
 
+fn login_shell(argv0: &std::ffi::OsStr) -> bool {
+    argv0.as_encoded_bytes().starts_with(b"-")
+}
+
 fn run(
+    argv0: &std::ffi::OsStr,
     mut args: &[OsString],
     stdin: impl Read,
     mut stdout: impl Write,
@@ -16,6 +21,8 @@ fn run(
     let mut dump = false;
     let mut interactive = false;
     let mut script_input = false;
+    let mut login = login_shell(argv0);
+    let mut global_rcs = true;
     let mut rcs = true;
     let mut edit = true;
     let mut ignore_space = false;
@@ -56,6 +63,28 @@ fn run(
                 .map_err(|e| (1, e.to_string()))?;
                 return Ok(0);
             }
+            Some("-o" | "+o") => {
+                let Some((option, rest)) = tail.split_first() else {
+                    return Err((1, "zeta: missing option name".into()));
+                };
+                let normalized = option
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .replace('_', "");
+                let positive = normalized.strip_prefix("no");
+                let enabled = (arg == "-o") != positive.is_some();
+                match positive.unwrap_or(&normalized) {
+                    "login" => login = enabled,
+                    "rcs" => rcs = enabled,
+                    "globalrcs" => global_rcs = enabled,
+                    _ => return Err((1, format!("zeta: unsupported option: {normalized}"))),
+                }
+                args = rest;
+                continue;
+            }
+            Some("--login") => login = true,
+            Some("--no-rcs" | "--norcs") => rcs = false,
+            Some("--no-global-rcs" | "--noglobalrcs") => global_rcs = false,
             Some("-n") => check = true,
             Some("--dump-ast") => dump = true,
             Some("+Z") => edit = false,
@@ -66,13 +95,15 @@ fn run(
             Some(s)
                 if s.starts_with('-')
                     && s.len() > 1
-                    && s[1..].bytes().all(|b| b"cfginsVx".contains(&b)) =>
+                    && s[1..].bytes().all(|b| b"cdfgilnsVx".contains(&b)) =>
             {
                 startup.xtrace |= s.contains('x');
                 interactive |= s.contains('i');
                 if s.contains('i') {
                     script_input = false;
                 }
+                login |= s.contains('l');
+                global_rcs &= !s.contains('d');
                 rcs &= !s.contains('f');
                 ignore_space |= s.contains('g');
                 check |= s.contains('n');
@@ -85,19 +116,20 @@ fn run(
             break;
         }
     }
+    let startup = startup.session(login, rcs, global_rcs);
     let usage = || {
         (
             2,
-            "usage: zeta [-i] [-n] [--dump-ast] [FILE | -c STRING]".to_owned(),
+            "usage: zeta [-ilfdn] [--dump-ast] [FILE | -c STRING]".to_owned(),
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
     if !command && args.is_empty() && !(check || dump) {
         script_input |= !interactive && !io::stdin().is_terminal();
         let mut session = if script_input {
-            zeta_exec::Interactive::start_script_with(rcs, startup)
+            zeta_exec::Interactive::start_script_with_options(startup)
         } else {
-            zeta_exec::Interactive::start_with(ignore_space, rcs, startup)
+            zeta_exec::Interactive::start_with_options(ignore_space, startup)
         }
         .map_err(io_error)?;
         session.allow_process_replacement();
@@ -202,34 +234,23 @@ fn run(
     if check || dump {
         Ok(0)
     } else {
-        Ok(zeta_exec::execute_cli_input(
-            &ast,
-            &source,
-            &name,
-            positional,
-            rcs,
-            interactive,
-            zeta_exec::CliInvocation {
-                startup,
-                owns_process: true,
-                input: if command && args.len() == 1 {
-                    zeta_exec::CliInput::CommandWithProcessName
-                } else if command {
-                    zeta_exec::CliInput::Command
-                } else if args.is_empty() {
-                    zeta_exec::CliInput::Stdin
-                } else {
-                    zeta_exec::CliInput::Script
-                },
-            },
-        )
-        .map_err(io_error)?
-        .last)
+        let input = if command && args.len() == 1 {
+            zeta_exec::CliInput::CommandWithProcessName
+        } else if command {
+            zeta_exec::CliInput::Command
+        } else {
+            zeta_exec::CliInput::Script
+        };
+        startup
+            .execute(&ast, &source, &name, positional, interactive, input)
+            .map_err(io_error)
     }
 }
 
 fn main() {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut args = env::args_os();
+    let argv0 = args.next().unwrap_or_default();
+    let args: Vec<_> = args.collect();
     #[cfg(target_os = "linux")]
     if args
         .first()
@@ -254,7 +275,7 @@ fn main() {
             }
         }
     }
-    match run(&args, io::stdin(), io::stdout()) {
+    match run(&argv0, &args, io::stdin(), io::stdout()) {
         Ok(status) => std::process::exit(status),
         Err((code, msg)) => {
             eprintln!("{msg}");
@@ -269,7 +290,7 @@ mod tests {
     fn check(args: &[&str], input: &[u8]) -> Result<String, (u8, String)> {
         let mut output = vec![];
         let args: Vec<_> = args.iter().map(OsString::from).collect();
-        run(&args, input, &mut output)?;
+        run("zeta".as_ref(), &args, input, &mut output)?;
         Ok(String::from_utf8(output).unwrap())
     }
     #[test]
@@ -295,6 +316,28 @@ mod tests {
         );
         assert_eq!(zeta_exec::ZSH_VERSION, "5.9.999.3-test");
         assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+    }
+    #[test]
+    fn login_flag_combines_with_fast_start_and_command() {
+        assert!(login_shell("-zsh".as_ref()));
+        assert!(!login_shell("zsh".as_ref()));
+        assert!(
+            check(
+                &[
+                    "-o",
+                    "NO_RCS",
+                    "-o",
+                    "NO_GLOBAL_RCS",
+                    "-o",
+                    "LOGIN",
+                    "-nc",
+                    "true"
+                ],
+                b""
+            )
+            .is_ok()
+        );
+        assert_eq!(check(&["-flnc", "true"], b""), Ok(String::new()));
     }
     #[test]
     fn emulation_and_trace_are_startup_options() {
