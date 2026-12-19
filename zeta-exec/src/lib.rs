@@ -1616,12 +1616,18 @@ impl<'a> Shell<'a> {
         let result = (|| {
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
-                    self.prepare(parts, &io.fds, &mut temporary, &mut temporary_hash)
-                        .inspect_err(|e| {
-                            if !e.fatal && self.jump.is_none() {
-                                self.abort_expansion();
-                            }
-                        })?,
+                    self.prepare(
+                        parts,
+                        !cmd.redirections.is_empty(),
+                        &io.fds,
+                        &mut temporary,
+                        &mut temporary_hash,
+                    )
+                    .inspect_err(|e| {
+                        if !e.fatal && self.jump.is_none() {
+                            self.abort_expansion();
+                        }
+                    })?,
                 ),
                 _ => None,
             };
@@ -1676,7 +1682,20 @@ impl<'a> Shell<'a> {
                 .clone()
                 .or_else(|| io.fds.get(&2).cloned().flatten());
             if !defining {
-                io.apply(self, &cmd.redirections)?;
+                #[cfg(windows)]
+                {
+                    io.relay_append = words.as_ref().is_some_and(|cmd| !cmd.words.is_empty());
+                }
+                io.apply(self, &cmd.redirections).inspect_err(|_| {
+                    if self.options.contains("posixbuiltins")
+                        && !self.options.contains("interactive")
+                        && words
+                            .as_ref()
+                            .is_some_and(|cmd| self.is_special_builtin(cmd))
+                    {
+                        self.jump = Some(Jump::Exit);
+                    }
+                })?;
                 self.command_redirections.clone_from(&io.changed);
             }
             if pipe_err {

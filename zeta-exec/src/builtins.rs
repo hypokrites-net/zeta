@@ -882,6 +882,7 @@ impl Shell<'_> {
     pub(super) fn prepare(
         &mut self,
         parts: &[Part<'_>],
+        has_redirects: bool,
         fds: &Descriptors,
         saved: &mut HashMap<String, Saved>,
         saved_hash: &mut Option<commands::CommandTable>,
@@ -922,6 +923,12 @@ impl Shell<'_> {
                         && !self.no_alias
                         && self.options.contains("aliases")
                         && self.aliases.contains_key(w.as_bytes())
+                        // eval and -c read one complete string. An alias set
+                        // during execution only applies to newly read input.
+                        && !matches!(
+                            self.eval_context.last().map(String::as_str),
+                            Some("eval" | "cmdarg")
+                        )
                         && !self.active_aliases.contains(w.as_bytes())
                     {
                         alias = Some(w.as_bytes().to_vec());
@@ -1085,6 +1092,10 @@ impl Shell<'_> {
         }
         group.finish()?;
         // Prefix assignment RHSs expand in order after command arguments.
+        // A redirect-only exec keeps its descriptors but normally restores
+        // prefix assignments. A bare exec has assignment-only semantics.
+        let temporary = !words.is_empty()
+            || exec.is_some() && has_redirects && !self.options.contains("posixbuiltins");
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains("globassign") => {
@@ -1093,7 +1104,7 @@ impl Shell<'_> {
                 _ => self.assignment_value(name, value, append, fds)?.data,
             };
             let base = name.split('[').next().unwrap();
-            if !words.is_empty() {
+            if temporary {
                 let storage = params::path_scalar(base).unwrap_or(base);
                 if matches!(storage, "PATH" | "PATHEXT") && saved_hash.is_none() {
                     *saved_hash = Some(std::mem::take(&mut self.command_cache));
@@ -1754,10 +1765,12 @@ impl Shell<'_> {
                 }
                 p.number = Numeric::Integer(base as u32);
             }
-            let precision = precision.unwrap_or(match p.number {
-                Numeric::Scientific(p) | Numeric::Fixed(p) => p,
-                _ => 10,
-            });
+            // Omission preserves a float's precision. An explicit zero resets it.
+            let precision = match (precision, p.number) {
+                (None, Numeric::Scientific(p) | Numeric::Fixed(p)) => p,
+                (None | Some(0), _) => params::DEFAULT_FLOAT_PRECISION,
+                (Some(p), _) => p,
+            };
             if flags.contains('F') {
                 p.number = Numeric::Fixed(precision);
             }
@@ -3054,6 +3067,36 @@ impl Shell<'_> {
         }
         Ok(status)
     }
+    pub(super) fn is_special_builtin(&self, cmd: &Prepared) -> bool {
+        if cmd.exec.is_some() {
+            return true;
+        }
+        let Some(name) = cmd.words.first() else {
+            return false;
+        };
+        if cmd.precommand == Some("command")
+            || self.disabled.builtins.contains(name)
+            || (cmd.precommand != Some("builtin") && self.functions.contains_key(name))
+        {
+            return false;
+        }
+        matches!(
+            name.as_slice(),
+            b":" | b"."
+                | b"source"
+                | b"break"
+                | b"continue"
+                | b"eval"
+                | b"exit"
+                | b"return"
+                | b"set"
+                | b"shift"
+                | b"times"
+                | b"trap"
+                | b"unset"
+        ) || std::str::from_utf8(name).is_ok_and(|n| DECLARATIONS.contains(&n))
+    }
+
     pub(super) fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
         let normalized = name.to_ascii_lowercase().replace('_', "");
         let (key, invert) = option_key(&normalized);

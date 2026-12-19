@@ -1,6 +1,7 @@
 // Follows zsh Src/exec.c (addfd and multios). See LICENSE.md.
 use crate::{
-    Fault, Result, Shell,
+    Data, Fault, Result, Shell,
+    params::Numeric,
     platform::{self, Descriptors},
     word,
 };
@@ -124,6 +125,8 @@ pub(crate) struct Redirections {
     connected: Connected,
     pub changed: std::collections::BTreeSet<i32>,
     workers: Vec<Relay>,
+    #[cfg(windows)]
+    pub relay_append: bool,
 }
 fn open_exclusive(
     path: &std::path::Path,
@@ -216,15 +219,70 @@ impl Redirections {
             connected,
             changed: Default::default(),
             workers: Vec::new(),
+            #[cfg(windows)]
+            relay_append: false,
         }
     }
     pub fn apply(&mut self, shell: &mut Shell<'_>, redirects: &[Redirect<'_>]) -> Result<()> {
+        if redirects.is_empty() {
+            return Ok(());
+        }
+        let producer = self.connected.get(&1) == Some(&Direction::Output);
+        let saved_stderr = if producer {
+            None
+        } else {
+            self.fds.get(&2).and_then(Clone::clone)
+        };
+        self.apply_inner(shell, redirects, saved_stderr.as_ref())?;
+        // A producer runs in its own subshell. Closing its pipe leaves no
+        // saved stdout to restore, so a builtin must report a failed write.
+        if producer && self.fds.get(&1).is_some_and(Option::is_none) {
+            self.changed.remove(&1);
+        }
+        Ok(())
+    }
+
+    pub fn apply_stage(
+        &mut self,
+        shell: &mut Shell<'_>,
+        redirects: &[Redirect<'_>],
+        pipe_err: bool,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        {
+            self.relay_append = true;
+        }
+        self.apply_inner(shell, redirects, None)?;
+        if pipe_err {
+            self.pipe_stderr()?;
+        }
+        Ok(())
+    }
+
+    fn apply_inner(
+        &mut self,
+        shell: &mut Shell<'_>,
+        redirects: &[Redirect<'_>],
+        saved_stderr: Option<&Arc<File>>,
+    ) -> Result<()> {
         for redir in redirects {
             let input = redir.operator.starts_with('<');
+            let mut allocate = None;
             let fd = match redir.fd {
                 Some(s) if s.starts_with('{') && s.ends_with('}') => {
                     let key = &s[1..s.len() - 1];
-                    if matches!(redir.operator, "<&" | ">&") && redir.target == "-" {
+                    let closing = matches!(redir.operator, "<&" | ">&") && redir.target == "-";
+                    if shell.current(key).readonly {
+                        let action = if closing {
+                            "close file descriptor from"
+                        } else {
+                            "allocate file descriptor to"
+                        };
+                        return Err(Fault::error(format!(
+                            "can't {action} readonly parameter {key}"
+                        )));
+                    }
+                    if closing {
                         let fd = shell
                             .get(key)
                             .and_then(|v| String::from_utf8(v.scalar()).ok()?.parse::<i32>().ok())
@@ -238,24 +296,18 @@ impl Redirections {
                         fd
                     } else {
                         if !shell.options.contains("clobber")
-                            && let Some(n) = shell.get(key).and_then(|v| {
-                                String::from_utf8(v.scalar()).ok()?.parse::<i32>().ok()
-                            })
-                            && n >= 10
+                            && let Some(n) = shell.get(key).and_then(descriptor_value)
+                            // Standard streams and allocated descriptors are protected.
+                            // Explicit single-digit redirects (3..9) are not.
+                            && (matches!(n, 0..=2) || n >= 10)
                             && self.fds.get(&n).is_some_and(Option::is_some)
                         {
                             return Err(Fault::error(format!(
                                 "can't clobber parameter {key} containing file descriptor {n}"
                             )));
                         }
-                        let fd = shell.unused_descriptor(&self.fds)?;
-                        shell.assign(
-                            key,
-                            super::Data::Scalar(fd.to_string().into_bytes()),
-                            false,
-                            &self.fds,
-                        )?;
-                        fd
+                        allocate = Some(key);
+                        shell.unused_descriptor(&self.fds)?
                     }
                 }
                 Some(s) => s
@@ -265,81 +317,142 @@ impl Redirections {
                     .ok_or_else(|| Fault::unsupported(format!("descriptor {s}")))?,
                 None => i32::from(!input),
             };
-            self.changed.insert(fd);
-            let mut both = redir.operator.starts_with("&>")
-                || redir.operator.starts_with(">>&")
-                || matches!(redir.operator, ">&|" | ">&!");
-            let file = if redir.operator == "<"
-                && let Some(code) = redir
-                    .target
-                    .strip_prefix("<(")
-                    .and_then(|s| s.strip_suffix(')'))
-            {
-                key_span!(Spawn);
-                Arc::new(shell.substitution_reader(&word::bytes(code, shell.encoding), &self.fds)?)
-            } else if let Some(i) = redir.document {
-                let doc = &shell.script.documents[i];
-                let body = if doc.quoted {
-                    word::bytes(&doc.text, shell.encoding)
-                } else {
-                    shell
-                        .fields(&doc.text, &self.fds, crate::expansion::Mode::HereDoc)?
-                        .into_iter()
-                        .map(|f| f.bytes)
-                        .collect::<Vec<_>>()
-                        .join(&b' ')
-                };
-                self.here_input(body, 64 << 20)?
-            } else {
-                if !matches!(redir.operator, "<<<" | ">&" | "<&") {
-                    let names = if shell.options.contains("multios") {
-                        shell.expand_words(&[redir.target], &self.fds)?
-                    } else {
-                        vec![shell.scalar(redir.target, &self.fds)?]
-                    };
-                    if names.is_empty() {
-                        return Err(Fault::error(format!(
-                            "redirection failed (no match): {}",
-                            redir.target
-                        )));
-                    }
-                    for bytes in names {
-                        let file = open_target(shell, redir.operator, &bytes)?;
-                        self.attach(shell, fd, file, input, both)?;
-                    }
-                    continue;
+            self.apply_one(shell, redir, fd, input, saved_stderr)?;
+            // The target can refer to the old value. A failed open or dup
+            // must leave that value intact.
+            if let Some(key) = allocate {
+                let new = !shell.variables.contains_key(key) && shell.get(key).is_none();
+                shell.assign(
+                    key,
+                    Data::Scalar(fd.to_string().into_bytes()),
+                    false,
+                    &self.fds,
+                )?;
+                if new && let Some(param) = shell.variables.get_mut(key) {
+                    param.number = Numeric::Integer(10);
+                    param.numeric_value = Some(crate::arithmetic::Number::Int(fd.into()));
                 }
-                let bytes = shell.scalar(redir.target, &self.fds)?;
-                let name = String::from_utf8_lossy(&bytes);
-                match redir.operator {
-                    "<<<" => {
-                        let mut bytes = bytes;
-                        bytes.push(b'\n');
-                        self.here_input(bytes, 64 << 20)?
-                    }
-                    ">&" | "<&" if name == "p" => shell.coprocess_fd(!input)?,
-                    ">&" | "<&" if name == "-" => {
-                        self.fds.insert(fd, None);
-                        self.connected.remove(&fd);
-                        continue;
-                    }
-                    ">&" | "<&" if name.parse::<i32>().is_ok() => {
-                        let from = name.parse::<i32>().unwrap();
-                        self.fds
-                            .get(&from)
-                            .and_then(Clone::clone)
-                            .ok_or_else(|| Fault::error(format!("bad file descriptor: {name}")))?
-                    }
-                    ">&" => {
-                        both = true;
-                        open_target(shell, redir.operator, &bytes)?
-                    }
-                    op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),
+            }
+            // Brace descriptors belong to the shell, even on ordinary
+            // commands. A dup can retain an earlier relay, including a chain
+            // of multios. Reap those workers when their endpoints close.
+            if redir.fd.is_some_and(|s| s.starts_with('{')) {
+                let file = self.fds.get(&fd).cloned().flatten();
+                if let Some(endpoint) = &file
+                    && self
+                        .workers
+                        .iter()
+                        .any(|r| r.endpoint.as_ptr() == Arc::as_ptr(endpoint))
+                {
+                    self.persist(&shell.persistent_relays);
                 }
-            };
-            self.attach(shell, fd, file, input, both)?;
+                shell.persist_descriptor(fd, file);
+            }
         }
         Ok(())
+    }
+
+    fn apply_one(
+        &mut self,
+        shell: &mut Shell<'_>,
+        redir: &Redirect<'_>,
+        fd: i32,
+        input: bool,
+        saved_stderr: Option<&Arc<File>>,
+    ) -> Result<()> {
+        let mut both = redir.operator.starts_with("&>")
+            || redir.operator.starts_with(">>&")
+            || matches!(redir.operator, ">&|" | ">&!");
+        let file = if redir.operator == "<"
+            && let Some(code) = redir
+                .target
+                .strip_prefix("<(")
+                .and_then(|s| s.strip_suffix(')'))
+        {
+            key_span!(Spawn);
+            Arc::new(shell.substitution_reader(&word::bytes(code, shell.encoding), &self.fds)?)
+        } else if let Some(i) = redir.document {
+            let doc = &shell.script.documents[i];
+            let body = if doc.quoted {
+                word::bytes(&doc.text, shell.encoding)
+            } else {
+                shell
+                    .fields(&doc.text, &self.fds, crate::expansion::Mode::HereDoc)?
+                    .into_iter()
+                    .map(|f| f.bytes)
+                    .collect::<Vec<_>>()
+                    .join(&b' ')
+            };
+            self.here_input(body, 64 << 20)?
+        } else {
+            if !matches!(redir.operator, "<<<" | ">&" | "<&") {
+                let names = if shell.options.contains("multios") {
+                    shell.expand_words(&[redir.target], &self.fds)?
+                } else {
+                    vec![shell.scalar(redir.target, &self.fds)?]
+                };
+                if names.is_empty() {
+                    return Err(Fault::error(format!(
+                        "redirection failed (no match): {}",
+                        redir.target
+                    )));
+                }
+                for bytes in names {
+                    let file = open_target(shell, redir.operator, &bytes)?;
+                    #[cfg(windows)]
+                    let file = if self.relay_append
+                        && fd < 10
+                        && (redir.operator.starts_with(">>") || redir.operator.starts_with("&>>"))
+                    {
+                        self.append_output(file)?
+                    } else {
+                        file
+                    };
+                    self.attach(shell, fd, file, input, both)?;
+                }
+                return Ok(());
+            }
+            let bytes = shell.scalar(redir.target, &self.fds)?;
+            let name = String::from_utf8_lossy(&bytes);
+            match redir.operator {
+                "<<<" => {
+                    let mut bytes = bytes;
+                    bytes.push(b'\n');
+                    self.here_input(bytes, 64 << 20)?
+                }
+                ">&" | "<&" if name == "p" => shell.coprocess_fd(!input)?,
+                ">&" | "<&" if name == "-" => {
+                    self.changed.insert(fd);
+                    self.fds.insert(fd, None);
+                    self.connected.remove(&fd);
+                    return Ok(());
+                }
+                ">&" | "<&" if let Ok(from) = name.parse::<i32>() => {
+                    self.duplicate(from, saved_stderr)?
+                }
+                ">&" => {
+                    both = true;
+                    open_target(shell, redir.operator, &bytes)?
+                }
+                op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),
+            }
+        };
+        self.attach(shell, fd, file, input, both)
+    }
+
+    // MSYS treats an inherited FILE_APPEND_DATA handle without FILE_WRITE_DATA
+    // as unwritable. Keep atomic append in the shell and give the command a pipe.
+    #[cfg(windows)]
+    fn append_output(&mut self, file: Arc<File>) -> io::Result<Arc<File>> {
+        let (read, write) = platform::pipe()?;
+        let endpoint = Arc::new(write);
+        let worker =
+            thread::Builder::new().spawn(move || relay(Direction::Output, read, [&mut &*file]))?;
+        self.workers.push(Relay {
+            endpoint: Arc::downgrade(&endpoint),
+            worker,
+        });
+        Ok(endpoint)
     }
 
     fn attach(
@@ -350,6 +463,7 @@ impl Redirections {
         input: bool,
         both: bool,
     ) -> Result<()> {
+        self.changed.insert(fd);
         if !shell.options.contains("multios") {
             self.connected.remove(&fd);
         }
@@ -372,12 +486,20 @@ impl Redirections {
         Ok(())
     }
 
+    fn duplicate(&mut self, from: i32, saved_stderr: Option<&Arc<File>>) -> Result<Arc<File>> {
+        if let Some(Some(file)) = self.fds.get(&from) {
+            return Ok(file.clone());
+        }
+        // zsh unwinds earlier stderr redirections before reporting a failed
+        // dup. A separate pipeline stage has no saved stderr to restore.
+        if self.changed.contains(&2) {
+            self.fds.insert(2, saved_stderr.cloned());
+        }
+        Err(Fault::error(format!("{from}: bad file descriptor")))
+    }
+
     pub fn pipe_stderr(&mut self) -> Result<()> {
-        let stdout = self
-            .fds
-            .get(&1)
-            .and_then(Clone::clone)
-            .ok_or_else(|| Fault::error("bad file descriptor: 1"))?;
+        let stdout = self.duplicate(1, None)?;
         self.connect(2, stdout, Direction::Output)
     }
 
@@ -426,12 +548,22 @@ impl Redirections {
     }
 }
 
+// zsh accepts a decimal value with leading whitespace, including an empty
+// scalar as zero. An expression such as "12+0" isn't a descriptor number.
+fn descriptor_value(value: Data) -> Option<i32> {
+    let bytes = value.scalar();
+    let text = std::str::from_utf8(bytes.trim_ascii_start()).ok()?;
+    if text.is_empty() {
+        Some(0)
+    } else {
+        text.parse().ok()
+    }
+}
+
 /// Write `bytes` to `fd`.
 ///
-/// A closed descriptor that this simple command did not itself redirect is the
-/// A04 case: zsh warns `write error: bad file descriptor` and keeps the
-/// command status. Closing the descriptor on the command (`print x >&-`)
-/// discards the write with no diagnostic.
+/// An inherited close or a closed pipeline output warns without changing
+/// status. A temporary close on the builtin itself discards the write.
 pub(crate) fn write_fd(
     shell: &mut Shell<'_>,
     fds: &Descriptors,
@@ -532,6 +664,286 @@ mod tests {
             "print local >&-\necho local >&-\nexec >&-\nprint hidden >&-\necho hidden >&-\ntrue",
         );
         assert_eq!((status, out, err), (0, String::new(), String::new()));
+    }
+
+    // Status, stdout and stderr from zsh 5.9 -fc.
+    fn check_output(source: &str, expected: (i32, &str, &str)) {
+        let (status, out, err) = run_with_pipes(source);
+        assert_eq!((status, out.as_str(), err.as_str()), expected, "{source}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn allocated_copy_of_append_output_keeps_the_relay_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let mut io = Redirections::new(Descriptors::new(), Connected::new());
+        let script = zeta_parse::parse(": >>out {fd}>&1").unwrap();
+        let redirects = &script.list[0].first.commands[0].redirections;
+        io.apply_stage(&mut session.shell, redirects, false)
+            .unwrap();
+        // Joining this relay at command completion would wait for the
+        // descriptor that the next command is about to use.
+        assert!(!io.has_relays());
+        io.finish().unwrap();
+        session.shell.update_descriptors(0, &mut session.fds);
+        session
+            .shell
+            .evaluate(b"print ok >&$fd; : {fd}>&-", "zsh", &session.fds)
+            .unwrap();
+        session.fds.clear();
+        session.shell.close_redirections().unwrap();
+        assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), b"ok\n");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn append_stage_relays_writes_to_an_append_only_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        std::fs::write(&path, b"first\n").unwrap();
+        let mut session =
+            crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let mut io = Redirections::new(Descriptors::new(), Connected::new());
+        let redirect = Redirect {
+            fd: None,
+            operator: ">>",
+            target: "out",
+            document: None,
+        };
+        io.apply_stage(&mut session.shell, &[redirect], false)
+            .unwrap();
+        assert!(io.has_relays());
+        platform::file(&io.fds, 1)
+            .unwrap()
+            .write_all(b"second\n")
+            .unwrap();
+        io.finish().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"first\nsecond\n");
+    }
+
+    #[test]
+    fn noclobber_protects_open_descriptor_parameters() {
+        for (cmd, op) in [("exec", ">"), ("exec", ">|"), (":", ">")] {
+            let dir = tempfile::tempdir().unwrap();
+            let source =
+                format!("setopt noclobber; {cmd} {{fd}}>first; print $fd; {cmd} {{fd}}{op}second");
+            let (status, out, err) = crate::tests::eval_at(&source, dir.path());
+            // The actual number depends on the descriptors inherited by zsh.
+            let fd: i32 = out.trim().parse().unwrap();
+            assert_eq!(status.last, 1);
+            assert_eq!(
+                err,
+                format!("zsh:1: can't clobber parameter fd containing file descriptor {fd}\n")
+            );
+            assert!(!dir.path().join("second").exists());
+        }
+        for (value, fd) in [("1", 1), ("\" 1\"", 1), ("", 0)] {
+            check_output(
+                &format!("setopt noclobber; fd={value}; exec {{fd}}>&1"),
+                (
+                    1,
+                    "",
+                    &format!("zsh:1: can't clobber parameter fd containing file descriptor {fd}\n"),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_parameters_preserve_existing_types() {
+        check_output(
+            "setopt noclobber; exec {fd}>&1; print ${(t)fd}; exec {fd}>&-",
+            (0, "integer\n", ""),
+        );
+        check_output(
+            "setopt noclobber; fd=85; exec {fd}>&1; print ${(t)fd}; exec {fd}>&-",
+            (0, "scalar\n", ""),
+        );
+    }
+
+    #[test]
+    fn redirect_only_exec_restores_prefix_assignments_unless_posix() {
+        for (prefix, expected) in [("", "before\n"), ("setopt posixbuiltins; ", "after\n")] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = format!(
+                "({prefix}x=before; x=after exec >log; print $x); read line <log; print $line"
+            );
+            let (status, out, err) = crate::tests::eval_at(&source, dir.path());
+            assert_eq!((status.last, out.as_str(), err.as_str()), (0, expected, ""));
+        }
+    }
+
+    #[test]
+    fn descriptor_allocation_uses_the_old_value_until_open_succeeds() {
+        for source in [
+            r#"setopt noclobber; exec {fd}>first; other="${fd}+0"; exec {other}>second; print ok >&$other; read line <second; print $line"#,
+            "setopt noclobber; exec {fd}>first; exec {fd}>&-; exec {fd}>second; print ok >&$fd; read line <second; print $line",
+            "setopt noclobber; : {fd}>first; : {fd}>&-; : {fd}>second; print ok >&$fd; read line <second; print $line",
+            "fd=target; exec {fd}>$fd; print ok >&$fd; read line <target; print $line",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (status, out, err) = crate::tests::eval_at(source, dir.path());
+            assert_eq!(
+                (status.last, out.as_str(), err.as_str()),
+                (0, "ok\n", ""),
+                "{source}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) =
+            crate::tests::eval_at("fd=old; exec {fd}>bad/path; print $fd", dir.path());
+        assert_eq!((status.last, out.as_str()), (0, "old\n"));
+        assert_eq!(err, "zsh:1: no such file or directory: bad/path\n");
+    }
+
+    #[test]
+    fn readonly_descriptor_parameters_reject_open_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) =
+            crate::tests::eval_at("typeset -r fd; print skip {fd}>hidden", dir.path());
+        assert_eq!((status.last, out.as_str()), (1, ""));
+        assert_eq!(
+            err,
+            "zsh:1: can't allocate file descriptor to readonly parameter fd\n"
+        );
+        assert!(!dir.path().join("hidden").exists());
+        check_output(
+            "exec {fd}>&1\ntypeset -r fd\nexec {fd}>&-",
+            (
+                1,
+                "",
+                "zsh:3: can't close file descriptor from readonly parameter fd\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn startup_posix_builtins_controls_redirect_errors() {
+        for (enabled, expected) in [(true, 1), (false, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut session =
+                crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+            session.shell.options.remove("interactive");
+            let mut options = crate::StartupOptions::default().session(false, false, true);
+            options.posix_builtins = Some(enabled);
+            options.apply(&mut session.shell, &session.fds).unwrap();
+            let status = session
+                .shell
+                .evaluate(b"set >&9; print after", "zsh", &session.fds)
+                .unwrap();
+            assert_eq!(status, expected);
+        }
+    }
+
+    #[test]
+    fn posix_special_builtin_redirect_failures_end_the_script() {
+        for (cmd, status, out) in [
+            ("exec", 1, ""),
+            ("set", 1, ""),
+            ("command set", 0, "output\n"),
+            ("echo", 0, "output\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source =
+                format!("setopt posixbuiltins\n{cmd} >./nonexistent/nonexistent\necho output");
+            let (result, stdout, stderr) = crate::tests::eval_at(&source, dir.path());
+            assert_eq!((result.last, stdout.as_str()), (status, out), "{source}");
+            assert_eq!(
+                stderr,
+                "zsh:2: no such file or directory: ./nonexistent/nonexistent\n"
+            );
+        }
+        check_output(
+            "setopt posixbuiltins; set >&9 || print or; print after",
+            (1, "", "zsh:1: 9: bad file descriptor\n"),
+        );
+        check_output(
+            "setopt posixbuiltins; set() { print shadow; }; set >&9; print after",
+            (0, "after\n", "zsh:1: 9: bad file descriptor\n"),
+        );
+    }
+
+    #[test]
+    fn closed_stdout_duplication_fails_before_execution() {
+        for source in [
+            "{ print x } >&- 2>&1",
+            "print hi >&- 2>&01",
+            "print hi 1>&- 0<&1",
+            "print hi 2>&1 >&- 3>&1",
+            "print hi 2>&- >&- 3>&1",
+        ] {
+            check_output(source, (1, "", "zsh:1: 1: bad file descriptor\n"));
+        }
+        check_output(
+            "f() { print hi 2>&1 }; f >&-",
+            (1, "", "f: 1: bad file descriptor\n"),
+        );
+        check_output(
+            "{ print x } 2>&1 >&-",
+            (0, "zsh:1: write error: bad file descriptor\n", ""),
+        );
+    }
+
+    #[test]
+    fn closed_stdout_distinguishes_writes_from_explicit_fd_selection() {
+        check_output("print hi >&-", (0, "", ""));
+        check_output(
+            "print -u1 hi >&-",
+            (1, "", "zsh:print:1: bad file number: 1\n"),
+        );
+        check_output(
+            "exec >&-; printf foo",
+            (0, "", "zsh:1: write error: bad file descriptor\n"),
+        );
+        check_output(
+            "f() { print hi; false }; f >&-",
+            (1, "", "f: write error: bad file descriptor\n"),
+        );
+    }
+
+    #[test]
+    fn closed_stdout_on_a_pipe_warns_only_for_a_producer_write() {
+        for source in [
+            "print hi >&- | :; print $pipestatus",
+            "echo hi >&- | :; print $pipestatus",
+            "printf hi >&- | :; print $pipestatus",
+        ] {
+            check_output(
+                source,
+                (0, "0 0\n", "zsh:1: write error: bad file descriptor\n"),
+            );
+        }
+        for source in [
+            ": | print hi >&-; print $pipestatus",
+            "{ print hi >&- } | :; print $pipestatus",
+            "print -n >&- | :; print $pipestatus",
+        ] {
+            check_output(source, (0, "0 0\n", ""));
+        }
+        check_output(
+            "print hi 2>&1 >&- | read x; print $pipestatus $x",
+            (0, "0 0 zsh:1: write error: bad file descriptor\n", ""),
+        );
+    }
+
+    #[test]
+    fn closed_stdout_pipe_stderr_matches_explicit_duplication() {
+        for source in [
+            "print hi >&- |& read x; print $pipestatus",
+            "print hi >&- 2>&1 | read x; print $pipestatus",
+        ] {
+            check_output(source, (0, "1 1\n", "zsh:1: 1: bad file descriptor\n"));
+        }
+        check_output(
+            "print hi 2>&1 >&- |& read x; print $pipestatus $x",
+            (0, "1 1\n", ""),
+        );
+        check_output(
+            "setopt pipefail; print hi >&- |& :",
+            (1, "", "zsh:1: 1: bad file descriptor\n"),
+        );
     }
 
     #[test]

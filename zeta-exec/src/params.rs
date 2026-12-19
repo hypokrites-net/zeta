@@ -314,6 +314,8 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
+pub(super) const DEFAULT_FLOAT_PRECISION: usize = 10;
+
 #[derive(PartialEq, Default, Clone, Copy)]
 pub(crate) enum Numeric {
     #[default]
@@ -742,11 +744,13 @@ impl Shell<'_> {
         if path_scalar(name).is_some() {
             return Some(self.current(name).data);
         }
-        if !self.variables.contains_key(name)
-            && self.modules.resolve('p', name)
-            && let Some(value) = self.module_parameter(name)
-        {
-            return Some(value);
+        if !self.variables.contains_key(name) && self.modules.resolve('p', name) {
+            if name == "functions_source" {
+                return Some(self.functions.sources());
+            }
+            if let Some(value) = self.module_parameter(name) {
+                return Some(value);
+            }
         }
         let scalar = match name {
             "?" | "status" => self.last.to_string(),
@@ -1135,6 +1139,11 @@ impl Shell<'_> {
             return p.clone();
         }
         let dynamic = match name {
+            "functions_source"
+                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
+            {
+                Some(self.functions.sources())
+            }
             "sysparams" | "errnos" | "exint" | "exstr" | "exarr"
                 if self.modules.available('p', name) && !self.variables.contains_key(name) =>
             {
@@ -1694,7 +1703,12 @@ impl Shell<'_> {
                     } else {
                         vec![]
                     };
-                    let (mut start, end) = self.resolve_indices(index, values.len(), Some(name))?;
+                    let range = self.search_indices(current, index, fds)?;
+                    let (mut start, end) = self.resolve_indices(
+                        range.as_deref().unwrap_or(index),
+                        values.len(),
+                        Some(name),
+                    )?;
                     if start < 0 && end < 0 && index.trim_start().starts_with('-') {
                         values.splice(0..0, data.fields());
                         *current = if scalar {
@@ -1923,6 +1937,40 @@ impl Shell<'_> {
         self.scalar(&spelling, fds)
     }
 
+    // Reads and writes use the same forward/reverse searches, including
+    // the positions just outside the array when a pattern is absent.
+    fn search_indices(
+        &mut self,
+        data: &Data,
+        sub: &str,
+        fds: &Descriptors,
+    ) -> Result<Option<String>> {
+        let (left, right) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
+        let mut search = |expr: &str, endpoint| -> Result<Option<String>> {
+            if !expr.starts_with('(')
+                || !SearchFlags::prefix(expr).is_ok_and(|(f, _)| !f.mode.is_empty())
+            {
+                return Ok(None);
+            }
+            let value = self
+                .subscript_part(data.clone(), expr, fds, endpoint, true)?
+                .unwrap_or_default()
+                .scalar();
+            Ok(Some(String::from_utf8_lossy(&value).into_owned()))
+        };
+        let start = search(left, false)?;
+        let Some(right) = right else { return Ok(start) };
+        let end = search(right, true)?;
+        if start.is_none() && end.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "{},{}",
+            start.as_deref().unwrap_or(left),
+            end.as_deref().unwrap_or(right)
+        )))
+    }
+
     pub fn subscript(&mut self, data: Data, sub: &str, fds: &Descriptors) -> Result<Option<Data>> {
         if matches!(sub, "@" | "*") {
             return Ok(Some(data));
@@ -1998,21 +2046,9 @@ impl Shell<'_> {
         }
         if !index_only
             && !matches!(data, Data::Association(_))
-            && let Some((left, right)) = range
-            && (!flag.is_empty() || right.starts_with('('))
+            && range.is_some()
+            && let Some(range) = self.search_indices(&data, whole, fds)?
         {
-            let first = &whole[..whole.len() - sub.len() + left.len()];
-            let mut index = |expr: &str, endpoint| -> Result<String> {
-                if !expr.starts_with('(') {
-                    return Ok(expr.to_owned());
-                }
-                let value = self
-                    .subscript_part(data.clone(), expr, fds, endpoint, true)?
-                    .unwrap_or_default()
-                    .scalar();
-                Ok(String::from_utf8_lossy(&value).into_owned())
-            };
-            let range = format!("{},{}", index(first, false)?, index(right, true)?);
             return self.subscript(data, &range, fds);
         }
         let key = if flags.exact && !flag.is_empty() {
@@ -2375,6 +2411,8 @@ impl Parameter {
                     flags.push_str(&base.to_string());
                 }
             }
+            Numeric::Fixed(DEFAULT_FLOAT_PRECISION) => flags.push('F'),
+            Numeric::Scientific(DEFAULT_FLOAT_PRECISION) => flags.push('E'),
             Numeric::Fixed(p) => flags.push_str(&format!("F{p}")),
             Numeric::Scientific(p) => flags.push_str(&format!("E{p}")),
             _ => {}

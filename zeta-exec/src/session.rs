@@ -627,6 +627,7 @@ impl Interactive {
 
 pub struct SessionOptions {
     startup: StartupOptions,
+    pub posix_builtins: Option<bool>,
     login: bool,
     rcs: bool,
     global_rcs: bool,
@@ -636,6 +637,7 @@ impl StartupOptions {
     pub fn session(self, login: bool, rcs: bool, global_rcs: bool) -> SessionOptions {
         SessionOptions {
             startup: self,
+            posix_builtins: None,
             login,
             rcs,
             global_rcs,
@@ -646,6 +648,11 @@ impl StartupOptions {
 impl SessionOptions {
     pub(super) fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
         self.startup.apply(shell, fds)?;
+        if let Some(enabled) = self.posix_builtins {
+            shell
+                .option("posixbuiltins", enabled)
+                .map_err(|e| io::Error::other(e.message))?;
+        }
         if self.login {
             shell.options.insert("login");
         }

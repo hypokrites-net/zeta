@@ -105,6 +105,7 @@ impl Redisplay {
         hlgroups: Option<std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>,
         nearcolor: Option<NearColor>,
     ) -> Self {
+        e.deferred_paint = false;
         let mut listing = std::mem::take(&mut e.listing);
         if last_prompt && !listing.is_empty() {
             e.message = std::mem::take(&mut listing);
@@ -1205,7 +1206,18 @@ fn perform<T: Terminal>(
             || shell.completion_widgets.contains_key(&w)
             || completion::widget(w.trim_start_matches('.'))
         {
-            shell.with_refresh(|sh| sh.invoke(&w, &[], fds), t, &mut paint)
+            shell.with_refresh(
+                |sh| {
+                    // A widget may print or block before requesting a redraw.
+                    // Show the input batched during typeahead before its output.
+                    if sh.editor.as_ref().unwrap().deferred_paint {
+                        sh.paint_pending_redisplay()?;
+                    }
+                    sh.invoke(&w, &[], fds)
+                },
+                t,
+                &mut paint,
+            )
         } else {
             shell.invoke(&w, &[], fds)
         };
@@ -1358,7 +1370,9 @@ impl Interactive {
                         .then(|| self.shell.hlgroups.0.clone());
                     let exiting = self.shell.jump == Some(Jump::Exit);
                     let e = self.shell.editor.as_mut().unwrap();
-                    if (first_paint && integration.prompt) || !typeahead(e, &decoder, exiting) {
+                    e.deferred_paint =
+                        !(first_paint && integration.prompt) && typeahead(e, &decoder, exiting);
+                    if !e.deferred_paint {
                         let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
                         paint(term, &frame)?;
                     }
@@ -1397,6 +1411,7 @@ impl Interactive {
                 }
                 self.shell
                     .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
+                cursor.lock().unwrap().reset(term)?;
                 display.finish(term)
             })();
             let keys = if modkeys {
@@ -1828,7 +1843,8 @@ impl Shell<'_> {
                     .then(|| self.hlgroups.0.clone());
                 let exiting = self.jump == Some(Jump::Exit);
                 let e = self.editor.as_mut().unwrap();
-                if !typeahead(e, &decoder, exiting) {
+                e.deferred_paint = typeahead(e, &decoder, exiting);
+                if !e.deferred_paint {
                     let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
                     paint(term, &frame)?;
                 }
@@ -1854,6 +1870,7 @@ impl Shell<'_> {
             } else {
                 self.editor_hook("zle-line-finish", fds, term, &mut paint);
             }
+            cursor.lock().unwrap().reset(term)?;
             display.finish(term)
         })();
         let restore = cursor.into_inner().unwrap().finish(self, term);

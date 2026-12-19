@@ -205,9 +205,20 @@ struct Matchers {
     pairs: Vec<(char, char, bool)>,
     anchors: Vec<Anchor>,
     skip_left: bool,
+    skip_right: bool,
+    edges: Vec<Edge>,
     empty_matches: Vec<(char, bool)>,
     leading: Vec<(pattern::Pattern, bool)>,
     initial_runs: Vec<(pattern::Pattern, bool)>,
+}
+struct Edge {
+    end: bool,
+    keep: bool,
+    rule: EdgeRule,
+}
+enum EdgeRule {
+    Patterns(pattern::Pattern, pattern::Pattern),
+    Correspondence(Vec<(char, char)>),
 }
 struct Anchor {
     boundary: pattern::Pattern,
@@ -303,7 +314,16 @@ impl Matchers {
         &self,
         prefix: &str,
         word: &str,
+        remaining: usize,
+    ) -> Option<Vec<usize>> {
+        self.match_path_with_skip(prefix, word, remaining, self.skip_left)
+    }
+    fn match_path_with_skip(
+        &self,
+        prefix: &str,
+        word: &str,
         mut remaining: usize,
+        skip: bool,
     ) -> Option<Vec<usize>> {
         // Keep one predecessor per reachable boundary. A later occurrence
         // of an anchor can succeed when the following literal did not fit.
@@ -335,7 +355,7 @@ impl Matchers {
                         remaining = remaining.checked_sub(1)?;
                         next.insert(scanned_until, start);
                     }
-                    if !(previous.is_none() && self.skip_left
+                    if !(previous.is_none() && skip
                         || anchors
                             .iter()
                             .any(|a| a.multiple || !accepts(&a.boundary, w)))
@@ -415,11 +435,37 @@ impl Matchers {
                     .zip(b)
                     .map(|(l, r)| (l, r, spec.starts_with('M'))),
             );
+        } else if matches!(spec, "b:=*" | "b:=**" | "l:|=**") {
+            self.skip_left = true;
+        } else if matches!(spec, "e:=*" | "e:=**") {
+            self.skip_right = true;
         } else if matches!(kind, "b" | "B") && patterns.ends_with('=') && patterns.len() > 1 {
             self.initial_runs.push((
                 shell.compile_pattern(&patterns.as_bytes()[..patterns.len() - 1])?,
                 kind == "B",
             ));
+        } else if matches!(kind, "b" | "B" | "e" | "E") {
+            let (line, word) = patterns.split_once('=').ok_or_else(invalid)?;
+            self.edges.push(Edge {
+                end: matches!(kind, "e" | "E"),
+                keep: matches!(kind, "B" | "E"),
+                rule: if let (Some(a), Some(b)) = (
+                    line.strip_prefix('{').and_then(|s| s.strip_suffix('}')),
+                    word.strip_prefix('{').and_then(|s| s.strip_suffix('}')),
+                ) {
+                    let a = letters(a).ok_or_else(invalid)?;
+                    let b = letters(b).ok_or_else(invalid)?;
+                    if a.len() != b.len() {
+                        return Err(invalid());
+                    }
+                    EdgeRule::Correspondence(a.into_iter().zip(b).collect())
+                } else {
+                    EdgeRule::Patterns(
+                        shell.compile_pattern(line.as_bytes())?,
+                        shell.compile_pattern(word.as_bytes())?,
+                    )
+                },
+            });
         } else if matches!(kind, "l" | "L") && patterns.starts_with('|') && patterns.ends_with('=')
         {
             self.leading.push((
@@ -466,6 +512,7 @@ impl Matchers {
         if !self.anchors.is_empty()
             && self.empty_matches.is_empty()
             && self.leading.is_empty()
+            && self.edges.is_empty()
             && self.initial_runs.is_empty()
         {
             // When the text to the right already matches the word ending, the
@@ -490,6 +537,56 @@ impl Matchers {
         }
         if let Some(result) = self.complete_body(prefix, suffix, word) {
             return Some(result);
+        }
+        for edge in &self.edges {
+            let typed = if edge.end { suffix } else { prefix };
+            if typed.is_empty() {
+                continue;
+            }
+            let split = |s: &str, pat: &pattern::Pattern| {
+                let mut cuts = s.char_indices().map(|(i, _)| i).chain([s.len()]);
+                if edge.end {
+                    cuts.rfind(|&i| pat.matches(&s.as_bytes()[i..]))
+                } else {
+                    cuts.find(|&i| pat.matches(&s.as_bytes()[..i]))
+                }
+            };
+            let (Some(i), Some(j)) = (match &edge.rule {
+                EdgeRule::Patterns(a, b) => (split(typed, a), split(word, b)),
+                EdgeRule::Correspondence(pairs) => {
+                    let outer = |s: &str| {
+                        if edge.end {
+                            s.chars().next_back()
+                        } else {
+                            s.chars().next()
+                        }
+                    };
+                    let Some(pair) = outer(typed).zip(outer(word)) else {
+                        continue;
+                    };
+                    if !pairs.contains(&pair) {
+                        continue;
+                    }
+                    let cut = |s: &str, c: char| {
+                        if edge.end {
+                            s.len() - c.len_utf8()
+                        } else {
+                            c.len_utf8()
+                        }
+                    };
+                    (Some(cut(typed, pair.0)), Some(cut(word, pair.1)))
+                }
+            }) else {
+                continue;
+            };
+            if edge.end {
+                if let Some(value) = self.complete_body(prefix, &suffix[..i], &word[..j]) {
+                    return Some(value + if edge.keep { &suffix[i..] } else { &word[j..] });
+                }
+            } else if let Some(value) = self.complete_body(&prefix[i..], suffix, &word[j..]) {
+                let start = if edge.keep { &prefix[..i] } else { &word[..j] };
+                return Some(format!("{start}{value}"));
+            }
         }
         if !self.initial_runs.is_empty() {
             let mut rest = prefix;
@@ -538,6 +635,19 @@ impl Matchers {
     }
 
     fn complete_body(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
+        if self.skip_left
+            && self.anchors.is_empty()
+            && self.empty_matches.is_empty()
+            && !prefix.is_empty()
+        {
+            let path = self.match_path(prefix, word)?;
+            let i = *path.first()?;
+            return Some(word[..i].to_owned() + &self.complete_from(prefix, suffix, &word[i..])?);
+        }
+        self.complete_from(prefix, suffix, word)
+    }
+
+    fn complete_from(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
         let mut rest = word;
         let mut result = String::new();
         let mut previous = None;
@@ -573,6 +683,22 @@ impl Matchers {
             result.push_str(&rest[..i]);
             result.push(spelling);
             rest = &rest[i + c.len_utf8()..];
+        }
+        if self.skip_right && !suffix.is_empty() {
+            let reversed: String = rest.chars().rev().collect();
+            let typed: String = suffix.chars().rev().collect();
+            let path = self.match_path_with_skip(&typed, &reversed, MATCH_STATES, true)?;
+            let mut ending = String::new();
+            let mut start = 0;
+            for (line, i) in typed.chars().zip(path) {
+                let c = reversed[i..].chars().next()?;
+                ending.push_str(&reversed[start..i]);
+                ending.push(self.spelling(line, c)?);
+                start = i + c.len_utf8();
+            }
+            result.push_str(&rest[..rest.len() - start]);
+            result.extend(ending.chars().rev());
+            return Some(result);
         }
         let mut ending = Vec::new();
         for line in suffix.chars().rev() {
@@ -1362,7 +1488,15 @@ impl Shell<'_> {
         let editor = self.editor.as_mut().unwrap();
         // _prefix moves the right buffer to ISUFFIX. Keep those original
         // characters in the editor, including during common-prefix insertion.
-        if !ctx.suffix.is_empty() && matches.iter().all(|m| m.ignored_suffix == ctx.suffix) {
+        let raw_suffix: String = editor.line.text[editor.line.cursor..ctx.range.end]
+            .iter()
+            .collect();
+        if !raw_suffix.is_empty()
+            && matches.iter().all(|m| {
+                m.ignored_suffix == raw_suffix
+                    || (!ctx.suffix.is_empty() && m.ignored_suffix == ctx.suffix)
+            })
+        {
             ctx.range.end = editor.line.cursor;
             for m in &mut matches {
                 m.word.truncate(m.word.len() - m.ignored_suffix.len());
@@ -1581,19 +1715,105 @@ impl Shell<'_> {
         let mut prefix = self.setting("PREFIX", "");
         let mut suffix = self.setting("SUFFIX", "");
         if name == "compset" {
-            let (flag, pat, occurrence) = match args {
-                [flag, pat] => (flag, pat, 1),
-                [flag, count, pat] if matches!(flag.as_slice(), b"-P" | b"-S") => {
-                    let n = std::str::from_utf8(count)
-                        .ok()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .filter(|n| *n != 0)
-                        .ok_or_else(|| Fault::error("invalid count"))?;
-                    (flag, pat, n)
-                }
-                _ => return Err(Fault::error("compset: option and argument required")),
+            let Some((flag, params)) = args.split_first() else {
+                return Ok(1);
             };
-            let pattern = self.compile_pattern(pat)?;
+            let number = |v: &[u8]| {
+                let text = String::from_utf8_lossy(v);
+                let text = text.trim_start();
+                let digits = text.trim_start_matches(['+', '-']);
+                let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+                text[..text.len() - digits.len() + len]
+                    .parse::<isize>()
+                    .unwrap_or(0)
+            };
+            if matches!(flag.as_slice(), b"-n" | b"-N" | b"-q") {
+                let words = self.get("words").unwrap_or_default().fields();
+                let current = self.setting("CURRENT", "1").parse::<usize>().unwrap_or(0);
+                if current == 0 || current > words.len() {
+                    return Ok(1);
+                }
+                let (selected, position) = if flag == b"-q" && params.is_empty() {
+                    let line = Line {
+                        text: prefix.chars().chain(suffix.chars()).collect(),
+                        cursor: prefix.chars().count(),
+                        ..Default::default()
+                    };
+                    let ctx = Context::new(&line);
+                    let raw = String::from_utf8_lossy(&words[current - 1]);
+                    let quote = raw.chars().next().filter(|c| matches!(c, '\'' | '"'));
+                    let mut left = self.setting("QIPREFIX", "");
+                    let mut right = String::new();
+                    left.extend(quote);
+                    left.extend(&line.text[..ctx.range.start]);
+                    right.extend(&line.text[ctx.range.end..]);
+                    if raw.len() > 1 && quote.is_some_and(|q| raw.ends_with(q)) {
+                        right.extend(quote);
+                    }
+                    right.push_str(&self.setting("QISUFFIX", ""));
+                    for (name, value) in [
+                        ("QIPREFIX", left),
+                        ("QISUFFIX", right),
+                        ("PREFIX", ctx.prefix),
+                        ("SUFFIX", ctx.suffix),
+                    ] {
+                        self.assign(name, Data::Scalar(value.into_bytes()), false, fds)?;
+                    }
+                    (
+                        ctx.words.into_iter().map(String::into_bytes).collect(),
+                        ctx.current + 1,
+                    )
+                } else {
+                    let [first, tail @ ..] = params else {
+                        return Ok(1);
+                    };
+                    if tail.len() > 1 || flag == b"-q" {
+                        return Ok(1);
+                    }
+                    let (start, end) = if flag == b"-n" {
+                        let index = |v: &Vec<u8>| {
+                            let n = number(v);
+                            if n < 0 {
+                                (words.len() + 1).saturating_add_signed(n)
+                            } else {
+                                n as usize
+                            }
+                        };
+                        (
+                            index(first).saturating_sub(1),
+                            tail.first().map_or(words.len(), index).min(words.len()),
+                        )
+                    } else {
+                        let begin = self.compile_pattern(first)?;
+                        let Some(i) = words[..current - 1].iter().rposition(|w| begin.matches(w))
+                        else {
+                            return Ok(1);
+                        };
+                        let start = i + 1;
+                        let end = if let Some(last) = tail.first() {
+                            let stop = self.compile_pattern(last)?;
+                            (start..words.len())
+                                .find(|&i| stop.matches(&words[i]))
+                                .unwrap_or(words.len())
+                        } else {
+                            words.len()
+                        };
+                        (start, end)
+                    };
+                    if start >= current || current > end {
+                        return Ok(1);
+                    }
+                    (words[start..end].to_vec(), current - start)
+                };
+                self.assign("words", Data::Array(selected), false, fds)?;
+                self.assign(
+                    "CURRENT",
+                    Data::Scalar(position.to_string().into_bytes()),
+                    false,
+                    fds,
+                )?;
+                return Ok(0);
+            }
             let (value, pname, iname, from_end) = match flag.as_slice() {
                 b"-P" | b"-p" => (&mut prefix, "PREFIX", "IPREFIX", false),
                 b"-S" | b"-s" => (&mut suffix, "SUFFIX", "ISUFFIX", true),
@@ -1605,31 +1825,38 @@ impl Shell<'_> {
                 .chain([value.len()])
                 .collect();
             let cut = if flag[1].is_ascii_lowercase() {
-                let n = String::from_utf8_lossy(pat)
-                    .parse::<usize>()
-                    .map_err(|_| Fault::error("invalid count"))?;
+                let [count] = params else { return Ok(1) };
+                let n = number(count) as usize;
                 if n >= chars.len() {
                     return Ok(1);
                 }
                 chars[if from_end { chars.len() - 1 - n } else { n }]
-            } else if from_end {
-                let Some(i) = chars
-                    .iter()
-                    .copied()
-                    .filter(|&i| pattern.matches(&value.as_bytes()[i..]))
-                    .nth(occurrence - 1)
-                else {
-                    return Ok(1);
-                };
-                i
             } else {
-                let Some(i) = chars
-                    .iter()
-                    .copied()
-                    .rev()
-                    .filter(|&i| pattern.matches(&value.as_bytes()[..i]))
-                    .nth(occurrence - 1)
-                else {
+                // Positive counts start with the shortest nonempty match.
+                // The default (-1) counts from the longest instead.
+                let (occurrence, pat) = match params {
+                    [pat] => (-1, pat),
+                    [n, pat] => (number(n), pat),
+                    _ => return Ok(1),
+                };
+                if occurrence == 0 {
+                    return Ok(1);
+                }
+                let pattern = self.compile_pattern(pat)?;
+                let mut cuts = chars.into_iter().filter(|&i| {
+                    let part = if from_end {
+                        &value.as_bytes()[i..]
+                    } else {
+                        &value.as_bytes()[..i]
+                    };
+                    (!part.is_empty() || value.is_empty()) && pattern.matches(part)
+                });
+                let n = occurrence.unsigned_abs() - 1;
+                let Some(i) = (if from_end == (occurrence > 0) {
+                    cuts.nth_back(n)
+                } else {
+                    cuts.nth(n)
+                }) else {
                     return Ok(1);
                 };
                 i
@@ -1662,6 +1889,12 @@ impl Shell<'_> {
         let mut match_suffix = String::new();
         let mut before = self.setting("IPREFIX", "");
         let mut ignored_suffix = self.setting("ISUFFIX", "");
+        // Context::render supplies the opening quote itself.
+        let qleft = self.setting("QIPREFIX", "");
+        let qright = self.setting("QISUFFIX", "");
+        let quoted_context = qleft.starts_with(['\'', '"']);
+        before.insert_str(0, if quoted_context { &qleft[1..] } else { &qleft });
+        ignored_suffix.push_str(&qright);
         let mut after = String::new();
         let mut output = None;
         while let Some((arg, tail)) = args.split_first() {
@@ -1845,7 +2078,7 @@ impl Shell<'_> {
                 alignment,
                 quoted: prequoted,
                 ignored_suffix: ignored_suffix.clone(),
-                add_space: !explicit_suffix && !auto_slash,
+                add_space: !explicit_suffix && !auto_slash && !quoted_context,
                 auto_slash,
                 word,
                 display,

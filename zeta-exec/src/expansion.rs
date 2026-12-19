@@ -435,6 +435,7 @@ pub(super) enum Mode<'a> {
     Argument,
     Prompt,
     HereDoc,
+    EvalArgument,
     Scalar,
     ModifierReplacement(&'a [u8]),
     ParameterOperand,
@@ -1110,12 +1111,21 @@ impl Shell<'_> {
             .collect()
     }
     fn substitution_path(&mut self, kind: char, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
-        if kind == '=' {
+        // Windows has no /dev/fd. An embedded shell without a worker
+        // cannot launch a pipe producer either. In both cases spool input
+        // to a private path with the same command lifetime as =(...).
+        let spool_input =
+            kind == '<' && (cfg!(windows) || (!self.owns_process && self.worker.is_none()));
+        if kind == '=' || spool_input {
             let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
             let mut output = fds.clone();
             output.insert(1, Some(Arc::new(file)));
             let mut child = self.subshell(false);
-            child.eval_context.push("equalsubst".into());
+            child.eval_context.push(if spool_input {
+                "outsubst".into()
+            } else {
+                "equalsubst".into()
+            });
             child.last = child.evaluate(code, self.name, &output)?;
             child.dispatch_trap("EXIT", &output);
             child.close_redirections()?;
@@ -1200,7 +1210,10 @@ impl Shell<'_> {
     }
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
         let (fields, _) = self.word_fields(raw, fds, mode, 0)?;
-        if matches!(mode, Mode::Pattern | Mode::Prompt | Mode::HereDoc) {
+        if matches!(
+            mode,
+            Mode::Pattern | Mode::Prompt | Mode::HereDoc | Mode::EvalArgument
+        ) {
             return Ok(fields);
         }
         let mut out = vec![];
@@ -1210,6 +1223,18 @@ impl Shell<'_> {
         }
         Ok(out)
     }
+
+    fn ascii_locale(&mut self) -> bool {
+        matches!(
+            ["LC_ALL", "LC_CTYPE", "LANG"]
+                .into_iter()
+                .filter_map(|name| self.get(name).map(Data::scalar))
+                .find(|s| !s.is_empty())
+                .as_deref(),
+            Some(b"C" | b"POSIX")
+        )
+    }
+
     fn word_fields(
         &mut self,
         raw: &str,
@@ -1244,7 +1269,7 @@ impl Shell<'_> {
         // An ordinary array splits the word. Only fields before that split
         // participate in a Cartesian product with an array to their left.
         let mut first_split = None;
-        let literal_quotes = matches!(mode, Mode::Prompt | Mode::HereDoc);
+        let literal_quotes = matches!(mode, Mode::Prompt | Mode::HereDoc | Mode::EvalArgument);
         let mut quote = literal_quotes.then_some('"');
         let mut i = 0;
         while i < raw.len() {
@@ -1316,7 +1341,7 @@ impl Shell<'_> {
             if c == '\\'
                 && (quote.is_none()
                     || tail.starts_with(['$', '`', '\\', '\n'])
-                    || mode != Mode::HereDoc && tail.starts_with('"'))
+                    || !matches!(mode, Mode::HereDoc | Mode::EvalArgument) && tail.starts_with('"'))
             {
                 if let Some(n) = tail.chars().next() {
                     i += n.len_utf8();
@@ -1344,15 +1369,7 @@ impl Shell<'_> {
                         it.next();
                     } else if n == '\'' {
                         let text = &tail[1..j + 1];
-                        let ascii = text.contains(['u', 'U'])
-                            && matches!(
-                                ["LC_ALL", "LC_CTYPE", "LANG"]
-                                    .into_iter()
-                                    .filter_map(|name| self.get(name).map(Data::scalar))
-                                    .find(|s| !s.is_empty())
-                                    .as_deref(),
-                                Some(b"C" | b"POSIX")
-                            );
+                        let ascii = text.contains(['u', 'U']) && self.ascii_locale();
                         let (mut bytes, substituted) =
                             zeta_lex::heredoc::dollar_quoted_in_locale(text, self.encoding, ascii);
                         if substituted {
@@ -1371,7 +1388,7 @@ impl Shell<'_> {
                 }
                 continue;
             }
-            let quoted = quote.is_some() || single;
+            let quoted = (quote.is_some() || single) && mode != Mode::EvalArgument;
             let mut cross = false;
             let mut glob_subst =
                 matches!(c, '$' | '`') && quote.is_none() && self.options.contains("globsubst");
@@ -1476,13 +1493,18 @@ impl Shell<'_> {
                     cross = mode == Mode::Argument;
                 }
                 let mut operand = None;
-                let nested_mode = if mode == Mode::SplitOperand {
+                let nested_mode = if matches!(mode, Mode::SplitOperand | Mode::EvalArgument) {
                     Mode::Argument
                 } else {
                     mode
                 };
-                let value =
-                    self.parameter(expr, quote.is_some(), nested_mode, fds, &mut operand)?;
+                let value = self.parameter(
+                    expr,
+                    quote.is_some() && mode != Mode::EvalArgument,
+                    nested_mode,
+                    fds,
+                    &mut operand,
+                )?;
                 if !force_glob
                     && !cross
                     && let Some(parts) = operand
@@ -2022,7 +2044,10 @@ impl Shell<'_> {
         // contributes no words, so the surrounding text is dropped.
         let rc_expand = expr.starts_with('^') && !expr.starts_with("^^");
         expr = expr.strip_prefix('^').unwrap_or(expr);
-        if let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        // Preserve quotes around a command for quoted_nested below.
+        if !expr.starts_with("\"$(")
+            && let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
             expr = inner;
         }
         let mut split_words = !quoted && self.options.contains("shwordsplit");
@@ -2242,7 +2267,16 @@ impl Shell<'_> {
             self.expand_depth -= 1;
             Some(result?)
         } else if command {
-            Some(Data::Scalar(self.scalar(name, fds)?))
+            let output = self.scalar(name, fds)?;
+            // An unquoted substitution supplies words to the enclosing flags,
+            // even when the final expansion is assigned to a scalar.
+            Some(
+                if explicitly_quoted || quoted_nested || name.starts_with("$((") {
+                    Data::Scalar(output)
+                } else {
+                    Data::Array(self.split_fields(&output))
+                },
+            )
         } else {
             if flags.contains('!')
                 && let Some(p) = self
@@ -2774,13 +2808,15 @@ impl Shell<'_> {
         } else if !set && self.options.contains("nounset") {
             return Err(Fault::error(format!("{name}: parameter not set")));
         }
+        let multibyte = self.options.contains("multibyte");
         if flags.contains('#') {
             let scalar = matches!(data, Data::Scalar(_));
             let mut values = data.fields();
+            let ascii = multibyte && self.ascii_locale();
             for v in &mut values {
                 match self.math(&String::from_utf8_lossy(v)).map(|n| n.integer()) {
-                    Ok(n) if n >= 0 => {
-                        if self.options.contains("multibyte")
+                    Ok(n) if n >= 0 && (!ascii || n <= 127) => {
+                        if multibyte
                             && n > 127
                             && let Some(c) = char::from_u32(n as u32)
                         {
@@ -2789,6 +2825,7 @@ impl Shell<'_> {
                             *v = vec![n as u8];
                         }
                     }
+                    // Without X, an unrepresentable character falls back to its low byte.
                     Ok(n) if !flags.contains('X') => *v = vec![n as u8],
                     Ok(_) => return Err(Fault::error("character not in range")),
                     Err(e) if flags.contains('X') => return Err(e),
@@ -2801,7 +2838,6 @@ impl Shell<'_> {
                 Data::Array(values)
             };
         }
-        let multibyte = self.options.contains("multibyte");
         let width_mode = if multibyte {
             flags.matches('m').count()
         } else {
@@ -2827,6 +2863,14 @@ impl Shell<'_> {
             return Ok(Data::Scalar(length.to_string().into_bytes()));
         }
         if flags.contains('t') {
+            if name == "functions_source"
+                && !self.variables.contains_key(name)
+                && self.modules.available('p', name)
+            {
+                return Ok(Data::Scalar(
+                    b"association-readonly-hide-hideval-special".to_vec(),
+                ));
+            }
             let param = self.current(name);
             if !self.variables.contains_key(name)
                 && self.modules.available('p', name)
@@ -2954,7 +2998,13 @@ impl Shell<'_> {
         if flags.contains('e') {
             let mut expanded = Vec::new();
             for field in fields {
-                let nested_mode = if quoted { Mode::Scalar } else { Mode::Argument };
+                // (e) substitutes references in text. Quotes in that text
+                // are literal, even when the outer expansion can yield an array.
+                let nested_mode = if quoted {
+                    Mode::HereDoc
+                } else {
+                    Mode::EvalArgument
+                };
                 let words = self.fields(&String::from_utf8_lossy(&field), fds, nested_mode)?;
                 array |= words.len() != 1;
                 expanded.extend(words.into_iter().map(|word| word.bytes));

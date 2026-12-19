@@ -379,6 +379,7 @@ impl Shell<'_> {
             }
             let link = p.pipes.get(i);
             let mut relays = None;
+            let mut failed_setup = None;
             let launch = (|| {
                 if link.is_some() {
                     let (r, w) = platform::pipe()?;
@@ -415,11 +416,21 @@ impl Shell<'_> {
                 let Form::Simple(parts) = &cmd.form else {
                     unreachable!()
                 };
-                let prepared = shell.prepare(parts, &effective, &mut HashMap::new(), &mut None)?;
+                let prepared = shell.prepare(
+                    parts,
+                    !cmd.redirections.is_empty(),
+                    &effective,
+                    &mut HashMap::new(),
+                    &mut None,
+                )?;
                 let mut io = Redirections::new(effective, connected);
-                io.apply(&mut shell, &cmd.redirections)?;
-                if link == Some(&Pipe::StdoutStderr) {
-                    io.pipe_stderr()?;
+                if let Err(e) = io.apply_stage(
+                    &mut shell,
+                    &cmd.redirections,
+                    link == Some(&Pipe::StdoutStderr),
+                ) {
+                    failed_setup = Some(io.fds);
+                    return Err(e);
                 }
                 let (name, args) = prepared
                     .words
@@ -450,7 +461,11 @@ impl Shell<'_> {
                     Member::running(c, cmd.source, relays)
                 }
                 Err(e) => {
-                    let code = self.clone().report(e, fds, None);
+                    let code = self.clone().report(
+                        e,
+                        failed_setup.as_ref().unwrap_or(fds),
+                        Some(cmd.source),
+                    );
                     Member {
                         pid: 0,
                         text: cmd.source.into(),
@@ -588,6 +603,34 @@ impl Shell<'_> {
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::mpsc};
+
+    #[test]
+    fn closed_stdout_native_setup_reports_on_the_stage_line() {
+        // Both stages fail during redirection, before any process launch.
+        // zsh 5.9 reports only the second failure (the first closed stderr).
+        let source = ":\nmissing_command 2>&- >&- |& missing_command >&- 2>&1";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("zsh", std::env::temp_dir(), &[]);
+        let shell = Shell {
+            script: &script,
+            source,
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding: source.source().1,
+            name: "zsh",
+            state: ShellState::Borrowed(&mut state),
+            widget_refresh: None,
+        };
+        let (mut reader, writer) = platform::pipe().unwrap();
+        let fds = Descriptors::from([(2, Some(Arc::new(writer)))]);
+        let job = shell.launch_pipeline(&script.list[1].first, &fds).unwrap();
+        assert_eq!(job.statuses(), [1, 1]);
+        drop(fds);
+        let mut err = String::new();
+        reader.read_to_string(&mut err).unwrap();
+        assert_eq!(err, "zsh:2: 1: bad file descriptor\n");
+    }
 
     struct Scripted(u32, Mutex<VecDeque<JobState>>);
 

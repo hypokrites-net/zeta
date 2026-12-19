@@ -19,7 +19,7 @@ fn quote(s: &str) -> String {
     }
     if !s.is_empty()
         && s.chars()
-            .all(|c| c.is_alphanumeric() || "_-/:.".contains(c))
+            .all(|c| c.is_alphanumeric() || "_-/:.+,@!%".contains(c))
     {
         s.into()
     } else {
@@ -91,10 +91,10 @@ impl<'a> OptionSpec<'a> {
         self.suffix.contains(':')
     }
 
-    fn matches(&self, body: &str, gnu: bool) -> bool {
-        body.strip_prefix(&self.name).is_some_and(|tail| {
+    fn matches(&self, body: &[u8], gnu: bool) -> bool {
+        body.strip_prefix(self.name.as_bytes()).is_some_and(|tail| {
             tail.is_empty()
-                || self.takes_arg() && (!gnu || self.name.len() == 1 || tail.starts_with('='))
+                || self.takes_arg() && (!gnu || self.name.len() == 1 || tail.starts_with(b"="))
         })
     }
 }
@@ -132,13 +132,16 @@ impl Shell<'_> {
         if !s.eval {
             return Ok(Some(s.values));
         }
-        let saved = self.snapshot("reply");
+        // An evaluated style consumes reply. No assignment means no match,
+        // while an explicitly empty array is a defined, valueless style.
         self.variables.remove("reply");
+        self.environment.remove("reply");
         let result = self.evaluate(&s.values.join(&b' '), "(zstyle)", fds);
-        let reply = self.get("reply").map(Data::fields).unwrap_or_default();
-        self.restore(HashMap::from([("reply".into(), saved)]));
+        let reply = self.get("reply").map(Data::fields);
+        self.variables.remove("reply");
+        self.environment.remove("reply");
         result?;
-        Ok(Some(reply))
+        Ok(reply)
     }
     pub(super) fn zstyle(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let (mode, args) = match args.split_first() {
@@ -152,34 +155,54 @@ impl Shell<'_> {
             });
             return Ok(0);
         }
+        let argument_error = |msg| Fault {
+            builtin: Some("zstyle"),
+            ..Fault::error(msg)
+        };
+        if (mode == "-L" && args.len() > 2) || (mode == "-g" && args.len() > 3) {
+            return Err(argument_error("too many arguments"));
+        }
         if mode == "-g" {
             let Some((p, filter)) = args.split_first() else {
-                return Err(Fault::error("parameter required"));
+                return Err(argument_error("not enough arguments"));
             };
             let mut values = vec![];
+            let mut seen = HashSet::new();
+            let mut missing = filter.len() == 2;
             for s in self.styles.iter() {
                 match filter {
-                    [] => values.push(s.context.as_bytes().to_vec()),
+                    [] if seen.insert(&s.context) => values.push(s.context.as_bytes().to_vec()),
                     [ctx] if ctx == s.context.as_bytes() => values.push(s.name.as_bytes().to_vec()),
                     [ctx, n] if ctx == s.context.as_bytes() && n == s.name.as_bytes() => {
-                        values.extend(s.values.clone())
+                        missing = false;
+                        values.clone_from(&s.values);
+                        break;
                     }
                     _ => {}
                 }
             }
-            if filter.len() < 2 {
-                values.sort();
-                values.dedup();
-            }
             self.assign(text(p)?, Data::Array(values), false, fds)?;
-            return Ok(0);
+            return Ok(i32::from(missing));
         }
         if mode == "-L" || args.is_empty() && mode.is_empty() {
+            let Ok(filter) = args
+                .first()
+                .map(|pat| self.compile_pattern(pat))
+                .transpose()
+            else {
+                return Ok(1);
+            };
+            let mut missing = args.len() == 2;
             let mut previous = "";
             let mut out = platform::file(fds, 1)?;
             for s in self.styles.iter() {
-                if args.first().is_some_and(|c| c != s.context.as_bytes())
-                    || args.get(1).is_some_and(|n| n != s.name.as_bytes())
+                if args.get(1).is_some_and(|n| n != s.name.as_bytes()) {
+                    continue;
+                }
+                missing = false;
+                if filter
+                    .as_ref()
+                    .is_some_and(|pat| !pat.matches(s.context.as_bytes()))
                 {
                     continue;
                 }
@@ -208,10 +231,10 @@ impl Shell<'_> {
                 }
                 writeln!(out)?;
             }
-            return Ok(0);
+            return Ok(i32::from(missing));
         }
         let [ctx, name, values @ ..] = args else {
-            return Err(Fault::error("context and style required"));
+            return Err(argument_error("not enough arguments"));
         };
         let ctx = text(ctx)?;
         let name = text(name)?;
@@ -254,25 +277,32 @@ impl Shell<'_> {
         let found = self.style_values(ctx, name, fds)?;
         let exists = found.is_some();
         let val = found.unwrap_or_default();
-        let truth = val.len() == 1 && matches!(val[0].as_slice(), b"yes" | b"true" | b"on" | b"1");
+        let truth = matches!(
+            val.first().map(Vec::as_slice),
+            Some(b"yes" | b"true" | b"on" | b"1")
+        );
         let matches = if values.is_empty() {
             truth
         } else {
             values.iter().any(|v| val.contains(v))
         };
         match mode {
-            "-t" | "-T" => Ok(if !exists {
-                if mode == "-T" { 0 } else { 2 }
-            } else {
-                i32::from(!matches)
-            }),
+            "-T" if val.is_empty() => Ok(0),
+            "-t" if !exists => Ok(2),
+            "-t" | "-T" => Ok(i32::from(!matches)),
             "-m" if values.len() == 1 => {
                 let pat = self.compile_pattern(&values[0])?;
                 Ok(i32::from(!val.iter().any(|v| pat.matches(v))))
             }
             "-b" | "-s" | "-a" if !values.is_empty() => {
+                let boolean = val.len() == 1 && truth;
+                let success = match mode {
+                    "-b" => boolean,
+                    "-s" => !val.is_empty(),
+                    _ => exists,
+                };
                 let data = match mode {
-                    "-b" => Data::Scalar(if truth {
+                    "-b" => Data::Scalar(if boolean {
                         b"yes".to_vec()
                     } else {
                         b"no".to_vec()
@@ -281,7 +311,7 @@ impl Shell<'_> {
                     _ => Data::Scalar(val.join(values.get(1).map_or(&b" "[..], Vec::as_slice))),
                 };
                 self.assign(text(&values[0])?, data, false, fds)?;
-                Ok(i32::from(!exists))
+                Ok(i32::from(!success))
             }
             _ => Err(Fault::error("invalid zstyle arguments")),
         }
@@ -428,10 +458,12 @@ impl Shell<'_> {
         let mut i = 0;
         while i < argv.len() {
             let start = i;
-            let word = text(&argv[i])?;
+            // Only option names need decoding. Operands and inline arguments
+            // can contain arbitrary bytes, just like separate arguments.
+            let word = argv[i].as_slice();
             i += 1;
             // A lone "-" is an operand under -G and a terminator otherwise.
-            if !word.starts_with('-') || (gnu && word == "-") {
+            if !word.starts_with(b"-") || (gnu && word == b"-") {
                 kept.push(argv[start].clone());
                 if !flags.contains('E') {
                     kept.extend_from_slice(&argv[i..]);
@@ -439,7 +471,7 @@ impl Shell<'_> {
                 }
                 continue;
             }
-            if word == "--" || word == "-" {
+            if word == b"--" || word == b"-" {
                 if flags.contains('E') {
                     kept.push(argv[start].clone());
                 }
@@ -452,15 +484,22 @@ impl Shell<'_> {
             let mut whole = listed.iter().rposition(|spec| spec.matches(body, gnu));
             let mut rest = body;
             while !rest.is_empty() {
-                let head = &rest[..rest.chars().next().unwrap().len_utf8()];
-                let Some(id) = whole.take().or_else(|| table.get(head).copied()) else {
+                let head = &rest[..1];
+                let Some(id) = whole
+                    .take()
+                    .or_else(|| table.get(std::str::from_utf8(head).ok()?).copied())
+                else {
                     if flags.contains('F') {
-                        let bad = if rest == body && head == "-" {
+                        let bad = if rest == body && head == b"-" {
                             body
                         } else {
                             head
                         };
-                        return self.named_option_error(fds, prog, &format!("bad option: -{bad}"));
+                        return self.named_option_error(
+                            fds,
+                            prog,
+                            &format!("bad option: -{}", String::from_utf8_lossy(bad)),
+                        );
                     }
                     kept.push(argv[start].clone());
                     if !flags.contains('E') {
@@ -476,12 +515,12 @@ impl Shell<'_> {
                     None
                 } else if !rest.is_empty() {
                     let inline = if gnu && spec.name.len() > 1 {
-                        rest.strip_prefix('=').unwrap_or(rest)
+                        rest.strip_prefix(b"=").unwrap_or(rest)
                     } else {
                         rest
                     };
-                    rest = "";
-                    Some(inline.as_bytes())
+                    rest = b"";
+                    Some(inline)
                 } else if optional && (gnu || argv.get(i).is_none_or(|v| v.starts_with(b"-"))) {
                     None
                 } else {
@@ -573,6 +612,130 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use crate::tests::eval_at;
+
+    #[test]
+    fn style_listing_quotes_shell_syntax_and_validates_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"zstyle 'ctx' key 'a+b' 'a,b' 'a@b' 'hey!' 'a%b' 'a=b' 'a#b' "a'b"
+               zstyle -L
+               zstyle -L 'none' key; print $?
+               zstyle -L '['; print $?
+               zstyle -L '*' key extra 2>/dev/null; print $?
+               zstyle -g out ctx key extra 2>/dev/null; print $?
+               zstyle -g 2>/dev/null; print $?
+               zstyle -T ctx 2>/dev/null; print $?"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "zstyle ctx key a+b a,b a@b hey! a%b 'a=b' 'a#b' 'a'\\''b'\n0\n1\n1\n1\n1\n1\n"
+        );
+    }
+
+    #[test]
+    fn style_assignment_status_depends_on_the_requested_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"zstyle ctx flag no; zstyle -b ctx flag ans; print $? $ans
+               zstyle ctx flag yes no; zstyle -b ctx flag ans; print $? $ans
+               zstyle ctx flag; zstyle -s ctx flag ans; print $? / $ans
+               zstyle -g out ctx flag; print $? $#out"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out, "1 no\n1 no\n1 /\n0 0\n");
+    }
+
+    #[test]
+    fn clustered_options_are_single_bytes_but_whole_names_can_be_multibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"set -- -aé -é
+               zparseopts -D -E -a a - a é; print -r -- $? $a / $@
+               set -- -aé -é
+               zparseopts -D -E -F -a a - a é 2>/dev/null; print -r -- $? $a / $@"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out, "0 -a -é / -aé\n1 -a -é / -aé -é\n");
+    }
+
+    #[test]
+    fn style_listing_matches_patterns_but_get_and_delete_use_literal_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"zstyle 'foo:*' key fallback
+               zstyle 'foo:z' key yes no
+               zstyle 'foo:z' next ok
+               zstyle -e 'foo:a' key 'reply=(red blue)'
+               zstyle -L 'foo:?' key; print L=$?
+               zstyle -L 'foo:*' missing; print L=$?
+               zstyle -g out; print -r -- $? $out
+               zstyle -g out foo:a key; print -r -- $? $#out $out
+               zstyle -g out foo:b key; print -r -- $? $#out
+               zstyle -d 'foo:*' key
+               zstyle -L 'foo:*'
+               zstyle -d foo:z key next
+               zstyle -g out; print -r -- $? $out
+               zstyle -d
+               zstyle -g out; print -r -- $? $#out"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "zstyle foo:z key yes no\nzstyle -e foo:a key 'reply=(red blue)'\n\
+            zstyle 'foo:*' key fallback\nL=0\nL=1\n0 foo:z foo:a foo:*\n\
+            0 1 reply=(red blue)\n1 0\nzstyle foo:z key yes no\n\
+            zstyle -e foo:a key 'reply=(red blue)'\nzstyle foo:z next ok\n0 foo:a\n0 0\n"
+        );
+    }
+
+    #[test]
+    fn style_tests_distinguish_first_value_empty_list_and_missing_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"zstyle x flag yes no; zstyle -T x flag; print $?
+               zstyle x flag no yes; zstyle -T x flag; print $?
+               zstyle -T x flag yes; print $?
+               zstyle x flag; zstyle -T x flag; print $?
+               zstyle -T x flag yes; print $?
+               zstyle -t x flag; print $?
+               zstyle -e x flag 'true'
+               reply=(stale); zstyle -t x flag; print -r -- $? / $reply
+               zstyle -T x flag; print $?
+               zstyle -e x flag 'reply=(yes no); false'
+               reply=(stale); zstyle -a x flag out; print -r -- $? $out / $reply
+               zstyle -T x flag; print $?"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(out, "0\n1\n0\n0\n0\n1\n2 /\n0\n0 yes no /\n0\n");
+    }
+
+    #[test]
+    fn option_parsing_preserves_non_utf8_operands_and_attached_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"set -- -a $'\xff' -b$'\xfe' -c -x -- -a
+               local -A opts=( -c old -z kept )
+               zparseopts -D -E -K -a out -A opts - a b: c
+               print -r -- $? ${(V)out} / ${(V)argv} / ${(V)opts[-b]} $opts[-z]
+               set -- -a -b$'\xff' -x
+               out=(old)
+               zparseopts -D -E -F -K -a out -A opts - a b: c 2>/dev/null
+               print -r -- $? $out / ${(V)argv} / ${(V)opts[-b]} $opts[-z]"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "0 -a -b \\M-~ -c / \\M-^? -x -- -a / \\M-~ kept\n\
+                         1 old / -a -b\\M-^? -x / \\M-~ kept\n"
+        );
+    }
 
     #[test]
     fn association_keeps_raw_arguments_and_stops_at_unknown_option() {
