@@ -38,6 +38,32 @@ fn search_subscripts_select_assignment_endpoints() {
 }
 
 #[test]
+fn character_number_uses_the_active_character_locale() {
+    expect(
+        r#"unset LC_ALL LC_CTYPE
+        export LANG=C
+        [[ ${(#):-0x80} = $'\x80' ]] && echo OK
+        [[ ${(#):-321} = A ]] && echo truncated
+        LC_CTYPE=C.UTF-8
+        [[ ${(#X):-0xe9} = $'\xc3\xa9' && ${(#):-0xe9} != $'\xe9' ]] && echo unicode
+        LC_ALL=POSIX
+        [[ ${(#):-0xe9} = $'\xe9' ]] && echo posix
+        unsetopt multibyte
+        [[ ${(#X):-0xe9} = $'\xe9' ]] && echo single"#,
+        0,
+        "OK\ntruncated\nunicode\nposix\nsingle\n",
+    );
+}
+
+#[test]
+fn strict_character_number_rejects_unrepresentable_array_elements() {
+    let (status, out, err) = eval("LC_ALL=C; a=(65 233); print ${(#X)a}");
+    assert_eq!(status.last, 1);
+    assert_eq!(out, "");
+    assert!(err.contains("character not in range"), "{err}");
+}
+
+#[test]
 fn malformed_octets_are_distinct_from_unicode_scalars() {
     expect(
         r#"[[ $'\xcc' != $'\u00cc' ]]; print $?; [[ $'\xcc' != [$'\u00cc'] ]]; print $?; [[ $'\xcc' = [$'\xcc'] ]]; print $?; [[ $'\xcc\u00cc' = ?? ]]; print $?"#,

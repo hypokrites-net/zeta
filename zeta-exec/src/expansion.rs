@@ -1210,6 +1210,18 @@ impl Shell<'_> {
         }
         Ok(out)
     }
+
+    fn ascii_locale(&mut self) -> bool {
+        matches!(
+            ["LC_ALL", "LC_CTYPE", "LANG"]
+                .into_iter()
+                .filter_map(|name| self.get(name).map(Data::scalar))
+                .find(|s| !s.is_empty())
+                .as_deref(),
+            Some(b"C" | b"POSIX")
+        )
+    }
+
     fn word_fields(
         &mut self,
         raw: &str,
@@ -1344,15 +1356,7 @@ impl Shell<'_> {
                         it.next();
                     } else if n == '\'' {
                         let text = &tail[1..j + 1];
-                        let ascii = text.contains(['u', 'U'])
-                            && matches!(
-                                ["LC_ALL", "LC_CTYPE", "LANG"]
-                                    .into_iter()
-                                    .filter_map(|name| self.get(name).map(Data::scalar))
-                                    .find(|s| !s.is_empty())
-                                    .as_deref(),
-                                Some(b"C" | b"POSIX")
-                            );
+                        let ascii = text.contains(['u', 'U']) && self.ascii_locale();
                         let (mut bytes, substituted) =
                             zeta_lex::heredoc::dollar_quoted_in_locale(text, self.encoding, ascii);
                         if substituted {
@@ -2774,13 +2778,15 @@ impl Shell<'_> {
         } else if !set && self.options.contains("nounset") {
             return Err(Fault::error(format!("{name}: parameter not set")));
         }
+        let multibyte = self.options.contains("multibyte");
         if flags.contains('#') {
             let scalar = matches!(data, Data::Scalar(_));
             let mut values = data.fields();
+            let ascii = multibyte && self.ascii_locale();
             for v in &mut values {
                 match self.math(&String::from_utf8_lossy(v)).map(|n| n.integer()) {
-                    Ok(n) if n >= 0 => {
-                        if self.options.contains("multibyte")
+                    Ok(n) if n >= 0 && (!ascii || n <= 127) => {
+                        if multibyte
                             && n > 127
                             && let Some(c) = char::from_u32(n as u32)
                         {
@@ -2789,6 +2795,7 @@ impl Shell<'_> {
                             *v = vec![n as u8];
                         }
                     }
+                    // Without X, an unrepresentable character falls back to its low byte.
                     Ok(n) if !flags.contains('X') => *v = vec![n as u8],
                     Ok(_) => return Err(Fault::error("character not in range")),
                     Err(e) if flags.contains('X') => return Err(e),
@@ -2801,7 +2808,6 @@ impl Shell<'_> {
                 Data::Array(values)
             };
         }
-        let multibyte = self.options.contains("multibyte");
         let width_mode = if multibyte {
             flags.matches('m').count()
         } else {
