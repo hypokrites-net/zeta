@@ -1110,12 +1110,21 @@ impl Shell<'_> {
             .collect()
     }
     fn substitution_path(&mut self, kind: char, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
-        if kind == '=' {
+        // Windows has no /dev/fd. An embedded shell without a worker
+        // cannot launch a pipe producer either. In both cases spool input
+        // to a private path with the same command lifetime as =(...).
+        let spool_input =
+            kind == '<' && (cfg!(windows) || (!self.owns_process && self.worker.is_none()));
+        if kind == '=' || spool_input {
             let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
             let mut output = fds.clone();
             output.insert(1, Some(Arc::new(file)));
             let mut child = self.subshell(false);
-            child.eval_context.push("equalsubst".into());
+            child.eval_context.push(if spool_input {
+                "outsubst".into()
+            } else {
+                "equalsubst".into()
+            });
             child.last = child.evaluate(code, self.name, &output)?;
             child.dispatch_trap("EXIT", &output);
             child.close_redirections()?;

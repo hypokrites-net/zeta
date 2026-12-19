@@ -46,6 +46,7 @@ struct Case {
 
 struct Cursor {
     command: bool,
+    function_names: bool,
     taking_target: bool,
     saved_command: bool,
     heredoc_tabs: Option<bool>,
@@ -77,6 +78,7 @@ fn scan(
     let options = shell.parser_options();
     let mut cursor = Cursor {
         command: true,
+        function_names: false,
         taking_target: false,
         saved_command: true,
         heredoc_tabs: None,
@@ -467,6 +469,15 @@ impl Cursor {
     }
 
     fn note(&mut self, seen: &Seen) {
+        // After the function keyword, names are arguments until the body
+        // opens. Resume command alias lookup for its first command.
+        if self.function_names {
+            if seen.kind == Kind::Word && seen.raw != "{" {
+                return;
+            }
+            self.function_names = false;
+            self.command = true;
+        }
         if self.taking_target {
             if let Some(tabs) = self.heredoc_tabs.take() {
                 self.pending.push_back(HereDoc::with_encoding(
@@ -635,6 +646,11 @@ impl Cursor {
             ForHeader::None => {}
         }
         if !self.command {
+            return;
+        }
+        if raw == "function" {
+            self.function_names = true;
+            self.command = false;
             return;
         }
         if raw == "case" {

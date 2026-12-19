@@ -1235,6 +1235,24 @@ fn unloading_a_module_respects_shadowed_autoload_parameters() {
 }
 
 #[test]
+fn c04_anonymous_function_reads_substitution_arguments_in_order() {
+    expect(
+        r#"value=outer
+() {
+    saved=$1
+    print -r -- $#
+    read -r line < $1
+    print -r -- "$line"
+    read -r line < $2
+    print -r -- "$line"
+} <(value=process; print $value expanded ${ZSH_EVAL_CONTEXT##*:}) =(print expanded to file)
+[[ ! -e $saved ]] && print -r -- "$value""#,
+        0,
+        "2\nprocess expanded outsubst\nexpanded to file\nouter\n",
+    );
+}
+
+#[test]
 fn file_substitution_preserves_bytes_scope_and_command_lifetime() {
     expect(
         r#"value=outer
@@ -2378,6 +2396,49 @@ fn global_alias_reparses_pipeline_but_preserves_quoted_operands() {
         r#"alias -g 'send=| read result'; eval 'print marker send'; print $result; eval "print 'send'"; unalias send; eval 'print send'"#,
         0,
         "marker\nsend\nsend\n",
+    );
+}
+
+#[test]
+fn c04_function_calls_in_the_same_eval_precede_new_aliases() {
+    let (status, out, err) = eval(
+        r#"path=(); eval 'alias alpha="bogus one" beta="missing two"
+function alpha beta { print -r -- $0; }
+alpha
+beta
+bogus
+missing'"#,
+    );
+    assert_eq!(status.last, 127);
+    assert_eq!(out, "alpha\nbeta\n");
+    assert_eq!(
+        err,
+        "(eval):5: command not found: bogus\n(eval):6: command not found: missing\n"
+    );
+}
+
+#[test]
+fn c04_command_string_sees_new_alias_only_in_later_input() {
+    let dir = tempdir().unwrap();
+    let mut state = new_runtime("zsh", dir.path().to_owned(), &[]);
+    state.eval_context = vec!["cmdarg".into()];
+    let (status, out, err) = eval_in(
+        r#"path=(); alias alpha="print alias"; function alpha { print -r -- $0; }; alpha; eval alpha"#,
+        state,
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "alpha\nalias\n", "")
+    );
+}
+
+#[test]
+fn c04_function_keyword_keeps_names_literal_and_expands_body_aliases() {
+    expect(
+        r#"path=(); alias label="print alias" other="print ignored" body="print -r --"
+eval 'function label other { body $0; }; unalias body; \label; \other; label'"#,
+        0,
+        "label\nother\nalias\n",
     );
 }
 
@@ -5518,15 +5579,13 @@ fn literal_words_and_unsupported_expansions() {
 
 #[cfg(windows)]
 #[test]
-fn process_substitution_paths_report_windows_limitation() {
-    for raw in [">(echo x)", "<(echo x)"] {
-        let (status, out, err) = eval(&format!("! print {raw}; echo lost"));
-        assert_eq!((status.last, out.as_str()), (1, ""), "{raw}");
-        assert!(
-            err.contains("process substitution on windows: not yet supported"),
-            "{raw}: {err}"
-        );
-    }
+fn output_process_substitution_path_reports_windows_limitation() {
+    let (status, out, err) = eval("! print >(echo x); echo lost");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert!(
+        err.contains("process substitution on windows: not yet supported"),
+        "{err}"
+    );
 }
 #[test]
 fn echo_and_print_modes() {
