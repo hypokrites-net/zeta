@@ -1,6 +1,61 @@
 use super::{eval, expect};
 
 #[test]
+fn failed_builtin_is_not_timed_as_an_external_job() {
+    let (status, _, err) = eval("TIMEFMT=%J; time; time builtin missing_cmd $(print x)");
+    assert_eq!(status.last, 1);
+    assert!(err.contains("no such builtin: missing_cmd"), "{err}");
+    // The fork emits extra timing rows for builtins. Neither shell
+    // reports an external job for a failed builtin lookup.
+    assert!(!err.contains("builtin missing_cmd"), "{err}");
+}
+
+#[test]
+fn incomplete_utf8_only_matches_a_truncated_final_sequence() {
+    expect(
+        r#"for v in $'\xe3' $'\xe3\x83' $'\xe3\x83\x9b' $'\x80' $'\xe3x'; do [[ $v == [[:INCOMPLETE:]]* ]]; print -n $?; [[ $v == [[:INVALID:]]* ]]; print -n $?; [[ $v == [[:INCOMPLETE:]][[:INVALID:]] ]]; print $?; done"#,
+        0,
+        "011\n010\n111\n101\n101\n",
+    );
+}
+
+#[test]
+fn substituted_pattern_preserves_paired_trailing_backslashes() {
+    expect(
+        r#"p='\\*\\'; setopt globsubst nonomatch; [[ \\foo\\ = $p ]]; print $?; [[ \\\\ = $p ]]; print $?"#,
+        0,
+        "0\n0\n",
+    );
+}
+
+#[test]
+fn search_subscripts_select_assignment_endpoints() {
+    expect(
+        "a=(alpha beta gamma beta); a[(r)b*,(R)b*]=(x y); print $a; a[(R)missing,(r)missing]=(ok yes); print $a; a[(r)y*]=last; print $a",
+        0,
+        "alpha x y\nok yes\nok last\n",
+    );
+}
+
+#[test]
+fn malformed_octets_are_distinct_from_unicode_scalars() {
+    expect(
+        r#"[[ $'\xcc' != $'\u00cc' ]]; print $?; [[ $'\xcc' != [$'\u00cc'] ]]; print $?; [[ $'\xcc' = [$'\xcc'] ]]; print $?; [[ $'\xcc\u00cc' = ?? ]]; print $?"#,
+        0,
+        "0\n0\n0\n0\n",
+    );
+}
+
+#[test]
+fn autoload_reports_the_source_before_and_after_loading() {
+    expect(
+        r#"zmodload zsh/parameter; print "print ok" >myfn; autoload $PWD/myfn; print ${functions_source[myfn]:t}; myfn; print ${functions_source[myfn]:t}; foo(){ :; }; print X${functions_source[foo]}X; print ${(t)functions_source}"#,
+        0,
+        "myfn\nok\nmyfn\nXzshX\nassociation-readonly-hide-hideval-special\n",
+    );
+}
+
+#[test]
 fn unset_hidden_locals_are_absent_from_pattern_listings() {
     expect(
         "outer=ok; f() { typeset -h +g -m 'out*'; unset -m 'out*'; typeset +m 'out*'; }; f; print $outer",

@@ -85,12 +85,19 @@ impl Editor {
         let mut seen = std::collections::HashSet::new();
         for mut line in candidates {
             let mut offsets = 0..=line.text.len();
+            let units = pattern.as_ref().map(|_| {
+                line.text
+                    .iter()
+                    .copied()
+                    .map(crate::pattern::Unit::Scalar)
+                    .collect::<Vec<_>>()
+            });
             let find = |i: usize| {
                 if anchored && i != 0 {
                     return None;
                 }
-                let end = if let Some(p) = &pattern {
-                    p.prefix_end(&line.text, i)?
+                let end = if let (Some(p), Some(units)) = (&pattern, &units) {
+                    p.prefix_end(units, i)?
                 } else {
                     let tail = line.text.get(i..i + needle.len())?;
                     if !tail.iter().zip(&needle).all(|(a, b)| same(a, b)) {

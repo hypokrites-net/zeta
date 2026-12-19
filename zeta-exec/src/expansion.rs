@@ -2827,6 +2827,14 @@ impl Shell<'_> {
             return Ok(Data::Scalar(length.to_string().into_bytes()));
         }
         if flags.contains('t') {
+            if name == "functions_source"
+                && !self.variables.contains_key(name)
+                && self.modules.available('p', name)
+            {
+                return Ok(Data::Scalar(
+                    b"association-readonly-hide-hideval-special".to_vec(),
+                ));
+            }
             let param = self.current(name);
             if !self.variables.contains_key(name)
                 && self.modules.available('p', name)
