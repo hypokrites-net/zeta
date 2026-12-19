@@ -6,6 +6,100 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn empty_zdotdir_skips_user_startup_files() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".zshenv"), "marker=work").unwrap();
+    let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+    s.shell
+        .evaluate(b"HOME=.; ZDOTDIR=''; marker=initial", "test", &s.fds)
+        .unwrap();
+    s.shell.startup_files(&mut s.fds, dir.path()).unwrap();
+    assert_eq!(s.shell.get("marker").unwrap().scalar(), b"initial");
+}
+
+#[test]
+fn login_startup_order() {
+    let dir = tempdir().unwrap();
+    for file in ["zshenv", "zprofile", "zshrc", "zlogin", "zlogout"] {
+        fs::write(
+            dir.path().join(format!(".{file}")),
+            format!("marker+={file}"),
+        )
+        .unwrap();
+    }
+    let etc = dir.path().join("etc");
+    fs::create_dir(&etc).unwrap();
+    for file in ["zshenv", "zprofile", "zshrc", "zlogin", "zlogout"] {
+        fs::write(etc.join(file), format!("marker+=/{file}/")).unwrap();
+    }
+    let check = |login, interactive: bool, rcs, global, expected: &str| {
+        let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        if !interactive {
+            s.shell.options.remove("interactive");
+        }
+        StartupOptions::default()
+            .session(login, rcs, global)
+            .apply(&mut s.shell, &s.fds)
+            .unwrap();
+        s.shell
+            .evaluate(b"ZDOTDIR=.; marker=", "test", &s.fds)
+            .unwrap();
+        s.shell.startup_files(&mut s.fds, &etc).unwrap();
+        s.shell
+            .evaluate(b"marker+=body; exit 7", "test", &s.fds)
+            .unwrap();
+        s.shell.exit_files(&mut s.fds, &etc).unwrap();
+        assert_eq!(s.shell.last, 7);
+        assert_eq!(
+            String::from_utf8(s.shell.get("marker").unwrap().scalar()).unwrap(),
+            expected
+        );
+    };
+    check(
+        true,
+        true,
+        true,
+        true,
+        "/zshenv/zshenv/zprofile/zprofile/zshrc/zshrc/zlogin/zloginbodyzlogout/zlogout/",
+    );
+    check(
+        true,
+        false,
+        true,
+        true,
+        "/zshenv/zshenv/zprofile/zprofile/zlogin/zloginbody",
+    );
+    check(false, true, true, true, "/zshenv/zshenv/zshrc/zshrcbody");
+    check(true, true, false, true, "/zshenv/body");
+    check(
+        true,
+        true,
+        true,
+        false,
+        "/zshenv/zshenvzprofilezshrczloginbodyzlogout",
+    );
+    fs::write(
+        dir.path().join(".zshenv"),
+        "marker+=zshenv; unsetopt globalrcs",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".zprofile"),
+        "marker+=zprofile; setopt globalrcs; ZDOTDIR=next",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("next")).unwrap();
+    fs::write(dir.path().join("next/.zshrc"), "marker+=next; unsetopt rcs").unwrap();
+    check(
+        true,
+        true,
+        true,
+        true,
+        "/zshenv/zshenvzprofile/zshrc/nextbody",
+    );
+}
+
+#[test]
 fn function_copies_keep_their_tree_until_the_last_name_is_removed() {
     let dir = tempdir().unwrap();
     let fds = Descriptors::new();
