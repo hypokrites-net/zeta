@@ -7,7 +7,7 @@
 //! 512-byte units with a nominal 4096-byte I/O block.
 
 pub(super) const NAME: &str = "zsh/stat";
-pub(super) const FEATURES: &str = "b:stat b:zstat";
+pub(super) const FEATURES: &[&str] = &["b:stat", "b:zstat"];
 
 #[cfg(test)]
 mod tests {

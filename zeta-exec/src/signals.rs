@@ -20,6 +20,67 @@ pub(crate) fn queue(sig: i32) {
     }
 }
 pub(super) type Host = Arc<Mutex<platform::SignalHandlers>>;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Traps(Arc<BTreeMap<String, Vec<u8>>>);
+
+impl std::ops::Index<&str> for Traps {
+    type Output = Vec<u8>;
+    fn index(&self, name: &str) -> &Self::Output {
+        &self.0[name]
+    }
+}
+
+impl Traps {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(super) fn contains_key(&self, sig: &str) -> bool {
+        !self.0.is_empty() && self.0.contains_key(sig)
+    }
+    pub(super) fn get(&self, sig: &str) -> Option<&Vec<u8>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(sig)
+    }
+    pub(super) fn iter(&self) -> std::collections::btree_map::Iter<'_, String, Vec<u8>> {
+        self.0.iter()
+    }
+    pub(super) fn insert(&mut self, sig: String, body: Vec<u8>) -> Option<Vec<u8>> {
+        Arc::make_mut(&mut self.0).insert(sig, body)
+    }
+    pub(super) fn remove(&mut self, sig: &str) -> Option<Vec<u8>> {
+        if self.0.is_empty() || !self.0.contains_key(sig) {
+            return None;
+        }
+        Arc::make_mut(&mut self.0).remove(sig)
+    }
+    pub(super) fn retain_by(&mut self, mut keep: impl FnMut(&str, &[u8]) -> bool) {
+        if self.0.is_empty() || self.0.iter().all(|(sig, body)| keep(sig, body)) {
+            return;
+        }
+        Arc::make_mut(&mut self.0).retain(|sig, body| keep(sig, body));
+    }
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+    #[cfg(test)]
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+fn trap_fn_name<'a>(sig: &str, buf: &'a mut [u8; 16]) -> std::borrow::Cow<'a, [u8]> {
+    let bytes = sig.as_bytes();
+    let len = 4 + bytes.len();
+    if len > buf.len() {
+        return std::borrow::Cow::Owned(format!("TRAP{sig}").into_bytes());
+    }
+    buf[..4].copy_from_slice(b"TRAP");
+    buf[4..len].copy_from_slice(bytes);
+    std::borrow::Cow::Borrowed(&buf[..len])
+}
 pub(super) const NAMES: &[&str] = &[
     "EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV",
     "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
@@ -102,14 +163,21 @@ impl Shell<'_> {
         }
         Ok(())
     }
+    fn has_trap_function(&self, sig: &str) -> bool {
+        if !self.functions.has_traps() {
+            return false;
+        }
+        let mut buf = [0u8; 16];
+        self.functions
+            .contains_key(trap_fn_name(sig, &mut buf).as_ref())
+    }
     pub(super) fn sync_trap(&self, sig: &str) -> Result<()> {
         if let Some(host) = &self.host
             && let Some(n) = NAMES.iter().position(|&s| s == sig)
             && n != 0
         {
-            let interactive = self.options.contains("interactive");
-            let installed = self.traps.contains_key(sig)
-                || self.functions.contains_key(format!("TRAP{sig}").as_bytes());
+            let interactive = self.options.contains_id(opt!("interactive"));
+            let installed = self.traps.contains_key(sig) || self.has_trap_function(sig);
             let mut host = host.lock().unwrap();
             #[cfg(unix)]
             if self
@@ -130,7 +198,8 @@ impl Shell<'_> {
                 host.watch(n as i32)?;
             } else if sig == "QUIT"
                 || interactive && sig == "TERM"
-                || self.options.contains("monitor") && matches!(sig, "TSTP" | "TTIN" | "TTOU")
+                || self.options.contains_id(opt!("monitor"))
+                    && matches!(sig, "TSTP" | "TTIN" | "TTOU")
             {
                 host.ignore(n as i32)?;
             } else if interactive && matches!(sig, "INT" | "CHLD" | "WINCH") {
@@ -145,7 +214,7 @@ impl Shell<'_> {
         if matches!(name, "KILL" | "STOP") {
             return Err(Fault::error(format!("cannot trap SIG{name}")));
         }
-        if self.options.contains("monitor") && matches!(name, "TSTP" | "TTIN" | "TTOU") {
+        if self.options.contains_id(opt!("monitor")) && matches!(name, "TSTP" | "TTIN" | "TTOU") {
             return Err(Fault::error(format!(
                 "can't trap SIG{name} in interactive shells"
             )));
@@ -175,6 +244,9 @@ impl Shell<'_> {
     pub(super) fn trap_builtin(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
         let Some((action, rest)) = args.split_first() else {
+            if !self.has_any_traps() {
+                return Ok(0);
+            }
             for &sig in NAMES.iter().chain(["ZERR", "DEBUG"].iter()) {
                 if let Some(body) = self.traps.get(sig) {
                     let quoted = if !body.is_empty()
@@ -187,10 +259,14 @@ impl Shell<'_> {
                         format!("'{}'", String::from_utf8_lossy(body).replace('\'', "'\\''"))
                     };
                     writeln!(platform::file(fds, 1)?, "trap -- {quoted} {sig}")?;
-                } else if let Some(f) = self.functions.get(format!("TRAP{sig}").as_bytes()) {
-                    let mut out = platform::file(fds, 1)?;
-                    f.print_definition(format!("TRAP{sig}").as_bytes(), "\t", &mut out)?;
-                    writeln!(out)?;
+                } else if self.functions.has_traps() {
+                    let mut buf = [0u8; 16];
+                    let name = trap_fn_name(sig, &mut buf);
+                    if let Some(f) = self.functions.get(name.as_ref()) {
+                        let mut out = platform::file(fds, 1)?;
+                        f.print_definition(&name, "\t", &mut out)?;
+                        writeln!(out)?;
+                    }
                 }
             }
             return Ok(0);
@@ -212,7 +288,10 @@ impl Shell<'_> {
             if !reset {
                 self.install_trap(sig, action.is_empty())?;
             }
-            self.functions.remove(format!("TRAP{sig}").as_bytes());
+            if self.functions.has_traps() {
+                let mut buf = [0u8; 16];
+                self.functions.remove(&trap_fn_name(sig, &mut buf));
+            }
             if reset {
                 self.traps.remove(sig);
                 self.sync_trap(sig)?;
@@ -267,7 +346,10 @@ impl Shell<'_> {
     }
 
     fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
-        if self.replaced || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR") {
+        if self.replaced
+            || self.active_traps == 0 && !self.has_any_traps()
+            || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR")
+        {
             return false;
         }
         let n = NAMES
@@ -276,8 +358,7 @@ impl Shell<'_> {
             .unwrap_or(if sig == "ZERR" { 32 } else { 33 });
         let bit = 1u64 << n;
         let outer = self.active_traps;
-        let func = format!("TRAP{sig}").into_bytes();
-        let function_trap = self.functions.contains_key(&func);
+        let function_trap = self.has_trap_function(sig);
         // Direct self-signals bypass pending_signals. Defer function traps
         // and repeated signals until the host can drain the queue again.
         if outer != 0 && n != 0 && self.host.is_some() && (function_trap || outer & bit != 0) {
@@ -318,8 +399,10 @@ impl Shell<'_> {
                 result
             }
         } else {
+            let mut buf = [0u8; 16];
+            let func = trap_fn_name(sig, &mut buf);
             let r = self.call_function(&func, &[n.to_string().into_bytes()], fds);
-            if matches!(r,Ok(n) if n!=0) && sig != "EXIT" && self.jump.is_none() {
+            if matches!(r, Ok(n) if n != 0) && sig != "EXIT" && self.jump.is_none() {
                 self.jump = Some(Jump::Return);
             }
             r
@@ -362,7 +445,13 @@ impl Shell<'_> {
         }
         #[cfg(windows)]
         self.child_trap(fds);
+        if PENDING.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         let bits = PENDING.swap(0, Ordering::Relaxed);
+        if bits == 0 {
+            return None;
+        }
         let mut caught = None;
         for (n, &sig) in NAMES.iter().enumerate().skip(1) {
             if bits & (1 << n) == 0 {
@@ -374,15 +463,17 @@ impl Shell<'_> {
             if self.run_trap(sig, fds, true) {
                 caught = Some(n as i32);
             } else if !matches!(sig, "CHLD" | "WINCH" | "CONT" | "URG" | "QUIT")
-                && !(self.options.contains("interactive")
+                && !(self.options.contains_id(opt!("interactive"))
                     && matches!(sig, "TERM" | "TSTP" | "TTIN" | "TTOU"))
             {
                 self.last = 128 + n as i32;
-                self.jump = Some(if sig == "INT" && self.options.contains("interactive") {
-                    Jump::Return
-                } else {
-                    Jump::Exit
-                });
+                self.jump = Some(
+                    if sig == "INT" && self.options.contains_id(opt!("interactive")) {
+                        Jump::Return
+                    } else {
+                        Jump::Exit
+                    },
+                );
             }
         }
         caught
@@ -536,5 +627,79 @@ trap 'trace+=start$n; if (( ++n == 1 )); then kill -TERM $$; fi; trace+=end$n' T
         assert!(sh.jump == Some(Jump::Return));
         assert_eq!(sh.last, 9);
         assert_eq!(sh.get("trace").unwrap().scalar(), b"inner");
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    #[test]
+    fn traps_mutations_preserve_sharing_when_noop() {
+        let mut traps = Traps::default();
+        let empty_shared = traps.clone();
+        assert_eq!(traps.remove("EXIT"), None);
+        assert!(traps.ptr_eq(&empty_shared));
+        traps.retain_by(|_, _| false);
+        assert!(traps.ptr_eq(&empty_shared));
+
+        traps.insert("INT".into(), b"echo int".to_vec());
+        let shared = traps.clone();
+        assert_eq!(traps.remove("EXIT"), None);
+        assert!(traps.ptr_eq(&shared));
+        traps.retain_by(|sig, _| sig == "INT");
+        assert!(traps.ptr_eq(&shared));
+
+        assert_eq!(traps.remove("INT"), Some(b"echo int".to_vec()));
+        assert!(!traps.ptr_eq(&shared));
+        assert!(traps.is_empty());
+    }
+
+    #[test]
+    fn trap_flag_and_counter_track_all_mutations_and_preserve_firing_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+
+        assert!(!sh.has_any_traps());
+        assert_eq!(sh.functions.trap_count(), 0);
+
+        sh.evaluate(b"trap 'log+=int:' INT", "test", &fds).unwrap();
+        assert!(sh.has_any_traps());
+        assert_eq!(sh.functions.trap_count(), 0);
+
+        sh.evaluate(b"trap - INT", "test", &fds).unwrap();
+        assert!(!sh.has_any_traps());
+
+        sh.evaluate(
+            b"log=''; TRAPDEBUG() { log+=dbg:; }; TRAPZERR() { log+=zerr:; }; f() { setopt localtraps; trap 'log+=exit:' EXIT; false; }; f",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        assert!(sh.has_any_traps());
+        assert_eq!(sh.functions.trap_count(), 2);
+        let log = sh.get("log").unwrap().scalar();
+        let log = std::str::from_utf8(&log).unwrap();
+        let zerr_pos = log.find("zerr:").expect("TRAPZERR should fire");
+        let exit_pos = log.find("exit:").expect("function EXIT trap should fire");
+        assert!(log.starts_with("dbg:"), "expected DEBUG first, got {log:?}");
+        assert!(
+            zerr_pos < exit_pos,
+            "expected ZERR before EXIT, got {log:?}"
+        );
+
+        sh.evaluate(b"unfunction TRAPDEBUG TRAPZERR", "test", &fds)
+            .unwrap();
+        assert!(!sh.has_any_traps());
+        assert_eq!(sh.functions.trap_count(), 0);
+
+        sh.evaluate(b"TRAPEXIT() { :; }", "test", &fds).unwrap();
+        assert_eq!(sh.functions.trap_count(), 1);
+        let child = sh.subshell(false);
+        assert_eq!(sh.functions.trap_count(), 1);
+        assert_eq!(child.functions.trap_count(), 0);
+        assert!(!child.has_any_traps());
     }
 }

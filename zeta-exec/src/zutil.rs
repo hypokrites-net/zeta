@@ -445,7 +445,7 @@ impl Shell<'_> {
             .collect();
         let argv = if let Some(p) = source {
             match self.get(p) {
-                Some(Data::Array(v)) => v,
+                Some(Data::Array(v)) => Arc::new(v),
                 _ => return Err(spec_error(format!("no such array: {p}"))),
             }
         } else {
@@ -602,7 +602,7 @@ impl Shell<'_> {
             if let Some(p) = source {
                 self.assign(p, Data::Array(kept), false, fds)?;
             } else {
-                self.positional = kept;
+                self.positional = Arc::new(kept);
             }
         }
         Ok(0)

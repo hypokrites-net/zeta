@@ -1594,14 +1594,15 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_library_lists_compinit_and_release_defaults_hold() {
+    fn reviewed_library_lists_compinit_and_release_profile_is_reported() {
         let list = include_str!("../../tools/zsh-functions.list");
         assert!(list.lines().any(|line| line == "Completion/compinit"));
         let manifest = include_str!("../../Cargo.toml");
         assert_eq!(
             release_note(manifest),
-            "opt-level=3 lto=off codegen-units=16 (cargo release defaults; no [profile.release])"
+            "see [profile.release] in Cargo.toml"
         );
+        assert!(release_note("").contains("cargo release defaults"));
         assert_eq!(
             scrub(r"C:\Users\example\tree", &[r"C:\Users\example".into()]),
             r"<path>\tree"

@@ -8,6 +8,11 @@ pub(super) const DECLARATIONS: &[&str] = &[
     "typeset", "declare", "local", "integer", "float", "export", "readonly",
 ];
 pub(super) const BUILTINS: &[&str] = &[
+    "-",
+    "builtin",
+    "command",
+    "exec",
+    "noglob",
     ":",
     "true",
     "false",
@@ -73,6 +78,248 @@ pub(super) const BUILTINS: &[&str] = &[
     "unhash",
     "ttyctl",
 ];
+
+// Resolve module feature indices at compile time against the platform catalog.
+macro_rules! builtin_ids {
+    (core { $($(#[$attr:meta])* $id:ident => $name:literal,)* }
+     modules { $($(#[$cfg:meta])* $mid:ident => $mname:literal,)* }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum BuiltinId {
+            $($(#[$attr])* $id,)*
+            $($(#[$cfg])* $mid,)*
+        }
+        impl BuiltinId {
+            pub(super) fn lookup(name: &str) -> Option<Self> {
+                match name {
+                    $($(#[$attr])* $name => Some(Self::$id),)*
+                    $($(#[$cfg])* $mname => Some(Self::$mid),)*
+                    _ => None,
+                }
+            }
+            pub(super) fn module_feature(self) -> Option<(usize, usize)> {
+                match self {
+                    $($(#[$cfg])* Self::$mid => Some(const {
+                        modules::builtin_feature(concat!("b:", $mname))
+                    }),)*
+                    _ => None,
+                }
+            }
+            fn name(self) -> &'static str {
+                match self {
+                    $($(#[$attr])* Self::$id => $name,)*
+                    $($(#[$cfg])* Self::$mid => $mname,)*
+                }
+            }
+        }
+        pub(super) fn is_core_builtin(name: &str) -> bool {
+            match name {
+                $($(#[$attr])* $name => true,)*
+                _ => false,
+            }
+        }
+    }
+}
+builtin_ids! {
+    core {
+        Dash => "-",
+        Builtin => "builtin",
+        Command => "command",
+        Exec => "exec",
+        Noglob => "noglob",
+        Colon => ":",
+        True => "true",
+        False => "false",
+        Echo => "echo",
+        Print => "print",
+        Printf => "printf",
+        Pushln => "pushln",
+        Read => "read",
+        Getln => "getln",
+        Set => "set",
+        Setopt => "setopt",
+        Unsetopt => "unsetopt",
+        Shift => "shift",
+        Test => "test",
+        Bracket => "[",
+        Let => "let",
+        Eval => "eval",
+        Source => "source",
+        Dot => ".",
+        Type => "type",
+        Which => "which",
+        Where => "where",
+        Whence => "whence",
+        Pwd => "pwd",
+        Dirs => "dirs",
+        Popd => "popd",
+        Pushd => "pushd",
+        Fc => "fc",
+        Zmodload => "zmodload",
+        Zcompile => "zcompile",
+        History => "history",
+        R => "r",
+        Cd => "cd",
+        Exit => "exit",
+        Bye => "bye",
+        Logout => "logout",
+        Return => "return",
+        Unset => "unset",
+        Break => "break",
+        Continue => "continue",
+        Getopts => "getopts",
+        Trap => "trap",
+        Times => "times",
+        Jobs => "jobs",
+        Wait => "wait",
+        Fg => "fg",
+        Bg => "bg",
+        Disown => "disown",
+        Kill => "kill",
+        Suspend => "suspend",
+        Enable => "enable",
+        Disable => "disable",
+        Unfunction => "unfunction",
+        Autoload => "autoload",
+        Functions => "functions",
+        Emulate => "emulate",
+        Alias => "alias",
+        Unalias => "unalias",
+        #[cfg(any(windows, target_os = "linux"))]
+        Umask => "umask",
+        Hash => "hash",
+        Rehash => "rehash",
+        Unhash => "unhash",
+        Ttyctl => "ttyctl",
+    }
+    modules {
+        Bindkey => "bindkey",
+        #[cfg(any(windows, target_os = "linux"))]
+        Cap => "cap",
+        Chgrp => "chgrp",
+        Chmod => "chmod",
+        Chown => "chown",
+        Clone => "clone",
+        Compadd => "compadd",
+        Comparguments => "comparguments",
+        Compcall => "compcall",
+        Compctl => "compctl",
+        Compdescribe => "compdescribe",
+        Compfiles => "compfiles",
+        Compgroups => "compgroups",
+        Compquote => "compquote",
+        Compset => "compset",
+        Comptags => "comptags",
+        Comptry => "comptry",
+        Compvalues => "compvalues",
+        Echotc => "echotc",
+        Echoti => "echoti",
+        Example => "example",
+        #[cfg(any(windows, target_os = "linux"))]
+        Getcap => "getcap",
+        Hashinfo => "hashinfo",
+        #[cfg(any(windows, target_os = "linux"))]
+        Limit => "limit",
+        Ln => "ln",
+        Log => "log",
+        Mem => "mem",
+        Mkdir => "mkdir",
+        Mv => "mv",
+        Patdebug => "patdebug",
+        PcreCompile => "pcre_compile",
+        PcreMatch => "pcre_match",
+        PcreStudy => "pcre_study",
+        Private => "private",
+        Rm => "rm",
+        Rmdir => "rmdir",
+        Sched => "sched",
+        #[cfg(any(windows, target_os = "linux"))]
+        Setcap => "setcap",
+        Stat => "stat",
+        Strftime => "strftime",
+        Sync => "sync",
+        Syserror => "syserror",
+        Sysopen => "sysopen",
+        Sysread => "sysread",
+        Sysseek => "sysseek",
+        Syswrite => "syswrite",
+        #[cfg(any(windows, target_os = "linux"))]
+        Ulimit => "ulimit",
+        #[cfg(any(windows, target_os = "linux"))]
+        Unlimit => "unlimit",
+        Vared => "vared",
+        Zcurses => "zcurses",
+        Zdelattr => "zdelattr",
+        ZfChgrp => "zf_chgrp",
+        ZfChmod => "zf_chmod",
+        ZfChown => "zf_chown",
+        ZfLn => "zf_ln",
+        ZfMkdir => "zf_mkdir",
+        ZfMv => "zf_mv",
+        ZfRm => "zf_rm",
+        ZfRmdir => "zf_rmdir",
+        ZfSync => "zf_sync",
+        Zformat => "zformat",
+        Zftp => "zftp",
+        Zgdbmpath => "zgdbmpath",
+        Zgetattr => "zgetattr",
+        Zle => "zle",
+        Zlistattr => "zlistattr",
+        Zparseopts => "zparseopts",
+        Zprof => "zprof",
+        Zpty => "zpty",
+        Zregexparse => "zregexparse",
+        Zselect => "zselect",
+        Zsetattr => "zsetattr",
+        Zsocket => "zsocket",
+        Zstat => "zstat",
+        Zstyle => "zstyle",
+        Zsystem => "zsystem",
+        Ztcp => "ztcp",
+        Ztie => "ztie",
+        Zuntie => "zuntie",
+    }
+}
+
+const _: () = assert!(OPTION_NAMES.len() <= u16::MAX as usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OptionId(u16);
+
+impl OptionId {
+    pub(crate) const fn from_name(name: &str) -> Self {
+        let want = name.as_bytes();
+        let mut i = 0;
+        while i < OPTION_NAMES.len() {
+            let candidate = OPTION_NAMES[i].as_bytes();
+            if candidate.len() == want.len() {
+                let mut j = 0;
+                let mut eq = true;
+                while j < want.len() {
+                    if candidate[j] != want[j] {
+                        eq = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if eq {
+                    return Self(i as u16);
+                }
+            }
+            i += 1;
+        }
+        panic!("unknown shell option")
+    }
+
+    pub(crate) const fn from_index(index: usize) -> Self {
+        assert!(index < OPTION_NAMES.len());
+        Self(index as u16)
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 enum Initializer {
     Globbed(Data),
     Value(Data),
@@ -146,9 +393,6 @@ impl ExecOptions {
                 }
             }
         }
-        if words.next_if(|w| w.bytes == b"-").is_some() {
-            options.login = true;
-        }
         Ok(options)
     }
 }
@@ -159,7 +403,49 @@ pub(super) struct Prepared {
     declaration: Vec<Operand>,
     pub(super) nullcmd: bool,
     alias: Option<Vec<u8>>,
+    login: bool,
     pub(super) precommand: Option<&'static str>,
+}
+
+impl Prepared {
+    // Only exec replaces the shell. A leading dash changes the child name
+    // without triggering exec's exit or persistent redirection semantics.
+    fn spawn_options(&mut self, env: &platform::Environment) -> Option<ExecOptions> {
+        let default_path =
+            self.precommand == Some("command") && self.words.first().is_some_and(|w| w == b"-p");
+        if self.exec.is_none() && !self.login && !default_path {
+            return None;
+        }
+        let mut opts = self.exec.take().unwrap_or_default();
+        // simple() supplies command's default path only when there is no
+        // explicit spawn request. Leave query flags to its option parser.
+        let mut args = &self.words[usize::from(default_path)..];
+        if self.precommand == Some("command") {
+            if let [end, rest @ ..] = args
+                && end == b"--"
+            {
+                args = rest;
+            } else if args.first().is_some_and(|w| w.starts_with(b"-")) {
+                return Some(opts);
+            }
+        }
+        opts.default_path = default_path;
+        opts.login = self.login;
+        if opts.login
+            && opts.argv0.is_none()
+            && env.get("ARGV0").is_none()
+            && let Some(name) = args.first()
+        {
+            let mut zero = vec![b'-'];
+            zero.extend_from_slice(name);
+            opts.argv0 = Some(zero);
+        }
+        // Keep "--" when the command name itself might look like a flag.
+        if !args.first().is_some_and(|w| w.starts_with(b"-")) {
+            self.words.drain(..self.words.len() - args.len());
+        }
+        Some(opts)
+    }
 }
 
 // Each invocation saves the option set for LOCAL_OPTIONS. The option names
@@ -167,36 +453,52 @@ pub(super) struct Prepared {
 #[derive(Clone, Copy, Default)]
 pub(super) struct ShellOptions([u64; OPTION_NAMES.len().div_ceil(64)]);
 impl ShellOptions {
-    fn index(name: &str) -> Option<usize> {
-        static INDEX: std::sync::LazyLock<HashMap<&str, usize>> = std::sync::LazyLock::new(|| {
-            OPTION_NAMES
-                .iter()
-                .enumerate()
-                .map(|(i, &s)| (s, i))
-                .collect()
-        });
+    fn index(name: &str) -> Option<OptionId> {
+        static INDEX: std::sync::LazyLock<HashMap<&str, OptionId>> =
+            std::sync::LazyLock::new(|| {
+                OPTION_NAMES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| (s, OptionId::from_index(i)))
+                    .collect()
+            });
         INDEX.get(name).copied()
     }
-    pub fn contains(&self, name: &str) -> bool {
-        Self::index(name).is_some_and(|i| self.0[i / 64] & (1 << (i % 64)) != 0)
+    #[inline]
+    pub(crate) fn contains_id(&self, id: OptionId) -> bool {
+        let i = id.index();
+        self.0[i / 64] & (1 << (i % 64)) != 0
     }
-    pub fn insert(&mut self, name: &str) -> bool {
-        let Some(i) = Self::index(name) else {
-            return false;
-        };
+    #[inline]
+    pub(crate) fn insert_id(&mut self, id: OptionId) -> bool {
+        let i = id.index();
         let bit = 1 << (i % 64);
         let old = self.0[i / 64];
         self.0[i / 64] |= bit;
         old & bit == 0
     }
-    pub fn remove(&mut self, name: &str) -> bool {
-        let Some(i) = Self::index(name) else {
-            return false;
-        };
+    #[inline]
+    pub(crate) fn remove_id(&mut self, id: OptionId) -> bool {
+        let i = id.index();
         let bit = 1 << (i % 64);
         let old = self.0[i / 64];
         self.0[i / 64] &= !bit;
         old & bit != 0
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        Self::index(name).is_some_and(|id| self.contains_id(id))
+    }
+    pub fn insert(&mut self, name: &str) -> bool {
+        let Some(id) = Self::index(name) else {
+            return false;
+        };
+        self.insert_id(id)
+    }
+    pub fn remove(&mut self, name: &str) -> bool {
+        let Some(id) = Self::index(name) else {
+            return false;
+        };
+        self.remove_id(id)
     }
     pub(super) fn apply(&mut self, mask: Self, values: Self) {
         for ((word, mask), value) in self.0.iter_mut().zip(mask.0).zip(values.0) {
@@ -535,7 +837,7 @@ impl Shell<'_> {
                         item.value.filenames(
                             self,
                             fds,
-                            self.options.contains("glob"),
+                            self.options.contains_id(opt!("glob")),
                             &mut group,
                             &mut values,
                         )?;
@@ -564,7 +866,7 @@ impl Shell<'_> {
         let fields = self.fields(raw, fds, expansion::Mode::GlobAssignment)?;
         if !fields
             .first()
-            .is_some_and(|f| f.assignment_pattern(self.options.contains("extendedglob")))
+            .is_some_and(|f| f.assignment_pattern(self.options.contains_id(opt!("extendedglob"))))
         {
             let value = fields
                 .into_iter()
@@ -682,7 +984,7 @@ impl Shell<'_> {
                 self.old_cwd = None;
             }
             if name == "argv" {
-                self.positional.clear();
+                self.positional = Arc::default();
             }
             self.unset_tied_peer(name, &p);
             let storage = params::path_scalar(name).unwrap_or(name);
@@ -804,7 +1106,7 @@ impl Shell<'_> {
                 if let Some((key, cat)) = item.key {
                     let key = String::from_utf8_lossy(&key);
                     let n = self.math(&key)?.integer();
-                    next = if self.options.contains("ksharrays") && n >= 0 {
+                    next = if self.options.contains_id(opt!("ksharrays")) && n >= 0 {
                         n as usize
                     } else if n > 0 {
                         (n - 1) as usize
@@ -852,13 +1154,14 @@ impl Shell<'_> {
         let mut precommand = None;
         let mut pending = Vec::new();
         let mut group = glob::Group::default();
-        let mut generate = self.options.contains("glob");
+        let mut generate = self.options.contains_id(opt!("glob"));
         for part in parts {
             match part {
                 // A function of the same name hides the precommand, as a lookup
                 // does, unless this command is already inside builtin or command.
                 Part::Precommand(name @ ("builtin" | "command" | "exec" | "noglob" | "-"))
-                    if self.functions.contains_key(name.as_bytes()) =>
+                    if self.functions.contains_key(name.as_bytes())
+                        || self.disabled.builtins.contains(name.as_bytes()) =>
                 {
                     pending.push(expansion::Field::literal(name.as_bytes().to_vec()));
                 }
@@ -867,18 +1170,21 @@ impl Shell<'_> {
                 Part::Precommand("builtin") => precommand = Some("builtin"),
                 Part::Precommand("command") => precommand = Some("command"),
                 Part::Precommand("-") => precommand = Some("-"),
-                Part::Precommand("nocorrect") => {}
+                // nocorrect applies to spelling while reading this command.
+                // Its operands must still see (and may change) the CORRECT option.
+                Part::Precommand("nocorrect") => continue,
+                Part::Precommand(w) if w.replace("\\\n", "") == "nocorrect" => continue,
                 Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
                 Part::Word(w) => {
                     if pending.is_empty()
                         && precommand.is_none()
                         && !self.no_alias
-                        && self.options.contains("aliases")
+                        && self.options.contains_id(opt!("aliases"))
                         && self.aliases.contains_key(w.as_bytes())
                         // eval and -c read one complete string. An alias set
                         // during execution only applies to newly read input.
                         && !matches!(
-                            self.eval_context.last().map(String::as_str),
+                            self.eval_context.last().map(AsRef::as_ref),
                             Some("eval" | "cmdarg")
                         )
                         && !self.active_aliases.contains(w.as_bytes())
@@ -901,7 +1207,7 @@ impl Shell<'_> {
                                             && self.modules.available('b', "private"))
                                 });
                         }
-                        if declaring && !self.options.contains("kshtypeset") {
+                        if declaring && !self.options.contains_id(opt!("kshtypeset")) {
                             split_declarations = fields
                                 .first()
                                 .and_then(|f| std::str::from_utf8(&f.bytes).ok())
@@ -974,16 +1280,52 @@ impl Shell<'_> {
             }
         }
         let mut pending = pending.into_iter().peekable();
-        if matches!(precommand, None | Some("builtin"))
-            && alias.is_none()
-            && (precommand.is_some() || !self.functions.contains_key(b"exec".as_slice()))
-            && pending.next_if(|f| f.bytes == b"exec").is_some()
-        {
-            precommand = Some("exec");
+        // Modifiers after the first, and quoted or expanded command names,
+        // arrive as ordinary fields. Consume them before filename generation.
+        let mut exec = None;
+        let mut login = false;
+        loop {
+            match precommand {
+                Some("exec") => {
+                    let opts = ExecOptions::parse(&mut pending)?;
+                    login |= opts.login;
+                    exec = Some(opts);
+                    precommand = None;
+                }
+                Some("-") => {
+                    login = true;
+                    precommand = None;
+                }
+                Some("command") => break,
+                _ => {}
+            }
+            let Some(field) = pending.peek() else { break };
+            let modifier = match field.bytes.as_slice() {
+                b"builtin" => "builtin",
+                b"command" => "command",
+                b"exec" => "exec",
+                b"-" => "-",
+                b"noglob" => "noglob",
+                _ => break,
+            };
+            if alias.is_some()
+                || self.disabled.builtins.contains(&field.bytes)
+                || (precommand != Some("builtin") && self.functions.contains_key(&field.bytes))
+            {
+                break;
+            }
+            if modifier == "noglob" {
+                generate = false;
+            } else {
+                precommand = Some(modifier);
+            }
+            pending.next();
         }
-        let exec = (precommand == Some("exec"))
-            .then(|| ExecOptions::parse(&mut pending))
-            .transpose()?;
+        if exec.is_some() {
+            precommand = precommand.or(Some("exec"));
+        } else if login {
+            precommand = precommand.or(Some("-"));
+        }
         for field in pending {
             let jobspec = field.bytes.starts_with(b"%")
                 && words.first().is_none_or(|first: &Vec<u8>| {
@@ -1011,10 +1353,10 @@ impl Shell<'_> {
         // A redirect-only exec keeps its descriptors but normally restores
         // prefix assignments. A bare exec has assignment-only semantics.
         let temporary = !words.is_empty()
-            || exec.is_some() && has_redirects && !self.options.contains("posixbuiltins");
+            || exec.is_some() && has_redirects && !self.options.contains_id(opt!("posixbuiltins"));
         for (name, value, append) in prefix {
             let data = match value {
-                Value::Scalar(raw) if generate && self.options.contains("globassign") => {
+                Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
                     self.glob_assignment(raw, fds)?
                 }
                 _ => self.assignment_value(name, value, append, fds)?.data,
@@ -1032,7 +1374,7 @@ impl Shell<'_> {
                 // after expanding the RHS, so a whole array can be shadowed by a scalar.
                 if !declaring
                     && base == name
-                    && self.options.contains("ksharrays")
+                    && self.options.contains_id(opt!("ksharrays"))
                     && matches!(data, Initializer::Value(Data::Scalar(_)))
                     && let Some(old) = self.variables.get(base)
                     && matches!(old.data, Data::Array(_) | Data::Association(_))
@@ -1043,7 +1385,7 @@ impl Shell<'_> {
                     self.variables.remove(base);
                 }
             }
-            if words.is_empty() && self.options.contains("xtrace") {
+            if words.is_empty() && self.options.contains_id(opt!("xtrace")) {
                 // Trace the expanded RHS only. Reading the parameter after a
                 // subscript assignment would expose unrelated elements.
                 let mut line = name.as_bytes().to_vec();
@@ -1079,7 +1421,7 @@ impl Shell<'_> {
             }
             self.initialize(name, data, append, fds)?;
             if !declaring && !words.is_empty()
-                || self.options.contains("allexport")
+                || self.options.contains_id(opt!("allexport"))
                     && !self
                         .scopes
                         .last()
@@ -1096,6 +1438,7 @@ impl Shell<'_> {
             declaration,
             nullcmd: parts.is_empty(),
             precommand,
+            login,
             alias,
         })
     }
@@ -1126,9 +1469,9 @@ impl Shell<'_> {
     fn trace_line(&mut self, line: &[u8], fds: &Descriptors) -> Result<()> {
         let prompt = self.current("PS4").data.scalar();
         // Expanding PS4 can itself evaluate commands.
-        self.options.remove("xtrace");
+        self.options.remove_id(opt!("xtrace"));
         let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);
-        self.options.insert("xtrace");
+        self.options.insert_id(opt!("xtrace"));
         let Some(mut out) = self
             .source_trace_fd
             .as_deref()
@@ -1143,7 +1486,7 @@ impl Shell<'_> {
     }
     pub(super) fn execute_simple(
         &mut self,
-        cmd: Prepared,
+        mut cmd: Prepared,
         fds: &Descriptors,
         external: &mut bool,
     ) -> Result<Stage> {
@@ -1175,7 +1518,14 @@ impl Shell<'_> {
             self.active_aliases.remove(&alias);
             result
         } else {
-            self.simple(&cmd.words, fds, cmd.precommand, cmd.exec.as_ref(), external)
+            // In POSIX mode simple() treats explicit exec options as a
+            // request to bypass builtins. Keep its normal - and -p dispatch.
+            let opts = if cmd.exec.is_none() && self.options.contains("posixbuiltins") {
+                None
+            } else {
+                cmd.spawn_options(&self.environment)
+            };
+            self.simple(&cmd.words, fds, cmd.precommand, opts.as_ref(), external)
         };
         if let Some(last) = cmd.words.last() {
             self.previous_arg = last.clone();
@@ -1334,7 +1684,7 @@ impl Shell<'_> {
                         writeln!(out)?;
                         continue;
                     }
-                    if self.options.contains("posixbuiltins") && kind == "typeset" {
+                    if self.options.contains_id(opt!("posixbuiltins")) && kind == "typeset" {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         let description = p.type_description(name, local);
                         let mut out = platform::file(fds, 1)?;
@@ -1491,7 +1841,7 @@ impl Shell<'_> {
                             .is_none_or(|scope| scope.get(name).is_some_and(|s| s.private)))
                 && self.get(name).is_some()
             {
-                if !self.options.contains("typesetsilent") && !p.hide_value {
+                if !self.options.contains_id(opt!("typesetsilent")) && !p.hide_value {
                     let mut out = platform::file(fds, 1)?;
                     out.write_all(&p.assignment_text(name, false, true))?;
                     writeln!(out)?;
@@ -1499,7 +1849,7 @@ impl Shell<'_> {
                 continue;
             }
             let mut declare_unset = value.is_none()
-                && self.options.contains("typesettounset")
+                && self.options.contains_id(opt!("typesettounset"))
                 && self.get(name).is_none();
             if flags.contains('n') && target != name {
                 return Err(Fault::error(format!(
@@ -1511,7 +1861,7 @@ impl Shell<'_> {
                 || !matches!(kind, "local" | "private")
                     && flags.contains('x')
                     && !remove.contains('g')
-                    && self.options.contains("globalexport");
+                    && self.options.contains_id(opt!("globalexport"));
             if !self.scopes.is_empty() && !global {
                 if target != name && !self.scopes.last().unwrap().contains_key(name) {
                     return Err(Fault {
@@ -1529,7 +1879,8 @@ impl Shell<'_> {
                         saved.private = kind == "private";
                         entry.insert(saved);
                         p = Parameter::default();
-                        declare_unset = value.is_none() && self.options.contains("typesettounset");
+                        declare_unset =
+                            value.is_none() && self.options.contains_id(opt!("typesettounset"));
                     }
                     std::collections::hash_map::Entry::Occupied(mut entry) => {
                         if kind == "private" {
@@ -1570,8 +1921,8 @@ impl Shell<'_> {
                             }
                         }
                         let mut target = sh.current(dest);
-                        target.unset |=
-                            sh.options.contains("typesettounset") && sh.get(dest).is_none();
+                        target.unset |= sh.options.contains_id(opt!("typesettounset"))
+                            && sh.get(dest).is_none();
                         target.tagged = flags == "t";
                         sh.store_single(dest, target)
                     })?;
@@ -1741,7 +2092,7 @@ impl Shell<'_> {
         let [sign @ (b'+' | b'-'), digits @ ..] = arg else {
             return Ok(None);
         };
-        if self.options.contains("posixcd")
+        if self.options.contains_id(opt!("posixcd"))
             || digits.is_empty()
             || !digits.iter().all(u8::is_ascii_digit)
         {
@@ -1753,7 +2104,7 @@ impl Shell<'_> {
             .filter(|&n| n <= last)
             .ok_or_else(|| Fault::error("no such entry in dir stack"))?;
         Ok(Some(
-            if (*sign == b'-') ^ self.options.contains("pushdminus") {
+            if (*sign == b'-') ^ self.options.contains_id(opt!("pushdminus")) {
                 last - n
             } else {
                 n
@@ -1777,7 +2128,12 @@ impl Shell<'_> {
                 [end, tail @ ..] if end == b"--" => tail,
                 _ => tail,
             };
-            (self.options.contains("chaselinks"), rest != 0, false, tail)
+            (
+                self.options.contains_id(opt!("chaselinks")),
+                rest != 0,
+                false,
+                tail,
+            )
         } else {
             self.directory_flags(args, true)
         };
@@ -1816,7 +2172,7 @@ impl Shell<'_> {
             }
         } else {
             let push = name == "pushd";
-            let retain = push || self.options.contains("autopushd");
+            let retain = push || self.options.contains_id(opt!("autopushd"));
             let dest = if let Some(n) = index {
                 stack.insert(0, current);
                 if push {
@@ -1829,7 +2185,10 @@ impl Shell<'_> {
                 PathBuf::from(word::native(&entry)?)
             } else {
                 let dest = match args {
-                    [] if push && !stack.is_empty() && !self.options.contains("pushdtohome") => {
+                    [] if push
+                        && !stack.is_empty()
+                        && !self.options.contains_id(opt!("pushdtohome")) =>
+                    {
                         PathBuf::from(word::native(&stack.remove(0))?)
                     }
                     [] => PathBuf::from(word::native(
@@ -1855,7 +2214,7 @@ impl Shell<'_> {
             result.0
         };
         let pwd = word::directory_bytes(&path);
-        if self.options.contains("pushdignoredups")
+        if self.options.contains_id(opt!("pushdignoredups"))
             && let Some(i) = stack.iter().position(|dir| dir == &pwd)
         {
             stack.remove(i);
@@ -1868,11 +2227,11 @@ impl Shell<'_> {
         self.environment.set("OLDPWD", old.as_os_str());
 
         self.old_cwd = Some(old);
-        let interactive = self.options.contains("interactive");
-        if interactive && name != "cd" && !quiet && !self.options.contains("pushdsilent") {
+        let interactive = self.options.contains_id(opt!("interactive"));
+        if interactive && name != "cd" && !quiet && !self.options.contains_id(opt!("pushdsilent")) {
             self.dirs(&[], fds)?;
         }
-        if name == "cd" && !quiet && !self.options.contains("cdsilent") {
+        if name == "cd" && !quiet && !self.options.contains_id(opt!("cdsilent")) {
             if index.is_some() && interactive {
                 let mut entries = [pwd];
                 self.abbreviate_home(&mut entries);
@@ -1908,71 +2267,79 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Option<Result<i32>> {
         let name = std::str::from_utf8(name).ok()?;
-        let module = self.modules.resolve('b', name);
-        if !module && !BUILTINS.contains(&name)
-            || matches!(
-                name,
-                ":" | "true" | "false" | "exit" | "return" | "cd" | "echo"
-            )
-        {
+        use BuiltinId as Id;
+        let Some(id) = Id::lookup(name) else {
+            if self.modules.has_extra_autoloads() && self.modules.resolve('b', name) {
+                return Some(Err(Fault::error(format!("{name}: unsupported operation"))));
+            }
+            return None;
+        };
+        if let Some(feature) = id.module_feature() {
+            if !self.modules.resolve_feature('b', name, Some(feature)) {
+                return None;
+            }
+        } else if self.modules.has_extra_autoloads() {
+            self.modules.resolve('b', name);
+        }
+        if matches!(
+            id,
+            Id::Colon | Id::True | Id::False | Id::Exit | Id::Return | Id::Cd | Id::Echo
+        ) {
             return None;
         }
-        let (name, args) = if name == "unset" && args.first().is_some_and(|a| a == b"-f") {
-            ("unfunction", &args[1..])
+        let (id, args) = if id == Id::Unset && args.first().is_some_and(|a| a == b"-f") {
+            (Id::Unfunction, &args[1..])
         } else {
-            (name, args)
+            (id, args)
         };
-        Some((|| match name {
-            "dirs" => self.dirs(args, fds),
-            "pushd" | "popd" => self.change_directory(name, args, fds),
+        let name = id.name();
+        Some((|| match id {
+            Id::Dirs => self.dirs(args, fds),
+            Id::Pushd | Id::Popd => self.change_directory(name, args, fds),
             #[cfg(any(windows, target_os = "linux"))]
-            "umask" => self.umask(args, fds),
-            "zmodload" => self.zmodload(args, fds).map_err(|e| Fault {
+            Id::Umask => self.umask(args, fds),
+            Id::Zmodload => self.zmodload(args, fds).map_err(|e| Fault {
                 builtin: Some("zmodload"),
                 ..e
             }),
-            "zcompile" => self.zcompile(args, fds).map_err(|e| Fault {
+            Id::Zcompile => self.zcompile(args, fds).map_err(|e| Fault {
                 builtin: Some("zcompile"),
                 ..e
             }),
-            "bindkey" => self
+            Id::Bindkey => self
                 .keymaps
                 .command(args, platform::file(fds, 1)?)
                 .map_err(|e| Fault {
                     builtin: Some("bindkey"),
                     ..e
                 }),
-            "zle" => self.zle_command(args, fds).map_err(|e| Fault {
+            Id::Zle => self.zle_command(args, fds).map_err(|e| Fault {
                 builtin: Some("zle"),
                 ..e
             }),
-            "vared" => self.vared(args, fds).map_err(|e| Fault {
+            Id::Vared => self.vared(args, fds).map_err(|e| Fault {
                 builtin: Some("vared"),
                 ..e
             }),
-            "fc" | "history" | "r" => self.fc(name, args, fds).map_err(|e| Fault {
+            Id::Fc | Id::History | Id::R => self.fc(name, args, fds).map_err(|e| Fault {
                 builtin: Some("fc"),
                 ..e
             }),
-            "functions" | "autoload" => self.function_builtin(name, args, fds),
-            "emulate" => self.emulate(args, fds),
-            "jobs" | "wait" | "fg" | "bg" | "disown" | "kill" | "suspend" => {
+            Id::Functions | Id::Autoload => self.function_builtin(name, args, fds),
+            Id::Emulate => self.emulate(args, fds),
+            Id::Jobs | Id::Wait | Id::Fg | Id::Bg | Id::Disown | Id::Kill | Id::Suspend => {
                 self.job_builtin(name, args, fds)
             }
             #[cfg(any(windows, target_os = "linux"))]
-            "cap" | "getcap" | "setcap" => self.capability_builtin(name, args, fds),
+            Id::Cap | Id::Getcap | Id::Setcap => self.capability_builtin(name, args, fds),
             #[cfg(any(windows, target_os = "linux"))]
-            "ulimit" | "limit" | "unlimit" => {
+            Id::Ulimit | Id::Limit | Id::Unlimit => {
                 self.resource_builtin(name, args, fds).map_err(|e| Fault {
-                    builtin: Some(match name {
-                        "ulimit" => "ulimit",
-                        "limit" => "limit",
-                        _ => "unlimit",
-                    }),
+                    builtin: Some(name),
                     ..e
                 })
             }
-            "times" if args.is_empty() => {
+            Id::Times if args.is_empty() => {
                 let times = platform::cpu_times()?;
                 let clock = |seconds: f64| {
                     let cs = (seconds * 100.0) as u64;
@@ -1984,13 +2351,13 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            "times" => Err(Fault::error("too many arguments")),
-            "trap" => self.trap_builtin(args, fds),
-            "enable" | "disable" => self.toggle(name == "enable", args, fds),
-            "alias" | "unalias" => self.alias_command(name, args, fds),
-            "hash" | "unhash" | "rehash" => self.directory_hash(name, args, fds),
-            "getopts" => self.getopts(args, fds),
-            "continue" | "break" => {
+            Id::Times => Err(Fault::error("too many arguments")),
+            Id::Trap => self.trap_builtin(args, fds),
+            Id::Enable | Id::Disable => self.toggle(id == Id::Enable, args, fds),
+            Id::Alias | Id::Unalias => self.alias_command(name, args, fds),
+            Id::Hash | Id::Unhash | Id::Rehash => self.directory_hash(name, args, fds),
+            Id::Getopts => self.getopts(args, fds),
+            Id::Continue | Id::Break => {
                 let n = match args {
                     [] => 1,
                     [n] => self.math(&String::from_utf8_lossy(n))?.integer(),
@@ -2012,21 +2379,19 @@ impl Shell<'_> {
                         Jump::Exit
                     });
                     return Err(Fault {
-                        builtin: Some(if name == "break" { "break" } else { "continue" }),
+                        builtin: Some(name),
                         ..Fault::error(message)
                     });
                 }
                 let n = usize::try_from(n).unwrap_or(usize::MAX).min(self.loops);
-                self.jump = Some(if name == "continue" {
+                self.jump = Some(if id == Id::Continue {
                     Jump::Continue(n)
                 } else {
                     Jump::Break(n)
                 });
                 Ok(0)
             }
-            "unfunction" | "unset"
-                if name == "unfunction" || args.first().is_some_and(|a| a == b"-f") =>
-            {
+            Id::Unfunction => {
                 let mut status = 0;
                 for name in args
                     .iter()
@@ -2044,7 +2409,7 @@ impl Shell<'_> {
                 }
                 Ok(status)
             }
-            "pwd" => {
+            Id::Pwd => {
                 let (physical, _, _, _) = self.directory_flags(args, false);
                 let path = if physical {
                     platform::physical_directory(&self.cwd)?
@@ -2056,14 +2421,14 @@ impl Shell<'_> {
                 writeln!(out)?;
                 Ok(0)
             }
-            "bye" | "logout" => self.leave_shell(name, args, fds),
-            "print" | "printf" => self.print_formatted(name, args, fds),
-            "pushln" => self.pushln(args, fds),
-            "read" => self.read_builtin("read", args, fds),
-            "getln" => self.read_builtin("getln", args, fds),
-            "ttyctl" => self.ttyctl(args, fds),
-            "set" | "setopt" | "unsetopt" => self.set_options(name, args, fds),
-            "unset" => {
+            Id::Bye | Id::Logout => self.leave_shell(name, args, fds),
+            Id::Print | Id::Printf => self.print_formatted(name, args, fds),
+            Id::Pushln => self.pushln(args, fds),
+            Id::Read => self.read_builtin("read", args, fds),
+            Id::Getln => self.read_builtin("getln", args, fds),
+            Id::Ttyctl => self.ttyctl(args, fds),
+            Id::Set | Id::Setopt | Id::Unsetopt => self.set_options(name, args, fds),
+            Id::Unset => {
                 let mut indirect = true;
                 let mut patterns = false;
                 let mut args = args;
@@ -2110,12 +2475,12 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            "shift" => self.shift(args, fds),
-            "let" if args.is_empty() => Err(Fault {
+            Id::Shift => self.shift(args, fds),
+            Id::Let if args.is_empty() => Err(Fault {
                 builtin: Some("let"),
                 ..Fault::error("not enough arguments")
             }),
-            "let" => {
+            Id::Let => {
                 let mut truth = false;
                 for arg in args {
                     truth = self
@@ -2125,7 +2490,7 @@ impl Shell<'_> {
                 }
                 Ok(i32::from(!truth))
             }
-            "test" | "[" => {
+            Id::Test | Id::Bracket => {
                 let builtin = Some(if name == "[" { "[" } else { "test" });
                 let args = if name == "[" {
                     args.strip_suffix(&[b"]".to_vec()]).ok_or_else(|| Fault {
@@ -2138,12 +2503,13 @@ impl Shell<'_> {
                 };
                 Ok(i32::from(!self.test(args, builtin, fds)?))
             }
-            "eval" => {
+            Id::Eval => {
                 self.check_nested_input()?;
                 let outer = std::mem::replace(&mut self.in_eval, true);
                 self.eval_context.push("eval".into());
                 let saved_line = self.eval_line;
-                self.eval_line = (!self.options.contains("evallineno")).then_some(self.line);
+                self.eval_line =
+                    (!self.options.contains_id(opt!("evallineno"))).then_some(self.line);
                 let name = if self.eval_line.is_some() {
                     self.name
                 } else {
@@ -2163,6 +2529,17 @@ impl Shell<'_> {
                 }
                 result
             }
+            _ => self.source_or_lookup(name, args, fds),
+        })())
+    }
+
+    fn source_or_lookup(
+        &mut self,
+        name: &'static str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        match name {
             "." | "source" => {
                 self.check_nested_input()?;
                 let Some((file, argv)) = args.split_first() else {
@@ -2189,7 +2566,10 @@ impl Shell<'_> {
                 let old = if argv.is_empty() {
                     None
                 } else {
-                    Some(std::mem::replace(&mut self.positional, argv.to_vec()))
+                    Some(std::mem::replace(
+                        &mut self.positional,
+                        Arc::new(argv.to_vec()),
+                    ))
                 };
                 let label = if std::path::Path::new(native).components().count() > 1 {
                     native.to_string_lossy()
@@ -2213,9 +2593,9 @@ impl Shell<'_> {
                 }
                 result
             }
-            "type" | "which" | "where" | "whence" => self.describe_commands(name, args, fds, false),
+            "type" | "which" | "where" | "whence" => self.whence(name, args, fds, false, false),
             _ => self.module_builtin(name, args, fds),
-        })())
+        }
     }
     pub(super) fn describe_commands(
         &self,
@@ -2224,10 +2604,21 @@ impl Shell<'_> {
         fds: &Descriptors,
         default_path: bool,
     ) -> Result<i32> {
+        // command -v/-V has consumed its own options, including any "--".
+        self.whence(name, args, fds, default_path, true)
+    }
+    fn whence(
+        &self,
+        name: &str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+        default_path: bool,
+        command: bool,
+    ) -> Result<i32> {
         let mut verbose = name == "type";
         let mut csh = matches!(name, "which" | "where");
         let mut all = name == "where";
-        let mut options = true;
+        let mut options = !command;
         let mut kind = false;
         let mut external = false;
         let mut symlinks = None;
@@ -2270,10 +2661,24 @@ impl Shell<'_> {
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
             {
                 matches.push(("alias", None));
+            } else if command
+                && let Some(dot) = arg.iter().rposition(|&b| b == b'.')
+                && dot != 0
+                && dot + 1 < arg.len()
+                && let Some(value) = self.suffix_aliases.get(&arg[dot + 1..])
+            {
+                let mut out = platform::file(fds, 1)?;
+                if verbose {
+                    out.write_all(&arg[dot + 1..])?;
+                    out.write_all(b" is a suffix alias for ")?;
+                }
+                out.write_all(value)?;
+                writeln!(out)?;
+                continue;
             }
             if (all || matches.is_empty())
                 && !external
-                && !DECLARATIONS.contains(&n.as_ref())
+                && (command || !DECLARATIONS.contains(&n.as_ref()))
                 && zeta_lex::reserved_word(&n)
                 && self.disabled.words & zeta_lex::keyword_bit(&n) == 0
             {
@@ -2285,7 +2690,7 @@ impl Shell<'_> {
             if (all || matches.is_empty())
                 && !external
                 && !self.disabled.builtins.contains(arg)
-                && (BUILTINS.contains(&&*n)
+                && (is_core_builtin(&n)
                     || DECLARATIONS.contains(&&*n)
                     || self.modules.available('b', &n))
             {
@@ -2357,20 +2762,47 @@ impl Shell<'_> {
                         }
                     }
                     writeln!(out)?;
-                } else if category == "alias" && (verbose || csh) {
-                    if csh {
+                } else if category == "alias" && (command || verbose || csh) {
+                    let global = self.global_aliases.contains_key(arg);
+                    let value = self
+                        .aliases
+                        .get(arg)
+                        .unwrap_or_else(|| &self.global_aliases[arg]);
+                    if command && !verbose {
+                        let prefix = if global { "alias -g " } else { "alias " };
+                        Self::write_alias(self.options, &mut out, prefix, arg, value)?;
+                        continue;
+                    } else if csh {
                         write!(out, "{n}: aliased to ")?;
+                    } else if global {
+                        write!(out, "{n} is a global alias for ")?;
                     } else {
                         write!(out, "{n} is an alias for ")?;
                     }
-                    out.write_all(
-                        self.aliases
-                            .get(arg)
-                            .unwrap_or_else(|| &self.global_aliases[arg]),
-                    )?;
+                    out.write_all(value)?;
                     writeln!(out)?;
                 } else if verbose && category == "reserved" {
                     writeln!(out, "{n} is a reserved word")?;
+                } else if verbose && category == "function" {
+                    use functions::FunctionKind;
+                    match &self.functions[arg].kind {
+                        FunctionKind::Pending { .. } => {
+                            writeln!(out, "{n} is an autoload shell function")?;
+                        }
+                        FunctionKind::Defined(Definition { location, .. })
+                        | FunctionKind::Body { location, .. } => {
+                            write!(out, "{n} is a shell function")?;
+                            if command && !location.0.is_empty() {
+                                out.write_all(b" from ")?;
+                                out.write_all(&expansion::display_quoted(
+                                    location.0.as_bytes(),
+                                    self.options.contains("extendedglob"),
+                                    self.options.contains("rcquotes"),
+                                ))?;
+                            }
+                            writeln!(out)?;
+                        }
+                    }
                 } else if verbose {
                     writeln!(out, "{n} is a shell {category}")?;
                 } else if csh && category == "builtin" {
@@ -2389,7 +2821,7 @@ impl Shell<'_> {
     }
     pub(super) fn has_aliases(&self) -> bool {
         !self.no_alias
-            && self.options.contains("aliases")
+            && self.options.contains_id(opt!("aliases"))
             && !(self.aliases.is_empty()
                 && self.global_aliases.is_empty()
                 && self.suffix_aliases.is_empty())
@@ -2405,6 +2837,30 @@ impl Shell<'_> {
         Ok(source.into())
     }
 
+    fn write_alias(
+        options: ShellOptions,
+        out: &mut impl Write,
+        prefix: &str,
+        name: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        out.write_all(prefix.as_bytes())?;
+        if !prefix.is_empty() && matches!(name.first(), Some(b'-' | b'+')) {
+            out.write_all(b"-- ")?;
+        }
+        let quote = |word| {
+            expansion::display_quoted(
+                word,
+                options.contains("extendedglob"),
+                options.contains("rcquotes"),
+            )
+        };
+        out.write_all(&quote(name))?;
+        out.write_all(b"=")?;
+        out.write_all(&quote(value))?;
+        writeln!(out)?;
+        Ok(())
+    }
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         while let Some((flag, tail)) = args.split_first() {
@@ -2479,8 +2935,7 @@ impl Shell<'_> {
                 names.push(a.clone());
             }
         }
-        let extended = self.options.contains("extendedglob");
-        let rc_quotes = self.options.contains("rcquotes");
+        let options = self.options;
         for n in names {
             let (table, prefix) = if suffix {
                 (&mut self.suffix_aliases, "alias -s ")
@@ -2493,13 +2948,8 @@ impl Shell<'_> {
                 status |= i32::from(table.remove(&n).is_none());
             } else if let Some(v) = table.get(&n) {
                 let mut out = platform::file(fds, 1)?;
-                if flags.contains('L') {
-                    out.write_all(prefix.as_bytes())?;
-                }
-                out.write_all(&expansion::quote_bytes(&n))?;
-                out.write_all(b"=")?;
-                out.write_all(&expansion::display_quoted(v, extended, rc_quotes))?;
-                writeln!(out)?;
+                let prefix = if flags.contains('L') { prefix } else { "" };
+                Self::write_alias(options, &mut out, prefix, &n, v)?;
             } else {
                 status = 1;
             }
@@ -2634,7 +3084,7 @@ impl Shell<'_> {
         })
     }
     fn getopts(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let mut posix = self.options.contains("posixbuiltins");
+        let mut posix = self.options.contains_id(opt!("posixbuiltins"));
         while let Some((option, rest)) = args.split_first() {
             let Some(flags) = option.strip_prefix(b"-") else {
                 break;
@@ -2819,12 +3269,12 @@ impl Shell<'_> {
                 .collect();
             names.sort_unstable();
             let set = cmd == "setopt";
-            let ksh = self.options.contains("kshoptionprint");
+            let ksh = self.options.contains_id(opt!("kshoptionprint"));
             let mut out = platform::file(fds, 1)?;
             for name in names {
                 let (key, invert) = option_key(name);
                 let enabled = self.options.contains(key) != invert;
-                let default = option_default(name, &self.emulation);
+                let default = option_default(name, self.emulation);
                 if ksh {
                     let label = if default {
                         format!("no{name}")
@@ -2845,7 +3295,7 @@ impl Shell<'_> {
             let s = String::from_utf8_lossy(arg);
             if cmd == "set" {
                 if s == "--" {
-                    self.positional = args.to_vec();
+                    self.positional = Arc::new(args.to_vec());
                     break;
                 }
                 if s == "-A" {
@@ -2861,7 +3311,7 @@ impl Shell<'_> {
                     break;
                 }
                 if !(s.starts_with('-') || s.starts_with('+')) {
-                    self.positional = [&[arg.clone()][..], args].concat();
+                    self.positional = Arc::new([&[arg.clone()][..], args].concat());
                     break;
                 }
             }
@@ -2946,7 +3396,7 @@ impl Shell<'_> {
         let (key, invert) = option_key(&normalized);
         enable ^= invert;
         if key == "interactive" {
-            return if enable == self.options.contains(key) {
+            return if enable == self.options.contains_id(opt!("interactive")) {
                 Ok(())
             } else {
                 Err(Fault::error(format!("can't change option: {name}")))
@@ -3016,7 +3466,7 @@ impl Shell<'_> {
                 operator,
                 right,
             } => {
-                if self.options.contains("xtrace")
+                if self.options.contains_id(opt!("xtrace"))
                     && let Some(line) = self.source_line(left)
                 {
                     self.line = line;
@@ -3027,7 +3477,7 @@ impl Shell<'_> {
                         == Some(self.scalar(right, fds)?.as_slice()));
                 }
                 if *operator == "-pcre-match"
-                    || (*operator == "=~" && self.options.contains("rematchpcre"))
+                    || (*operator == "=~" && self.options.contains_id(opt!("rematchpcre")))
                 {
                     if !self.modules.resolve('C', "pcre-match") {
                         return Err(Fault::error("pcre-match unavailable"));
@@ -3047,7 +3497,7 @@ impl Shell<'_> {
                     } else {
                         std::borrow::Cow::Owned(self.pattern_argument(right, fds)?)
                     };
-                    if self.options.contains("xtrace") {
+                    if self.options.contains_id(opt!("xtrace")) {
                         let text = [
                             b"[[".as_slice(),
                             &params::declaration_word(&left),
@@ -3082,10 +3532,10 @@ impl Shell<'_> {
         };
         let mut options =
             RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
-        if !self.options.contains("casematch") {
+        if !self.options.contains_id(opt!("casematch")) {
             options |= RegexOptions::REGEX_OPTION_IGNORECASE;
         }
-        let encoding = if self.options.contains("multibyte")
+        let encoding = if self.options.contains_id(opt!("multibyte"))
             && std::str::from_utf8(pattern).is_ok()
             && std::str::from_utf8(text).is_ok()
         {
@@ -3150,9 +3600,9 @@ impl Shell<'_> {
         let mut groups = vec![];
         let mut starts = vec![];
         let mut ends = vec![];
-        let origin = i64::from(!self.options.contains("ksharrays"));
-        let bash = output.is_none() && self.options.contains("bashrematch");
-        let multibyte = self.options.contains("multibyte");
+        let origin = i64::from(!self.options.contains_id(opt!("ksharrays")));
+        let bash = output.is_none() && self.options.contains_id(opt!("bashrematch"));
+        let multibyte = self.options.contains_id(opt!("multibyte"));
         let offset = |i| {
             (if multibyte {
                 String::from_utf8_lossy(&text[..i]).chars().count()
@@ -3198,7 +3648,7 @@ impl Shell<'_> {
         if self
             .eval_context
             .iter()
-            .filter(|c| matches!(c.as_str(), "eval" | "file"))
+            .filter(|c| matches!(c.as_ref(), "eval" | "file"))
             .count()
             >= 64
         {
@@ -3607,7 +4057,7 @@ impl Shell<'_> {
         let mut timeout = None;
         let mut from_stack = getln;
         let (mut fd, mut delim, mut count) = (0, &b"\n"[..], None);
-        let multibyte = self.options.contains("multibyte");
+        let multibyte = self.options.contains_id(opt!("multibyte"));
         let (mut raw, mut array, mut echo, mut assign, mut query) =
             (getln, false, false, true, false);
         let (mut comp_words, mut comp_line, mut comp_pos) = (false, false, false);
@@ -3741,7 +4191,7 @@ impl Shell<'_> {
                     .collect()
             };
             if comp_pos {
-                let ksh = self.options.contains("ksharrays");
+                let ksh = self.options.contains_id(opt!("ksharrays"));
                 let value = if comp_words {
                     let current = self
                         .get("CURRENT")
@@ -3828,7 +4278,7 @@ impl Shell<'_> {
         if let Some(prompt) = args
             .first()
             .and_then(|a| a.iter().position(|&b| b == b'?').map(|i| &a[i + 1..]))
-            && self.options.contains("interactive")
+            && self.options.contains_id(opt!("interactive"))
         {
             platform::file(fds, 2)?.write_all(prompt)?;
         }
@@ -4149,8 +4599,8 @@ impl Shell<'_> {
                         out.write_all(b"=")?;
                         out.write_all(&expansion::display_quoted(
                             value,
-                            self.options.contains("extendedglob"),
-                            self.options.contains("rcquotes"),
+                            self.options.contains_id(opt!("extendedglob")),
+                            self.options.contains_id(opt!("rcquotes")),
                         ))?;
                     }
                     b'f' => {
@@ -4267,7 +4717,7 @@ impl Shell<'_> {
                         false
                     }
                 }
-                b'b' if BUILTINS.contains(&name.as_ref())
+                b'b' if is_core_builtin(name.as_ref())
                     || DECLARATIONS.contains(&name.as_ref())
                     || sh.modules.available('b', &name) =>
                 {
@@ -4294,7 +4744,234 @@ impl Shell<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::tests::eval_at;
+
+    fn prepare_command(source: &str) -> (Vec<Vec<u8>>, ExecOptions) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        session.shell.environment.remove("ARGV0");
+        let script = zeta_parse::parse(source).unwrap();
+        let command = &script.list[0].first.commands[0];
+        let Form::Simple(parts) = &command.form else {
+            panic!("expected a simple command");
+        };
+        let mut cmd = session
+            .shell
+            .prepare(
+                parts,
+                !command.redirections.is_empty(),
+                &Descriptors::new(),
+                &mut HashMap::new(),
+                &mut None,
+            )
+            .unwrap();
+        let opts = cmd.spawn_options(&session.shell.environment).unwrap();
+        (cmd.words, opts)
+    }
+
+    #[test]
+    fn command_exec_builds_child_arguments_before_spawn() {
+        for (source, zero, clear) in [
+            ("exec -a 'new name' tool arg", "new name", false),
+            ("exec -claexplicit tool arg", "explicit", true),
+            ("exec -l tool arg", "-tool", false),
+            ("exec -c - tool arg", "-tool", true),
+            ("- exec -c tool arg", "-tool", true),
+            ("- tool arg", "-tool", false),
+        ] {
+            let (words, opts) = prepare_command(source);
+            assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()], "{source}");
+            assert_eq!(opts.argv0.as_deref(), Some(zero.as_bytes()), "{source}");
+            assert_eq!(opts.clear_env, clear, "{source}");
+        }
+    }
+
+    #[test]
+    fn command_default_path_composes_with_exec() {
+        let (words, opts) = prepare_command("command -p tool arg");
+        assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()]);
+        assert!(opts.default_path && !opts.clear_env);
+
+        let (words, opts) = prepare_command("exec -c command -p -- tool arg");
+        assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()]);
+        assert!(opts.default_path && opts.clear_env);
+
+        let (words, opts) = prepare_command("- command -p tool arg");
+        assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()]);
+        assert!(opts.default_path);
+        assert_eq!(opts.argv0.as_deref(), Some(b"-tool".as_slice()));
+    }
+
+    #[test]
+    fn command_lookup_reports_suffix_alias_and_autoload_without_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); alias -s txt='print open'; autoload later
+             command -v sample.txt later
+             command -V sample.txt later typeset",
+            dir.path(),
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "print open\nlater\ntxt is a suffix alias for print open\n",
+                "later is an autoload shell function\ntypeset is a reserved word\n",
+            ),
+            "{err}"
+        );
+        assert_eq!(status.last, 0);
+    }
+
+    #[test]
+    fn command_lookup_distinguishes_aliases_functions_builtins_and_keywords() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); f() { : }; alias say='print hello'; alias -g G=world
+             command -v print f say 'G' if exec -
+             command -V print f say 'G' if nocorrect command builtin noglob",
+            dir.path(),
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "print\nf\nalias say='print hello'\nalias -g G=world\nif\nexec\n-\n",
+                "print is a shell builtin\nf is a shell function from zsh\nsay is an alias for print hello\n",
+                "G is a global alias for world\nif is a reserved word\nnocorrect is a reserved word\n",
+                "command is a shell builtin\nbuiltin is a shell builtin\nnoglob is a shell builtin\n",
+            ),
+            "{err}"
+        );
+        assert_eq!(status.last, 0);
+    }
+
+    #[test]
+    fn command_verbose_reports_function_origin_in_script() {
+        // zsh 5.9 -f probe.zsh reports the script that defined f.
+        let dir = tempfile::tempdir().unwrap();
+        let source = "f() { :; }\ncommand -V f >result";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("probe.zsh", dir.path().into(), &[]);
+        let status = run(&script, source, "probe.zsh", &mut state, Descriptors::new());
+        assert_eq!(status.last, 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("result")).unwrap(),
+            "f is a shell function from probe.zsh\n"
+        );
+    }
+
+    #[test]
+    fn command_verbose_does_not_use_command_argzero_as_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "f() { :; }";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("label", dir.path().into(), &[]);
+        state.eval_context = vec!["cmdarg".into()];
+        let status = run(&script, source, "label", &mut state, Descriptors::new());
+        assert_eq!(status.last, 0);
+        let (status, out, err) = crate::tests::eval_in("command -V f", state);
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "f is a shell function from zsh\n", "{err}");
+    }
+
+    #[test]
+    fn command_lookup_reports_the_defining_file_after_source_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("two words"), "h() { :; }").unwrap();
+        let (status, out, err) = eval_at(
+            "source './two words'; command -v h; command -V h",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(
+            out, "h\nh is a shell function from './two words'\n",
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn command_builtin_refuses_functions_even_after_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); f() { print wrong }; builtin f; b=builtin; $b f",
+            dir.path(),
+        );
+        assert!(out.is_empty());
+        assert_eq!(status.last, 1, "{err}");
+        assert_eq!(err.matches("no such builtin: f").count(), 2, "{err}");
+    }
+
+    fn marker_directory() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("marker.EXE");
+        std::fs::write(&tool, []).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn command_v_does_not_hash_with_correct_and_no_hashcmds() {
+        // zsh 5.9 finds the executable, but unhash still returns 1.
+        let dir = marker_directory();
+        let (status, _, err) = eval_at(
+            "PATHEXT=.EXE; path=($PWD); unsetopt hashcmds hashlistall; setopt correct
+             command -v marker.EXE >/dev/null || exit 9
+             unhash marker.EXE 2>/dev/null",
+            dir.path(),
+        );
+        assert_eq!(status.last, 1, "{err}");
+    }
+
+    #[test]
+    fn command_nocorrect_lookups_respect_no_hashcmds() {
+        let dir = marker_directory();
+        for interactive in [false, true] {
+            let mut state = new_runtime("zsh", dir.path().into(), &[]);
+            if interactive {
+                state.options.insert("interactive");
+            }
+            let (status, out, err) = crate::tests::eval_in(
+                "PATHEXT=.EXE; path=($PWD); unsetopt hashcmds hashlistall; setopt correct
+                 nocorrect command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?
+                 no\\\ncorrect command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?
+                 command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?",
+                state,
+            );
+            assert_eq!(status.last, 0, "{err}");
+            assert_eq!(out, "1\n1\n1\n", "interactive={interactive}: {err}");
+        }
+    }
+
+    #[test]
+    fn command_nocorrect_preserves_option_visibility_and_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "setopt correct; show() { print $options[correct] }
+             nocorrect show; nocorrect unsetopt correct; print $options[correct]",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "on\noff\n", "{err}");
+    }
+
+    #[test]
+    fn command_lookup_honors_end_of_options_and_default_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); hash -- -v=literal zeta_task_local_only=shadow
+             command -v -- -v
+             command -pv zeta_task_local_only; print $?
+             command -v zeta_task_local_only",
+            dir.path(),
+        );
+        assert_eq!(out, "literal\n1\nshadow\n", "{err}");
+        assert_eq!(status.last, 0);
+    }
 
     #[test]
     fn test_integer_operands_are_decimal_only() {

@@ -625,7 +625,8 @@ impl<'a> Parser<'a> {
         // par_simple leaves isnull set when it consumed only NOCORRECT.
         if redirections.is_empty()
             && matches!(&form, Form::Simple(parts)
-            if parts.iter().all(|p| matches!(p, Part::Precommand("nocorrect"))))
+            if parts.iter().all(|p| matches!(p, Part::Precommand(w)
+                if *w == "nocorrect" || w.contains("\\\n") && w.replace("\\\n", "") == "nocorrect")))
         {
             return Ok(None);
         }
@@ -857,15 +858,12 @@ impl<'a> Parser<'a> {
                     append,
                     value: Value::Scalar(value),
                 });
-            } else if head
-                && matches!(
-                    t.raw,
-                    "nocorrect" | "noglob" | "builtin" | "command" | "exec" | "-"
-                )
-            {
+            } else if head && self.keyword(t.syntax()) == "nocorrect" {
+                // This reserved word leaves the lexer in command position.
                 parts.push(Part::Precommand(t.raw));
-                // Only nocorrect changes parsing. Other modifiers are builtins.
-                head = t.raw == "nocorrect";
+            } else if head && matches!(t.raw, "noglob" | "builtin" | "command" | "exec" | "-") {
+                parts.push(Part::Precommand(t.raw));
+                head = false;
             } else {
                 if head {
                     declaration = matches!(
@@ -899,4 +897,44 @@ fn reserved_end(s: &str) -> bool {
         s,
         "then" | "elif" | "else" | "fi" | "do" | "done" | "end" | "esac" | "}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nocorrect_is_an_enabled_reserved_word_only_at_command_head() {
+        let source = "no\\\ncorrect command -v print; print nocorrect";
+        let script = parse(source).unwrap();
+        let bytes = binary::encode(source, &script).unwrap();
+        assert_eq!(binary::decode(source, &bytes).unwrap(), script);
+        assert!(parse("no\\\ncorrect").is_err());
+        assert_eq!(
+            script.list[0].first.commands[0].form,
+            Form::Simple(vec![
+                Part::Precommand("no\\\ncorrect"),
+                Part::Precommand("command"),
+                Part::Word("-v"),
+                Part::Word("print"),
+            ])
+        );
+        assert_eq!(
+            script.list[1].first.commands[0].form,
+            Form::Simple(vec![Part::Word("print"), Part::Word("nocorrect")])
+        );
+    }
+
+    #[test]
+    fn disabled_nocorrect_is_an_ordinary_command() {
+        let options = Options {
+            disabled_words: zeta_lex::keyword_bit("nocorrect"),
+            ..Options::default()
+        };
+        let script = parse_with("nocorrect exec", options).unwrap();
+        assert_eq!(
+            script.list[0].first.commands[0].form,
+            Form::Simple(vec![Part::Word("nocorrect"), Part::Word("exec")])
+        );
+    }
 }
