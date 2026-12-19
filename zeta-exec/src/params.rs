@@ -85,6 +85,9 @@ impl Node {
 
 impl Variables {
     pub(super) fn get(&self, name: &str) -> Option<&Parameter> {
+        self.shared(name).map(Arc::as_ref)
+    }
+    fn shared(&self, name: &str) -> Option<&Arc<Parameter>> {
         let (key, value) = self.0.as_ref()?.leaf(name);
         (key == name).then_some(value)
     }
@@ -109,10 +112,9 @@ impl Variables {
         })
     }
     pub(super) fn insert(&mut self, name: String, value: Parameter) {
-        self.put(name, value);
+        self.put(name, Arc::new(value));
     }
-    fn put(&mut self, name: String, value: Parameter) -> Option<Arc<Parameter>> {
-        let value = Arc::new(value);
+    fn put(&mut self, name: String, value: Arc<Parameter>) -> Option<Arc<Parameter>> {
         let Some(root) = &mut self.0 else {
             self.0 = Some(Arc::new(Node::Leaf(Arc::new(name), value)));
             return None;
@@ -135,7 +137,7 @@ impl Variables {
         None
     }
     pub(super) fn replace(&mut self, name: String, value: Parameter) -> Option<Parameter> {
-        self.put(name, value).map(Arc::unwrap_or_clone)
+        self.put(name, Arc::new(value)).map(Arc::unwrap_or_clone)
     }
     pub(super) fn remove(&mut self, name: &str) {
         if !self.contains_key(name) {
@@ -386,8 +388,8 @@ impl Shell<'_> {
         let sign = if value < 0 { "-" } else { "" };
         let mut text = sign.to_owned();
         if prefix {
-            match (self.options.contains("cbases"), base) {
-                (true, 8) if self.options.contains("octalzeroes") => text.push('0'),
+            match (self.options.contains_id(opt!("cbases")), base) {
+                (true, 8) if self.options.contains_id(opt!("octalzeroes")) => text.push('0'),
                 (true, 16) => text.push_str("0x"),
                 _ => text.push_str(&format!("{base}#")),
             }
@@ -399,7 +401,7 @@ impl Shell<'_> {
 
 #[derive(Clone)]
 pub(crate) struct Saved {
-    parameter: Option<Parameter>,
+    parameter: Option<Arc<Parameter>>,
     environment: Option<OsString>,
     special: Option<Special>,
     pub(super) private: bool,
@@ -410,7 +412,7 @@ enum Special {
     Seconds(std::time::Instant, f64),
     Random(u32),
     OldPwd(Option<PathBuf>),
-    Argv(Vec<Vec<u8>>),
+    Argv(Arc<Vec<Vec<u8>>>),
 }
 
 pub(crate) fn identifier(name: &str) -> bool {
@@ -635,6 +637,29 @@ pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
     }
 }
 
+// Hold the original binding across subscript evaluation. Arithmetic and
+// command substitutions in the index can replace the variable being read.
+pub(super) enum Value {
+    Stored(Arc<Parameter>),
+    Computed(Data),
+}
+
+impl Value {
+    pub(super) fn data(&self) -> &Data {
+        match self {
+            Self::Stored(p) => &p.data,
+            Self::Computed(data) => data,
+        }
+    }
+
+    pub(super) fn into_data(self) -> Data {
+        match self {
+            Self::Stored(p) => p.data.clone(),
+            Self::Computed(data) => data,
+        }
+    }
+}
+
 impl Shell<'_> {
     // A local declared after the reference can hide its referent. The saved
     // binding in the first intervening scope is the one visible to the alias.
@@ -669,7 +694,7 @@ impl Shell<'_> {
     }
     pub(super) fn binding_parameter(&self, name: &str, slot: Option<usize>) -> Option<&Parameter> {
         match slot {
-            Some(i) => self.scopes[i][name].parameter.as_ref(),
+            Some(i) => self.scopes[i][name].parameter.as_deref(),
             None => self.variables.get(name),
         }
     }
@@ -684,11 +709,11 @@ impl Shell<'_> {
         };
         let active = self.snapshot(&name);
         let saved = self.scopes[i][&name].clone();
-        self.restore(HashMap::from([(name.clone(), saved)]));
+        self.restore_one(&name, saved);
         let result = operation(self, &name);
         let updated = self.snapshot(&name);
         self.scopes[i].insert(name.clone(), updated);
-        self.restore(HashMap::from([(name, active)]));
+        self.restore_one(&name, active);
         result
     }
 
@@ -698,6 +723,10 @@ impl Shell<'_> {
     }
 
     pub(crate) fn get(&mut self, name: &str) -> Option<Data> {
+        self.get_value(name).map(Value::into_data)
+    }
+
+    pub(super) fn get_value(&mut self, name: &str) -> Option<Value> {
         if self
             .variables
             .get(name)
@@ -711,9 +740,10 @@ impl Shell<'_> {
         self.get_direct(name)
     }
 
-    fn get_direct(&mut self, name: &str) -> Option<Data> {
+    fn get_direct(&mut self, name: &str) -> Option<Value> {
+        let computed = |data| Some(Value::Computed(data));
         if let Some(db) = self.variables.get(name).and_then(|p| p.database.as_ref()) {
-            return db.read().ok();
+            return db.read().ok().map(Value::Computed);
         }
         // Reading the watch defaults autoloads zsh/watch and installs the real parameters.
         if matches!(name, "LOGCHECK" | "WATCHFMT") && !self.variables.contains_key(name) {
@@ -722,17 +752,17 @@ impl Shell<'_> {
         }
         if !prompt_names(name).is_empty() {
             let p = self.current(name);
-            return (!p.unset).then(|| p.expanded_value());
+            return (!p.unset).then(|| Value::Computed(p.expanded_value()));
         }
         if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
         if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
-            return Some(p.expanded_value());
+            return computed(p.expanded_value());
         }
         if let Some(editor) = &self.editor {
             if let Some(p) = editor.parameter(name) {
-                return Some(p.data);
+                return computed(p.data);
             }
             if name == "NUMERIC" {
                 return None;
@@ -742,48 +772,48 @@ impl Shell<'_> {
             return None;
         }
         if path_scalar(name).is_some() {
-            return Some(self.current(name).data);
+            return computed(self.current(name).data);
         }
         if !self.variables.contains_key(name) && self.modules.resolve('p', name) {
             if name == "functions_source" {
-                return Some(self.functions.sources());
+                return computed(self.functions.sources());
             }
             if let Some(value) = self.module_parameter(name) {
-                return Some(value);
+                return computed(value);
             }
         }
         let scalar = match name {
             "?" | "status" => self.last.to_string(),
             "#" | "ARGC" => self.positional.len().to_string(),
-            "@" | "*" | "argv" => return Some(Data::Array(self.positional.clone())),
-            "0" if self.options.contains("posixargzero") => {
-                return Some(Data::Scalar(self.invocation_name.clone()));
+            "@" | "*" | "argv" => return computed(Data::Array(self.positional.as_ref().clone())),
+            "0" if self.options.contains_id(opt!("posixargzero")) => {
+                return computed(Data::Scalar(self.invocation_name.clone()));
             }
-            "0" => return Some(Data::Scalar(self.argzero.clone())),
+            "0" => return computed(Data::Scalar(self.argzero.clone())),
             "$" => self.shell_pid.to_string(),
             "EUID" | "UID" | "GID" | "EGID" => platform::identity(name).to_string(),
             "!" => self.last_pid.to_string(),
             "-" => {
                 let mut flags = String::from("569F");
-                if self.options.contains("ignorebraces") {
+                if self.options.contains_id(opt!("ignorebraces")) {
                     flags.push('I');
                 }
                 flags.push('X');
-                for (key, f) in [
-                    ("allexport", 'a'),
-                    ("norcs", 'f'),
-                    ("nounset", 'u'),
-                    ("shwordsplit", 'y'),
+                for (id, f) in [
+                    (opt!("allexport"), 'a'),
+                    (opt!("norcs"), 'f'),
+                    (opt!("nounset"), 'u'),
+                    (opt!("shwordsplit"), 'y'),
                 ] {
-                    if self.options.contains(key) {
+                    if self.options.contains_id(id) {
                         flags.push(f);
                     }
                 }
                 flags
             }
-            "_" => return Some(Data::Scalar(self.previous_arg.clone())),
+            "_" => return computed(Data::Scalar(self.previous_arg.clone())),
             "pipestatus" => {
-                return Some(Data::Array(
+                return computed(Data::Array(
                     self.pipeline
                         .iter()
                         .map(|n| n.to_string().into_bytes())
@@ -801,11 +831,11 @@ impl Shell<'_> {
             }
             "OPTIND" if !self.variables.contains_key(name) => "1".into(),
             "ZSH_SUBSHELL" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context" => {
-                return Some(self.current(name).data);
+                return computed(self.current(name).data);
             }
             "LINENO" => self.line.to_string(),
             "KEYTIMEOUT" | "WORDCHARS"
-                if self.options.contains("interactive")
+                if self.options.contains_id(opt!("interactive"))
                     && !self.variables.contains_key(name)
                     && self.environment.get(name).is_none() =>
             {
@@ -831,37 +861,44 @@ impl Shell<'_> {
                 } else {
                     self.old_cwd.as_ref()?
                 };
-                return Some(Data::Scalar(word::directory_bytes(dir)));
+                return computed(Data::Scalar(word::directory_bytes(dir)));
             }
             _ if name.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty() => {
                 return self
                     .positional
                     .get(name.parse::<usize>().ok()?.checked_sub(1)?)
                     .cloned()
-                    .map(Data::Scalar);
+                    .map(Data::Scalar)
+                    .map(Value::Computed);
             }
             _ => {
                 return self
                     .variables
-                    .get(name)
-                    .map(Parameter::expanded_value)
+                    .shared(name)
+                    .map(|p| {
+                        if p.case.is_some() || p.justification.is_some() {
+                            Value::Computed(p.expanded_value())
+                        } else {
+                            Value::Stored(p.clone())
+                        }
+                    })
                     .or_else(|| {
                         self.environment
                             .get(name)
-                            .map(|s| Data::Scalar(s.as_encoded_bytes().into()))
+                            .map(|s| Value::Computed(Data::Scalar(s.as_encoded_bytes().into())))
                     });
             }
         };
-        Some(Data::Scalar(scalar.into_bytes()))
+        computed(Data::Scalar(scalar.into_bytes()))
     }
 
     pub fn snapshot(&self, name: &str) -> Saved {
         let storage = path_scalar(name).unwrap_or(name);
         Saved {
             parameter: if prompt_names(name).is_empty() {
-                self.variables.get(storage).cloned()
+                self.variables.shared(storage).cloned()
             } else {
-                Some(self.current(name))
+                Some(Arc::new(self.current(name)))
             },
             environment: self.environment.get(storage).map(OsString::from),
             special: match name {
@@ -874,33 +911,39 @@ impl Shell<'_> {
             private: false,
         }
     }
+    pub fn restore_one(&mut self, name: &str, entry: Saved) {
+        self.restore_entry(std::borrow::Cow::Borrowed(name), entry);
+    }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
         for (name, entry) in saved {
-            let mut name = name;
-            if let Some(storage) = path_scalar(&name) {
-                name = storage.into();
+            self.restore_entry(std::borrow::Cow::Owned(name), entry);
+        }
+    }
+    fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, entry: Saved) {
+        let storage = match path_scalar(&name) {
+            Some(storage) => std::borrow::Cow::Borrowed(storage),
+            None => name,
+        };
+        match entry.special {
+            Some(Special::Seconds(start, offset)) => {
+                self.seconds = start;
+                self.seconds_offset = offset;
             }
-            match entry.special {
-                Some(Special::Seconds(start, offset)) => {
-                    self.seconds = start;
-                    self.seconds_offset = offset;
-                }
-                Some(Special::Random(seed)) => self.random = seed,
-                Some(Special::OldPwd(path)) => self.old_cwd = path,
-                Some(Special::Argv(args)) => self.positional = args,
-                None => {}
-            }
-            if let Some(v) = entry.environment {
-                self.environment.set(&name, &v);
-            } else {
-                self.environment.remove(&name);
-            }
-            if let Some(v) = entry.parameter {
-                self.update_prompt_peers(&name, &v);
-                self.variables.insert(name, v);
-            } else {
-                self.variables.remove(&name);
-            }
+            Some(Special::Random(seed)) => self.random = seed,
+            Some(Special::OldPwd(path)) => self.old_cwd = path,
+            Some(Special::Argv(args)) => self.positional = args,
+            None => {}
+        }
+        if let Some(v) = entry.environment {
+            self.environment.set(&storage, &v);
+        } else if self.environment.get(&storage).is_some() {
+            self.environment.remove(&storage);
+        }
+        if let Some(v) = entry.parameter {
+            self.update_prompt_peers(&storage, &v);
+            self.variables.put(storage.into_owned(), v);
+        } else {
+            self.variables.remove(&storage);
         }
     }
 
@@ -992,7 +1035,7 @@ impl Shell<'_> {
             self.command_cache = Default::default();
         }
         if name == "argv" {
-            self.positional = param.data.fields();
+            self.positional = Arc::new(param.data.fields());
             return Ok(());
         }
         let state = &mut *self.state;
@@ -1054,7 +1097,7 @@ impl Shell<'_> {
                     {
                         saved.environment = Some(word::native(bytes)?.to_owned());
                     }
-                    saved.parameter = Some(other);
+                    saved.parameter = Some(Arc::new(other));
                 } else {
                     self.store_single(peer, other)?;
                 }
@@ -1116,8 +1159,8 @@ impl Shell<'_> {
         if let Some(&storage) = prompts.first() {
             return self.variables.get(name).cloned().unwrap_or_else(|| {
                 let default = match storage {
-                    "PS1" if self.options.contains("interactive") => "%m%# ",
-                    "PS2" if self.options.contains("interactive") => "%_> ",
+                    "PS1" if self.options.contains_id(opt!("interactive")) => "%m%# ",
+                    "PS2" if self.options.contains_id(opt!("interactive")) => "%_> ",
                     "PS3" => "?# ",
                     "PS4" => "+%N:%i> ",
                     _ => "",
@@ -1235,7 +1278,7 @@ impl Shell<'_> {
         }
         if name == "argv" {
             return Parameter {
-                data: Data::Array(self.positional.clone()),
+                data: Data::Array(self.positional.as_ref().clone()),
                 ..Default::default()
             };
         }
@@ -1340,13 +1383,15 @@ impl Shell<'_> {
 
     pub(super) fn leave_parameter_scope(&mut self) {
         let depth = self.scopes.len();
-        let scope = Arc::unwrap_or_clone(self.scopes.pop().unwrap().0);
+        let scope = self.scopes.pop().unwrap();
         let Some(names) = self.scoped_references.remove(&depth) else {
-            self.restore(scope);
+            if !scope.is_empty() {
+                self.restore(Arc::unwrap_or_clone(scope.0));
+            }
             return;
         };
         let removed: HashSet<_> = scope.keys().cloned().collect();
-        self.restore(scope);
+        self.restore(Arc::unwrap_or_clone(scope.0));
         for name in names {
             // A chain may have initialized a reference hidden by a local.
             for slot in (0..self.scopes.len()).map(Some).chain([None]) {
@@ -1378,7 +1423,7 @@ impl Shell<'_> {
                     && self.environment.get(target).is_none();
                 self.track_reference(&name, outer);
                 if let Some(i) = slot {
-                    self.scopes[i].get_mut(&name).unwrap().parameter = Some(p);
+                    self.scopes[i].get_mut(&name).unwrap().parameter = Some(Arc::new(p));
                 } else {
                     self.variables.insert(name.clone(), p);
                 }
@@ -1432,7 +1477,7 @@ impl Shell<'_> {
         let saved = self.snapshot(name);
         self.store_param(name, p, fds)?;
         if let Err(e) = self.with_reference(name, |_, _| Ok(())) {
-            self.restore(HashMap::from([(name.into(), saved)]));
+            self.restore_one(name, saved);
             return Err(e);
         }
         Ok(())
@@ -1460,15 +1505,16 @@ impl Shell<'_> {
             && let Ok(i) = name.parse::<usize>()
         {
             let slot = if i == 0 {
-                if self.options.contains("posixargzero") {
+                if self.options.contains_id(opt!("posixargzero")) {
                     return Err(Fault::error("read-only variable: 0"));
                 }
                 &mut self.argzero
             } else if i <= 1_000_000 {
-                if self.positional.len() < i {
-                    self.positional.resize(i, vec![]);
+                let args = Arc::make_mut(&mut self.positional);
+                if args.len() < i {
+                    args.resize(i, vec![]);
                 }
-                &mut self.positional[i - 1]
+                &mut args[i - 1]
             } else {
                 return Err(Fault::error("invalid positional parameter"));
             };
@@ -1556,7 +1602,7 @@ impl Shell<'_> {
                     .is_some_and(|p| p.reference_depth.is_some())
             })
             && !matches!(data, Data::Array(_))
-            && !self.options.contains("allexport")
+            && !self.options.contains_id(opt!("allexport"))
             && let Some(p) = self.variables.get(name)
             && !p.readonly
             && !p.unset
@@ -1608,7 +1654,7 @@ impl Shell<'_> {
             .scopes
             .last()
             .is_some_and(|s| s.get(name).is_some_and(|e| e.private));
-        param.exported |= self.options.contains("allexport") && !is_private;
+        param.exported |= self.options.contains_id(opt!("allexport")) && !is_private;
         if param.readonly && param.unset {
             return Err(Fault::error(format!(
                 "{name}: can't modify read-only parameter"
@@ -1621,7 +1667,7 @@ impl Shell<'_> {
             && matches!(param.data, Data::Association(_))
             && matches!(data, Data::Scalar(_))
             && !param.live_options
-            && !self.options.contains("ksharrays")
+            && !self.options.contains_id(opt!("ksharrays"))
         {
             param.data = Data::default();
         }
@@ -1647,7 +1693,8 @@ impl Shell<'_> {
                 None
             }
             (Data::Array(_), None)
-                if matches!(data, Data::Scalar(_)) && self.options.contains("ksharrays") =>
+                if matches!(data, Data::Scalar(_))
+                    && self.options.contains_id(opt!("ksharrays")) =>
             {
                 Some("0")
             }
@@ -1876,8 +1923,8 @@ impl Shell<'_> {
         if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
             return Err(Fault::error("invalid subscript"));
         }
-        let ksh = self.options.contains("ksharrays");
-        let zero = self.options.contains("kshzerosubscript");
+        let ksh = self.options.contains_id(opt!("ksharrays"));
+        let zero = self.options.contains_id(opt!("kshzerosubscript"));
         let index = |n: i64| {
             if n < 0 {
                 (len as i64).saturating_add(n)
@@ -1969,6 +2016,44 @@ impl Shell<'_> {
             start.as_deref().unwrap_or(left),
             end.as_deref().unwrap_or(right)
         )))
+    }
+
+    // Plain numeric indices need only the requested span. As in characters(),
+    // invalid UTF-8 makes each byte a separate element for subscripting.
+    pub(super) fn numeric_subscript(
+        &mut self,
+        data: &Data,
+        sub: &str,
+        fds: &Descriptors,
+    ) -> Result<Option<Data>> {
+        let key = self.scalar(sub, fds)?;
+        let len = data.length();
+        let (first, last) = self.indices(&String::from_utf8_lossy(&key), len)?;
+        let single = subscript_range(sub).is_none();
+        if single && !(0..len as i64).contains(&first) {
+            return Ok(None);
+        }
+        let start = first.clamp(0, len as i64) as usize;
+        let end = if single {
+            start + 1
+        } else {
+            last.saturating_add(1).clamp(start as i64, len as i64) as usize
+        };
+        Ok(Some(match data {
+            Data::Array(values) if single => Data::Scalar(values[start].clone()),
+            Data::Array(values) => Data::Array(values[start..end].to_vec()),
+            Data::Scalar(bytes) => {
+                let span = if len == bytes.len() {
+                    &bytes[start..end]
+                } else {
+                    let text = std::str::from_utf8(bytes).unwrap();
+                    let offset = |i| text.char_indices().nth(i).map_or(bytes.len(), |(at, _)| at);
+                    &bytes[offset(start)..offset(end)]
+                };
+                Data::Scalar(span.to_vec())
+            }
+            Data::Association(_) => unreachable!(),
+        }))
     }
 
     pub fn subscript(&mut self, data: Data, sub: &str, fds: &Descriptors) -> Result<Option<Data>> {
@@ -2187,8 +2272,10 @@ impl Shell<'_> {
                     .nth(skip as usize)
             };
             let found = found.or_else(|| {
-                (flag == "R" && self.options.contains("kshzerosubscript") && !fields.is_empty())
-                    .then_some(0)
+                (flag == "R"
+                    && self.options.contains_id(opt!("kshzerosubscript"))
+                    && !fields.is_empty())
+                .then_some(0)
             });
             return Ok(if index_only || flag.eq_ignore_ascii_case("i") {
                 let index = if let Some((value, ranges)) = words {
@@ -2532,4 +2619,54 @@ impl Parameter {
         out.push(b')');
         out
     }
+}
+
+#[test]
+fn saved_parameters_and_indexed_reads_hold_the_original_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.evaluate(b"items=(one two); set -- a b", "test", &fds)
+        .unwrap();
+    let saved = sh.snapshot("items");
+    let original = saved.parameter.as_ref().unwrap().clone();
+    let args = sh.positional.clone();
+    assert!(Arc::ptr_eq(
+        &original,
+        sh.variables.shared("items").unwrap()
+    ));
+    let view = sh.get_value("items").unwrap();
+    assert!(std::ptr::eq(view.data(), &original.data));
+    sh.evaluate(b"items[1]=changed; 1=other", "test", &fds)
+        .unwrap();
+    assert_eq!(args[0], b"a");
+    assert_eq!(sh.positional[0], b"other");
+    assert_ne!(sh.get("items").as_ref(), Some(view.data()));
+    sh.restore_one("items", saved);
+    assert!(Arc::ptr_eq(
+        &original,
+        sh.variables.shared("items").unwrap()
+    ));
+}
+
+#[test]
+fn numeric_indices_read_before_evaluating_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, out, err) = tests::eval_at(
+        r#"v=2468
+           print -r -- ${v[v=2]} $v
+           a=(first second third)
+           print -r -- ${#a} ${a[2,-1]} ${a[-1]}
+           v='a猫bc'
+           print -r -- ${#v} ${v[2,3]} ${v[-2]} ${v[0]:-missing}
+           setopt ksharrays
+           print -r -- ${a[0]} ${a[1,2]}"#,
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        "4 2\n3 second third third\n4 猫b b missing\nfirst second third\n"
+    );
 }

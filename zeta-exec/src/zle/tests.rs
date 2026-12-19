@@ -75,6 +75,12 @@ impl Terminal for Scripted {
         Ok(self.events.pop_front().unwrap_or(Input::Eof))
     }
 }
+fn assert_cursor_reset(output: &str, reset: &str, postedit: &str) {
+    let (line, tail) = output.rsplit_once("\r\n").unwrap();
+    assert_eq!(tail, postedit, "{output:?}");
+    assert!(line.trim_end_matches('\r').ends_with(reset), "{output:?}");
+}
+
 #[test]
 fn cursor_form_follows_prompt_and_resets_before_postedit() {
     let mut s = session();
@@ -87,7 +93,32 @@ fn cursor_form_follows_prompt_and_resets_before_postedit() {
     let (prompt, editing) = output.split_once("\x1b[6 q").unwrap();
     assert!(prompt.contains("ready"), "{output:?}");
     assert!(!editing.contains("\x1b[6 q"));
-    assert!(editing.ends_with("\x1b[0 q\x1b[?12ldone"), "{output:?}");
+    assert_cursor_reset(editing, "\x1b[0 q\x1b[?12l", "done");
+}
+
+#[test]
+fn vared_resets_cursor_before_newline() {
+    let mut s = session();
+    eval(&mut s, "bindkey -v; POSTEDIT=done");
+    let edit = VaredEdit {
+        allow_eof: false,
+        allow_history: false,
+        prompt: None,
+        rprompt: None,
+        init_map: None,
+        vicmd_map: None,
+        init_widget: None,
+        finish_widget: None,
+    };
+    let mut t = Scripted::default();
+    t.keys(b"abc\r");
+    let value = s.shell.vared_edit(b"", &edit, &s.fds, &mut t).unwrap();
+    assert_eq!(value.as_deref(), Some(&b"abc"[..]));
+    assert_cursor_reset(
+        &String::from_utf8_lossy(&t.output),
+        "\x1b[0 q\x1b[?12l",
+        "done",
+    );
 }
 
 #[test]
@@ -156,7 +187,7 @@ fn cursor_form_local_to_nested_widget() {
             s.edit(&mut t).unwrap();
             let output = String::from_utf8_lossy(&t.output);
             assert!(output.starts_with(expected), "{forms}: {output:?}");
-            assert!(output.ends_with("\x1b[0 q\x1b[?12l"), "{forms}: {output:?}");
+            assert_cursor_reset(&output, "\x1b[0 q\x1b[?12l", "");
         }
     }
 }
@@ -280,7 +311,7 @@ fn cursor_form_tracks_keymaps_and_pending_input() {
     s.edit(&mut t).unwrap();
     let output = String::from_utf8_lossy(&t.output);
     assert_eq!(cursor_forms(&t.output), b"624230", "{output:?}");
-    assert!(output.ends_with("\x1b[0 q\x1b[?12ldone"));
+    assert_cursor_reset(&output, "\x1b[0 q\x1b[?12l", "done");
 }
 
 #[test]
@@ -312,10 +343,8 @@ fn cursor_form_respects_base_and_extensions() {
         t.keys(b"exit\r");
         s.edit(&mut t).unwrap();
         let output = String::from_utf8_lossy(&t.output);
-        assert!(
-            output.starts_with(start) && output.ends_with(end),
-            "{output:?}"
-        );
+        assert!(output.starts_with(start), "{output:?}");
+        assert_cursor_reset(&output, end, "");
         if start.is_empty() {
             assert!(!output.contains(" q"), "{output:?}");
         }
@@ -2288,6 +2317,55 @@ fn status_message_is_cleared_before_a_widget_prints_the_buffer() {
     let kept = &fields[1..fields.len() - 1];
     assert_eq!(kept, ["BUFFER: 0", "CURSOR: 1"]);
     assert!(!region.contains("unsupported"));
+}
+
+#[test]
+fn vi_clipboard_paste_after() {
+    check_clipboard_output("echo \x1b\"*p", "YWZ0ZXI=", "after");
+}
+
+#[test]
+fn vi_clipboard_paste_before() {
+    check_clipboard_output("echo X\x1b\"*P", "YmVmb3Jl", "beforeX");
+}
+
+#[test]
+fn vi_clipboard_paste_over() {
+    check_clipboard_output("echo X\x1bv\"*p", "cmVwbGFjZQ==", "replace");
+}
+
+fn check_clipboard_output(keys: &str, payload: &str, expected: &str) {
+    let mut s = session();
+    eval(
+        &mut s,
+        "export PS1= PS2= TERM=; .term.extensions=( -bracketed-paste -integration )",
+    );
+    let mut t = Scripted {
+        queries: true,
+        transcript: Some(platform::file(&s.fds, 1).unwrap().try_clone().unwrap()),
+        ..Default::default()
+    };
+    t.keys(b"\x1b[?0;cbindkey -v\n");
+    t.keys(format!("{keys}\x1b]52;p;{payload}\x07a\n").as_bytes());
+    t.keys(b"typeset -p -m .term.\\*\nexit\n");
+    s.edit(&mut t).unwrap();
+
+    // On a shared terminal, editor control sequences must stay off output lines.
+    let transcript = output(&s, 1);
+    let (_, editing) = transcript.split_once('\r').unwrap();
+    let lines = editing.replace('\r', "");
+    let output: Vec<_> = lines
+        .lines()
+        .filter(|line| !line.starts_with(' '))
+        .collect();
+    assert_eq!(
+        output,
+        [
+            expected,
+            "typeset -a .term.extensions=( -bracketed-paste -integration )"
+        ],
+        "{transcript:?}"
+    );
 }
 
 #[test]

@@ -163,7 +163,7 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
         }
         "&>>" | ">>&" | ">>" => {
             opts.append = true;
-            opts.create = shell.options.contains("clobber");
+            opts.create = shell.options.contains_id(opt!("clobber"));
         }
         ">>|" | ">>!" | ">>&|" | ">>&!" | "&>>|" | "&>>!" => {
             opts.append = true;
@@ -176,8 +176,9 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
         }
     };
     let path = word::file_path(&shell.cwd, word::native(bytes)?);
-    let exclusive = matches!(operator, ">" | ">&" | "&>") && !shell.options.contains("clobber");
-    let allow_empty = shell.options.contains("clobberempty");
+    let exclusive =
+        matches!(operator, ">" | ">&" | "&>") && !shell.options.contains_id(opt!("clobber"));
+    let allow_empty = shell.options.contains_id(opt!("clobberempty"));
     let file = if exclusive {
         open_exclusive(&path, allow_empty, &shell.environment)
     } else {
@@ -295,7 +296,7 @@ impl Redirections {
                         }
                         fd
                     } else {
-                        if !shell.options.contains("clobber")
+                        if !shell.options.contains_id(opt!("clobber"))
                             && let Some(n) = shell.get(key).and_then(descriptor_value)
                             // Standard streams and allocated descriptors are protected.
                             // Explicit single-digit redirects (3..9) are not.
@@ -386,7 +387,7 @@ impl Redirections {
             self.here_input(body, 64 << 20)?
         } else {
             if !matches!(redir.operator, "<<<" | ">&" | "<&") {
-                let names = if shell.options.contains("multios") {
+                let names = if shell.options.contains_id(opt!("multios")) {
                     shell.expand_words(&[redir.target], &self.fds)?
                 } else {
                     vec![shell.scalar(redir.target, &self.fds)?]
@@ -464,11 +465,11 @@ impl Redirections {
         both: bool,
     ) -> Result<()> {
         self.changed.insert(fd);
-        if !shell.options.contains("multios") {
+        if !shell.options.contains_id(opt!("multios")) {
             self.connected.remove(&fd);
         }
         if both {
-            if !shell.options.contains("multios") {
+            if !shell.options.contains_id(opt!("multios")) {
                 self.connected.remove(&2);
             }
             self.changed.insert(2);

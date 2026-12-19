@@ -259,6 +259,41 @@ struct Padding {
     once: Vec<Vec<u8>>,
 }
 
+fn numeric_index(rest: &str) -> Result<Option<(&str, usize)>> {
+    let end = balanced(rest, '[', ']')?;
+    let sub = &rest[1..end - 1];
+    if matches!(sub, "*" | "@")
+        || sub.starts_with('(')
+        || params::subscript_range(sub).is_some_and(|(_, end)| end.starts_with('('))
+    {
+        return Ok(None);
+    }
+    Ok(Some((sub, end)))
+}
+
+fn scalar_length(bytes: &[u8], multibyte: bool) -> usize {
+    if !multibyte {
+        return bytes.len();
+    }
+    let mut len = 0;
+    let mut chunks = bytes.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        len += chunk.valid().chars().count();
+        let invalid = chunk.invalid();
+        len += if incomplete_tail(invalid, chunks.peek().is_none()) {
+            1
+        } else {
+            invalid.len()
+        };
+    }
+    len
+}
+
+fn incomplete_tail(invalid: &[u8], last: bool) -> bool {
+    last && !invalid.is_empty()
+        && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none())
+}
+
 fn padding_chars(bytes: &[u8], multibyte: bool) -> Vec<Vec<u8>> {
     if !multibyte {
         return bytes.iter().map(|&b| vec![b]).collect();
@@ -269,10 +304,7 @@ fn padding_chars(bytes: &[u8], multibyte: bool) -> Vec<Vec<u8>> {
         chars.extend(chunk.valid().chars().map(|c| c.to_string().into_bytes()));
         let invalid = chunk.invalid();
         // mb_metastrlenend counts a trailing incomplete character once.
-        if !invalid.is_empty()
-            && chunks.peek().is_none()
-            && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none())
-        {
+        if incomplete_tail(invalid, chunks.peek().is_none()) {
             chars.push(invalid.to_vec());
         } else {
             chars.extend(invalid.iter().map(|&b| vec![b]));
@@ -685,8 +717,8 @@ impl Field {
         let mut pending = vec![self];
         while let Some(mut field) = pending.pop() {
             if let Some((open, close, values)) = field.alternatives(
-                sh.options.contains("braceccl"),
-                sh.options.contains("multibyte"),
+                sh.options.contains_id(opt!("braceccl")),
+                sh.options.contains_id(opt!("multibyte")),
             )? {
                 if pending.len() + out.len() + values.len() > FIELD_COUNT {
                     return Err(Fault::error("brace expansion too large"));
@@ -718,7 +750,7 @@ impl Field {
                 if bytes.starts_with(b"=")
                     && bytes.len() > 1
                     && field.syntax.first() == Some(&0)
-                    && sh.options.contains("equals")
+                    && sh.options.contains_id(opt!("equals"))
                 {
                     let end = field
                         .syntax
@@ -739,7 +771,7 @@ impl Field {
                                 *i = *i - end + replacement.len();
                             }
                             bytes.splice(..end, replacement);
-                        } else if sh.options.contains("nomatch") {
+                        } else if sh.options.contains_id(opt!("nomatch")) {
                             return Err(Fault::error(format!(
                                 "{} not found",
                                 name.to_string_lossy()
@@ -767,7 +799,7 @@ impl Field {
                         _ => sh.named_directory(name).map(Data::Scalar),
                     };
                     let Some(home) = home else {
-                        if !sh.options.contains("nomatch") {
+                        if !sh.options.contains_id(opt!("nomatch")) {
                             out.push(field);
                             continue;
                         }
@@ -887,7 +919,7 @@ pub(super) fn visible_byte(byte: u8) -> Vec<u8> {
 impl Shell<'_> {
     fn name_len(&self, s: &str) -> usize {
         // SingleByte uses Latin-1 placeholders for arbitrary source bytes.
-        let posix = self.options.contains("posixidentifiers")
+        let posix = self.options.contains_id(opt!("posixidentifiers"))
             || self.encoding == zeta_lex::SourceEncoding::SingleByte;
         if s.starts_with(['?', '#', '@', '*', '!', '$', '-']) {
             1
@@ -1075,7 +1107,7 @@ impl Shell<'_> {
             field.filenames(
                 self,
                 fds,
-                self.options.contains("glob"),
+                self.options.contains_id(opt!("glob")),
                 &mut group,
                 &mut out,
             )?;
@@ -1141,7 +1173,7 @@ impl Shell<'_> {
         #[cfg(unix)]
         if kind == '>' {
             let (writer, input) = output_pipe(fds)?;
-            let group = self.options.contains("monitor");
+            let group = self.options.contains_id(opt!("monitor"));
             let (child, writer) = self.launch_substitution(code, writer, input, group)?;
             self.output_child(child);
             return self.substitution_pipe_path(&writer, fds);
@@ -1173,7 +1205,7 @@ impl Shell<'_> {
                 child.variables.remove(name);
                 child.environment.remove(name);
             }
-            child.options.remove("cshnullcmd");
+            child.options.remove_id(opt!("cshnullcmd"));
         }
         child.last = child.evaluate(code, self.name, &cloned)?;
         child.dispatch_trap("EXIT", &cloned);
@@ -1375,7 +1407,7 @@ impl Shell<'_> {
                         if substituted {
                             return Err(Fault::error("character not in range"));
                         }
-                        if self.options.contains("posixstrings")
+                        if self.options.contains_id(opt!("posixstrings"))
                             && let Some(end) = bytes.iter().position(|&b| b == 0)
                         {
                             bytes.truncate(end);
@@ -1390,8 +1422,9 @@ impl Shell<'_> {
             }
             let quoted = (quote.is_some() || single) && mode != Mode::EvalArgument;
             let mut cross = false;
-            let mut glob_subst =
-                matches!(c, '$' | '`') && quote.is_none() && self.options.contains("globsubst");
+            let mut glob_subst = matches!(c, '$' | '`')
+                && quote.is_none()
+                && self.options.contains_id(opt!("globsubst"));
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
                 let content = if c == '`' {
                     let mut code = String::new();
@@ -1451,7 +1484,7 @@ impl Shell<'_> {
                                 && self.name_len(&tail[1..]) > 0,
                         );
                     let mut n = prefix + self.name_len(&tail[prefix..]);
-                    if !self.options.contains("ksharrays") {
+                    if !self.options.contains_id(opt!("ksharrays")) {
                         if tail[n..].starts_with('[') {
                             n += balanced(&tail[n..], '[', ']')?;
                         }
@@ -1468,7 +1501,8 @@ impl Shell<'_> {
                     cross = mode == Mode::Argument;
                     name
                 } else {
-                    cross = mode == Mode::Argument && self.options.contains("rcexpandparam");
+                    cross =
+                        mode == Mode::Argument && self.options.contains_id(opt!("rcexpandparam"));
                     expr
                 };
                 let force_glob = expr.starts_with('~');
@@ -1566,7 +1600,9 @@ impl Shell<'_> {
                 }
                 if quote.is_none()
                     && (c == '~'
-                        || c == '=' && field.bytes.is_empty() && self.options.contains("equals")
+                        || c == '='
+                            && field.bytes.is_empty()
+                            && self.options.contains_id(opt!("equals"))
                         || matches!(
                             mode,
                             Mode::Pattern
@@ -1578,8 +1614,8 @@ impl Shell<'_> {
                             && pattern::META.contains(&(c as u8))
                         || !single
                             && ("{,}.".contains(c)
-                                || c == '-' && self.options.contains("braceccl"))
-                            && !self.options.contains("ignorebraces"))
+                                || c == '-' && self.options.contains_id(opt!("braceccl")))
+                            && !self.options.contains_id(opt!("ignorebraces")))
                 {
                     field.syntax.push(field.bytes.len());
                 }
@@ -1769,7 +1805,8 @@ impl Shell<'_> {
         Ok((out, raw[end..].strip_prefix('/').unwrap_or("")))
     }
     fn nofork(&mut self, expr: &str, quoted: bool, mode: Mode, fds: &Descriptors) -> Result<Data> {
-        let split = !quoted && mode == Mode::Argument && self.options.contains("shwordsplit");
+        let split =
+            !quoted && mode == Mode::Argument && self.options.contains_id(opt!("shwordsplit"));
         let trim_all = self.emulation != "zsh";
         let capture = expr.starts_with(char::is_whitespace);
         let (parameter, code) = if expr.starts_with('{') {
@@ -1952,7 +1989,7 @@ impl Shell<'_> {
                         let width = i32::try_from(width)
                             .map_err(|_| Fault::error("error in flags"))?
                             as usize;
-                        let multi = self.options.contains("multibyte");
+                        let multi = self.options.contains_id(opt!("multibyte"));
                         let default = padding_chars(&self.ifs(), multi)
                             .into_iter()
                             .take(1)
@@ -2050,7 +2087,7 @@ impl Shell<'_> {
         {
             expr = inner;
         }
-        let mut split_words = !quoted && self.options.contains("shwordsplit");
+        let mut split_words = !quoted && self.options.contains_id(opt!("shwordsplit"));
         let mut forced_split = false;
         let suppress_split = expr.starts_with("==");
         if let Some(s) = expr.strip_prefix("==") {
@@ -2069,7 +2106,7 @@ impl Shell<'_> {
         if length || exists {
             expr = &expr[1..];
         }
-        if self.options.contains("ksharrays")
+        if self.options.contains_id(opt!("ksharrays"))
             && expr.starts_with('!')
             && expr.len() > 1
             && expr[1..].starts_with(|c: char| c == '.' || c == '_' || c.is_alphabetic())
@@ -2152,6 +2189,7 @@ impl Shell<'_> {
             && rest.starts_with("[(r)")
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
+        let mut indexed = false;
         let mut value = if history_lookup {
             let end = balanced(rest, '[', ']')?;
             let sub = &rest[1..end - 1];
@@ -2210,7 +2248,7 @@ impl Shell<'_> {
                     "builtins" => std::str::from_utf8(&key).ok().and_then(|name| {
                         if self.disabled.builtins.contains(&key) {
                             None
-                        } else if crate::builtins::BUILTINS.contains(&name) {
+                        } else if crate::builtins::is_core_builtin(name) {
                             Some(b"defined".to_vec())
                         } else {
                             self.modules
@@ -2285,13 +2323,40 @@ impl Shell<'_> {
                     .filter(|p| p.reference_depth.is_some())
             {
                 Some(p.data.clone())
+            } else if flags.is_empty() && (rest.starts_with('[') || length && rest.is_empty()) {
+                let value = self.get_value(name);
+                let data = value.as_ref().map(params::Value::data);
+                if rest.is_empty()
+                    && !self.options.contains_id(opt!("ksharrays"))
+                    && let Some(data) = data
+                {
+                    let len = match data {
+                        Data::Scalar(bytes) => {
+                            scalar_length(bytes, self.options.contains_id(opt!("multibyte")))
+                        }
+                        _ => data.length(),
+                    };
+                    return Ok(Data::Scalar(len.to_string().into_bytes()));
+                }
+                if let Some(data @ (Data::Scalar(_) | Data::Array(_))) = data
+                    && rest.starts_with('[')
+                    && let Some((sub, end)) = numeric_index(rest)?
+                {
+                    indexed = true;
+                    target = &expr[..n + end];
+                    rest = &rest[end..];
+                    self.numeric_subscript(data, sub, fds)?
+                } else {
+                    value.map(params::Value::into_data)
+                }
             } else {
                 self.parameter_table(name, direct_keys)
             }
         };
         let mut separate = name == "@" || flags.contains('@');
-        if !rest.starts_with('[')
-            && self.options.contains("ksharrays")
+        if !indexed
+            && !rest.starts_with('[')
+            && self.options.contains_id(opt!("ksharrays"))
             && !matches!(name, "@" | "*")
             && let Some(Data::Array(v)) = &value
         {
@@ -2323,7 +2388,7 @@ impl Shell<'_> {
             value = if sub == "*" || sub == "@" {
                 value
             } else if flags.contains('k')
-                && self.options.contains("ksharrays")
+                && self.options.contains_id(opt!("ksharrays"))
                 && matches!(value, Some(Data::Array(_)))
                 && !sub.starts_with('(')
                 && !sub.contains(',')
@@ -2471,7 +2536,7 @@ impl Shell<'_> {
                     if self.jump.is_none() {
                         // eval swallows EndEval. An interactive ${name?} still
                         // ends the rest of the input line that called eval.
-                        self.jump = Some(if self.options.contains("interactive") {
+                        self.jump = Some(if self.options.contains_id(opt!("interactive")) {
                             Jump::EndInput
                         } else {
                             Jump::Exit
@@ -2805,10 +2870,10 @@ impl Shell<'_> {
             };
         } else if !rest.is_empty() {
             return Err(Fault::error("bad substitution"));
-        } else if !set && self.options.contains("nounset") {
+        } else if !set && self.options.contains_id(opt!("nounset")) {
             return Err(Fault::error(format!("{name}: parameter not set")));
         }
-        let multibyte = self.options.contains("multibyte");
+        let multibyte = self.options.contains_id(opt!("multibyte"));
         if flags.contains('#') {
             let scalar = matches!(data, Data::Scalar(_));
             let mut values = data.fields();
@@ -2852,10 +2917,10 @@ impl Shell<'_> {
                     .sum()
             } else if flags.contains('c') || matches!(data, Data::Scalar(_)) {
                 let bytes = data.scalar();
-                if multibyte {
-                    measured_width(&padding_chars(&bytes, true), width_mode)
+                if width_mode == 0 {
+                    scalar_length(&bytes, multibyte)
                 } else {
-                    bytes.len()
+                    measured_width(&padding_chars(&bytes, true), width_mode)
                 }
             } else {
                 data.length()
@@ -3094,15 +3159,17 @@ impl Shell<'_> {
             if flags.contains("q+") {
                 *field = display_quoted(
                     field,
-                    self.options.contains("extendedglob"),
-                    self.options.contains("rcquotes"),
+                    self.options.contains_id(opt!("extendedglob")),
+                    self.options.contains_id(opt!("rcquotes")),
                 );
             } else if flags.contains("qqqq") {
                 *field = dollar_quote(field, false);
             } else if flags.contains("qqq") {
                 let mut quoted = vec![b'"'];
                 for &b in field.iter() {
-                    if b"\\\"\x60$".contains(&b) || b == b'!' && self.options.contains("banghist") {
+                    if b"\\\"\x60$".contains(&b)
+                        || b == b'!' && self.options.contains_id(opt!("banghist"))
+                    {
                         quoted.push(b'\\');
                     }
                     quoted.push(b);
@@ -3110,7 +3177,7 @@ impl Shell<'_> {
                 quoted.push(b'"');
                 *field = quoted;
             } else if flags.contains("q-") {
-                *field = minimal_quotes(field, self.options.contains("extendedglob"));
+                *field = minimal_quotes(field, self.options.contains_id(opt!("extendedglob")));
             } else if flags.contains("qq") {
                 let mut single = vec![b'\''];
                 for &b in field.iter() {
@@ -3123,7 +3190,7 @@ impl Shell<'_> {
                 single.push(b'\'');
                 *field = single;
             } else if flags.contains('q') {
-                *field = quote_parameter(field, self.options.contains("extendedglob"));
+                *field = quote_parameter(field, self.options.contains_id(opt!("extendedglob")));
             }
         }
         if flags.contains('z') {
@@ -3358,4 +3425,22 @@ pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Ran
         }
     }
     fields
+}
+
+#[test]
+fn scalar_lengths_follow_padding_for_multibyte_and_partial_input() {
+    for bytes in [
+        b"".as_slice(),
+        "a猫".as_bytes(),
+        b"a\xf0\x9f",
+        b"a\xf0\x9fb",
+        b"\xffb",
+    ] {
+        for multi in [false, true] {
+            assert_eq!(
+                scalar_length(bytes, multi),
+                padding_chars(bytes, multi).len()
+            );
+        }
+    }
 }

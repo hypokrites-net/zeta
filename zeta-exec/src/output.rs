@@ -516,7 +516,7 @@ impl Shell<'_> {
             }
             bytes
         } else if column_mode {
-            let multibyte = self.options.contains("multibyte");
+            let multibyte = self.options.contains_id(opt!("multibyte"));
             let widths: Vec<_> = values
                 .iter()
                 .map(|v| if multibyte { column_width(v) } else { v.len() })
@@ -856,7 +856,9 @@ impl Shell<'_> {
                     length = text.len();
                 } else if matches!(spec, b's' | b'b') {
                     let limit = precision.unwrap_or(usize::MAX);
-                    if self.options.contains("multibyte") && (width != 0 || precision.is_some()) {
+                    if self.options.contains_id(opt!("multibyte"))
+                        && (width != 0 || precision.is_some())
+                    {
                         let units = text.utf8_chunks().flat_map(|chunk| {
                             chunk
                                 .valid()

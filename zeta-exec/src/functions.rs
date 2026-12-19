@@ -184,9 +184,17 @@ impl Definition {
 }
 #[derive(PartialEq, Eq)]
 pub(super) struct Emulation {
-    pub mode: String,
+    pub mode: &'static str,
     pub reset: bool,
     pub overrides: BTreeMap<String, bool>,
+}
+
+impl Emulation {
+    pub(super) fn mode(bytes: &[u8]) -> Option<&'static str> {
+        ["zsh", "sh", "ksh", "csh"]
+            .into_iter()
+            .find(|m| m.as_bytes() == bytes)
+    }
 }
 
 #[derive(Clone)]
@@ -199,23 +207,26 @@ pub(super) struct MathFunction {
 
 #[derive(Clone, Default)]
 pub(super) struct Functions {
-    entries: Arc<BTreeMap<Vec<u8>, Function>>,
+    entries: Arc<BTreeMap<Vec<u8>, Arc<Function>>>,
+    trap_count: usize,
     // Explicit paths normally pin the file. Only -d permits a second search.
     fallback: Arc<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 impl std::ops::Deref for Functions {
-    type Target = BTreeMap<Vec<u8>, Function>;
+    type Target = BTreeMap<Vec<u8>, Arc<Function>>;
     fn deref(&self) -> &Self::Target {
         &self.entries
     }
 }
-impl std::ops::DerefMut for Functions {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.entries)
-    }
-}
 impl Functions {
+    pub(super) fn has_traps(&self) -> bool {
+        self.trap_count != 0
+    }
+    #[cfg(test)]
+    pub(super) fn trap_count(&self) -> usize {
+        self.trap_count
+    }
     pub(super) fn sources(&self) -> Data {
         Data::association(
             self.iter()
@@ -234,14 +245,30 @@ impl Functions {
         )
     }
 
-    pub(super) fn insert(&mut self, key: Vec<u8>, function: Function) -> Option<Function> {
+    pub(super) fn insert(
+        &mut self,
+        key: Vec<u8>,
+        function: impl Into<Arc<Function>>,
+    ) -> Option<Arc<Function>> {
         if self.fallback.contains(&key) {
             Arc::make_mut(&mut self.fallback).remove(&key);
         }
-        Arc::make_mut(&mut self.entries).insert(key, function)
+        let trap = key.starts_with(b"TRAP");
+        let prev = Arc::make_mut(&mut self.entries).insert(key, function.into());
+        if trap && prev.is_none() {
+            self.trap_count += 1;
+        }
+        prev
     }
-    pub(super) fn remove(&mut self, key: &[u8]) -> Option<Function> {
+    pub(super) fn remove(&mut self, key: &[u8]) -> Option<Arc<Function>> {
+        let trap = key.starts_with(b"TRAP");
+        if trap && !self.has_traps() {
+            return None;
+        }
         if self.contains_key(key) {
+            if trap {
+                self.trap_count -= 1;
+            }
             if self.fallback.contains(key) {
                 Arc::make_mut(&mut self.fallback).remove(key);
             }
@@ -249,6 +276,19 @@ impl Functions {
         } else {
             None
         }
+    }
+    pub(super) fn extend(&mut self, items: impl IntoIterator<Item = (Vec<u8>, Arc<Function>)>) {
+        for (name, function) in items {
+            self.insert(name, function);
+        }
+    }
+    pub(super) fn get_mut(&mut self, key: &[u8]) -> Option<&mut Function> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        Arc::make_mut(&mut self.entries)
+            .get_mut(key)
+            .map(Arc::make_mut)
     }
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -505,7 +545,11 @@ enum Compiled {
 }
 
 impl Shell<'_> {
-    pub(super) fn define_function(&mut self, name: Vec<u8>, function: Function) -> Result<()> {
+    pub(super) fn define_function(
+        &mut self,
+        name: Vec<u8>,
+        function: impl Into<Arc<Function>>,
+    ) -> Result<()> {
         if let Some(sig) = name
             .strip_prefix(b"TRAP")
             .and_then(|s| std::str::from_utf8(s).ok())
@@ -579,21 +623,26 @@ impl Shell<'_> {
         }
     }
 
-    fn load_function(&mut self, name: &[u8]) -> Result<Function> {
+    fn load_function(&mut self, name: &[u8]) -> Result<Arc<Function>> {
         let Some(entry) = self.functions.get(name).cloned() else {
             return Err(Fault::error(format!(
                 "no such function: {}",
                 String::from_utf8_lossy(name)
             )));
         };
+        self.resolve_function(name, entry)
+    }
+
+    fn resolve_function(&mut self, name: &[u8], entry: Arc<Function>) -> Result<Arc<Function>> {
         let FunctionKind::Pending {
             path,
             ksh,
             no_alias,
-        } = entry.kind
+        } = &entry.kind
         else {
             return Ok(entry);
         };
+        let (ksh, no_alias) = (*ksh, *no_alias);
         let (path, file) = self.autoload_file(
             name,
             path.as_deref(),
@@ -609,11 +658,12 @@ impl Shell<'_> {
         let bytes = compiled.bytes;
         let options = self.parser_options();
         let tree = compiled.tree.map_err(|e| Fault {
-            location: Some((String::from_utf8_lossy(name).into_owned(), e.line)),
+            location: Some((String::from_utf8_lossy(name).into(), e.line)),
             ..Fault::error(e.message)
         })?;
         // A file containing just its own definition is accepted in both styles.
-        let file = String::from_utf8_lossy(&word::directory_bytes(&path)).into_owned();
+        let file: Arc<str> =
+            Arc::from(String::from_utf8_lossy(&word::directory_bytes(&path)).as_ref());
         let script = tree.borrow_dependent();
         let mut loaded = FunctionKind::Body {
             location: (file.clone(), 0),
@@ -647,10 +697,11 @@ impl Shell<'_> {
                 tree: FunctionCode::Parsed(tree.clone()),
             });
         }
-        let loaded = Function {
+        let loaded = Arc::new(Function {
             kind: loaded,
-            ..entry
-        };
+            sticky: entry.sticky.clone(),
+            trace: entry.trace,
+        });
         self.functions.insert(name.into(), loaded.clone());
         Ok(loaded)
     }
@@ -672,21 +723,27 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         key_span!(Function);
+        let Some(entry) = self.functions.get(handler).cloned() else {
+            return Err(Fault::error(format!(
+                "no such function: {}",
+                String::from_utf8_lossy(handler)
+            )));
+        };
         let mut saved_mode = None;
-        if let Some(sticky) = self.functions.get(handler).and_then(|f| f.sticky.clone())
+        if let Some(sticky) = entry.sticky.clone()
             && self.sticky.as_ref() != Some(&sticky)
         {
             saved_mode = Some((
                 self.options,
-                self.emulation.clone(),
+                self.emulation,
                 self.sticky.clone(),
                 self.disabled.patterns,
             ));
             self.install_emulation(&sticky);
-            self.sticky = Some(sticky.clone());
+            self.sticky = Some(sticky);
         }
         let started = self.profile_enter();
-        let result = self.load_function(handler).and_then(|loaded| {
+        let result = self.resolve_function(handler, entry).and_then(|loaded| {
             let (no_alias, location) = match &loaded.kind {
                 FunctionKind::Defined(d) => (d.no_alias, d.location.clone()),
                 FunctionKind::Body {
@@ -697,7 +754,7 @@ impl Shell<'_> {
             let previous = std::mem::replace(&mut self.no_alias, no_alias);
             let result = self.with_completion_parameters(|sh| {
                 sh.function_scope(Some(name), location, args, fds, loaded.trace, |sh| {
-                    sh.run_function(name, loaded, fds)
+                    sh.run_function(name, &loaded, fds)
                 })
             });
             self.no_alias = previous;
@@ -714,20 +771,23 @@ impl Shell<'_> {
         }
         result
     }
-    fn run_function(&mut self, name: &[u8], function: Function, fds: &Descriptors) -> Result<i32> {
+    fn run_function(&mut self, name: &[u8], function: &Function, fds: &Descriptors) -> Result<i32> {
         let label = String::from_utf8_lossy(name);
-        match function.kind {
+        match &function.kind {
             FunctionKind::Defined(def) => {
                 self.run_tree(def.tree()?, def.parse_options, &label, fds, None)
             }
             FunctionKind::Body {
                 tree, options, ksh, ..
             } => {
-                let status = self.run_tree(&tree, options, &label, fds, Some(1))?;
-                if ksh {
-                    let Some(FunctionKind::Defined(def)) =
-                        self.functions.get(name).cloned().map(|f| f.kind)
-                    else {
+                let status = self.run_tree(tree, *options, &label, fds, Some(1))?;
+                if *ksh {
+                    let Some(loaded) = self.functions.get(name).cloned() else {
+                        return Err(Fault::error(format!(
+                            "{label}: function not defined by file"
+                        )));
+                    };
+                    let FunctionKind::Defined(def) = &loaded.kind else {
                         return Err(Fault::error(format!(
                             "{label}: function not defined by file"
                         )));
@@ -918,7 +978,7 @@ impl Shell<'_> {
             self.register_autoload(&name, path, &flags)?;
             let f = self.load_function(&name)?;
             let previous = std::mem::replace(&mut self.no_alias, flags.contains('U'));
-            let result = self.run_function(&name, f, fds);
+            let result = self.run_function(&name, &f, fds);
             self.no_alias = previous;
             return result;
         }
@@ -960,8 +1020,8 @@ impl Shell<'_> {
         mut path: Option<PathBuf>,
         flags: &str,
     ) -> Result<()> {
-        let mut ksh =
-            flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
+        let mut ksh = flags.contains('k')
+            || !flags.contains('z') && self.options.contains_id(opt!("kshautoload"));
         let mut no_alias = flags.contains('U');
         let mut fallback = flags.contains('d');
         let mut sticky = self.sticky.clone();
@@ -1039,10 +1099,7 @@ impl Shell<'_> {
             writeln!(platform::file(fds, 1)?, "{}", self.emulation)?;
             return Ok(0);
         };
-        let mode = std::str::from_utf8(name).unwrap_or("");
-        if !matches!(mode, "zsh" | "sh" | "ksh" | "csh") {
-            return Err(Fault::error("invalid emulation"));
-        }
+        let mode = Emulation::mode(name).ok_or_else(|| Fault::error("invalid emulation"))?;
         let mut overrides = BTreeMap::new();
         let mut rest = rest;
         while let [flag, opt, tail @ ..] = rest {
@@ -1073,20 +1130,24 @@ impl Shell<'_> {
         let saved = command.map(|_| {
             (
                 self.options,
-                self.emulation.clone(),
+                self.emulation,
                 self.sticky.clone(),
                 self.disabled.patterns,
             )
         });
         let spec = Arc::new(Emulation {
-            mode: mode.into(),
+            mode,
             reset,
             overrides,
         });
         self.install_emulation(&spec);
         if local {
-            for option in ["localoptions", "localpatterns", "localtraps"] {
-                self.options.insert(option);
+            for option in [
+                opt!("localoptions"),
+                opt!("localpatterns"),
+                opt!("localtraps"),
+            ] {
+                self.options.insert_id(option);
             }
         }
         if let (Some(code), Some((options, mode, sticky, patterns))) = (command, saved) {
@@ -1106,7 +1167,7 @@ impl Shell<'_> {
     }
 
     fn install_emulation(&mut self, spec: &Emulation) {
-        let mode = spec.mode.as_str();
+        let mode = spec.mode;
         // emulate -L is common in widgets. The base mask and values depend
         // only on the emulation and -R. Overrides remain per invocation.
         type Masks = (builtins::ShellOptions, builtins::ShellOptions);
@@ -1120,7 +1181,7 @@ impl Shell<'_> {
         };
         let &(mask, values) = MODES[index + 4 * usize::from(spec.reset)].get_or_init(|| {
             let (mut mask, mut values) = Masks::default();
-            for &key in builtins::OPTION_NAMES {
+            for (i, &key) in builtins::OPTION_NAMES.iter().enumerate() {
                 let reset = if spec.reset {
                     !matches!(
                         key,
@@ -1221,9 +1282,10 @@ impl Shell<'_> {
                 if reset {
                     let (name, invert) = builtins::option_name(key);
                     let enabled = builtins::option_default(name, mode) ^ invert;
-                    mask.insert(key);
+                    let id = builtins::OptionId::from_index(i);
+                    mask.insert_id(id);
                     if enabled {
-                        values.insert(key);
+                        values.insert_id(id);
                     }
                 }
             }
@@ -1238,7 +1300,7 @@ impl Shell<'_> {
                 self.options.remove(name);
             }
         }
-        self.emulation = mode.into();
+        self.emulation = mode;
     }
 }
 
@@ -1376,5 +1438,51 @@ emulate
             );
             assert!(err.is_empty(), "{err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    #[test]
+    fn function_bodies_are_shared_via_arc_and_support_self_redefinition() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+
+        sh.evaluate(
+            b"out=''; f() { f() { out+=new:; }; out+=old:; }; g() { out+=g:; }; functions -c g h; function m1 m2 { :; }",
+            "test",
+            &fds,
+        )
+        .unwrap();
+
+        // Multi-name definitions and `functions -c` share the same Arc<Function>.
+        assert!(Arc::ptr_eq(
+            &sh.functions[b"m1".as_slice()],
+            &sh.functions[b"m2".as_slice()]
+        ));
+        assert!(Arc::ptr_eq(
+            &sh.functions[b"g".as_slice()],
+            &sh.functions[b"h".as_slice()]
+        ));
+
+        // Mutating trace attributes copies on write without altering the original.
+        sh.evaluate(b"functions -t h", "test", &fds).unwrap();
+        assert!(!Arc::ptr_eq(
+            &sh.functions[b"g".as_slice()],
+            &sh.functions[b"h".as_slice()]
+        ));
+        assert!(sh.functions[b"h".as_slice()].trace.nested);
+        assert!(!sh.functions[b"g".as_slice()].trace.nested);
+
+        // Redefining a function inside its own body finishes executing the
+        // original body via its held Arc<Function> and uses the new body next.
+        let original = Arc::clone(&sh.functions[b"f".as_slice()]);
+        sh.evaluate(b"f; f", "test", &fds).unwrap();
+        assert!(!Arc::ptr_eq(&original, &sh.functions[b"f".as_slice()]));
+        assert_eq!(sh.get("out").unwrap().scalar(), b"old:new:");
     }
 }

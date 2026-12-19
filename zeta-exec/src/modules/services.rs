@@ -607,11 +607,11 @@ impl Shell<'_> {
                     })
                     .collect(),
             ),
-            "options" => assoc(builtins::OPTION_NAMES.iter().copied().map(|s| {
+            "options" => assoc(builtins::OPTION_NAMES.iter().enumerate().map(|(i, &s)| {
                 let (name, invert) = builtins::option_name(s);
                 (
                     name,
-                    if self.options.contains(s) != invert {
+                    if self.options.contains_id(builtins::OptionId::from_index(i)) != invert {
                         "on"
                     } else {
                         "off"
@@ -624,7 +624,7 @@ impl Shell<'_> {
                     map.insert(name.as_bytes().to_vec(), b"defined".to_vec());
                 }
                 for name in self.modules.builtin_names() {
-                    let state = if builtins::BUILTINS.contains(&name) {
+                    let state = if builtins::is_core_builtin(name) {
                         "defined"
                     } else {
                         self.modules.builtin_state(name).unwrap_or("defined")
@@ -636,7 +636,7 @@ impl Shell<'_> {
                 }
                 Data::association(map)
             }
-            "modules" => assoc(self.modules.loaded.keys().map(|n| (n.as_str(), "loaded"))),
+            "modules" => assoc(self.modules.loaded.keys().map(|n| (n, "loaded"))),
             "widgets" => {
                 let mut map: BTreeMap<_, _> = zle::builtin_widgets()
                     .map(|n| (n.as_bytes().to_vec(), b"builtin".to_vec()))
@@ -1091,48 +1091,50 @@ impl Shell<'_> {
     }
     pub(crate) fn module_builtin(
         &mut self,
-        name: &str,
+        name: &'static str,
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
-        match name {
-            "zpty" => self.zpty(args, fds),
-            "ztie" | "zuntie" | "zgdbmpath" => self.database_builtin(name, args, fds),
-            "ztcp" | "zsocket" => self.socket_builtin(name, args, fds),
-            "zftp" => self.zftp(args, fds),
-            "zcurses" => self.zcurses(args, fds),
-            "compdescribe" | "compgroups" | "comptags" | "comptry" | "compvalues"
-            | "comparguments" | "compfiles" | "compquote" => self.computil(name, args, fds),
-            "compadd" | "compset" => self.completion_builtin(name, args, fds),
-            "compctl" => self.compctl(args, fds),
-            "compcall" => self.compcall(args, fds),
-            "echotc" => self.echotc(args, fds),
-            "hashinfo" | "mem" | "patdebug" => self.diagnostic(name, args, fds),
-            "zregexparse" => self.zregexparse(args, fds),
-            "zformat" => self.zformat(args, fds).map_err(|e| Fault {
+        use builtins::BuiltinId as Id;
+        let id = Id::lookup(name).expect("dispatched builtin");
+        match id {
+            Id::Zpty => self.zpty(args, fds),
+            Id::Ztie | Id::Zuntie | Id::Zgdbmpath => self.database_builtin(name, args, fds),
+            Id::Ztcp | Id::Zsocket => self.socket_builtin(name, args, fds),
+            Id::Zftp => self.zftp(args, fds),
+            Id::Zcurses => self.zcurses(args, fds),
+            Id::Compdescribe
+            | Id::Compgroups
+            | Id::Comptags
+            | Id::Comptry
+            | Id::Compvalues
+            | Id::Comparguments
+            | Id::Compfiles
+            | Id::Compquote => self.computil(name, args, fds),
+            Id::Compadd | Id::Compset => self.completion_builtin(name, args, fds),
+            Id::Compctl => self.compctl(args, fds),
+            Id::Compcall => self.compcall(args, fds),
+            Id::Echotc => self.echotc(args, fds),
+            Id::Hashinfo | Id::Mem | Id::Patdebug => self.diagnostic(name, args, fds),
+            Id::Zregexparse => self.zregexparse(args, fds),
+            Id::Zformat => self.zformat(args, fds).map_err(|e| Fault {
                 builtin: Some("zformat"),
                 ..e
             }),
-            "zstyle" => self.zstyle(args, fds),
-            "zparseopts" => self.zparseopts(args, fds),
-            "strftime" => self.strftime(args, fds),
-            "sysopen" => self.sysopen(args, fds),
-            "sysread" | "syswrite" | "sysseek" => self.sysio(name, args, fds),
-            "syserror" => self.syserror(args, fds),
-            "zselect" => self.zselect(args, fds),
-            "zsystem" => self.zsystem(args, fds),
-            "example" => self.example(args, fds),
-            "zgetattr" | "zsetattr" | "zdelattr" | "zlistattr" => {
-                let cmd = match name {
-                    "zgetattr" => "zgetattr",
-                    "zsetattr" => "zsetattr",
-                    "zdelattr" => "zdelattr",
-                    _ => "zlistattr",
-                };
-                self.attr_builtin(cmd, args, fds)
+            Id::Zstyle => self.zstyle(args, fds),
+            Id::Zparseopts => self.zparseopts(args, fds),
+            Id::Strftime => self.strftime(args, fds),
+            Id::Sysopen => self.sysopen(args, fds),
+            Id::Sysread | Id::Syswrite | Id::Sysseek => self.sysio(name, args, fds),
+            Id::Syserror => self.syserror(args, fds),
+            Id::Zselect => self.zselect(args, fds),
+            Id::Zsystem => self.zsystem(args, fds),
+            Id::Example => self.example(args, fds),
+            Id::Zgetattr | Id::Zsetattr | Id::Zdelattr | Id::Zlistattr => {
+                self.attr_builtin(name, args, fds)
             }
-            "clone" => self.clone_builtin(args, fds),
-            "echoti" => {
+            Id::Clone => self.clone_builtin(args, fds),
+            Id::Echoti => {
                 let [cap] = args else {
                     return Err(Fault::error("capability name required"));
                 };
@@ -1142,14 +1144,29 @@ impl Shell<'_> {
                 platform::file(fds, 1)?.write_all(&value)?;
                 Ok(0)
             }
-            "stat" | "zstat" => self.zstat(name, args, fds),
-            _ if let Some(feature) = features("zsh/files").unwrap().find(|f| &f[2..] == name) => {
-                self.files_builtin(&feature[2..], args, fds)
-            }
-            "pcre_compile" | "pcre_match" | "pcre_study" => self.pcre_builtin(name, args, fds),
-            "log" => self.log_builtin(args, fds),
-            "sched" => self.sched_builtin(args, fds),
-            "zprof" => self.zprof_builtin(args, fds),
+            Id::Stat | Id::Zstat => self.zstat(name, args, fds),
+            Id::Chgrp
+            | Id::Chmod
+            | Id::Chown
+            | Id::Ln
+            | Id::Mkdir
+            | Id::Mv
+            | Id::Rm
+            | Id::Rmdir
+            | Id::Sync
+            | Id::ZfChgrp
+            | Id::ZfChmod
+            | Id::ZfChown
+            | Id::ZfLn
+            | Id::ZfMkdir
+            | Id::ZfMv
+            | Id::ZfRm
+            | Id::ZfRmdir
+            | Id::ZfSync => self.files_builtin(name, args, fds),
+            Id::PcreCompile | Id::PcreMatch | Id::PcreStudy => self.pcre_builtin(name, args, fds),
+            Id::Log => self.log_builtin(args, fds),
+            Id::Sched => self.sched_builtin(args, fds),
+            Id::Zprof => self.zprof_builtin(args, fds),
             _ => Err(Fault::error(format!("{name}: unsupported operation"))),
         }
     }

@@ -60,14 +60,14 @@ impl Baseline {
             state: WorkerState::capture(sh, true),
             environment: sh.environment.clone(),
             cwd: sh.cwd.clone(),
-            group: sh.options.contains("monitor"),
+            group: sh.options.contains_id(opt!("monitor")),
         }
     }
 
     fn compatible(&self, sh: &Shell<'_>) -> bool {
         !(self.cwd != sh.cwd
             || !self.environment.same_values(&sh.environment)
-            || self.group != sh.options.contains("monitor")
+            || self.group != sh.options.contains_id(opt!("monitor"))
             || !self.state.functions.same(&sh.functions)
             || self.state.aliases != sh.aliases
             || self.state.global_aliases != sh.global_aliases
@@ -99,7 +99,7 @@ impl Baseline {
         )?;
         write_field(&mut job, &sh.history.delta(&self.state.history)?)?;
         let mut positional = vec![];
-        for value in &sh.positional {
+        for value in sh.positional.iter() {
             write_field(&mut positional, value)?;
         }
         write_field(&mut job, &positional)?;
@@ -430,7 +430,7 @@ impl Shell<'_> {
             return Ok(reader);
         }
         let (reader, writer) = platform::pipe()?;
-        let group = self.options.contains("monitor");
+        let group = self.options.contains_id(opt!("monitor"));
         let slot = Arc::new(LaunchingSubstitution::new());
         let mut launch = WorkerLaunch::capture(self, true)?;
         launch.env.launch_slot = Some(slot.clone());
@@ -604,10 +604,11 @@ pub(super) fn run_job(
         sh.suffix_aliases = suffix;
     }
     sh.history.apply_delta(history)?;
-    sh.positional.clear();
+    let mut args = vec![];
     while !positional.is_empty() {
-        sh.positional.push(read_field(&mut positional)?.into());
+        args.push(read_field(&mut positional)?.into());
     }
+    sh.positional = Arc::new(args);
     sh.options = options
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
@@ -615,7 +616,7 @@ pub(super) fn run_job(
         .collect();
     sh.eval_context = String::from_utf8_lossy(contexts)
         .split(':')
-        .map(str::to_owned)
+        .map(eval_context_entry)
         .collect();
     sh.invocation_name = invocation.into();
     sh.argzero = zero.into();

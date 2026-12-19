@@ -203,8 +203,8 @@ impl Shell<'_> {
         if args.is_empty() {
             return Err(Fault::error("no files to autoload"));
         }
-        let ksh =
-            flags.contains('k') || !flags.contains('z') && self.options.contains("kshautoload");
+        let ksh = flags.contains('k')
+            || !flags.contains('z') && self.options.contains_id(opt!("kshautoload"));
         let mut found = Vec::new();
         for arg in args {
             let path = digest_argument(&self.cwd, arg)?;
@@ -265,7 +265,7 @@ impl Shell<'_> {
     fn matching_functions(&self, pattern: &[u8]) -> Result<Vec<Vec<u8>>> {
         let compiled = pattern::Pattern::compile(
             pattern,
-            self.options.contains("extendedglob"),
+            self.options.contains_id(opt!("extendedglob")),
             pattern::Flags::default(),
         )?;
         let mut hits: Vec<_> = self
@@ -285,7 +285,7 @@ impl Shell<'_> {
             .get(name)
             .cloned()
             .ok_or_else(|| Fault::error(format!("unknown function: {label}")))?;
-        let (program, style) = match function.kind {
+        let (program, style) = match &function.kind {
             functions::FunctionKind::Pending {
                 path,
                 ksh,
@@ -294,26 +294,31 @@ impl Shell<'_> {
                 if !opts.autoload_sources {
                     return Err(Fault::error(format!("function is not loaded: {label}")));
                 }
+                let resolved;
                 let (src, file) = match path {
                     Some(path) => {
-                        let file = fpath::open(&path, &self.automatic_fpath)
+                        let file = fpath::open(path, &self.automatic_fpath)
                             .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
                         (path, file)
                     }
-                    None => self.function_file(name)?,
+                    None => {
+                        let (path, file) = self.function_file(name)?;
+                        resolved = path;
+                        (&resolved, file)
+                    }
                 };
-                let raw = if is_digest(&src) {
-                    entry_source(file, &src, name)?
+                let raw = if is_digest(src) {
+                    entry_source(file, src, name)?
                 } else {
-                    read_file(file, &src)?
+                    read_file(file, src)?
                 };
                 let style = match opts.style {
-                    Style::Inherit if ksh => Style::Ksh,
+                    Style::Inherit if *ksh => Style::Ksh,
                     Style::Inherit => Style::Zsh,
                     style => style,
                 };
                 (
-                    self.checked_program(raw, &label, opts.no_alias || no_alias)?,
+                    self.checked_program(raw, &label, opts.no_alias || *no_alias)?,
                     style,
                 )
             }
@@ -324,7 +329,7 @@ impl Shell<'_> {
                 (Program::compile(def.tree()?, true)?, Style::Zsh)
             }
             functions::FunctionKind::Body { tree, .. } => {
-                (Program::compile(&tree, false)?, Style::Zsh)
+                (Program::compile(tree, false)?, Style::Zsh)
             }
         };
         Ok(Entry {
@@ -1412,6 +1417,48 @@ mod tests {
         for end in 0..bytes.len() {
             assert!(super::parse(&bytes[..end]).is_none());
         }
+    }
+
+    #[test]
+    fn compiling_shared_functions_keeps_definitions_and_autoloads_intact() {
+        use super::Style;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pending"), "pending() { print eager; }\n").unwrap();
+        std::fs::write(dir.path().join("lazy"), "print deferred\n").unwrap();
+        let fds = crate::Descriptors::new();
+        let mut session =
+            crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(
+            b"function first second { print shared; }; fpath=(.); autoload -Rk pending; autoload -z lazy",
+            "test",
+            &fds,
+        )
+        .unwrap();
+        let before = sh.functions.clone();
+        let opts = super::CompileOpts {
+            defined: true,
+            autoload_sources: true,
+            ..Default::default()
+        };
+        for (name, style, expected) in [
+            ("first", Style::Zsh, "shared"),
+            ("second", Style::Zsh, "shared"),
+            ("pending", Style::Ksh, "eager"),
+            ("lazy", Style::Zsh, "deferred"),
+        ] {
+            let name = name.as_bytes();
+            let entry = sh.compile_defined_one(name, &opts).unwrap();
+            assert_eq!(entry.name(), name);
+            assert!(entry.style == style);
+            let source = entry.program.source(name, entry.style).unwrap();
+            assert!(String::from_utf8_lossy(&source).contains(expected));
+            assert!(std::sync::Arc::ptr_eq(&before[name], &sh.functions[name]));
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &sh.functions[b"first".as_slice()],
+            &sh.functions[b"second".as_slice()]
+        ));
     }
 
     #[test]
