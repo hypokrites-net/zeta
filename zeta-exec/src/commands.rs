@@ -1004,6 +1004,36 @@ mod tests {
         assert!(err.is_empty(), "{err}");
     }
 
+    // T974b: an extensionless file marked by chmod +x through zeta (its
+    // builtin or an external chmod) is executable for [[ -x ]] and $commands.
+    #[cfg(windows)]
+    #[test]
+    fn chmod_mark_makes_extensionless_files_executable_in_zeta() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ls"), []).unwrap();
+        let (_, out, err) = crate::tests::eval_at(
+            "PATHEXT=.EXE; path=($PWD); setopt no_hash_list_all; [[ -x ls ]]; print -n $?; \
+             zmodload zsh/files; chmod 755 ls; [[ -x ls ]]; print -n $?; \
+             a=$commands[ls]; print -n ${a:t}; chmod 644 ls; [[ -x ls ]]; print $?",
+            dir.path(),
+        );
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "10ls1\n");
+        let marked = dir.path().join("x");
+        std::fs::write(&marked, []).unwrap();
+        crate::platform::mirror_external_chmod(
+            OsStr::new("chmod"),
+            &[OsStr::new("+x"), OsStr::new("x")],
+            dir.path(),
+        );
+        let (_, out, err) = crate::tests::eval_at(
+            "PATHEXT=.EXE; path=($PWD); for o in hash_cmds no_hash_cmds; do (setopt no_hash_list_all $o; rehash; print -n ${commands[x]:t}:); done",
+            dir.path(),
+        );
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out, "x:x:");
+    }
+
     #[test]
     fn reporting_path_search_bypasses_explicit_hash() {
         let dir = tempfile::tempdir().unwrap();

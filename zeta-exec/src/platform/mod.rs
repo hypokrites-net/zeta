@@ -82,7 +82,7 @@ pub(crate) use unix::{primary_group, sync_files};
 #[cfg(all(test, windows))]
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
-pub(crate) use windows::{chmod, mkdir};
+pub(crate) use windows::{chmod, mirror_external_chmod, mkdir};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
@@ -996,11 +996,11 @@ pub fn executable(path: &Path, _environment: &Environment) -> bool {
     {
         path.is_dir()
             || path.is_file()
-                && path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+                && (path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
                     _environment
                         .path_extensions()
                         .any(|item| ext.eq_ignore_ascii_case(item.trim_start_matches('.')))
-                })
+                }) || windows::marked(path))
     }
 }
 

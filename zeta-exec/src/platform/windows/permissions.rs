@@ -679,6 +679,7 @@ pub(crate) fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 pub(crate) fn chmod(path: &Path, mode: u32) -> io::Result<()> {
+    let mark = super::exec_mark::set_mark(path, mode & 0o111 != 0);
     // Read and update the same object, even if the path is replaced.
     let file = File::options()
         .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
@@ -714,6 +715,13 @@ pub(crate) fn chmod(path: &Path, mode: u32) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
+    }
+    drop(file);
+    // The execute mark is zeta's own record (exec_mark.rs), written best
+    // effort: before the new ACL when that ACL drops write access, after it
+    // when it grants write access, so either order may succeed.
+    if !directory && mark.is_err() {
+        let _ = super::exec_mark::set_mark(path, mode & 0o111 != 0);
     }
     Ok(())
 }

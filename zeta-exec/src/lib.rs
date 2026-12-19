@@ -2876,6 +2876,10 @@ impl<'a> Shell<'a> {
             self.inherit_substitution_pipes(&mut inherited)?;
             &inherited
         };
+        // T974b: zeta keeps its own execute mark on Windows (see
+        // platform/windows/exec_mark.rs); an external chmod updates it too.
+        #[cfg(windows)]
+        platform::mirror_external_chmod(native, &argv, &self.cwd);
         let child =
             platform::spawn(native, &argv, &self.cwd, fds, &environment, launch).map_err(|e| {
                 let missing = e.kind() == io::ErrorKind::NotFound;

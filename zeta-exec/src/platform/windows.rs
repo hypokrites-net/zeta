@@ -1,5 +1,7 @@
 use super::*;
+mod exec_mark;
 mod permissions;
+pub(crate) use exec_mark::{marked, mirror_external_chmod};
 pub(crate) use permissions::{chmod, masked_open, mkdir};
 mod limits;
 pub(crate) use limits::validate_limit;
@@ -428,7 +430,12 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
                                 break;
                             }
                         }
-                        Some(None) => {}
+                        Some(None) => {
+                            if exec_mark::marked(&path) {
+                                runnable = true;
+                                break;
+                            }
+                        }
                         None => {
                             clear = false;
                             break;
@@ -459,7 +466,7 @@ fn find_in_directory(dir: &Path, name: &OsStr, env: &Environment, bare: bool) ->
     // access by filename. Probe the allowed suffixes individually in order.
     candidates(path, env).into_iter().find(|candidate| {
         let Some(extension) = candidate.extension().and_then(OsStr::to_str) else {
-            return false;
+            return candidate.is_file() && exec_mark::marked(candidate);
         };
         if !env
             .path_extensions()
