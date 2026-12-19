@@ -403,6 +403,8 @@ pub(super) struct Prepared {
     alias: Option<Vec<u8>>,
     login: bool,
     pub(super) precommand: Option<&'static str>,
+    /// Prefix assignments as xtrace shows them before the command's own line.
+    assign_trace: Vec<u8>,
 }
 
 impl Prepared {
@@ -1351,6 +1353,7 @@ impl Shell<'_> {
         // Prefix assignment RHSs expand in order after command arguments.
         // A redirect-only exec keeps its descriptors but normally restores
         // prefix assignments. A bare exec has assignment-only semantics.
+        let mut assign_trace = vec![];
         let temporary = !words.is_empty()
             || exec.is_some() && has_redirects && !self.options.contains_id(opt!("posixbuiltins"));
         for (name, value, append) in prefix {
@@ -1384,10 +1387,12 @@ impl Shell<'_> {
                     self.variables.remove(base);
                 }
             }
-            if words.is_empty() && self.options.contains_id(opt!("xtrace")) {
+            if self.options.contains_id(opt!("xtrace")) {
                 // Trace the expanded RHS only. Reading the parameter after a
                 // subscript assignment would expose unrelated elements.
-                let mut line = name.as_bytes().to_vec();
+                // exec.c's addvars ends every assignment with a space.
+                let line = &mut assign_trace;
+                line.extend_from_slice(name.as_bytes());
                 line.extend_from_slice(if append { b"+=" } else { b"=" });
                 match &data {
                     Initializer::Value(Data::Array(items))
@@ -1416,7 +1421,7 @@ impl Shell<'_> {
                         line.extend(params::declaration_word(&value.clone().scalar()))
                     }
                 }
-                self.trace_line(&line, fds)?;
+                line.push(b' ');
             }
             self.initialize(name, data, append, fds)?;
             if !declaring && !words.is_empty()
@@ -1431,7 +1436,13 @@ impl Shell<'_> {
                 self.store_param(base, p, fds)?;
             }
         }
+        // Assignments alone make one trace line; before a command they share
+        // a prompt and the command's line repeats it.
+        if words.is_empty() && !assign_trace.is_empty() {
+            self.trace_line(&std::mem::take(&mut assign_trace), fds)?;
+        }
         Ok(Prepared {
+            assign_trace,
             exec,
             words,
             declaration,
@@ -1463,9 +1474,15 @@ impl Shell<'_> {
                 }
             }
         }
+        if !cmd.assign_trace.is_empty() {
+            self.trace_write(&cmd.assign_trace, false, fds)?;
+        }
         self.trace_line(&words.join(&b' '), fds)
     }
-    fn trace_line(&mut self, line: &[u8], fds: &Descriptors) -> Result<()> {
+    pub(super) fn trace_line(&mut self, line: &[u8], fds: &Descriptors) -> Result<()> {
+        self.trace_write(line, true, fds)
+    }
+    fn trace_write(&mut self, line: &[u8], newline: bool, fds: &Descriptors) -> Result<()> {
         let prompt = self.current("PS4").data.scalar();
         // Expanding PS4 can itself evaluate commands.
         self.options.remove_id(opt!("xtrace"));
@@ -1480,7 +1497,9 @@ impl Shell<'_> {
         };
         out.write_all(prefix.as_bytes())?;
         out.write_all(line)?;
-        writeln!(out)?;
+        if newline {
+            writeln!(out)?;
+        }
         Ok(())
     }
     pub(super) fn execute_simple(
@@ -1643,6 +1662,7 @@ impl Shell<'_> {
                         .cloned(),
                 );
             }
+            let ascii = self.ascii_locale();
             let mut out = platform::file(fds, 1)?;
             for name in selected {
                 if changing_trace {
@@ -1654,7 +1674,7 @@ impl Shell<'_> {
                 if remove.contains('f') {
                     out.write_all(&name)?;
                 } else {
-                    self.functions[&name].print_definition(&name, "\t", &mut out)?;
+                    self.functions[&name].print_definition(&name, "\t", ascii, &mut out)?;
                 }
                 out.write_all(b"\n")?;
             }
@@ -2635,7 +2655,7 @@ impl Shell<'_> {
         }
     }
     pub(super) fn describe_commands(
-        &self,
+        &mut self,
         name: &str,
         args: &[Vec<u8>],
         fds: &Descriptors,
@@ -2645,7 +2665,7 @@ impl Shell<'_> {
         self.whence(name, args, fds, default_path, true)
     }
     fn whence(
-        &self,
+        &mut self,
         name: &str,
         args: &[Vec<u8>],
         fds: &Descriptors,
@@ -2760,6 +2780,7 @@ impl Shell<'_> {
                 status = 1;
                 matches.push(("none", None));
             }
+            let ascii = self.ascii_locale();
             let mut out = platform::file(fds, 1)?;
             for (category, path) in matches {
                 if kind {
@@ -2847,7 +2868,7 @@ impl Shell<'_> {
                 } else if csh && category == "reserved" {
                     writeln!(out, "{n}: shell reserved word")?;
                 } else if csh && category == "function" {
-                    self.functions[arg].print_definition(arg, &indent, &mut out)?;
+                    self.functions[arg].print_definition(arg, &indent, ascii, &mut out)?;
                     writeln!(out)?;
                 } else {
                     writeln!(out, "{n}")?;
@@ -3451,9 +3472,15 @@ impl Shell<'_> {
     }
     pub(super) fn condition(&mut self, cond: &Condition<'_>, fds: &Descriptors) -> Result<bool> {
         match cond {
-            Condition::Not(v) => Ok(!self.condition(v, fds)?),
+            Condition::Not(v) => {
+                self.cond_note(&[b" !"]);
+                Ok(!self.condition(v, fds)?)
+            }
             Condition::And(list) => {
-                for v in list {
+                for (i, v) in list.iter().enumerate() {
+                    if i > 0 {
+                        self.cond_note(&[b" &&"]);
+                    }
                     if !self.condition(v, fds)? {
                         return Ok(false);
                     }
@@ -3461,14 +3488,22 @@ impl Shell<'_> {
                 Ok(true)
             }
             Condition::Or(list) => {
-                for v in list {
+                for (i, v) in list.iter().enumerate() {
+                    if i > 0 {
+                        self.cond_note(&[b" ||"]);
+                    }
                     if self.condition(v, fds)? {
                         return Ok(true);
                     }
                 }
                 Ok(false)
             }
-            Condition::Word(w) => Ok(!self.scalar(w, fds)?.is_empty()),
+            Condition::Word(w) => {
+                self.cond_line(w);
+                let value = self.scalar(w, fds)?;
+                self.cond_note(&[b" -n ", &params::declaration_word(&value)]);
+                Ok(!value.is_empty())
+            }
             Condition::Prefix {
                 operator,
                 arguments,
@@ -3492,9 +3527,21 @@ impl Shell<'_> {
                     }
                     return self.completion_condition(name, arguments, fds);
                 }
+                if let Some(first) = arguments.first() {
+                    self.cond_line(first);
+                }
                 let mut args = vec![operator.as_bytes().into()];
                 for w in arguments {
                     args.push(self.scalar(w, fds)?);
+                }
+                if self.cond_trace.is_some() {
+                    let mut text = vec![b' '];
+                    text.extend_from_slice(operator.as_bytes());
+                    for arg in &args[1..] {
+                        text.push(b' ');
+                        text.extend(params::declaration_word(arg));
+                    }
+                    self.cond_note(&[&text]);
                 }
                 self.test(&args, None, fds)
             }
@@ -3520,12 +3567,22 @@ impl Shell<'_> {
                         return Err(Fault::error("pcre-match unavailable"));
                     }
                     let pattern = self.scalar(right, fds)?;
+                    self.cond_binary_note(
+                        &left,
+                        "-pcre-match",
+                        &params::declaration_word(&pattern),
+                    );
                     return self.pcre_condition(&left, &pattern, fds);
                 }
                 if matches!(*operator, "=~" | "-regex-match")
                     && self.modules.resolve('C', "regex-match")
                 {
                     let pattern = self.scalar(right, fds)?;
+                    self.cond_binary_note(
+                        &left,
+                        "-regex-match",
+                        &params::declaration_word(&pattern),
+                    );
                     return self.regex_condition(&left, &pattern, fds);
                 }
                 if matches!(*operator, "=" | "==" | "!=") {
@@ -3534,16 +3591,8 @@ impl Shell<'_> {
                     } else {
                         std::borrow::Cow::Owned(self.pattern_argument(right, fds)?)
                     };
-                    if self.options.contains_id(opt!("xtrace")) {
-                        let text = [
-                            b"[[".as_slice(),
-                            &params::declaration_word(&left),
-                            operator.as_bytes(),
-                            &source,
-                            b"]]",
-                        ]
-                        .join(&b' ');
-                        self.trace_line(&text, fds)?;
+                    if self.cond_trace.is_some() {
+                        self.cond_binary_note(&left, operator, &trace_pattern(&source));
                     }
                     if pattern::plain(&source) {
                         return Ok((left.as_slice() == source.as_ref()) != (*operator == "!="));
@@ -3557,10 +3606,28 @@ impl Shell<'_> {
                     Ok(hit != (*operator == "!="))
                 } else {
                     let value = self.scalar(right, fds)?;
+                    self.cond_binary_note(&left, operator, &params::declaration_word(&value));
                     self.test(&[left, operator.as_bytes().into(), value], None, fds)
                 }
             }
         }
+    }
+    /// A traced condition reports the line of the part it evaluates.
+    fn cond_line(&mut self, word: &str) {
+        if self.cond_trace.is_some()
+            && let Some(line) = self.source_line(word)
+        {
+            self.line = line;
+        }
+    }
+    fn cond_note(&mut self, parts: &[&[u8]]) {
+        if let Some(trace) = &mut self.cond_trace {
+            parts.iter().for_each(|p| trace.extend_from_slice(p));
+        }
+    }
+    fn cond_binary_note(&mut self, left: &[u8], operator: &str, right: &[u8]) {
+        let left = params::declaration_word(left);
+        self.cond_note(&[b" ", &left, b" ", operator.as_bytes(), b" ", right]);
     }
     fn regex_condition(&mut self, text: &[u8], pattern: &[u8], fds: &Descriptors) -> Result<bool> {
         use onig::{
@@ -4566,6 +4633,7 @@ impl Shell<'_> {
             return Ok(0);
         }
 
+        let ascii = self.ascii_locale();
         let elements = |enable: bool| {
             let mut list = std::collections::BTreeSet::<&[u8]>::new();
             let d = &self.disabled;
@@ -4646,7 +4714,7 @@ impl Shell<'_> {
                         } else {
                             &d.functions
                         };
-                        functions[n].print_definition(n, "\t", &mut out)?;
+                        functions[n].print_definition(n, "\t", ascii, &mut out)?;
                     }
                     _ => out.write_all(n)?,
                 }
@@ -5080,4 +5148,27 @@ mod tests {
             assert!(err.is_empty(), "{expr}: {err}");
         }
     }
+}
+
+/// A pattern as cond.c traces it (QT_BACKSLASH_PATTERN): characters the
+/// pattern already escapes stay escaped and quoted shell syntax gets a
+/// backslash, so the traced line reads back as the same pattern.
+fn trace_pattern(source: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(source.len());
+    let mut bytes = source.iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'\\' {
+            out.push(b);
+            out.extend(bytes.next());
+            continue;
+        }
+        if matches!(
+            b,
+            b' ' | b'\t' | b'\n' | b'\'' | b'"' | b'$' | b'`' | b';' | b'&'
+        ) {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out
 }

@@ -260,11 +260,12 @@ impl Shell<'_> {
                     };
                     writeln!(platform::file(fds, 1)?, "trap -- {quoted} {sig}")?;
                 } else if self.functions.has_traps() {
+                    let ascii = self.ascii_locale();
                     let mut buf = [0u8; 16];
                     let name = trap_fn_name(sig, &mut buf);
                     if let Some(f) = self.functions.get(name.as_ref()) {
                         let mut out = platform::file(fds, 1)?;
-                        f.print_definition(&name, "\t", &mut out)?;
+                        f.print_definition(&name, "\t", ascii, &mut out)?;
                         writeln!(out)?;
                     }
                 }

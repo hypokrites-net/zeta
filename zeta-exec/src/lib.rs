@@ -262,6 +262,8 @@ struct Runtime {
     command_cache: commands::CommandTable,
     automatic_fpath: Arc<HashSet<PathBuf>>,
     source_trace_fd: Option<Arc<std::fs::File>>,
+    /// The `[[ ... ]]` trace text while a traced condition evaluates.
+    cond_trace: Option<Vec<u8>>,
     prompt_context: Vec<&'static str>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     hlgroups: SharedMap<Vec<u8>, Vec<u8>>,
@@ -871,6 +873,7 @@ fn runtime_from_environment(
         hlgroups: Default::default(),
         prompt_context: vec![],
         source_trace_fd: None,
+        cond_trace: None,
         ptys: Default::default(),
         pipeline_result: None,
         coprocess: None,
@@ -1183,7 +1186,7 @@ impl<'a> Shell<'a> {
                 else {
                     return Err(Fault::error("invalid function definition"));
                 };
-                nested.source = definition;
+                nested.source = line_source(definition, body);
                 let mut io = Redirections::new(fds.clone(), Connected::new());
                 let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
                     let owner = nested.owns_process;
@@ -2009,8 +2012,21 @@ impl<'a> Shell<'a> {
                 let location = self.file_location(self.source_line(definition).unwrap_or(1));
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
+                    if self.options.contains_id(opt!("xtrace")) {
+                        // exec.c traces the call like a command named (anon).
+                        if let Some(line) = self.source_line(definition) {
+                            self.line = line;
+                        }
+                        let mut line = b"'(anon)'".to_vec();
+                        for arg in &args {
+                            line.push(b' ');
+                            line.extend(params::declaration_word(arg));
+                        }
+                        self.trace_line(&line, fds)?;
+                    }
                     let status = self.function_scope(None, location, &args, fds, trace, |sh| {
-                        let source = std::mem::replace(&mut sh.source, definition);
+                        let source =
+                            std::mem::replace(&mut sh.source, line_source(definition, body));
                         let name = std::mem::replace(&mut sh.name, "(anon)");
                         let first_line = std::mem::replace(&mut sh.first_line, 0);
                         let result = sh.list(body, fds);
@@ -2045,7 +2061,13 @@ impl<'a> Shell<'a> {
                     trace,
                 });
                 for key in keys {
-                    let mut attrs = self.functions.get(&key).map_or(trace, |f| f.trace);
+                    // exec.c keeps the trace flags only when the running
+                    // function redefines itself.
+                    let mut attrs = self
+                        .functions
+                        .get(&key)
+                        .filter(|_| self.callstack.last().is_some_and(|f| f.name == key))
+                        .map_or(trace, |f| f.trace);
                     attrs.local |= trace.local;
                     let mut function = shared.clone();
                     if attrs.local != trace.local || attrs.nested != trace.nested {
@@ -2070,7 +2092,17 @@ impl<'a> Shell<'a> {
                 }
                 Ok(status)
             }
-            Form::Test(cond) => Ok(i32::from(!self.condition(cond, fds)?)),
+            Form::Test(cond) => {
+                // cond.c traces the parts it evaluates, inside one `[[ ]]`.
+                let tracing = self.options.contains_id(opt!("xtrace"));
+                let outer = std::mem::replace(&mut self.cond_trace, tracing.then(Vec::new));
+                let result = self.condition(cond, fds);
+                let text = std::mem::replace(&mut self.cond_trace, outer);
+                if let Some(text) = text {
+                    self.trace_line(&[b"[[".as_slice(), &text, b" ]]"].concat(), fds)?;
+                }
+                Ok(i32::from(!result?))
+            }
             Form::Always { body, cleanup } => {
                 let code = self.list_in_place(body, fds);
                 if self.jump == Some(Jump::Exit) {
@@ -2893,5 +2925,22 @@ impl<'a> Shell<'a> {
                 }
             })?;
         Ok(child)
+    }
+}
+
+/// The source a function body's lines count from. parse.c gives a body
+/// without braces no line numbers, so exec.c leaves LINENO at the caller's
+/// line: an empty source puts no body word inside it.
+fn line_source<'a>(definition: &'a str, body: &List<'_>) -> &'a str {
+    let braced = body.first().is_none_or(|item| {
+        (item.source.as_ptr() as usize)
+            .checked_sub(definition.as_ptr() as usize)
+            .and_then(|offset| definition.get(..offset))
+            .is_none_or(|header| header.split_ascii_whitespace().any(|t| t == "{"))
+    });
+    if braced {
+        definition
+    } else {
+        &definition[definition.len()..]
     }
 }

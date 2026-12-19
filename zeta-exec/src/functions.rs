@@ -343,6 +343,7 @@ impl Function {
         &self,
         name: &[u8],
         indent: &str,
+        ascii: bool,
         out: &mut impl Write,
     ) -> Result<()> {
         if let FunctionKind::Defined(def) = &self.kind {
@@ -352,7 +353,10 @@ impl Function {
             if let Form::Function { body, .. } = &command.form
                 && command.redirections.is_empty()
             {
-                out.write_all(&expansion::quote_bytes(name))?;
+                match nice_quote(name, ascii) {
+                    Some(nice) => out.write_all(&nice)?,
+                    None => out.write_all(&expansion::quote_bytes(name))?,
+                }
                 out.write_all(b" () {")?;
                 let mut text = String::new();
                 if self.trace.local || self.trace.nested {
@@ -973,6 +977,7 @@ impl Shell<'_> {
             };
             names.sort();
             let mut status = 0;
+            let ascii = self.ascii_locale();
             for name in names {
                 let Some(f) = self.functions.get(&name) else {
                     status = 1;
@@ -988,7 +993,7 @@ impl Shell<'_> {
                 if plus {
                     out.write_all(&name)?;
                 } else {
-                    f.print_definition(&name, &indent, &mut out)?;
+                    f.print_definition(&name, &indent, ascii, &mut out)?;
                 }
                 out.write_all(b"\n")?;
             }
@@ -1514,5 +1519,52 @@ mod speed_tests {
         sh.evaluate(b"f; f", "test", &fds).unwrap();
         assert!(!Arc::ptr_eq(&original, &sh.functions[b"f".as_slice()]));
         assert_eq!(sh.get("out").unwrap().scalar(), b"old:new:");
+    }
+}
+
+/// utils.c's quotedzputs: a word with a character the locale cannot print
+/// is written as $'...' with nicechar's \M- and \C- escapes.
+fn nice_quote(word: &[u8], ascii: bool) -> Option<Vec<u8>> {
+    let printable = |c: char| !c.is_control() && (!ascii || c.is_ascii());
+    let plain = word
+        .utf8_chunks()
+        .all(|chunk| chunk.invalid().is_empty() && chunk.valid().chars().all(printable));
+    if plain {
+        return None;
+    }
+    let mut out = b"$'".to_vec();
+    for chunk in word.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if printable(c) {
+                if matches!(c, '\'' | '\\') {
+                    out.push(b'\\');
+                }
+                out.extend(c.to_string().bytes());
+            } else {
+                let mut buf = [0; 4];
+                c.encode_utf8(&mut buf)
+                    .bytes()
+                    .for_each(|b| nice_byte(b, &mut out));
+            }
+        }
+        chunk.invalid().iter().for_each(|&b| nice_byte(b, &mut out));
+    }
+    out.push(b'\'');
+    Some(out)
+}
+
+/// utils.c's nicechar_sel with a quotable result.
+fn nice_byte(byte: u8, out: &mut Vec<u8>) {
+    let mut c = byte;
+    if c & 0x80 != 0 {
+        out.extend_from_slice(b"\\M-");
+        c &= 0x7f;
+    }
+    match c {
+        0x7f => out.extend_from_slice(b"\\C-?"),
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\t' => out.extend_from_slice(b"\\t"),
+        0..0x20 => out.extend_from_slice(&[b'\\', b'C', b'-', c + 0x40]),
+        _ => out.push(c),
     }
 }

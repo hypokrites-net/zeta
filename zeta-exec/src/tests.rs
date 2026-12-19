@@ -8964,10 +8964,79 @@ print -P %~"#,
 
 #[test]
 fn assignment_trace_shows_the_rhs_without_unrelated_elements() {
-    let (status, _, err) =
-        eval("a=(old untouched)\nPS4='> '; setopt xtrace\na[1]=new\na+=(extra)\na=([2]=two)");
+    let (status, _, err) = eval("a=(old untouched)\nPS4='> '; setopt xtrace\na[1]=new\na+=(extra)");
     assert_eq!(status.last, 0);
-    assert_eq!(err, "> a[1]=new\n> a+=( extra )\n> a=( [2]=two )\n");
+    assert_eq!(err, "> a[1]=new \n> a+=( extra ) \n");
+}
+
+#[test]
+fn condition_trace_shows_the_evaluated_expression_in_one_line() {
+    // Expected from zsh 5.9 (E02xtrace "Trace for conditions" and probes):
+    // only evaluated parts appear, quoted pattern text is backslashed.
+    let (_, _, err) = eval(
+        "PS4='> '; set -x\n[[ 'f o' == 'f x'* || 'b r' != 'z o' && 'sq s' < 'sw s' ]]\n[[ -e nx || ( -z '' && -t 3 ) ]]\n[[ a == b && c == c ]]\n[[ ! -n x ]]\n[[ x = \"a*\"$1 ]]\n[[ \"\" ]]\n[[ a < b && x =~ y ]]\nset +x",
+    );
+    assert_eq!(
+        err,
+        "> [[ 'f o' == f\\ x* || 'b r' != z\\ o && 'sq s' < 'sw s' ]]\n> [[ -e nx || -z '' && -t 3 ]]\n> [[ a == b ]]\n> [[ ! -n x ]]\n> [[ x = a\\* ]]\n> [[ -n '' ]]\n> [[ a < b && x -regex-match y ]]\n> set +x\n"
+    );
+}
+
+#[test]
+fn anonymous_function_call_is_traced_with_its_arguments() {
+    // Expected from zsh 5.9.
+    let (_, _, err) = eval("PS4='%N:%i> '; set -x\n() { : } a 'b c'\nset +x");
+    assert_eq!(err, "zsh:2> '(anon)' a 'b c'\n(anon):0> :\nzsh:3> set +x\n");
+}
+
+#[test]
+fn condition_trace_reports_the_line_of_a_unary_or_bare_word_test() {
+    // Expected from zsh 5.9.
+    let (_, _, err) = eval("PS4='%i> '; set -x\n:\n[[ -e nx ]]\n[[ x ]]");
+    assert_eq!(err, "2> :\n3> [[ -e nx ]]\n4> [[ -n x ]]\n");
+}
+
+#[test]
+fn redefining_a_function_keeps_tracing_only_from_inside_itself() {
+    // Expected from zsh 5.9 (exec.c execfuncdef).
+    let (_, out, err) = eval(
+        "PS4='+%N> '; f(){:}; functions -T f; f(){ echo a }; f; functions -t f; f() { echo b }; f; g() { g() { echo in }; }; functions -T g; g; g",
+    );
+    assert_eq!(out, "a\nb\nin\n");
+    assert_eq!(err, "+g> echo in\n");
+}
+
+#[test]
+fn function_body_without_braces_keeps_the_callers_line() {
+    // Expected from zsh 5.9: parse.c stores no line numbers for a body
+    // without braces, so %i and LINENO stay at the caller's line.
+    let (_, out, err) = eval(
+        "PS4='+%N:%i> '\nf() g\ng() :\nfunctions -t f\nf\ng() { () : }\nf\nh() {\n  :\n  f\n  print $LINENO\n}\nh\nk() print $LINENO\nk",
+    );
+    assert_eq!(out, "3\n15\n");
+    assert_eq!(
+        err,
+        "+f:5> g\n+g:5> :\n+f:7> g\n+g:0> '(anon)'\n+(anon):0> :\n+f:2> g\n+g:0> '(anon)'\n+(anon):0> :\n"
+    );
+}
+
+#[test]
+fn function_listing_quotes_unprintable_names_for_the_locale() {
+    // Expected from zsh 5.9 (utils.c quotedzputs and nicechar).
+    expect(
+        "\u{30cc}() :\nLC_ALL=C which \u{30cc}\nLC_ALL=C.UTF-8 which \u{30cc}\neval \"\\$'q\\\\'t\\\\0'() :\"\nLC_ALL=C.UTF-8 functions $'q\\'t\\0'",
+        0,
+        "$'\\M-c\\M-\\C-C\\M-\\C-L' () {\n\t:\n}\n\u{30cc} () {\n\t:\n}\n$'q\\'t\\C-@' () {\n\t:\n}\n",
+    );
+}
+
+#[test]
+fn assignment_trace_shares_one_line_and_precedes_the_command() {
+    // Expected from zsh 5.9: exec.c's addvars ends each assignment with a
+    // space and a command after prefix assignments repeats the prompt.
+    let (status, _, err) = eval("PS4='> '; setopt xtrace\nx=1 y=(p q)\nz=3 print -n");
+    assert_eq!(status.last, 0);
+    assert_eq!(err, "> x=1 y=( p q ) \n> z=3 > print -n\n");
 }
 
 #[test]

@@ -1361,7 +1361,7 @@ impl Shell<'_> {
         Ok(out)
     }
 
-    fn ascii_locale(&mut self) -> bool {
+    pub(super) fn ascii_locale(&mut self) -> bool {
         matches!(
             ["LC_ALL", "LC_CTYPE", "LANG"]
                 .into_iter()
