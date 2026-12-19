@@ -161,7 +161,7 @@ impl<'a> Shell<'a> {
                     .find_map(|part| match part {
                         Part::Precommand("builtin") => Some(true),
                         Part::Word(name) => Some(
-                            builtins::BUILTINS.contains(name)
+                            builtins::is_core_builtin(name)
                                 || self.functions.contains_key(name.as_bytes()),
                         ),
                         _ => None,

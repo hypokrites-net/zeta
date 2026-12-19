@@ -3,86 +3,372 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const CATALOG: &[(&str, &str)] = &[
-    ("zsh/main", ""),
-    ("zsh/compctl", "b:compctl b:compcall"),
-    ("zsh/termcap", "b:echotc"),
-    ("zsh/debug", "b:hashinfo b:mem b:patdebug"),
-    ("zsh/net/socket", "b:zsocket"),
-    ("zsh/net/tcp", "b:ztcp"),
+// Sorted by module name for binary search and zmodload listings. The last
+// field selects implicit autoloads. Keep feature order for zmodload -lF.
+const CATALOG: &[(&str, &[&str], bool)] = &[
     (
-        "zsh/zftp",
-        "b:zftp p:ZFTP_HOST p:ZFTP_PORT p:ZFTP_IP p:ZFTP_SYSTEM p:ZFTP_USER p:ZFTP_ACCOUNT p:ZFTP_PWD p:ZFTP_TYPE p:ZFTP_MODE p:ZFTP_SESSION p:ZFTP_CODE p:ZFTP_REPLY p:ZFTP_TMOUT p:ZFTP_VERBOSE p:ZFTP_PREFS p:ZFTP_FILE p:ZFTP_TRANSFER p:ZFTP_COUNT p:ZFTP_SIZE",
+        "zsh/attr",
+        &["b:zgetattr", "b:zsetattr", "b:zdelattr", "b:zlistattr"],
+        true,
     ),
     #[cfg(any(windows, target_os = "linux"))]
-    ("zsh/cap", "b:cap b:getcap b:setcap"),
-    #[cfg(any(windows, target_os = "linux"))]
-    ("zsh/rlimits", "b:ulimit b:limit b:unlimit"),
-    ("zsh/zle", "b:bindkey b:vared b:zle"),
-    ("zsh/zleparameter", "p:widgets p:keymaps"),
+    ("zsh/cap", &["b:cap", "b:getcap", "b:setcap"], true),
+    ("zsh/clone", &["b:clone"], true),
+    ("zsh/compctl", &["b:compctl", "b:compcall"], true),
     (
         "zsh/complete",
-        "b:compadd b:compset c:prefix c:suffix c:between c:after",
+        &[
+            "b:compadd",
+            "b:compset",
+            "c:prefix",
+            "c:suffix",
+            "c:between",
+            "c:after",
+        ],
+        true,
     ),
-    ("zsh/complist", ""),
-    ("zsh/zpty", "b:zpty"),
-    ("zsh/db/gdbm", "b:ztie b:zuntie b:zgdbmpath p:zgdbm_tied"),
-    (
-        "zsh/pcre",
-        "b:pcre_compile b:pcre_match b:pcre_study C:pcre-match",
-    ),
-    ("zsh/regex", "C:regex-match"),
+    ("zsh/complist", &[], true),
     (
         "zsh/computil",
-        "b:compdescribe b:comparguments b:compvalues b:compquote b:comptags b:comptry b:compfiles b:compgroups",
+        &[
+            "b:compdescribe",
+            "b:comparguments",
+            "b:compvalues",
+            "b:compquote",
+            "b:comptags",
+            "b:comptry",
+            "b:compfiles",
+            "b:compgroups",
+        ],
+        true,
     ),
-    (
-        "zsh/parameter",
-        "p:parameters p:commands p:functions p:functions_source p:funcstack p:functrace p:funcsourcetrace p:funcfiletrace p:builtins p:options p:modules p:history p:aliases p:jobstates p:jobtexts",
-    ),
-    ("zsh/zutil", "b:zformat b:zstyle b:zregexparse b:zparseopts"),
-    (
-        "zsh/datetime",
-        "b:strftime p:EPOCHSECONDS p:EPOCHREALTIME p:epochtime",
-    ),
-    (
-        "zsh/mathfunc",
-        "f:abs f:acos f:acosh f:asin f:asinh f:atan f:atanh f:cbrt f:ceil f:copysign f:cos f:cosh f:exp f:expm1 f:fabs f:float f:floor f:fmod f:gamma f:hypot f:int f:isinf f:isnan f:ldexp f:lgamma f:log f:log10 f:log1p f:log2 f:rand48 f:rint f:sin f:sinh f:sqrt f:tan f:tanh",
-    ),
-    (
-        "zsh/system",
-        "b:sysread b:syswrite b:sysopen b:sysseek b:syserror b:zsystem p:sysparams p:errnos",
-    ),
-    ("zsh/zselect", "b:zselect"),
-    (
-        "zsh/example",
-        "b:example p:exint p:exarr p:exstr c:len C:ex",
-    ),
-    ("zsh/terminfo", "p:terminfo b:echoti"),
     (
         "zsh/curses",
-        "b:zcurses p:ZCURSES_WINDOWS p:ZCURSES_ATTRS p:zcurses_windows p:zcurses_attrs",
+        &[
+            "b:zcurses",
+            "p:ZCURSES_WINDOWS",
+            "p:ZCURSES_ATTRS",
+            "p:zcurses_windows",
+            "p:zcurses_attrs",
+        ],
+        true,
     ),
-    ("zsh/langinfo", "p:langinfo"),
-    ("zsh/mapfile", "p:mapfile"),
-    ("zsh/nearcolor", ""),
-    ("zsh/hlgroup", "p:.zle.hlgroups p:.zle.esc p:.zle.sgr"),
-    ("zsh/deltochar", ""),
-    ("zsh/attr", "b:zgetattr b:zsetattr b:zdelattr b:zlistattr"),
-    ("zsh/clone", "b:clone"),
-    ("zsh/param/private", "b:private"),
-    (stat::NAME, stat::FEATURES),
-    (files::NAME, files::FEATURES),
-    ("zsh/watch", "b:log p:watch p:WATCH p:WATCHFMT p:LOGCHECK"),
-    ("zsh/sched", "b:sched"),
-    ("zsh/zprof", "b:zprof"),
+    (
+        "zsh/datetime",
+        &[
+            "b:strftime",
+            "p:EPOCHSECONDS",
+            "p:EPOCHREALTIME",
+            "p:epochtime",
+        ],
+        true,
+    ),
+    (
+        "zsh/db/gdbm",
+        &["b:ztie", "b:zuntie", "b:zgdbmpath", "p:zgdbm_tied"],
+        true,
+    ),
+    ("zsh/debug", &["b:hashinfo", "b:mem", "b:patdebug"], true),
+    ("zsh/deltochar", &[], true),
+    (
+        "zsh/example",
+        &[
+            "b:example",
+            "p:exint",
+            "p:exarr",
+            "p:exstr",
+            "c:len",
+            "C:ex",
+        ],
+        true,
+    ),
+    (files::NAME, files::FEATURES, false),
+    (
+        "zsh/hlgroup",
+        &["p:.zle.hlgroups", "p:.zle.esc", "p:.zle.sgr"],
+        true,
+    ),
+    ("zsh/langinfo", &["p:langinfo"], true),
+    ("zsh/main", &[], true),
+    ("zsh/mapfile", &["p:mapfile"], false),
+    (
+        "zsh/mathfunc",
+        &[
+            "f:abs",
+            "f:acos",
+            "f:acosh",
+            "f:asin",
+            "f:asinh",
+            "f:atan",
+            "f:atanh",
+            "f:cbrt",
+            "f:ceil",
+            "f:copysign",
+            "f:cos",
+            "f:cosh",
+            "f:exp",
+            "f:expm1",
+            "f:fabs",
+            "f:float",
+            "f:floor",
+            "f:fmod",
+            "f:gamma",
+            "f:hypot",
+            "f:int",
+            "f:isinf",
+            "f:isnan",
+            "f:ldexp",
+            "f:lgamma",
+            "f:log",
+            "f:log10",
+            "f:log1p",
+            "f:log2",
+            "f:rand48",
+            "f:rint",
+            "f:sin",
+            "f:sinh",
+            "f:sqrt",
+            "f:tan",
+            "f:tanh",
+        ],
+        false,
+    ),
+    ("zsh/nearcolor", &[], true),
+    ("zsh/net/socket", &["b:zsocket"], true),
+    ("zsh/net/tcp", &["b:ztcp"], true),
+    ("zsh/param/private", &["b:private"], false),
+    (
+        "zsh/parameter",
+        &[
+            "p:parameters",
+            "p:commands",
+            "p:functions",
+            "p:functions_source",
+            "p:funcstack",
+            "p:functrace",
+            "p:funcsourcetrace",
+            "p:funcfiletrace",
+            "p:builtins",
+            "p:options",
+            "p:modules",
+            "p:history",
+            "p:aliases",
+            "p:jobstates",
+            "p:jobtexts",
+        ],
+        true,
+    ),
+    (
+        "zsh/pcre",
+        &[
+            "b:pcre_compile",
+            "b:pcre_match",
+            "b:pcre_study",
+            "C:pcre-match",
+        ],
+        true,
+    ),
+    ("zsh/regex", &["C:regex-match"], true),
+    #[cfg(any(windows, target_os = "linux"))]
+    ("zsh/rlimits", &["b:ulimit", "b:limit", "b:unlimit"], true),
+    ("zsh/sched", &["b:sched"], true),
+    (stat::NAME, stat::FEATURES, false),
+    (
+        "zsh/system",
+        &[
+            "b:sysread",
+            "b:syswrite",
+            "b:sysopen",
+            "b:sysseek",
+            "b:syserror",
+            "b:zsystem",
+            "p:sysparams",
+            "p:errnos",
+        ],
+        true,
+    ),
+    ("zsh/termcap", &["b:echotc"], true),
+    ("zsh/terminfo", &["p:terminfo", "b:echoti"], true),
+    (
+        "zsh/watch",
+        &["b:log", "p:watch", "p:WATCH", "p:WATCHFMT", "p:LOGCHECK"],
+        true,
+    ),
+    (
+        "zsh/zftp",
+        &[
+            "b:zftp",
+            "p:ZFTP_HOST",
+            "p:ZFTP_PORT",
+            "p:ZFTP_IP",
+            "p:ZFTP_SYSTEM",
+            "p:ZFTP_USER",
+            "p:ZFTP_ACCOUNT",
+            "p:ZFTP_PWD",
+            "p:ZFTP_TYPE",
+            "p:ZFTP_MODE",
+            "p:ZFTP_SESSION",
+            "p:ZFTP_CODE",
+            "p:ZFTP_REPLY",
+            "p:ZFTP_TMOUT",
+            "p:ZFTP_VERBOSE",
+            "p:ZFTP_PREFS",
+            "p:ZFTP_FILE",
+            "p:ZFTP_TRANSFER",
+            "p:ZFTP_COUNT",
+            "p:ZFTP_SIZE",
+        ],
+        true,
+    ),
+    ("zsh/zle", &["b:bindkey", "b:vared", "b:zle"], true),
+    ("zsh/zleparameter", &["p:widgets", "p:keymaps"], true),
+    ("zsh/zprof", &["b:zprof"], true),
+    ("zsh/zpty", &["b:zpty"], true),
+    ("zsh/zselect", &["b:zselect"], true),
+    (
+        "zsh/zutil",
+        &["b:zformat", "b:zstyle", "b:zregexparse", "b:zparseopts"],
+        true,
+    ),
 ];
-fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
-    CATALOG
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, s)| s.split_ascii_whitespace())
+
+const FEATURE_COUNT: usize = {
+    let mut count = 0;
+    let mut i = 0;
+    while i < CATALOG.len() {
+        count += CATALOG[i].1.len();
+        i += 1;
+    }
+    count
+};
+
+#[derive(Clone, Copy)]
+struct FeatureSet([u64; FEATURE_COUNT.div_ceil(64)]);
+
+impl FeatureSet {
+    const EMPTY: Self = Self([0; FEATURE_COUNT.div_ceil(64)]);
+    fn has(&self, id: usize) -> bool {
+        self.0[id / 64] & (1 << (id % 64)) != 0
+    }
+    const fn set(&mut self, id: usize, on: bool) {
+        let bit = 1 << (id % 64);
+        if on {
+            self.0[id / 64] |= bit;
+        } else {
+            self.0[id / 64] &= !bit;
+        }
+    }
 }
+
+struct Index {
+    // Feature ids follow catalog order. Search a separate sorted index by
+    // (kind, name) so lookup never constructs a "kind:name" string.
+    by_name: [(&'static str, usize, usize); FEATURE_COUNT],
+    offsets: [usize; CATALOG.len() + 1],
+    defaults: FeatureSet,
+}
+
+const fn before(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+static INDEX: Index = {
+    assert!(CATALOG.len() <= 64);
+    let mut index = Index {
+        by_name: [("", 0, 0); FEATURE_COUNT],
+        offsets: [0; CATALOG.len() + 1],
+        defaults: FeatureSet::EMPTY,
+    };
+    let mut module = 0;
+    let mut id = 0;
+    while module < CATALOG.len() {
+        let (name, list, auto) = CATALOG[module];
+        assert!(module == 0 || before(CATALOG[module - 1].0, name));
+        index.offsets[module] = id;
+        let mut i = 0;
+        while i < list.len() {
+            let spec = list[i];
+            assert!(spec.as_bytes()[0].is_ascii() && spec.as_bytes()[1] == b':');
+            let mut pos = id;
+            while pos > 0 && before(spec, index.by_name[pos - 1].0) {
+                index.by_name[pos] = index.by_name[pos - 1];
+                pos -= 1;
+            }
+            assert!(pos == 0 || before(index.by_name[pos - 1].0, spec));
+            index.by_name[pos] = (spec, module, id);
+            index.defaults.set(id, auto);
+            i += 1;
+            id += 1;
+        }
+        module += 1;
+    }
+    index.offsets[module] = id;
+    index
+};
+
+pub(super) const fn builtin_feature(spec: &str) -> (usize, usize) {
+    let mut module = 0;
+    let mut offset = 0;
+    while module < CATALOG.len() {
+        let list = CATALOG[module].1;
+        let mut i = 0;
+        while i < list.len() {
+            if !before(spec, list[i]) && !before(list[i], spec) {
+                return (module, offset + i);
+            }
+            i += 1;
+        }
+        offset += list.len();
+        module += 1;
+    }
+    panic!("unknown module builtin")
+}
+
+fn feature(kind: char, name: &str) -> Option<(usize, usize)> {
+    let pos = INDEX
+        .by_name
+        .binary_search_by(|&(spec, _, _)| {
+            (spec.as_bytes()[0] as char, &spec[2..]).cmp(&(kind, name))
+        })
+        .ok()?;
+    let (_, module, id) = INDEX.by_name[pos];
+    Some((module, id))
+}
+
+fn module_id(name: &str) -> Option<usize> {
+    CATALOG.binary_search_by_key(&name, |m| m.0).ok()
+}
+
+fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
+    Some(CATALOG[module_id(name)?].1.iter().copied())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Loaded(u64);
+
+impl Loaded {
+    fn has(self, module: usize) -> bool {
+        self.0 & (1 << module) != 0
+    }
+    pub(super) fn contains_key(self, name: &str) -> bool {
+        module_id(name).is_some_and(|m| self.has(m))
+    }
+    fn keys(self) -> impl Iterator<Item = &'static str> {
+        CATALOG
+            .iter()
+            .enumerate()
+            .filter_map(move |(m, entry)| self.has(m).then_some(entry.0))
+    }
+}
+
 fn dependency(name: &str) -> Option<&'static str> {
     match name {
         "zsh/zftp" => Some("zsh/net/tcp"),
@@ -131,29 +417,26 @@ pub(super) struct Modules {
     sockets: Arc<BTreeMap<i32, net::Entry>>,
     ftp: Arc<ftp::Sessions>,
     pub(super) pcre: Option<Arc<platform::pcre::Code>>,
-    pub(super) loaded: Arc<BTreeMap<String, BTreeSet<String>>>,
+    pub(super) loaded: Loaded,
+    enabled: FeatureSet,
+    autoload: FeatureSet,
     dependencies: Arc<BTreeMap<String, BTreeSet<String>>>,
-    autoload: Arc<BTreeMap<String, String>>,
+    // User registrations with no catalog entry or a different owner.
+    extra: Option<Arc<BTreeMap<String, usize>>>,
+    // zsh/parameter may also install a non-catalog stub on demand.
+    extra_enabled: Arc<BTreeSet<String>>,
     shadowed_autoloads: Arc<BTreeSet<String>>,
 }
 impl Default for Modules {
     fn default() -> Self {
-        let mut auto = BTreeMap::new();
-        for &(module, list) in CATALOG {
-            if !matches!(
-                module,
-                "zsh/mathfunc" | "zsh/param/private" | stat::NAME | files::NAME | "zsh/mapfile"
-            ) {
-                for f in list.split_ascii_whitespace() {
-                    auto.insert(f.into(), module.into());
-                }
-            }
-        }
         Self {
             pcre: None,
-            loaded: Arc::new(BTreeMap::from([("zsh/main".into(), BTreeSet::new())])),
+            loaded: Loaded(1 << module_id("zsh/main").unwrap()),
+            enabled: FeatureSet::EMPTY,
             dependencies: Arc::default(),
-            autoload: Arc::new(auto),
+            autoload: INDEX.defaults,
+            extra: None,
+            extra_enabled: Arc::default(),
             shadowed_autoloads: Arc::default(),
             curses: Arc::default(),
             last_errno: 0,
@@ -167,7 +450,7 @@ impl Default for Modules {
 }
 impl Modules {
     fn load(&mut self, name: &str, all: bool) -> bool {
-        let Some(features) = features(name) else {
+        let Some(module) = module_id(name) else {
             return false;
         };
         // Resolve the graph before changing any loaded features.
@@ -180,7 +463,7 @@ impl Modules {
                 if exit {
                     visiting.remove(m);
                     done.insert(m);
-                    ordered.push(m);
+                    ordered.push(module_id(m).unwrap());
                 } else if !done.contains(m) {
                     if self::features(m).is_none() || !visiting.insert(m) {
                         return false;
@@ -201,11 +484,8 @@ impl Modules {
                 }
             }
             for m in ordered {
-                if m != name && !self.loaded.contains_key(m) {
-                    Arc::make_mut(&mut self.loaded).insert(
-                        m.into(),
-                        self::features(m).unwrap().map(str::to_string).collect(),
-                    );
+                if m != module && !self.loaded.has(m) {
+                    self.activate(m, true);
                 }
             }
         } else if let Some(dep) = dependency(name)
@@ -213,109 +493,211 @@ impl Modules {
         {
             self.load(dep, true);
         }
-        let enabled = Arc::make_mut(&mut self.loaded)
-            .entry(name.into())
-            .or_default();
-        if all {
-            enabled.extend(features.map(str::to_string));
-        }
+        self.activate(module, all);
         true
     }
-    fn enabled(&self, feature: &str) -> bool {
-        self.loaded.values().any(|set| set.contains(feature))
-    }
-    pub fn available(&self, kind: char, name: &str) -> bool {
-        let f = format!("{kind}:{name}");
-        self.enabled(&f)
-            || self.autoload.get(&f).is_some_and(|m| {
-                (!self.loaded.contains_key(m) || m == "zsh/parameter")
-                    && !self.shadowed_autoloads.contains(&f)
-            })
-    }
-    pub fn resolve(&mut self, kind: char, name: &str) -> bool {
-        let f = format!("{kind}:{name}");
-        if let Some(m) = self.autoload.get(&f).cloned()
-            && !self.shadowed_autoloads.contains(&f)
-        {
-            if !self.loaded.contains_key(&m) {
-                self.load(&m, true);
-            } else if m == "zsh/parameter" && !self.loaded[&m].contains(&f) {
-                // parameter.mdd registers autoload stubs at startup. Loading
-                // the module without features leaves those stubs available.
-                Arc::make_mut(&mut self.loaded)
-                    .get_mut(&m)
-                    .unwrap()
-                    .insert(f.clone());
+
+    fn activate(&mut self, module: usize, all: bool) {
+        self.loaded.0 |= 1 << module;
+        if all {
+            for id in INDEX.offsets[module]..INDEX.offsets[module + 1] {
+                self.enabled.set(id, true);
             }
         }
-        self.enabled(&f)
     }
+
+    fn registered(&self, spec: &str, known: Option<(usize, usize)>) -> Option<usize> {
+        if self.shadowed_autoloads.contains(spec) {
+            return None;
+        }
+        if let Some((module, id)) = known
+            && self.autoload.has(id)
+        {
+            return Some(module);
+        }
+        self.extra.as_ref()?.get(spec).copied()
+    }
+
+    fn lookup(
+        &self,
+        kind: char,
+        name: &str,
+        known: Option<(usize, usize)>,
+    ) -> (bool, Option<usize>) {
+        if self.extra.is_none()
+            && self.extra_enabled.is_empty()
+            && self.shadowed_autoloads.is_empty()
+        {
+            return known.map_or((false, None), |(module, id)| {
+                (
+                    self.enabled.has(id),
+                    self.autoload.has(id).then_some(module),
+                )
+            });
+        }
+        let owned;
+        let spec = if let Some((module, id)) = known {
+            CATALOG[module].1[id - INDEX.offsets[module]]
+        } else if self.extra.is_some() || !self.extra_enabled.is_empty() {
+            owned = format!("{kind}:{name}");
+            &owned
+        } else {
+            return (false, None);
+        };
+        let enabled =
+            known.is_some_and(|(_, id)| self.enabled.has(id)) || self.extra_enabled.contains(spec);
+        (enabled, self.registered(spec, known))
+    }
+
+    pub fn available(&self, kind: char, name: &str) -> bool {
+        let (enabled, owner) = self.lookup(kind, name, feature(kind, name));
+        enabled || owner.is_some_and(|m| !self.loaded.has(m) || CATALOG[m].0 == "zsh/parameter")
+    }
+
+    pub fn resolve(&mut self, kind: char, name: &str) -> bool {
+        self.resolve_feature(kind, name, feature(kind, name))
+    }
+
+    pub(super) fn resolve_feature(
+        &mut self,
+        kind: char,
+        name: &str,
+        known: Option<(usize, usize)>,
+    ) -> bool {
+        let (enabled, owner) = self.lookup(kind, name, known);
+        let Some(module) = owner else { return enabled };
+        let module_name = CATALOG[module].0;
+        if !self.loaded.has(module) {
+            self.load(module_name, true);
+            return enabled || known.is_some_and(|(_, id)| self.enabled.has(id));
+        }
+        if !enabled && module_name == "zsh/parameter" {
+            // Loading parameter without features leaves its stubs available.
+            if let Some((m, id)) = known
+                && m == module
+            {
+                self.enabled.set(id, true);
+            } else {
+                Arc::make_mut(&mut self.extra_enabled).insert(format!("{kind}:{name}"));
+            }
+            return true;
+        }
+        enabled
+    }
+
     pub fn builtin_state(&self, name: &str) -> Option<&'static str> {
-        let feature = format!("b:{name}");
-        if self.enabled(&feature) {
+        let (enabled, owner) = self.lookup('b', name, feature('b', name));
+        if enabled {
             return Some("defined");
         }
-        let pending = self.autoload.get(&feature).is_some_and(|module| {
-            !self.loaded.contains_key(module)
-                && visible_before_load(module)
-                && !self.shadowed_autoloads.contains(&feature)
-        });
-        pending.then_some("undefined")
+        owner
+            .filter(|&m| !self.loaded.has(m) && visible_before_load(CATALOG[m].0))
+            .map(|_| "undefined")
     }
+
     pub fn builtin_names(&self) -> impl Iterator<Item = &str> {
-        self.loaded
-            .values()
-            .flatten()
-            .map(String::as_str)
-            .chain(self.autoload.iter().filter_map(|(feature, module)| {
-                (!self.loaded.contains_key(module) && visible_before_load(module))
-                    .then_some(feature.as_str())
-            }))
+        INDEX
+            .by_name
+            .iter()
+            .map(|entry| entry.0)
+            .chain(
+                self.extra
+                    .iter()
+                    .flat_map(|map| map.keys().map(String::as_str)),
+            )
+            .chain(self.extra_enabled.iter().map(String::as_str))
             .filter_map(|f| f.strip_prefix("b:"))
             .filter(|n| self.builtin_state(n).is_some())
     }
-    pub fn unload(&mut self, name: &str) -> bool {
-        Arc::make_mut(&mut self.loaded).remove(name).is_some()
-    }
-    pub fn add_autoload(&mut self, kind: char, module: &str, name: &str) -> bool {
-        if features(module).is_none() {
-            return false;
+
+    fn registrations(&self) -> BTreeMap<&str, &'static str> {
+        let mut stubs: BTreeMap<_, _> = INDEX
+            .by_name
+            .iter()
+            .filter(|&&(_, _, id)| self.autoload.has(id))
+            .map(|&(spec, module, _)| (spec, CATALOG[module].0))
+            .collect();
+        if let Some(extra) = &self.extra {
+            stubs.extend(extra.iter().map(|(spec, &m)| (spec.as_str(), CATALOG[m].0)));
         }
-        let feature = format!("{kind}:{name}");
-        Arc::make_mut(&mut self.shadowed_autoloads).remove(&feature);
-        Arc::make_mut(&mut self.autoload).insert(feature, module.into());
+        stubs
+    }
+
+    pub fn unload(&mut self, name: &str) -> bool {
+        let Some(m) = module_id(name).filter(|&m| self.loaded.has(m)) else {
+            return false;
+        };
+        self.loaded.0 &= !(1 << m);
+        for id in INDEX.offsets[m]..INDEX.offsets[m + 1] {
+            self.enabled.set(id, false);
+        }
+        if name == "zsh/parameter" && !self.extra_enabled.is_empty() {
+            self.extra_enabled = Arc::default();
+        }
         true
     }
+
+    pub fn has_extra_autoloads(&self) -> bool {
+        self.extra.is_some()
+    }
+
+    pub fn add_autoload(&mut self, kind: char, module: &str, name: &str) -> bool {
+        let Some(m) = module_id(module) else {
+            return false;
+        };
+        self.remove_autoload(kind, name);
+        if let Some((owner, id)) = feature(kind, name)
+            && owner == m
+        {
+            self.autoload.set(id, true);
+        } else {
+            Arc::make_mut(self.extra.get_or_insert_with(Arc::default))
+                .insert(format!("{kind}:{name}"), m);
+        }
+        true
+    }
+
     pub fn remove_autoload(&mut self, kind: char, name: &str) -> bool {
-        let feature = format!("{kind}:{name}");
-        let removed = Arc::make_mut(&mut self.autoload).remove(&feature).is_some();
-        if removed {
-            Arc::make_mut(&mut self.shadowed_autoloads).remove(&feature);
+        let spec = format!("{kind}:{name}");
+        Arc::make_mut(&mut self.shadowed_autoloads).remove(&spec);
+        if let Some((_, id)) = feature(kind, name)
+            && self.autoload.has(id)
+        {
+            self.autoload.set(id, false);
+            return true;
+        }
+        let Some(extra) = self.extra.as_mut() else {
+            return false;
+        };
+        let removed = Arc::make_mut(extra).remove(&spec).is_some();
+        if extra.is_empty() {
+            self.extra = None;
         }
         removed
     }
-    pub fn set_feature_enabled(&mut self, module: &str, feature: &str, enabled: bool) -> bool {
-        let Some(mut catalog) = features(module) else {
+
+    fn enabled_in(&self, module: &str, spec: &str) -> bool {
+        if module == "zsh/parameter" && self.extra_enabled.contains(spec) {
+            return true;
+        }
+        spec.split_once(':')
+            .and_then(|(kind, name)| feature(kind.chars().next()?, name))
+            .is_some_and(|(m, id)| CATALOG[m].0 == module && self.enabled.has(id))
+    }
+
+    pub fn set_feature_enabled(&mut self, module: &str, spec: &str, enabled: bool) -> bool {
+        let Some(m) = module_id(module).filter(|&m| self.loaded.has(m)) else {
             return false;
         };
-        if !catalog.any(|f| f == feature) {
+        let Some(offset) = CATALOG[m].1.iter().position(|&f| f == spec) else {
             return false;
-        }
-        {
-            let Some(set) = Arc::make_mut(&mut self.loaded).get_mut(module) else {
-                return false;
-            };
-            if enabled {
-                set.insert(feature.into());
-            } else {
-                set.remove(feature);
-            }
-        }
+        };
+        self.enabled.set(INDEX.offsets[m] + offset, enabled);
         if module == "zsh/parameter" {
             if enabled {
-                Arc::make_mut(&mut self.shadowed_autoloads).remove(feature);
+                Arc::make_mut(&mut self.shadowed_autoloads).remove(spec);
             } else {
-                Arc::make_mut(&mut self.shadowed_autoloads).insert(feature.into());
+                Arc::make_mut(&mut self.shadowed_autoloads).insert(spec.into());
             }
         }
         true
@@ -417,12 +799,12 @@ impl Shell<'_> {
                 _ => "parameter",
             };
             if rest.is_empty() {
-                for (feature, module) in self.modules.autoload.iter() {
+                let prefix = format!("{kind}:");
+                for (feature, module) in self.modules.registrations() {
                     if (!self.modules.loaded.contains_key(module)
-                        || (module == "zsh/parameter"
-                            && !self.modules.loaded[module].contains(feature)))
+                        || (module == "zsh/parameter" && !self.modules.enabled_in(module, feature)))
                         && !self.modules.shadowed_autoloads.contains(feature)
-                        && let Some(name) = feature.strip_prefix(&format!("{kind}:"))
+                        && let Some(name) = feature.strip_prefix(&prefix)
                     {
                         if opt('L') {
                             writeln!(out, "zmodload -a{kind} {module} {name}")?;
@@ -475,7 +857,7 @@ impl Shell<'_> {
                 return Err(Fault::error(format!("failed to load module: {module}")));
             };
             if opt('e') || opt('l') || opt('L') {
-                let Some(enabled) = self.modules.loaded.get(module) else {
+                if !self.modules.loaded.contains_key(module) {
                     if opt('e') || opt('s') {
                         return Ok(1);
                     }
@@ -486,8 +868,8 @@ impl Shell<'_> {
                         let feature = w.trim_start_matches(['+', '-']);
                         catalog.clone().any(|f| f == feature)
                             && match w.as_bytes().first() {
-                                Some(b'+') => enabled.contains(feature),
-                                Some(b'-') => !enabled.contains(feature),
+                                Some(b'+') => self.modules.enabled_in(module, feature),
+                                Some(b'-') => !self.modules.enabled_in(module, feature),
                                 _ => true,
                             }
                     })));
@@ -508,7 +890,7 @@ impl Shell<'_> {
                     if !wanted.is_empty() && !wanted.contains(&f) {
                         continue;
                     }
-                    let on = enabled.contains(f);
+                    let on = self.modules.enabled_in(module, f);
                     if opt('l') {
                         listed.push(format!("{}{f}", if on { '+' } else { '-' }));
                     } else if on {
@@ -599,20 +981,21 @@ impl Shell<'_> {
                 // An occupied parameter name prevents installation of its autoload stub.
                 // Keep the registration so a later unload can try again.
                 let state = &mut *self.state;
-                let shadowed = Arc::make_mut(&mut state.modules.shadowed_autoloads);
-                for (feature, owner) in state.modules.autoload.iter() {
+                let mut shadowed = state.modules.shadowed_autoloads.clone();
+                for (feature, owner) in state.modules.registrations() {
                     if owner == module
                         && let Some(name) = feature.strip_prefix("p:")
                     {
                         if state.variables.contains_key(name)
                             || state.environment.get(name).is_some()
                         {
-                            shadowed.insert(feature.clone());
+                            Arc::make_mut(&mut shadowed).insert(feature.to_owned());
                         } else {
-                            shadowed.remove(feature);
+                            Arc::make_mut(&mut shadowed).remove(feature);
                         }
                     }
                 }
+                state.modules.shadowed_autoloads = shadowed;
                 if module == "zsh/zutil" {
                     self.styles.clear();
                 }
@@ -667,7 +1050,66 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn enabled(modules: &Modules, module: &str) -> BTreeSet<String> {
-        modules.loaded.get(module).cloned().unwrap_or_default()
+        features(module)
+            .into_iter()
+            .flatten()
+            .filter(|spec| modules.enabled_in(module, spec))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn catalog_ids_and_builtin_dispatch_cover_all_bitset_words() {
+        for &name in builtins::BUILTINS {
+            let id = builtins::BuiltinId::lookup(name).unwrap();
+            assert_eq!(id.module_feature(), None, "{name}");
+            assert!(builtins::is_core_builtin(name));
+        }
+        for &name in builtins::DECLARATIONS {
+            assert!(builtins::BuiltinId::lookup(name).is_none(), "{name}");
+        }
+        for (module, &(owner, list, implicit)) in CATALOG.iter().enumerate() {
+            let mut modules = Modules::default();
+            for (offset, &spec) in list.iter().enumerate() {
+                let kind = spec.as_bytes()[0] as char;
+                let name = &spec[2..];
+                let expected = Some((module, INDEX.offsets[module] + offset));
+                assert_eq!(feature(kind, name), expected, "{spec}");
+                assert_eq!(modules.available(kind, name), implicit, "{spec}");
+                if kind == 'b' {
+                    let id = builtins::BuiltinId::lookup(name).unwrap();
+                    assert_eq!(id.module_feature(), expected, "{spec}");
+                    assert!(!builtins::is_core_builtin(name));
+                }
+            }
+            assert!(modules.load(owner, true));
+            for &spec in list {
+                assert!(modules.enabled_in(owner, spec), "{spec}");
+            }
+            assert!(modules.unload(owner));
+            for &spec in list {
+                assert!(!modules.enabled_in(owner, spec), "{spec}");
+            }
+        }
+    }
+
+    #[test]
+    fn autoload_override_detaches_and_returns_to_static_lookup() {
+        let mut modules = Modules::default();
+        assert!(modules.add_autoload('b', "zsh/stat", "zstyle"));
+        assert!(modules.has_extra_autoloads());
+        let mut child = modules.clone();
+        assert!(!child.resolve('b', "zstyle"));
+        assert!(child.loaded.contains_key("zsh/stat"));
+        assert!(!child.loaded.contains_key("zsh/zutil"));
+        assert!(child.add_autoload('b', "zsh/zutil", "zstyle"));
+        assert!(!child.has_extra_autoloads());
+        assert!(child.resolve('b', "zstyle"));
+        assert!(modules.has_extra_autoloads());
+        assert!(!modules.loaded.contains_key("zsh/stat"));
+        assert!(modules.remove_autoload('b', "zstyle"));
+        assert!(!modules.has_extra_autoloads());
+        assert!(!modules.available('b', "zstyle"));
     }
 
     #[test]

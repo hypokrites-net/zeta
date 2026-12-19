@@ -831,21 +831,21 @@ impl Shell<'_> {
         out: &mut Vec<Vec<u8>>,
         fds: &Descriptors,
     ) -> Result<()> {
-        let ext = self.options.contains("extendedglob");
+        let ext = self.options.contains_id(opt!("extendedglob"));
         let start = qualifier_start(
             &source,
-            self.options.contains("bareglobqual"),
+            self.options.contains_id(opt!("bareglobqual")),
             ext,
-            self.options.contains("kshglob"),
+            self.options.contains_id(opt!("kshglob")),
         );
         if start.is_none() && !active_magic(&source, ext, self.disabled.patterns) {
             out.push(bytes);
             return Ok(());
         }
         let mut source = source.as_slice();
-        let dots = self.options.contains("globdots");
-        let null = self.options.contains("nullglob");
-        let mark_dirs = self.options.contains("markdirs");
+        let dots = self.options.contains_id(opt!("globdots"));
+        let null = self.options.contains_id(opt!("nullglob"));
+        let mark_dirs = self.options.contains_id(opt!("markdirs"));
         let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
             let q = Qualifiers::parse(
@@ -866,13 +866,13 @@ impl Shell<'_> {
         };
         let mut matches = match self.scan(source, &q, ext, fds, &mut group.budget) {
             Ok(matches) => matches,
-            Err(ScanError::Pattern(_)) if !self.options.contains("badpattern") => {
+            Err(ScanError::Pattern(_)) if !self.options.contains_id(opt!("badpattern")) => {
                 out.push(bytes);
                 return Ok(());
             }
             Err(ScanError::Pattern(e) | ScanError::Other(e)) => return Err(e),
         };
-        let numeric = self.options.contains("numericglobsort");
+        let numeric = self.options.contains_id(opt!("numericglobsort"));
         matches.sort_by(|a, b| {
             let order = if q.by_time {
                 b.1.cmp(&a.1)
@@ -892,11 +892,11 @@ impl Shell<'_> {
             if q.null {
                 return Ok(());
             }
-            if self.options.contains("cshnullglob") {
+            if self.options.contains_id(opt!("cshnullglob")) {
                 group.missed = true;
                 return Ok(());
             }
-            if self.options.contains("nomatch") {
+            if self.options.contains_id(opt!("nomatch")) {
                 return Err(Fault::error(format!(
                     "no matches found: {}",
                     String::from_utf8_lossy(&bytes)
@@ -945,7 +945,7 @@ impl Shell<'_> {
             if self
                 .eval_context
                 .iter()
-                .filter(|s| *s == "globqual")
+                .filter(|s| s.as_ref() == "globqual")
                 .count()
                 >= 16
             {
@@ -989,9 +989,9 @@ impl Shell<'_> {
         );
         let mut source = sections[0];
         let mut native_flags = Flags::filename();
-        native_flags.ksh = self.options.contains("kshglob");
-        native_flags.posix_identifiers = self.options.contains("posixidentifiers");
-        let nocase = !self.options.contains("caseglob");
+        native_flags.ksh = self.options.contains_id(opt!("kshglob"));
+        native_flags.posix_identifiers = self.options.contains_id(opt!("posixidentifiers"));
+        let nocase = !self.options.contains_id(opt!("caseglob"));
         let glob_flags = if nocase {
             Pattern::compile(b"(#i)", true, native_flags)?.flags
         } else {
@@ -1055,7 +1055,7 @@ impl Shell<'_> {
             .collect();
         let mut segments = vec![];
         let stars = !crate::pattern::disabled(self.disabled.patterns, '*');
-        let short = self.options.contains("globstarshort");
+        let short = self.options.contains_id(opt!("globstarshort"));
         for (i, mut part) in parts.iter().copied().enumerate() {
             if stars && part.starts_with(b"**") {
                 let follow = part.starts_with(b"***");
@@ -1339,17 +1339,17 @@ mod glob_options {
     #[test]
     fn case_glob_preserves_matched_spelling() {
         let (_dir, mut s, fds) = fixture();
-        s.shell.options.insert("nullglob");
+        s.shell.options.insert_id(opt!("nullglob"));
         #[cfg(unix)]
         assert_glob(&mut s, &fds, "Sub/N*.TXT", &[]);
-        s.shell.options.remove("caseglob");
+        s.shell.options.remove_id(opt!("caseglob"));
         assert_glob(&mut s, &fds, "sub/n*.TXT", &["Sub/Note.txt"]);
         assert_glob(&mut s, &fds, "./SUB/N*.TXT", &["./Sub/Note.txt"]);
-        s.shell.options.insert("extendedglob");
+        s.shell.options.insert_id(opt!("extendedglob"));
         assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &["Sub/Note.txt"]);
         assert_glob(&mut s, &fds, "(#I)sub/N*.TXT", &[]);
         assert_glob(&mut s, &fds, "(#I)Sub/N*.TXT", &["Sub/Note.txt"]);
-        s.shell.options.insert("caseglob");
+        s.shell.options.insert_id(opt!("caseglob"));
         assert_glob(&mut s, &fds, "Sub/(#I)n*.TXT", &[]);
     }
 
@@ -1358,7 +1358,7 @@ mod glob_options {
         let (_dir, mut s, fds) = fixture();
         assert_glob(&mut s, &fds, "*", &["Sub", "top.txt"]);
         assert_glob(&mut s, &fds, "*/", &["Sub/"]);
-        s.shell.options.insert("markdirs");
+        s.shell.options.insert_id(opt!("markdirs"));
         assert_glob(&mut s, &fds, "*", &["Sub/", "top.txt"]);
         assert_glob(&mut s, &fds, "*(/)", &["Sub/"]);
         assert_glob(&mut s, &fds, "*(^M)", &["Sub", "top.txt"]);
@@ -1369,7 +1369,7 @@ mod glob_options {
     fn glob_star_short_recurses_with_and_without_suffix() {
         let (_dir, mut s, fds) = fixture();
         assert_glob(&mut s, &fds, "**", &["Sub", "top.txt"]);
-        s.shell.options.insert("globstarshort");
+        s.shell.options.insert_id(opt!("globstarshort"));
         for pattern in ["**", "***", "**/*"] {
             assert_glob(&mut s, &fds, pattern, &["Sub", "Sub/Note.txt", "top.txt"]);
         }
@@ -1665,7 +1665,7 @@ fn glob_age_rounds_whole_units_up_independent_of_sort() {
             .any(|name| name == "n_1s" || name == "z_modify")
     );
 
-    session.shell.options.insert("extendedglob");
+    session.shell.options.insert_id(opt!("extendedglob"));
     assert_glob(&mut session, &fds, "*(#qm+1N)", &older_than_day);
     assert_glob(&mut session, &fds, "*(#qmh-1N)", &age0);
 }

@@ -1,6 +1,55 @@
 //! Rust pattern implementation modelled on zsh Src/pattern.c. See LICENSE.md.
 use crate::{Data, Descriptors, Fault, Result, Runtime, Shell};
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
+    ops::Range,
+};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(K);
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            h = (h.rotate_left(5) ^ u64::from(u32::from_ne_bytes(*chunk))).wrapping_mul(K);
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+            h = (h.rotate_left(5) ^ u64::from(u16::from_ne_bytes(*chunk))).wrapping_mul(K);
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517cc1b727220a95);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FastBuildHasher = BuildHasherDefault<FastHasher>;
+type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
+type FastHashSet<K> = HashSet<K, FastBuildHasher>;
 
 pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 
@@ -95,7 +144,7 @@ enum Node {
     Sequence(Vec<Node>),
     Alternatives(Vec<Node>),
     LiteralChoices {
-        words: std::collections::HashMap<Vec<Unit>, usize>,
+        words: FastHashMap<Vec<Unit>, usize>,
         longest: usize,
     },
     Exclude(Box<Node>, Vec<Node>),
@@ -513,7 +562,7 @@ impl State {
     }
 }
 fn unique(states: &mut Vec<State>) {
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::default();
     states.retain(|s| seen.insert(s.key()));
 }
 
@@ -551,7 +600,7 @@ fn approximate_transitions_emit_each_state_once() {
     let states = atom
         .advance(&[Scalar('a'); 64], initial.clone(), &mut MatchBudget(512))
         .unwrap();
-    let keys: HashSet<_> = states.iter().map(State::key).collect();
+    let keys: FastHashSet<_> = states.iter().map(State::key).collect();
     assert_eq!(states.len(), keys.len());
     assert!(keys.contains(&(64, 63, false)));
     assert!(keys.contains(&(1, 1, true)));
@@ -572,7 +621,7 @@ impl Node {
         // compdump joins hundreds of function names into a single pattern.
         // Index exact literal branches once while retaining their match order.
         if branches.len() >= 8 {
-            let mut words = std::collections::HashMap::new();
+            let mut words = FastHashMap::default();
             let mut longest = 0;
             for (i, branch) in branches.iter().enumerate() {
                 let Self::Sequence(nodes) = branch else {
@@ -709,7 +758,7 @@ impl Node {
                     if matches!(item, Self::Star) {
                         // Every star reaches a suffix of the same endpoints. Visit
                         // each endpoint once and retain the first (greedy) captures.
-                        let mut limits = std::collections::HashMap::new();
+                        let mut limits = FastHashMap::default();
                         let mut next = vec![];
                         for s in states {
                             if s.pending || s.protect_dot && s.pos == 0 {
@@ -766,7 +815,7 @@ impl Node {
             }
             Self::Alternatives(branches) => {
                 let mut out = vec![];
-                let mut seen = HashSet::new();
+                let mut seen = FastHashSet::default();
                 for branch in branches {
                     out.extend(
                         branch
@@ -794,7 +843,7 @@ impl Node {
                     vec![s]
                 };
                 unique(&mut out);
-                let mut seen: HashSet<_> = out.iter().map(State::key).collect();
+                let mut seen: FastHashSet<_> = out.iter().map(State::key).collect();
                 let mut i = 0;
                 while i < out.len() {
                     for next in inner.advance(input, out[i].clone(), work)? {
@@ -810,7 +859,7 @@ impl Node {
             Self::Counted(inner, min, max) => {
                 let mut frontier = vec![s];
                 let mut out = vec![];
-                let mut accepted = HashSet::new();
+                let mut accepted = FastHashSet::default();
                 let mut count = 0;
                 loop {
                     if count >= *min {
@@ -845,7 +894,7 @@ impl Node {
                 out
             }
             Self::Exclude(base, except) => {
-                let mut ends = HashSet::new();
+                let mut ends = FastHashSet::default();
                 for n in except {
                     ends.extend(
                         n.advance(input, s.clone(), work)?
@@ -859,7 +908,7 @@ impl Node {
                     .collect()
             }
             Self::Not(inner) => {
-                let ends: HashSet<_> = inner
+                let ends: FastHashSet<_> = inner
                     .advance(input, s.clone(), work)?
                     .into_iter()
                     .map(|s| s.pos)
@@ -880,7 +929,7 @@ impl Node {
         states: impl IntoIterator<Item = State>,
         work: &mut MatchBudget,
     ) -> Result<Vec<State>> {
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::default();
         let mut next = vec![];
         for state in states {
             next.extend(
@@ -968,10 +1017,93 @@ pub(super) enum End {
     Shortest,
 }
 
+const CACHE_GEN_LIMIT: usize = 1024;
+
+type CacheBucket = ((bool, Flags), FastHashMap<Box<[u8]>, Pattern>);
+
+#[derive(Default)]
+struct CacheGen {
+    groups: Vec<CacheBucket>,
+    count: usize,
+}
+
+impl CacheGen {
+    fn get(&self, group: (bool, Flags), source: &[u8]) -> Option<&Pattern> {
+        self.groups
+            .iter()
+            .find(|(g, _)| *g == group)
+            .and_then(|(_, m)| m.get(source))
+    }
+    fn remove_entry(
+        &mut self,
+        group: (bool, Flags),
+        source: &[u8],
+    ) -> Option<(Box<[u8]>, Pattern)> {
+        let (_, map) = self.groups.iter_mut().find(|(g, _)| *g == group)?;
+        let entry = map.remove_entry(source)?;
+        self.count -= 1;
+        Some(entry)
+    }
+    fn insert(&mut self, group: (bool, Flags), key: Box<[u8]>, pattern: Pattern) {
+        let index = match self.groups.iter().position(|(g, _)| *g == group) {
+            Some(i) => i,
+            None => {
+                self.groups.push((group, FastHashMap::default()));
+                self.groups.len() - 1
+            }
+        };
+        if self.groups[index].1.insert(key, pattern).is_none() {
+            self.count += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
-    groups: std::collections::HashMap<(bool, Flags), std::collections::HashMap<Vec<u8>, Pattern>>,
-    count: usize,
+    current: CacheGen,
+    previous: CacheGen,
+}
+
+impl Cache {
+    fn get_or_promote(&mut self, group: (bool, Flags), source: &[u8]) -> Option<Pattern> {
+        if let Some(pat) = self.current.get(group, source) {
+            return Some(pat.clone());
+        }
+        let (key, pat) = self.previous.remove_entry(group, source)?;
+        if self.current.count >= CACHE_GEN_LIMIT {
+            self.rotate();
+        }
+        self.current.insert(group, key, pat.clone());
+        Some(pat)
+    }
+    fn insert(&mut self, group: (bool, Flags), source: &[u8], pattern: Pattern) {
+        if self.current.count >= CACHE_GEN_LIMIT {
+            self.rotate();
+        }
+        self.current.insert(group, source.into(), pattern);
+    }
+    fn rotate(&mut self) {
+        self.previous = std::mem::take(&mut self.current);
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.count + self.previous.count
+    }
+}
+
+/// Only these named classes read live shell parameters (`IFS`, `WORDCHARS`).
+fn has_dynamic_class(source: &[u8]) -> bool {
+    let mut rest = source;
+    while let Some(pos) = rest.windows(2).position(|s| s == b"[:") {
+        rest = &rest[pos + 2..];
+        if rest.starts_with(b"IFS:]")
+            || rest.starts_with(b"IFSSPACE:]")
+            || rest.starts_with(b"WORD:]")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// These bytes have their literal meaning in every shell pattern mode.
@@ -991,31 +1123,20 @@ impl Pattern {
         flags: Flags,
         shell: Option<&Runtime>,
     ) -> Result<Self> {
-        // Dynamic character classes embed the current IFS or WORDCHARS. Avoid
-        // caching bracket classes containing a named class when a shell is present.
+        // Dynamic character classes embed the current IFS or WORDCHARS. Other
+        // named classes are static and can reuse their compiled patterns.
         let Some(shell) = shell.filter(|sh| {
-            sh.disabled.patterns == 0
-                && source.len() <= 1024
-                && !source.windows(2).any(|s| s == b"[:")
+            sh.disabled.patterns == 0 && source.len() <= 1024 && !has_dynamic_class(source)
         }) else {
             return Self::parse(source, extended, flags, shell);
         };
         let mut cache = shell.pattern_cache.lock().unwrap();
         let group = (extended, flags);
-        if let Some(pat) = cache.groups.get(&group).and_then(|m| m.get(source)) {
-            return Ok(pat.clone());
+        if let Some(pat) = cache.get_or_promote(group, source) {
+            return Ok(pat);
         }
         let pat = Self::parse(source, extended, flags, Some(shell))?;
-        if cache.count >= 256 {
-            cache.groups.clear();
-            cache.count = 0;
-        }
-        cache
-            .groups
-            .entry(group)
-            .or_default()
-            .insert(source.into(), pat.clone());
-        cache.count += 1;
+        cache.insert(group, source, pat.clone());
         Ok(pat)
     }
     fn parse(source: &[u8], extended: bool, flags: Flags, shell: Option<&Runtime>) -> Result<Self> {
@@ -1101,10 +1222,10 @@ impl Shell<'_> {
         key_span!(Pattern);
         Pattern::compile_in(
             pat,
-            self.options.contains("extendedglob"),
+            self.options.contains_id(opt!("extendedglob")),
             Flags {
-                ksh: self.options.contains("kshglob"),
-                posix_identifiers: self.options.contains("posixidentifiers"),
+                ksh: self.options.contains_id(opt!("kshglob")),
+                posix_identifiers: self.options.contains_id(opt!("posixidentifiers")),
                 ..Default::default()
             },
             Some(self),
@@ -1148,7 +1269,7 @@ impl Shell<'_> {
             return Ok(None);
         };
         if pat.flags.whole_match {
-            let base = usize::from(!self.options.contains("ksharrays"));
+            let base = usize::from(!self.options.contains_id(opt!("ksharrays")));
             for (name, value) in [
                 ("MATCH", input.slice(start..state.pos).to_vec()),
                 ("MBEGIN", (start + base).to_string().into_bytes()),
@@ -1164,7 +1285,7 @@ impl Shell<'_> {
             let mut matches = vec![];
             let mut begins = vec![];
             let mut ends = vec![];
-            let base = usize::from(!self.options.contains("ksharrays"));
+            let base = usize::from(!self.options.contains_id(opt!("ksharrays")));
             for group in state.groups {
                 if let Some(range) = group {
                     begins.push((range.start + base).to_string().into_bytes());
@@ -1197,7 +1318,7 @@ fn cached_patterns_follow_lexical_options_and_live_character_classes() {
         &sh.compile_pattern(b"^abc").unwrap().root
     ));
     assert!(!a.matches(b"xyz"));
-    sh.options.insert("extendedglob");
+    sh.options.insert_id(opt!("extendedglob"));
     assert!(sh.compile_pattern(b"^abc").unwrap().matches(b"xyz"));
     sh.evaluate(b"IFS=:", "test", &fds).unwrap();
     assert!(sh.compile_pattern(b"[[:IFS:]]").unwrap().matches(b":"));
@@ -1211,8 +1332,8 @@ fn toggles_change_cached_extended_and_ksh_patterns() {
     let fds = Descriptors::new();
     let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     let sh = &mut session.shell;
-    sh.options.insert("extendedglob");
-    sh.options.insert("kshglob");
+    sh.options.insert_id(opt!("extendedglob"));
+    sh.options.insert_id(opt!("kshglob"));
     for (op, source, value) in [
         ("^", "^red", "blue"),
         ("~", "*~red", "blue"),
@@ -1236,4 +1357,115 @@ fn toggles_change_cached_extended_and_ksh_patterns() {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pattern_cache_caches_static_classes_separates_options_and_bypasses_dynamic_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+
+    // Static POSIX classes hit the cache and return the same compiled Arc.
+    for pat in [
+        b"[[:alpha:]]*".as_slice(),
+        b"[[:alnum:]_-]#",
+        b"[[:space:]]##",
+        b"[[:IDENT:]]",
+    ] {
+        let first = sh.compile_pattern(pat).unwrap();
+        let second = sh.compile_pattern(pat).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first.root, &second.root),
+            "expected cache hit for {}",
+            String::from_utf8_lossy(pat)
+        );
+    }
+
+    // Option changes produce distinct cache entries and behaviour.
+    let ident_unicode = sh.compile_pattern(b"[[:IDENT:]]").unwrap();
+    assert!(ident_unicode.matches("é".as_bytes()));
+    sh.options.insert_id(opt!("posixidentifiers"));
+    let ident_posix = sh.compile_pattern(b"[[:IDENT:]]").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(
+        &ident_unicode.root,
+        &ident_posix.root
+    ));
+    assert!(!ident_posix.matches("é".as_bytes()));
+    sh.options.remove_id(opt!("posixidentifiers"));
+    assert!(std::sync::Arc::ptr_eq(
+        &ident_unicode.root,
+        &sh.compile_pattern(b"[[:IDENT:]]").unwrap().root
+    ));
+
+    let ksh_off = sh.compile_pattern(b"@(foo|bar)").unwrap();
+    assert!(!ksh_off.matches(b"foo"));
+    sh.options.insert_id(opt!("kshglob"));
+    let ksh_on = sh.compile_pattern(b"@(foo|bar)").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&ksh_off.root, &ksh_on.root));
+    assert!(ksh_on.matches(b"foo"));
+
+    // Case-folding flags also separate cache entries.
+    let exact = Pattern::compile_in(b"abc*", false, Flags::search(true), Some(sh)).unwrap();
+    let folded = Pattern::compile_in(b"abc*", false, Flags::search(false), Some(sh)).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&exact.root, &folded.root));
+    assert!(!exact.matches(b"ABCx"));
+    assert!(folded.matches(b"ABCx"));
+
+    // Dynamic classes bypass the cache and follow live IFS / WORDCHARS.
+    sh.evaluate(b"WORDCHARS='-'", "test", &fds).unwrap();
+    let word1 = sh.compile_pattern(b"[[:WORD:]]").unwrap();
+    let word2 = sh.compile_pattern(b"[[:WORD:]]").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&word1.root, &word2.root));
+    assert!(word1.matches(b"-"));
+    sh.evaluate(b"WORDCHARS=''", "test", &fds).unwrap();
+    assert!(!sh.compile_pattern(b"[[:WORD:]]").unwrap().matches(b"-"));
+
+    sh.evaluate(b"IFS=$' \\t'", "test", &fds).unwrap();
+    assert!(
+        sh.compile_pattern(b"[[:IFSSPACE:]]")
+            .unwrap()
+            .matches(b"\t")
+    );
+    sh.evaluate(b"IFS=' '", "test", &fds).unwrap();
+    assert!(
+        !sh.compile_pattern(b"[[:IFSSPACE:]]")
+            .unwrap()
+            .matches(b"\t")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn pattern_cache_promotes_hot_entries_across_generations_and_stays_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let session = crate::Interactive::with_io(dir.path().into(), fds, false).unwrap();
+    let sh = &session.shell;
+
+    let hot = sh.compile_pattern(b"hot_[[:alpha:]]*").unwrap();
+    let cold = sh.compile_pattern(b"cold_[[:digit:]]*").unwrap();
+
+    // Fill the first generation and trigger a rotation to `previous`.
+    for i in 0..CACHE_GEN_LIMIT {
+        let pat = format!("gen1_{i}_*");
+        sh.compile_pattern(pat.as_bytes()).unwrap();
+    }
+    // Touching `hot` promotes it from `previous` into `current`.
+    let promoted = sh.compile_pattern(b"hot_[[:alpha:]]*").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&hot.root, &promoted.root));
+
+    // Fill `current` enough to rotate again, evicting the untouched `cold` entry.
+    for i in 0..CACHE_GEN_LIMIT {
+        let pat = format!("gen2_{i}_*");
+        sh.compile_pattern(pat.as_bytes()).unwrap();
+    }
+    assert!(sh.pattern_cache.lock().unwrap().len() <= CACHE_GEN_LIMIT * 2);
+
+    let hot_again = sh.compile_pattern(b"hot_[[:alpha:]]*").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&hot.root, &hot_again.root));
+
+    let cold_recompiled = sh.compile_pattern(b"cold_[[:digit:]]*").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&cold.root, &cold_recompiled.root));
 }

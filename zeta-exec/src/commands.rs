@@ -66,7 +66,7 @@ impl ScanContext {
     fn new(sh: &Shell<'_>) -> Self {
         Self {
             environment: sh.environment.clone(),
-            executables_only: sh.options.contains("hashexecutablesonly"),
+            executables_only: sh.options.contains_id(opt!("hashexecutablesonly")),
         }
     }
 }
@@ -408,14 +408,14 @@ impl Table {
     fn matches(&self, sh: &Shell<'_>) -> bool {
         self.path.as_deref() == sh.environment.get("PATH")
             && self.extensions.as_deref() == sh.environment.get("PATHEXT")
-            && self.executables_only == sh.options.contains("hashexecutablesonly")
+            && self.executables_only == sh.options.contains_id(opt!("hashexecutablesonly"))
     }
     fn new(sh: &Shell<'_>) -> Self {
         let mut seen = HashSet::new();
         let mut table = Self {
             path: sh.environment.get("PATH").map(Into::into),
             extensions: sh.environment.get("PATHEXT").map(Into::into),
-            executables_only: sh.options.contains("hashexecutablesonly"),
+            executables_only: sh.options.contains_id(opt!("hashexecutablesonly")),
             ..Default::default()
         };
         for path in sh.environment.search_path() {
@@ -490,7 +490,7 @@ impl Table {
             && self.directories[i].relative.is_none()
         {
             Arc::make_mut(&mut self.removed).remove(key);
-            if sh.options.contains("hashdirs") {
+            if sh.options.contains_id(opt!("hashdirs")) {
                 self.visible = self.visible.max(i + 1);
             }
             if self
@@ -637,7 +637,7 @@ impl Shell<'_> {
     /// key, so the first command lookup (syntax highlighting, autosuggest)
     /// does not enumerate every PATH directory synchronously.
     pub(super) fn prefetch_commands(&self) {
-        if !self.options.contains("hashlistall") {
+        if !self.options.contains_id(opt!("hashlistall")) {
             return;
         }
         let snapshot = {
@@ -710,12 +710,12 @@ impl Shell<'_> {
         }
     }
     pub(super) fn index_interactive_commands(&self) {
-        if self.options.contains("hashlistall") {
+        if self.options.contains_id(opt!("hashlistall")) {
             self.index_commands(Index::Refresh);
         }
     }
     pub(super) fn command_paths(&self) -> Entries {
-        self.index_commands(if self.options.contains("hashlistall") {
+        self.index_commands(if self.options.contains_id(opt!("hashlistall")) {
             Index::All
         } else {
             Index::Visible
@@ -727,7 +727,7 @@ impl Shell<'_> {
         if let Some(p) = t.named.get(key).or_else(|| t.found.get(key)) {
             return Some(p.clone());
         }
-        let hashlistall = self.options.contains("hashlistall");
+        let hashlistall = self.options.contains_id(opt!("hashlistall"));
         let path = if hashlistall && self.try_index_commands(Index::Until(key)) {
             t = self.command_table().as_ref()?.clone();
             let hit = t.indexed(key);
@@ -751,7 +751,7 @@ impl Shell<'_> {
             t.executable(self, word::native(key).ok()?)?
         };
         drop(t);
-        if self.options.contains("hashcmds") {
+        if self.options.contains_id(opt!("hashcmds")) {
             self.command_table().as_mut()?.record(self, key, &path);
         }
         Some(word::directory_bytes(&path))

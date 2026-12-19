@@ -1,7 +1,26 @@
 //! Registration for the filesystem operations implemented in crate::files.
 //! Plain and prefixed names are separate features of zsh/files.
 pub(super) const NAME: &str = "zsh/files";
-pub(super) const FEATURES: &str = "b:chgrp b:chmod b:chown b:ln b:mkdir b:mv b:rm b:rmdir b:sync b:zf_chgrp b:zf_chmod b:zf_chown b:zf_ln b:zf_mkdir b:zf_mv b:zf_rm b:zf_rmdir b:zf_sync";
+pub(super) const FEATURES: &[&str] = &[
+    "b:chgrp",
+    "b:chmod",
+    "b:chown",
+    "b:ln",
+    "b:mkdir",
+    "b:mv",
+    "b:rm",
+    "b:rmdir",
+    "b:sync",
+    "b:zf_chgrp",
+    "b:zf_chmod",
+    "b:zf_chown",
+    "b:zf_ln",
+    "b:zf_mkdir",
+    "b:zf_mv",
+    "b:zf_rm",
+    "b:zf_rmdir",
+    "b:zf_sync",
+];
 
 #[cfg(test)]
 mod tests {

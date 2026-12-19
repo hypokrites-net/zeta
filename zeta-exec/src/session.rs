@@ -57,13 +57,13 @@ impl Shell<'_> {
         file: &str,
         global: bool,
     ) -> io::Result<()> {
-        if self.options.contains("norcs")
+        if self.options.contains_id(opt!("norcs"))
             || matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit))
         {
             return Ok(());
         }
         if global {
-            if self.options.contains("globalrcs") {
+            if self.options.contains_id(opt!("globalrcs")) {
                 self.source_rc(fds, etc.join(file))?;
             }
         } else if let Some(dir) = self.get("ZDOTDIR").or_else(|| self.get("HOME")) {
@@ -97,7 +97,8 @@ impl Shell<'_> {
 
     pub(super) fn exit_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
         self.dispatch_trap("EXIT", fds);
-        if self.options.contains("interactive") && self.options.contains("login") {
+        if self.options.contains_id(opt!("interactive")) && self.options.contains_id(opt!("login"))
+        {
             let status = self.last;
             self.jump = None;
             self.rc_file(fds, etc, "zlogout", false)?;
@@ -209,17 +210,17 @@ impl Shell<'_> {
             size: size_limit,
             save,
             file,
-            extended: opt("extendedhistory"),
-            append: opt("appendhistory"),
-            incremental: opt("incappendhistory"),
-            share: opt("sharehistory"),
-            ignore_dups: opt("histignoredups"),
-            ignore_all_dups: opt("histignorealldups"),
-            ignore_space: opt("histignorespace"),
-            reduce_blanks: opt("histreduceblanks"),
-            no_store: opt("histnostore"),
-            expire_dups_first: opt("histexpiredupsfirst"),
-            find_no_dups: opt("histfindnodups"),
+            extended: self.options.contains_id(opt!("extendedhistory")),
+            append: self.options.contains_id(opt!("appendhistory")),
+            incremental: self.options.contains_id(opt!("incappendhistory")),
+            share: self.options.contains_id(opt!("sharehistory")),
+            ignore_dups: self.options.contains_id(opt!("histignoredups")),
+            ignore_all_dups: self.options.contains_id(opt!("histignorealldups")),
+            ignore_space: self.options.contains_id(opt!("histignorespace")),
+            reduce_blanks: self.options.contains_id(opt!("histreduceblanks")),
+            no_store: self.options.contains_id(opt!("histnostore")),
+            expire_dups_first: self.options.contains_id(opt!("histexpiredupsfirst")),
+            find_no_dups: self.options.contains_id(opt!("histfindnodups")),
         };
         if settings.ignore_all_dups && !self.history.settings.ignore_all_dups {
             self.history.deduplicate();
@@ -247,8 +248,8 @@ impl Interactive {
     }
     pub fn start_script_with_options(startup: SessionOptions) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
-        s.shell.options.remove("interactive");
-        s.shell.options.remove("hashdirs");
+        s.shell.options.remove_id(opt!("interactive"));
+        s.shell.options.remove_id(opt!("hashdirs"));
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
@@ -371,10 +372,10 @@ impl Interactive {
             #[cfg(windows)]
             let monitor = true;
             if monitor {
-                s.shell.options.insert("monitor");
-                s.shell.options.insert("notify");
+                s.shell.options.insert_id(opt!("monitor"));
+                s.shell.options.insert_id(opt!("notify"));
             }
-            s.shell.options.insert("zle");
+            s.shell.options.insert_id(opt!("zle"));
             s.shell.modules.resolve('b', "zle");
         }
         s.shell.initialize_signals()?;
@@ -399,10 +400,10 @@ impl Interactive {
             state: ShellState::Owned(Box::new(new_runtime("zsh", cwd, &[]))),
             widget_refresh: None,
         };
-        shell.options.insert("interactive");
-        shell.options.insert("hashdirs");
+        shell.options.insert_id(opt!("interactive"));
+        shell.options.insert_id(opt!("hashdirs"));
         if ignore_space {
-            shell.options.insert("histignorespace");
+            shell.options.insert_id(opt!("histignorespace"));
         }
         shell
             .history_settings()
@@ -420,10 +421,10 @@ impl Interactive {
         matches!(self.shell.jump, Some(Jump::Exit | Jump::ExpansionExit))
     }
     pub fn disable_editor(&mut self) {
-        self.shell.options.remove("zle");
+        self.shell.options.remove_id(opt!("zle"));
     }
     pub fn editor_enabled(&self) -> bool {
-        self.shell.options.contains("zle")
+        self.shell.options.contains_id(opt!("zle"))
     }
     pub fn cooked_prompt(&mut self, continuation: bool) -> io::Result<()> {
         self.shell.notify_jobs(&self.fds);
@@ -434,8 +435,8 @@ impl Interactive {
     }
     #[cfg(unix)]
     pub fn wait_for_cooked_input(&mut self) -> io::Result<()> {
-        while self.shell.options.contains("monitor")
-            && self.shell.options.contains("notify")
+        while self.shell.options.contains_id(opt!("monitor"))
+            && self.shell.options.contains_id(opt!("notify"))
             && self.shell.jobs.awaiting_notifications()
         {
             match platform::read_event(
@@ -498,10 +499,10 @@ impl Interactive {
             line,
             action,
             changed,
-        } = if sh.options.contains("banghist") {
-            let verify = sh.options.contains("histverify");
+        } = if sh.options.contains_id(opt!("banghist")) {
+            let verify = sh.options.contains_id(opt!("histverify"));
             let cwd = sh.cwd.clone();
-            let comments = sh.options.contains("interactivecomments");
+            let comments = sh.options.contains_id(opt!("interactivecomments"));
             match sh.history.expand_input(line, verify, &cwd, comments) {
                 Ok(v) => v,
                 Err(e) => {
@@ -529,7 +530,7 @@ impl Interactive {
         let source = zeta_parse::decode_source(&input);
         let options = zeta_parse::Options {
             interactive: true,
-            interactive_comments: sh.options.contains("interactivecomments"),
+            interactive_comments: sh.options.contains_id(opt!("interactivecomments")),
             ..sh.parser_options()
         };
         let parsed = zeta_parse::parse_with(&source, options);
@@ -654,13 +655,13 @@ impl SessionOptions {
                 .map_err(|e| io::Error::other(e.message))?;
         }
         if self.login {
-            shell.options.insert("login");
+            shell.options.insert_id(opt!("login"));
         }
         if !self.rcs {
-            shell.options.insert("norcs");
+            shell.options.insert_id(opt!("norcs"));
         }
         if !self.global_rcs {
-            shell.options.remove("globalrcs");
+            shell.options.remove_id(opt!("globalrcs"));
         }
         Ok(())
     }
@@ -699,8 +700,8 @@ impl SessionOptions {
         };
         self.apply(&mut shell, &fds)?;
         if interactive {
-            shell.options.insert("interactive");
-            shell.options.insert("hashdirs");
+            shell.options.insert_id(opt!("interactive"));
+            shell.options.insert_id(opt!("hashdirs"));
         }
         shell.worker = Some(env::current_exe()?);
         shell.host = Some(Default::default());

@@ -35,7 +35,7 @@ fn login_startup_order() {
     let check = |login, interactive: bool, rcs, global, expected: &str| {
         let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
         if !interactive {
-            s.shell.options.remove("interactive");
+            s.shell.options.remove_id(opt!("interactive"));
         }
         StartupOptions::default()
             .session(login, rcs, global)
@@ -2605,7 +2605,7 @@ fn debug_positions_nested_term() {
     let dir = tempdir().unwrap();
     let mut state = new_runtime("zsh", dir.path().into(), &[]);
     // Interactive shells ignore an unhandled self-TERM even if dispatch regresses.
-    state.options.insert("interactive");
+    state.options.insert_id(opt!("interactive"));
     let (status, out, err) = eval_in(
         "trap 'print term $LINENO $ZSH_DEBUG_CMD; kill -TERM $$' TERM\ntrap 'kill -TERM $$; print debug $LINENO $ZSH_DEBUG_CMD' DEBUG\ntrue",
         state,
@@ -2743,7 +2743,7 @@ fn directory_stack_interactive_output() {
     let fds = Descriptors::from([(1, Some(Arc::new(tempfile().unwrap())))]);
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     let shell = &mut session.shell;
-    shell.options.insert("interactive");
+    shell.options.insert_id(opt!("interactive"));
     let code = br#"HOME=$PWD; pushd sub; popd -q
         setopt PUSHD_SILENT; pushd sub; unsetopt PUSHD_SILENT; popd
         dirs "$HOME/sub"; dirs -lp; cd +1; cd -q .."#;
@@ -3323,7 +3323,7 @@ fn invalid_option_entries_warn_and_leave_valid_updates_in_effect() {
 fn option_updates_apply_aliases_and_warn_on_interactive_unset() {
     let dir = tempdir().unwrap();
     let mut shell = new_runtime("zsh", dir.path().into(), &[]);
-    shell.options.insert("interactive");
+    shell.options.insert_id(opt!("interactive"));
     let (status, out, err) = eval_in(
         "options+=(GLOB_SUBST on); [[ -o globsubst ]] || exit 8
          options+=([GLOB_SUBST]=off); [[ ! -o globsubst ]] || exit 9
@@ -4620,9 +4620,9 @@ fn chase_links_defaults_and_overrides_are_per_invocation() {
     let mut shell = new_runtime("zsh", dir.path().to_owned(), &[]);
     for enabled in [false, true, false] {
         if enabled {
-            shell.options.insert("chaselinks");
+            shell.options.insert_id(opt!("chaselinks"));
         } else {
-            shell.options.remove("chaselinks");
+            shell.options.remove_id(opt!("chaselinks"));
         }
         for allow_quiet in [true, false] {
             assert_eq!(shell.directory_flags(&[], allow_quiet).0, enabled);
@@ -5812,7 +5812,7 @@ fn indirect_expansion_drops_an_unset_name_so_a_path_stays_literal() {
 fn interactive_eval_contains_a_bad_glob_qualifier() {
     let dir = tempdir().unwrap();
     let mut shell = new_runtime("zsh", dir.path().into(), &[]);
-    shell.options.insert("interactive");
+    shell.options.insert_id(opt!("interactive"));
     let (status, out, err) = eval_in(
         r#"f() {
             eval 'local _a_1;_a_1=(( a b:descb "c\:c:descc" ))'
@@ -5828,7 +5828,7 @@ fn interactive_eval_contains_a_bad_glob_qualifier() {
     assert!(err.contains("unknown file attribute"), "{err}");
 
     let mut shell = new_runtime("zsh", dir.path().into(), &[]);
-    shell.options.insert("interactive");
+    shell.options.insert_id(opt!("interactive"));
     let (status, out, err) = eval_in("_a=(( a ))\nprint -r -- continued\n", shell);
     assert!(out.is_empty(), "{status:?} {out} {err}");
     assert!(err.contains("unknown file attribute"), "{err}");
@@ -8762,4 +8762,232 @@ sysseek -u6 0; sysread -i6; print $? $REPLY
         0,
         "1\n0\n2\n5 0\n0\n2 -1\n3 3 old\n0 abc\n",
     );
+}
+
+#[test]
+fn option_ids_resolve_at_compile_time_and_match_string_lookups() {
+    const FIRST: builtins::OptionId = opt!("aliases");
+    const EXTENDED: builtins::OptionId = opt!("extendedglob");
+    const INTERACTIVE: builtins::OptionId = opt!("interactive");
+    const LAST: builtins::OptionId = opt!("zle");
+
+    assert_eq!(builtins::OPTION_NAMES[FIRST.index()], "aliases");
+    assert_eq!(builtins::OPTION_NAMES[EXTENDED.index()], "extendedglob");
+    assert_eq!(builtins::OPTION_NAMES[INTERACTIVE.index()], "interactive");
+    assert_eq!(LAST.index(), builtins::OPTION_NAMES.len() - 1);
+    assert_eq!(builtins::OPTION_NAMES[LAST.index()], "zle");
+
+    let mut opts = builtins::ShellOptions::default();
+    for (i, &name) in builtins::OPTION_NAMES.iter().enumerate() {
+        let id = builtins::OptionId::from_name(name);
+        assert_eq!(id.index(), i, "{name}");
+        assert_eq!(id, builtins::OptionId::from_index(i), "{name}");
+        assert!(!opts.contains_id(id), "{name}");
+        assert!(!opts.contains(name), "{name}");
+
+        assert!(opts.insert_id(id), "{name}");
+        assert!(!opts.insert_id(id), "{name}");
+        assert!(opts.contains_id(id), "{name}");
+        assert!(opts.contains(name), "{name}");
+
+        assert!(opts.remove_id(id), "{name}");
+        assert!(!opts.remove_id(id), "{name}");
+        assert!(!opts.contains_id(id), "{name}");
+        assert!(!opts.contains(name), "{name}");
+
+        assert!(opts.insert(name), "{name}");
+        assert!(opts.contains_id(id), "{name}");
+        assert!(opts.remove(name), "{name}");
+        assert!(!opts.contains_id(id), "{name}");
+    }
+
+    assert!(!opts.contains("notanoption"));
+    assert!(!opts.insert("notanoption"));
+    assert!(!opts.remove("notanoption"));
+    expect(
+        "setopt EXTENDED_GLOB; [[ -o extended_glob && ! -o NO_EXTENDED_GLOB ]] && print $options[extendedglob]; unsetopt extendedglob; [[ -o noextendedglob ]] && print $options[extendedglob]",
+        0,
+        "on\noff\n",
+    );
+}
+
+#[test]
+#[should_panic(expected = "unknown shell option")]
+fn unknown_option_id_panics_for_compile_time_rejection() {
+    let _ = builtins::OptionId::from_name(std::hint::black_box("not_a_real_option"));
+}
+
+#[test]
+fn release_profile_enables_fat_lto_and_keeps_unwinding() {
+    let manifest = include_str!("../../Cargo.toml");
+    let (_, tail) = manifest
+        .split_once("[profile.release]")
+        .expect("workspace Cargo.toml must define [profile.release]");
+    let section = tail
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .collect::<Vec<_>>();
+    assert!(section.iter().any(|line| line.trim() == r#"lto = "fat""#));
+    assert!(
+        section
+            .iter()
+            .any(|line| line.trim() == "codegen-units = 1")
+    );
+    assert!(
+        !section
+            .iter()
+            .any(|line| line.trim() == r#"panic = "abort""#)
+    );
+}
+
+#[test]
+fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
+    expect(
+        "zmodload zsh/zutil zsh/datetime; zmodload; zmodload -L",
+        0,
+        concat!(
+            "zsh/datetime\n",
+            "zsh/main\n",
+            "zsh/zutil\n",
+            "zmodload zsh/datetime\n",
+            "zmodload zsh/main\n",
+            "zmodload zsh/zutil\n",
+        ),
+    );
+    expect(
+        r#"zmodload -F zsh/datetime +p:EPOCHSECONDS +b:strftime
+        zmodload -lF zsh/datetime
+        zmodload -LF zsh/datetime
+        zmodload -lF -P feats zsh/datetime
+        print -l -- $feats
+        zmodload zsh/terminfo
+        zmodload -lF zsh/terminfo
+        zmodload -LF zsh/terminfo"#,
+        0,
+        concat!(
+            "+b:strftime\n",
+            "+p:EPOCHSECONDS\n",
+            "-p:EPOCHREALTIME\n",
+            "-p:epochtime\n",
+            "zmodload -F zsh/datetime b:strftime p:EPOCHSECONDS\n",
+            "+b:strftime\n",
+            "+p:EPOCHSECONDS\n",
+            "-p:EPOCHREALTIME\n",
+            "-p:epochtime\n",
+            "+p:terminfo\n",
+            "+b:echoti\n",
+            "zmodload -F zsh/terminfo p:terminfo b:echoti\n",
+        ),
+    );
+    expect(
+        r#"zmodload -ac
+        zmodload -acL
+        zmodload -af
+        zmodload -af zsh/mathfunc sin
+        zmodload -af
+        zmodload -afL
+        print $(( int(sin(0)) ))
+        zmodload -af"#,
+        0,
+        concat!(
+            "after (zsh/complete)\n",
+            "between (zsh/complete)\n",
+            "len (zsh/example)\n",
+            "prefix (zsh/complete)\n",
+            "suffix (zsh/complete)\n",
+            "zmodload -ac zsh/complete after\n",
+            "zmodload -ac zsh/complete between\n",
+            "zmodload -ac zsh/example len\n",
+            "zmodload -ac zsh/complete prefix\n",
+            "zmodload -ac zsh/complete suffix\n",
+            "sin (zsh/mathfunc)\n",
+            "zmodload -af zsh/mathfunc sin\n",
+            "0\n",
+        ),
+    );
+    expect(
+        r#"zmodload -F zsh/parameter -p:options
+        print ${+options}
+        zmodload -F zsh/parameter +p:options
+        print ${+options}
+        zmodload zsh/datetime
+        EPOCHSECONDS=kept
+        zmodload -u zsh/datetime
+        print $EPOCHSECONDS
+        unset EPOCHSECONDS
+        print ${+EPOCHSECONDS}
+        zmodload -ui zsh/datetime
+        print ${+EPOCHSECONDS}"#,
+        0,
+        "0\n1\nkept\n0\n1\n",
+    );
+    expect(
+        r#"zmodload -ab zsh/stat zstat
+        whence -w zstat
+        print ${builtins[zstat]} ${builtins[print]} ${modules[zsh/main]}
+        zmodload -au zstat
+        whence -w zstat
+        zmodload -aui zstat
+        print $?"#,
+        0,
+        "zstat: builtin\nundefined defined loaded\nzstat: none\n0\n",
+    );
+    expect("builtin echo ok", 0, "ok\n");
+    for (script, want_code, want_err) in [
+        ("builtin missing_cmd", 1, "no such builtin: missing_cmd"),
+        (
+            "zmodload -F zsh/datetime -b:strftime; builtin strftime",
+            1,
+            "no such builtin: strftime",
+        ),
+        ("enable bad", 1, "no such hash table element: bad"),
+        (
+            "zmodload -ab custom/mod fake_cmd",
+            1,
+            "failed to load module: custom/mod",
+        ),
+        (
+            "zmodload no/such/mod",
+            1,
+            "failed to load module: no/such/mod",
+        ),
+        ("zmodload -u no/such/mod", 1, "no such module: no/such/mod"),
+        ("zmodload -u zsh/main", 1, "module in use: zsh/main"),
+        (
+            "zmodload -au missing_autoload",
+            1,
+            "missing_autoload: no such builtin",
+        ),
+        ("zmodload -Z", 1, "bad option: Z"),
+        ("zmodload -F", 1, "module name required"),
+    ] {
+        let (status, out, err) = eval(script);
+        assert_eq!((status.last, out.as_str()), (want_code, ""), "{script}");
+        assert!(err.contains(want_err), "{script}: {err}");
+    }
+    expect("zmodload -s no/such/mod", 1, "");
+    expect("zmodload -sF zsh/datetime b:unknown", 2, "");
+}
+
+#[test]
+fn restoring_one_binding_uses_scalar_storage_and_special_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    sh.evaluate(b"export PATH=original; set -- one two", "test", &fds)
+        .unwrap();
+    let path = sh.snapshot("path");
+    let argv = sh.snapshot("argv");
+    sh.evaluate(b"PATH=other; set -- three", "test", &fds)
+        .unwrap();
+    sh.restore_one("path", path);
+    sh.restore_one("argv", argv);
+    assert_eq!(
+        sh.environment.get("PATH"),
+        Some(std::ffi::OsStr::new("original"))
+    );
+    assert_eq!(sh.get("path").unwrap().fields(), [b"original".to_vec()]);
+    assert_eq!(sh.positional.as_slice(), [b"one".to_vec(), b"two".to_vec()]);
 }
