@@ -1411,6 +1411,7 @@ impl Interactive {
                 }
                 self.shell
                     .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
+                cursor.lock().unwrap().reset(term)?;
                 display.finish(term)
             })();
             let keys = if modkeys {
@@ -1869,6 +1870,7 @@ impl Shell<'_> {
             } else {
                 self.editor_hook("zle-line-finish", fds, term, &mut paint);
             }
+            cursor.lock().unwrap().reset(term)?;
             display.finish(term)
         })();
         let restore = cursor.into_inner().unwrap().finish(self, term);

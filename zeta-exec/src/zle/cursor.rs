@@ -143,8 +143,14 @@ impl Cursor {
         self.apply(term, form)
     }
 
+    // Reset on the editing line, before the display advances to command output.
+    pub(super) fn reset(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
+        self.apply(term, Form::default())
+    }
+
     pub(super) fn finish(mut self, shell: &mut Shell, term: &mut dyn Terminal) -> io::Result<()> {
-        let reset = self.apply(term, Form::default());
+        // A read or paint error can bypass the normal end-of-line reset.
+        let reset = self.reset(term);
         shell.restore(HashMap::from([("CURSOR_FORM".into(), self.outer_context)]));
         reset.and(term.restore())?;
         // User-supplied terminal restoration must follow ZLE's own reset.
