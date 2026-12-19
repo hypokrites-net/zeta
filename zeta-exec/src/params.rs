@@ -1641,7 +1641,9 @@ impl Shell<'_> {
             return Ok(());
         }
         let mut param = self.for_update(name)?;
-        if matches!(name, "HISTSIZE" | "SAVEHIST") {
+        if matches!(name, "HISTSIZE" | "SAVEHIST")
+            || name == "ZLE_RPROMPT_INDENT" && !param.hide_special
+        {
             param.number = Numeric::Integer(10);
             if append && param.numeric_value.is_none() {
                 let previous = self.get(name).map(Data::scalar).unwrap_or_default();

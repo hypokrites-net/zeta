@@ -961,6 +961,8 @@ impl Shell<'_> {
         }
     }
 }
+pub(super) const DEFAULT_IFS: &[u8] = b" \t\n\0";
+
 pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
     quote_word(s, false)
 }
@@ -1154,15 +1156,35 @@ impl Shell<'_> {
     ) -> Result<Vec<u8>> {
         let mut fields = self.fields(word, fds, mode)?.into_iter();
         let mut value = fields.next().map(|f| f.bytes).unwrap_or_default();
-        for field in fields {
-            value.push(b' ');
-            value.extend(field.bytes);
+        if !fields.as_slice().is_empty() {
+            let sep = if mode == Mode::Scalar {
+                self.join_separator()
+            } else {
+                vec![b' ']
+            };
+            for field in fields {
+                value.extend_from_slice(&sep);
+                value.extend(field.bytes);
+            }
         }
         Ok(value)
     }
+    fn join_separator(&mut self) -> Vec<u8> {
+        let mut sep = self.ifs();
+        let width = if self.options.contains_id(opt!("multibyte")) {
+            sep.utf8_chunks()
+                .next()
+                .and_then(|chunk| chunk.valid().chars().next())
+                .map_or(1, char::len_utf8)
+        } else {
+            1
+        };
+        sep.truncate(width);
+        sep
+    }
     pub fn ifs(&mut self) -> Vec<u8> {
         self.get("IFS")
-            .map_or_else(|| b" \t\n\0".to_vec(), Data::scalar)
+            .map_or_else(|| DEFAULT_IFS.to_vec(), Data::scalar)
     }
     pub fn split_fields(&mut self, s: &[u8]) -> Vec<Vec<u8>> {
         field_ranges(s, &self.ifs(), &[])
@@ -1503,6 +1525,16 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            // The lexer retains the source spelling. A continuation between
+            // an unquoted dollar and '(' belongs to the substitution opener.
+            let mut tail = tail;
+            if c == '$' && quote.is_none() {
+                let joined = tail.trim_start_matches("\\\n");
+                if joined.starts_with('(') {
+                    i += tail.len() - joined.len();
+                    tail = joined;
+                }
+            }
             let quoted = (quote.is_some() || single) && mode != Mode::EvalArgument;
             let mut cross = false;
             let mut glob_subst = matches!(c, '$' | '`')
@@ -1525,15 +1557,14 @@ impl Shell<'_> {
                     }
                     self.capture(&word::bytes(&code, self.encoding), fds)?
                 } else {
-                    let arithmetic = tail.starts_with("((")
-                        && balanced(tail, '(', ')').ok().is_some_and(|n| {
-                            tail[..n].ends_with("))")
-                                && balanced(&tail[1..], '(', ')').ok() == Some(n - 2)
-                        });
-                    if arithmetic {
-                        let n = balanced(tail, '(', ')')?;
+                    let inner = tail[1..].trim_start_matches("\\\n");
+                    if inner.starts_with('(')
+                        && let Ok(end) = balanced(inner, '(', ')')
+                        && inner[end..].starts_with(')')
+                    {
+                        let n = tail.len() - inner.len() + end + 1;
                         i += n;
-                        let text = self.math_text(&tail[2..n - 2], fds)?;
+                        let text = self.math_text(&inner[1..end - 1], fds)?;
                         field.bytes.extend(text.bytes());
                         continue;
                     }
@@ -3250,7 +3281,7 @@ impl Shell<'_> {
                 *field = field
                     .iter()
                     .flat_map(|&b| {
-                        pattern::META
+                        pattern::QUOTE_META
                             .contains(&b)
                             .then_some(b'\\')
                             .into_iter()
@@ -3366,7 +3397,11 @@ impl Shell<'_> {
             let mut words = vec![];
             for value in fields {
                 let source = zeta_parse::decode_source(&value);
-                for word in zeta_parse::parameter_words(&source, &lex_flags) {
+                for word in zeta_parse::parameter_words_with_options(
+                    &source,
+                    &lex_flags,
+                    self.parser_options(),
+                ) {
                     words.push(word::bytes(word, source.encoding()));
                 }
             }
@@ -3429,10 +3464,7 @@ impl Shell<'_> {
             }
         }
         if quoted && !separate {
-            let sep = self.get("IFS").map_or_else(
-                || b" ".to_vec(),
-                |d| d.scalar().into_iter().take(1).collect(),
-            );
+            let sep = self.join_separator();
             return Ok(Data::Scalar(fields.join(sep.as_slice())));
         }
         Ok(if array {

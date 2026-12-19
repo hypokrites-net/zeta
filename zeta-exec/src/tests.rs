@@ -3468,6 +3468,217 @@ fn upstream_d04_globsubst() {
     ]);
 }
 
+// Captured with zsh 5.9 -f in an empty directory.
+#[test]
+fn d04_globsubst_literal_backslashes() {
+    expect(
+        r#"setopt globsubst nonomatch
+        p='\foo*'
+        [[ '\foo' = $p ]]; print $?
+        [[ foo = $p ]]; print $?
+        [[ '\foo' = "$p" ]]; print $?
+        [[ '\foo' = $~p ]]; print $?
+        p='\\foo*'
+        [[ '\foo' = $p ]]; print $?
+        p='\\\foo*'
+        [[ '\\foo' = $p ]]; print $?
+        p='\*'
+        [[ '*' = $p ]]; print $?
+        p='a\:b'
+        [[ 'a\:b' = $p ]]; print $?
+        p='a\+b'
+        [[ 'a\+b' = $p ]]; print $?
+        p='a\@b'
+        [[ 'a\@b' = $p ]]; print $?"#,
+        0,
+        "0\n1\n1\n0\n0\n0\n0\n0\n0\n0\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn d04_globsubst_backslash_filenames() {
+    expect(
+        r#"setopt globsubst nonomatch
+        : >'\foo\'
+        : >'foo'
+        : >'\\'
+        p='\foo*'
+        print -r -- "$p"
+        print -r -- $p
+        p='\\*\\'
+        print -r -- "$p"
+        print -r -- $p"#,
+        0,
+        "\\foo*\n\\foo\\\n\\\\*\\\\\n\\\\ \\foo\\\n",
+    );
+}
+
+#[test]
+fn d04_external_shell_level() {
+    // Inspect the child environment without launching the command. Values
+    // from SHLVL=1 zsh -fc with printenv SHLVL at the indicated positions.
+    let dir = tempdir().unwrap();
+    for (source, explicit, expected) in [
+        ("env", false, "1"),
+        ("(env)", false, "1"),
+        ("( (env))", false, "1"),
+        ("(env); exit", false, "2"),
+        ("(exec env); exit", true, "2"),
+        ("( (env); exit)", false, "2"),
+        ("exec env; :", true, "1"),
+        ("env | cat", false, "2"),
+    ] {
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("zsh", dir.path().into(), &[]);
+        state.environment.set("SHLVL", "2".as_ref());
+        state.eval_context = vec!["cmdarg".into()];
+        let mut command = &script.list[0].first.commands[0];
+        while let Form::Subshell(body) = &command.form {
+            command = &body[0].first.commands[0];
+            state.subshell_level += 1;
+        }
+        let shell = Shell {
+            script: &script,
+            source,
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding: source.source().1,
+            name: "zsh",
+            state: ShellState::Borrowed(&mut state),
+            widget_refresh: None,
+        };
+        let env = shell.external_environment(Some(command), explicit);
+        assert_eq!(env.get("SHLVL").unwrap(), expected, "{source}");
+        assert_eq!(shell.environment.get("SHLVL").unwrap(), "2");
+    }
+}
+
+#[test]
+fn d04_recreated_shlvl() {
+    expect(
+        r#"SHLVL=7
+        unset SHLVL
+        print ${+SHLVL}
+        (( SHLVL++ ))
+        typeset -p SHLVL
+        unset SHLVL
+        SHLVL=5+2
+        typeset -p SHLVL"#,
+        0,
+        "0\nexport -i SHLVL=1\nexport -i SHLVL=7\n",
+    );
+}
+
+#[test]
+fn d04_csh_quoted_words() {
+    expect(
+        r#"b=$'# \' single\n# \" double\n# ` backtick\nword'
+        setopt cshjunkiequotes
+        printf ': %s\n' "${(@Z+n+)b}"
+        v=$'one "bad\ntwo\nthree'
+        printf ': %s\n' "${(@z)v}""#,
+        0,
+        ": #\n: ' single\n: #\n: \" double\n: #\n: ` backtick\n: word\n: one\n: \"bad\n: ;\n: two\n: ;\n: three\n",
+    );
+}
+
+#[test]
+fn d04_rprompt_indent() {
+    expect(
+        r#"print ${ZLE_RPROMPT_INDENT-unset}
+        ZLE_RPROMPT_INDENT=
+        print ${ZLE_RPROMPT_INDENT-unset}
+        ZLE_RPROMPT_INDENT=1+2
+        print $ZLE_RPROMPT_INDENT
+        ZLE_RPROMPT_INDENT=-1
+        print $ZLE_RPROMPT_INDENT
+        unset ZLE_RPROMPT_INDENT
+        print ${ZLE_RPROMPT_INDENT-unset}"#,
+        0,
+        "unset\n0\n3\n-1\nunset\n",
+    );
+}
+
+#[test]
+fn d04_continued_substitution_openers() {
+    for source in ["$(", "$\\\n("] {
+        let err = zeta_parse::parse(source).unwrap_err();
+        assert_eq!(err.offset, source.len());
+        assert_eq!(err.message, "parse error near `$('");
+    }
+    expect(
+        r#"print $\
+(printf '%d\n' $(( 4 + 2 )) )
+print $\
+(( 14 / 2 ))
+print $(\
+( 15 / 3 ))
+print "$\
+(printf word)"
+print '$\
+(literal)'"#,
+        0,
+        "6\n7\n5\n$(printf word)\n$\n(literal)\n",
+    );
+}
+
+#[test]
+fn d04_mixed_associative_syntax() {
+    for code in [
+        "typeset -A h; h=(a b [c]=d e f)",
+        "typeset -A h; h=([a]=b c d)",
+        "typeset -A h; h+=(a b [c]=d)",
+    ] {
+        let (status, out, err) = eval(code);
+        assert_eq!((status.last, out.as_str()), (1, ""));
+        assert!(
+            err.ends_with("bad [key]=value syntax for associative array\n"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn d04_pattern_quote_round_trip() {
+    expect(
+        r#"v='*?[]\()|^~#!-:@+<>'
+        print -r -- ${(b)v}
+        [[ $v = ${~${(b)v}} ]]; print $?"#,
+        0,
+        "\\*\\?\\[\\]\\\\\\(\\)\\|\\^\\~\\#!-:@+\\<\\>\n0\n",
+    );
+}
+
+#[test]
+fn d04_multibyte_join_separator() {
+    expect(
+        r#"set -- a b
+        IFS=$'\xc3\xa9'
+        x="$@"; print -r -- "$x" "$*""#,
+        0,
+        "aéb aéb\n",
+    );
+}
+
+#[test]
+fn d04_scalar_ifs_join() {
+    expect(
+        r#"print -r -- ${(q+)IFS}
+        set -- one 'two three' four
+        for IFS in : ''; do
+          a=$@; b="$@"
+          print -r -- "[$a][$b]"
+        done
+        unset IFS
+        print ${+IFS}
+        a="$@"; print -r -- "[$a]""#,
+        0,
+        "$' \\t\\n\\C-@'\n[one:two three:four][one:two three:four]\n[onetwo threefour][onetwo threefour]\n0\n[one two three four]\n",
+    );
+}
+
 #[test]
 fn upstream_d04_backslash_round_trip() {
     // D04's (b) round-trip invariant applies inside a word as well as at
@@ -3482,7 +3693,7 @@ fn upstream_d04_backslash_round_trip() {
     );
     assert_eq!((status.last, err.as_str()), (0, ""));
     let (quoted, unquoted) = out.trim_end().split_once('\n').unwrap();
-    assert_eq!(quoted, unquoted);
+    assert_eq!((quoted, unquoted), (r"\\*\\", r"\\*\\"));
     // Both bytes of a pair must stay active, including before plain text.
     // Otherwise the Windows filename pass rewrites the second one as '/'.
     let pattern = unquoted.as_bytes();

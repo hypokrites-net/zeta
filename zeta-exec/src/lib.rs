@@ -692,6 +692,25 @@ pub(crate) fn run(
     }
 }
 
+// A final external command in -c can replace the shell, including through
+// final groups and subshells. A pipeline or pending command needs a parent.
+fn ends_command_string(mut list: &List<'_>, cmd: &Command<'_>) -> bool {
+    while let Some(item) = list.last() {
+        let pipe = item.rest.last().map_or(&item.first, |(_, p)| p);
+        let [last] = pipe.commands.as_slice() else {
+            break;
+        };
+        if item.end != Terminator::Sync || pipe.prefix.is_some() {
+            break;
+        }
+        match &last.form {
+            Form::Subshell(body) | Form::Group(body) => list = body,
+            _ => return std::ptr::eq(cmd, last),
+        }
+    }
+    false
+}
+
 pub(crate) fn new_runtime(name: &str, cwd: PathBuf, args: &[std::ffi::OsString]) -> Runtime {
     let environment = platform::Environment::inherited();
     #[cfg(test)]
@@ -732,6 +751,15 @@ fn runtime_from_environment(
     }
     environment.set("PWD", cwd.as_os_str());
     let mut variables = params::Variables::default();
+    // IFS starts at the shell default even when supplied in the environment.
+    environment.remove("IFS");
+    variables.insert(
+        "IFS".into(),
+        Parameter {
+            data: Data::Scalar(expansion::DEFAULT_IFS.to_vec()),
+            ..Default::default()
+        },
+    );
     let os = match env::consts::OS {
         "macos" => "darwin",
         "linux" if cfg!(target_env = "gnu") => "linux-gnu",
@@ -1754,7 +1782,8 @@ impl<'a> Shell<'a> {
                     if source_trace {
                         self.source_trace_fd = parent_trace;
                     }
-                    let result = self.execute_simple(prepared, &io.fds, &mut external);
+                    let context = (!temporary.contains_key("SHLVL")).then_some(cmd);
+                    let result = self.execute_simple(prepared, &io.fds, &mut external, context);
                     self.source_trace_fd = previous;
                     if replacing
                         && (result.is_ok() || !self.options.contains_id(opt!("interactive")))
@@ -2476,6 +2505,7 @@ impl<'a> Shell<'a> {
         precommand: Option<&str>,
         exec: Option<&builtins::ExecOptions>,
         external: &mut bool,
+        context: Option<&Command<'_>>,
     ) -> Result<Stage> {
         let mut words = words;
         let mut default_path = false;
@@ -2521,7 +2551,9 @@ impl<'a> Shell<'a> {
             && self.options.contains_id(opt!("posixbuiltins"))
         {
             *external = true;
-            return self.external(name, args, fds, options).map(Stage::Running);
+            return self
+                .external(name, args, fds, options, context)
+                .map(Stage::Running);
         }
         if matches!(precommand, None | Some("-" | "exec")) && self.functions.contains_key(name) {
             let result = self.call_function(name, args, fds)?;
@@ -2529,7 +2561,7 @@ impl<'a> Shell<'a> {
         }
         let disabled = self.disabled.builtins.contains(name);
         if !disabled && precommand.is_none() && name == b"command" && !args.is_empty() {
-            return self.simple(args, fds, Some("command"), None, external);
+            return self.simple(args, fds, Some("command"), None, external, context);
         }
         if precommand.is_none() && name.starts_with(b"%") {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);
@@ -2574,6 +2606,7 @@ impl<'a> Shell<'a> {
                         default_path,
                         ..Default::default()
                     }),
+                    context,
                 );
                 if matches!(&result, Err(e) if e.code == 127)
                     && !name.contains(&b'/')
@@ -2747,18 +2780,46 @@ impl<'a> Shell<'a> {
         })
     }
 
+    // Model the disappearing shell only in the child's environment, even
+    // when the host implements exec by spawning and waiting.
+    fn external_environment(
+        &self,
+        context: Option<&Command<'_>>,
+        explicit: bool,
+    ) -> platform::Environment {
+        let mut environment = self.child_environment();
+        let replacing = context.is_some_and(|cmd| {
+            if explicit {
+                self.subshell_level == 0
+            } else {
+                self.eval_context.as_slice() == ["cmdarg"]
+                    && !self.options.contains_id(opt!("interactive"))
+                    && !self.traps.contains_key("EXIT")
+                    && !self.functions.contains_key(b"TRAPEXIT".as_slice())
+                    && ends_command_string(&self.script.list, cmd)
+            }
+        });
+        if replacing && let Some(level) = environment.get("SHLVL") {
+            let value = params::imported_integer(level.as_encoded_bytes()) as i32;
+            environment.set("SHLVL", value.wrapping_sub(1).to_string().as_ref());
+        }
+        environment
+    }
+
     fn external(
         &self,
         name: &[u8],
         args: &[Vec<u8>],
         fds: &Descriptors,
         options: &builtins::ExecOptions,
+        context: Option<&Command<'_>>,
     ) -> Result<platform::Child> {
         self.launch_external(
             name,
             args,
             fds,
             options,
+            self.external_environment(context, options.replace),
             if self.monitor_foreground() {
                 platform::Launch::Group
             } else {
@@ -2772,6 +2833,7 @@ impl<'a> Shell<'a> {
         args: &[Vec<u8>],
         fds: &Descriptors,
         options: &builtins::ExecOptions,
+        mut environment: platform::Environment,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
         let native = word::native(name).map_err(|_| word::command_not_found(name))?;
@@ -2779,7 +2841,6 @@ impl<'a> Shell<'a> {
             .iter()
             .map(|arg| word::native(arg))
             .collect::<Result<Vec<_>>>()?;
-        let mut environment = self.child_environment();
         environment.clear_for_exec = options.clear_env;
         environment.use_default_path = options.default_path;
         if !options.default_path && std::path::Path::new(native).file_name() == Some(native) {

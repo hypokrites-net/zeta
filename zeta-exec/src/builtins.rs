@@ -343,7 +343,6 @@ pub(super) struct ExecOptions {
     pub argv0: Option<Vec<u8>>,
     pub clear_env: bool,
     pub default_path: bool,
-    #[cfg(unix)]
     pub replace: bool,
     pub login: bool,
 }
@@ -353,7 +352,6 @@ impl ExecOptions {
         words: &mut std::iter::Peekable<impl Iterator<Item = expansion::Field>>,
     ) -> Result<Self> {
         let mut options = Self {
-            #[cfg(unix)]
             replace: true,
             ..Default::default()
         };
@@ -972,10 +970,11 @@ impl Shell<'_> {
             }
             self.store_param(name, p, fds)?;
         } else {
-            if !params::prompt_names(name).is_empty() && !p.hide_special {
+            if (name == "SHLVL" || !params::prompt_names(name).is_empty()) && !p.hide_special {
                 if !p.unset {
                     p.unset = true;
                     p.data = Data::default();
+                    p.numeric_value = None;
                     self.store_single(name, p)?;
                 }
                 return Ok(());
@@ -1052,9 +1051,9 @@ impl Shell<'_> {
                 self.hlgroups.clear();
             }
             for item in items {
-                let (key, add) = item.key.ok_or_else(|| {
-                    Fault::error("bad set of key/value pairs for associative array")
-                })?;
+                let (key, add) = item
+                    .key
+                    .ok_or_else(|| Fault::error("bad [key]=value syntax for associative array"))?;
                 if name == "mapfile" {
                     self.mapfile_write(&key, &item.value, add)?;
                 } else {
@@ -1085,9 +1084,9 @@ impl Shell<'_> {
                 map.retain(|key, _| keys.contains(key));
             }
             for item in items {
-                let (key, add) = item.key.ok_or_else(|| {
-                    Fault::error("bad set of key/value pairs for associative array")
-                })?;
+                let (key, add) = item
+                    .key
+                    .ok_or_else(|| Fault::error("bad [key]=value syntax for associative array"))?;
                 let entry = map.entry(key).or_default();
                 if !add {
                     entry.clear();
@@ -1489,6 +1488,7 @@ impl Shell<'_> {
         mut cmd: Prepared,
         fds: &Descriptors,
         external: &mut bool,
+        context: Option<&Command<'_>>,
     ) -> Result<Stage> {
         if cmd.words.is_empty() && !cmd.nullcmd {
             return Ok(Stage::Finished(self.substitution_status.unwrap_or(0)));
@@ -1525,7 +1525,14 @@ impl Shell<'_> {
             } else {
                 cmd.spawn_options(&self.environment)
             };
-            self.simple(&cmd.words, fds, cmd.precommand, opts.as_ref(), external)
+            self.simple(
+                &cmd.words,
+                fds,
+                cmd.precommand,
+                opts.as_ref(),
+                external,
+                context,
+            )
         };
         if let Some(last) = cmd.words.last() {
             self.previous_arg = last.clone();

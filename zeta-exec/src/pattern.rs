@@ -52,11 +52,13 @@ type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
 type FastHashSet<K> = HashSet<K, FastBuildHasher>;
 
 pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
+/// The (b) flag quotes the pattern tokens recognized during substitution.
+pub(crate) const QUOTE_META: &[u8] = b"*?[]\\()|^~#<>";
 
 /// Whether byte `i` of a substituted value is active under GLOB_SUBST
-/// (`${~name}`). On Windows a backslash that does not quote a pattern byte is
-/// a path separator, as in `$fpath` built from `FPATH`, not an escape.
-/// Treating it as one dropped every separator, so compaudit's file count was
+/// (`${~name}`). A backslash before ordinary text is literal. On Windows
+/// that can be a path separator, as in `$fpath` built from `FPATH`.
+/// Treating it as an escape dropped every separator, so compaudit's file count was
 /// 0 and compinit rebuilt its dump on every start (T502). A backslash before a
 /// pattern byte (`draft\(v2\)` from completion quoting) still escapes it.
 /// A backslash that ends the value has nothing of its own to quote and is
@@ -66,9 +68,14 @@ pub(crate) const META: &[u8] = b"*?[]\\()|^~#!-:@+<";
 /// never consumed a CR, hanging X07termcontrol on Linux).
 pub(crate) fn subst_meta(value: &[u8], i: usize) -> bool {
     let b = value[i];
-    if b == b'\\' && (i + 1 == value.len() || cfg!(windows) && !META.contains(&value[i + 1])) {
-        // Count only at the end of a run. A paired backslash is part of
-        // the escape even before ordinary text in a Windows pattern.
+    // Some bytes in META only have meaning in context (e.g. a qualifier
+    // or a ksh glob). They don't consume a preceding substitution escape.
+    if b == b'\\'
+        && !value
+            .get(i + 1)
+            .is_some_and(|c| QUOTE_META.contains(c) || matches!(c, b'!' | b'-'))
+    {
+        // Count only at the end of a run. Keep complete pairs active.
         return value[..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1;
     }
     META.contains(&b)
