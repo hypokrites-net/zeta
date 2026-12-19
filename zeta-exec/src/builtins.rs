@@ -1865,6 +1865,7 @@ impl Shell<'_> {
             }
             let global = flags.contains('g')
                 || kind == "export"
+                || kind == "readonly" && self.options.contains_id(opt!("posixbuiltins"))
                 || !matches!(kind, "local" | "private")
                     && flags.contains('x')
                     && !remove.contains('g')

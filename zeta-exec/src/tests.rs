@@ -9498,3 +9498,22 @@ fn restoring_one_binding_uses_scalar_storage_and_special_state() {
     assert_eq!(sh.get("path").unwrap().fields(), [b"original".to_vec()]);
     assert_eq!(sh.positional.as_slice(), [b"one".to_vec(), b"two".to_vec()]);
 }
+
+#[test]
+fn posix_builtins_readonly_declares_globally_inside_functions() {
+    expect(
+        "setopt posixbuiltins typesettounset; () { readonly var; typeset -p var; }; typeset -p var",
+        0,
+        "typeset -g -r var\ntypeset -r var\n",
+    );
+    expect(
+        "setopt posixbuiltins; f() { readonly v=1; }; f; print -r -- $v",
+        0,
+        "1\n",
+    );
+    expect(
+        "f() { readonly v=1; typeset -p v; }; f; print -r -- ${v-unset}",
+        0,
+        "typeset -r v=1\nunset\n",
+    );
+}
