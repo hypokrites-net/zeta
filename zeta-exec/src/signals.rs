@@ -222,7 +222,51 @@ impl Shell<'_> {
         }
         Ok(0)
     }
+    fn evaluate_trap(&mut self, body: &[u8], fds: &Descriptors) -> Result<i32> {
+        // All commands in a string trap refer to the interrupted line. Scope
+        // that mapping to this source so helpers and sourced files still get
+        // their own line numbers.
+        struct TrapSource<'a>(zeta_parse::DecodedSource<'a>);
+        impl ParseSource for TrapSource<'_> {
+            fn source(&self) -> (&str, SourceEncoding) {
+                self.0.source()
+            }
+            fn newline_offsets(&self) -> Option<&[usize]> {
+                Some(&[])
+            }
+        }
+
+        let bytes = self.alias_input(body)?;
+        let source = TrapSource(zeta_parse::decode_source(&bytes));
+        let options = self.parser_options();
+        let parsed = {
+            key_span!(Parse);
+            zeta_parse::parse_with(&source, options)
+        };
+        let script = match parsed {
+            Ok(script) => script,
+            Err(error) => {
+                let line = 1 + source.0[..error.offset].matches('\n').count();
+                writeln!(
+                    platform::file(fds, 2)?,
+                    "{}:{line}: {}",
+                    self.name,
+                    error.message
+                )?;
+                return Ok(1);
+            }
+        };
+        let line = self.line;
+        let result = self.evaluate_script(&script, &source, self.name, fds, Some(line), options);
+        self.line = line;
+        result
+    }
+
     pub(super) fn dispatch_trap(&mut self, sig: &str, fds: &Descriptors) -> bool {
+        self.run_trap(sig, fds, false)
+    }
+
+    fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
         if self.replaced || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR") {
             return false;
         }
@@ -234,14 +278,14 @@ impl Shell<'_> {
         let outer = self.active_traps;
         let func = format!("TRAP{sig}").into_bytes();
         let function_trap = self.functions.contains_key(&func);
-        // Direct self-signals bypass pending_signals. Defer function traps to
-        // the same queue, which only the host shell drains between commands.
-        if outer != 0 && n != 0 && self.host.is_some() && function_trap {
+        // Direct self-signals bypass pending_signals. Defer function traps
+        // and repeated signals until the host can drain the queue again.
+        if outer != 0 && n != 0 && self.host.is_some() && (function_trap || outer & bit != 0) {
             queue(n as i32);
             return true;
         }
-        // Consume recursive self-signals. EXIT is a synchronous function
-        // boundary with its own handler, even inside another EXIT trap.
+        // A shell without a host has no signal queue. EXIT has its own
+        // handler at each function boundary, even inside another EXIT trap.
         if outer & bit != 0 && sig != "EXIT" {
             return true;
         }
@@ -252,10 +296,27 @@ impl Shell<'_> {
         let status = self.last;
         let pipeline = self.pipeline.clone();
         let jump = self.jump.take();
+        // During function unwinding, exit itself succeeded. Its argument
+        // becomes the shell status only after the local EXIT traps finish.
+        if sig == "EXIT" && matches!(jump, Some(Jump::DeferredExit(_))) {
+            self.last = 0;
+        }
         self.active_traps |= bit;
         self.eval_context.push("trap".into());
         let result = if let Some(body) = body {
-            self.evaluate(&body, self.name, fds)
+            let result = self.evaluate_trap(&body, fds);
+            // A return from a self-signal stops the enclosing function, but
+            // the successful kill supplies its status. Asynchronous delivery
+            // has no kill command to finish and keeps the handler's status.
+            if !queued
+                && (1..NAMES.len()).contains(&n)
+                && self.calls != 0
+                && self.jump == Some(Jump::Return)
+            {
+                Ok(0)
+            } else {
+                result
+            }
         } else {
             let r = self.call_function(&func, &[n.to_string().into_bytes()], fds);
             if matches!(r,Ok(n) if n!=0) && sig != "EXIT" && self.jump.is_none() {
@@ -292,7 +353,7 @@ impl Shell<'_> {
     #[cfg(windows)]
     pub(super) fn child_trap(&mut self, fds: &Descriptors) {
         if self.active_traps == 0 && self.jobs.completed_children() {
-            self.dispatch_trap("CHLD", fds);
+            self.run_trap("CHLD", fds, true);
         }
     }
     pub(super) fn pending_signals(&mut self, fds: &Descriptors) -> Option<i32> {
@@ -310,7 +371,7 @@ impl Shell<'_> {
             if self.traps.get(sig).is_some_and(Vec::is_empty) {
                 continue;
             }
-            if self.dispatch_trap(sig, fds) {
+            if self.run_trap(sig, fds, true) {
                 caught = Some(n as i32);
             } else if !matches!(sig, "CHLD" | "WINCH" | "CONT" | "URG" | "QUIT")
                 && !(self.options.contains("interactive")
@@ -331,6 +392,71 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_traps(script: &str, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = new_runtime("zsh", dir.path().into(), &[]);
+        // Keep a missing self-TERM handler from signalling the test process.
+        state.options.insert("interactive");
+        let (status, out, err) = crate::tests::eval_in(script, state);
+        assert_eq!((status.last, out.as_str(), err.as_str()), (0, expected, ""));
+    }
+
+    #[test]
+    fn nested_term_returns_from_inner_function_and_restores_outer_trap() {
+        check_traps(
+            r#"setopt localtraps
+outer() {
+  trap 'print TERM1' TERM
+  inner() { trap 'print TERM2; return 1' TERM; kill -TERM $$; print bad }
+  inner
+  print status=$?
+  kill -TERM $$
+}
+outer"#,
+            "TERM2\nstatus=0\nTERM1\n",
+        );
+    }
+
+    #[test]
+    fn function_exit_traps_run_before_the_subshell_applies_a_deferred_exit() {
+        check_traps(
+            r#"trap 'print parent $?' EXIT
+inner() { trap 'print inner $?' EXIT; exit 8 }
+outer() { trap 'print outer $?' EXIT; inner; print bad }
+( trap 'print child $?' EXIT; outer; print bad )
+print sub=$?"#,
+            "inner 0\nouter 0\nchild 8\nsub=8\nparent 0\n",
+        );
+        check_traps(
+            r#"trap 'print parent $?' EXIT
+f() { TRAPEXIT() { print inner $? }; exit 8 }
+( trap 'print child $?' EXIT; f; print bad )
+print sub=$?"#,
+            "inner 0\nchild 8\nsub=8\nparent 0\n",
+        );
+    }
+
+    #[test]
+    fn multiline_debug_actions_keep_the_call_site_and_helper_line_numbers() {
+        check_traps(
+            r#"f() {
+  setopt localtraps
+  h() { print -r -- $LINENO $functrace[1] $funcfiletrace[1] }
+  trap 'print one $LINENO
+h
+print two $LINENO' DEBUG
+  :
+  :
+}
+f"#,
+            "one 6\n0 f:6 zsh:7\ntwo 6\none 7\n0 f:7 zsh:8\ntwo 7\n",
+        );
+        check_traps(
+            "unsetopt debugbeforecmd\ntrap 'print first $LINENO\nprint second $LINENO' DEBUG\n:\n:",
+            "first 2\nsecond 2\nfirst 4\nsecond 4\nfirst 5\nsecond 5\n",
+        );
+    }
 
     #[test]
     fn local_exit_runs_on_return_inside_a_trap_and_restores_handlers() {
@@ -383,5 +509,32 @@ mod tests {
             assert_eq!(sh.get("trace").unwrap().scalar(), b"term");
             assert_eq!(sh.pending_signals(&fds), None);
         }
+        // Install the actions without OS handlers, then let the host drain
+        // the process-wide queue at the next command boundary.
+        sh.host = None;
+        sh.evaluate(
+            br#"trace=
+n=0
+trap 'trace+=start$n; if (( ++n == 1 )); then kill -TERM $$; fi; trace+=end$n' TERM"#,
+            "test",
+            &fds,
+        )
+        .unwrap();
+        sh.host = Some(Default::default());
+        sh.evaluate(b"kill -TERM $$", "test", &fds).unwrap();
+        assert_eq!(sh.get("trace").unwrap().scalar(), b"start0end1start1end2");
+
+        // Deliver directly at a function's command boundary. An asynchronous
+        // TERM keeps the return status, unlike the self-signal above.
+        sh.host = None;
+        sh.evaluate(b"trace=; trap 'trace+=inner; return 9' TERM", "test", &fds)
+            .unwrap();
+        sh.host = Some(Default::default());
+        sh.calls = 1;
+        queue(number("TERM").unwrap());
+        assert_eq!(sh.pending_signals(&fds), Some(15));
+        assert!(sh.jump == Some(Jump::Return));
+        assert_eq!(sh.last, 9);
+        assert_eq!(sh.get("trace").unwrap().scalar(), b"inner");
     }
 }
