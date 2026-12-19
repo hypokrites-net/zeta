@@ -161,7 +161,6 @@ pub(super) struct Prepared {
     declaration: Vec<Operand>,
     pub(super) nullcmd: bool,
     alias: Option<Vec<u8>>,
-    nocorrect: bool,
     login: bool,
     pub(super) precommand: Option<&'static str>,
 }
@@ -895,7 +894,6 @@ impl Shell<'_> {
         let mut split_declarations = false;
         let mut alias = None;
         let mut precommand = None;
-        let mut nocorrect = false;
         let mut pending = Vec::new();
         let mut group = glob::Group::default();
         let mut generate = self.options.contains("glob");
@@ -914,8 +912,10 @@ impl Shell<'_> {
                 Part::Precommand("builtin") => precommand = Some("builtin"),
                 Part::Precommand("command") => precommand = Some("command"),
                 Part::Precommand("-") => precommand = Some("-"),
-                Part::Precommand("nocorrect") => nocorrect = true,
-                Part::Precommand(w) if w.replace("\\\n", "") == "nocorrect" => nocorrect = true,
+                // nocorrect applies to spelling while reading this command.
+                // Its operands must still see (and may change) the CORRECT option.
+                Part::Precommand("nocorrect") => continue,
+                Part::Precommand(w) if w.replace("\\\n", "") == "nocorrect" => continue,
                 Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
                 Part::Word(w) => {
                     if pending.is_empty()
@@ -1180,7 +1180,6 @@ impl Shell<'_> {
             declaration,
             nullcmd: parts.is_empty(),
             precommand,
-            nocorrect,
             login,
             alias,
         })
@@ -1268,12 +1267,7 @@ impl Shell<'_> {
             } else {
                 cmd.spawn_options(&self.environment)
             };
-            let restore = cmd.nocorrect && self.options.remove("correct");
-            let result = self.simple(&cmd.words, fds, cmd.precommand, opts.as_ref(), external);
-            if restore {
-                self.options.insert("correct");
-            }
-            result
+            self.simple(&cmd.words, fds, cmd.precommand, opts.as_ref(), external)
         };
         if let Some(last) = cmd.words.last() {
             self.previous_arg = last.clone();
@@ -2501,14 +2495,26 @@ impl Shell<'_> {
                     writeln!(out)?;
                 } else if verbose && category == "reserved" {
                     writeln!(out, "{n} is a reserved word")?;
-                } else if verbose
-                    && category == "function"
-                    && matches!(
-                        self.functions[arg].kind,
-                        functions::FunctionKind::Pending { .. }
-                    )
-                {
-                    writeln!(out, "{n} is an autoload shell function")?;
+                } else if verbose && category == "function" {
+                    use functions::FunctionKind;
+                    match &self.functions[arg].kind {
+                        FunctionKind::Pending { .. } => {
+                            writeln!(out, "{n} is an autoload shell function")?;
+                        }
+                        FunctionKind::Defined(Definition { location, .. })
+                        | FunctionKind::Body { location, .. } => {
+                            write!(out, "{n} is a shell function")?;
+                            if command && !location.0.is_empty() {
+                                out.write_all(b" from ")?;
+                                out.write_all(&expansion::display_quoted(
+                                    location.0.as_bytes(),
+                                    self.options.contains("extendedglob"),
+                                    self.options.contains("rcquotes"),
+                                ))?;
+                            }
+                            writeln!(out)?;
+                        }
+                    }
                 } else if verbose {
                     writeln!(out, "{n} is a shell {category}")?;
                 } else if csh && category == "builtin" {
@@ -4459,12 +4465,19 @@ mod tests {
             Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
         session.shell.environment.remove("ARGV0");
         let script = zeta_parse::parse(source).unwrap();
-        let Form::Simple(parts) = &script.list[0].first.commands[0].form else {
+        let command = &script.list[0].first.commands[0];
+        let Form::Simple(parts) = &command.form else {
             panic!("expected a simple command");
         };
         let mut cmd = session
             .shell
-            .prepare(parts, &Descriptors::new(), &mut HashMap::new(), &mut None)
+            .prepare(
+                parts,
+                !command.redirections.is_empty(),
+                &Descriptors::new(),
+                &mut HashMap::new(),
+                &mut None,
+            )
             .unwrap();
         let opts = cmd.spawn_options(&session.shell.environment).unwrap();
         (cmd.words, opts)
@@ -4536,13 +4549,57 @@ mod tests {
             out,
             concat!(
                 "print\nf\nalias say='print hello'\nalias -g G=world\nif\nexec\n-\n",
-                "print is a shell builtin\nf is a shell function\nsay is an alias for print hello\n",
+                "print is a shell builtin\nf is a shell function from zsh\nsay is an alias for print hello\n",
                 "G is a global alias for world\nif is a reserved word\nnocorrect is a reserved word\n",
                 "command is a shell builtin\nbuiltin is a shell builtin\nnoglob is a shell builtin\n",
             ),
             "{err}"
         );
         assert_eq!(status.last, 0);
+    }
+
+    #[test]
+    fn command_verbose_reports_function_origin_in_script() {
+        // zsh 5.9 -f probe.zsh reports the script that defined f.
+        let dir = tempfile::tempdir().unwrap();
+        let source = "f() { :; }\ncommand -V f >result";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("probe.zsh", dir.path().into(), &[]);
+        let status = run(&script, source, "probe.zsh", &mut state, Descriptors::new());
+        assert_eq!(status.last, 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("result")).unwrap(),
+            "f is a shell function from probe.zsh\n"
+        );
+    }
+
+    #[test]
+    fn command_verbose_does_not_use_command_argzero_as_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "f() { :; }";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("label", dir.path().into(), &[]);
+        state.eval_context = vec!["cmdarg".into()];
+        let status = run(&script, source, "label", &mut state, Descriptors::new());
+        assert_eq!(status.last, 0);
+        let (status, out, err) = crate::tests::eval_in("command -V f", state);
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "f is a shell function from zsh\n", "{err}");
+    }
+
+    #[test]
+    fn command_lookup_reports_the_defining_file_after_source_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("two words"), "h() { :; }").unwrap();
+        let (status, out, err) = eval_at(
+            "source './two words'; command -v h; command -V h",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(
+            out, "h\nh is a shell function from './two words'\n",
+            "{err}"
+        );
     }
 
     #[test]
@@ -4557,8 +4614,7 @@ mod tests {
         assert_eq!(err.matches("no such builtin: f").count(), 2, "{err}");
     }
 
-    #[test]
-    fn command_nocorrect_suppresses_only_one_correct_lookup() {
+    fn marker_directory() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("marker.EXE");
         std::fs::write(&tool, []).unwrap();
@@ -4567,15 +4623,52 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // With HASH_CMDS off, CORRECT alone causes a live lookup to be cached.
-        let (_, out, err) = eval_at(
+        dir
+    }
+
+    #[test]
+    fn command_v_does_not_hash_with_correct_and_no_hashcmds() {
+        // zsh 5.9 finds the executable, but unhash still returns 1.
+        let dir = marker_directory();
+        let (status, _, err) = eval_at(
             "PATHEXT=.EXE; path=($PWD); unsetopt hashcmds hashlistall; setopt correct
-             nocorrect command -v marker.EXE >/dev/null; unhash marker.EXE 2>/dev/null; print $?
-             no\\\ncorrect command -v marker.EXE >/dev/null; unhash marker.EXE 2>/dev/null; print $?
-             command -v marker.EXE >/dev/null; unhash marker.EXE 2>/dev/null; print $?",
+             command -v marker.EXE >/dev/null || exit 9
+             unhash marker.EXE 2>/dev/null",
             dir.path(),
         );
-        assert_eq!(out, "1\n1\n0\n", "{err}");
+        assert_eq!(status.last, 1, "{err}");
+    }
+
+    #[test]
+    fn command_nocorrect_lookups_respect_no_hashcmds() {
+        let dir = marker_directory();
+        for interactive in [false, true] {
+            let mut state = new_runtime("zsh", dir.path().into(), &[]);
+            if interactive {
+                state.options.insert("interactive");
+            }
+            let (status, out, err) = crate::tests::eval_in(
+                "PATHEXT=.EXE; path=($PWD); unsetopt hashcmds hashlistall; setopt correct
+                 nocorrect command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?
+                 no\\\ncorrect command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?
+                 command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?",
+                state,
+            );
+            assert_eq!(status.last, 0, "{err}");
+            assert_eq!(out, "1\n1\n1\n", "interactive={interactive}: {err}");
+        }
+    }
+
+    #[test]
+    fn command_nocorrect_preserves_option_visibility_and_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "setopt correct; show() { print $options[correct] }
+             nocorrect show; nocorrect unsetopt correct; print $options[correct]",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "on\noff\n", "{err}");
     }
 
     #[test]

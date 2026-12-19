@@ -2185,6 +2185,10 @@ impl<'a> Shell<'a> {
         {
             return (frame.source.0.clone(), frame.source.1 + line);
         }
+        // An explicit $0 after -c names the invocation, not a source file.
+        if self.callstack.is_empty() && self.eval_context.first().is_some_and(|s| s == "cmdarg") {
+            return ("zsh".into(), line);
+        }
         (self.name.into(), line)
     }
     fn push_frame(&mut self, name: &[u8], source: SourceLocation) {
