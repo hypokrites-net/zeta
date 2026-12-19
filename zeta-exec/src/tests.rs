@@ -3714,6 +3714,15 @@ fn nested_command_substitution_splits_before_join_unless_quoted() {
 }
 
 #[test]
+fn evaluation_flag_keeps_apostrophes_before_parameter_references() {
+    expect(
+        r#"fd=42; s="can't use \$fd"; print -r -- "${(e)s}"; print -r -- ${(e)s}"#,
+        0,
+        "can't use 42\ncan't use 42\n",
+    );
+}
+
+#[test]
 fn quoted_evaluation_preserves_multiline_command_substitution() {
     expect(
         r#"f() { print hi; }; spec='$(functions)'; definitions=$(typeset -f)

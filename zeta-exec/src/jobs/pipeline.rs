@@ -416,7 +416,13 @@ impl Shell<'_> {
                 let Form::Simple(parts) = &cmd.form else {
                     unreachable!()
                 };
-                let prepared = shell.prepare(parts, &effective, &mut HashMap::new(), &mut None)?;
+                let prepared = shell.prepare(
+                    parts,
+                    !cmd.redirections.is_empty(),
+                    &effective,
+                    &mut HashMap::new(),
+                    &mut None,
+                )?;
                 let mut io = Redirections::new(effective, connected);
                 if let Err(e) = io.apply_stage(
                     &mut shell,

@@ -435,6 +435,7 @@ pub(super) enum Mode<'a> {
     Argument,
     Prompt,
     HereDoc,
+    EvalArgument,
     Scalar,
     ModifierReplacement(&'a [u8]),
     ParameterOperand,
@@ -1209,7 +1210,10 @@ impl Shell<'_> {
     }
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
         let (fields, _) = self.word_fields(raw, fds, mode, 0)?;
-        if matches!(mode, Mode::Pattern | Mode::Prompt | Mode::HereDoc) {
+        if matches!(
+            mode,
+            Mode::Pattern | Mode::Prompt | Mode::HereDoc | Mode::EvalArgument
+        ) {
             return Ok(fields);
         }
         let mut out = vec![];
@@ -1265,7 +1269,7 @@ impl Shell<'_> {
         // An ordinary array splits the word. Only fields before that split
         // participate in a Cartesian product with an array to their left.
         let mut first_split = None;
-        let literal_quotes = matches!(mode, Mode::Prompt | Mode::HereDoc);
+        let literal_quotes = matches!(mode, Mode::Prompt | Mode::HereDoc | Mode::EvalArgument);
         let mut quote = literal_quotes.then_some('"');
         let mut i = 0;
         while i < raw.len() {
@@ -1337,7 +1341,7 @@ impl Shell<'_> {
             if c == '\\'
                 && (quote.is_none()
                     || tail.starts_with(['$', '`', '\\', '\n'])
-                    || mode != Mode::HereDoc && tail.starts_with('"'))
+                    || !matches!(mode, Mode::HereDoc | Mode::EvalArgument) && tail.starts_with('"'))
             {
                 if let Some(n) = tail.chars().next() {
                     i += n.len_utf8();
@@ -1384,7 +1388,7 @@ impl Shell<'_> {
                 }
                 continue;
             }
-            let quoted = quote.is_some() || single;
+            let quoted = (quote.is_some() || single) && mode != Mode::EvalArgument;
             let mut cross = false;
             let mut glob_subst =
                 matches!(c, '$' | '`') && quote.is_none() && self.options.contains("globsubst");
@@ -1489,13 +1493,18 @@ impl Shell<'_> {
                     cross = mode == Mode::Argument;
                 }
                 let mut operand = None;
-                let nested_mode = if mode == Mode::SplitOperand {
+                let nested_mode = if matches!(mode, Mode::SplitOperand | Mode::EvalArgument) {
                     Mode::Argument
                 } else {
                     mode
                 };
-                let value =
-                    self.parameter(expr, quote.is_some(), nested_mode, fds, &mut operand)?;
+                let value = self.parameter(
+                    expr,
+                    quote.is_some() && mode != Mode::EvalArgument,
+                    nested_mode,
+                    fds,
+                    &mut operand,
+                )?;
                 if !force_glob
                     && !cross
                     && let Some(parts) = operand
@@ -2989,7 +2998,13 @@ impl Shell<'_> {
         if flags.contains('e') {
             let mut expanded = Vec::new();
             for field in fields {
-                let nested_mode = if quoted { Mode::Scalar } else { Mode::Argument };
+                // (e) substitutes references in text. Quotes in that text
+                // are literal, even when the outer expansion can yield an array.
+                let nested_mode = if quoted {
+                    Mode::HereDoc
+                } else {
+                    Mode::EvalArgument
+                };
                 let words = self.fields(&String::from_utf8_lossy(&field), fds, nested_mode)?;
                 array |= words.len() != 1;
                 expanded.extend(words.into_iter().map(|word| word.bytes));

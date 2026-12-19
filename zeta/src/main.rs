@@ -23,6 +23,7 @@ fn run(
     let mut script_input = false;
     let mut login = login_shell(argv0);
     let mut global_rcs = true;
+    let mut posix_builtins = None;
     let mut rcs = true;
     let mut edit = true;
     let mut ignore_space = false;
@@ -77,6 +78,7 @@ fn run(
                     "login" => login = enabled,
                     "rcs" => rcs = enabled,
                     "globalrcs" => global_rcs = enabled,
+                    "posixbuiltins" => posix_builtins = Some(enabled),
                     _ => return Err((1, format!("zeta: unsupported option: {normalized}"))),
                 }
                 args = rest;
@@ -116,7 +118,8 @@ fn run(
             break;
         }
     }
-    let startup = startup.session(login, rcs, global_rcs);
+    let mut startup = startup.session(login, rcs, global_rcs);
+    startup.posix_builtins = posix_builtins;
     let usage = || {
         (
             2,
@@ -345,6 +348,13 @@ mod tests {
             check(&["--emulate", mode, "-fxn", "-c", "emulate"], b"").unwrap();
         }
         assert!(check(&["--emulate", "bad", "-n"], b"").is_err());
+    }
+    #[test]
+    fn posix_builtins_is_a_startup_option() {
+        assert_eq!(
+            check(&["-f", "-o", "POSIX_BUILTINS", "-nc", "true"], b""),
+            Ok(String::new())
+        );
     }
     #[test]
     fn check_without_execution() {

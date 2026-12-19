@@ -837,6 +837,7 @@ impl Shell<'_> {
     pub(super) fn prepare(
         &mut self,
         parts: &[Part<'_>],
+        has_redirects: bool,
         fds: &Descriptors,
         saved: &mut HashMap<String, Saved>,
         saved_hash: &mut Option<commands::CommandTable>,
@@ -1007,6 +1008,10 @@ impl Shell<'_> {
         }
         group.finish()?;
         // Prefix assignment RHSs expand in order after command arguments.
+        // A redirect-only exec keeps its descriptors but normally restores
+        // prefix assignments. A bare exec has assignment-only semantics.
+        let temporary = !words.is_empty()
+            || exec.is_some() && has_redirects && !self.options.contains("posixbuiltins");
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains("globassign") => {
@@ -1015,7 +1020,7 @@ impl Shell<'_> {
                 _ => self.assignment_value(name, value, append, fds)?.data,
             };
             let base = name.split('[').next().unwrap();
-            if !words.is_empty() {
+            if temporary {
                 let storage = params::path_scalar(base).unwrap_or(base);
                 if matches!(storage, "PATH" | "PATHEXT") && saved_hash.is_none() {
                     *saved_hash = Some(std::mem::take(&mut self.command_cache));
@@ -2906,6 +2911,36 @@ impl Shell<'_> {
         }
         Ok(status)
     }
+    pub(super) fn is_special_builtin(&self, cmd: &Prepared) -> bool {
+        if cmd.exec.is_some() {
+            return true;
+        }
+        let Some(name) = cmd.words.first() else {
+            return false;
+        };
+        if cmd.precommand == Some("command")
+            || self.disabled.builtins.contains(name)
+            || (cmd.precommand != Some("builtin") && self.functions.contains_key(name))
+        {
+            return false;
+        }
+        matches!(
+            name.as_slice(),
+            b":" | b"."
+                | b"source"
+                | b"break"
+                | b"continue"
+                | b"eval"
+                | b"exit"
+                | b"return"
+                | b"set"
+                | b"shift"
+                | b"times"
+                | b"trap"
+                | b"unset"
+        ) || std::str::from_utf8(name).is_ok_and(|n| DECLARATIONS.contains(&n))
+    }
+
     pub(super) fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
         let normalized = name.to_ascii_lowercase().replace('_', "");
         let (key, invert) = option_key(&normalized);
