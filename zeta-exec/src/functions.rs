@@ -561,6 +561,36 @@ impl Shell<'_> {
         self.functions.insert(name, function);
         Ok(())
     }
+    // An assignment to $functions[name] parses the value as the body,
+    // as zsh/parameter does, without disturbing $?.
+    pub(super) fn define_from_text(
+        &mut self,
+        name: &[u8],
+        body: &[u8],
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let mut source = b"function '".to_vec();
+        for &b in name {
+            if b == b'\'' {
+                source.extend_from_slice(b"'\\''");
+            } else {
+                source.push(b);
+            }
+        }
+        source.extend_from_slice(b"' {\n");
+        source.extend_from_slice(body);
+        source.extend_from_slice(b"\n}");
+        let last = self.last;
+        let status = self.evaluate(&source, "functions", fds)?;
+        self.last = last;
+        if status != 0 {
+            return Err(Fault::error(format!(
+                "invalid function definition: {}",
+                String::from_utf8_lossy(body)
+            )));
+        }
+        Ok(())
+    }
     pub(super) fn function_file(&mut self, name: &[u8]) -> Result<(PathBuf, std::fs::File)> {
         let native = word::native(name)?;
         let path = std::path::Path::new(native);

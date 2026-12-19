@@ -1588,6 +1588,35 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        // zsh/parameter's $functions defines a function from each value,
+        // whole-array assignment first removing every defined function.
+        if name == "functions"
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            let pairs = if let Some(index) = index {
+                let key = self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
+                vec![key, data.scalar()]
+            } else {
+                let pairs = data.fields();
+                if !pairs.len().is_multiple_of(2) {
+                    return Err(Fault::error(
+                        "bad set of key/value pairs for associative array",
+                    ));
+                }
+                if !append {
+                    let names: Vec<_> = self.functions.keys().cloned().collect();
+                    for name in names {
+                        self.functions.remove(&name);
+                    }
+                }
+                pairs
+            };
+            for pair in pairs.as_chunks::<2>().0 {
+                self.define_from_text(&pair[0], &pair[1], fds)?;
+            }
+            return Ok(());
+        }
         // A simple subscript cannot run commands or rebind the array. Update
         // an ordinary stored association without copying every unrelated entry.
         if let Some(key) = index.map(|s| s.strip_prefix("(e)").unwrap_or(s))

@@ -9517,3 +9517,18 @@ fn posix_builtins_readonly_declares_globally_inside_functions() {
         "typeset -r v=1\nunset\n",
     );
 }
+
+#[test]
+fn functions_parameter_assignment_defines_functions() {
+    expect(
+        "functions+=(a 'echo foo'); a; functions+=(b 'echo bar'); b; a",
+        0,
+        "foo\nbar\nfoo\n",
+    );
+    expect("functions[c]='print -r c $1'; c x", 0, "c x\n");
+    expect(
+        "f() { :; }; functions=(g 'print g'); g; print ${+functions[f]}",
+        0,
+        "g\n0\n",
+    );
+}
