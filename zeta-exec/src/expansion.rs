@@ -2022,7 +2022,10 @@ impl Shell<'_> {
         // contributes no words, so the surrounding text is dropped.
         let rc_expand = expr.starts_with('^') && !expr.starts_with("^^");
         expr = expr.strip_prefix('^').unwrap_or(expr);
-        if let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        // Preserve quotes around a command for quoted_nested below.
+        if !expr.starts_with("\"$(")
+            && let Some(inner) = expr.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        {
             expr = inner;
         }
         let mut split_words = !quoted && self.options.contains("shwordsplit");
@@ -2242,7 +2245,16 @@ impl Shell<'_> {
             self.expand_depth -= 1;
             Some(result?)
         } else if command {
-            Some(Data::Scalar(self.scalar(name, fds)?))
+            let output = self.scalar(name, fds)?;
+            // An unquoted substitution supplies words to the enclosing flags,
+            // even when the final expansion is assigned to a scalar.
+            Some(
+                if explicitly_quoted || quoted_nested || name.starts_with("$((") {
+                    Data::Scalar(output)
+                } else {
+                    Data::Array(self.split_fields(&output))
+                },
+            )
         } else {
             if flags.contains('!')
                 && let Some(p) = self

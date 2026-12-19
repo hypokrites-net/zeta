@@ -3,7 +3,7 @@
 use super::runner;
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     io::{BufRead, Read, Write},
     path::{Path, PathBuf},
@@ -316,7 +316,8 @@ pub fn run() -> io::Result<bool> {
     }
     let mut meter = Meter::start();
     let staged = tempfile::tempdir()?;
-    let fpath = stage_fpath(&forks, staged.path())?;
+    let completion = completion_pin(zsh.as_ref().map(|p| p.as_os_str()));
+    let fpath = stage_fpath(&forks, staged.path(), completion)?;
     hide.push(staged.path().to_string_lossy().into_owned());
     let glob_root = env::temp_dir().join("zeta-t384-glob");
     if glob_root.exists() {
@@ -377,6 +378,7 @@ pub fn run() -> io::Result<bool> {
             revision: &revision,
             dirty: &dirty,
             fork_revision: &fork_revision,
+            completion,
             host: &host,
             rustc: &rustc,
             cargo: &cargo,
@@ -571,10 +573,42 @@ fn search_path_returns_an_absolute_zsh() {
     );
 }
 
-fn stage_fpath(forks: &Path, root: &Path) -> io::Result<OsString> {
+// The fork's newer compinit and compdump use substitutions that zsh 5.9
+// rejects. Use the same compatible completion scripts in both shells.
+const ZSH_59: &str = "73d317384c9225e46d66444f93b46f0fbe7084ef";
+
+pub(super) fn completion_pin(zsh: Option<&OsStr>) -> &'static str {
+    if let Some(shell) = zsh
+        && let Ok(out) = Command::new(shell).arg("--version").output()
+        && out.status.success()
+    {
+        return pin_for_version(&String::from_utf8_lossy(&out.stdout));
+    }
+    PIN
+}
+
+fn pin_for_version(version: &str) -> &'static str {
+    let mut words = version.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("zsh"), Some("5.9")) => ZSH_59,
+        _ => PIN,
+    }
+}
+
+fn function_pin(line: &str, completion: &'static str) -> &'static str {
+    match line {
+        "Completion/compinit" | "Completion/compdump" | "Completion/compaudit" => completion,
+        _ => PIN,
+    }
+}
+
+pub(super) fn stage_functions(
+    forks: &Path,
+    root: &Path,
+    completion: &'static str,
+) -> io::Result<PathBuf> {
     let private = root.join("private");
     let functions = private.join("functions");
-    let completions = private.join("completions");
     fs::create_dir_all(&functions)?;
     let list_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/zsh-functions.list");
     let list = fs::read_to_string(&list_path)?;
@@ -588,7 +622,7 @@ fn stage_fpath(forks: &Path, root: &Path) -> io::Result<OsString> {
         let name = Path::new(line)
             .file_name()
             .ok_or_else(|| io::Error::other(format!("bad function path {line}")))?;
-        let spec = format!("{PIN}:{line}");
+        let spec = format!("{}:{line}", function_pin(line, completion));
         let out = Command::new("git")
             .arg("-C")
             .arg(&zsh)
@@ -605,14 +639,20 @@ fn stage_fpath(forks: &Path, root: &Path) -> io::Result<OsString> {
     if count == 0 {
         return Err(io::Error::other("reviewed function list was empty"));
     }
+    restrict(&private)?;
+    restrict(&functions)?;
+    Ok(functions)
+}
+
+fn stage_fpath(forks: &Path, root: &Path, completion: &'static str) -> io::Result<OsString> {
+    let functions = stage_functions(forks, root, completion)?;
+    let completions = root.join("private/completions");
     let source = forks.join("zsh-completions/src");
     if !source.is_dir() {
         return Err(io::Error::other("zsh-completions/src is missing"));
     }
     copy_tree(&source, &completions)?;
     // compaudit rejects a group- or world-writable fpath. Keep the copy private.
-    restrict(&private)?;
-    restrict(&functions)?;
     restrict(&completions)?;
     env::join_paths([&functions, &completions]).map_err(|e| io::Error::other(e.to_string()))
 }
@@ -1097,6 +1137,19 @@ fn keybench_once(zeta: &Path, forks: &Path) -> io::Result<(i32, String)> {
     Ok((output.status.code().unwrap_or(1), text))
 }
 
+fn paired_stats(zeta: Option<u128>, zsh: Option<u128>, matched: bool) -> String {
+    let ratio = match (zeta, zsh) {
+        (Some(a), Some(b)) if matched && b > 0 => format!("{:.3}", a as f64 / b as f64),
+        _ => "n/a".into(),
+    };
+    format!(
+        "{} | {} | {}",
+        zeta.map(format_us).unwrap_or_else(|| "n/a".into()),
+        zsh.map(format_us).unwrap_or_else(|| "n/a".into()),
+        ratio
+    )
+}
+
 fn opt_stat(values: &[u128]) -> (Option<u128>, Option<u128>) {
     (median(values), percentile(values, 95))
 }
@@ -1114,6 +1167,7 @@ struct Report<'a> {
     revision: &'a str,
     dirty: &'a str,
     fork_revision: &'a str,
+    completion: &'a str,
     host: &'a str,
     rustc: &'a str,
     cargo: &'a str,
@@ -1128,6 +1182,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
         revision,
         dirty,
         fork_revision,
+        completion,
         host,
         rustc,
         cargo,
@@ -1154,7 +1209,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     let ranked = rank(&candidates);
     let mut text = String::new();
     text.push_str("# Zeta 1.0 offline benchmarks\n\n");
-    text.push_str("T384. Windows operator series from the performance proposal in [1.0-GAPS.md](1.0-GAPS.md). This file records measurements. It does not change shell behavior.\n\n");
+    text.push_str("T384. Operator series from the performance proposal in [1.0-GAPS.md](1.0-GAPS.md). This file records measurements. It does not change shell behavior.\n\n");
     text.push_str("## Revision, host and command\n\n");
     text.push_str(&format!("- Zeta revision: `{revision}`\n"));
     let worktree = if dirty.is_empty() {
@@ -1166,17 +1221,17 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     };
     text.push_str(&format!("- Worktree: {worktree}\n"));
     text.push_str(&format!(
-        "- Fork checkout: `{fork_revision}` (function bodies taken from `{PIN}`)\n"
+        "- Fork checkout: `{fork_revision}` (function bodies from `{PIN}`, compinit/compdump/compaudit from `{completion}`)\n"
     ));
     text.push_str("- Optimization: ");
     text.push_str(release_note(include_str!("../../Cargo.toml")));
-    text.push_str("\n- Terminal: non-interactive console for the script series. keybench uses the ConPTY driver.\n");
+    text.push_str("\n- Terminal: non-interactive console for the script series. keybench uses a pseudo-terminal.\n");
     text.push_str("- Command: `cargo run --locked --offline --release -p xtask -- bench`\n");
-    text.push_str("- Each sample: `zeta -f -c <script>` with `LC_ALL=C`, `TZ=UTC`, empty `HOME` and `ZDOTDIR`, and `PATH` set to `<SystemRoot>\\System32` plus `C:\\Program Files\\Git\\usr\\bin` when `grep.exe` is there. Fixtures are prepared before the timed samples. Five warmups are discarded. Thirty samples are kept. OS file cache is not dropped.\n");
+    text.push_str("- Each sample: `zeta -f -c <script>` with `LC_ALL=C`, `TZ=UTC`, empty `HOME` and `ZDOTDIR`, and a fixed search path. Fixtures are prepared before the timed samples. Five warmups are discarded. Thirty samples are kept. OS file cache is not dropped.\n");
     if zsh.is_some() {
-        text.push_str("- A local Windows zsh was found. Each measured sample also runs that zsh with the same script. Startup order alternates by sample index. WSL is not used.\n");
+        text.push_str("- A local zsh was found. Each measured sample also runs that zsh with the same script. Startup order alternates by sample index.\n");
     } else {
-        text.push_str("- No local Windows zsh binary was found (`where zsh`). Samples are zeta only, not pairs. WSL was not started. A Linux series was not collected on this host.\n");
+        text.push_str("- No local zsh binary was found. Samples are zeta only.\n");
     }
     text.push_str("\n### Host\n\n```\n");
     text.push_str(&scrub(host, hide));
@@ -1258,23 +1313,22 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     }
     text.push_str("\n## Zeta and zsh\n\n");
     if zsh.is_none() {
-        text.push_str("No paired ratio. No local Windows zsh participated.\n");
+        text.push_str("No paired ratio. No local zsh participated.\n");
     } else {
-        text.push_str(
-            "| Workload | Zeta median ms | Zsh median ms | Zeta/zsh |\n|---|---:|---:|---:|\n",
-        );
+        text.push_str("| Workload | Zeta median ms | Zsh median ms | Median ratio | Zeta p95 ms | Zsh p95 ms | p95 ratio |\n|---|---:|---:|---:|---:|---:|---:|\n");
         for row in rows {
-            let z = median(&row.measure.wall);
-            let n = median(&row.measure.zsh_wall);
-            let ratio = match (z, n) {
-                (Some(a), Some(b)) if b > 0 => format!("{:.3}", a as f64 / b as f64),
-                _ => "n/a".into(),
-            };
+            let m = &row.measure;
+            let (z, zp) = opt_stat(&m.wall);
+            let (n, np) = opt_stat(&m.zsh_wall);
+            let matched = m.mismatches.is_empty()
+                && m.zsh_mismatches.is_empty()
+                && m.wall.len() == MEASURED
+                && m.zsh_wall.len() == MEASURED;
             text.push_str(&format!(
-                "| {} | {} | {} | {ratio} |\n",
+                "| {} | {} | {} |\n",
                 row.workload.name,
-                z.map(format_us).unwrap_or_else(|| "n/a".into()),
-                n.map(format_us).unwrap_or_else(|| "n/a".into())
+                paired_stats(z, n, matched),
+                paired_stats(zp, np, matched)
             ));
         }
     }
@@ -1315,7 +1369,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
         }
     }
     text.push_str("\n## Interactive key trace\n\n");
-    text.push_str("Command: the same binary with argument `keybench`, `ZSH_FORKS` pointed at the local fork checkouts, and `ZETA_KEYBENCH_BIN` pointed at this release zeta. Native zsh was not passed (`ZETA_KEYBENCH_ZSH` unset), so the run checks the stored per-key gates and does not fail because zeta startup is slower than zsh. The trace is `echo history-li`. The harness prints startup wall time and per-key input-to-first-write times. It does not print repaint byte counts or a 30-sample p50/p95 of one configuration. Those two figures are not measured here.\n\n");
+    text.push_str("Command: the same binary with argument `keybench`, `ZSH_FORKS` pointed at the local fork checkouts, and `ZETA_KEYBENCH_BIN` pointed at this release zeta. For matched 150 ms trials the first-write rows give startup to settled prompt and PTY input-to-first-write times in ms for each key of `echo history-li`. The gates use the last write.\n\n");
     text.push_str(&format!(
         "Exit codes in order (a gate failure is 1 and is repeated up to three times; any other non-zero stops): `{}`.\n",
         if key_codes.is_empty() {
@@ -1329,10 +1383,12 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
         }
     ));
     let shown = scrub(key_log, hide);
-    let shown = if shown.chars().count() > 8000 {
+    // Retain first-write rows from all three attempts, including native zsh.
+    const LOG_LIMIT: usize = 32_000;
+    let shown = if shown.chars().count() > LOG_LIMIT {
         let end = shown
             .char_indices()
-            .nth(8000)
+            .nth(LOG_LIMIT)
             .map(|(index, _)| index)
             .unwrap_or(shown.len());
         format!("{}...\n", &shown[..end])
@@ -1346,7 +1402,6 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     }
     text.push_str("```\n");
     text.push_str("\n## Not measured\n\n");
-    text.push_str("- Linux and WSL series. This host's collection is native Windows zeta. WSL was not started.\n");
     text.push_str("- Repaint byte counts, and p50/p95 over 30 identical key traces. keybench does not emit them.\n");
     text.push_str("- CPU time and peak resident memory for samples the observer did not see. Wall time is still recorded.\n");
     text.push_str("- A same-host previous median for startup, arithmetic, array and glob. No regression rank is possible for those until a later series repeats this method.\n");
@@ -1491,6 +1546,7 @@ mod tests {
                 revision: "rev",
                 dirty: "",
                 fork_revision: "fork",
+                completion: PIN,
                 host: "CPU=x\n",
                 rustc: "rustc",
                 cargo: "cargo",
@@ -1504,6 +1560,37 @@ mod tests {
         assert!(text.contains("stderr ``.\n"));
         assert!(text.contains("Dump file `.zcompdump` must be a non-empty file.\n"));
         assert!(!text.contains("file.."));
+    }
+
+    #[test]
+    fn compatible_completion_is_shared_without_replacing_other_functions() {
+        assert_eq!(pin_for_version("zsh 5.9 (x86_64-ubuntu-linux-gnu)"), ZSH_59);
+        assert_eq!(pin_for_version("zsh 5.9.1"), PIN);
+        for file in [
+            "Completion/compinit",
+            "Completion/compdump",
+            "Completion/compaudit",
+        ] {
+            assert_eq!(function_pin(file, ZSH_59), ZSH_59);
+            assert_eq!(function_pin(file, PIN), PIN);
+        }
+        assert_eq!(function_pin("Functions/Misc/colors", ZSH_59), PIN);
+    }
+
+    #[test]
+    fn paired_ratios_require_complete_matches_and_nonzero_reference() {
+        assert_eq!(
+            paired_stats(Some(1200), Some(2400), true),
+            "1.200 | 2.400 | 0.500"
+        );
+        assert_eq!(
+            paired_stats(Some(1200), Some(2400), false),
+            "1.200 | 2.400 | n/a"
+        );
+        assert_eq!(
+            paired_stats(Some(1200), Some(0), true),
+            "1.200 | 0.000 | n/a"
+        );
     }
 
     #[test]

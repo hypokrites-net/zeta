@@ -3588,6 +3588,20 @@ fn line_subscripts_select_complete_lines_in_scalar_conditions() {
 }
 
 #[test]
+fn nested_command_substitution_splits_before_join_unless_quoted() {
+    expect(
+        r#"joined=${(j:,:)$(print -l beta alpha)}
+           print -r -- "$joined"
+           print -r -- ${(j:,:)"$(print -l beta alpha)"}
+           print -r -- "${(j:,:)$(print -l beta alpha)}"
+           IFS=:
+           print -r -- ${(j:,:)$(print -r -- 'one two:three')}"#,
+        0,
+        "beta,alpha\nbeta\nalpha\nbeta\nalpha\none two,three\n",
+    );
+}
+
+#[test]
 fn quoted_evaluation_preserves_multiline_command_substitution() {
     expect(
         r#"f() { print hi; }; spec='$(functions)'; definitions=$(typeset -f)

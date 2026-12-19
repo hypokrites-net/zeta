@@ -1,4 +1,4 @@
-//! Wall time to the last terminal write. The quiet interval confirms settlement.
+//! First response and last terminal write. The quiet interval confirms settlement.
 use std::{
     env,
     ffi::OsStr,
@@ -36,10 +36,11 @@ fn settled(
     input: &mut fs::File,
     start: Instant,
     startup: bool,
-) -> io::Result<Duration> {
+) -> io::Result<(Duration, Duration)> {
     let quiet = Duration::from_millis(if startup { 600 } else { 150 });
     let deadline = start + Duration::from_secs(if startup { 60 } else { 5 });
     let mut bytes = Vec::new();
+    let mut first = None;
     let mut last: Option<Instant> = None;
     let mut ready = !startup;
     loop {
@@ -51,6 +52,7 @@ fn settled(
                 if now < start {
                     return Err(io::Error::other("unsolicited output between keys"));
                 }
+                first.get_or_insert(now);
                 last = Some(now);
                 bytes.extend(chunk);
                 if bytes.ends_with(b"\x1b[c") {
@@ -66,7 +68,7 @@ fn settled(
                 bytes.drain(..bytes.len().saturating_sub(13));
             }
             Err(RecvTimeoutError::Timeout) if ready && end < deadline => {
-                return Ok(last.unwrap() - start);
+                return Ok((first.unwrap() - start, last.unwrap() - start));
             }
             Err(_) => return Err(io::Error::other("missing or unsettled terminal output")),
         }
@@ -77,6 +79,7 @@ fn settled(
 }
 struct Sample {
     start: Duration,
+    first: Vec<Duration>,
     keys: Vec<Duration>,
     child: Option<Vec<Duration>>,
 }
@@ -221,10 +224,9 @@ impl Trial {
     }
     fn prepare(self, home: &Path, reference: &Path) -> io::Result<std::ffi::OsString> {
         for rc in ["zshrc", "zshenv"] {
-            fs::copy(
-                reference.join(format!("{rc}.reference")),
-                home.join(format!(".{rc}")),
-            )?;
+            // Native zsh treats a CR from a Windows checkout as shell input.
+            let text = fs::read_to_string(reference.join(format!("{rc}.reference")))?;
+            fs::write(home.join(format!(".{rc}")), text.replace("\r\n", "\n"))?;
         }
         let repeated = self.repeated();
         seed_history(home, repeated)?;
@@ -261,30 +263,47 @@ impl Trial {
     }
 }
 
+struct Fixture<'a> {
+    reference: &'a Path,
+    forks: &'a Path,
+    cache: &'a Path,
+    functions: PathBuf,
+}
+
+impl Fixture<'_> {
+    fn function_env(&self) -> (&'static str, Option<&OsStr>) {
+        // In a user namespace root-owned ancestors may map to nobody.
+        // Give both Unix PTYs the staged source files explicitly.
+        let key = if cfg!(unix) {
+            "FPATH"
+        } else {
+            "ZETA_ZSH_TEST_DIR"
+        };
+        (key, Some(self.functions.as_os_str()))
+    }
+}
+
 fn measure(
     shell: &OsStr,
-    reference: &Path,
-    forks: &Path,
-    cache: &Path,
+    fixture: &Fixture<'_>,
     powerline: bool,
     child_clock: bool,
     trial: Trial,
 ) -> io::Result<Sample> {
     let home = tempfile::tempdir()?;
-    let path = trial.prepare(home.path(), reference)?;
+    let path = trial.prepare(home.path(), fixture.reference)?;
     let render_path = |p: &Path| {
         p.to_string_lossy()
             .trim_start_matches(r"\\?\")
             .replace('\\', "/")
     };
     let home_var = render_path(home.path());
-    let plugins = render_path(forks);
+    let plugins = render_path(fixture.forks);
     let stamps = home.path().join("writes.bin");
     if child_clock {
         fs::File::create(&stamps)?;
     }
     let ready = home.path().join("preparing");
-    let functions = xtask::shell_test_dir()?;
     // A trace file named by the caller reaches the shell; otherwise none.
     let trace = env::var_os("ZETA_TRACE_KEYS");
     let env = [
@@ -299,12 +318,10 @@ fn measure(
         ),
         ("HOME", Some(OsStr::new(&home_var))),
         ("ZDOTDIR", Some(OsStr::new(&home_var))),
-        ("XDG_CACHE_HOME", Some(cache.as_os_str())),
-        ("LOCALAPPDATA", Some(cache.as_os_str())),
+        ("XDG_CACHE_HOME", Some(fixture.cache.as_os_str())),
+        ("LOCALAPPDATA", Some(fixture.cache.as_os_str())),
         ("ZSH_FORKS", Some(OsStr::new(&plugins))),
-        // Without an installed zsh beside the binary, compinit and the
-        // plugins' autoloads come from the fork's Functions tree.
-        ("ZETA_ZSH_TEST_DIR", Some(functions.as_os_str())),
+        fixture.function_env(),
         ("TERM", Some(OsStr::new("xterm-256color"))),
         ("NO_POWERLINE", (!powerline).then(|| OsStr::new("1"))),
         ("ZETA_TRACE_KEYS", trace.as_deref()),
@@ -318,7 +335,7 @@ fn measure(
         let (tx, rx) = mpsc::sync_channel(128);
         drain = Some(thread::spawn(move || forward(output, tx)));
         let result = (|| {
-            let start = settled(&rx, input, start, true)?;
+            let (_, start) = settled(&rx, input, start, true)?;
             if trial.overlap {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while !ready.is_file() {
@@ -328,6 +345,7 @@ fn measure(
                     thread::sleep(Duration::from_millis(1));
                 }
             }
+            let mut first = Vec::new();
             let mut keys = Vec::new();
             let mut sends = Vec::new();
             for (index, &key) in KEYS.iter().enumerate() {
@@ -337,7 +355,9 @@ fn measure(
                 input.write_all(&[key])?;
                 sends.push(sent);
                 if trial.gap_ms == 150 {
-                    keys.push(settled(&rx, input, sent, false)?);
+                    let (response, last) = settled(&rx, input, sent, false)?;
+                    first.push(response);
+                    keys.push(last);
                 } else if index + 1 < KEYS.len() {
                     thread::sleep(
                         (sent + Duration::from_millis(trial.gap_ms))
@@ -356,6 +376,7 @@ fn measure(
             windows.push(zeta_exec::zle::performance_nanos());
             Ok(Sample {
                 start,
+                first,
                 keys,
                 child: None,
             })
@@ -428,6 +449,19 @@ fn child_latencies(bytes: &[u8], windows: &[(u64, u64)]) -> io::Result<Vec<Durat
 }
 
 impl Sample {
+    fn report_first(&self, shell: &str, powerline: bool) {
+        let times = self
+            .first
+            .iter()
+            .map(|t| format!("{:.6}", t.as_secs_f64() * 1000.))
+            .collect::<Vec<_>>();
+        println!(
+            "first-write {shell} powerline={powerline} start_ms={:.6} keys_ms={}",
+            self.start.as_secs_f64() * 1000.,
+            times.join(" ")
+        );
+    }
+
     fn accumulate(&self, worst: &mut [Duration]) -> io::Result<()> {
         #[cfg(windows)]
         let times = self
@@ -528,19 +562,25 @@ pub(super) fn run() -> io::Result<bool> {
         cfg!(unix).then(|| env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into()))
     });
     let cache = tempfile::tempdir()?;
+    #[cfg(unix)]
+    let functions = super::operator_bench::stage_functions(
+        &forks,
+        cache.path(),
+        super::operator_bench::completion_pin(zsh.as_deref()),
+    )?;
+    #[cfg(windows)]
+    let functions = xtask::shell_test_dir()?;
+    let fixture = Fixture {
+        reference: &reference,
+        forks: &forks,
+        cache: cache.path(),
+        functions,
+    };
     run_trials(
         binary.as_os_str(),
         zsh.as_deref(),
         |shell, powerline, child_clock, trial| {
-            measure(
-                shell,
-                &reference,
-                &forks,
-                cache.path(),
-                powerline,
-                child_clock,
-                trial,
-            )
+            measure(shell, &fixture, powerline, child_clock, trial)
         },
     )
 }
@@ -558,6 +598,9 @@ fn run_trials(
             let run = index + 1;
             println!("gap={} ms long_path={}", trial.gap_ms, trial.long_path);
             let sample = measure(binary, powerline, cfg!(windows), trial)?;
+            if !trial.repeated() && !trial.overlap {
+                sample.report_first("zeta", powerline);
+            }
             if trial.overlap {
                 println!("Standby preparation overlap trial");
             }
@@ -635,6 +678,7 @@ fn run_trials(
             for _ in 0..3 {
                 let sample = measure(zsh, powerline, false, trials().next().unwrap())
                     .map_err(|e| io::Error::other(format!("native zsh {zsh:?}: {e}")))?;
+                sample.report_first("zsh", powerline);
                 native = native.max(sample.start);
             }
             println!("worst startup: zeta {slowest_start:?}, zsh {native:?}");
@@ -675,7 +719,7 @@ fn full_benchmark_queue_drains_without_printing_the_transcript() {
 
 #[cfg(test)]
 #[test]
-fn settling_uses_the_last_output_timestamp_and_excludes_quiet_time() {
+fn settling_records_first_and_last_output_and_excludes_quiet_time() {
     let start = Instant::now() - Duration::from_secs(1);
     let (tx, rx) = mpsc::channel();
     let mut input = tempfile::tempfile().unwrap();
@@ -683,7 +727,10 @@ fn settling_uses_the_last_output_timestamp_and_excludes_quiet_time() {
         tx.send((start + Duration::from_micros(50), vec![b'e']))
             .unwrap();
         tx.send((start + latency, vec![b'c'])).unwrap();
-        assert_eq!(settled(&rx, &mut input, start, false).unwrap(), latency);
+        assert_eq!(
+            settled(&rx, &mut input, start, false).unwrap(),
+            (Duration::from_micros(50), latency)
+        );
     }
 }
 
@@ -702,6 +749,7 @@ fn child_gate_uses_last_write_in_each_key_window() {
 fn gate_uses_the_platform_clock_and_keeps_the_worst_sample() {
     let sample = Sample {
         start: Duration::ZERO,
+        first: Vec::new(),
         keys: vec![LIMIT * 4, LIMIT * 5],
         child: Some(vec![LIMIT, LIMIT * 2]),
     };
@@ -828,6 +876,48 @@ fn gate_preserves_met_targets_and_bounds_slower_prefixes() {
     assert_eq!(key_limit(0, true), Duration::from_micros(5875));
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_reference_sets_explicit_fpath_for_both_shells() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let functions = dir.join("private/functions");
+    let fixture = Fixture {
+        reference: dir,
+        forks: dir,
+        cache: dir,
+        functions: functions.clone(),
+    };
+    assert_eq!(
+        fixture.function_env(),
+        ("FPATH", Some(functions.as_os_str()))
+    );
+}
+
+#[test]
+fn staged_reference_uses_shell_line_endings() {
+    let reference = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for name in ["zshrc", "zshenv"] {
+        fs::write(
+            reference.path().join(format!("{name}.reference")),
+            b"# rc\r\nx=1\r\n",
+        )
+        .unwrap();
+    }
+    trials()
+        .next()
+        .unwrap()
+        .prepare(home.path(), reference.path())
+        .unwrap();
+    for name in ["zshrc", "zshenv"] {
+        assert_eq!(
+            fs::read(home.path().join(format!(".{name}"))).unwrap(),
+            b"# rc\nx=1\n"
+        );
+    }
+}
+
 #[test]
 fn measured_trials_wire_history_requests_and_live_path_together() {
     let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/keybench");
@@ -865,6 +955,7 @@ fn trial_exit_accepts_the_baseline_and_rejects_a_single_key_regression() {
             times[index] = key_limit(index, powerline) + Duration::from_nanos(u64::from(over));
             Ok(Sample {
                 start: Duration::ZERO,
+                first: Vec::new(),
                 keys: times.clone(),
                 child: Some(times),
             })
@@ -885,6 +976,7 @@ fn a_failed_native_start_is_an_error_that_names_the_shell() {
             }
             Ok(Sample {
                 start: Duration::ZERO,
+                first: Vec::new(),
                 keys: vec![Duration::ZERO; KEYS.len()],
                 child: Some(vec![Duration::ZERO; KEYS.len()]),
             })
@@ -908,6 +1000,7 @@ fn an_isolated_key_spike_is_remeasured_in_the_same_trial() {
         }
         Ok(Sample {
             start: Duration::ZERO,
+            first: Vec::new(),
             keys: times.clone(),
             child: Some(times),
         })
@@ -922,6 +1015,7 @@ fn missing_windows_cannot_pass_on_a_retry() {
     for times in [vec![Duration::MAX], vec![]] {
         let sample = Sample {
             start: Duration::ZERO,
+            first: Vec::new(),
             keys: times.clone(),
             child: Some(times),
         };
