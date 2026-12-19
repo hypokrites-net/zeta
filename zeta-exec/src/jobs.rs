@@ -1669,7 +1669,13 @@ impl Shell<'_> {
             && let Form::Simple(parts) = &cmd.form
             && matches!(parts.first(), Some(Part::Word(name)) if name.starts_with('%'))
         {
-            let prepared = self.prepare(parts, fds, &mut HashMap::new(), &mut None)?;
+            let prepared = self.prepare(
+                parts,
+                !cmd.redirections.is_empty(),
+                fds,
+                &mut HashMap::new(),
+                &mut None,
+            )?;
             let mut io = Redirections::new(fds.clone(), Connected::new());
             io.apply(self, &cmd.redirections)?;
             let disown = item.end == Terminator::Disown;
