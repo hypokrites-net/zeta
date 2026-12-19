@@ -1,54 +1,65 @@
 // zformat follows Src/Modules/zutil.c. Copyright (c) 1999 Sven Wischnowsky.
 // See LICENSE.md.
 use super::*;
-use std::iter::Peekable;
-use std::str::Chars;
+use std::iter::{Copied, Peekable};
+use std::slice::Iter;
 
-fn digits(input: &mut Peekable<Chars<'_>>) -> Option<usize> {
+type Input<'a> = Peekable<Copied<Iter<'a, u8>>>;
+
+fn columns(value: &[u8], multibyte: bool) -> usize {
+    if !multibyte {
+        return value.len();
+    }
+    value
+        .utf8_chunks()
+        .map(|chunk| unicode_width::UnicodeWidthStr::width(chunk.valid()) + chunk.invalid().len())
+        .sum()
+}
+
+fn digits(input: &mut Input<'_>) -> Option<usize> {
     let mut value = None;
-    while let Some(c) = input.next_if(char::is_ascii_digit) {
-        value =
-            Some((value.unwrap_or(0usize) * 10 + c.to_digit(10).unwrap() as usize).min(1_000_000));
+    while let Some(c) = input.next_if(u8::is_ascii_digit) {
+        value = Some((value.unwrap_or(0usize) * 10 + usize::from(c - b'0')).min(1_000_000));
     }
     value
 }
 struct Formatter<'a> {
-    specs: BTreeMap<char, (&'a str, bool)>,
+    specs: BTreeMap<u8, (&'a [u8], bool)>,
     length: bool,
     quote_literal: bool,
 }
 impl Formatter<'_> {
     fn part(
         &self,
-        input: &mut Peekable<Chars<'_>>,
-        stop: Option<char>,
+        input: &mut Input<'_>,
+        stop: Option<u8>,
         sh: &mut Shell<'_>,
         depth: usize,
-    ) -> Result<String> {
+    ) -> Result<Vec<u8>> {
         if depth > 64 {
             return Err(Fault::error("format nested too deeply"));
         }
-        let mut out = String::new();
+        let mut out = Vec::new();
         while let Some(c) = input.next() {
             if Some(c) == stop {
                 return Ok(out);
             }
-            if c != '%' {
+            if c != b'%' {
                 out.push(c);
                 continue;
             }
             let original = input.clone();
-            let right = input.next_if_eq(&'-').is_some();
+            let right = input.next_if_eq(&b'-').is_some();
             let width = digits(input);
-            let precision = if input.next_if_eq(&'.').is_some() {
+            let precision = if input.next_if_eq(&b'.').is_some() {
                 digits(input)
             } else {
                 None
             };
             match input.next() {
-                Some('(') if input.peek().is_none() => out.push_str("%("),
-                Some('(') => {
-                    let negative = input.next_if_eq(&'-').is_some() || right;
+                Some(b'(') if input.peek().is_none() => out.extend_from_slice(b"%("),
+                Some(b'(') => {
+                    let negative = input.next_if_eq(&b'-').is_some() || right;
                     let limit = digits(input).or(width).unwrap_or(0) as i64;
                     let key = input
                         .next()
@@ -56,44 +67,48 @@ impl Formatter<'_> {
                     let sep = input
                         .next()
                         .ok_or_else(|| Fault::error("missing separator"))?;
-                    let value = self.specs.get(&key).map_or("", |s| s.0);
+                    let value = self.specs.get(&key).map_or(&b""[..], |s| s.0);
                     let yes = if self.length {
-                        let n = value.chars().count() as i64;
+                        let n = columns(value, sh.options.contains("multibyte")) as i64;
                         if negative { n <= limit } else { n > limit }
                     } else {
-                        sh.math(value)?.integer() == if negative { -limit } else { limit }
+                        sh.math(text(value)?)?.integer() == if negative { -limit } else { limit }
                     };
                     let left = self.part(input, Some(sep), sh, depth + 1)?;
-                    let other = self.part(input, Some(')'), sh, depth + 1)?;
-                    out.push_str(if yes { &left } else { &other });
+                    let other = self.part(input, Some(b')'), sh, depth + 1)?;
+                    out.extend_from_slice(if yes { &left } else { &other });
                 }
                 Some(key) if self.specs.contains_key(&key) => {
                     let (value, quoted) = self.specs[&key];
-                    let value: String = value
-                        .chars()
-                        .take(precision.unwrap_or(usize::MAX))
-                        .collect();
-                    let pad = " ".repeat(width.unwrap_or(0).saturating_sub(value.chars().count()));
+                    // Field limits count bytes, even when precision splits a
+                    // character. Escaped percent signs don't consume width.
+                    let value = &value[..precision.unwrap_or(value.len()).min(value.len())];
+                    let pad = width.unwrap_or(0).saturating_sub(value.len());
                     if right {
-                        out.push_str(&pad);
+                        out.extend(std::iter::repeat_n(b' ', pad));
                     }
                     if quoted {
-                        out.push_str(&value.replace('%', "%%"));
+                        for &byte in value {
+                            out.push(byte);
+                            if byte == b'%' {
+                                out.push(byte);
+                            }
+                        }
                     } else {
-                        out.push_str(&value);
+                        out.extend_from_slice(value);
                     }
                     if !right {
-                        out.push_str(&pad);
+                        out.extend(std::iter::repeat_n(b' ', pad));
                     }
                 }
-                Some(c @ ('%' | ')')) if width.is_none() && !right => {
+                Some(c @ (b'%' | b')')) if width.is_none() && !right => {
                     out.push(c);
-                    if c == '%' && self.quote_literal {
+                    if c == b'%' && self.quote_literal {
                         out.push(c);
                     }
                 }
                 _ => {
-                    out.push('%');
+                    out.push(b'%');
                     *input = original;
                 }
             }
@@ -124,17 +139,6 @@ impl Shell<'_> {
             return Err(Fault::error("not enough arguments"));
         };
         let p = text(p)?;
-        let single_byte = std::str::from_utf8(fmt).is_err()
-            || specs.iter().any(|v| std::str::from_utf8(v).is_err());
-        let decode = |s: &[u8]| {
-            if single_byte {
-                s.iter().copied().map(char::from).collect()
-            } else {
-                String::from_utf8_lossy(s).into_owned()
-            }
-        };
-        let format = decode(fmt);
-        let fmt = format.as_str();
         if flags.contains('a') {
             if flags.contains(['q', 'Q']) {
                 return Err(Fault::error("-qQ not allowed with -a"));
@@ -142,33 +146,35 @@ impl Shell<'_> {
             let mut items = vec![];
             let mut width = 0;
             for v in specs {
-                let mut key = String::new();
-                let mut chars = text(v)?.chars();
+                let mut key = Vec::new();
+                let mut chars = v.iter();
                 let mut tail = None;
-                while let Some(c) = chars.next() {
-                    if c == '\\' {
-                        key.push(chars.next().unwrap_or(c));
-                    } else if c == ':' {
-                        tail = Some(chars.as_str().to_owned());
+                while let Some(&c) = chars.next() {
+                    if c == b'\\' {
+                        key.push(chars.next().copied().unwrap_or(c));
+                    } else if c == b':' {
+                        let rest = chars.as_slice();
+                        tail = (!rest.is_empty()).then_some(rest);
                         break;
                     } else {
                         key.push(c);
                     }
                 }
+                let len = columns(&key, self.options.contains("multibyte"));
                 if tail.is_some() {
-                    width = width.max(key.chars().count());
+                    width = width.max(len);
                 }
-                items.push((key, tail));
+                items.push((key, len, tail));
             }
             let values = items
                 .into_iter()
-                .map(|(mut k, v)| {
+                .map(|(mut k, len, v)| {
                     if let Some(v) = v {
-                        k.push_str(&" ".repeat(width - k.chars().count()));
-                        k.push_str(fmt);
-                        k.push_str(&v);
+                        k.extend(std::iter::repeat_n(b' ', width - len));
+                        k.extend_from_slice(fmt);
+                        k.extend_from_slice(v);
                     }
-                    k.into_bytes()
+                    k
                 })
                 .collect();
             self.assign(p, Data::Array(values), false, fds)?;
@@ -181,40 +187,91 @@ impl Shell<'_> {
                 length: flags.contains('F'),
                 quote_literal: flags.contains('q'),
             };
-            let specs: Vec<_> = specs.iter().map(|s| decode(s)).collect();
-            for s in &specs {
-                let split = s
-                    .trim_start_matches('%')
-                    .chars()
-                    .next()
-                    .map(char::len_utf8)
-                    .unwrap_or(0)
-                    + s.bytes().take_while(|&b| b == b'%').count();
-                let (key, tail) = s.split_at(split);
-                let value = tail
-                    .strip_prefix(':')
-                    .ok_or_else(|| Fault::error(format!("invalid spec: {s}")))?;
-                let n = key.bytes().take_while(|&b| b == b'%').count();
-                let mut chars = key[n..].chars();
-                let Some(key) = chars.next().filter(|c| {
-                    !c.is_ascii_digit() && !"%-.)".contains(*c) && chars.next().is_none()
-                }) else {
-                    return Err(Fault::error(format!("invalid spec: {s}")));
+            for s in specs {
+                let n = s.iter().take_while(|&&b| b == b'%').count();
+                let invalid = || {
+                    let visible: Vec<_> = s
+                        .iter()
+                        .copied()
+                        .flat_map(expansion::visible_byte)
+                        .collect();
+                    Fault::error(format!(
+                        "invalid spec: {}",
+                        String::from_utf8_lossy(&visible)
+                    ))
                 };
-                formatter
-                    .specs
-                    .insert(key, (value, n == 1 || n == 0 && flags.contains(['q', 'Q'])));
+                let [key, b':', value @ ..] = &s[n..] else {
+                    return Err(invalid());
+                };
+                if key.is_ascii_digit() || b"%-.)".contains(key) {
+                    return Err(invalid());
+                }
+                formatter.specs.insert(
+                    *key,
+                    (value, n == 1 || n == 0 && flags.contains(['q', 'Q'])),
+                );
             }
             let value = formatter
-                .part(&mut fmt.chars().peekable(), None, self, 0)
-                .map_err(|_| Fault::error(format!("malformed format string: {fmt}")))?;
-            let bytes = if single_byte {
-                value.chars().map(|c| c as u8).collect()
-            } else {
-                value.into_bytes()
-            };
-            self.assign(p, Data::Scalar(bytes), false, fds)?;
+                .part(&mut fmt.iter().copied().peekable(), None, self, 0)
+                .map_err(|_| {
+                    Fault::error(format!(
+                        "malformed format string: {}",
+                        String::from_utf8_lossy(fmt)
+                    ))
+                })?;
+            self.assign(p, Data::Scalar(value), false, fds)?;
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::eval_at;
+
+    #[test]
+    fn field_width_and_precision_count_bytes_even_inside_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        for (option, fmt, expected) in [
+            (
+                "-f",
+                "<%3x>|<%-4.2x>|<%.1x>",
+                &b"<\xc3\xa9 >|<  \xc3\xa9>|<\xc3>"[..],
+            ),
+            (
+                "-F",
+                "<%3x>|<%-4.2x>|<%.1x>|%(1x.y.n)",
+                b"<\xc3\xa9 >|<  \xc3\xa9>|<\xc3>|n",
+            ),
+        ] {
+            let args = [option, "v", fmt, "x:é"].map(|s| s.as_bytes().to_vec());
+            state.shell.zformat(&args, &state.fds).unwrap();
+            assert_eq!(state.shell.get("v").unwrap().scalar(), expected);
+        }
+    }
+
+    #[test]
+    fn alignment_uses_display_columns_and_ignores_empty_descriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"zformat -a a ' | ' 'é:one' '界:two' 'abc:three' 'alone' 'longlong:' ':empty' 'a\:b:tail' 'x:foo\:bar'
+               print -rl -- "$a[@]"
+               zformat -F out '%(1x.y.n)' x:界; print -r -- $out"#,
+            dir.path(),
+        );
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "é   | one\n界  | two\nabc | three\nalone\nlonglong\n    | empty\na:b | tail\nx   | foo\\:bar\ny\n"
+        );
+    }
+
+    #[test]
+    fn specifier_must_fit_in_one_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, _, _) = eval_at("zformat -F out '%é' é:ok", dir.path());
+        assert_eq!(status.last, 1);
     }
 }
