@@ -208,6 +208,15 @@ fn terminal_integration_marks_commands_and_prompts() {
     assert!(!out.contains("\x1b]133;") && !out.contains("\x1b]7;") && !out.contains("\x1b[>4"));
 }
 
+// A widget refresh can put prompt and input bytes between cursor changes.
+fn cursor_forms(output: &[u8]) -> Vec<u8> {
+    output
+        .windows(5)
+        .filter(|s| s.starts_with(b"\x1b[") && s.ends_with(b" q"))
+        .map(|s| s[2])
+        .collect()
+}
+
 #[test]
 fn cursor_form_uses_widget_context_until_unset() {
     let mut s = session();
@@ -229,7 +238,7 @@ fn cursor_form_uses_widget_context_until_unset() {
     t.keys(b"\x18rex\x18fit\r");
     s.edit(&mut t).unwrap();
     let output = String::from_utf8_lossy(&t.output);
-    assert!(output.contains("\x1b[6 q\x1b[4 q\x1b[6 q"), "{output:?}");
+    assert_eq!(cursor_forms(&t.output), b"6460", "{output:?}");
     assert_eq!(s.shell.setting("CURSOR_FORM", ""), "outer");
 }
 
@@ -246,13 +255,7 @@ fn cursor_form_tracks_keymaps_and_pending_input() {
     t.keys(b"FiR\r");
     s.edit(&mut t).unwrap();
     let output = String::from_utf8_lossy(&t.output);
-    let forms: Vec<_> = t
-        .output
-        .windows(5)
-        .filter(|s| s.starts_with(b"\x1b[") && s.ends_with(b" q"))
-        .map(|s| s[2])
-        .collect();
-    assert_eq!(forms, b"624230", "{output:?}");
+    assert_eq!(cursor_forms(&t.output), b"624230", "{output:?}");
     assert!(output.ends_with("\x1b[0 q\x1b[?12ldone"));
 }
 
@@ -922,7 +925,7 @@ fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
     compinit_with_plugin(plugin.path());
 }
 
-fn compinit_with_plugin(plugins: &std::path::Path) {
+fn completion_session(home: &std::path::Path) -> Interactive {
     let root = xtask::test_dir().canonicalize().unwrap();
     let dir = root.parent().unwrap().join("Completion");
     let dir = dir
@@ -931,14 +934,221 @@ fn compinit_with_plugin(plugins: &std::path::Path) {
         .replace('\\', "/")
         .trim_start_matches("//?/")
         .replace('\'', "'\\''");
-    let tmp = tempdir().unwrap();
-    let mut s = plugin_session(tmp.path());
+    let mut s = plugin_session(home);
     eval(
         &mut s,
         &format!(
             "ZDOTDIR=.; fpath=('{dir}' '{dir}/Base/Core' '{dir}/Base/Completer' '{dir}/Base/Utility' '{dir}/Zsh/Command' '{dir}/Zsh/Context' '{dir}/Zsh/Type' '{dir}/Unix/Type' '{dir}/Base/Type'); autoload -Uz compinit; compinit -D -C"
         ),
     );
+    s
+}
+
+// The zsh 5.9 PTY shows the typed command before the reporting widget
+// prints, even when Tab and the remaining keys arrive in the same burst.
+// Record the terminal and the widget's stdout in order, without a PTY.
+fn completion_burst(s: &mut Interactive, keys: &str) -> String {
+    eval(
+        s,
+        r#"
+        bindkey -e
+        PS1='>'
+        setopt noalwayslastprompt listrowsfirst completeinword
+        zstyle ':completion:*' group-name ''
+        zstyle ':completion:*:descriptions' format 'DESCRIPTION:{%d}'
+        zstyle ':completion:*:messages' format 'MESSAGE:{%d}'
+        zstyle ':completion:*:default' list-colors 'lc=<' 'rc=>' 'ec=;\n' 'no=NO' 'di=DI' 'fi=FI'
+        report() {
+            print -r -- '<tab>'
+            zle complete-word
+            print -r -- "line: {$LBUFFER}{$RBUFFER}"
+            zle clear-screen
+            zle -R
+        }
+        zle -N report
+        bindkey '^I' report
+        "#,
+    );
+    let mut t = Scripted {
+        direct: true,
+        size: Some((80, 24)),
+        transcript: Some(platform::file(&s.fds, 1).unwrap().try_clone().unwrap()),
+        ..Default::default()
+    };
+    t.events.push_back(Input::Timeout); // first prompt, then the burst
+    t.keys(keys.as_bytes());
+    t.keys(b"\x03\x04"); // discard the line without executing it
+    s.edit(&mut t).unwrap();
+    let transcript = output(s, 1).replace("\r\n", "\n");
+    let (before, records) = transcript.split_once("<tab>").unwrap();
+    assert!(
+        before.ends_with(keys.split_once('\t').unwrap().0),
+        "{transcript:?}"
+    );
+    records.to_owned()
+}
+
+fn completion_lines(records: &str) -> Vec<&str> {
+    records
+        .lines()
+        .filter_map(|l| l.strip_prefix("line: "))
+        .collect()
+}
+
+#[test]
+fn completion_burst_y01_files_and_menu() {
+    let dir = tempdir().unwrap();
+    let mut s = completion_session(dir.path());
+    for i in 1..=2 {
+        fs::create_dir(dir.path().join(format!("dir{i}"))).unwrap();
+        fs::write(dir.path().join(format!("file{i}")), []).unwrap();
+    }
+    let records = completion_burst(&mut s, ": \t\t\t\t\t\t\t");
+    assert_eq!(
+        completion_lines(&records),
+        [
+            "{: }{}",
+            "{: dir1/}{}",
+            "{: dir2/}{}",
+            "{: file1}{}",
+            "{: file2}{}",
+            "{: dir1/}{}",
+            "{: dir2/}{}"
+        ]
+    );
+    let list = "DESCRIPTION:{file}\n<DI>dir1;\n<DI>dir2;\n<FI>file1;\n<FI>file2;";
+    assert!(
+        records.split("<tab>").next().unwrap().contains(list),
+        "{records:?}"
+    );
+    assert_eq!(records.matches(list).count(), 1);
+}
+
+#[test]
+fn completion_burst_y02_invalid_matcher() {
+    let dir = tempdir().unwrap();
+    let mut s = completion_session(dir.path());
+    eval(
+        &mut s,
+        r#"_tst() {
+        compadd -M 'z:' - IndianRed IndianRed2 IndianRed3 IndianRed4
+        print -r -- "INSERT_POSITIONS:{$compstate[insert_positions]}"
+    }
+    compdef _tst tst"#,
+    );
+    let records = completion_burst(&mut s, "tst \t");
+    assert_eq!(completion_lines(&records), ["{tst }{}"]);
+    assert!(records.contains("INSERT_POSITIONS:{}\n"));
+    assert_eq!(
+        output(&s, 2).trim(),
+        "_tst:compadd: unknown match specification character `z'"
+    );
+}
+
+#[test]
+fn completion_burst_y03_non_option_argument() {
+    let dir = tempdir().unwrap();
+    let mut s = completion_session(dir.path());
+    eval(
+        &mut s,
+        "_tst() { _arguments ':desc1:(arg1)' }; compdef _tst tst",
+    );
+    let records = completion_burst(
+        &mut s,
+        "tst \t\x17a\t\x17ar\t\x17arg\t\x17arg1\t\x17r\t\x17x\t \ty \t",
+    );
+    assert_eq!(
+        completion_lines(&records),
+        [
+            "{tst arg1 }{}",
+            "{tst arg1 }{}",
+            "{tst arg1 }{}",
+            "{tst arg1 }{}",
+            "{tst arg1 }{}",
+            "{tst r}{}",
+            "{tst x}{}",
+            "{tst x }{}",
+            "{tst x y }{}"
+        ]
+    );
+    assert_eq!(records.matches("MESSAGE:{no more arguments}").count(), 2);
+}
+
+#[test]
+fn completion_burst_y04_standalone_regex() {
+    let dir = tempdir().unwrap();
+    let mut s = completion_session(dir.path());
+    eval(
+        &mut s,
+        r#"setopt extendedglob
+        _regex_arguments _tst /$'[^\0]#\0'/ /one/ ':first:first:(one)'
+        compdef _tst tst"#,
+    );
+    assert_eq!(
+        completion_lines(&completion_burst(&mut s, "tst \t")),
+        ["{tst one }{}"]
+    );
+}
+
+#[test]
+fn completion_burst_y05_escaped_colon() {
+    let dir = tempdir().unwrap();
+    let mut s = completion_session(dir.path());
+    eval(
+        &mut s,
+        r#"_tst() { _describe desc '(a b:descb "c\:c:descc")' }; compdef _tst tst"#,
+    );
+    let records = completion_burst(&mut s, "tst \t");
+    assert_eq!(completion_lines(&records), ["{tst }{}"]);
+    assert!(
+        records.contains("DESCRIPTION:{desc}\n<NO>b    -- descb;\n<NO>c:c  -- descc;\n<NO>a;"),
+        "{records:?}"
+    );
+}
+
+#[test]
+fn completion_burst_y06_values() {
+    let dir = tempdir().unwrap();
+    let mut s = completion_session(dir.path());
+    eval(&mut s, "_tst() { _values desc a b }; compdef _tst tst");
+    let records = completion_burst(&mut s, "tst \t");
+    assert_eq!(completion_lines(&records), ["{tst }{}"]);
+    assert!(records.contains("DESCRIPTION:{desc}\n<NO>a;\n<NO>b;"));
+}
+
+#[test]
+fn completion_burst_y07_call_program() {
+    // Stock 5.9 uses $() for the capture. Use shell functions for both
+    // the command being completed and _comp_locale's locale probe.
+    for (args, expected) in [
+        ("a b c", "<a><b><c>"),
+        ("'a b c'", "<a><b><c>"),
+        ("'\"a b c\"'", "<a b c>"),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut s = completion_session(dir.path());
+        eval(
+            &mut s,
+            &format!(
+                r#"
+            locale() {{ return 1 }}
+            pp() {{ printf '<%s>' "$@"; print }}
+            _tst() {{ local ret=${{ _call_program tag pp {args} }}; _message - "$ret" }}
+            compdef _tst tst"#
+            ),
+        );
+        let records = completion_burst(&mut s, "tst \t");
+        assert_eq!(completion_lines(&records), ["{tst }{}"]);
+        assert!(
+            records.contains(&format!("MESSAGE:{{{expected}}}")),
+            "{records:?}"
+        );
+    }
+}
+
+fn compinit_with_plugin(plugins: &std::path::Path) {
+    let tmp = tempdir().unwrap();
+    let mut s = completion_session(tmp.path());
     eval(
         &mut s,
         "_sample() { compadd amber azure }; compdef _sample sample",
