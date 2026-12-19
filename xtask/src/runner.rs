@@ -121,6 +121,59 @@ mod tests {
     }
 
     #[test]
+    fn suite_reports_each_case_and_keeps_the_verdict() {
+        let progress = b"Running test: first\nTest successful.\nRunning test: second\n";
+        let finish = b"Test example.ztst failed: bad status\n";
+        let mut report = Vec::new();
+        let input = progress.as_slice().chain(finish.as_slice());
+        let captured = suite_stream(input, &mut report, SUITE_STDOUT_LIMIT).unwrap();
+        assert_eq!(report, [progress.as_slice(), finish].concat());
+        assert_eq!(captured, report);
+
+        // A reader that never sees EOF must still expose the last case.
+        struct Timeout;
+        impl Read for Timeout {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        report.clear();
+        let stalled = progress.as_slice().chain(Timeout);
+        let error = suite_stream(stalled, &mut report, SUITE_STDOUT_LIMIT).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(report, progress);
+    }
+
+    #[test]
+    fn suite_diagnostics_are_capped_once_and_drained() {
+        let warning = b"zsh:ulimit: invalid option: -N31\n";
+        let input = warning.repeat(1024);
+        let mut unread = input.as_slice().chain(io::repeat(0).take(9 * 1024 * 1024));
+        let mut report = Vec::new();
+        suite_stream(&mut unread, &mut report, SUITE_STDERR_LIMIT).unwrap();
+        assert_eq!(unread.get_ref().1.limit(), 0);
+        assert_eq!(&report[..SUITE_STDERR_LIMIT], &input[..SUITE_STDERR_LIMIT]);
+        assert_eq!(
+            &report[SUITE_STDERR_LIMIT..],
+            b"\n[xtask: suite output truncated at 16384 bytes]\n"
+        );
+    }
+
+    #[test]
+    fn oversized_stdout_cannot_end_in_a_false_success_record() {
+        let ok = b"example.ztst: all tests successful.\n";
+        let exact = suite_stream(ok.as_slice(), io::sink(), ok.len()).unwrap();
+        assert_eq!(exact, ok);
+        let input = ok.as_slice().chain(b"more output".as_slice());
+        let captured = suite_stream(input, io::sink(), ok.len()).unwrap();
+        assert!(captured.starts_with(ok));
+        assert_eq!(
+            &captured[ok.len()..],
+            format!("\n[xtask: suite output truncated at {} bytes]\n", ok.len()).as_bytes()
+        );
+    }
+
+    #[test]
     fn oversized_streams_are_drained_before_failure() {
         let mut stream = io::repeat(0).take(9 * 1024 * 1024);
         let error = read_output(&mut stream).expect_err("oversize output accepted");
@@ -190,6 +243,43 @@ fn monitor<T>(
     result
 }
 
+const SUITE_STDOUT_LIMIT: usize = 256 * 1024;
+const SUITE_STDERR_LIMIT: usize = 16 * 1024;
+
+// Forward progress as it arrives, even if a later case times out. Bound
+// each pipe independently so a diagnostic flood cannot bury case results.
+fn suite_stream(
+    mut reader: impl Read,
+    mut report: impl Write,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let start = bytes.len();
+        let keep = n.min(limit - start);
+        bytes.extend_from_slice(&buf[..keep]);
+        if keep < n {
+            // Include the marker in the capture too: a prefix ending with
+            // a success record must never count as a complete transcript.
+            writeln!(bytes, "\n[xtask: suite output truncated at {limit} bytes]")?;
+        }
+        report.write_all(&bytes[start..])?;
+        report.flush()?;
+        if keep < n {
+            io::copy(&mut reader, &mut io::sink())?;
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
 pub(super) fn suite_output(
     command: &mut Command,
     start: std::time::Instant,
@@ -202,8 +292,8 @@ pub(super) fn suite_output(
     let (tree, mut child) = zeta_exec::SuiteTree::spawn(command)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let out = thread::spawn(move || read_output(stdout));
-    let err = thread::spawn(move || read_output(stderr));
+    let out = thread::spawn(move || suite_stream(stdout, io::stdout(), SUITE_STDOUT_LIMIT));
+    let err = thread::spawn(move || suite_stream(stderr, io::stderr(), SUITE_STDERR_LIMIT));
     if !monitor(
         &mut child,
         limit,
