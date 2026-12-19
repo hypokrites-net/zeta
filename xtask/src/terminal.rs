@@ -144,21 +144,32 @@ pub(super) fn filter() -> io::Result<()> {
     io::stdout().write_all(&job_output(&raw))
 }
 
+/// The comptest lines that undo ConPTY's row-end repaint controls.
+const CONPTY_ROW_ENDS: &str = concat!(
+    r"  local __e=$'\e'",
+    "\n",
+    r"  log=${log//${__e}\[K$'\r\n'/$'\r\n'}",
+    "\n",
+    r"  log=${log//${__e}\[K(${__e}\[\?25[hl])#${__e}\[<->\;1H(${__e}\[\?25[hl])#/$'\r\n'}",
+    "\n",
+    r"  log=${log//${__e}\[K(${__e}\[\?25[hl]|${__e}\[<->\;<->H)#/}",
+);
+
 fn conpty_comptest(source: &str) -> io::Result<String> {
-    // The two print records are adjacent lines. ConPTY may erase the rest
-    // of the first row before its CRLF when repainting after clear-screen.
-    // Keep both captured buffers and every printable byte intact.
+    // ConPTY repaints rows. Where a row ends it may erase the rest of the
+    // row (ESC [ K) before the CRLF, or after the erase move the cursor
+    // (ESC [ r ; c H) and show or hide it (ESC [ ? 25 h/l) instead of
+    // sending the CRLF: after the LBUFFER record when repainting after
+    // clear-screen, and inside a widget's own output such as Y02's
+    // COMPADD and INSERT_POSITIONS records. Those controls are the
+    // terminal's, not the shell's. A move to column 1 stands for the line
+    // break it replaced; other moves after an erase are dropped. Every
+    // printable byte and every control not after an erase stays intact.
     let old = "  logs=(${(s:<WIDGET>:)log})";
     if source.matches(old).count() != 1 {
         return Err(io::Error::other("unrecognized comptest buffer records"));
     }
-    Ok(source.replace(
-        old,
-        &format!(
-            "{}\n{old}",
-            r"  log=${log//$'</LBUFFER>\e[K\r\n<RBUFFER>'/$'</LBUFFER>\r\n<RBUFFER>'}"
-        ),
-    ))
+    Ok(source.replace(old, &format!("{CONPTY_ROW_ENDS}\n{old}")))
 }
 
 fn timeout(value: Option<&OsStr>) -> io::Result<Duration> {
@@ -443,7 +454,20 @@ fn conpty_buffer_filter_precedes_upstream_record_matching() {
     let comparison = r"[[ $log = *$'</LBUFFER>\r\n<RBUFFER>'* ]]";
     let source = format!("{split}\n{comparison}");
     let adapted = conpty_comptest(&source).unwrap();
-    assert!(adapted.starts_with(r"  log=${log//$'</LBUFFER>\e[K\r\n<RBUFFER>'/"));
+    // Every row end, not only the LBUFFER record: Y02 records such as
+    // INSERT_POSITIONS end in the same ConPTY erase, or in an erase and a
+    // move to column 1 in place of the CRLF; COMPADD may hold an erase
+    // and a move elsewhere. The rules run in this order.
+    let lines: Vec<&str> = adapted.lines().collect();
+    assert_eq!(
+        lines[..4],
+        [
+            r"  local __e=$'\e'",
+            r"  log=${log//${__e}\[K$'\r\n'/$'\r\n'}",
+            r"  log=${log//${__e}\[K(${__e}\[\?25[hl])#${__e}\[<->\;1H(${__e}\[\?25[hl])#/$'\r\n'}",
+            r"  log=${log//${__e}\[K(${__e}\[\?25[hl]|${__e}\[<->\;<->H)#/}",
+        ]
+    );
     assert!(adapted.ends_with(&source));
     assert!(conpty_comptest(comparison).is_err());
 }

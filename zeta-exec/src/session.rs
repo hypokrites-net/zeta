@@ -125,7 +125,11 @@ impl Shell<'_> {
             }
             let status = sh.last;
             let pipeline = sh.pipeline.clone();
-            let result = sh.call_function(hook, &[mode.to_vec(), value.to_vec()], fds);
+            // zsh runs this hook outside any completion function, so a
+            // compadd in it (as _expand's ~[...] expansion reaches) fails.
+            let result = sh.outside_completion(|sh| {
+                sh.call_function(hook, &[mode.to_vec(), value.to_vec()], fds)
+            });
             if sh.jump.is_some() {
                 return Break(None);
             }

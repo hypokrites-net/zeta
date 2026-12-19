@@ -1701,6 +1701,20 @@ impl Shell<'_> {
         };
         Ok(nth > 0 && matches >= nth)
     }
+    /// Run `f` as zsh runs a hook or substitution function: outside the
+    /// completion function, so compadd and the computil builtins refuse
+    /// (zsh clears incompfunc in callhookfunc and subst_string_by_func).
+    /// The widget's matches are held aside and restored afterwards.
+    pub(crate) fn outside_completion<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let held = self.editor.as_mut().and_then(|e| e.matches.take());
+        let out = f(self);
+        if let Some(matches) = held
+            && let Some(editor) = self.editor.as_mut()
+        {
+            editor.matches = Some(matches);
+        }
+        out
+    }
     pub(crate) fn completion_builtin(
         &mut self,
         name: &str,
@@ -2261,6 +2275,27 @@ mod y01 {
             &["complete-word"],
         );
         assert_eq!(out[0].0, ": ~[place]");
+    }
+
+    #[test]
+    fn directory_name_hook_runs_outside_the_completion_function() {
+        // _expand expands ~[...] while completing; zsh runs the hook with
+        // incompfunc cleared, so its compadd adds nothing to the widget.
+        let out = run(
+            "zsh_directory_name() { compadd -- bogus; reply=(/x); }
+             _item() { : ~[x]; compadd -- place1 place2; }",
+            ": ",
+            &["complete-word"],
+        );
+        assert_eq!(out[0].0, ": place");
+        // The widget's own compadd still works after the hook returns.
+        let out = run(
+            "zsh_directory_name() { reply=(/x); }
+             _item() { : ~[x]; compadd -- place1 place2; }",
+            ": ",
+            &["complete-word"],
+        );
+        assert_eq!(out[0].0, ": place");
     }
 
     #[test]
