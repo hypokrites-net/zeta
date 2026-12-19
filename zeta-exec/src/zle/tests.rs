@@ -263,6 +263,74 @@ fn terminal_integration_marks_commands_and_prompts() {
     assert!(!out.contains("\x1b]133;") && !out.contains("\x1b]7;") && !out.contains("\x1b[>4"));
 }
 
+// X07termcontrol's two-line builtin pipeline returns to a fresh primary prompt.
+// Only the six base64 characters of the application ID vary between runs.
+fn assert_x07_prompts(setup: &str, keys: &[u8], edits: [&str; 3]) {
+    let mut s = session();
+    eval(&mut s, "bindkey -v; PS1='> '; RPS1=r; PS2='+ '; RPS2=");
+    eval(&mut s, setup);
+    let mut t = Scripted {
+        queries: true,
+        size: Some((10, 4)),
+        ..Default::default()
+    };
+    t.keys(keys);
+    s.edit(&mut t).unwrap();
+
+    let out = std::str::from_utf8(&t.output).unwrap();
+    let start = "\x1b]133;A;cl=m;aid=z";
+    let (id, _) = out
+        .strip_prefix(start)
+        .unwrap()
+        .split_once("\x1b\\")
+        .unwrap();
+    assert_eq!(id.len(), 6);
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/".contains(&b))
+    );
+    let prompt = format!("{start}{id}\x1b\\\x1b[0m\x1b]133;P;k=");
+    let primary = format!("{prompt}i\x1b\\> \x1b7      \x1b]133;P;k=r\x1b\\r\x1b8\x1b]133;B\x1b\\");
+    let secondary = format!("{prompt}s\x1b\\+ \x1b]133;B\x1b\\");
+    let command = "\x1b]133;C\x1b\\\x1b]133;D\x1b\\";
+    let [first, continuation, eof] = edits;
+    assert_eq!(
+        out,
+        format!(
+            "{primary}{first}\r\r\n{secondary}{continuation}\r\r\n{command}{primary}{eof}\r\r\n"
+        )
+    );
+}
+
+#[test]
+fn x07_right_prompt_restores_position_before_hiding_cursor() {
+    // Disabling cursor extensions still permits hiding and showing the cursor.
+    assert_x07_prompts(
+        ".term.extensions=(-query -bracketed-paste -cursor); zle_cursorform=(insert:hidden,bar)",
+        b":|\r:\r",
+        [
+            "\x1b[?25l:|\x1b[?25h\x1b[?12l",
+            "\x1b[?25l:\x1b[?25h\x1b[?12l",
+            "\x1b[?25l\x1b[?25h\x1b[?12l",
+        ],
+    );
+}
+
+#[test]
+fn x07_secondary_prompt_changes_blink_without_reselecting_bar() {
+    // Toggle overwrite only at PS2. Both modes use the same shape.
+    assert_x07_prompts(
+        ".term.extensions=(-query -bracketed-paste); bindkey '^O' overwrite-mode; \
+         zle_cursorform=(insert:bar overwrite:bar,blink)",
+        b":|\r\x0f:\r",
+        [
+            "\x1b[6 q:|\x1b[0 q\x1b[?12l",
+            "\x1b[6 q\x1b[?12h:\x1b[0 q\x1b[?12l",
+            "\x1b[6 q\x1b[0 q\x1b[?12l",
+        ],
+    );
+}
+
 // A widget refresh can put prompt and input bytes between cursor changes.
 fn cursor_forms(output: &[u8]) -> Vec<u8> {
     output
