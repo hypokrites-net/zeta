@@ -159,13 +159,14 @@ impl<'a> Shell<'a> {
                 Form::Simple(parts) => parts
                     .iter()
                     .find_map(|part| match part {
-                        Part::Word(name) => Some(*name),
+                        Part::Precommand("builtin") => Some(true),
+                        Part::Word(name) => Some(
+                            builtins::BUILTINS.contains(name)
+                                || self.functions.contains_key(name.as_bytes()),
+                        ),
                         _ => None,
                     })
-                    .is_none_or(|name| {
-                        builtins::BUILTINS.contains(&name)
-                            || self.functions.contains_key(name.as_bytes())
-                    }),
+                    .unwrap_or(true),
                 _ => true,
             }
         });
