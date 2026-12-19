@@ -130,8 +130,7 @@ struct Qualifiers {
     types: Vec<(u8, bool)>,
     null: bool,
     dots: bool,
-    by_time: bool,
-    reverse_sort: bool,
+    order: Vec<(SortKey, bool)>,
     mark_dirs: bool,
     before: Vec<Vec<u8>>,
     after: Vec<Vec<u8>>,
@@ -142,6 +141,12 @@ struct Qualifiers {
     subscript: Option<String>,
     modifiers: Vec<Modifier>,
     tests: Vec<(Vec<u8>, bool)>,
+}
+
+enum SortKey {
+    Name,
+    Modified,
+    Command(Vec<u8>),
 }
 
 enum Modifier {
@@ -328,8 +333,7 @@ impl Qualifiers {
         let mut q = Self::default();
         let mut negate = false;
         let mut alternatives = vec![];
-        let mut by_time = false;
-        let mut reverse_sort = false;
+        let mut order = Vec::new();
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
             match b {
@@ -424,10 +428,29 @@ impl Qualifiers {
                     s = &s[end + 1..];
                 }
                 b'D' => dots = !negate,
-                b'o' | b'O' if s.starts_with(b"n") || s.starts_with(b"m") => {
-                    by_time = s[0] == b'm';
-                    reverse_sort = negate ^ (b == b'O');
+                b'o' | b'O' if matches!(s.first(), Some(b'n' | b'm' | b'+')) => {
+                    if order.len() == 12 {
+                        return Err(Fault::error("too many glob sort specifiers"));
+                    }
+                    let kind = s[0];
                     s = &s[1..];
+                    let key = match kind {
+                        b'n' => SortKey::Name,
+                        b'm' => SortKey::Modified,
+                        _ => {
+                            let len = s
+                                .iter()
+                                .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+                                .count();
+                            if len == 0 {
+                                return Err(Fault::error("missing glob sort command"));
+                            }
+                            let (command, rest) = s.split_at(len);
+                            s = rest;
+                            SortKey::Command(command.to_vec())
+                        }
+                    };
+                    order.push((key, negate ^ (b == b'O')));
                 }
                 // zsh's single permission bits: owner r w x, group A I E, others R W X.
                 b'r' | b'w' | b'x' | b'A' | b'I' | b'E' | b'R' | b'W' | b'X' | b's' | b'S'
@@ -532,8 +555,7 @@ impl Qualifiers {
         q.dots = dots;
         q.null = null;
         q.mark_dirs = mark_dirs;
-        q.by_time = by_time;
-        q.reverse_sort = reverse_sort;
+        q.order = order;
         Ok(q)
     }
     fn accepts(
@@ -790,7 +812,11 @@ enum ScanError {
     Other(Fault),
 }
 
-type GlobMatch = (Vec<u8>, Option<SystemTime>);
+struct GlobMatch {
+    name: Vec<u8>,
+    modified: Option<SystemTime>,
+    keys: Vec<Vec<u8>>,
+}
 
 impl From<Fault> for ScanError {
     fn from(error: Fault) -> Self {
@@ -893,21 +919,46 @@ impl Shell<'_> {
             }
             Err(ScanError::Pattern(e) | ScanError::Other(e)) => return Err(e),
         };
+        // Run shell code once per match, even for a single result. Comparisons
+        // must neither re-run the command nor change the returned filenames.
+        for (key, _) in &q.order {
+            if let SortKey::Command(command) = key {
+                for entry in &mut matches {
+                    self.glob_code("globsort", command, &entry.name, fds)?;
+                    let value = self.get("REPLY").map(Data::scalar).unwrap_or_default();
+                    charge(
+                        &mut group.budget.retained,
+                        size_of::<Vec<u8>>() + value.capacity(),
+                    )?;
+                    entry.keys.push(value);
+                }
+            }
+        }
         let numeric = self.options.contains_id(opt!("numericglobsort"));
+        let compare = |a: &[u8], b: &[u8]| {
+            if numeric {
+                numeric_cmp(a, b, false)
+            } else {
+                a.cmp(b)
+            }
+        };
         matches.sort_by(|a, b| {
-            let order = if q.by_time {
-                b.1.cmp(&a.1)
-            } else if numeric {
-                numeric_cmp(&a.0, &b.0, false)
-            } else {
-                a.0.cmp(&b.0)
-            };
-            let order = if q.reverse_sort {
-                order.reverse()
-            } else {
-                order
-            };
-            order.then_with(|| a.0.cmp(&b.0))
+            let mut index = 0;
+            for (key, reverse) in &q.order {
+                let order = match key {
+                    SortKey::Name => compare(&a.name, &b.name),
+                    SortKey::Modified => b.modified.cmp(&a.modified),
+                    SortKey::Command(_) => {
+                        let order = compare(&a.keys[index], &b.keys[index]);
+                        index += 1;
+                        order
+                    }
+                };
+                if !order.is_eq() {
+                    return if *reverse { order.reverse() } else { order };
+                }
+            }
+            compare(&a.name, &b.name)
         });
         if matches.is_empty() {
             if q.null {
@@ -946,13 +997,47 @@ impl Shell<'_> {
                 &mut group.budget.retained,
                 extra.saturating_mul(range.len()),
             )?;
-            for (name, _) in matches.drain(range) {
+            for entry in matches.drain(range) {
                 out.extend(q.before.iter().cloned());
-                out.push(name);
+                out.push(entry.name);
                 out.extend(q.after.iter().cloned());
             }
         }
         Ok(())
+    }
+
+    fn glob_code(
+        &mut self,
+        context: &'static str,
+        code: &[u8],
+        name: &[u8],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        if self
+            .eval_context
+            .iter()
+            .filter(|s| matches!(s.as_ref(), "globqual" | "globsort"))
+            .count()
+            >= 16
+        {
+            return Err(Fault::error("glob qualifier nested too deeply"));
+        }
+        if context == "globqual" {
+            self.variables.remove("reply");
+            self.environment.remove("reply");
+        }
+        self.variables.remove("REPLY");
+        self.assign("REPLY", Data::Scalar(name.into()), false, fds)?;
+        let last = self.last;
+        let jump = self.jump.take();
+        self.eval_context.push(context.into());
+        let result = self.evaluate(code, self.name, fds);
+        self.eval_context.pop();
+        self.last = last;
+        if self.jump.is_none() || self.jump.is_some_and(super::Jump::is_expansion_error) {
+            self.jump = jump;
+        }
+        result
     }
 
     fn qualified_names(
@@ -963,29 +1048,7 @@ impl Shell<'_> {
     ) -> Result<Vec<Vec<u8>>> {
         let mut values = vec![name.to_vec()];
         for (code, negate) in &group.tests {
-            if self
-                .eval_context
-                .iter()
-                .filter(|s| s.as_ref() == "globqual")
-                .count()
-                >= 16
-            {
-                return Err(Fault::error("glob qualifier nested too deeply"));
-            }
-            self.variables.remove("reply");
-            self.environment.remove("reply");
-            self.variables.remove("REPLY");
-            self.assign("REPLY", Data::Scalar(name.into()), false, fds)?;
-            let last = self.last;
-            let jump = self.jump.take();
-            self.eval_context.push("globqual".into());
-            let result = self.evaluate(code, self.name, fds);
-            self.eval_context.pop();
-            self.last = last;
-            if self.jump.is_none() || self.jump.is_some_and(super::Jump::is_expansion_error) {
-                self.jump = jump;
-            }
-            if (result? == 0) == *negate {
+            if (self.glob_code("globqual", code, name, fds)? == 0) == *negate {
                 return Ok(vec![]);
             }
             values = self
@@ -1125,6 +1188,10 @@ impl Shell<'_> {
                 edited: 0,
             },
         )?;
+        let by_time = q
+            .order
+            .iter()
+            .any(|(key, _)| matches!(key, SortKey::Modified));
         let mut matches = vec![];
         let mut names = HashSet::new();
         let now = self.wall_secs();
@@ -1194,14 +1261,11 @@ impl Shell<'_> {
                                 &mut budget.retained,
                                 name.capacity() + size_of::<GlobMatch>(),
                             )?;
-                            matches.push((
+                            matches.push(GlobMatch {
                                 name,
-                                if q.by_time {
-                                    meta.modified().ok()
-                                } else {
-                                    None
-                                },
-                            ));
+                                modified: if by_time { meta.modified().ok() } else { None },
+                                keys: Vec::new(),
+                            });
                         }
                         break;
                     }
@@ -1336,6 +1400,41 @@ fn glob_names(session: &mut crate::Interactive, fds: &Descriptors, pattern: &str
     out.into_iter()
         .map(|name| String::from_utf8(name).unwrap_or_else(|_| panic!("{pattern}: non-utf8")))
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn glob_sort_calls_once_per_match_and_preserves_names() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["ac", "ba", "cb", "da"] {
+        fs::write(dir.path().join(name), b"").unwrap();
+    }
+    let (mut session, fds) = aged_shell(dir.path(), 0);
+    let outer = session.shell.eval_context.clone();
+    session
+        .shell
+        .evaluate(
+            br#"sort_key() { seen+=("$REPLY"); frame=$zsh_eval_context[-2]; REPLY=${REPLY#?} }"#,
+            "test",
+            &fds,
+        )
+        .unwrap();
+    for (pattern, descending) in [("*", false), ("*", true), ("ac", false)] {
+        session.shell.evaluate(b"seen=()", "test", &fds).unwrap();
+        let mut names = glob_names(&mut session, &fds, pattern);
+        let op = if descending { 'O' } else { 'o' };
+        let sorted = glob_names(&mut session, &fds, &format!("{pattern}({op}+sort_key)"));
+        let mut seen = session.shell.get("seen").unwrap().fields();
+        seen.sort();
+        assert_eq!(seen, names.iter().map(String::as_bytes).collect::<Vec<_>>());
+        assert_eq!(session.shell.eval_context, outer);
+        assert_eq!(session.shell.get("frame").unwrap().scalar(), b"globsort");
+        names.sort_by(|a, b| {
+            let order = a[1..].cmp(&b[1..]);
+            if descending { order.reverse() } else { order }
+        });
+        assert_eq!(sorted, names);
+    }
 }
 
 #[cfg(test)]

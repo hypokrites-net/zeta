@@ -726,7 +726,9 @@ impl Shell<'_> {
         let handler = func.handler.clone();
         let fds = self.math_fds.clone();
         self.math_calls += 1;
+        self.eval_context.push("math".into());
         let result = self.call_function_as(&handler, name.as_bytes(), args, &fds);
+        self.eval_context.pop();
         self.math_calls -= 1;
         result?;
         Ok(self.last_math)

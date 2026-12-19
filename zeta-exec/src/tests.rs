@@ -1267,6 +1267,7 @@ fn file_substitution_preserves_bytes_scope_and_command_lifetime() {
 fn recursive_qualifiers_and_file_substitutions_reach_their_depth_checks() {
     for (call, expected) in [
         (": *(Ne:f:)", "glob qualifier nested too deeply"),
+        (": *(No+f)", "glob qualifier nested too deeply"),
         (": =(f)", "substitution nested too deeply"),
     ] {
         let (_, _, err) = eval(&format!(
@@ -1979,6 +1980,27 @@ fn literal_association_keys_keep_escaped_wildcards() {
         0,
         "wild escaped bracket\n",
     );
+}
+
+#[test]
+fn math_callback_adds_one_frame_and_restores_the_caller() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    let outer = sh.eval_context.clone();
+    sh.evaluate(
+        b"capture_frames() { frames=( $zsh_eval_context ); }; functions -M capture_frames; capture_frames",
+        "test",
+        &fds,
+    ).unwrap();
+    let direct = sh.get("frames").unwrap().fields();
+    sh.math("capture_frames()").unwrap();
+    let mut callback = sh.get("frames").unwrap().fields();
+    assert_eq!(sh.eval_context, outer);
+    assert_eq!(callback.len(), direct.len() + 1);
+    callback.remove(outer.len());
+    assert_eq!(callback, direct);
 }
 
 #[test]
@@ -3569,6 +3591,44 @@ fn upstream_d04_invalid_flag_argument() {
 #[test]
 fn upstream_d04_modifier_repetition() {
     d04_cases(&["Modifiers with repetition"]);
+}
+
+#[test]
+fn word_modifiers_apply_the_scalar_operation_to_each_nonempty_span() {
+    let dir = tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    for (prefix, sep, op) in [("w", " ", "q"), ("W_B_", "B", "l"), ("W:--:", "--", "u")] {
+        let parts = ["", "a*", "", "MiXeD", ""];
+        let input = parts.join(sep);
+        let mut mapped = vec![];
+        for part in parts {
+            sh.assign("piece", Data::Scalar(part.into()), false, &fds)
+                .unwrap();
+            mapped.push(if part.is_empty() {
+                vec![]
+            } else {
+                sh.scalar(&format!("$piece:{op}"), &fds).unwrap()
+            });
+        }
+        sh.assign("v", Data::Scalar(input.into_bytes()), false, &fds)
+            .unwrap();
+        for raw in [format!("$v:{prefix}{op}"), format!("${{v:{prefix}{op}}}")] {
+            assert_eq!(
+                sh.scalar(&raw, &fds).unwrap(),
+                mapped.join(sep.as_bytes()),
+                "{raw}"
+            );
+        }
+    }
+    sh.assign("v", Data::Scalar(vec![]), false, &fds).unwrap();
+    for raw in ["${v:wq}", "${:wq}"] {
+        assert_eq!(
+            sh.scalar(raw, &fds).unwrap(),
+            sh.scalar("$v", &fds).unwrap()
+        );
+    }
 }
 
 #[test]
@@ -5765,13 +5825,25 @@ fn literal_words_and_unsupported_expansions() {
 
 #[cfg(windows)]
 #[test]
-fn output_process_substitution_path_reports_windows_limitation() {
-    let (status, out, err) = eval("! print >(echo x); echo lost");
-    assert_eq!((status.last, out.as_str()), (1, ""));
-    assert!(
-        err.contains("process substitution on windows: not yet supported"),
-        "{err}"
+fn output_substitution_spools_are_scoped_to_the_writing_command() {
+    let (status, out, err) = eval(
+        r#"
+        value=before
+        () {
+            saved=$1
+            value=after
+            print -r -- "$value" > "$1"
+            print -r -- "$value" > >(read -r nested; print -r -- "$nested")
+        } >(read -r line; print -r -- "$value $line")
+        print -r -- "$value"
+        print -r -- "before $value"
+        [[ ! -e $saved ]]
+    "#,
     );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[..2], lines[2..]);
 }
 #[test]
 fn echo_and_print_modes() {

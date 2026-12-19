@@ -281,6 +281,8 @@ struct Runtime {
     jobs: jobs::Table,
     substitutions: jobs::Table,
     substitution_files: Vec<Arc<tempfile::TempPath>>,
+    #[cfg(windows)]
+    output_spools: expansion::OutputSpools,
     #[cfg(unix)]
     output_substitutions: jobs::Table,
     #[cfg(unix)]
@@ -853,6 +855,8 @@ fn runtime_from_environment(
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
         substitution_files: Vec::new(),
+        #[cfg(windows)]
+        output_spools: Default::default(),
         #[cfg(unix)]
         output_substitutions: jobs::Table::default(),
         #[cfg(unix)]
@@ -1234,11 +1238,12 @@ impl<'a> Shell<'a> {
         // A user math function also keeps its caller's expression parser on
         // the stack. Start the next segment earlier for these larger frames.
         let segment = if self.math_calls == 0
-            && !self
-                .eval_context
-                .iter()
-                .any(|c| matches!(c.as_ref(), "globqual" | "equalsubst"))
-        {
+            && !self.eval_context.iter().any(|c| {
+                matches!(
+                    c.as_ref(),
+                    "globqual" | "globsort" | "equalsubst" | "insubst" | "outsubst"
+                )
+            }) {
             24
         } else {
             4
@@ -1582,12 +1587,16 @@ impl<'a> Shell<'a> {
         pipe_err: bool,
     ) -> (i32, bool) {
         let files = self.substitution_files.len();
+        #[cfg(windows)]
+        let outputs = self.output_spools.0.len();
         #[cfg(unix)]
         let (pipes, outputs) = (
             self.substitution_pipes.len(),
             self.output_substitutions.count(),
         );
         let result = self.command_inner(cmd, fds, connected, pipe_err);
+        #[cfg(windows)]
+        self.finish_output_spools(outputs);
         self.substitution_files.truncate(files);
         #[cfg(unix)]
         {

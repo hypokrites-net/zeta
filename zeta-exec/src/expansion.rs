@@ -9,6 +9,27 @@ use std::{
 
 const CAPTURE_LIMIT: u64 = 64 << 20;
 
+// Windows cannot hand an arbitrary command a /dev/fd path. Keep a private
+// file open for reading and run the consumer after the command closes its
+// writers. A subshell owns only the consumers it creates itself.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct OutputSpools(pub(super) Vec<OutputSpool>);
+
+#[cfg(windows)]
+impl Clone for OutputSpools {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct OutputSpool {
+    state: Box<Runtime>,
+    code: Vec<u8>,
+    input: Descriptors,
+}
+
 #[test]
 fn pattern_and_word_split_order() {
     // zsh Expansion rules 7, 11 and 17. Nesting finishes the inner
@@ -1149,7 +1170,53 @@ impl Shell<'_> {
             .map(|r| s[r].to_vec())
             .collect()
     }
+    #[cfg(windows)]
+    pub(super) fn finish_output_spools(&mut self, start: usize) {
+        for spool in self.output_spools.0.split_off(start) {
+            let mut child = Shell {
+                script: self.script,
+                source: self.source,
+                line_index: self.line_index,
+                first_line: self.first_line,
+                parse_options: self.parse_options,
+                encoding: self.encoding,
+                name: self.name,
+                state: ShellState::Owned(spool.state),
+                widget_refresh: None,
+            };
+            child.last = child
+                .evaluate(&spool.code, self.name, &spool.input)
+                .unwrap_or_else(|e| child.report(e, &spool.input, None));
+            child.dispatch_trap("EXIT", &spool.input);
+            if let Err(e) = child.close_redirections() {
+                child.report(e.into(), &spool.input, None);
+            }
+        }
+    }
+
     fn substitution_path(&mut self, kind: char, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
+        #[cfg(windows)]
+        if kind == '>' {
+            if self.output_spools.0.len() >= 64 {
+                return Err(Fault::error("too many output substitutions"));
+            }
+            let (reader, path) = tempfile::NamedTempFile::new()?.into_parts();
+            let mut input = fds.clone();
+            input.insert(0, Some(Arc::new(reader)));
+            let mut child = self.subshell(false);
+            child.eval_context.push("insubst".into());
+            let ShellState::Owned(state) = child.state else {
+                unreachable!("subshell owns its runtime")
+            };
+            self.output_spools.0.push(OutputSpool {
+                state,
+                code: code.to_vec(),
+                input,
+            });
+            let name = word::directory_bytes(&path);
+            self.substitution_files.push(Arc::new(path));
+            return Ok(name);
+        }
         // Windows has no /dev/fd. An embedded shell without a worker
         // cannot launch a pipe producer either. In both cases spool input
         // to a private path with the same command lifetime as =(...).
@@ -1181,7 +1248,10 @@ impl Shell<'_> {
         if kind == '>' {
             let (writer, input) = output_pipe(fds)?;
             let group = self.options.contains_id(opt!("monitor"));
-            let (child, writer) = self.launch_substitution(code, writer, input, group)?;
+            self.eval_context.push("insubst".into());
+            let result = self.launch_substitution(code, writer, input, group);
+            self.eval_context.pop();
+            let (child, writer) = result?;
             self.output_child(child);
             return self.substitution_pipe_path(&writer, fds);
         }
@@ -2173,6 +2243,7 @@ impl Shell<'_> {
             && !expr.starts_with(":-")
             && !expr.starts_with(":|")
             && !expr.starts_with(":*")
+            && unbraced_modifiers(expr) == 0
         {
             return Err(Fault::error("bad substitution"));
         }
@@ -3393,6 +3464,7 @@ impl Shell<'_> {
             } else {
                 (1, raw)
             };
+            let (words, raw) = word_modifier(raw)?;
             let modifier = raw.split(':').next().unwrap();
             rest = &raw[modifier.len()..];
             let Some((&m, suffix)) = modifier.as_bytes().split_first() else {
@@ -3407,7 +3479,7 @@ impl Shell<'_> {
             } else {
                 return Err(Fault::error(format!("unrecognized modifier `{modifier}'")));
             };
-            for v in &mut *values {
+            let mut transform = |v: &mut Vec<u8>| -> Result<()> {
                 #[cfg(windows)]
                 if b"PAahtre".contains(&m) {
                     v.iter_mut()
@@ -3434,6 +3506,14 @@ impl Shell<'_> {
                     if before.as_ref() == Some(v) {
                         break;
                     }
+                }
+                Ok(())
+            };
+            for v in &mut *values {
+                if let Some(separator) = &words {
+                    *v = separator.map_words(v, &mut transform)?;
+                } else {
+                    transform(v)?;
                 }
             }
         }
@@ -3465,6 +3545,65 @@ fn zip_fields(left: Vec<Vec<u8>>, right: Vec<Vec<u8>>, repeat: bool) -> Result<V
     Ok(out)
 }
 
+enum WordSeparator {
+    Whitespace,
+    Literal(String),
+}
+
+impl WordSeparator {
+    fn map_words(
+        &self,
+        mut tail: &[u8],
+        transform: &mut impl FnMut(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let mut result = Vec::new();
+        // Preserve the separators. Empty spans have no word to transform,
+        // even when the modifier itself quotes empty strings.
+        while !tail.is_empty() {
+            let (end, width) = match self {
+                Self::Whitespace => tail
+                    .iter()
+                    .position(u8::is_ascii_whitespace)
+                    .map(|i| (i, 1)),
+                Self::Literal(s) if !s.is_empty() => tail
+                    .windows(s.len())
+                    .position(|w| w == s.as_bytes())
+                    .map(|i| (i, s.len())),
+                Self::Literal(_) => None,
+            }
+            .unwrap_or((tail.len(), 0));
+            let mut word = tail[..end].to_vec();
+            if !word.is_empty() {
+                transform(&mut word)?;
+            }
+            if result.len() + word.len() + width > FIELD_BYTES {
+                return Err(Fault::error("modifier result too large"));
+            }
+            result.extend(word);
+            result.extend_from_slice(&tail[end..end + width]);
+            tail = &tail[end + width..];
+        }
+        Ok(result)
+    }
+}
+
+// Parse the separator before looking for the next modifier colon, since
+// the colon can itself delimit the argument of W.
+fn word_modifier(raw: &str) -> Result<(Option<WordSeparator>, &str)> {
+    if let Some(tail) = raw.strip_prefix('w') {
+        return Ok((Some(WordSeparator::Whitespace), tail));
+    }
+    if let Some(tail) = raw.strip_prefix('W') {
+        let mut it = tail.char_indices();
+        let (_, open) = it
+            .next()
+            .ok_or_else(|| Fault::error("missing word separator"))?;
+        let sep = flag_arg(&mut it, open)?;
+        return Ok((Some(WordSeparator::Literal(sep)), it.as_str()));
+    }
+    Ok((None, raw))
+}
+
 fn unbraced_modifiers(tail: &str) -> usize {
     let mut n = 0;
     let bytes = tail.as_bytes();
@@ -3476,7 +3615,10 @@ fn unbraced_modifiers(tail: &str) -> usize {
             }
             break;
         }
-        let Some(c) = tail[n + 1..].chars().next() else {
+        let Ok((_, suffix)) = word_modifier(raw) else {
+            break;
+        };
+        let Some(c) = suffix.chars().next() else {
             break;
         };
         if !matches!(
@@ -3485,7 +3627,7 @@ fn unbraced_modifiers(tail: &str) -> usize {
         ) {
             break;
         }
-        n += 1 + c.len_utf8();
+        n += 1 + raw.len() - suffix.len() + c.len_utf8();
     }
     n
 }
