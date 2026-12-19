@@ -1495,6 +1495,57 @@ fn glob_assign_recreates_only_parameters_assigned_a_pattern() {
 }
 
 #[test]
+fn glob_assign_numeric_parameters_distinguish_expressions_from_filenames() {
+    let dir = tempdir().unwrap();
+    for name in ["2+4", "2+5", "4.5", "4.6", "1+"] {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    // zsh 5.9 evaluates the plain RHS but never parses a matched name as math.
+    let (status, out, err) = eval_at(
+        "setopt globassign; integer i j k; float f g h; i=2+4; j=*4; k=2+*; \
+         f=2+2; g=1+*; h=4.*; typeset -p i j k f g h",
+        dir.path(),
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        "typeset -i i=6\ntypeset j=2+4\ntypeset -a k=( 2+4 2+5 )\n\
+         typeset -E f=4.000000000e+00\ntypeset g=1+\ntypeset -a h=( 4.5 4.6 )\n"
+    );
+    for (rhs, message) in [
+        ("missing*", "no matches found: missing*"),
+        (
+            "1+",
+            "bad math expression: operand expected at end of string",
+        ),
+    ] {
+        let (status, out, err) = eval_at(
+            &format!("setopt globassign; float f; f={rhs}; print $f"),
+            dir.path(),
+        );
+        assert_eq!((status.last, out.as_str()), (1, ""));
+        assert_eq!(err, format!("zsh:1: {message}\n"));
+    }
+}
+
+#[test]
+fn float_declarations_omit_only_the_default_precision() {
+    expect(
+        "float a=2; typeset -E10 b=2; typeset -F c=2; typeset -F10 d=2; \
+         typeset -E3 e=2; typeset -F2 f=2; typeset -p a b c d e f",
+        0,
+        "typeset -E a=2.000000000e+00\ntypeset -E b=2.000000000e+00\n\
+         typeset -F c=2.0000000000\ntypeset -F d=2.0000000000\n\
+         typeset -E3 e=2.00e+00\ntypeset -F2 f=2.00\n",
+    );
+    expect(
+        "typeset -E0 a=2; typeset -F0 b=2; typeset -p a b",
+        0,
+        "typeset -E a=2.000000000e+00\ntypeset -F b=2.0000000000\n",
+    );
+}
+
+#[test]
 fn posix_identifiers_affect_eval_assignments_expansions_and_pattern_classes() {
     expect(
         "command_not_found_handler() { print -r -- \"$1\"; }; café=before; caf=prefix; setopt posix_identifiers; eval 'café=after'; print $café; [[ é = [[:IDENT:]] ]] || print ascii; eval 'a[1]=é'; print $a; unsetopt posix_identifiers; eval 'café=after'; [[ é = [[:IDENT:]] ]] && print $café",

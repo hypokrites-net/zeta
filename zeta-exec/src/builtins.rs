@@ -1656,10 +1656,12 @@ impl Shell<'_> {
                 }
                 p.number = Numeric::Integer(base as u32);
             }
-            let precision = precision.unwrap_or(match p.number {
-                Numeric::Scientific(p) | Numeric::Fixed(p) => p,
-                _ => 10,
-            });
+            // Omission preserves a float's precision. An explicit zero resets it.
+            let precision = match (precision, p.number) {
+                (None, Numeric::Scientific(p) | Numeric::Fixed(p)) => p,
+                (None | Some(0), _) => params::DEFAULT_FLOAT_PRECISION,
+                (Some(p), _) => p,
+            };
             if flags.contains('F') {
                 p.number = Numeric::Fixed(precision);
             }
