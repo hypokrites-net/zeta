@@ -6,6 +6,100 @@ use std::{
 use tempfile::{tempdir, tempfile};
 
 #[test]
+fn empty_zdotdir_skips_user_startup_files() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".zshenv"), "marker=work").unwrap();
+    let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+    s.shell
+        .evaluate(b"HOME=.; ZDOTDIR=''; marker=initial", "test", &s.fds)
+        .unwrap();
+    s.shell.startup_files(&mut s.fds, dir.path()).unwrap();
+    assert_eq!(s.shell.get("marker").unwrap().scalar(), b"initial");
+}
+
+#[test]
+fn login_startup_order() {
+    let dir = tempdir().unwrap();
+    for file in ["zshenv", "zprofile", "zshrc", "zlogin", "zlogout"] {
+        fs::write(
+            dir.path().join(format!(".{file}")),
+            format!("marker+={file}"),
+        )
+        .unwrap();
+    }
+    let etc = dir.path().join("etc");
+    fs::create_dir(&etc).unwrap();
+    for file in ["zshenv", "zprofile", "zshrc", "zlogin", "zlogout"] {
+        fs::write(etc.join(file), format!("marker+=/{file}/")).unwrap();
+    }
+    let check = |login, interactive: bool, rcs, global, expected: &str| {
+        let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        if !interactive {
+            s.shell.options.remove("interactive");
+        }
+        StartupOptions::default()
+            .session(login, rcs, global)
+            .apply(&mut s.shell, &s.fds)
+            .unwrap();
+        s.shell
+            .evaluate(b"ZDOTDIR=.; marker=", "test", &s.fds)
+            .unwrap();
+        s.shell.startup_files(&mut s.fds, &etc).unwrap();
+        s.shell
+            .evaluate(b"marker+=body; exit 7", "test", &s.fds)
+            .unwrap();
+        s.shell.exit_files(&mut s.fds, &etc).unwrap();
+        assert_eq!(s.shell.last, 7);
+        assert_eq!(
+            String::from_utf8(s.shell.get("marker").unwrap().scalar()).unwrap(),
+            expected
+        );
+    };
+    check(
+        true,
+        true,
+        true,
+        true,
+        "/zshenv/zshenv/zprofile/zprofile/zshrc/zshrc/zlogin/zloginbodyzlogout/zlogout/",
+    );
+    check(
+        true,
+        false,
+        true,
+        true,
+        "/zshenv/zshenv/zprofile/zprofile/zlogin/zloginbody",
+    );
+    check(false, true, true, true, "/zshenv/zshenv/zshrc/zshrcbody");
+    check(true, true, false, true, "/zshenv/body");
+    check(
+        true,
+        true,
+        true,
+        false,
+        "/zshenv/zshenvzprofilezshrczloginbodyzlogout",
+    );
+    fs::write(
+        dir.path().join(".zshenv"),
+        "marker+=zshenv; unsetopt globalrcs",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".zprofile"),
+        "marker+=zprofile; setopt globalrcs; ZDOTDIR=next",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("next")).unwrap();
+    fs::write(dir.path().join("next/.zshrc"), "marker+=next; unsetopt rcs").unwrap();
+    check(
+        true,
+        true,
+        true,
+        true,
+        "/zshenv/zshenvzprofile/zshrc/nextbody",
+    );
+}
+
+#[test]
 fn function_copies_keep_their_tree_until_the_last_name_is_removed() {
     let dir = tempdir().unwrap();
     let fds = Descriptors::new();
@@ -2234,6 +2328,89 @@ fn global_alias_reparses_pipeline_but_preserves_quoted_operands() {
         0,
         "marker\nsend\nsend\n",
     );
+}
+
+#[test]
+fn alias_after_substitution_assignment_is_read_with_function() {
+    expect(
+        r#"alias a='print yes'
+eval 'f() { x=$(print hi) a arg; x=`print hi` a arg; x=${zz:-hi} a arg; x=$((1+2)) a arg; $(print print) a; }; unalias a; f'"#,
+        0,
+        "yes arg\nyes arg\nyes arg\nyes arg\na\n",
+    );
+}
+
+#[test]
+fn aliases_in_substitutions_use_execution_time_definitions() {
+    for source in [
+        "alias echo='print new'; print $(echo old) `echo old`",
+        "f() { alias echo='print new'; print $(echo old) `echo old`; }; f",
+    ] {
+        expect(source, 0, "new old new old\n");
+    }
+    expect(
+        "alias echo='print new'\neval 'f() { print $(echo old) `echo old`; }; unalias echo; f'",
+        0,
+        "old old\n",
+    );
+}
+
+#[test]
+fn nested_alias_delimiters_close_in_caller() {
+    for (source, expected) in [
+        (
+            "alias a='print $('\neval 'print \"$(a print left))$(a print right))\"'",
+            "leftright\n",
+        ),
+        ("alias a='print `'\neval 'a print yes`'", "yes\n"),
+        ("alias a='print ${zz:-'\neval 'a yes}'", " yes\n"),
+        ("alias a='(( x ='\neval 'a 4 )); print $x'", "4\n"),
+        (
+            "alias a='print $('\neval 'print $(a print inner) more)'",
+            "inner more\n",
+        ),
+        (
+            "alias a='print $('\neval 'print \"$(a print inner))\"'",
+            "inner\n",
+        ),
+        (
+            "alias a='print `'\neval 'print $(a print inner`)'",
+            "inner\n",
+        ),
+        ("alias a='(( x ='\neval 'print $(a 4 )); print $x)'", "4\n"),
+    ] {
+        expect(source, 0, expected);
+    }
+}
+
+#[test]
+fn alias_closing_delimiters() {
+    expect(
+        "alias -g E='hi) tail'\neval 'print $(print ok E; print end'",
+        0,
+        "ok Ehi tail\nend\n",
+    );
+    expect(
+        r#"alias a='print ok)'; aprint() { print got "$@"; }
+eval 'print $(print prev; a; print end'"#,
+        0,
+        "prev got ok\nend\n",
+    );
+    expect(
+        "alias -g E='hi)'\neval 'print $(print ok E; print end'",
+        0,
+        "ok Ehi\nend\n",
+    );
+    for source in [
+        "alias a='print ok`'\neval 'print `a'",
+        "alias -g E='}'\neval 'print ${zz:-hi E'",
+        "alias -g E=')'\neval 'print $(print hi E; print end'",
+        "alias -g E='))'\neval '(( x=4 E; print $x'",
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}: {err}");
+        assert!(!err.is_empty());
+    }
 }
 
 #[test]
