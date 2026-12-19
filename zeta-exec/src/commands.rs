@@ -795,7 +795,7 @@ impl Shell<'_> {
         }
         let path = t.executable(self, name)?;
         drop(t);
-        if self.options.contains("hashcmds") || self.options.contains("correct") {
+        if self.options.contains("hashcmds") {
             self.command_table().as_mut()?.record(self, key, &path);
         }
         Some(path)

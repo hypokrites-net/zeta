@@ -8,6 +8,11 @@ pub(super) const DECLARATIONS: &[&str] = &[
     "typeset", "declare", "local", "integer", "float", "export", "readonly",
 ];
 pub(super) const BUILTINS: &[&str] = &[
+    "-",
+    "builtin",
+    "command",
+    "exec",
+    "noglob",
     ":",
     "true",
     "false",
@@ -146,9 +151,6 @@ impl ExecOptions {
                 }
             }
         }
-        if words.next_if(|w| w.bytes == b"-").is_some() {
-            options.login = true;
-        }
         Ok(options)
     }
 }
@@ -159,7 +161,49 @@ pub(super) struct Prepared {
     declaration: Vec<Operand>,
     pub(super) nullcmd: bool,
     alias: Option<Vec<u8>>,
+    login: bool,
     pub(super) precommand: Option<&'static str>,
+}
+
+impl Prepared {
+    // Only exec replaces the shell. A leading dash changes the child name
+    // without triggering exec's exit or persistent redirection semantics.
+    fn spawn_options(&mut self, env: &platform::Environment) -> Option<ExecOptions> {
+        let default_path =
+            self.precommand == Some("command") && self.words.first().is_some_and(|w| w == b"-p");
+        if self.exec.is_none() && !self.login && !default_path {
+            return None;
+        }
+        let mut opts = self.exec.take().unwrap_or_default();
+        // simple() supplies command's default path only when there is no
+        // explicit spawn request. Leave query flags to its option parser.
+        let mut args = &self.words[usize::from(default_path)..];
+        if self.precommand == Some("command") {
+            if let [end, rest @ ..] = args
+                && end == b"--"
+            {
+                args = rest;
+            } else if args.first().is_some_and(|w| w.starts_with(b"-")) {
+                return Some(opts);
+            }
+        }
+        opts.default_path = default_path;
+        opts.login = self.login;
+        if opts.login
+            && opts.argv0.is_none()
+            && env.get("ARGV0").is_none()
+            && let Some(name) = args.first()
+        {
+            let mut zero = vec![b'-'];
+            zero.extend_from_slice(name);
+            opts.argv0 = Some(zero);
+        }
+        // Keep "--" when the command name itself might look like a flag.
+        if !args.first().is_some_and(|w| w.starts_with(b"-")) {
+            self.words.drain(..self.words.len() - args.len());
+        }
+        Some(opts)
+    }
 }
 
 // Each invocation saves the option set for LOCAL_OPTIONS. The option names
@@ -858,7 +902,8 @@ impl Shell<'_> {
                 // A function of the same name hides the precommand, as a lookup
                 // does, unless this command is already inside builtin or command.
                 Part::Precommand(name @ ("builtin" | "command" | "exec" | "noglob" | "-"))
-                    if self.functions.contains_key(name.as_bytes()) =>
+                    if self.functions.contains_key(name.as_bytes())
+                        || self.disabled.builtins.contains(name.as_bytes()) =>
                 {
                     pending.push(expansion::Field::literal(name.as_bytes().to_vec()));
                 }
@@ -867,7 +912,10 @@ impl Shell<'_> {
                 Part::Precommand("builtin") => precommand = Some("builtin"),
                 Part::Precommand("command") => precommand = Some("command"),
                 Part::Precommand("-") => precommand = Some("-"),
-                Part::Precommand("nocorrect") => {}
+                // nocorrect applies to spelling while reading this command.
+                // Its operands must still see (and may change) the CORRECT option.
+                Part::Precommand("nocorrect") => continue,
+                Part::Precommand(w) if w.replace("\\\n", "") == "nocorrect" => continue,
                 Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
                 Part::Word(w) => {
                     if pending.is_empty()
@@ -974,16 +1022,52 @@ impl Shell<'_> {
             }
         }
         let mut pending = pending.into_iter().peekable();
-        if matches!(precommand, None | Some("builtin"))
-            && alias.is_none()
-            && (precommand.is_some() || !self.functions.contains_key(b"exec".as_slice()))
-            && pending.next_if(|f| f.bytes == b"exec").is_some()
-        {
-            precommand = Some("exec");
+        // Modifiers after the first, and quoted or expanded command names,
+        // arrive as ordinary fields. Consume them before filename generation.
+        let mut exec = None;
+        let mut login = false;
+        loop {
+            match precommand {
+                Some("exec") => {
+                    let opts = ExecOptions::parse(&mut pending)?;
+                    login |= opts.login;
+                    exec = Some(opts);
+                    precommand = None;
+                }
+                Some("-") => {
+                    login = true;
+                    precommand = None;
+                }
+                Some("command") => break,
+                _ => {}
+            }
+            let Some(field) = pending.peek() else { break };
+            let modifier = match field.bytes.as_slice() {
+                b"builtin" => "builtin",
+                b"command" => "command",
+                b"exec" => "exec",
+                b"-" => "-",
+                b"noglob" => "noglob",
+                _ => break,
+            };
+            if alias.is_some()
+                || self.disabled.builtins.contains(&field.bytes)
+                || (precommand != Some("builtin") && self.functions.contains_key(&field.bytes))
+            {
+                break;
+            }
+            if modifier == "noglob" {
+                generate = false;
+            } else {
+                precommand = Some(modifier);
+            }
+            pending.next();
         }
-        let exec = (precommand == Some("exec"))
-            .then(|| ExecOptions::parse(&mut pending))
-            .transpose()?;
+        if exec.is_some() {
+            precommand = precommand.or(Some("exec"));
+        } else if login {
+            precommand = precommand.or(Some("-"));
+        }
         for field in pending {
             let jobspec = field.bytes.starts_with(b"%")
                 && words.first().is_none_or(|first: &Vec<u8>| {
@@ -1096,6 +1180,7 @@ impl Shell<'_> {
             declaration,
             nullcmd: parts.is_empty(),
             precommand,
+            login,
             alias,
         })
     }
@@ -1143,7 +1228,7 @@ impl Shell<'_> {
     }
     pub(super) fn execute_simple(
         &mut self,
-        cmd: Prepared,
+        mut cmd: Prepared,
         fds: &Descriptors,
         external: &mut bool,
     ) -> Result<Stage> {
@@ -1175,7 +1260,14 @@ impl Shell<'_> {
             self.active_aliases.remove(&alias);
             result
         } else {
-            self.simple(&cmd.words, fds, cmd.precommand, cmd.exec.as_ref(), external)
+            // In POSIX mode simple() treats explicit exec options as a
+            // request to bypass builtins. Keep its normal - and -p dispatch.
+            let opts = if cmd.exec.is_none() && self.options.contains("posixbuiltins") {
+                None
+            } else {
+                cmd.spawn_options(&self.environment)
+            };
+            self.simple(&cmd.words, fds, cmd.precommand, opts.as_ref(), external)
         };
         if let Some(last) = cmd.words.last() {
             self.previous_arg = last.clone();
@@ -2213,7 +2305,7 @@ impl Shell<'_> {
                 }
                 result
             }
-            "type" | "which" | "where" | "whence" => self.describe_commands(name, args, fds, false),
+            "type" | "which" | "where" | "whence" => self.whence(name, args, fds, false, false),
             _ => self.module_builtin(name, args, fds),
         })())
     }
@@ -2224,10 +2316,21 @@ impl Shell<'_> {
         fds: &Descriptors,
         default_path: bool,
     ) -> Result<i32> {
+        // command -v/-V has consumed its own options, including any "--".
+        self.whence(name, args, fds, default_path, true)
+    }
+    fn whence(
+        &self,
+        name: &str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+        default_path: bool,
+        command: bool,
+    ) -> Result<i32> {
         let mut verbose = name == "type";
         let mut csh = matches!(name, "which" | "where");
         let mut all = name == "where";
-        let mut options = true;
+        let mut options = !command;
         let mut kind = false;
         let mut external = false;
         let mut symlinks = None;
@@ -2270,10 +2373,24 @@ impl Shell<'_> {
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
             {
                 matches.push(("alias", None));
+            } else if command
+                && let Some(dot) = arg.iter().rposition(|&b| b == b'.')
+                && dot != 0
+                && dot + 1 < arg.len()
+                && let Some(value) = self.suffix_aliases.get(&arg[dot + 1..])
+            {
+                let mut out = platform::file(fds, 1)?;
+                if verbose {
+                    out.write_all(&arg[dot + 1..])?;
+                    out.write_all(b" is a suffix alias for ")?;
+                }
+                out.write_all(value)?;
+                writeln!(out)?;
+                continue;
             }
             if (all || matches.is_empty())
                 && !external
-                && !DECLARATIONS.contains(&n.as_ref())
+                && (command || !DECLARATIONS.contains(&n.as_ref()))
                 && zeta_lex::reserved_word(&n)
                 && self.disabled.words & zeta_lex::keyword_bit(&n) == 0
             {
@@ -2357,20 +2474,47 @@ impl Shell<'_> {
                         }
                     }
                     writeln!(out)?;
-                } else if category == "alias" && (verbose || csh) {
-                    if csh {
+                } else if category == "alias" && (command || verbose || csh) {
+                    let global = self.global_aliases.contains_key(arg);
+                    let value = self
+                        .aliases
+                        .get(arg)
+                        .unwrap_or_else(|| &self.global_aliases[arg]);
+                    if command && !verbose {
+                        let prefix = if global { "alias -g " } else { "alias " };
+                        Self::write_alias(self.options, &mut out, prefix, arg, value)?;
+                        continue;
+                    } else if csh {
                         write!(out, "{n}: aliased to ")?;
+                    } else if global {
+                        write!(out, "{n} is a global alias for ")?;
                     } else {
                         write!(out, "{n} is an alias for ")?;
                     }
-                    out.write_all(
-                        self.aliases
-                            .get(arg)
-                            .unwrap_or_else(|| &self.global_aliases[arg]),
-                    )?;
+                    out.write_all(value)?;
                     writeln!(out)?;
                 } else if verbose && category == "reserved" {
                     writeln!(out, "{n} is a reserved word")?;
+                } else if verbose && category == "function" {
+                    use functions::FunctionKind;
+                    match &self.functions[arg].kind {
+                        FunctionKind::Pending { .. } => {
+                            writeln!(out, "{n} is an autoload shell function")?;
+                        }
+                        FunctionKind::Defined(Definition { location, .. })
+                        | FunctionKind::Body { location, .. } => {
+                            write!(out, "{n} is a shell function")?;
+                            if command && !location.0.is_empty() {
+                                out.write_all(b" from ")?;
+                                out.write_all(&expansion::display_quoted(
+                                    location.0.as_bytes(),
+                                    self.options.contains("extendedglob"),
+                                    self.options.contains("rcquotes"),
+                                ))?;
+                            }
+                            writeln!(out)?;
+                        }
+                    }
                 } else if verbose {
                     writeln!(out, "{n} is a shell {category}")?;
                 } else if csh && category == "builtin" {
@@ -2405,6 +2549,30 @@ impl Shell<'_> {
         Ok(source.into())
     }
 
+    fn write_alias(
+        options: ShellOptions,
+        out: &mut impl Write,
+        prefix: &str,
+        name: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        out.write_all(prefix.as_bytes())?;
+        if !prefix.is_empty() && matches!(name.first(), Some(b'-' | b'+')) {
+            out.write_all(b"-- ")?;
+        }
+        let quote = |word| {
+            expansion::display_quoted(
+                word,
+                options.contains("extendedglob"),
+                options.contains("rcquotes"),
+            )
+        };
+        out.write_all(&quote(name))?;
+        out.write_all(b"=")?;
+        out.write_all(&quote(value))?;
+        writeln!(out)?;
+        Ok(())
+    }
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         while let Some((flag, tail)) = args.split_first() {
@@ -2479,8 +2647,7 @@ impl Shell<'_> {
                 names.push(a.clone());
             }
         }
-        let extended = self.options.contains("extendedglob");
-        let rc_quotes = self.options.contains("rcquotes");
+        let options = self.options;
         for n in names {
             let (table, prefix) = if suffix {
                 (&mut self.suffix_aliases, "alias -s ")
@@ -2493,13 +2660,8 @@ impl Shell<'_> {
                 status |= i32::from(table.remove(&n).is_none());
             } else if let Some(v) = table.get(&n) {
                 let mut out = platform::file(fds, 1)?;
-                if flags.contains('L') {
-                    out.write_all(prefix.as_bytes())?;
-                }
-                out.write_all(&expansion::quote_bytes(&n))?;
-                out.write_all(b"=")?;
-                out.write_all(&expansion::display_quoted(v, extended, rc_quotes))?;
-                writeln!(out)?;
+                let prefix = if flags.contains('L') { prefix } else { "" };
+                Self::write_alias(options, &mut out, prefix, &n, v)?;
             } else {
                 status = 1;
             }
@@ -4294,7 +4456,234 @@ impl Shell<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::tests::eval_at;
+
+    fn prepare_command(source: &str) -> (Vec<Vec<u8>>, ExecOptions) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        session.shell.environment.remove("ARGV0");
+        let script = zeta_parse::parse(source).unwrap();
+        let command = &script.list[0].first.commands[0];
+        let Form::Simple(parts) = &command.form else {
+            panic!("expected a simple command");
+        };
+        let mut cmd = session
+            .shell
+            .prepare(
+                parts,
+                !command.redirections.is_empty(),
+                &Descriptors::new(),
+                &mut HashMap::new(),
+                &mut None,
+            )
+            .unwrap();
+        let opts = cmd.spawn_options(&session.shell.environment).unwrap();
+        (cmd.words, opts)
+    }
+
+    #[test]
+    fn command_exec_builds_child_arguments_before_spawn() {
+        for (source, zero, clear) in [
+            ("exec -a 'new name' tool arg", "new name", false),
+            ("exec -claexplicit tool arg", "explicit", true),
+            ("exec -l tool arg", "-tool", false),
+            ("exec -c - tool arg", "-tool", true),
+            ("- exec -c tool arg", "-tool", true),
+            ("- tool arg", "-tool", false),
+        ] {
+            let (words, opts) = prepare_command(source);
+            assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()], "{source}");
+            assert_eq!(opts.argv0.as_deref(), Some(zero.as_bytes()), "{source}");
+            assert_eq!(opts.clear_env, clear, "{source}");
+        }
+    }
+
+    #[test]
+    fn command_default_path_composes_with_exec() {
+        let (words, opts) = prepare_command("command -p tool arg");
+        assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()]);
+        assert!(opts.default_path && !opts.clear_env);
+
+        let (words, opts) = prepare_command("exec -c command -p -- tool arg");
+        assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()]);
+        assert!(opts.default_path && opts.clear_env);
+
+        let (words, opts) = prepare_command("- command -p tool arg");
+        assert_eq!(words, [b"tool".to_vec(), b"arg".to_vec()]);
+        assert!(opts.default_path);
+        assert_eq!(opts.argv0.as_deref(), Some(b"-tool".as_slice()));
+    }
+
+    #[test]
+    fn command_lookup_reports_suffix_alias_and_autoload_without_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); alias -s txt='print open'; autoload later
+             command -v sample.txt later
+             command -V sample.txt later typeset",
+            dir.path(),
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "print open\nlater\ntxt is a suffix alias for print open\n",
+                "later is an autoload shell function\ntypeset is a reserved word\n",
+            ),
+            "{err}"
+        );
+        assert_eq!(status.last, 0);
+    }
+
+    #[test]
+    fn command_lookup_distinguishes_aliases_functions_builtins_and_keywords() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); f() { : }; alias say='print hello'; alias -g G=world
+             command -v print f say 'G' if exec -
+             command -V print f say 'G' if nocorrect command builtin noglob",
+            dir.path(),
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "print\nf\nalias say='print hello'\nalias -g G=world\nif\nexec\n-\n",
+                "print is a shell builtin\nf is a shell function from zsh\nsay is an alias for print hello\n",
+                "G is a global alias for world\nif is a reserved word\nnocorrect is a reserved word\n",
+                "command is a shell builtin\nbuiltin is a shell builtin\nnoglob is a shell builtin\n",
+            ),
+            "{err}"
+        );
+        assert_eq!(status.last, 0);
+    }
+
+    #[test]
+    fn command_verbose_reports_function_origin_in_script() {
+        // zsh 5.9 -f probe.zsh reports the script that defined f.
+        let dir = tempfile::tempdir().unwrap();
+        let source = "f() { :; }\ncommand -V f >result";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("probe.zsh", dir.path().into(), &[]);
+        let status = run(&script, source, "probe.zsh", &mut state, Descriptors::new());
+        assert_eq!(status.last, 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("result")).unwrap(),
+            "f is a shell function from probe.zsh\n"
+        );
+    }
+
+    #[test]
+    fn command_verbose_does_not_use_command_argzero_as_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "f() { :; }";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("label", dir.path().into(), &[]);
+        state.eval_context = vec!["cmdarg".into()];
+        let status = run(&script, source, "label", &mut state, Descriptors::new());
+        assert_eq!(status.last, 0);
+        let (status, out, err) = crate::tests::eval_in("command -V f", state);
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "f is a shell function from zsh\n", "{err}");
+    }
+
+    #[test]
+    fn command_lookup_reports_the_defining_file_after_source_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("two words"), "h() { :; }").unwrap();
+        let (status, out, err) = eval_at(
+            "source './two words'; command -v h; command -V h",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(
+            out, "h\nh is a shell function from './two words'\n",
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn command_builtin_refuses_functions_even_after_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); f() { print wrong }; builtin f; b=builtin; $b f",
+            dir.path(),
+        );
+        assert!(out.is_empty());
+        assert_eq!(status.last, 1, "{err}");
+        assert_eq!(err.matches("no such builtin: f").count(), 2, "{err}");
+    }
+
+    fn marker_directory() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("marker.EXE");
+        std::fs::write(&tool, []).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn command_v_does_not_hash_with_correct_and_no_hashcmds() {
+        // zsh 5.9 finds the executable, but unhash still returns 1.
+        let dir = marker_directory();
+        let (status, _, err) = eval_at(
+            "PATHEXT=.EXE; path=($PWD); unsetopt hashcmds hashlistall; setopt correct
+             command -v marker.EXE >/dev/null || exit 9
+             unhash marker.EXE 2>/dev/null",
+            dir.path(),
+        );
+        assert_eq!(status.last, 1, "{err}");
+    }
+
+    #[test]
+    fn command_nocorrect_lookups_respect_no_hashcmds() {
+        let dir = marker_directory();
+        for interactive in [false, true] {
+            let mut state = new_runtime("zsh", dir.path().into(), &[]);
+            if interactive {
+                state.options.insert("interactive");
+            }
+            let (status, out, err) = crate::tests::eval_in(
+                "PATHEXT=.EXE; path=($PWD); unsetopt hashcmds hashlistall; setopt correct
+                 nocorrect command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?
+                 no\\\ncorrect command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?
+                 command -v marker.EXE >/dev/null || exit 9; unhash marker.EXE 2>/dev/null; print $?",
+                state,
+            );
+            assert_eq!(status.last, 0, "{err}");
+            assert_eq!(out, "1\n1\n1\n", "interactive={interactive}: {err}");
+        }
+    }
+
+    #[test]
+    fn command_nocorrect_preserves_option_visibility_and_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "setopt correct; show() { print $options[correct] }
+             nocorrect show; nocorrect unsetopt correct; print $options[correct]",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "on\noff\n", "{err}");
+    }
+
+    #[test]
+    fn command_lookup_honors_end_of_options_and_default_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            "path=(); hash -- -v=literal zeta_task_local_only=shadow
+             command -v -- -v
+             command -pv zeta_task_local_only; print $?
+             command -v zeta_task_local_only",
+            dir.path(),
+        );
+        assert_eq!(out, "literal\n1\nshadow\n", "{err}");
+        assert_eq!(status.last, 0);
+    }
 
     #[test]
     fn test_integer_operands_are_decimal_only() {
