@@ -2840,6 +2840,118 @@ fn equals_uses_the_shell_path_only_for_unquoted_words() {
 }
 
 #[test]
+fn autocd_changes_directory_for_a_bare_command() {
+    let (status, out, err) = eval(
+        r#"start=$PWD; path=(); cdpath=(); setopt SHIN_STDIN
+        sub 2>/dev/null; print $?
+        setopt AUTO_CD AUTO_PUSHD
+        sub() { print function; }
+        sub; unfunction sub
+        sub arg 2>/dev/null; print $?
+        command_not_found_handler() { print "missing:$1"; return 23; }
+        absent; print $?
+        chpwd() { print changed; }
+        sub && [[ $PWD = $start/sub && $OLDPWD = $start && $dirstack[1] = $start ]]"#,
+    );
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(out, "127\nfunction\n127\nmissing:absent\n23\nchanged\n");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
+fn autocd_changes_directory_in_a_stdin_session() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let mut input = tempfile().unwrap();
+    input
+        .write_all(b"setopt AUTO_CD; path=(); cdpath=(); sub\n")
+        .unwrap();
+    input.rewind().unwrap();
+    let fds = Descriptors::from([
+        (0, Some(Arc::new(input))),
+        (2, Some(Arc::new(tempfile().unwrap()))),
+    ]);
+    let mut session = Interactive::with_io(dir.path().into(), fds, false).unwrap();
+    session.shell.host = Some(Default::default());
+    session.shell.options.remove_id(opt!("interactive"));
+    session.read_script_input().unwrap();
+    assert_eq!(session.shell.last, 0);
+    assert_eq!(session.shell.cwd, dir.path().join("sub"));
+}
+
+#[test]
+fn pushdtohome_uses_home_instead_of_the_top_entry() {
+    expect(
+        r#"HOME=$PWD; cd sub && dirs "$PWD" && setopt PUSHD_TO_HOME && pushd && dirs"#,
+        0,
+        "~ ~/sub ~/sub\n",
+    );
+}
+
+#[test]
+fn pushdminus_exchanges_both_index_directions() {
+    let dir = tempdir().unwrap();
+    for entry in ["first", "middle", "last"] {
+        fs::create_dir(dir.path().join(entry)).unwrap();
+    }
+    for (index, target) in [("+1", "middle"), ("-1", "first")] {
+        let (status, _, err) = eval_at(
+            &format!(
+                "start=$PWD; dirs first middle last; setopt PUSHD_MINUS; \
+                 pushd {index} && [[ $PWD = $start/{target} ]]"
+            ),
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{index}: {err}");
+    }
+}
+
+#[test]
+fn pushdsilent_suppresses_automatic_stack_output() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let mut state = new_runtime("zsh", dir.path().into(), &[]);
+    state.options.insert_id(opt!("interactive"));
+    let (status, out, err) = eval_in(
+        r#"HOME=$PWD; setopt PUSHD_SILENT
+        pushd sub && popd && dirs && unsetopt PUSHD_SILENT && pushd sub"#,
+        state,
+    );
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(out, "~\n~/sub ~\n");
+}
+
+#[test]
+fn pushdignoredups_keeps_one_copy_when_revisiting_directories() {
+    expect(
+        r#"HOME=$PWD; setopt PUSHD_IGNORE_DUPS
+        pushd sub && pushd .. && pushd sub && dirs"#,
+        0,
+        "~/sub ~\n",
+    );
+}
+
+#[test]
+fn posixcd_treats_signed_numbers_as_directory_names() {
+    let dir = tempdir().unwrap();
+    for entry in ["+1", "-1", "stack"] {
+        fs::create_dir(dir.path().join(entry)).unwrap();
+    }
+    for command in ["cd", "pushd"] {
+        for operand in ["+1", "-1"] {
+            let (status, _, err) = eval_at(
+                &format!(
+                    "start=$PWD; dirs stack; setopt POSIX_CD; \
+                     {command} {operand} && [[ $PWD = $start/{operand} ]]"
+                ),
+                dir.path(),
+            );
+            assert_eq!(status.last, 0, "{command} {operand}: {err}");
+        }
+    }
+}
+
+#[test]
 fn directory_stack_rotation_and_indexed_cd() {
     // zsh 5.9 counts PWD as +0. Only pushd rotates the skipped entries.
     expect(
@@ -5260,8 +5372,7 @@ fn chase_links_defaults_and_overrides_are_per_invocation() {
 }
 
 #[cfg(any(unix, windows))]
-#[test]
-fn chase_links_resolves_cd_pushd_and_pwd() {
+fn directory_symlink_fixture() -> Option<(tempfile::TempDir, PathBuf)> {
     let dir = tempdir().unwrap();
     let root = platform::physical_directory(dir.path()).unwrap();
     let target = root.join("nested").join("destination");
@@ -5278,10 +5389,40 @@ fn chase_links_resolves_cd_pushd_and_pwd() {
         ) || cfg!(windows) && e.raw_os_error() == Some(1314)
         {
             eprintln!("skipping directory symlink case: {e}");
-            return;
+            return None;
         }
         panic!("could not create directory symlink: {e}");
     }
+    Some((dir, root))
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn chasedots_resolves_a_symlink_before_its_parent() {
+    let Some((_dir, root)) = directory_symlink_fixture() else {
+        return;
+    };
+    for (mode, expected) in [("unsetopt", "$start"), ("setopt", "$start/nested")] {
+        for command in [
+            "cd ./shortcut/..",
+            "pushd ./shortcut/..",
+            "cd ./shortcut && [[ $PWD = $start/shortcut ]] && cd ..",
+        ] {
+            let source = format!(
+                "start=$PWD; unsetopt CHASE_LINKS; {mode} CHASE_DOTS; {command} && [[ $PWD = {expected} ]]"
+            );
+            let (status, _, err) = eval_at(&source, &root);
+            assert_eq!(status.last, 0, "{source}: {err}");
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn chase_links_resolves_cd_pushd_and_pwd() {
+    let Some((_dir, root)) = directory_symlink_fixture() else {
+        return;
+    };
     let root_text = String::from_utf8(word::directory_bytes(&root)).unwrap();
     let logical = format!("{root_text}/shortcut");
     let physical = format!("{root_text}/nested/destination");

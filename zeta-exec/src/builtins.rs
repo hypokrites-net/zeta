@@ -407,6 +407,13 @@ pub(super) struct Prepared {
     assign_trace: Vec<u8>,
 }
 
+enum DirectoryOutput {
+    None,
+    Stack,
+    Path,
+    AbbreviatedPath,
+}
+
 impl Prepared {
     // Only exec replaces the shell. A leading dash changes the child name
     // without triggering exec's exit or persistent redirection semantics.
@@ -1540,6 +1547,16 @@ impl Shell<'_> {
             let result = self.evaluate(&source, self.name, fds).map(Stage::Finished);
             self.active_aliases.remove(&alias);
             result
+        } else if let [name] = cmd.words.as_slice()
+            && cmd.precommand.is_none()
+            && cmd.exec.is_none()
+            && !cmd.login
+            && self.command_redirections.is_empty()
+            && self.options.contains_id(opt!("autocd"))
+            && self.auto_cd_input()
+            && let Some(result) = self.try_auto_cd(name, fds)
+        {
+            result.map(Stage::Finished)
         } else {
             // In POSIX mode simple() treats explicit exec options as a
             // request to bypass builtins. Keep its normal - and -p dispatch.
@@ -2175,6 +2192,60 @@ impl Shell<'_> {
         Ok(status)
     }
 
+    fn auto_cd_input(&self) -> bool {
+        // The CLI records the input on its runtime for command strings and
+        // script files. A stdin session has neither parameter.
+        self.options.contains_id(opt!("shinstdin"))
+            || (self.host.is_some() || self.options.contains_id(opt!("interactive")))
+                && !self.variables.contains_key("ZSH_EXECUTION_STRING")
+                && !self.variables.contains_key("ZSH_SCRIPT")
+    }
+
+    fn try_auto_cd(&mut self, name: &[u8], fds: &Descriptors) -> Option<Result<i32>> {
+        if name.is_empty()
+            || name.starts_with(b"%")
+            || self.disabled.builtins.contains(b"cd".as_slice())
+            || self.functions.contains_key(name)
+            || (!self.disabled.builtins.contains(name)
+                && std::str::from_utf8(name)
+                    .is_ok_and(|name| is_core_builtin(name) || self.modules.available('b', name)))
+        {
+            return None;
+        }
+        let native = word::native(name).ok()?;
+        if self.find_command(native, false).is_some() {
+            return None;
+        }
+        let physical = self.options.contains_id(opt!("chaselinks"));
+        let (path, searched) = self
+            .resolve_directory_operand(PathBuf::from(native), physical, false)
+            .ok()?;
+        let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
+        if self.options.contains_id(opt!("autopushd")) {
+            stack.insert(0, word::directory_bytes(&self.cwd));
+        }
+        let output = if searched && !self.options.contains_id(opt!("cdsilent")) {
+            DirectoryOutput::Path
+        } else {
+            DirectoryOutput::None
+        };
+        Some(self.enter_directory(path, stack, output, false, fds))
+    }
+
+    fn resolve_directory_operand(
+        &mut self,
+        dest: PathBuf,
+        physical: bool,
+        no_symlinks: bool,
+    ) -> Result<(PathBuf, bool)> {
+        let physical = physical
+            || self.options.contains_id(opt!("chasedots"))
+                && dest
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir);
+        self.resolve_directory(dest, physical, no_symlinks)
+    }
+
     // Index the displayed list, including PWD, without interpreting ordinary
     // paths such as "-1foo" as stack references.
     fn directory_index(&self, arg: &[u8], last: usize) -> Result<Option<usize>> {
@@ -2247,7 +2318,7 @@ impl Shell<'_> {
             }
             if n == 0 {
                 let dest = PathBuf::from(word::native(&stack.remove(0))?);
-                match self.resolve_directory(dest, physical, no_symlinks) {
+                match self.resolve_directory_operand(dest, physical, no_symlinks) {
                     Ok((path, _)) => path,
                     Err(error) => {
                         // zsh discards an inaccessible entry when popping it.
@@ -2298,10 +2369,39 @@ impl Shell<'_> {
                 }
                 dest
             };
-            let result = self.resolve_directory(dest, physical, no_symlinks)?;
+            let result = self.resolve_directory_operand(dest, physical, no_symlinks)?;
             searched = result.1;
             result.0
         };
+        let interactive = self.options.contains_id(opt!("interactive"));
+        let output = if quiet {
+            DirectoryOutput::None
+        } else if name != "cd" {
+            if interactive && !self.options.contains_id(opt!("pushdsilent")) {
+                DirectoryOutput::Stack
+            } else {
+                DirectoryOutput::None
+            }
+        } else if self.options.contains_id(opt!("cdsilent")) {
+            DirectoryOutput::None
+        } else if index.is_some() && interactive {
+            DirectoryOutput::AbbreviatedPath
+        } else if searched || args.first().is_some_and(|s| s == b"-") {
+            DirectoryOutput::Path
+        } else {
+            DirectoryOutput::None
+        };
+        self.enter_directory(path, stack, output, quiet, fds)
+    }
+
+    fn enter_directory(
+        &mut self,
+        path: PathBuf,
+        mut stack: Vec<Vec<u8>>,
+        output: DirectoryOutput,
+        quiet: bool,
+        fds: &Descriptors,
+    ) -> Result<i32> {
         let pwd = word::directory_bytes(&path);
         if self.options.contains_id(opt!("pushdignoredups"))
             && let Some(i) = stack.iter().position(|dir| dir == &pwd)
@@ -2316,19 +2416,18 @@ impl Shell<'_> {
         self.environment.set("OLDPWD", old.as_os_str());
 
         self.old_cwd = Some(old);
-        let interactive = self.options.contains_id(opt!("interactive"));
-        if interactive && name != "cd" && !quiet && !self.options.contains_id(opt!("pushdsilent")) {
-            self.dirs(&[], fds)?;
-        }
-        if name == "cd" && !quiet && !self.options.contains_id(opt!("cdsilent")) {
-            if index.is_some() && interactive {
+        match output {
+            DirectoryOutput::None => {}
+            DirectoryOutput::Stack => {
+                self.dirs(&[], fds)?;
+            }
+            DirectoryOutput::Path => writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?,
+            DirectoryOutput::AbbreviatedPath => {
                 let mut entries = [pwd];
                 self.abbreviate_home(&mut entries);
                 let mut out = platform::file(fds, 1)?;
                 out.write_all(&entries[0])?;
                 out.write_all(b"\n")?;
-            } else if searched || args.first().is_some_and(|s| s == b"-") {
-                writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?;
             }
         }
         if !quiet {

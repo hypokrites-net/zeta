@@ -1,10 +1,10 @@
-# Option consumers at T354
+# Option consumers
 
-Of 185 canonical names in `zeta-exec/src/builtins.rs`, 110 have direct
-reads (including the history helper in `session.rs`). One more,
+At T354, 110 of 185 canonical names in `zeta-exec/src/builtins.rs` had
+direct reads (including the history helper in `session.rs`). One more,
 `aliasfuncdef`, contributes to the compile-cache key in `cache.rs` but
-has no corresponding alias parser behavior. No fixed read names are
-missing from the table. A read alone does not establish full compatibility.
+had no corresponding alias parser behavior. A read alone does not
+establish full compatibility.
 
 The audit compared literal `ShellOptions::contains` calls, including the
 saved `opts` snapshot, and the history `opt` closure against `OPTION_NAMES`.
@@ -20,21 +20,26 @@ It now selects physical paths by default for `cd`, `pushd`, `popd` and
 Changing the option affects the next `pwd` without rewriting `$PWD`.
 On Windows, physical traversal resolves the target before taking its parent.
 
-These 74 names remain state only. Scripts can inspect their values, but
+Directory option tests at T1192 confirmed existing reads for `posixcd`,
+`pushdignoredups`, `pushdminus`, `pushdsilent`, and `pushdtohome`.
+`autocd` now handles bare directory commands, and `chasedots` selects
+physical resolution for directory operands containing `..`.
+
+These 56 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
-alwaystoend appendcreate autocd autonamedirs autoparamkeys autoparamslash
-autoremoveslash autoresume bgnice caseglob casepaths chasedots
-combiningchars completealiases completeinword continueonerror correctall cshjunkiehistory
-dvorak emacs flowcontrol globalrcs globcomplete globstarshort
-histallowclobber histbeep histfcntllock histlexwords histnofunctions histsavebycopy
-histsavenodups ignoreeof incappendhistorytime kshtypeset listambiguous listbeep
-listpacked listrowsfirst listtypes magicequalsubst mailwarning markdirs
-menucomplete pathdirs pathscript posixcd posixjobs printeightbit
-printexitvalue privileged promptbang promptcr promptsp pushdignoredups
-pushdminus pushdsilent pushdtohome recexact rmstarsilent rmstarwait
-shfileexpansion shinstdin shnullcmd shoptionletters singlecommand singlelinezle
+alwaystoend appendcreate autonamedirs autoparamkeys autoparamslash
+autoremoveslash autoresume bgnice casepaths
+combiningchars completealiases completeinword continueonerror cshjunkiehistory
+dvorak emacs flowcontrol globcomplete
+histallowclobber histbeep histfcntllock histlexwords
+ignoreeof incappendhistorytime listambiguous listbeep
+listpacked listrowsfirst listtypes magicequalsubst mailwarning
+menucomplete pathdirs pathscript printeightbit
+printexitvalue privileged promptbang promptcr promptsp
+recexact rmstarsilent rmstarwait
+shfileexpansion shnullcmd shoptionletters singlecommand singlelinezle
 sourcetrace sunkeyboardhack transientrprompt trapsasync verbose vi
 warncreateglobal warnnestedvar
 ```
