@@ -215,3 +215,180 @@ impl<'a> Parser<'a> {
         Ok(Form::Case { subject, arms })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(source: &str, options: Options) -> Form<'_> {
+        let mut script = parse_with(source, options).unwrap();
+        std::mem::take(&mut script.list)
+            .into_iter()
+            .next()
+            .unwrap()
+            .first
+            .commands
+            .into_iter()
+            .next()
+            .unwrap()
+            .form
+    }
+
+    #[test]
+    fn if_branches_and_empty_bodies() {
+        let Form::If {
+            branches,
+            otherwise,
+        } = form(
+            "if alpha; then beta; elif gamma; then delta; else epsilon; fi",
+            Options::default(),
+        )
+        else {
+            panic!()
+        };
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0].0[0].source, "alpha");
+        assert_eq!(branches[1].1[0].source, "delta");
+        assert_eq!(otherwise.unwrap()[0].source, "epsilon");
+        let Form::If {
+            branches,
+            otherwise,
+        } = form("if then fi", Options::default())
+        else {
+            panic!()
+        };
+        assert!(branches[0].0.is_empty() && branches[0].1.is_empty());
+        assert!(otherwise.is_none());
+    }
+
+    #[test]
+    fn loops_preserve_conditions_counts_and_bodies() {
+        for (source, expected) in [
+            ("while probe; do work; done", false),
+            ("until ready; do wait; done", true),
+        ] {
+            let Form::While {
+                until,
+                condition,
+                body,
+            } = form(source, Options::default())
+            else {
+                panic!()
+            };
+            assert_eq!(until, expected);
+            assert_eq!(condition.len(), 1);
+            assert_eq!(body.len(), 1);
+        }
+        for count in ["0", "17", "$n"] {
+            let source = format!("repeat {count} do echo item; done");
+            let Form::Repeat {
+                count: actual,
+                body,
+            } = form(&source, Options::default())
+            else {
+                panic!()
+            };
+            assert_eq!(actual, count);
+            assert_eq!(body[0].source, "echo item");
+        }
+        let Form::While {
+            condition, body, ..
+        } = form("while do done", Options::default())
+        else {
+            panic!()
+        };
+        assert!(condition.is_empty() && body.is_empty());
+    }
+
+    #[test]
+    fn iteration_headers_and_alternate_bodies() {
+        let Form::For { header, body } =
+            form("for x y in red blue; do echo $x; done", Options::default())
+        else {
+            panic!()
+        };
+        assert_eq!(
+            header,
+            Iteration::Words {
+                names: vec!["x", "y"],
+                words: Some(vec!["red", "blue"])
+            }
+        );
+        assert_eq!(body[0].source, "echo $x");
+        let Form::For { header, .. } = form("for item; do done", Options::default()) else {
+            panic!()
+        };
+        assert_eq!(
+            header,
+            Iteration::Words {
+                names: vec!["item"],
+                words: None
+            }
+        );
+        let Form::For { header, .. } = form("for ((i=0;i<3;i++)); do done", Options::default())
+        else {
+            panic!()
+        };
+        assert_eq!(header, Iteration::Arithmetic(["i=0", "i<3", "i++"]));
+        let Form::Select { name, words, body } = form(
+            "select choice in one two; do echo $choice; done",
+            Options::default(),
+        ) else {
+            panic!()
+        };
+        assert_eq!((name, words), ("choice", Some(vec!["one", "two"])));
+        assert_eq!(body.len(), 1);
+        let Form::For { header, body } =
+            form("foreach val (one two) echo $val; end", Options::default())
+        else {
+            panic!()
+        };
+        assert_eq!(
+            header,
+            Iteration::Words {
+                names: vec!["val"],
+                words: Some(vec!["one", "two"])
+            }
+        );
+        assert_eq!(body.len(), 1);
+    }
+
+    #[test]
+    fn case_patterns_and_actions() {
+        let Form::Case { subject, arms } = form(
+            "case $v in a|b) one ;& c) two ;| d) three ;; esac",
+            Options::default(),
+        ) else {
+            panic!()
+        };
+        assert_eq!(subject, "$v");
+        assert_eq!(arms.len(), 3);
+        assert_eq!(arms[0].patterns, ["a", "b"]);
+        assert_eq!(arms[0].action, CaseAction::FallThrough);
+        assert_eq!(arms[1].action, CaseAction::Retest);
+        assert_eq!(arms[2].action, CaseAction::Stop);
+        assert_eq!(arms[2].body[0].source, "three");
+        let Form::Case { arms, .. } = form("case x in esac", Options::default()) else {
+            panic!()
+        };
+        assert!(arms.is_empty());
+    }
+
+    #[test]
+    fn incomplete_and_invalid_compounds_are_errors() {
+        for source in [
+            "if",
+            "if true; then echo",
+            "while true; do echo",
+            "repeat",
+            "for",
+            "for 9x in a; do done",
+            "for x in a do done",
+            "select",
+            "case",
+            "case x in a) echo",
+        ] {
+            assert!(parse(source).is_err(), "accepted {source:?}");
+        }
+    }
+}
