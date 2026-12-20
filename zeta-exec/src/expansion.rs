@@ -2053,6 +2053,53 @@ impl Shell<'_> {
         self.get(name)
     }
 
+    // zsh/parameter's scanpmhistory visits events newest first. Materializing
+    // a normal association would sort event numbers as strings before (R)
+    // filtering. Keep key/value pairs together in event order instead.
+    fn history_scan(&mut self, sub: &str, flags: &str, fds: &Descriptors) -> Result<Option<Data>> {
+        let first = sub.starts_with("(r)");
+        if first && params::subscript_range(&sub[3..]).is_some() {
+            let values = self
+                .history
+                .entries()
+                .iter()
+                .rev()
+                .map(|e| e.command.clone())
+                .collect();
+            return self.subscript(Data::Array(values), sub, fds);
+        }
+        let pattern = if sub.is_empty() {
+            None
+        } else {
+            let key = self
+                .parameter_pattern(&sub[3..], fds, PatternUse::Subscript)?
+                .0;
+            Some(self.compile_pattern(&key)?)
+        };
+        let keys = flags.contains('k');
+        let values = !keys || flags.contains('v');
+        let mut fields = Vec::new();
+        for event in self.history.entries().iter().rev() {
+            if pattern.as_ref().is_some_and(|p| !p.matches(&event.command)) {
+                continue;
+            }
+            if keys {
+                fields.push(event.number.to_string().into_bytes());
+            }
+            if values {
+                fields.push(event.command.clone());
+            }
+            if first {
+                return Ok(Some(if fields.len() == 1 {
+                    Data::Scalar(fields.remove(0))
+                } else {
+                    Data::Array(fields)
+                }));
+            }
+        }
+        Ok((!first).then_some(Data::Array(fields)))
+    }
+
     fn parameter(
         &mut self,
         mut expr: &str,
@@ -2332,36 +2379,24 @@ impl Shell<'_> {
         let direct_keys = keys_only && !flags.contains('P');
         let mut target = name;
         let history_lookup = name == "history"
-            && rest.starts_with("[(r)")
+            && (rest.starts_with("[(r)")
+                || rest.starts_with("[(R)")
+                || (!flags.contains('t')
+                    && (rest.is_empty() || rest.starts_with("[@]") || rest.starts_with("[*]"))))
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
         let mut indexed = false;
         let mut value = if history_lookup {
-            let end = balanced(rest, '[', ']')?;
-            let sub = &rest[1..end - 1];
-            target = &expr[..n + end];
-            rest = &rest[end..];
-            if params::subscript_range(&sub[3..]).is_some() {
-                let values = self
-                    .history
-                    .entries()
-                    .iter()
-                    .rev()
-                    .map(|e| e.command.clone())
-                    .collect();
-                self.subscript(Data::Array(values), sub, fds)?
+            let sub = if rest.starts_with("[(") {
+                let end = balanced(rest, '[', ']')?;
+                let sub = &rest[1..end - 1];
+                target = &expr[..n + end];
+                rest = &rest[end..];
+                sub
             } else {
-                let pattern = self
-                    .parameter_pattern(&sub[3..], fds, PatternUse::Subscript)?
-                    .0;
-                let pat = self.compile_pattern(&pattern)?;
-                self.history
-                    .entries()
-                    .iter()
-                    .rev()
-                    .find(|e| pat.matches(&e.command))
-                    .map(|e| Data::Scalar(e.command.clone()))
-            }
+                ""
+            };
+            self.history_scan(sub, &flags, fds)?
         } else if keyed_table {
             let end = balanced(rest, '[', ']')?;
             let sub = &rest[1..end - 1];

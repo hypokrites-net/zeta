@@ -56,6 +56,7 @@ enum Oracle {
     Bench,
     Keybench,
     Plugins,
+    PluginStartup { compare: bool },
     Upstream,
     Cases(PathBuf),
     Exec(Option<PathBuf>),
@@ -81,6 +82,14 @@ impl Oracle {
             [cmd] if cmd == "bench" => Ok(Self::Bench),
             [cmd] if cmd == "keybench" => Ok(Self::Keybench),
             [cmd] if cmd == "plugins" => Ok(Self::Plugins),
+            [cmd, flag] if cmd == "plugins" && flag == "--zshrc" => {
+                Ok(Self::PluginStartup { compare: false })
+            }
+            [cmd, flag, oracle]
+                if cmd == "plugins" && flag == "--zshrc" && oracle == "--oracle" =>
+            {
+                Ok(Self::PluginStartup { compare: true })
+            }
             [cmd] if cmd == "exec-corpus" => Ok(Self::ExecCorpus),
             [cmd, flag] if cmd == "oracle" && flag == "--exec" => Ok(Self::Exec(None)),
             [cmd, flag, cases, path]
@@ -93,7 +102,7 @@ impl Oracle {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {bench | keybench | plugins | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
+                "usage: cargo run -p xtask -- {bench | keybench | plugins [--zshrc [--oracle]] | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
             )),
         }
     }
@@ -109,7 +118,9 @@ fn build_bins(fixtures: bool) -> io::Result<PathBuf> {
         .unwrap();
     let target = root.join("target");
     let mut cargo = Command::new(env!("CARGO"));
-    cargo.current_dir(root).args(["build", "-p", "zeta"]);
+    cargo
+        .current_dir(root)
+        .args(["build", "--locked", "--offline", "-p", "zeta"]);
     if fixtures {
         cargo.args(["-p", "xtask", "--bin", "exec-fixture", "--bin", "zeta"]);
     }
@@ -125,6 +136,7 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
         Oracle::Exec(custom) => return execution::run(true, custom.clone()),
         Oracle::ExecCorpus => return execution::run(false, None),
         Oracle::Plugins => return plugins::run(),
+        Oracle::PluginStartup { compare } => return plugins::startup::run(*compare),
         Oracle::Bench => return operator_bench::run(),
         Oracle::Keybench => return keybench::run(),
         Oracle::Upstream => corpus()?,
