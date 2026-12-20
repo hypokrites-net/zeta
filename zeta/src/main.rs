@@ -5,6 +5,8 @@ use std::{
 };
 use zeta_parse::{decode_source, parse};
 
+mod default_shell;
+
 fn login_shell(argv0: &std::ffi::OsStr) -> bool {
     argv0.as_encoded_bytes().starts_with(b"-")
 }
@@ -15,6 +17,28 @@ fn run(
     stdin: impl Read,
     mut stdout: impl Write,
 ) -> Result<i32, (u8, String)> {
+    // Only a leading flag counts: later words may be a script's own arguments.
+    let leading: Vec<_> = args.iter().take(2).map(|a| a.to_str()).collect();
+    let install = match leading.as_slice() {
+        [Some("--install-default"), ..] | [Some("--dry-run"), Some("--install-default")] => {
+            Some(true)
+        }
+        [Some("--revert-default"), ..] | [Some("--dry-run"), Some("--revert-default")] => {
+            Some(false)
+        }
+        _ => None,
+    };
+    if let Some(install) = install {
+        let dry_run = args.len() == 2 && args.iter().any(|a| a == "--dry-run");
+        if args.len() > 2 || (args.len() == 2 && !dry_run) {
+            return Err((
+                2,
+                "usage: zeta --install-default [--dry-run] | zeta --revert-default [--dry-run]"
+                    .into(),
+            ));
+        }
+        return default_shell::cli(install, dry_run, &mut stdout);
+    }
     let mut startup = zeta_exec::StartupOptions::default();
     let mut no_cache = false;
     let mut check = false;
@@ -135,7 +159,7 @@ fn run(
     let usage = || {
         (
             2,
-            "usage: zeta [-ilfdn] [--no-cache] [--dump-ast] [FILE | -c STRING] | zeta --clear-cache".to_owned(),
+            "usage: zeta [-ilfdn] [--no-cache] [--dump-ast] [FILE | -c STRING] | zeta --clear-cache | zeta --install-default|--revert-default [--dry-run]".to_owned(),
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
@@ -444,6 +468,33 @@ mod tests {
             assert_eq!(check(&["-n"], input).unwrap_err().0, 1);
         }
         assert!(check(&["-n"], b"#\xff\ncat <<$'\\u00e9'\n\xe9\n)\n").is_ok());
+    }
+    #[test]
+    fn default_shell_flags_take_only_dry_run() {
+        for args in [
+            &["--install-default", "--revert-default"][..],
+            &["--install-default", "-c", "true"],
+            &["--dry-run", "--install-default", "--dry-run"],
+        ] {
+            assert_eq!(check(args, b"").unwrap_err().0, 2, "{args:?}");
+        }
+        // After other options the words belong to the script, as before.
+        assert_eq!(
+            check(&["-fnc", "true", "--install-default"], b""),
+            Ok(String::new())
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn default_shell_is_linux_only_for_now() {
+        for args in [
+            &["--install-default"][..],
+            &["--dry-run", "--revert-default"],
+        ] {
+            let (code, message) = check(args, b"").unwrap_err();
+            assert_eq!(code, 1);
+            assert!(message.contains("only Linux is supported"), "{message}");
+        }
     }
     #[test]
     fn stable_output() {
