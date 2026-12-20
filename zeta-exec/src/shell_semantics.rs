@@ -32,6 +32,38 @@ fn time_uses_the_command_resolved_after_substitution() {
 }
 
 #[test]
+fn time_external_keeps_process_substitution_alive_through_dispatch() {
+    // An empty search path forces external lookup to the in-process handler.
+    // Read the expanded argument there while the command still owns the spool.
+    for (name, value) in [("consume_a", 17), ("consume_b", 43)] {
+        let job = format!("$(print {name}) <(print $(({value} * 3)))");
+        let (status, out, err) = eval(&format!(
+            "path=(); TIMEFMT=%J; command_not_found_handler() {{ print -r -- $1 $(<$2); }}; time {job}"
+        ));
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, format!("{name} {}\n", value * 3));
+        assert_eq!(err, format!("{job}\n"));
+    }
+}
+
+#[test]
+fn time_missing_external_reports_argument_substitution_before_failure() {
+    for (setup, command, name, marker) in [
+        ("", "absent_a", "absent_a", "first"),
+        ("shadow() { :; };", "command shadow", "shadow", "second"),
+    ] {
+        let job = format!("{command} $(print {marker} >&2)");
+        let (status, out, err) = eval(&format!("path=(); TIMEFMT=%J; {setup} time {job}"));
+        assert_eq!(status.last, 127);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            format!("{marker}\nzsh:1: command not found: {name}\n{job}\n")
+        );
+    }
+}
+
+#[test]
 fn incomplete_utf8_only_matches_a_truncated_final_sequence() {
     expect(
         r#"for v in $'\xe3' $'\xe3\x83' $'\xe3\x83\x9b' $'\x80' $'\xe3x'; do [[ $v == [[:INCOMPLETE:]]* ]]; print -n $?; [[ $v == [[:INVALID:]]* ]]; print -n $?; [[ $v == [[:INCOMPLETE:]][[:INVALID:]] ]]; print $?; done"#,

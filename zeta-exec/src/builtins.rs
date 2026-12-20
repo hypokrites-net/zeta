@@ -5371,7 +5371,7 @@ mod tests {
             }
             if platform::identity("EUID") != 0 {
                 fs::write(path.join("denied"), []).unwrap();
-                fs::set_permissions(path.join("denied"), fs::Permissions::from_mode(0)).unwrap();
+                fs::set_permissions(path.join("denied"), fs::Permissions::from_mode(0o0)).unwrap();
                 check("! -r denied && ! -w denied");
             }
             symlink("empty", path.join("sym")).unwrap();
