@@ -98,7 +98,8 @@ pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
 pub(crate) use os::{check_access, file_access, id_name, identity, identity_name};
 #[cfg(unix)]
 pub(crate) use unix::{
-    fork_substitution, release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
+    exit_continuation, fork_continuation, fork_substitution, release_worker_descriptors,
+    single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, handle_access};

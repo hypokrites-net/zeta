@@ -715,6 +715,7 @@ struct Job {
     pid: u32,
     last_pid: u32,
     text: String,
+    subjob: Option<usize>,
     no_hup: bool,
     reported: JobState,
     // The state the job table last saw, to notice a stop once.
@@ -884,6 +885,17 @@ impl Table {
         }
         Data::association(entries)
     }
+    // Internal jobs occupy numbers but never participate in jobspec lookup.
+    fn free_slot(&self) -> usize {
+        let first = if self.subshell { 2 } else { 1 };
+        (first..)
+            .find(|i| {
+                !self.entries.contains_key(i)
+                    && !self.entries.values().any(|j| j.subjob == Some(*i))
+            })
+            .unwrap()
+    }
+
     fn insert(
         &mut self,
         cwd: &Path,
@@ -892,8 +904,7 @@ impl Table {
         state: JobState,
     ) -> usize {
         // The subshell itself occupies the first slot of its local job table.
-        let first = if self.subshell { 2 } else { 1 };
-        let id = (first..).find(|i| !self.entries.contains_key(i)).unwrap();
+        let id = self.free_slot();
         // A reused PID or job number now refers to the new job. Keep older
         // results available by PID when only the job number was reused.
         self.recent.retain_mut(|old| {
@@ -911,6 +922,7 @@ impl Table {
                 pid: child.pid(),
                 last_pid: child.last_pid(),
                 text,
+                subjob: None,
                 no_hup: false,
                 reported: JobState::Running,
                 seen: state,
@@ -927,6 +939,19 @@ impl Table {
         self.order.push(id);
         id
     }
+    fn insert_superjob(
+        &mut self,
+        cwd: &Path,
+        text: &str,
+        child: Box<dyn JobBackend>,
+        state: JobState,
+    ) -> usize {
+        let id = self.insert(cwd, text.into(), child, state);
+        let hidden = self.free_slot();
+        self.entries.get_mut(&id).unwrap().subjob = Some(hidden);
+        id
+    }
+
     fn remove(&mut self, id: usize) {
         self.entries.remove(&id);
         self.order.retain(|i| *i != id);
@@ -2171,6 +2196,37 @@ impl Shell<'_> {
                 return Err(e);
             }
         };
+        #[cfg(unix)]
+        let continuation = if matches!(state, JobState::Stopped(_))
+            && self.current_shell_depth > 0
+            && self.owns_process
+            && tty.is_some()
+        {
+            use std::os::unix::net::UnixStream;
+            match UnixStream::pair().and_then(|(reader, writer)| {
+                platform::fork_continuation(child.pid()).map(|c| (c, reader, writer))
+            }) {
+                Ok((None, reader, writer)) => {
+                    // The parent owns the tty lease and is the only process
+                    // that can waitpid the original pipeline.
+                    drop(writer);
+                    std::mem::forget(tty);
+                    std::mem::forget(std::mem::take(&mut self.jobs));
+                    self.continuation = true;
+                    self.options.remove_id(opt!("monitor"));
+                    self.subshell_level += 1;
+                    // zsh's continuation keeps the stop statuses ($? is
+                    // 128+signal), after waiting for the subjob to end.
+                    pipeline::Superjob::wait_subjob(reader);
+                    return Ok(result(&child, state));
+                }
+                Ok((Some(shell), _, writer)) => Some((shell, writer, self.function_depth > 0)),
+                // Keep the stopped child manageable if fork failed.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let value = result(&child, state);
         let mut stages = child.stages();
         if stages.is_empty() {
@@ -2183,10 +2239,30 @@ impl Shell<'_> {
         let leader = child.pid();
         let mut id = None;
         if matches!(state, JobState::Stopped(_)) {
+            let child: Box<dyn JobBackend> = Box::new(child);
+            #[cfg(unix)]
+            let continuation = continuation.map(|(shell, writer, in_function)| {
+                (
+                    Box::new(shell) as Box<dyn JobBackend>,
+                    Box::new(writer) as Box<dyn Write + Send + Sync>,
+                    in_function,
+                )
+            });
+            #[cfg(not(unix))]
+            let continuation = None;
             let runtime = &mut *self.state;
-            let new = runtime
-                .jobs
-                .insert(&runtime.cwd, text.into(), Box::new(child), state);
+            let new = if let Some((shell, writer, in_function)) = continuation {
+                runtime.jump = Some(Jump::EndInput);
+                let job = pipeline::Superjob::new(child, shell, writer, in_function);
+                let text = if in_function { "" } else { text };
+                let id = runtime
+                    .jobs
+                    .insert_superjob(&runtime.cwd, text, Box::new(job), state);
+                stages = runtime.jobs.entries[&id].stages();
+                id
+            } else {
+                runtime.jobs.insert(&runtime.cwd, text.into(), child, state)
+            };
             self.jobs.stopped(new);
             if let Some(t) = &tty {
                 t.save(self.jobs.entries.get_mut(&new).unwrap())?;
@@ -3028,6 +3104,69 @@ mod tests {
         fn drop(&mut self) {
             self.0.lock().unwrap().push("restore shell");
         }
+    }
+
+    #[test]
+    fn superjobs_hide_subjobs_and_wait_for_the_shell_status() {
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        let mut results = vec![];
+        for (pid, status, tail) in [(71, 7, 31), (93, 0, 42)] {
+            let sub = Simulated {
+                pid,
+                event: Arc::default(),
+                trace: Arc::default(),
+                on_resume: Some(Done(status)),
+            };
+            let shell = Simulated {
+                pid: pid + 1,
+                event: Arc::default(),
+                ..sub.clone()
+            };
+            shell.emit(Done(tail));
+            let file = tempfile::tempfile().unwrap();
+            let job = pipeline::Superjob::new(
+                Box::new(sub),
+                Box::new(shell),
+                Box::new(file.try_clone().unwrap()),
+                true,
+            );
+            let id = sh
+                .jobs
+                .insert_superjob(Path::new("."), "", Box::new(job), Stopped(20));
+            sh.jobs.stopped(id);
+            results.push((file, status, tail));
+        }
+        assert!(sh.jobs.resolve("%2").is_err());
+        assert_eq!(sh.jobs.resolve("%-").unwrap(), 1);
+        assert_eq!(sh.jobs.resolve("%+").unwrap(), 3);
+        sh.job_builtin("jobs", &[], fds).unwrap();
+        assert_eq!(
+            transcript(fds, 1),
+            "[1]  - suspended  \n[3]  + suspended  \n"
+        );
+        for ((mut file, _, tail), spec) in results.into_iter().zip(["%-", "%+"]) {
+            let result = sh
+                .job_builtin_with(
+                    "fg",
+                    &[spec.as_bytes().to_vec()],
+                    fds,
+                    |_| Ok(None::<FakeTerminal>),
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(result, tail);
+            file.rewind().unwrap();
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes).unwrap();
+            // The continuation was released once, after the subjob ended.
+            assert_eq!(bytes, [0]);
+        }
+        assert_eq!(sh.jobs.free_slot(), 1);
+        assert_eq!(
+            transcript(fds, 2),
+            "[1]    continued  \n[3]  + continued  \n"
+        );
     }
 
     #[test]
