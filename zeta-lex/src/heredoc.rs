@@ -1,5 +1,14 @@
 // Follows zsh Src/exec.c (gethere) and Src/utils.c (getkeystring); zsh's licence applies, see LICENSE.md.
 use super::SourceEncoding;
+use std::ops::Range;
+
+/// Locations in the decoded script, before quote removal and line folding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HereDocSource {
+    pub delimiter: Range<usize>,
+    pub body: Option<Range<usize>>,
+    pub rc_quotes: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HereDoc {
@@ -10,9 +19,31 @@ pub struct HereDoc {
     pub strip_tabs: bool,
     pub terminated: bool,
     pub text: String,
+    origin: Option<HereDocSource>,
 }
 
 impl HereDoc {
+    pub fn origin(&self) -> Option<&HereDocSource> {
+        self.origin.as_ref()
+    }
+
+    pub fn from_source(
+        source: &str,
+        delimiter: Range<usize>,
+        strip_tabs: bool,
+        rc_quotes: bool,
+        encoding: SourceEncoding,
+    ) -> Self {
+        let mut doc =
+            Self::with_encoding(&source[delimiter.clone()], strip_tabs, rc_quotes, encoding);
+        doc.origin = Some(HereDocSource {
+            delimiter,
+            body: None,
+            rc_quotes,
+        });
+        doc
+    }
+
     pub fn raw_delimiter(&self) -> (&[u8], SourceEncoding) {
         (&self.delimiter_bytes, self.encoding)
     }
@@ -33,6 +64,7 @@ impl HereDoc {
             strip_tabs,
             terminated,
             text: text.into(),
+            origin: None,
         }
     }
 
@@ -99,10 +131,12 @@ impl HereDoc {
             strip_tabs,
             terminated: false,
             text: String::new(),
+            origin: None,
         }
     }
 
     pub fn read(&mut self, source: &str, mut pos: usize) -> usize {
+        let start = pos;
         let mut line = String::new();
         let mut continued = false;
         while pos < source.len() {
@@ -134,7 +168,8 @@ impl HereDoc {
             };
             if matches {
                 self.terminated = true;
-                return pos;
+                line.clear();
+                break;
             }
             self.text.push_str(&line);
             if newline {
@@ -144,6 +179,9 @@ impl HereDoc {
             continued = false;
         }
         self.text.push_str(&line);
+        if let Some(origin) = &mut self.origin {
+            origin.body = Some(start..pos);
+        }
         pos
     }
 }

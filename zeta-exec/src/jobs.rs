@@ -55,6 +55,7 @@ struct WorkerState {
     last_pid: u32,
     last: i32,
     subshell_level: u32,
+    no_cache: bool,
     options: builtins::ShellOptions,
     automatic_fpath: Arc<HashSet<PathBuf>>,
     history: history::History,
@@ -270,6 +271,7 @@ impl WorkerState {
             last_pid: sh.last_pid,
             last: sh.last,
             subshell_level: sh.subshell_level,
+            no_cache: sh.no_cache,
             options: sh.options,
             automatic_fpath: sh.automatic_fpath.clone(),
             history: sh.history.clone(),
@@ -422,6 +424,7 @@ impl WorkerState {
             self.last_pid,
             self.last as u32,
             self.subshell_level + 1,
+            u32::from(self.no_cache),
         ] {
             file.write_all(&n.to_le_bytes())?;
         }
@@ -521,6 +524,32 @@ mod worker_associations {
             .err()
             .unwrap();
         assert!(error.message.contains("simulated launch"));
+    }
+
+    #[test]
+    fn worker_inherits_no_cache_even_after_emulation_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let mut parent =
+            Interactive::with_io(home.path().into(), Descriptors::new(), false).unwrap();
+        std::fs::write(home.path().join("plugin"), "return 17").unwrap();
+        for disabled in [true, false] {
+            parent.shell.no_cache = disabled;
+            let mut packet = vec![0];
+            WorkerState::capture(&parent.shell, false)
+                .write(&mut packet, false)
+                .unwrap();
+            packet.extend_from_slice(b"emulate -R zsh; ZETA_NO_CACHE=0; LOCALAPPDATA=");
+            literal(&mut packet, &word::directory_bytes(home.path()));
+            packet.extend_from_slice(
+                b"; XDG_CACHE_HOME=$LOCALAPPDATA; source \"$LOCALAPPDATA/plugin\"",
+            );
+            let mut file = tempfile::tempfile().unwrap();
+            send_packet(&mut file, &packet).unwrap();
+            file.rewind().unwrap();
+            let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
+            assert_eq!(execute_worker_with(9, fds, false).unwrap(), 17);
+            assert_eq!(home.path().join("zeta").exists(), !disabled);
+        }
     }
 
     #[test]
@@ -1281,6 +1310,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let last_pid = read_number(&mut bytes)?;
     let status = read_number(&mut bytes)? as i32;
     let level = read_number(&mut bytes)?;
+    let no_cache = read_number(&mut bytes)? != 0;
     let contexts = read_field(&mut bytes)?;
     let invocation = read_field(&mut bytes)?;
     let argzero = read_field(&mut bytes)?;
@@ -1296,6 +1326,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     #[cfg(any(windows, target_os = "linux"))]
     let cwd = control.as_ref().map_or(cwd, |(_, _, cwd)| cwd.clone());
     let mut state = new_runtime("zsh", cwd, &[]);
+    state.no_cache = no_cache;
     if !automatic_fpath.is_empty() {
         let paths = word::native(automatic_fpath).map_err(|e| io::Error::other(e.message))?;
         state.automatic_fpath = Arc::new(env::split_paths(paths).collect());

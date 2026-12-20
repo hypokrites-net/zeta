@@ -55,9 +55,9 @@ mod pattern;
 mod platform;
 pub use netsig::start as start_signals;
 #[cfg(feature = "pty-driver")]
-pub use platform::drive_pty;
-#[cfg(feature = "pty-driver")]
 pub use platform::suite::SuiteTree;
+#[cfg(feature = "pty-driver")]
+pub use platform::{drive_pty, drive_pty_with_args};
 mod redirect;
 #[cfg(target_os = "linux")]
 pub use limits::limited_exec;
@@ -260,6 +260,7 @@ impl<T: Clone> std::ops::DerefMut for Shared<T> {
 #[derive(Clone)]
 struct Runtime {
     compile_dirs: Arc<cache::Directories>,
+    no_cache: bool,
     pattern_cache: Arc<std::sync::Mutex<pattern::Cache>>,
     command_cache: commands::CommandTable,
     automatic_fpath: Arc<HashSet<PathBuf>>,
@@ -875,6 +876,7 @@ fn runtime_from_environment(
     }
     Runtime {
         compile_dirs: Default::default(),
+        no_cache: false,
         pattern_cache: Default::default(),
         command_cache: Default::default(),
         automatic_fpath: Arc::new(automatic_fpath),

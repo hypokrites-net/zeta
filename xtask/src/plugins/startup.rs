@@ -101,11 +101,19 @@ fn shell_path(path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn exercise(shell: &Path, case: &Case, forks: &Path, functions: &Path) -> io::Result<()> {
+fn exercise(
+    shell: &Path,
+    case: &Case,
+    forks: &Path,
+    functions: &Path,
+    cache: &Path,
+    disabled: bool,
+) -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
     stage(home, case)?;
     let root = shell_path(home);
+    let cache = shell_path(cache);
     let plugins = shell_path(forks);
     let fpath = shell_path(functions);
     // drive_pty inherits the caller's environment. Clear shell settings and
@@ -125,8 +133,8 @@ fn exercise(shell: &Path, case: &Case, forks: &Path, functions: &Path) -> io::Re
         ("HOME", root.as_str()),
         ("ZDOTDIR", &root),
         ("USERPROFILE", &root),
-        ("LOCALAPPDATA", &root),
-        ("XDG_CACHE_HOME", &root),
+        ("LOCALAPPDATA", &cache),
+        ("XDG_CACHE_HOME", &cache),
         ("PATH", &root),
         ("FPATH", &fpath),
         ("ZSH_FORKS", &plugins),
@@ -137,15 +145,20 @@ fn exercise(shell: &Path, case: &Case, forks: &Path, functions: &Path) -> io::Re
     }
     let mut drain = None;
     let startup = Instant::now();
-    let result = zeta_exec::drive_pty(shell.as_os_str(), home, &vars, |output, input| {
-        let (tx, rx) = mpsc::sync_channel(128);
-        drain = Some(thread::spawn(move || keybench::forward(output, tx)));
-        keybench::settled(&rx, input, startup, true)?;
-        let start = Instant::now();
-        input.write_all(case.keys)?;
-        keybench::settled(&rx, input, start, false)?;
-        input.write_all(b"\x18q")
-    });
+    let mut args = vec![OsStr::new("-i")];
+    if disabled {
+        args.push(OsStr::new("--no-cache"));
+    }
+    let result =
+        zeta_exec::drive_pty_with_args(shell.as_os_str(), &args, home, &vars, |output, input| {
+            let (tx, rx) = mpsc::sync_channel(128);
+            drain = Some(thread::spawn(move || keybench::forward(output, tx)));
+            keybench::settled(&rx, input, startup, true)?;
+            let start = Instant::now();
+            input.write_all(case.keys)?;
+            keybench::settled(&rx, input, start, false)?;
+            input.write_all(b"\x18q")
+        });
     if let Some(reader) = drain {
         reader
             .join()
@@ -174,11 +187,34 @@ fn checkout_root() -> io::Result<PathBuf> {
     ))
 }
 
+// Re-publishing an identical tree leaves its mtime alone. Only a decoded
+// hit promotes an existing entry, even on a coarse-resolution filesystem.
+fn age_entries(cache: &Path) -> io::Result<Vec<PathBuf>> {
+    let root = cache.join(if cfg!(windows) { "zeta/cache" } else { "zeta" });
+    let mut entries = Vec::new();
+    for shard in fs::read_dir(root)? {
+        let shard = shard?;
+        if !shard.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(shard.path())? {
+            let path = entry?.path();
+            if path.extension() == Some(OsStr::new("ztc")) {
+                fs::File::options()
+                    .write(true)
+                    .open(&path)?
+                    .set_modified(std::time::UNIX_EPOCH)?;
+                entries.push(path);
+            }
+        }
+    }
+    Ok(entries)
+}
+
 pub(crate) fn run(compare: bool) -> io::Result<bool> {
     let forks = checkout_root()?;
     let zeta = build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
-    let mut shells = vec![("zeta", zeta)];
-    if compare {
+    let oracle = if compare {
         let oracle = env::var_os("ZETA_ORACLE_ZSH")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/bin/zsh"));
@@ -186,22 +222,43 @@ pub(crate) fn run(compare: bool) -> io::Result<bool> {
         if operator_bench::completion_pin(Some(oracle.as_os_str())) != operator_bench::ZSH_59 {
             return Err(io::Error::other("--oracle requires a native zsh 5.9"));
         }
-        shells.push(("zsh 5.9", oracle));
-    }
+        Some(oracle)
+    } else {
+        None
+    };
     // Use the same reviewed function library in both shells, including
     // compinit from 5.9. The plugins themselves stay in their checkouts.
     let tmp = tempfile::tempdir()?;
     let functions = operator_bench::write_functions(&forks, tmp.path(), operator_bench::ZSH_59)?;
     let mut ok = true;
     for case in CASES {
-        for (label, shell) in &shells {
-            match exercise(shell, case, &forks, &functions) {
-                Ok(()) => println!("PASS {label} {}", case.name),
-                Err(e) => {
-                    println!("FAIL {label} {} ({e})", case.name);
-                    ok = false;
-                }
+        let cache = tempfile::tempdir()?;
+        let off = tempfile::tempdir()?;
+        let mut check = |label: &str, shell: &Path, dir: &Path, disabled: bool| match exercise(
+            shell, case, &forks, &functions, dir, disabled,
+        ) {
+            Ok(()) => println!("PASS {label} {}", case.name),
+            Err(e) => {
+                println!("FAIL {label} {} ({e})", case.name);
+                ok = false;
             }
+        };
+        check("zeta cold", &zeta, cache.path(), false);
+        let entries = age_entries(cache.path())?;
+        check("zeta warm", &zeta, cache.path(), false);
+        if !entries.iter().any(|p| {
+            fs::metadata(p)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t > std::time::UNIX_EPOCH)
+        }) {
+            return Err(io::Error::other("no warm plugin cache hit"));
+        }
+        check("zeta --no-cache", &zeta, off.path(), true);
+        if off.path().join("zeta").exists() {
+            return Err(io::Error::other("--no-cache published entries"));
+        }
+        if let Some(shell) = &oracle {
+            check("zsh 5.9", shell, off.path(), false);
         }
     }
     Ok(ok)
@@ -211,6 +268,28 @@ pub(crate) fn run(compare: bool) -> io::Result<bool> {
 mod tests {
     use super::*;
     use crate::Oracle;
+
+    #[test]
+    fn age_entries_only_marks_compiled_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shard = tmp.path().join(if cfg!(windows) {
+            "zeta/cache/ab"
+        } else {
+            "zeta/ab"
+        });
+        fs::create_dir_all(&shard).unwrap();
+        let path = shard.join("test.ztc");
+        fs::write(&path, []).unwrap();
+        fs::write(shard.join("another"), []).unwrap();
+        assert_eq!(
+            age_entries(tmp.path()).unwrap(),
+            std::slice::from_ref(&path)
+        );
+        assert_eq!(
+            fs::metadata(path).unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+    }
 
     #[test]
     fn startup_modes_keep_the_original_plugin_runner() {

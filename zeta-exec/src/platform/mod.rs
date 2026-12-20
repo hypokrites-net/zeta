@@ -637,6 +637,17 @@ pub fn drive_pty<T>(
     variables: &[(&str, Option<&OsStr>)],
     drive: impl FnOnce(File, &mut File) -> io::Result<T>,
 ) -> io::Result<T> {
+    drive_pty_with_args(exe, &[OsStr::new("-i")], cwd, variables, drive)
+}
+
+#[cfg(feature = "pty-driver")]
+pub fn drive_pty_with_args<T>(
+    exe: &OsStr,
+    args: &[&OsStr],
+    cwd: &Path,
+    variables: &[(&str, Option<&OsStr>)],
+    drive: impl FnOnce(File, &mut File) -> io::Result<T>,
+) -> io::Result<T> {
     let (console, reader, mut writer) = Pty::open_sized(true, 120, 30)?;
     let mut environment = Environment::inherited();
     for &(key, value) in variables {
@@ -648,7 +659,7 @@ pub fn drive_pty<T>(
     }
     let child = spawn(
         exe,
-        &[OsStr::new("-i")],
+        args,
         cwd,
         &Descriptors::new(),
         &environment,

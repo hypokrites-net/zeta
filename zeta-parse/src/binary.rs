@@ -1,11 +1,11 @@
-//! Version 1 parse-tree payload. Borrowed strings are (offset, length) pairs in
+//! Version 2 parse-tree payload. Borrowed strings are (offset, length) pairs in
 //! the decoded source, including command/definition spans used for line numbers.
 //! Field order and variant tags below are part of the format.
 use crate::ast::*;
 use std::ops::Range;
 use zeta_lex::{SourceEncoding, heredoc::HereDoc};
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 type Result<T> = std::result::Result<T, Invalid>;
 #[derive(Debug, PartialEq)]
 enum Invalid {
@@ -34,10 +34,6 @@ impl Writer<'_> {
         }
         self.bytes.push(value as u8);
     }
-    fn blob(&mut self, data: &[u8]) {
-        self.number(data.len());
-        self.bytes.extend(data);
-    }
 }
 impl<'b> Reader<'_, 'b> {
     fn byte(&mut self) -> Result<u8> {
@@ -60,11 +56,11 @@ impl<'b> Reader<'_, 'b> {
         }
         Err(Invalid::Data)
     }
-    fn blob(&mut self) -> Result<&'b [u8]> {
-        let len = self.number()?;
-        let (data, rest) = self.bytes.split_at_checked(len).ok_or(Invalid::Data)?;
-        self.bytes = rest;
-        Ok(data)
+    fn source_range(&mut self, budget: &mut usize) -> Result<Range<usize>> {
+        let range = self.number()?..self.number()?;
+        let text = self.source.get(range.clone()).ok_or(Invalid::Data)?;
+        *budget = budget.checked_sub(text.len()).ok_or(Invalid::Data)?;
+        Ok(range)
     }
 }
 trait Wire<'a>: Sized {
@@ -374,13 +370,19 @@ pub fn encode(source: &str, tree: &Script<'_>) -> Option<Vec<u8>> {
         };
         w.number(tree.documents.len());
         for doc in &tree.documents {
-            let (raw, encoding) = doc.raw_delimiter();
-            w.blob(raw);
+            // Cache only the source ranges. Delimiters and bodies may be private.
+            let origin = doc.origin().ok_or(Invalid::Data)?;
+            w.number(origin.delimiter.start);
+            w.number(origin.delimiter.end);
+            let (_, encoding) = doc.raw_delimiter();
             (encoding == SourceEncoding::SingleByte).put(&mut w)?;
-            doc.quoted.put(&mut w)?;
+            origin.rc_quotes.put(&mut w)?;
             doc.strip_tabs.put(&mut w)?;
-            doc.terminated.put(&mut w)?;
-            w.blob(doc.text.as_bytes());
+            origin.body.is_some().put(&mut w)?;
+            if let Some(body) = &origin.body {
+                w.number(body.start);
+                w.number(body.end);
+            }
         }
         tree.list.put(&mut w)?;
         Ok(w.bytes)
@@ -397,20 +399,28 @@ pub fn decode<'a>(source: &'a str, bytes: &[u8]) -> Option<Script<'a>> {
         };
         r.docs = 0..r.number()?;
         let mut documents = Vec::new();
+        // Prevent overlapping or repeated ranges from amplifying a bad entry.
+        let mut budget = source.len();
         for _ in r.docs.clone() {
-            let raw = r.blob()?;
+            let delimiter = r.source_range(&mut budget)?;
             let enc = if bool::get(&mut r)? {
                 SourceEncoding::SingleByte
             } else {
                 SourceEncoding::Utf8
             };
-            let quoted = bool::get(&mut r)?;
+            let rc_quotes = bool::get(&mut r)?;
             let strip_tabs = bool::get(&mut r)?;
-            let terminated = bool::get(&mut r)?;
-            let text = std::str::from_utf8(r.blob()?).map_err(|_| Invalid::Data)?;
-            documents.push(HereDoc::from_compiled(
-                raw, enc, quoted, strip_tabs, terminated, text,
-            ));
+            let mut doc =
+                HereDoc::from_source(source, delimiter.clone(), strip_tabs, rc_quotes, enc);
+            if bool::get(&mut r)? {
+                let body = r.source_range(&mut budget)?;
+                if body.start < delimiter.end
+                    || doc.read(&source[..body.end], body.start) != body.end
+                {
+                    return Err(Invalid::Data);
+                }
+            }
+            documents.push(doc);
         }
         let list = Wire::get(&mut r)?;
         if !r.bytes.is_empty() {
@@ -476,6 +486,19 @@ mod tests {
         let mut tree = crate::parse(source).unwrap();
         change(&mut tree.list[0].first);
         assert!(decode(source, &encode(source, &tree).unwrap()).is_none());
+    }
+
+    #[test]
+    fn document_ranges_restore_quoted_and_folded_input_and_reject_bad_bounds() {
+        let source = "read a <<-'EOS'; read b <<END\n\tprivate\n\tEOS\nfold\\\ned\nEND\n";
+        let tree = crate::parse(source).unwrap();
+        let mut bytes = encode(source, &tree).unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"private"));
+        assert!(!bytes.windows(3).any(|w| w == b"EOS"));
+        assert_eq!(decode(source, &bytes).unwrap(), tree);
+        assert_eq!(tree.documents[1].text, "folded\n");
+        bytes[2] = 127; // First delimiter ends past the decoded source.
+        assert!(decode(source, &bytes).is_none());
     }
 
     #[test]

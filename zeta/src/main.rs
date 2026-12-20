@@ -16,6 +16,7 @@ fn run(
     mut stdout: impl Write,
 ) -> Result<i32, (u8, String)> {
     let mut startup = zeta_exec::StartupOptions::default();
+    let mut no_cache = false;
     let mut check = false;
     let mut command = false;
     let mut dump = false;
@@ -43,6 +44,7 @@ fn run(
                 args = rest;
                 continue;
             }
+            Some("--no-cache") => no_cache = true,
             Some("--clear-cache") => {
                 let path =
                     zeta_exec::clear_cache().map_err(|e| (1, format!("zeta: clear cache: {e}")))?;
@@ -119,11 +121,12 @@ fn run(
         }
     }
     let mut startup = startup.session(login, rcs, global_rcs);
+    startup.no_cache = no_cache;
     startup.posix_builtins = posix_builtins;
     let usage = || {
         (
             2,
-            "usage: zeta [-ilfdn] [--dump-ast] [FILE | -c STRING]".to_owned(),
+            "usage: zeta [-ilfdn] [--no-cache] [--dump-ast] [FILE | -c STRING] | zeta --clear-cache".to_owned(),
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
@@ -354,6 +357,13 @@ mod tests {
             check(&["--emulate", mode, "-fxn", "-c", "emulate"], b"").unwrap();
         }
         assert!(check(&["--emulate", "bad", "-n"], b"").is_err());
+    }
+    #[test]
+    fn no_cache_is_accepted_before_the_command() {
+        assert_eq!(
+            check(&["--no-cache", "-fnc", "true"], b""),
+            Ok(String::new())
+        );
     }
     #[test]
     fn posix_builtins_is_a_startup_option() {
