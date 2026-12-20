@@ -31,6 +31,25 @@ pub(super) struct OutputSpool {
 }
 
 #[test]
+fn sh_word_splitting_preserves_non_whitespace_separator_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    for (value, expected) in [
+        ("left,,", "3|left||"),
+        (" ,right,  ", "3||right|"),
+        ("red  blue ", "2|red|blue|"),
+        ("   ", "0|||"),
+    ] {
+        let code = format!(
+            r#"emulate sh; IFS=' ,'; value='{value}'; set -- $value; print -r -- "$#|$1|$2|$3""#
+        );
+        let (status, out, err) = crate::tests::eval_at(&code, dir.path());
+        assert_eq!(status.last, 0, "{code}: {err}");
+        assert_eq!(out, format!("{expected}\n"), "{code}: {err}");
+        assert!(err.is_empty(), "{err}");
+    }
+}
+
+#[test]
 fn pattern_and_word_split_order() {
     // zsh Expansion rules 7, 11 and 17. Nesting finishes the inner
     // split before the outer modifier sees each resulting word.
@@ -512,6 +531,7 @@ const FIELD_COUNT: usize = 100_000;
 struct ParameterSyntax {
     operand: Option<Vec<Field>>,
     glob: Option<bool>,
+    keep_empty: bool,
     join_offsets: Vec<usize>,
 }
 
@@ -1568,6 +1588,7 @@ impl Shell<'_> {
                 }
             }
             let quoted = (quote.is_some() || single) && mode != Mode::EvalArgument;
+            let mut keep_empty = quoted;
             let mut cross = false;
             let mut glob_subst = matches!(c, '$' | '`')
                 && quote.is_none()
@@ -1676,6 +1697,7 @@ impl Shell<'_> {
                 if let Some(enabled) = syntax.glob {
                     glob_subst = enabled && quote.is_none();
                 }
+                keep_empty |= syntax.keep_empty;
                 if syntax.glob != Some(true)
                     && !cross
                     && let Some(parts) = syntax.operand
@@ -1771,7 +1793,7 @@ impl Shell<'_> {
                 word::push(&mut field.bytes, c, self.encoding);
                 continue;
             };
-            if !quoted {
+            if !keep_empty {
                 values.retain(|s| !s.is_empty());
             }
             if cross {
@@ -1852,7 +1874,7 @@ impl Shell<'_> {
                     );
                 }
                 field.bytes.extend(first);
-                field.keep |= quoted;
+                field.keep |= keep_empty;
                 if !rest.is_empty() {
                     first_split.get_or_insert(fields.len());
                 }
@@ -1868,7 +1890,7 @@ impl Shell<'_> {
                         } else {
                             vec![]
                         },
-                        keep: quoted,
+                        keep: keep_empty,
                     });
                 }
             }
@@ -3330,7 +3352,18 @@ impl Shell<'_> {
                 fields.retain(|s| !s.is_empty());
             }
         } else if split_words {
-            fields = fields.iter().flat_map(|v| self.split_fields(v)).collect();
+            // zsh's spacesplit preserves empty words from non-whitespace IFS
+            // separators, including a final separator, even when unquoted.
+            syntax.keep_empty = true;
+            let ifs = self.ifs();
+            fields = fields
+                .iter()
+                .flat_map(|v| {
+                    split_ranges(v, &ifs, &[], true)
+                        .into_iter()
+                        .map(|r| v[r].to_vec())
+                })
+                .collect();
             if keep_empty_split && fields.is_empty() {
                 fields.push(Vec::new());
             }
@@ -3840,6 +3873,15 @@ pub(super) fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {
 }
 
 pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Range<usize>> {
+    split_ranges(s, ifs, escaped, false)
+}
+
+fn split_ranges(
+    s: &[u8],
+    ifs: &[u8],
+    escaped: &[bool],
+    keep_trailing: bool,
+) -> Vec<std::ops::Range<usize>> {
     let delimiters = params::characters(ifs);
     let sep = |i: usize| {
         delimiters
@@ -3869,6 +3911,9 @@ pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Ran
             i += width;
             while white(i) {
                 i += 1;
+            }
+            if keep_trailing && i == s.len() {
+                fields.push(i..i);
             }
         }
     }

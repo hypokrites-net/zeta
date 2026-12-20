@@ -505,7 +505,9 @@ impl<'a> Parser<'a, '_, '_> {
                     bad(&format!("operand expected at `{text}'"))
                 });
             }
-            let infinity = text[..end].eq_ignore_ascii_case("inf");
+            // Like zsh, reserve these names by emulation, independently of POSIX_IDENTIFIERS.
+            let special_floats = self.shell.emulation != "sh";
+            let infinity = special_floats && text[..end].eq_ignore_ascii_case("inf");
             if infinity && text[end..].starts_with('[') {
                 return Err(Fault::error("bad base syntax"));
             }
@@ -515,7 +517,7 @@ impl<'a> Parser<'a, '_, '_> {
             self.rest = &text[end..];
             if infinity {
                 Operand::Number(Float(f64::INFINITY))
-            } else if text[..end].eq_ignore_ascii_case("nan") {
+            } else if special_floats && text[..end].eq_ignore_ascii_case("nan") {
                 Operand::Number(Float(f64::NAN))
             } else if variable
                 && self.rest.starts_with('(')
@@ -778,6 +780,40 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use crate::tests::eval_at;
+
+    #[test]
+    fn sh_arithmetic_reads_and_updates_special_float_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, value) in [("inf", 17), ("NaN", -6), ("iNF", 31), ("nan", 0)] {
+            let source = format!(
+                "emulate sh; {name}={value}; echo $(({name})); echo $(({name} += 3)) ${name}"
+            );
+            let (_, out, err) = eval_at(&source, dir.path());
+            let updated = value + 3;
+            assert_eq!(
+                out,
+                format!("{value}\n{updated} {updated}\n"),
+                "{source}: {err}"
+            );
+            assert!(err.is_empty(), "{err}");
+        }
+    }
+
+    #[test]
+    fn special_float_names_follow_emulation_independently_of_posix_identifiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "INF=23; nAn=9
+             setopt posixidentifiers
+             print $((INF)) $((nAn))
+             emulate sh
+             unsetopt posixidentifiers
+             print $((INF)) $((nAn))",
+            dir.path(),
+        );
+        assert_eq!(out, "Inf NaN\n23 9\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
 
     #[test]
     fn bracket_arithmetic_elapsed_seconds() {

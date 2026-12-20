@@ -11,6 +11,19 @@ fn login_shell(argv0: &std::ffi::OsStr) -> bool {
     argv0.as_encoded_bytes().starts_with(b"-")
 }
 
+fn startup_options(argv0: &std::ffi::OsStr) -> zeta_exec::StartupOptions {
+    // The process name selects the default before any explicit --emulate.
+    let name = std::path::Path::new(argv0)
+        .file_name()
+        .and_then(|s| s.to_str());
+    #[cfg(windows)]
+    let name = name.map(|s| s.strip_suffix(".exe").unwrap_or(s));
+    zeta_exec::StartupOptions {
+        emulation: matches!(name, Some("sh" | "bash")).then_some("sh"),
+        ..Default::default()
+    }
+}
+
 fn run(
     argv0: &std::ffi::OsStr,
     mut args: &[OsString],
@@ -39,7 +52,7 @@ fn run(
         }
         return default_shell::cli(install, dry_run, &mut stdout);
     }
-    let mut startup = zeta_exec::StartupOptions::default();
+    let mut startup = startup_options(argv0);
     let mut no_cache = false;
     let mut check = false;
     let mut command = false;
@@ -389,6 +402,22 @@ mod tests {
         );
         assert_eq!(check(&["-flnc", "true"], b""), Ok(String::new()));
     }
+    #[test]
+    fn invocation_name_selects_sh_emulation() {
+        for name in ["sh", "bin/sh", "bash"] {
+            assert_eq!(
+                startup_options(name.as_ref()).emulation,
+                Some("sh"),
+                "{name}"
+            );
+        }
+        for name in ["zeta", "bin/zsh", "shell", "sh/script"] {
+            assert_eq!(startup_options(name.as_ref()).emulation, None, "{name}");
+        }
+        #[cfg(windows)]
+        assert_eq!(startup_options("bin/sh.exe".as_ref()).emulation, Some("sh"));
+    }
+
     #[test]
     fn emulate_requires_a_mode_before_ordinary_options() {
         for prefix in [&["-f"][..], &["--no-rcs"], &["-o", "rcs"]] {
