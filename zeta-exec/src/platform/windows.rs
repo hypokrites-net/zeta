@@ -982,15 +982,15 @@ impl JobBackend for Child {
         // A registered zeta or Liminal process runs its trap or default action; others
         // keep the Windows mapping. CONT has no effect on Windows and is not sent.
         let result = if !matches!(sig, 0 | 9 | 18)
-            && let Some(result) =
-                crate::netsig::send(liminal_net::SignalTarget::Pid(self.pid), sig)
+            && let Some(result) = crate::netsig::send(liminal_net::SignalTarget::Pid(self.pid), sig)
         {
             result
         } else {
             deliver(self, sig)
         };
         if result.is_ok() && sig > 0 && sig != 18 {
-            self.ended_by.store(sig, std::sync::atomic::Ordering::Relaxed);
+            self.ended_by
+                .store(sig, std::sync::atomic::Ordering::Relaxed);
         }
         result
     }
@@ -1041,7 +1041,10 @@ impl JobBackend for Child {
         }
         // STATUS_CONTROL_C_EXIT is the Windows console interrupt termination.
         let code = if code == 0xc000013a { 130 } else { code as i32 };
-        Ok(Some(ended_by(code, self.ended_by.load(std::sync::atomic::Ordering::Relaxed))))
+        Ok(Some(ended_by(
+            code,
+            self.ended_by.load(std::sync::atomic::Ordering::Relaxed),
+        )))
     }
 }
 /// An exit of 128 + N after signal N was sent: killed by N, as the target's
@@ -1089,22 +1092,24 @@ pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
 pub(crate) enum SignalCapability {
     /// 0: check that the target still exists.
     Probe,
-    /// KILL and TERM: end the job object, or the process when it has none,
-    /// with exit status 128 + signal.
+    /// HUP, KILL and TERM: end the job object, or the process when it has
+    /// none, with exit status 128 + signal. A program that is neither zeta
+    /// nor a Liminal target cannot take HUP, so it ends as on TERM (the
+    /// owner's decision for T995: HUP falls back like TERM).
     Terminate,
     /// INT and QUIT: CTRL_BREAK_EVENT to the console process group the shell
     /// launched. CTRL_C_EVENT cannot target a group.
     Break,
     /// CONT: a no-op on a live target, since a Windows job never stops.
     Continue,
-    /// HUP, STOP, TSTP, TTIN, TTOU and everything else.
+    /// STOP, TSTP, TTIN, TTOU and everything else.
     Unsupported,
 }
 
 pub(crate) fn signal_capability(sig: i32) -> SignalCapability {
     match sig {
         0 => SignalCapability::Probe,
-        9 | 15 => SignalCapability::Terminate,
+        1 | 9 | 15 => SignalCapability::Terminate,
         2 | 3 => SignalCapability::Break,
         18 => SignalCapability::Continue,
         _ => SignalCapability::Unsupported,
@@ -1279,6 +1284,7 @@ mod signal_tests {
             supported,
             [
                 (0, SignalCapability::Probe),
+                (1, SignalCapability::Terminate),
                 (2, SignalCapability::Break),
                 (3, SignalCapability::Break),
                 (9, SignalCapability::Terminate),
@@ -1289,7 +1295,7 @@ mod signal_tests {
     }
 
     #[test]
-    fn stops_and_hangup_fail_like_zsh_without_touching_the_job() {
+    fn stops_fail_like_zsh_without_touching_the_job() {
         for (name, target) in [
             ("TSTP", "%1"),
             ("STOP", "%2"),
@@ -1311,7 +1317,7 @@ mod signal_tests {
                 assert_eq!(job.calls(), [], "SIG{name} reached the job");
             }
         }
-        for sig in [1, 10, 12, 17, 28, 31, 64] {
+        for sig in [10, 12, 17, 28, 31, 64] {
             let job = FakeJob::new(true, true);
             assert_eq!(
                 deliver(&job, sig).unwrap_err().kind(),
@@ -1324,7 +1330,7 @@ mod signal_tests {
 
     #[test]
     fn term_and_kill_end_the_job_with_shell_exit_status() {
-        for (sig, code) in [(15, 143), (9, 137)] {
+        for (sig, code) in [(15, 143), (9, 137), (1, 129)] {
             let job = FakeJob::new(true, false);
             deliver(&job, sig).unwrap();
             assert_eq!(job.calls(), [Call::Terminate(code)]);
@@ -1659,6 +1665,77 @@ pub(crate) fn restore_terminal_modes(modes: &TerminalModes) -> io::Result<()> {
     }
 }
 
+/// For console input, whether text arrives within `timeout`: `None` when the
+/// handle is not a console. A console handle is signalled for any input
+/// record, and the key-up of the Enter that ended the last line stays queued
+/// after a cooked read, so only a key press with a character counts as data;
+/// records before it that carry no text are consumed.
+fn console_text_event(
+    handle: HANDLE,
+    timeout: std::time::Duration,
+) -> io::Result<Option<Option<ReadEvent>>> {
+    use windows_sys::Win32::{
+        Foundation::WAIT_FAILED,
+        System::Console::{
+            GetConsoleMode, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW,
+        },
+    };
+    let mut mode = 0;
+    // SAFETY: GetConsoleMode only queries the handle and fails when it is not a console.
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return Ok(None);
+    }
+    let start = std::time::Instant::now();
+    let mut records: Vec<INPUT_RECORD> = Vec::with_capacity(64);
+    loop {
+        let mut count = 0;
+        // SAFETY: the buffer has room for `capacity` records; count reports how many were written.
+        if unsafe {
+            PeekConsoleInputW(
+                handle,
+                records.as_mut_ptr(),
+                records.capacity() as u32,
+                &mut count,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: PeekConsoleInputW initialised `count` records.
+        unsafe { records.set_len(count as usize) };
+        let text = records.iter().any(|r| {
+            r.EventType as u32 == KEY_EVENT && {
+                // SAFETY: a KEY_EVENT record holds a KeyEvent.
+                let key = unsafe { r.Event.KeyEvent };
+                key.bKeyDown != 0 && unsafe { key.uChar.UnicodeChar } != 0
+            }
+        });
+        if text {
+            return Ok(Some(Some(ReadEvent::Data)));
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(Some(None));
+        }
+        if count > 0 {
+            // Key releases, focus and mouse records carry no text for a
+            // cooked read; a resize matters only to the editor, which reads
+            // records itself. Wait again after them.
+            let mut read = 0;
+            // SAFETY: reads at most the `count` records just peeked.
+            if unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), count, &mut read) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            continue;
+        }
+        let ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: waiting on a console input handle the caller owns.
+        if unsafe { WaitForSingleObject(handle, ms) } == WAIT_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+    }
+}
+
 pub(crate) fn read_event(
     file: &File,
     timeout: std::time::Duration,
@@ -1668,6 +1745,9 @@ pub(crate) fn read_event(
         System::Pipes::PeekNamedPipe,
     };
     let handle = file.as_raw_handle();
+    if let Some(event) = console_text_event(handle, timeout)? {
+        return Ok(event);
+    }
     // SAFETY: file owns the handle. Only the byte count is requested from the pipe.
     if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
         return match unsafe {

@@ -135,7 +135,16 @@ fn job_output(input: &[u8]) -> Vec<u8> {
     if !out.is_empty() && !out.ends_with(b"\n") {
         out.push(b'\n');
     }
-    out
+    // ztst's own filter deletes blank lines. A line that held only the
+    // ConPTY controls removed above (a frame's cursor hide before a line
+    // break) is blank as well.
+    let mut lines = Vec::with_capacity(out.len());
+    for line in out.split_inclusive(|&b| b == b'\n') {
+        if line != b"\n" {
+            lines.extend_from_slice(line);
+        }
+    }
+    lines
 }
 
 pub(super) fn filter() -> io::Result<()> {
@@ -593,6 +602,12 @@ fn conpty_job_lines_preserve_text_and_unknown_controls() {
     );
     assert_eq!(job_output(b"\x1b]0;title\x07\x1b[?25h"), b"");
     assert_eq!(job_output(b"bad\x1b[99z"), b"bad\x1b[99z\n");
+    // A line left blank by the removed controls goes, as ztst drops blanks.
+    assert_eq!(
+        job_output(b"\x1b[?25l\r\ndisown: no current job\x1b[5;1H\x1b[?25h"),
+        b"disown: no current job\n"
+    );
+    assert_eq!(job_output(b"a\r\n\r\n\x1b[?25l\r\nb\r\n"), b"a\nb\n");
 }
 #[cfg(test)]
 #[test]
