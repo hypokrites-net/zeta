@@ -5270,8 +5270,8 @@ mod tests {
             ("new -nt missing", 1),
             ("missing -ot new", 1),
             ("missing -ef missing", 1),
-            ("-O new", i32::from(cfg!(windows))),
-            ("-G new", i32::from(cfg!(windows))),
+            ("-O new", 0),
+            ("-G new", 0),
         ] {
             let (_, out, err) = eval_at(&format!("[ {expr} ]; print $?"), path);
             assert_eq!(out, format!("{expected}\n"), "{expr}: {err}");
