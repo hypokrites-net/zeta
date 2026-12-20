@@ -6,7 +6,7 @@
 //! checked without touching the host. Nothing here escalates: when
 //! `/etc/shells` is not writable the exact `sudo` line is printed instead.
 // Elsewhere only the tests and the "Linux only" answer use this module.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use std::{
     fs,
@@ -344,7 +344,7 @@ pub fn cli(install: bool, _dry_run: bool, _out: &mut impl Write) -> Outcome {
         "--revert-default"
     };
     fail(format!(
-        "zeta: {flag}: only Linux is supported so far (the Windows default profile is not done)"
+        "zeta: {flag}: only Linux and Windows are supported so far"
     ))
 }
 
