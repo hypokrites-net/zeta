@@ -629,6 +629,7 @@ mod tests {
         let shell = Shell {
             script: &script,
             source,
+            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),

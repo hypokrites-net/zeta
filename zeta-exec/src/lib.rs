@@ -173,6 +173,10 @@ impl From<io::Error> for Fault {
 struct Shell<'a> {
     script: &'a Script<'a>,
     source: &'a str,
+    // Whole scripts can define aliases on earlier lines after parsing.
+    // Only those changes need a runtime lookup. The scanner already
+    // resolved recursive aliases, and interactive input is read per event.
+    script_aliases: Option<SharedMap<Vec<u8>, Vec<u8>>>,
     line_index: Option<(usize, &'a [usize])>,
     first_line: usize,
     parse_options: zeta_parse::Options,
@@ -603,6 +607,7 @@ pub fn execute_cli_input(
     let mut shell = Shell {
         script,
         source: src,
+        script_aliases: None,
         line_index: None,
         first_line: 1,
         parse_options: Default::default(),
@@ -656,6 +661,7 @@ pub(crate) fn run(
     let mut shell = Shell {
         script,
         source,
+        script_aliases: Some(state.aliases.clone()),
         line_index: None,
         first_line: 1,
         parse_options: state.parser_options(),
@@ -1183,6 +1189,11 @@ impl<'a> Shell<'a> {
         let mut nested = Shell {
             script,
             source,
+            script_aliases: self
+                .eval_context
+                .last()
+                .is_some_and(|c| c == "file")
+                .then(|| self.aliases.clone()),
             line_index: newlines.map(|v| (source.as_ptr() as usize, v)),
             first_line: start_line.unwrap_or(0),
             parse_options,

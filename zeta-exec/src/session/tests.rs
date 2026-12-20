@@ -26,6 +26,59 @@ fn stream(s: &Interactive, fd: i32) -> String {
 }
 
 #[test]
+fn aliases_expand_once_per_input_word() {
+    for interactive in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut s = session(dir.path());
+        if !interactive {
+            s.shell.options.remove_id(opt!("interactive"));
+        }
+        for line in [
+            "alias print='print X'",
+            "print a; print b",
+            "alias print='echo left' echo='print right'",
+            "print c; echo d",
+            "alias -g G='G tag'",
+            "alias print='print G >>log'",
+            "print G e; print f",
+            "unalias print",
+            "print g",
+        ] {
+            if interactive {
+                submit(&mut s, line);
+            } else {
+                assert!(matches!(
+                    s.submit_script(line.as_bytes(), false).unwrap(),
+                    InputResult::Complete
+                ));
+            }
+        }
+        assert_eq!(stream(&s, 2), "");
+        assert_eq!(stream(&s, 1), "X a\nX b\nright left c\nleft right d\ng\n");
+        assert_eq!(
+            fs::read(dir.path().join("log")).unwrap(),
+            b"G tag G tag e\nG tag f\n"
+        );
+    }
+}
+
+#[test]
+fn sourced_script_can_define_an_alias_for_later_lines() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    fs::write(
+        dir.path().join("defs"),
+        "alias print='print file'\nprint one\n",
+    )
+    .unwrap();
+    submit(&mut s, "alias echo='echo old'");
+    submit(&mut s, "source ./defs");
+    submit(&mut s, "print two");
+    assert_eq!(stream(&s, 1), "file one\nfile two\n");
+    assert_eq!(stream(&s, 2), "");
+}
+
+#[test]
 fn interactive_and_command_input_expand_startup_global_aliases() {
     let dir = tempdir().unwrap();
     let mut s = session(dir.path());

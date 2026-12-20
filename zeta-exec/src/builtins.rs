@@ -1181,7 +1181,11 @@ impl Shell<'_> {
                         && precommand.is_none()
                         && !self.no_alias
                         && self.options.contains_id(opt!("aliases"))
-                        && self.aliases.contains_key(w.as_bytes())
+                        && self.script_aliases.as_ref().is_some_and(|parsed| {
+                            self.aliases.get(w.as_bytes()).is_some_and(|value| {
+                                parsed.get(w.as_bytes()) != Some(value)
+                            })
+                        })
                         // eval and -c read one complete string. An alias set
                         // during execution only applies to newly read input.
                         && !matches!(

@@ -396,6 +396,7 @@ impl Interactive {
         let mut shell = Shell {
             script: &EMPTY,
             source: "",
+            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),
@@ -593,6 +594,7 @@ impl Interactive {
         let mut nested = Shell {
             script: &script,
             source: &source,
+            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: options,
@@ -696,6 +698,7 @@ impl SessionOptions {
         let mut shell = Shell {
             script,
             source: src,
+            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),
