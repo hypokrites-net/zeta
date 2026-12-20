@@ -245,6 +245,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
             fs::metadata(&test)?;
             let mut ok = true;
             let mut candidate_skipped = false;
+            let mut candidate_na = None;
             let targets = if compare {
                 vec![("native", native.as_os_str()), ("zeta", port.as_os_str())]
             } else {
@@ -307,18 +308,36 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     .env("ZETA_TEST_WORK", shell_path(work.path()))
                     .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                     .stdin(Stdio::null());
+                // MSYS `ln -s` copies by default; ask it for a real symbolic
+                // link, as `ln -s` makes on Unix (T986: C02cond -h/-L/-ef).
+                #[cfg(windows)]
+                cmd.env("MSYS", "winsymlinks:nativestrict");
                 let Some(output) = runner::suite_output(&mut cmd, start, limit)? else {
                     return Ok(Outcome::TimedOut(start.elapsed()));
                 };
-                let result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
+                let mut result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
+                if cfg!(windows) && label == "zeta" && result == Outcome::Failed {
+                    let (na, rest) = not_applicable(suite, &output.stdout);
+                    for (case, reason) in &na {
+                        println!("{suite}: n/a (windows): {case}: {reason}");
+                    }
+                    if !na.is_empty() && rest == 0 {
+                        result = Outcome::NotApplicable(na.len());
+                    }
+                }
                 println!("{suite} ({label}) {result:?} ({})", output.status);
                 ok &= result != Outcome::Failed;
                 candidate_skipped |= label == "zeta" && result == Outcome::Skipped;
+                if let Outcome::NotApplicable(n) = result {
+                    candidate_na = Some(n);
+                }
             }
             Ok(if !ok {
                 Outcome::Failed
             } else if candidate_skipped {
                 Outcome::Skipped
+            } else if let Some(n) = candidate_na {
+                Outcome::NotApplicable(n)
             } else {
                 Outcome::Passed
             })
@@ -334,10 +353,12 @@ fn run_suites(
 ) -> io::Result<bool> {
     let mut passed = 0;
     let mut skipped = 0;
+    let mut na = 0;
     for suite in suites {
         match run(suite)? {
             Outcome::Passed => passed += 1,
             Outcome::Skipped => skipped += 1,
+            Outcome::NotApplicable(_) => na += 1,
             Outcome::Failed => (),
             Outcome::TimedOut(elapsed) => report(format!(
                 "{suite} FAILED (timeout) after {:.3}s",
@@ -345,12 +366,17 @@ fn run_suites(
             )),
         }
     }
+    let na_note = if na > 0 {
+        format!(", {na} n/a (windows)")
+    } else {
+        String::new()
+    };
     report(format!(
-        "{passed}/{} suites passed, {skipped} skipped, {} failed",
+        "{passed}/{} suites passed, {skipped} skipped{na_note}, {} failed",
         suites.len(),
-        suites.len() - passed - skipped
+        suites.len() - passed - skipped - na
     ));
-    Ok(passed + skipped == suites.len())
+    Ok(passed + skipped + na == suites.len())
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -358,7 +384,93 @@ enum Outcome {
     TimedOut(Duration),
     Passed,
     Skipped,
+    /// Every failed case is "not applicable on Windows" (the count of them).
+    /// Not a pass: it is reported apart from passed and failed suites.
+    NotApplicable(usize),
     Failed,
+}
+
+/// Upstream cases with no meaning on Windows: owner decision 2026-12-19
+/// (T986, docs/1.0-COMPAT.md "Windows file conditions"). zeta keeps zsh's
+/// answer for a missing feature (false); the case is reported, not passed.
+const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
+    (
+        "C02cond",
+        "-c cond",
+        "no character devices (owner decision 2026-12-19)",
+    ),
+    (
+        "C02cond",
+        "-g cond",
+        "no setgid bit (owner decision 2026-12-19)",
+    ),
+    (
+        "C02cond",
+        "-k cond",
+        "no sticky bit (owner decision 2026-12-19)",
+    ),
+    (
+        "C02cond",
+        "-u cond",
+        "no setuid bit (owner decision 2026-12-19)",
+    ),
+    (
+        "C02cond",
+        "-r cond",
+        "the case's `chmod 000` (MSYS) only sets the read-only attribute, so the \
+         file's ACL still grants read; -r is mapped to the ACL (owner decision 2026-12-19)",
+    ),
+];
+
+/// The failed cases of one ztst run that are not applicable on Windows, and
+/// how many other cases failed.
+fn not_applicable(suite: &str, stdout: &[u8]) -> (Vec<(String, &'static str)>, usize) {
+    let output = String::from_utf8_lossy(stdout);
+    let mut na = vec![];
+    let mut rest = 0;
+    for case in output
+        .lines()
+        .filter_map(|l| l.strip_prefix("Was testing: "))
+    {
+        match NOT_APPLICABLE_ON_WINDOWS
+            .iter()
+            .find(|(s, c, _)| *s == suite && *c == case)
+        {
+            Some((_, _, reason)) => na.push((case.to_owned(), *reason)),
+            None => rest += 1,
+        }
+    }
+    (na, rest)
+}
+
+#[test]
+fn not_applicable_cases_are_reported_apart_and_never_hide_a_failure() {
+    let out = b"Was testing: -c cond\nWas testing: -u cond\n";
+    let (na, rest) = not_applicable("C02cond", out);
+    assert_eq!(na.len(), 2);
+    assert_eq!(rest, 0);
+    let (na, rest) = not_applicable("C02cond", b"Was testing: -c cond\nWas testing: -h cond\n");
+    assert_eq!((na.len(), rest), (1, 1));
+    // Only the named suite's cases.
+    assert_eq!(not_applicable("C03traps", out).1, 2);
+    let mut lines = vec![];
+    let ok = run_suites(
+        &["C02cond".into(), "A01x".into()],
+        |s| {
+            Ok(if s == "C02cond" {
+                Outcome::NotApplicable(4)
+            } else {
+                Outcome::Passed
+            })
+        },
+        |l| lines.push(l),
+    )
+    .unwrap();
+    assert!(ok);
+    assert_eq!(
+        lines,
+        ["1/2 suites passed, 0 skipped, 1 n/a (windows), 0 failed"]
+    );
 }
 
 #[test]

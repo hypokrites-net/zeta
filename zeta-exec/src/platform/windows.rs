@@ -7,6 +7,7 @@ mod limits;
 pub(crate) use limits::validate_limit;
 pub(crate) use permissions::{
     ancestor_access, check_access, file_access, handle_access, id_name, identity, identity_name,
+    owned,
 };
 pub(crate) use permissions::{
     check_history_replacement, create_private_history, private_history, same_history_file,

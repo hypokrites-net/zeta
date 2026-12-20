@@ -9769,3 +9769,63 @@ fn function_listing_deparses_simple_commands_and_pipelines() {
         "g () {\n\tlocal a=1 b \n\ttypeset c\n\tx=1 y=(1 2) \n\tx=1 cmd\n\ta=1 local b=2 \n\tls\n\ta 2>&1 | b\n\ta &\n\tb &|\n\ttime {\n\t\t\ta\n\t\t\tb\n\t\t}\n\t! {\n\t\ta\n\t}\n\t(\n\t\ta\n\t\tb\n\t)\n}\n",
     );
 }
+
+// T986: Windows mapping of the Unix file-mode conditions (docs/1.0-COMPAT.md,
+// "Windows file conditions"). Every file is created in a private temp dir.
+#[cfg(windows)]
+#[test]
+fn windows_owner_and_group_conditions_use_the_file_sids() {
+    let dir = tempfile::tempdir().unwrap();
+    let system = std::env::var("SYSTEMROOT").unwrap().replace('\\', "/");
+    let (_, out, err) = eval_at(
+        &format!(
+            "zmodload zsh/files; : >mine; mkdir d\n\
+             [[ -O mine ]]; echo -O mine $?; [[ -O d ]]; echo -O d $?; [[ -O missing ]]; echo -O missing $?\n\
+             [[ -G mine ]]; echo -G mine $?; [[ -G d ]]; echo -G d $?; [[ -G missing ]]; echo -G missing $?\n\
+             [[ -O {system}/System32/ntdll.dll ]]; echo -O system $?"
+        ),
+        dir.path(),
+    );
+    assert_eq!(
+        out, "-O mine 0\n-O d 0\n-O missing 1\n-G mine 0\n-G d 0\n-G missing 1\n-O system 1\n",
+        "{err}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_read_and_write_conditions_use_the_acl_and_read_only_attribute() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    std::fs::write(p.join("ro"), "").unwrap();
+    let mut perms = std::fs::metadata(p.join("ro")).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(p.join("ro"), perms).unwrap();
+    // zsh/files chmod writes the mode as this file's own ACL.
+    let (_, out, err) = eval_at(
+        "zmodload zsh/files; : >rw; : >none; chmod 000 none\n\
+         for f in rw ro none; do [[ -r $f ]]; r=$?; [[ -w $f ]]; echo $f $r $?; done",
+        p,
+    );
+    let _ = eval_at("zmodload zsh/files; chmod 600 none", p);
+    let mut perms = std::fs::metadata(p.join("ro")).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(p.join("ro"), perms).unwrap();
+    assert_eq!(out, "rw 0 0\nro 0 1\nnone 1 1\n", "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_link_and_same_file_conditions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, out, err) = eval_at(
+        "zmodload zsh/files; : >a; : >b; mkdir d; ln a hard; ln -s a sym; ln -s d dsym\n\
+         [[ -h sym && -h dsym && ! -h a && ! -h d && ! -h hard ]]; echo -h $?\n\
+         [[ -L sym && -L dsym && ! -L a && ! -L d && ! -L hard ]]; echo -L $?\n\
+         [[ sym -ef a && ! (sym -ef b) ]]; echo sym $?\n\
+         [[ hard -ef a && ./hard -ef $PWD/a && ! (hard -ef b) && ! (a -ef missing) ]]; echo hard $?",
+        dir.path(),
+    );
+    assert_eq!(out, "-h 0\n-L 0\nsym 0\nhard 0\n", "{err}");
+}

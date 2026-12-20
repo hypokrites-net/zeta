@@ -425,6 +425,52 @@ pub(crate) fn check_access(path: &Path, write: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// `-O` / `-G` on Windows (T986, owner decision): the file's owner SID is
+/// the current user's SID (or the token's default owner, which an elevated
+/// administrator stamps on what it creates); the file's group SID is the
+/// token's primary group. Follows links, like zsh's stat().
+pub(crate) fn owned(path: &Path, group: bool) -> io::Result<bool> {
+    let file = File::options()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let primary = if group {
+        Some(read_token(TokenPrimaryGroup)?)
+    } else {
+        None
+    };
+    // SAFETY: the handle is live; GetSecurityInfo allocates the descriptor
+    // the returned SID points into, freed by the guard after the comparison.
+    // The token buffers stay alive for the comparison.
+    unsafe {
+        let (mut owner, mut grp, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let rc = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+            &mut owner,
+            &mut grp,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let _sd = Descriptor(sd);
+        Ok(match primary {
+            Some(token) => {
+                let want = (*token.as_ptr().cast::<TOKEN_PRIMARY_GROUP>()).PrimaryGroup;
+                !grp.is_null() && EqualSid(grp, want) != 0
+            }
+            None => {
+                let user = (*user_token()?.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+                owner_is_ours(owner, user, default_owner()?)
+            }
+        })
+    }
+}
+
 pub(crate) fn ancestor_access(path: &Path) -> io::Result<(u32, u32, u32)> {
     path_access(path, false, true)
 }

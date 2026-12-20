@@ -4001,10 +4001,14 @@ impl Shell<'_> {
                             _ => m.file_type().is_socket(),
                         })
                     }
-                    // Windows has no POSIX device types, mode bits or effective UID/GID.
-                    // Synthetic IDs from the permissions adapter cannot prove ownership.
+                    // T986 (owner decision): Windows has no POSIX device types or
+                    // setuid/setgid/sticky bits, so -b -c -p -S -g -k -u stay false
+                    // ("not applicable on Windows"). -O / -G map to the owner and
+                    // group SIDs (docs/1.0-COMPAT.md, "Windows file conditions").
                     #[cfg(windows)]
-                    b"-b" | b"-c" | b"-p" | b"-S" | b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => false,
+                    b"-b" | b"-c" | b"-p" | b"-S" | b"-g" | b"-k" | b"-u" => false,
+                    #[cfg(windows)]
+                    b"-O" | b"-G" => platform::owned(&path, op == b"-G").unwrap_or(false),
                     #[cfg(unix)]
                     b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => path
                         .metadata()

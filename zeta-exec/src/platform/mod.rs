@@ -82,7 +82,7 @@ pub(crate) use unix::{primary_group, sync_files};
 #[cfg(all(test, windows))]
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
-pub(crate) use windows::{chmod, mirror_external_chmod, mkdir};
+pub(crate) use windows::{chmod, mirror_external_chmod, mkdir, owned};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
