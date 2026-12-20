@@ -3961,8 +3961,7 @@ impl Shell<'_> {
             [v] => Ok(!v.is_empty()),
             [op, v] if matches!(op.as_slice(), b"!" | b"-z") => Ok(v.is_empty()),
             [op, v] if op == b"-n" => Ok(!v.is_empty()),
-            [op, v] if op == b"-t" => Ok(text(v)
-                .parse::<i32>()
+            [op, v] if op == b"-t" => Ok(i32::try_from(self.math(&text(v))?.integer())
                 .ok()
                 .and_then(|fd| platform::file(fds, fd).ok())
                 .is_some_and(std::io::IsTerminal::is_terminal)),
@@ -4007,7 +4006,12 @@ impl Shell<'_> {
                 }
             }
             [op, v] => {
-                let path = self.cwd.join(word::native(v)?);
+                // Joining an empty operand would silently test the current directory.
+                let path = if v.is_empty() {
+                    std::path::PathBuf::new()
+                } else {
+                    self.cwd.join(word::native(v)?)
+                };
                 Ok(match op.as_slice() {
                     b"-e" | b"-a" => path.exists(),
                     b"-f" => path.is_file(),
@@ -4071,6 +4075,12 @@ impl Shell<'_> {
                         });
                     }
                 })
+            }
+            [a, op, b]
+                if matches!(op.as_slice(), b"-nt" | b"-ot" | b"-ef")
+                    && (a.is_empty() || b.is_empty()) =>
+            {
+                Ok(false)
             }
             [a, op, b] if matches!(op.as_slice(), b"-nt" | b"-ot") => {
                 let modified = |value| -> Result<_> {
@@ -5265,6 +5275,135 @@ mod tests {
     }
 
     #[test]
+    fn empty_file_operands_do_not_name_the_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("old"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        for expr in [
+            "-a ''",
+            "-d ''",
+            "-e ''",
+            "-r ''",
+            "-x ''",
+            "'' -ef .",
+            ". -ef ''",
+            "'' -nt old",
+            "old -ot ''",
+        ] {
+            let (_, out, err) = eval_at(&format!("[[ {expr} ]]; print $?"), dir.path());
+            assert_eq!(out, "1\n", "{expr}: {err}");
+            assert!(err.is_empty(), "{expr}: {err}");
+        }
+    }
+
+    #[test]
+    fn terminal_condition_evaluates_descriptor_arithmetic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "n=1; [[ -t 'n+=2' ]]; print $? $n; test -t 'n*=2'; print $? $n",
+            dir.path(),
+        );
+        assert_eq!(out, "1 3\n1 6\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_condition_uses_the_shell_descriptor_table() {
+        use std::{fs::File, os::fd::FromRawFd, ptr};
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes both descriptors on success. Each is owned once.
+        #[allow(unsafe_code)]
+        let (_master, slave) = unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null()
+                ),
+                0
+            );
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        let mut fds = Descriptors::new();
+        fds.insert(7, Some(std::sync::Arc::new(slave)));
+        let args = [b"-t".to_vec(), b"3+4".to_vec()];
+        assert!(session.shell.test_atom(&args, None, &fds).unwrap());
+        fds.remove(&7);
+        assert!(!session.shell.test_atom(&args, None, &fds).unwrap());
+    }
+
+    #[test]
+    fn c02_file_conditions() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("empty"), []).unwrap();
+        fs::write(path.join("cmd.exe"), b"MZ").unwrap();
+        fs::create_dir(path.join("special")).unwrap();
+        let check = |expr: &str| {
+            let (_, out, err) = eval_at(&format!("[[ {expr} ]]; print $?"), path);
+            assert_eq!(out, "0\n", "{expr}: {err}");
+            assert!(err.is_empty(), "{expr}: {err}");
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            use std::os::unix::net::UnixListener;
+            for (name, mode) in [("special", 0o7710), ("cmd.exe", 0o700), ("empty", 0o600)] {
+                fs::set_permissions(path.join(name), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            check("-g special && -k special && -u special");
+            check("-c /dev/null && ! -f /dev/null");
+            if let Some(device) = fs::read_dir("/dev").unwrap().flatten().find(|entry| {
+                use std::os::unix::fs::FileTypeExt;
+                entry.file_type().is_ok_and(|kind| kind.is_block_device())
+            }) {
+                symlink(device.path(), path.join("block")).unwrap();
+                check("-b block && ! -c block && ! -f block");
+            }
+            if platform::identity("EUID") != 0 {
+                fs::write(path.join("denied"), []).unwrap();
+                fs::set_permissions(path.join("denied"), fs::Permissions::from_mode(0)).unwrap();
+                check("! -r denied && ! -w denied");
+            }
+            symlink("empty", path.join("sym")).unwrap();
+            check("-h sym && -L sym && sym -ef empty && ! (sym -ef cmd.exe)");
+            let _socket = UnixListener::bind(path.join("socket")).unwrap();
+            check("-S socket && ! -p socket");
+            let fifo =
+                std::ffi::CString::new(path.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: fifo is a live, NUL-terminated pathname inside the temporary directory.
+            #[allow(unsafe_code)]
+            let result = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+            assert_eq!(result, 0);
+            check("-p pipe && ! -S pipe");
+        }
+        #[cfg(windows)]
+        {
+            check("! -g special && ! -k special && ! -u special");
+            if std::os::windows::fs::symlink_file("empty", path.join("sym")).is_ok() {
+                check("-h sym && -L sym && sym -ef empty && ! (sym -ef cmd.exe)");
+            }
+        }
+        check("-a empty && ! -a missing && -e empty && ! -e missing");
+        check("-d special && ! -d empty && -f empty && ! -f special && ! -f missing");
+        check("! -b empty && ! -c empty && ! -p empty && ! -S empty");
+        check("! -h empty && ! -L empty && ! -g empty && ! -k empty && ! -u empty");
+        check("-r empty && -w empty && ! -r missing && ! -w missing");
+        check("-s cmd.exe && ! -s empty && -x cmd.exe && ! -x empty");
+        check("-O empty && -G empty && ! -O missing && ! -G missing");
+        check("! -t 1 && ! -t 9");
+    }
+
+    #[test]
     fn test_file_predicates() {
         use std::fs::{File, FileTimes};
         use std::time::{Duration, UNIX_EPOCH};
@@ -5297,14 +5436,21 @@ mod tests {
             ("new -ef old", 1),
             ("new -nt old", 0),
             ("old -ot new", 0),
+            ("new -ot old", 1),
+            ("old -nt new", 1),
+            ("new -nt link", 1),
+            ("link -ot new", 1),
             ("new -nt missing", 1),
             ("missing -ot new", 1),
             ("missing -ef missing", 1),
             ("-O new", 0),
             ("-G new", 0),
         ] {
-            let (_, out, err) = eval_at(&format!("[ {expr} ]; print $?"), path);
-            assert_eq!(out, format!("{expected}\n"), "{expr}: {err}");
+            let (_, out, err) = eval_at(
+                &format!("[ {expr} ]; print $?; [[ {expr} ]]; print $?"),
+                path,
+            );
+            assert_eq!(out, format!("{expected}\n{expected}\n"), "{expr}: {err}");
             assert!(err.is_empty(), "{expr}: {err}");
         }
     }

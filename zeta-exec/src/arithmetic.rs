@@ -802,6 +802,18 @@ mod tests {
     fn arithmetic_character_codes() {
         let dir = tempfile::tempdir().unwrap();
         for (expr, expected) in [
+            ("##a", 97),
+            ("## ", 32),
+            (r" ##A + ##\C-a + #foo + $#foo ", 117),
+            (r"#\x", 120),
+            (r"#\\x", 120),
+            ("#foo", 48),
+            ("##^A", 1),
+            ("##^Z", 26),
+            (r"##\M-Z+1", 219),
+            (r"##\M-\C-b", 130),
+            (r"##\x42+1", 67),
+            (r"##\101+2", 67),
             ("##c", 99),
             (r"#\c", 99),
             (r"#\n", 110),
@@ -817,8 +829,9 @@ mod tests {
             ("#name+1", 128579),
             ("#empty", 0),
         ] {
-            let source =
-                format!("LC_ALL=C.UTF-8; name=🙂abc; empty=''; digits='*2'; print $(({expr}))");
+            let source = format!(
+                "LC_ALL=C.UTF-8; foo=000; name=🙂abc; empty=''; digits='*2'; print $(({expr}))"
+            );
             let (_, out, err) = eval_at(&source, dir.path());
             assert_eq!(out, format!("{expected}\n"), "{expr}: {err}");
             assert!(err.is_empty(), "{expr}: {err}");
