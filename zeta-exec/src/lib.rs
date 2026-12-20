@@ -287,6 +287,10 @@ struct Runtime {
     // Compound commands and functions running in this shell process. A job
     // stopped inside one is shown the way zsh shows its superjob.
     current_shell_depth: usize,
+    // Functions running in this shell process (a stop shows no job text).
+    function_depth: usize,
+    #[cfg(unix)]
+    continuation: bool,
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     host: Option<signals::Host>,
@@ -905,6 +909,9 @@ fn runtime_from_environment(
         coprocess: None,
         in_pipeline: false,
         current_shell_depth: 0,
+        function_depth: 0,
+        #[cfg(unix)]
+        continuation: false,
         inherited_jobs: false,
         fd_handlers: Default::default(),
         host: None,
@@ -1597,6 +1604,14 @@ impl<'a> Shell<'a> {
         } else {
             last
         };
+        // The forked evaluator owns just the interrupted outer pipeline, and
+        // ends it with status 0 as zsh's list_pipe_child does; only `exit`
+        // gives fg another status.
+        #[cfg(unix)]
+        if self.continuation && self.current_shell_depth == 0 {
+            let exiting = matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit));
+            platform::exit_continuation(if exiting { self.last } else { 0 });
+        }
         info
     }
 

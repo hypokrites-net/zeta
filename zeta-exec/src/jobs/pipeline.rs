@@ -3,6 +3,91 @@
 use super::*;
 use crate::redirect::PendingRelays;
 
+// Src/jobs.c STAT_SUPERJOB/STAT_SUBJOB. The forked continuation joins the
+// stopped pipeline's process group and blocks on a channel. Once this shell
+// has reaped every member of the subjob it sends one byte, and the
+// continuation goes on with the rest of the function or compound command
+// (Src/exec.c execpline, list_pipe_child). From then on, further stops and
+// the final status belong to the continuation.
+pub(super) struct Superjob {
+    subjob: Box<dyn JobBackend>,
+    shell: Box<dyn JobBackend>,
+    writer: Mutex<Option<Box<dyn Write + Send + Sync>>>,
+    // A stop inside a function shows zsh's empty superjob text. A stop in a
+    // compound command at the top level shows the subjob's processes.
+    in_function: bool,
+}
+
+impl Superjob {
+    // The continuation's side: wait until the subjob has ended. An end of
+    // the channel (the parent died or the group was killed) also releases it.
+    #[cfg(any(unix, test))]
+    pub(super) fn wait_subjob(mut reader: impl Read) {
+        let _ = reader.read(&mut [0]);
+    }
+
+    pub(super) fn new(
+        subjob: Box<dyn JobBackend>,
+        shell: Box<dyn JobBackend>,
+        writer: Box<dyn Write + Send + Sync>,
+        in_function: bool,
+    ) -> Self {
+        Self {
+            subjob,
+            shell,
+            writer: Mutex::new(Some(writer)),
+            in_function,
+        }
+    }
+}
+
+impl JobBackend for Superjob {
+    fn pid(&self) -> u32 {
+        self.subjob.pid()
+    }
+    fn last_pid(&self) -> u32 {
+        self.shell.pid()
+    }
+    fn has_substitution_files(&self) -> bool {
+        self.subjob.has_substitution_files()
+    }
+    // printjob shows the subjob's processes while it lives, else none: the
+    // job table then shows the job's own text (empty in a function).
+    fn stages(&self) -> Vec<platform::JobStage> {
+        if self.in_function || self.writer.lock().unwrap().is_none() {
+            return vec![];
+        }
+        self.subjob.stages()
+    }
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        // The continuation waits in the subjob's process group, so the
+        // subjob's group signal reaches both, as killjb does for a superjob.
+        if self.writer.lock().unwrap().is_some() {
+            return self.subjob.signal(sig);
+        }
+        #[cfg(unix)]
+        {
+            platform::send_signal(-(self.pid() as i32), sig)
+        }
+        #[cfg(not(unix))]
+        self.shell.signal(sig)
+    }
+    fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+        let mut channel = self.writer.lock().unwrap();
+        if channel.is_some() {
+            let event = self.subjob.event(block)?;
+            if event.and_then(JobState::exit_status).is_none() {
+                return Ok(event);
+            }
+            // A group-wide terminating signal can already have closed the
+            // reader. Still reap the shell and report its state.
+            let _ = channel.take().unwrap().write_all(&[0]);
+        }
+        drop(channel);
+        self.shell.event(block)
+    }
+}
+
 struct Member<C> {
     pid: u32,
     text: String,
@@ -667,6 +752,46 @@ mod tests {
         fn signal(&self, _: i32) -> io::Result<()> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn superjob_releases_the_continuation_after_the_subjob_ends() {
+        use JobState::{Done, Running, Stopped};
+        let producer = Scripted(10, Mutex::new([Done(7)].into()));
+        let consumer = Scripted(11, Mutex::new([Stopped(20), Running, Done(0)].into()));
+        let pipeline = NativePipeline {
+            leader: 10,
+            last_pid: 11,
+            pipefail: true,
+            substitution_files: vec![],
+            members: Mutex::new(vec![
+                Member::running(producer, "produce", None),
+                Member::running(consumer, "consume", None),
+            ]),
+        };
+        let shell = Scripted(12, Mutex::new([Stopped(19), Done(33)].into()));
+        let mut file = tempfile::tempfile().unwrap();
+        let job = Superjob::new(
+            Box::new(pipeline),
+            Box::new(shell),
+            Box::new(file.try_clone().unwrap()),
+            false,
+        );
+        assert_eq!(job.event(false).unwrap(), Some(Stopped(20)));
+        // A live subjob outside a function shows its own processes.
+        let texts = |job: &Superjob| job.stages().into_iter().map(|s| s.text).collect::<Vec<_>>();
+        assert_eq!(texts(&job), ["produce", "consume"]);
+        assert_eq!(job.event(false).unwrap(), Some(Running));
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert_eq!(job.event(false).unwrap(), Some(Stopped(19)));
+        assert!(texts(&job).is_empty());
+        file.rewind().unwrap();
+        let mut bytes = vec![];
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [0]);
+        file.rewind().unwrap();
+        Superjob::wait_subjob(file);
+        assert_eq!(job.event(false).unwrap(), Some(Done(33)));
     }
 
     #[test]

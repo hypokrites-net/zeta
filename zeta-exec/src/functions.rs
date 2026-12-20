@@ -1236,7 +1236,9 @@ impl Shell<'_> {
     }
     fn run_function(&mut self, name: &[u8], function: &Function, fds: &Descriptors) -> Result<i32> {
         self.current_shell_depth += 1;
+        self.function_depth += 1;
         let result = self.run_function_body(name, function, fds);
+        self.function_depth -= 1;
         self.current_shell_depth -= 1;
         result
     }

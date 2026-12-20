@@ -934,6 +934,34 @@ fn substitution_releases_coproc_writer_but_preserves_redirected_output() {
     assert_eq!(output.read(&mut byte).unwrap(), 0);
 }
 
+// Only the standalone interpreter, with no concurrent threads, may
+// continue evaluation after fork. Both sides join the stopped group
+// before the next command at the prompt can send it SIGCONT.
+pub(crate) fn fork_continuation(group: u32) -> io::Result<Option<Child>> {
+    if !single_threaded() {
+        return Err(io::Error::other("concurrent interpreter"));
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        if unsafe { libc::setpgid(0, group as libc::pid_t) } < 0 {
+            exit_continuation(1);
+        }
+        for sig in CHILD_DEFAULT_SIGNALS {
+            unsafe { libc::signal(sig, libc::SIG_DFL) };
+        }
+        return Ok(None);
+    }
+    unsafe { libc::setpgid(pid, group as libc::pid_t) };
+    Ok(Some(Child(pid)))
+}
+
+pub(crate) fn exit_continuation(status: i32) -> ! {
+    unsafe { libc::_exit(status) }
+}
+
 pub(crate) struct Child(libc::pid_t);
 // A stand-in for a live worker in tests that start no process.
 #[cfg(test)]
