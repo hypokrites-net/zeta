@@ -186,7 +186,9 @@ fn cursor_form_local_to_nested_widget() {
             t.keys(keys.as_bytes());
             s.edit(&mut t).unwrap();
             let output = String::from_utf8_lossy(&t.output);
-            assert!(output.starts_with(expected), "{forms}: {output:?}");
+            // The line's first paint resets attributes between the forms.
+            let forms_only = without_attributes(&t.output);
+            assert!(forms_only.starts_with(expected), "{forms}: {output:?}");
             assert_cursor_reset(&output, "\x1b[0 q\x1b[?12l", "");
         }
     }
@@ -1655,8 +1657,8 @@ fn widget_refresh_paints_a_temporary_region_before_read() {
     s.edit(&mut t).unwrap();
     let transcript = output(&s, 2);
     let (before, after) = transcript.split_once("<reading>").unwrap();
-    assert!(before.contains("\x1b[45;37;1ma"));
-    assert!(!after.contains("\x1b[45;37;1m"));
+    assert!(before.contains("\x1b[1m\x1b[37m\x1b[45ma"), "{before:?}");
+    assert!(!after.contains("\x1b[45m"));
 }
 #[test]
 fn colored_prompt_is_not_repainted_when_highlighted_input_grows() {
@@ -1665,7 +1667,7 @@ fn colored_prompt_is_not_repainted_when_highlighted_input_grows() {
     d.set_regions(&[b"0 3 bg=magenta,fg=white,bold".to_vec()]);
     let prompt = "\x1b[32mgreen\x1b[39m ";
     d.draw(&mut term, prompt, "", &['x'], 1, "").unwrap();
-    assert!(String::from_utf8_lossy(&term.output).contains("\x1b[45;37;1mx"));
+    assert!(String::from_utf8_lossy(&term.output).contains("\x1b[1m\x1b[37m\x1b[45mx"));
     term.output.clear();
     d.draw(&mut term, prompt, "", &['x', 'y'], 2, "").unwrap();
     let out = String::from_utf8_lossy(&term.output);
@@ -2140,7 +2142,7 @@ fn nearcolor_and_hlgroup_apply_to_region_highlight_redraw() {
         zmodload zsh/hlgroup
         zmodload zsh/nearcolor
         .zle.hlgroups[brand]='fg=#ff0000,bold'
-        paint_brand() { region_highlight=('0 3 brand'); }
+        paint_brand() { region_highlight=('0 3 hl=brand'); }
         zle -N zle-line-pre-redraw paint_brand"#,
     );
     let mut t = Scripted::default();
@@ -2148,7 +2150,7 @@ fn nearcolor_and_hlgroup_apply_to_region_highlight_redraw() {
     s.edit(&mut t).unwrap();
     let screen = String::from_utf8_lossy(&t.output);
     let err = output(&s, 2);
-    let found = screen.contains("\x1b[38;5;196;1ma");
+    let found = screen.contains("\x1b[1m\x1b[38;5;196ma");
     assert!(found, "screen={screen:?}, stderr={err}");
 }
 
@@ -2818,4 +2820,58 @@ fn widget_lists_region_highlight_at_its_own_level() {
         output(&s, 1),
         "typeset -a region_highlight=( '0 1 bold memo=m' )\n"
     );
+}
+
+#[test]
+fn vared_redraw_hook_follows_each_executed_key() {
+    // The nested editor loop vared uses runs zle-line-pre-redraw as the main
+    // one does: after each executed key, not at the first refresh and not
+    // once the line is accepted.
+    let mut s = session();
+    eval(
+        &mut s,
+        "typeset -gi n=0; zle-line-pre-redraw() { (( ++n )) }; zle -N zle-line-pre-redraw",
+    );
+    let edit = VaredEdit {
+        allow_eof: false,
+        allow_history: false,
+        prompt: None,
+        rprompt: None,
+        init_map: None,
+        vicmd_map: None,
+        init_widget: None,
+        finish_widget: None,
+    };
+    let mut t = Scripted::default();
+    t.keys(b"ab\r");
+    let value = s.shell.vared_edit(b"", &edit, &s.fds, &mut t).unwrap();
+    assert_eq!(value.as_deref(), Some(&b"ab"[..]));
+    eval(&mut s, "print -r -- $n");
+    assert_eq!(output(&s, 1), "2\n");
+}
+
+#[test]
+fn called_widget_becomes_lastwidget_unless_nolast() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"PS1=
+        g() { }; zle -N g
+        f() {
+            zle beginning-of-line
+            zle g -f nolast
+            print -r -- "1:$LASTWIDGET" >&2
+            zle g
+            print -r -- "2:$LASTWIDGET" >&2
+            zle g -f bogus || print -r -- "3:$LASTWIDGET" >&2
+        }
+        zle -N f; bindkey '^A' f"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x01\x04");
+    s.edit(&mut t).unwrap();
+    let err = output(&s, 2);
+    assert!(err.contains("1:beginning-of-line\n2:g\n"), "{err:?}");
+    assert!(err.contains("'nolast' expected after -f"), "{err:?}");
+    assert!(err.contains("3:g\n"), "{err:?}");
 }

@@ -880,6 +880,33 @@ impl Shell<'_> {
         }
         Some(zle::NearColor::Colors256)
     }
+    /// What region highlighting needs to write colours: zsh/nearcolor, the
+    /// truecolor extension (truecolor_terminal), terminfo's colour count and
+    /// the zle_highlight colour codes.
+    pub(crate) fn highlight_palette(&self) -> zle::Palette {
+        let fields = |name: &str| {
+            let value = self.current(name);
+            if value.unset {
+                Vec::new()
+            } else {
+                value.data.fields()
+            }
+        };
+        let truecolor = fields(".term.extensions")
+            .iter()
+            .find_map(|e| match e.strip_prefix(b"-") {
+                Some(name) => (name == b"truecolor").then_some(false),
+                None => (e == b"truecolor").then_some(true),
+            })
+            .unwrap_or(false);
+        let mut palette = zle::Palette::new(
+            self.nearcolor_mode(),
+            truecolor,
+            self.terminal_colors(&self.current("TERM").data.scalar()),
+        );
+        palette.set_codes(&fields("zle_highlight"));
+        palette
+    }
     /// $termcap: the terminfo strings under their termcap names, and the
     /// colour count as Co, as zsh/termcap reads them from the database.
     fn termcap_caps(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {

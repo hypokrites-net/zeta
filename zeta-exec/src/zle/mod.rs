@@ -20,7 +20,7 @@ use crate::{
     Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
 };
 use display::{Display, Prompt};
-pub(crate) use display::{NearColor, parse_highlight_sgr};
+pub(crate) use display::{NearColor, Palette, parse_highlight_sgr};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
 
@@ -95,7 +95,7 @@ pub(super) struct Redisplay {
     cursor: usize,
     regions: Vec<Vec<u8>>,
     hlgroups: Option<std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>,
-    nearcolor: Option<NearColor>,
+    palette: Palette,
 }
 
 impl Redisplay {
@@ -103,7 +103,7 @@ impl Redisplay {
         e: &mut Editor,
         last_prompt: bool,
         hlgroups: Option<std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>,
-        nearcolor: Option<NearColor>,
+        palette: Palette,
     ) -> Self {
         e.deferred_paint = false;
         let mut listing = std::mem::take(&mut e.listing);
@@ -135,7 +135,7 @@ impl Redisplay {
             cursor: e.line.cursor,
             regions: e.regions.clone(),
             hlgroups,
-            nearcolor,
+            palette,
         }
     }
 
@@ -151,6 +151,7 @@ impl Redisplay {
             return display.suspend(term);
         }
         if self.redraw {
+            display.reset_attributes(term)?;
             term.write(if self.clear_screen {
                 b"\x1b[2J\x1b[H"
             } else {
@@ -171,7 +172,7 @@ impl Redisplay {
         }
         {
             key_span!(Regions);
-            display.set_regions_with(&self.regions, self.hlgroups.as_deref(), self.nearcolor);
+            display.set_regions_with(&self.regions, self.hlgroups.as_deref(), &self.palette);
         }
         display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
     }
@@ -195,6 +196,14 @@ pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
         ])
 }
 impl Shell<'_> {
+    /// The palette for this frame's regions. A frame without any needs none,
+    /// so the terminal database is not read on every key.
+    fn region_palette(&self) -> Palette {
+        match &self.editor {
+            Some(e) if !e.regions.is_empty() => self.highlight_palette(),
+            _ => Palette::default(),
+        }
+    }
     pub(super) fn line_stack(&mut self) -> &mut Vec<(Vec<u8>, usize)> {
         let state = &mut *self.state;
         match &mut state.editor {
@@ -385,7 +394,7 @@ impl Shell<'_> {
             return Ok(());
         }
         let last_prompt = self.options.contains("alwayslastprompt");
-        let nearcolor = self.nearcolor_mode();
+        let palette = self.region_palette();
         let hlgroups = self
             .modules
             .available('p', ".zle.hlgroups")
@@ -394,7 +403,7 @@ impl Shell<'_> {
             self.editor.as_mut().unwrap(),
             last_prompt,
             hlgroups,
-            nearcolor,
+            palette,
         );
         Self::send_refresh(output, frame)
     }
@@ -701,18 +710,36 @@ impl Shell<'_> {
             }
             _ => {
                 let mut args = args;
+                let mut nolast = false;
                 while let Some((flag, tail)) = args.split_first() {
                     match flag.as_slice() {
                         b"--" => {
                             args = tail;
                             break;
                         }
-                        b"-f" if !tail.is_empty() => args = &tail[1..],
+                        b"-fnolast" => {
+                            nolast = true;
+                            args = tail;
+                        }
+                        b"-f" => match tail.split_first() {
+                            Some((f, rest)) if f == b"nolast" => {
+                                nolast = true;
+                                args = rest;
+                            }
+                            _ => return Err(Fault::error("'nolast' expected after -f")),
+                        },
                         b"-N" | b"-w" | b"-Nw" => args = tail,
                         _ => break,
                     }
                 }
-                self.invoke(&String::from_utf8_lossy(name), args, fds)
+                let name = String::from_utf8_lossy(name).into_owned();
+                let result = self.invoke(&name, args, fds);
+                // A called widget becomes $LASTWIDGET unless -f nolast
+                // (execzlefunc's lbindk).
+                if !nolast && let Some(editor) = self.editor.as_mut() {
+                    editor.last = name;
+                }
+                result
             }
         }
     }
@@ -1420,6 +1447,11 @@ impl Interactive {
                 }
                 let mut display = Display::default();
                 display.mark_right = integration.prompt;
+                if integration.prompt {
+                    // The prompt markers already reset attributes where zsh
+                    // does, between the prompt start and its first text.
+                    display.attributes_reset();
+                }
                 let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
                     if let Some(name) = &frame.context {
                         return cursor.lock().unwrap().custom(name, term);
@@ -1446,7 +1478,7 @@ impl Interactive {
                             .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
                     }
                     let last_prompt = self.shell.options.contains("alwayslastprompt");
-                    let nearcolor = self.shell.nearcolor_mode();
+                    let palette = self.shell.region_palette();
                     let hlgroups = self
                         .shell
                         .modules
@@ -1454,7 +1486,7 @@ impl Interactive {
                         .then(|| self.shell.hlgroups.0.clone());
                     let e = self.shell.editor.as_mut().unwrap();
                     if !e.deferred_paint {
-                        let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
+                        let frame = Redisplay::take(e, last_prompt, hlgroups, palette);
                         self.shell
                             .paint_frame(&self.fds, term, &frame, &mut paint)?;
                     }
@@ -1929,14 +1961,14 @@ impl Shell<'_> {
                     self.editor_hook("zle-line-pre-redraw", fds, term, &mut paint);
                 }
                 let last_prompt = self.options.contains("alwayslastprompt");
-                let nearcolor = self.nearcolor_mode();
+                let palette = self.region_palette();
                 let hlgroups = self
                     .modules
                     .available('p', ".zle.hlgroups")
                     .then(|| self.hlgroups.0.clone());
                 let e = self.editor.as_mut().unwrap();
                 if !e.deferred_paint {
-                    let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
+                    let frame = Redisplay::take(e, last_prompt, hlgroups, palette);
                     self.paint_frame(fds, term, &frame, &mut paint)?;
                 }
                 let e = self.editor.as_mut().unwrap();

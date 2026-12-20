@@ -655,10 +655,15 @@ fn styled_spans(mut row: &str) -> Option<Vec<(&str, usize)>> {
 // A stationary suffix keeps its old cells if the changed spans leave the
 // same attributes in force. Replay just its final styling for the next row.
 fn styled_suffix(prefix: &str, old: &str, new: &str) -> Option<(usize, usize, String)> {
+    // A reset or an attribute token fixes the attributes on its own.
+    fn absolute(s: &str) -> bool {
+        matches!(s, "\x1b[m" | "\x1b[0m") || token_value(s).is_some()
+    }
     fn apply(state: &mut String, spans: &[(&str, usize)]) {
         for &(s, width) in spans {
-            if matches!(s, "\x1b[m" | "\x1b[0m") {
+            if absolute(s) {
                 state.clear();
+                state.push_str(s);
             } else if width == 0 {
                 state.push_str(s);
             }
@@ -878,25 +883,634 @@ pub(crate) fn parse_highlight_sgr(
         .then(|| codes.join(";"))
 }
 
+// Text attributes as zsh keeps them (zattr in Src/zsh.h): flag bits, then a
+// palette index or 24-bit colour for each of foreground and background. In a
+// mask the colour fields hold 100 - opacity instead.
+const BOLD: u64 = 0x01;
+const FAINT: u64 = 0x02;
+const STANDOUT: u64 = 0x04;
+const UNDERLINE: u64 = 0x08;
+const ITALIC: u64 = 0x10;
+const FG: u64 = 0x20;
+const BG: u64 = 0x40;
+const ALL: u64 = 0x7f;
+const WEIGHT: u64 = BOLD | FAINT;
+const FG_24: u64 = 0x4000;
+const BG_24: u64 = 0x8000;
+const FG_SHIFT: u32 = 16;
+const BG_SHIFT: u32 = 40;
+const FG_COL: u64 = 0xff_ffff << FG_SHIFT;
+const BG_COL: u64 = 0xff_ffff << BG_SHIFT;
+const FG_MASK: u64 = FG | FG_COL | FG_24;
+const BG_MASK: u64 = BG | BG_COL | BG_24;
+
+/// The start, default and end parts of a colour sequence (zle_highlight
+/// fg_start_code, fg_default_code, fg_end_code and the bg_ ones).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ColourCodes {
+    start: String,
+    default: String,
+    end: String,
+}
+impl ColourCodes {
+    fn standard(fg: bool) -> Self {
+        Self {
+            start: if fg { "\x1b[3" } else { "\x1b[4" }.into(),
+            default: "9".into(),
+            end: "m".into(),
+        }
+    }
+}
+
+/// How region colours reach this terminal: zsh/nearcolor, the truecolor
+/// extension, the terminfo colour count and the zle_highlight colour codes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Palette {
+    near: Option<NearColor>,
+    truecolor: bool,
+    colours: Option<u32>,
+    codes: [ColourCodes; 2],
+}
+impl Default for Palette {
+    fn default() -> Self {
+        Self::new(None, true, None)
+    }
+}
+impl Palette {
+    pub(crate) fn new(near: Option<NearColor>, truecolor: bool, colours: Option<u32>) -> Self {
+        Self {
+            near,
+            truecolor,
+            colours,
+            codes: [ColourCodes::standard(true), ColourCodes::standard(false)],
+        }
+    }
+    /// Read the colour codes from zle_highlight entries, each value decoded
+    /// as bindkey decodes a key sequence (allocate_colour_buffer).
+    pub(crate) fn set_codes(&mut self, entries: &[Vec<u8>]) {
+        for entry in entries {
+            for (slot, prefix, part) in [
+                (0, &b"fg_start_code:"[..], 0),
+                (0, b"fg_default_code:", 1),
+                (0, b"fg_end_code:", 2),
+                (1, b"bg_start_code:", 0),
+                (1, b"bg_default_code:", 1),
+                (1, b"bg_end_code:", 2),
+            ] {
+                if let Some(value) = entry.strip_prefix(prefix) {
+                    let value =
+                        String::from_utf8_lossy(&super::keymap::parse_key(value)).into_owned();
+                    let codes = &mut self.codes[slot];
+                    *[&mut codes.start, &mut codes.default, &mut codes.end][part] = value;
+                }
+            }
+        }
+    }
+    /// The palette entry zsh/nearcolor picks, loaded or autoloaded because
+    /// the terminal lacks truecolor (match_colour, mixattrs).
+    fn nearest(&self, (r, g, b): (u8, u8, u8), loaded_only: bool) -> Option<u8> {
+        let auto = || match self.colours {
+            Some(256) => Some(NearColor::Colors256),
+            Some(88) => Some(NearColor::Colors88),
+            _ => None,
+        };
+        let mode = if loaded_only {
+            self.near.or_else(|| (!self.truecolor).then(auto).flatten())
+        } else if self.truecolor {
+            None
+        } else {
+            self.near.or_else(auto)
+        };
+        mode.map(|m| m.nearest(r, g, b))
+    }
+    /// Colours the terminal has: terminfo's count, else the 256 of the
+    /// terminals zeta writes for without a terminfo database.
+    fn count(&self) -> u32 {
+        self.colours.unwrap_or(256)
+    }
+    /// One colour, as set_colour_attribute writes it.
+    fn colour(&self, attr: u64, fg: bool) -> String {
+        let (shift, set, true24) = if fg {
+            (FG_SHIFT, FG, FG_24)
+        } else {
+            (BG_SHIFT, BG, BG_24)
+        };
+        let colour = (attr >> shift) & 0xff_ffff;
+        let default = attr & set == 0;
+        let truecolor = attr & true24 != 0;
+        let codes = &self.codes[usize::from(!fg)];
+        if !default && !truecolor && *codes == ColourCodes::standard(fg) {
+            // The terminfo setaf/setab of the xterm family.
+            if colour < u64::from(self.count()) {
+                let (low, high) = if fg { (3, 9) } else { (4, 10) };
+                return match colour {
+                    0..8 => format!("\x1b[{low}{colour}m"),
+                    8..16 => format!("\x1b[{high}{}m", colour - 8),
+                    _ => format!("\x1b[{low}8;5;{colour}m"),
+                };
+            }
+            if colour > 255 {
+                return String::new();
+            }
+        }
+        let standard = ColourCodes::standard(fg);
+        let codes = if truecolor { &standard } else { codes };
+        let middle = if default {
+            codes.default.clone()
+        } else if truecolor {
+            format!(
+                "8;2;{};{};{}",
+                colour >> 16,
+                (colour >> 8) & 0xff,
+                colour & 0xff
+            )
+        } else {
+            colour.to_string()
+        };
+        format!("{}{middle}{}", codes.start, codes.end)
+    }
+    /// The sequences that take the terminal from one set of attributes to
+    /// another, as applytextattributes chooses them.
+    fn transition(&self, current: u64, pending: u64) -> String {
+        let mut out = String::new();
+        let mut change = current ^ pending;
+        if change == 0 {
+            return out;
+        }
+        let keep = (!change & pending & ALL).count_ones() as i32;
+        let mut turn = (change & !pending & ALL).count_ones() as i32;
+        // Enabling bold can be relied upon to disable faint.
+        if current & FAINT != 0 && pending & BOLD != 0 {
+            turn -= 1;
+            change &= !FAINT;
+        }
+        if keep < turn || change & !pending & WEIGHT != 0 {
+            out.push_str("\x1b[0m");
+            change = pending & ALL;
+        } else {
+            if change & !pending & STANDOUT != 0 {
+                out.push_str("\x1b[27m");
+                change = (pending & ALL) | (UNDERLINE & change);
+            }
+            if change & !pending & UNDERLINE != 0 {
+                out.push_str("\x1b[24m");
+                change = pending & ALL;
+            }
+            if change & !pending & ITALIC != 0 {
+                out.push_str("\x1b[23m");
+            }
+        }
+        for (bit, on) in [
+            (BOLD, "\x1b[1m"),
+            (FAINT, "\x1b[2m"),
+            (STANDOUT, "\x1b[7m"),
+            (UNDERLINE, "\x1b[4m"),
+            (ITALIC, "\x1b[3m"),
+        ] {
+            if change & pending & bit != 0 {
+                out.push_str(on);
+            }
+        }
+        if change & FG_MASK != 0 {
+            out.push_str(&self.colour(pending, true));
+        }
+        if change & BG_MASK != 0 {
+            out.push_str(&self.colour(pending, false));
+        }
+        out
+    }
+    /// One colour of a highlight (match_colour): the attributes to set, or
+    /// None for a colour out of range.
+    fn match_colour(&self, spec: &mut &str, fg: bool) -> Option<u64> {
+        let (shift, set, true24) = if fg {
+            (FG_SHIFT, FG, FG_24)
+        } else {
+            (BG_SHIFT, BG, BG_24)
+        };
+        let s = *spec;
+        let colour = if let Some(hex) = s.strip_prefix('#')
+            && hex.starts_with(|c: char| c.is_ascii_hexdigit())
+        {
+            let digits = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
+            let value = u32::from_str_radix(&hex[..digits.min(8)], 16).ok()?;
+            let rgb = match digits {
+                3 => {
+                    let n = |v: u32| ((v & 15) * 17) as u8;
+                    (n(value >> 8), n(value >> 4), n(value))
+                }
+                6 => ((value >> 16) as u8, (value >> 8) as u8, value as u8),
+                _ => return None,
+            };
+            *spec = &hex[digits..];
+            match self.nearest(rgb, true) {
+                Some(index) => u64::from(index),
+                None => {
+                    let packed =
+                        (u64::from(rgb.0) << 16) | (u64::from(rgb.1) << 8) | u64::from(rgb.2);
+                    return Some(set | true24 | (packed << shift));
+                }
+            }
+        } else if s.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let len = s.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let word = &s[..len];
+            *spec = &s[len..];
+            let names = [
+                "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "default",
+            ];
+            match names.iter().position(|name| name.starts_with(word))? {
+                8 => return Some(0),
+                n => n as u64,
+            }
+        } else {
+            let len = s.bytes().take_while(u8::is_ascii_digit).count();
+            *spec = &s[len..];
+            let n: u64 = if len == 0 { 0 } else { s[..len].parse().ok()? };
+            if n >= 256 {
+                return None;
+            }
+            n
+        };
+        if let Some(count) = self.colours
+            && colour > 7
+            && colour >= u64::from(count)
+        {
+            return None;
+        }
+        Some(set | (colour << shift))
+    }
+    /// The attributes, explicitly set mask and layer of a highlight
+    /// specification (match_highlight). Parsing stops at a blank or at the
+    /// first attribute it does not know; what came before still applies.
+    fn match_highlight<'a>(
+        &self,
+        mut spec: &'a str,
+        hlgroups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+        mut layer: Option<&mut i64>,
+        nested: bool,
+    ) -> (u64, u64, &'a str) {
+        // Consume the separator after an attribute; false if none follows.
+        fn separator(spec: &mut &str) -> bool {
+            if let Some(rest) = spec.strip_prefix(',') {
+                *spec = rest;
+                true
+            } else {
+                spec.is_empty() || spec.starts_with(' ')
+            }
+        }
+        fn number(spec: &mut &str) -> i64 {
+            let digits = spec
+                .bytes()
+                .enumerate()
+                .take_while(|&(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-'))
+                .count();
+            let n = spec[..digits].parse().unwrap_or(0);
+            *spec = &spec[digits..];
+            n
+        }
+        let (mut on, mut mask) = (0u64, 0u64);
+        while !spec.is_empty() {
+            if let Some(rest) = spec.strip_prefix("hl=") {
+                let end = rest.find([',', ' ']).unwrap_or(rest.len());
+                let group = hlgroups
+                    .filter(|_| !nested)
+                    .and_then(|map| map.get(&rest.as_bytes()[..end]))
+                    .and_then(|value| std::str::from_utf8(value).ok());
+                if let Some(value) = group {
+                    // As parsehighlight: the group's attributes and mask
+                    // replace those gathered so far.
+                    let (atr, set, tail) = self.match_highlight(value, hlgroups, None, true);
+                    mask = set;
+                    if tail.len() != value.len() {
+                        on = atr;
+                    }
+                }
+                spec = &rest[end..];
+                spec = spec.strip_prefix(',').unwrap_or(spec);
+            } else if let Some(rest) = spec
+                .strip_prefix("fg=")
+                .or_else(|| spec.strip_prefix("bg="))
+            {
+                let fg = spec.starts_with('f');
+                spec = rest;
+                let colour = self.match_colour(&mut spec, fg);
+                if !separator(&mut spec) {
+                    break;
+                }
+                if let Some(colour) = colour {
+                    on &= !if fg { FG_MASK } else { BG_MASK };
+                    on |= colour;
+                    mask |= if fg { FG } else { BG };
+                }
+            } else if let Some(rest) = spec.strip_prefix("layer=")
+                && let Some(layer) = layer.as_deref_mut()
+            {
+                spec = rest;
+                *layer = number(&mut spec);
+                if !separator(&mut spec) {
+                    break;
+                }
+            } else if let Some(rest) = spec.strip_prefix("opacity=") {
+                spec = rest;
+                let fg = number(&mut spec);
+                if !(0..=100).contains(&fg) {
+                    break;
+                }
+                spec = spec.strip_prefix('%').unwrap_or(spec);
+                mask |= ((100 - fg) as u64) << FG_SHIFT;
+                let mut bg = fg;
+                if let Some(rest) = spec.strip_prefix('/') {
+                    spec = rest;
+                    bg = number(&mut spec);
+                    if !(0..=100).contains(&bg) {
+                        break;
+                    }
+                    spec = spec.strip_prefix('%').unwrap_or(spec);
+                }
+                mask |= ((100 - bg) as u64) << BG_SHIFT;
+                if !separator(&mut spec) {
+                    break;
+                }
+            } else {
+                // zsh 5.9 spells reset "none"; "no" otherwise negates.
+                const HIGHLIGHTS: [(&str, u64, u64); 7] = [
+                    ("reset", 0, ALL),
+                    ("none", 0, ALL),
+                    ("bold", BOLD, FAINT),
+                    ("faint", FAINT, BOLD),
+                    ("standout", STANDOUT, 0),
+                    ("underline", UNDERLINE, 0),
+                    ("italic", ITALIC, 0),
+                ];
+                let (negate, word) = match HIGHLIGHTS[..2]
+                    .iter()
+                    .any(|(name, ..)| spec.starts_with(name))
+                {
+                    true => (false, spec),
+                    false => match spec.strip_prefix("no") {
+                        Some(rest) => (true, rest),
+                        None => (false, spec),
+                    },
+                };
+                let found = HIGHLIGHTS
+                    .iter()
+                    .skip(if negate { 2 } else { 0 })
+                    .find(|(name, ..)| word.starts_with(name));
+                let Some(&(name, set, clear)) = found else {
+                    break;
+                };
+                let mut rest = &word[name.len()..];
+                if !separator(&mut rest) {
+                    break;
+                }
+                if negate {
+                    on &= !set & !clear;
+                } else {
+                    on |= set;
+                    on &= !clear;
+                }
+                mask |= set | clear;
+                spec = rest;
+            }
+        }
+        (on, mask, spec)
+    }
+    /// Lay `primary` over `secondary`: attributes set in `mask` come from
+    /// the primary, colours with an opacity are blended (mixattrs).
+    fn mix(&self, primary: u64, mask: u64, secondary: u64) -> u64 {
+        // A palette index above 15 as the RGB of the xterm cube or ramp.
+        fn to_rgb(attr: &mut u64, shift: u32, true24: u64) {
+            if *attr & true24 != 0 {
+                return;
+            }
+            let mut colour = (*attr >> shift) & 0xff;
+            if colour < 16 {
+                return;
+            }
+            let (red, green, blue);
+            if colour < 232 {
+                colour -= 16;
+                let step = |c: u64| u64::from(c != 0) * 0x37 + 40 * (c % 6);
+                blue = step(colour);
+                colour /= 6;
+                green = step(colour);
+                colour /= 6;
+                red = u64::from(colour != 0) * 0x37 + 40 * colour;
+            } else {
+                red = 8 + 10 * (colour - 232);
+                green = red;
+                blue = red;
+            }
+            *attr &= !(0xff_ffff << shift);
+            *attr |= true24 | ((((red << 8) + green) << 8) + blue) << shift;
+        }
+        let mut mixed = 0;
+        let mut replace = mask & ALL;
+        if mask & WEIGHT != 0 {
+            replace |= WEIGHT;
+        }
+        if mask & FG != 0 {
+            replace |= FG_MASK;
+        }
+        if mask & BG != 0 {
+            replace |= BG_MASK;
+        }
+        let mut keep = !replace;
+        // zsh clears the whole foreground but only the background colour.
+        for (toset, set, true24, shift) in [
+            (FG_MASK, FG, FG_24, FG_SHIFT),
+            (BG_COL, BG, BG_24, BG_SHIFT),
+        ] {
+            let opacity = (mask >> shift) & 127;
+            if mask & set == 0 || opacity == 0 {
+                continue;
+            }
+            // The terminal's own colours are not known here.
+            let mut a = if primary & set != 0 { primary } else { 0 };
+            let mut b = if secondary & set != 0 { secondary } else { 0 };
+            keep &= !toset;
+            replace &= !toset;
+            if self.count() == 256 {
+                to_rgb(&mut a, shift, true24);
+                to_rgb(&mut b, shift, true24);
+            }
+            if a & b & true24 != 0 {
+                let mut blend = true24 | set;
+                for i in [0, 8, 16] {
+                    let x = (a >> (shift + i)) & 0xff;
+                    let y = (b >> (shift + i)) & 0xff;
+                    blend |= ((x * (100 - opacity) + y * opacity) / 100) << (shift + i);
+                }
+                let rgb = (
+                    ((blend >> (shift + 16)) & 0xff) as u8,
+                    ((blend >> (shift + 8)) & 0xff) as u8,
+                    ((blend >> shift) & 0xff) as u8,
+                );
+                if let Some(index) = self.nearest(rgb, false) {
+                    blend &= !toset;
+                    blend |= set | (u64::from(index) << shift);
+                }
+                mixed |= blend;
+            } else if opacity <= 50 {
+                replace |= toset;
+            } else {
+                keep |= toset;
+            }
+        }
+        (primary & replace) | (secondary & keep) | mixed
+    }
+}
+
+/// Fold an SGR parameter list into a set of attributes, so that a prompt's
+/// own styling is known to the attribute model.
+fn apply_sgr(mut attr: u64, params: &str) -> u64 {
+    let mut codes = params.split(';').map(|p| p.parse::<u64>().unwrap_or(0));
+    while let Some(code) = codes.next() {
+        let mut colour = |fg: bool, value: u64| {
+            let (mask, set, shift) = if fg {
+                (FG_MASK, FG, FG_SHIFT)
+            } else {
+                (BG_MASK, BG, BG_SHIFT)
+            };
+            attr = (attr & !mask) | set | (value << shift);
+        };
+        match code {
+            0 => attr = 0,
+            1 => attr |= BOLD,
+            2 => attr |= FAINT,
+            3 => attr |= ITALIC,
+            4 => attr |= UNDERLINE,
+            7 => attr |= STANDOUT,
+            22 => attr &= !WEIGHT,
+            23 => attr &= !ITALIC,
+            24 => attr &= !UNDERLINE,
+            27 => attr &= !STANDOUT,
+            30..=37 => colour(true, code - 30),
+            40..=47 => colour(false, code - 40),
+            90..=97 => colour(true, code - 82),
+            100..=107 => colour(false, code - 92),
+            39 => attr &= !FG_MASK,
+            49 => attr &= !BG_MASK,
+            38 | 48 => {
+                let fg = code == 38;
+                match codes.next() {
+                    Some(5) => colour(fg, codes.next().unwrap_or(0) & 0xff),
+                    Some(2) => {
+                        let mut part = || codes.next().unwrap_or(0) & 0xff;
+                        let rgb = (part() << 16) | (part() << 8) | part();
+                        colour(fg, rgb);
+                        attr |= if fg { FG_24 } else { BG_24 };
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    attr
+}
+
+// In a rendered row, a region's attributes are held as a zero-width token in
+// the form of an SGR sequence that no terminal is sent. Display::emit turns
+// it into the change from whatever the terminal has.
+fn token(attr: u64) -> String {
+    format!("\x1b[<{attr}m")
+}
+fn token_value(seq: &str) -> Option<u64> {
+    seq.strip_prefix("\x1b[<")?.strip_suffix('m')?.parse().ok()
+}
+
+/// The attributes in force after `text`, starting from `attr`.
+fn attributes_after(mut attr: u64, text: &str) -> u64 {
+    let mut rest = text;
+    while let Some(at) = rest.find("\x1b[") {
+        rest = &rest[at..];
+        let Some(n) = rest[2..].find(|c: char| ('@'..='~').contains(&c)) else {
+            break;
+        };
+        let seq = &rest[..n + 3];
+        if let Some(value) = token_value(seq) {
+            attr = value;
+        } else if seq.ends_with('m') {
+            attr = apply_sgr(attr, &seq[2..seq.len() - 1]);
+        }
+        rest = &rest[n + 3..];
+    }
+    attr
+}
+
+/// Whether a row has anything but escape sequences in it.
+fn has_text(mut row: &str) -> bool {
+    while !row.is_empty() {
+        let Some(csi) = row.strip_prefix("\x1b[") else {
+            return true;
+        };
+        let Some(n) = csi.find(|c: char| ('@'..='~').contains(&c)) else {
+            return true;
+        };
+        row = &csi[n + 1..];
+    }
+    false
+}
+
 struct Region {
     range: std::ops::Range<usize>,
-    sgr: String,
+    attr: u64,
+    mask: u64,
+    layer: i64,
 }
 impl Region {
     fn parse(
         raw: &[u8],
         hlgroups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
-        nearcolor: Option<NearColor>,
+        palette: &Palette,
     ) -> Option<Self> {
-        let mut words = std::str::from_utf8(raw).ok()?.split_ascii_whitespace();
+        let text = std::str::from_utf8(raw).ok()?;
+        let text = text.strip_prefix('P').unwrap_or(text);
+        let mut words = text.trim_start_matches([' ', '\t']).splitn(3, [' ', '\t']);
         let start = words.next()?.parse().ok()?;
         let end = words.next()?.parse().ok()?;
-        let sgr = parse_highlight_sgr(words.next()?, hlgroups, nearcolor)?;
+        let spec = words.next().unwrap_or("").trim_start_matches([' ', '\t']);
+        let mut layer = 10;
+        let (attr, mask, _) = palette.match_highlight(spec, hlgroups, Some(&mut layer), false);
         Some(Self {
             range: start..end,
-            sgr: format!("\x1b[{sgr}m"),
+            attr,
+            mask,
+            layer,
         })
     }
+}
+
+/// The layers zrefresh visits: from 0 upwards; a negative layer is not drawn.
+fn region_layers(regions: &[Region]) -> Vec<i64> {
+    let mut layers: Vec<i64> = regions
+        .iter()
+        .map(|r| r.layer)
+        .filter(|&l| l >= 0)
+        .collect();
+    layers.sort_unstable();
+    layers.dedup();
+    layers
+}
+/// The attributes of buffer position `index`: every region covering it laid
+/// over the prompt's, layer by layer from the lowest, in array order within
+/// a layer (zrefresh).
+fn glyph_attributes(
+    regions: &[Region],
+    layers: &[i64],
+    palette: &Palette,
+    index: usize,
+    base: u64,
+) -> u64 {
+    let mut attr = base;
+    for &layer in layers {
+        for region in regions.iter().filter(|r| r.layer == layer) {
+            if region.range.contains(&index) {
+                attr = palette.mix(region.attr, region.mask, attr);
+            }
+        }
+    }
+    attr
 }
 impl Frame {
     fn build(
@@ -906,35 +1520,32 @@ impl Frame {
         cursor: usize,
         status: &str,
         (width, height): (usize, usize),
-        regions: &[Region],
+        (regions, palette): (&[Region], &Palette),
     ) -> Self {
         let width = width.max(1);
         let mut grid = Layout::new(width);
         grid.prompt(left);
         let mut pos = grid.pos();
-        // A colored prompt may leave attributes active. After a highlighted
-        // glyph the explicit reset makes a following "none" region redundant.
-        let mut default_attributes = !left.contains('\x1b');
+        // Unhighlighted text keeps what the prompt left in force; a token
+        // marks each change of attributes along the buffer (zrefresh's
+        // base_attr and region layers).
+        let base = attributes_after(0, left);
+        let layers = region_layers(regions);
+        let mut pen = base;
         for (i, c) in buf.iter().enumerate() {
             if i == cursor {
                 pos = grid.pos();
             }
-            let highlighted = regions.iter().rev().find(|r| r.range.contains(&i));
-            let row = grid.rows.len() - 1;
-            let offset = grid.rows[row].len();
-            grid.glyph(*c);
-            if let Some(region) = highlighted
-                && !(default_attributes && matches!(region.sgr.as_str(), "\x1b[0m" | "\x1b[m"))
-            {
-                for (j, line) in grid.rows[row..].iter_mut().enumerate() {
-                    let begin = if j == 0 { offset } else { 0 };
-                    if line.len() > begin {
-                        line.insert_str(begin, &region.sgr);
-                        line.push_str("\x1b[0m");
-                        default_attributes = true;
-                    }
-                }
+            let attr = if regions.is_empty() {
+                base
+            } else {
+                glyph_attributes(regions, &layers, palette, i, base)
+            };
+            if attr != pen {
+                grid.rows.last_mut().unwrap().push_str(&token(attr));
+                pen = attr;
             }
+            grid.glyph(*c);
         }
         if cursor >= buf.len() {
             pos = grid.pos();
@@ -950,6 +1561,9 @@ impl Frame {
                 grid.rows[0].extend(std::iter::repeat_n(' ', width - 1 - first.col - r.col));
                 right_span = Some((body, grid.rows[0].len()));
                 grid.rows[0].push_str(&r.rows[0]);
+                if attributes_after(pen, &r.rows[0]) != pen {
+                    grid.rows[0].push_str(&token(pen));
+                }
             }
         }
         while grid.rows.len() <= pos.0 {
@@ -957,7 +1571,20 @@ impl Frame {
         }
         if !status.is_empty() {
             grid.newline();
+            if attributes_after(0, &grid.rows.concat()) != 0 {
+                grid.rows.last_mut().unwrap().push_str(&token(0));
+            }
             grid.prompt(status);
+        }
+        // Each row states the attributes it starts with, so that a row can be
+        // repainted, or kept, on its own.
+        let mut state = 0;
+        for row in &mut grid.rows {
+            let start = state;
+            state = attributes_after(state, row);
+            if start != 0 && !row.starts_with("\x1b[<") && has_text(row) {
+                row.insert_str(0, &token(start));
+            }
         }
         let top = pos.0.saturating_add(1).saturating_sub(height.max(1));
         Self {
@@ -985,22 +1612,71 @@ pub(super) struct Display {
     /// Automargin pending wrap (xterm am+xn). The next graphic lands at `at`;
     /// a carriage return would remain on the previous row.
     wrap_pending: bool,
+    palette: Palette,
+    /// The attributes the terminal has, as zsh's txtcurrentattrs.
+    pen: u64,
+    /// The line's first paint has reset the attributes (zsh's resetneeded).
+    reset: bool,
 }
 impl Display {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_regions(&mut self, regions: &[Vec<u8>]) {
-        self.set_regions_with(regions, None, None);
+        self.set_regions_with(regions, None, &Palette::default());
     }
     pub fn set_regions_with(
         &mut self,
         regions: &[Vec<u8>],
         hlgroups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
-        nearcolor: Option<NearColor>,
+        palette: &Palette,
     ) {
+        if self.palette != *palette {
+            self.palette = palette.clone();
+        }
         self.regions = regions
             .iter()
-            .filter_map(|raw| Region::parse(raw, hlgroups, nearcolor))
+            .filter_map(|raw| Region::parse(raw, hlgroups, palette))
             .collect();
+    }
+    /// Change the terminal's attributes to `attr`, writing only what differs.
+    fn apply(&mut self, out: &mut String, attr: u64) {
+        out.push_str(&self.palette.transition(self.pen, attr));
+        self.pen = attr;
+    }
+    /// Write rendered row text: tokens become attribute changes, and a
+    /// prompt's own sequences are sent as they are and followed.
+    fn emit(&mut self, out: &mut String, mut text: &str) {
+        while let Some(at) = text.find("\x1b[") {
+            out.push_str(&text[..at]);
+            text = &text[at..];
+            let Some(n) = text[2..].find(|c: char| ('@'..='~').contains(&c)) else {
+                break;
+            };
+            let seq = &text[..n + 3];
+            if let Some(attr) = token_value(seq) {
+                self.apply(out, attr);
+            } else {
+                out.push_str(seq);
+                if seq.ends_with('m') {
+                    self.pen = apply_sgr(self.pen, &seq[2..seq.len() - 1]);
+                }
+            }
+            text = &text[n + 3..];
+        }
+        out.push_str(text);
+    }
+    /// Note that the terminal's attributes were just reset by other output.
+    pub fn attributes_reset(&mut self) {
+        self.pen = 0;
+        self.reset = true;
+    }
+    /// Turn the attributes off before other output (trashzle, tcoutclear).
+    pub fn reset_attributes(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
+        let mut out = String::new();
+        self.apply(&mut out, 0);
+        if out.is_empty() {
+            return Ok(());
+        }
+        term.write(out.as_bytes())
     }
     fn go(&mut self, out: &mut String, (row, col): (usize, usize)) {
         if self.wrap_pending && (row, col) != self.at {
@@ -1077,13 +1753,19 @@ impl Display {
             cursor,
             status,
             term.size()?,
-            &self.regions,
+            (&self.regions, &self.palette),
         );
         if self.margin != next.width {
             self.wrap_pending = false;
         }
         self.margin = next.width;
         let mut out = String::new();
+        if !self.reset {
+            // A line's first paint starts from no attributes at all.
+            out.push_str("\x1b[0m");
+            self.pen = 0;
+            self.reset = true;
+        }
         for i in 0..self.last.rows.len().max(next.rows.len()) {
             let new = next.rows.get(i);
             if self.last.rows.get(i) == new && self.last.width == next.width {
@@ -1114,14 +1796,12 @@ impl Display {
             metrics.prompt(line);
             let mut end = line.len();
             let mut end_col = metrics.col;
-            let mut attributes = String::new();
-            let mut final_attributes = String::new();
             if self.last.width == next.width
                 && let Some(old) = self.last.rows.get(i)
                 && (line.contains('\x1b') || old.contains('\x1b'))
             {
-                // Advance only over whole, identical SGR sequences. Restart the
-                // current attributes at the edit point before writing new text.
+                // Advance only over whole, identical SGR sequences; the edit
+                // point's attributes are set from the row before writing.
                 while prefix < line.len() && prefix < old.len() {
                     let text = &line[prefix..];
                     if let Some(csi) = text.strip_prefix("\x1b[") {
@@ -1133,11 +1813,6 @@ impl Display {
                         if !seq.ends_with('m') || !old[prefix..].starts_with(seq) {
                             break;
                         }
-                        if matches!(seq, "\x1b[m" | "\x1b[0m") {
-                            attributes.clear();
-                        } else {
-                            attributes.push_str(seq);
-                        }
                         prefix += n;
                     } else {
                         let c = text.chars().next().unwrap();
@@ -1148,14 +1823,12 @@ impl Display {
                         prefix += c.len_utf8();
                     }
                 }
-                attributes.insert_str(0, "\x1b[0m");
                 if old_width == end_col
-                    && let Some((bytes, cols, trailing)) =
+                    && let Some((bytes, cols, _)) =
                         styled_suffix(&line[..prefix], &old[prefix..], &line[prefix..])
                 {
                     end -= bytes;
                     end_col -= cols;
-                    final_attributes = trailing;
                 }
             }
             if self.last.width == next.width
@@ -1190,14 +1863,16 @@ impl Display {
                 // The first graphic of this row completes the pending wrap.
                 prefix = 0;
                 col = 0;
-                attributes.clear();
-                final_attributes.clear();
                 end = line.len();
                 end_col = metrics.col;
             } else {
                 self.go(&mut out, (i, col));
             }
-            out.push_str(&attributes);
+            // Rows state their own starting attributes, so the edit point's
+            // follow from the row alone.
+            if prefix < end {
+                self.apply(&mut out, attributes_after(0, &line[..prefix]));
+            }
             if self.mark_right
                 && i == 0
                 && self.last.rows.is_empty()
@@ -1207,25 +1882,26 @@ impl Display {
             {
                 // Keep the marker out of the cached cells. Save the input
                 // position while drawing a right prompt beside an empty line.
-                out.push_str(&line[prefix..body]);
+                self.emit(&mut out, &line[prefix..body]);
                 let save = buf.is_empty() && next.cursor.0 == 0 && status.is_empty();
                 if save {
                     out.push_str("\x1b7");
                 }
-                out.push_str(&line[body..start]);
+                self.emit(&mut out, &line[body..start]);
                 out.push_str("\x1b]133;P;k=r\x1b\\");
-                out.push_str(&line[start..end]);
+                self.emit(&mut out, &line[start..end]);
                 if save {
                     out.push_str("\x1b8");
                     self.at = next.cursor;
                     continue;
                 }
             } else {
-                out.push_str(&line[prefix..end]);
+                self.emit(&mut out, &line[prefix..end]);
             }
-            out.push_str(&final_attributes);
             self.note_end(i, end_col, end_col > col);
             if old_width > metrics.col && metrics.col < next.width {
+                // Clear with no attributes in force (tcoutclear).
+                self.apply(&mut out, 0);
                 out.push_str("\x1b[K");
             }
         }
@@ -1243,6 +1919,8 @@ impl Display {
     /// following line, which the incarg tests record as part of the buffer.
     pub fn suspend(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
         let mut out = String::new();
+        self.apply(&mut out, 0);
+        self.reset = false;
         if self.wrap_pending {
             out.push_str("\r\n");
             self.wrap_pending = false;
@@ -1261,14 +1939,28 @@ impl Display {
         }
         term.write(out.as_bytes())
     }
+    /// Leave the line as trashzle does: attributes off where the cursor is,
+    /// then down past the last row with a carriage return before the newline.
     pub fn finish(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
         let mut out = String::new();
+        self.apply(&mut out, 0);
+        self.reset = false;
         if self.wrap_pending {
             out.push_str("\r\n");
             self.wrap_pending = false;
         }
-        self.go(&mut out, (self.last.rows.len().saturating_sub(1), 0));
-        out.push_str("\r\n");
+        let last = self.last.rows.len().saturating_sub(1);
+        let row = self.at.0;
+        if row != last {
+            let _ = write!(
+                out,
+                "\x1b[{}{}",
+                row.abs_diff(last),
+                if row > last { 'A' } else { 'B' }
+            );
+        }
+        out.push_str("\r\r\n");
+        self.at = (last + 1, 0);
         term.write(out.as_bytes())
     }
 }
@@ -1276,11 +1968,12 @@ impl Display {
 #[cfg(test)]
 #[test]
 fn default_highlight_preserves_cells_and_resets_an_active_prompt() {
+    let palette = Palette::default();
     let plain = |left, regions: &[Region]| {
-        Frame::build(left, "", &['a', 'b'], 2, "", (20, 2), regions).rows
+        Frame::build(left, "", &['a', 'b'], 2, "", (20, 2), (regions, &palette)).rows
     };
-    let red = || Region::parse(b"0 1 fg=red", None, None).unwrap();
-    let none = || Region::parse(b"1 2 none", None, None).unwrap();
+    let red = || Region::parse(b"0 1 fg=red", None, &palette).unwrap();
+    let none = || Region::parse(b"1 2 none", None, &palette).unwrap();
     assert_eq!(plain("", &[red(), none()]), plain("", &[red()]));
     assert_ne!(plain("\x1b[31m", &[none()]), plain("\x1b[31m", &[]));
 }
@@ -1362,6 +2055,7 @@ struct Screen {
     col: usize,
     pending: bool,
     style: String,
+    pen: Pen,
 }
 
 #[cfg(test)]
@@ -1374,6 +2068,7 @@ impl Screen {
             col: 0,
             pending: false,
             style: String::new(),
+            pen: Pen::default(),
         }
     }
     fn ensure(&mut self, row: usize) {
@@ -1443,11 +2138,8 @@ impl Screen {
     fn csi(&mut self, params: &str, cmd: char) {
         match cmd {
             'm' => {
-                if params.is_empty() || params == "0" {
-                    self.style.clear();
-                } else {
-                    self.style = params.to_owned();
-                }
+                self.pen.sgr(params);
+                self.style = self.pen.canonical();
             }
             'K' => {
                 if self.pending {
@@ -1492,24 +2184,125 @@ struct Grid {
     cursor: (usize, usize),
 }
 
+/// What a cell shows, however the sequences that set it were split: written
+/// in a fixed order, with a palette colour below 8 as 3N/4N.
 #[cfg(test)]
-fn region_style(spec: &str) -> String {
-    parse_highlight_sgr(spec, None, None).unwrap_or_default()
+#[derive(Clone, Default)]
+struct Pen {
+    flags: [bool; 5],
+    fg: Option<String>,
+    bg: Option<String>,
 }
 
 #[cfg(test)]
+impl Pen {
+    const CODES: [&str; 5] = ["1", "2", "3", "4", "7"];
+    fn colour(fg: bool, index: u32) -> String {
+        match (index, fg) {
+            (0..8, true) => format!("3{index}"),
+            (0..8, false) => format!("4{index}"),
+            (_, true) => format!("38;5;{index}"),
+            (_, false) => format!("48;5;{index}"),
+        }
+    }
+    fn sgr(&mut self, params: &str) {
+        let mut codes = params.split(';').map(|p| p.parse::<u32>().unwrap_or(0));
+        while let Some(code) = codes.next() {
+            match code {
+                0 => *self = Self::default(),
+                22 => self.flags[..2].fill(false),
+                23 => self.flags[2] = false,
+                24 => self.flags[3] = false,
+                27 => self.flags[4] = false,
+                30..=37 => self.fg = Some(Self::colour(true, code - 30)),
+                90..=97 => self.fg = Some(Self::colour(true, code - 82)),
+                40..=47 => self.bg = Some(Self::colour(false, code - 40)),
+                100..=107 => self.bg = Some(Self::colour(false, code - 92)),
+                39 => self.fg = None,
+                49 => self.bg = None,
+                38 | 48 => {
+                    let fg = code == 38;
+                    let value = match codes.next() {
+                        Some(5) => Self::colour(fg, codes.next().unwrap_or(0)),
+                        Some(2) => {
+                            let rgb: Vec<String> = (0..3)
+                                .map(|_| codes.next().unwrap_or(0).to_string())
+                                .collect();
+                            format!("{code};2;{}", rgb.join(";"))
+                        }
+                        _ => continue,
+                    };
+                    *if fg { &mut self.fg } else { &mut self.bg } = Some(value);
+                }
+                _ => {
+                    if let Some(i) = Self::CODES.iter().position(|c| *c == code.to_string()) {
+                        self.flags[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    /// Lay a highlight specification over this pen, in order.
+    fn highlight(&mut self, spec: &str) {
+        const NAMES: [&str; 8] = [
+            "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
+        ];
+        for word in spec.split(',') {
+            if let Some((kind, value)) = word.split_once('=') {
+                let index = NAMES
+                    .iter()
+                    .position(|n| *n == value)
+                    .map(|n| n as u32)
+                    .or_else(|| value.parse().ok());
+                match (kind, index) {
+                    ("fg", Some(n)) => self.fg = Some(Self::colour(true, n)),
+                    ("bg", Some(n)) => self.bg = Some(Self::colour(false, n)),
+                    ("memo", _) => {}
+                    _ => return,
+                }
+                continue;
+            }
+            match word {
+                "bold" => self.flags[..2].copy_from_slice(&[true, false]),
+                "faint" => self.flags[..2].copy_from_slice(&[false, true]),
+                "italic" => self.flags[2] = true,
+                "underline" => self.flags[3] = true,
+                "standout" => self.flags[4] = true,
+                _ => return,
+            }
+        }
+    }
+    fn canonical(&self) -> String {
+        let mut parts: Vec<String> = Self::CODES
+            .iter()
+            .zip(self.flags)
+            .filter(|(_, on)| *on)
+            .map(|(c, _)| (*c).to_owned())
+            .collect();
+        parts.extend(self.fg.clone());
+        parts.extend(self.bg.clone());
+        parts.join(";")
+    }
+}
+
+/// Every region covering the index, laid over each other in array order.
+#[cfg(test)]
 fn winning_style(regions: &[&str], index: usize) -> String {
-    regions
-        .iter()
-        .rev()
-        .find_map(|spec| {
-            let mut words = spec.split_ascii_whitespace();
-            let start: usize = words.next()?.parse().ok()?;
-            let end: usize = words.next()?.parse().ok()?;
-            let style = words.next()?;
-            (start..end).contains(&index).then(|| region_style(style))
-        })
-        .unwrap_or_default()
+    let mut pen = Pen::default();
+    for spec in regions {
+        let mut words = spec.split_ascii_whitespace();
+        let (Some(start), Some(end), Some(style)) = (words.next(), words.next(), words.next())
+        else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) else {
+            continue;
+        };
+        if (start..end).contains(&index) {
+            pen.highlight(style);
+        }
+    }
+    pen.canonical()
 }
 
 /// Independent layout: soft wrap at the margin, pad a wide glyph that does not
@@ -1731,10 +2524,17 @@ fn styled_region_redraw_across_wrapped_rows() {
                 !ch.is_control() && ch != '\n' && !winning_style(regions, index).is_empty()
             });
             if styled {
-                let flat = String::from_utf8_lossy(&bytes);
-                assert!(
-                    flat.contains("\u{1b}[0m") || flat.contains("\u{1b}[m"),
-                    "{text:?} never resets style: {flat:?}"
+                // Leaving the line turns the attributes off.
+                let mut term = FakeTerm {
+                    size: (width, 8),
+                    output: Vec::new(),
+                };
+                display.finish(&mut term).unwrap();
+                screen.feed(&term.output);
+                assert_eq!(
+                    screen.style, "",
+                    "{text:?} never resets style: {bytes:?} {:?}",
+                    term.output
                 );
             }
         }
@@ -1809,4 +2609,124 @@ fn styled_region_redraw_across_wrapped_rows() {
     // The continuation was not rewritten, so its cells keep the new style only
     // where this paint wrote them. Z stays unstyled.
     assert!(!String::from_utf8_lossy(&second).contains('Z'));
+}
+
+#[test]
+fn highlight_writes_only_attribute_changes_as_zsh() {
+    let truecolor = Palette::default();
+    let mut codes = Palette::new(None, false, Some(256));
+    codes.set_codes(&[
+        b"fg_start_code:CDE|3".to_vec(),
+        b"fg_end_code:|".to_vec(),
+        b"bg_start_code:BCDE|4".to_vec(),
+        b"bg_end_code:|".to_vec(),
+    ]);
+    let cases: [(&Palette, &str, &[&str], &str); 10] = [
+        // The later attribute wins; an unknown one ends the list.
+        (
+            &truecolor,
+            ": abcde",
+            &["2 5 faint,bold"],
+            ": \x1b[1mabc\x1b[0mde",
+        ),
+        (
+            &truecolor,
+            ": abcde",
+            &["2 5 faint,unknown,bold"],
+            ": \x1b[2mabc\x1b[0mde",
+        ),
+        (
+            &truecolor,
+            ": abcd",
+            &["2 5 bold", "3 4 nobold"],
+            ": \x1b[1ma\x1b[0mb\x1b[1mc\x1b[0md",
+        ),
+        (
+            &truecolor,
+            ": abcdefg",
+            &["2 5 faint,layer=14", "3 4 bold,layer=12"],
+            ": \x1b[2mabc\x1b[0mdefg",
+        ),
+        // Only the colour changes; no reset between runs.
+        (
+            &truecolor,
+            "true",
+            &["0 4 fg=green", "1 2 fg=red"],
+            "\x1b[32mt\x1b[31mr\x1b[32mue",
+        ),
+        (
+            &truecolor,
+            "ab",
+            &["0 2 fg=196,underline"],
+            "\x1b[4m\x1b[38;5;196mab",
+        ),
+        (
+            &truecolor,
+            "abc",
+            &["0 2 underline", "0 1 standout"],
+            "\x1b[7m\x1b[4ma\x1b[27m\x1b[4mb\x1b[0mc",
+        ),
+        (
+            &truecolor,
+            ": abcde",
+            &[
+                "2 7 bg=#d5e7c2,fg=#00005f,bold",
+                "4 6 bg=#e0ff50,fg=#e00020,opacity=60/40",
+            ],
+            ": \x1b[1m\x1b[38;2;0;0;95m\x1b[48;2;213;231;194mab\
+             \x1b[38;2;134;0;57m\x1b[48;2;217;240;148mcd\
+             \x1b[38;2;0;0;95m\x1b[48;2;213;231;194me",
+        ),
+        // zle_highlight codes; without truecolor a blend takes a palette entry.
+        (
+            &codes,
+            ": abc",
+            &["2 4 fg=230", "3 5 fg=132,opacity=50%"],
+            ": CDE|3230|aCDE|3181|bCDE|3132|c",
+        ),
+        (
+            &codes,
+            ": abcde",
+            &[
+                "3 4 fg=149,opacity=80",
+                "5 6 fg=182,opacity=49",
+                "6 7 bg=#000000",
+            ],
+            ": aCDE|3149|b\x1b[0mcdBCDE|416|e",
+        ),
+    ];
+    for (palette, text, regions, want) in cases {
+        let mut display = Display::default();
+        let raw: Vec<Vec<u8>> = regions.iter().map(|r| r.as_bytes().to_vec()).collect();
+        display.set_regions_with(&raw, None, palette);
+        let mut term = FakeTerm {
+            size: (40, 8),
+            output: Vec::new(),
+        };
+        let chars: Vec<char> = text.chars().collect();
+        display
+            .draw(&mut term, "", "", &chars, chars.len(), "")
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&term.output),
+            format!("\x1b[0m{want}"),
+            "{regions:?}"
+        );
+        // Leaving the line: attributes off, then a carriage return and newline.
+        let mut term = FakeTerm {
+            size: (40, 8),
+            output: Vec::new(),
+        };
+        display.finish(&mut term).unwrap();
+        // A last glyph outside every region has left no attributes on.
+        let plain_end = regions
+            .iter()
+            .all(|r| r.split(' ').nth(1).and_then(|e| e.parse::<usize>().ok()) < Some(chars.len()));
+        let reset = if plain_end { "" } else { "\x1b[0m" };
+        assert_eq!(
+            String::from_utf8_lossy(&term.output),
+            format!("{reset}\r\r\n"),
+            "{regions:?}"
+        );
+    }
 }
