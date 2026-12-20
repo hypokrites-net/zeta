@@ -250,12 +250,26 @@ fn discover_with(
 }
 
 fn join(paths: &[PathBuf]) -> OsString {
-    let paths = paths
-        .iter()
-        .filter_map(|p| std::path::absolute(p).ok())
-        .map(|p| super::word::directory_bytes(&p))
-        .collect::<Vec<_>>();
-    env::join_paths(paths.iter().filter_map(|p| super::word::native(p).ok())).unwrap_or_default()
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in paths {
+        let Ok(abs) = std::path::absolute(p) else {
+            continue;
+        };
+        // A directory that vanished after discovery is skipped, and the first
+        // copy of a repeated fpath entry wins.
+        if !abs.is_dir() {
+            continue;
+        }
+        let bytes = super::word::directory_bytes(&abs);
+        if !seen.insert(bytes.clone()) {
+            continue;
+        }
+        if let Ok(native) = super::word::native(&bytes) {
+            out.push(native.to_owned());
+        }
+    }
+    env::join_paths(out).unwrap_or_default()
 }
 
 impl super::Shell<'_> {
@@ -705,5 +719,41 @@ mod tests {
         assert!(open(&file, &automatic).is_ok());
         make_untrusted(&dir);
         assert!(open(&file, &automatic).is_err());
+    }
+
+    #[test]
+    fn join_deduplicates_first_wins_and_skips_missing() {
+        let tmp = trusted_tempdir();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        make_trusted(&a);
+        make_trusted(&b);
+        let missing = tmp.path().join("gone");
+        let value = join(&[a.clone(), missing, b.clone(), a.clone()]);
+        let paths: Vec<_> = env::split_paths(&value).collect();
+        assert_eq!(paths, vec![a, b]);
+    }
+
+    #[test]
+    fn children_keeps_dotted_names_and_skips_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("sub.dir")).unwrap();
+        fs::create_dir(root.join(".hidden")).unwrap();
+        fs::write(root.join("plain.file"), b"").unwrap();
+        let names: Vec<OsString> = children(root)
+            .into_iter()
+            .map(|p| p.file_name().unwrap().to_os_string())
+            .collect();
+        assert_eq!(names, vec![OsString::from("sub.dir")]);
+    }
+
+    #[test]
+    fn open_reads_function_file_with_dot_in_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("my.func");
+        fs::write(&file, b"print ok").unwrap();
+        let automatic = std::collections::HashSet::new();
+        assert!(open(&file, &automatic).is_ok());
     }
 }
