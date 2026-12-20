@@ -9289,6 +9289,34 @@ fn typeset_attrs_tie_uses_its_own_scope() {
 }
 
 #[test]
+fn alias_lookup_suffix_and_bulk_removal() {
+    for (ext, handler) in [("log", "print -r"), ("data", "echo")] {
+        expect(
+            &format!(
+                "alias -s {ext}='{handler}' other=cat; alias keep=print; \
+                 type a.b.{ext}; type -w x.{ext}; which x.{ext}; whence x.{ext}; \
+                 unalias -as; alias -s; type -w keep"
+            ),
+            0,
+            &format!(
+                "{ext} is a suffix alias for {handler}\n{ext}: suffix alias\n\
+                 {ext}: suffix aliased to {handler}\n{handler}\nkeep: alias\n"
+            ),
+        );
+    }
+}
+
+#[test]
+fn alias_lookup_global_and_suffix_precedence() {
+    expect(
+        "alias -g wide=expanded; alias -s abc=print; alias file.abc=echo; \
+         type -w wide file.abc; type -aw file.abc; type -w .abc",
+        1,
+        "wide: global alias\nfile.abc: alias\nfile.abc: alias\nabc: suffix alias\n.abc: none\n",
+    );
+}
+
+#[test]
 fn alias_kinds_remove_and_list_independent_tables() {
     expect(
         r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias -g txt; alias -s txt; alias txt=regular; unalias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
