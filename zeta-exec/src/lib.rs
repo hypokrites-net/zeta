@@ -52,6 +52,8 @@ pub use noexec::check_noexec;
 mod params;
 mod pattern;
 mod platform;
+mod netsig;
+pub use netsig::start as start_signals;
 #[cfg(feature = "pty-driver")]
 pub use platform::drive_pty;
 #[cfg(feature = "pty-driver")]

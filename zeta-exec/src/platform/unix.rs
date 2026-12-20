@@ -1196,6 +1196,16 @@ pub(crate) fn signal_failure(_target: &str, error: io::Error) -> io::Error {
     error
 }
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
+    // Through the Liminal Net client, a POSIX pass-through here. It never takes
+    // 0 or -1 (kill(2)'s "my group" and "everyone"); kill(2) itself does.
+    let target = match pid {
+        p if p > 0 => Some(liminal_net::SignalTarget::Pid(p as u32)),
+        p if p < -1 => Some(liminal_net::SignalTarget::Group(p.unsigned_abs())),
+        _ => None,
+    };
+    if let Some(result) = target.and_then(|t| crate::netsig::send(t, sig)) {
+        return result;
+    }
     if unsafe { libc::kill(pid, sig) } == -1 {
         Err(io::Error::last_os_error())
     } else {

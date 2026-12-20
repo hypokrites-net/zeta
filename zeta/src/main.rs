@@ -262,9 +262,16 @@ fn main() {
         eprintln!("zeta: {}", zeta_exec::limited_exec(&args[1..]));
         std::process::exit(126);
     }
-    if let [flag, fd] = args.as_slice()
+    if let [flag, fd, group @ ..] = args.as_slice()
         && flag == "--zeta-worker"
+        && group.len() <= 1
     {
+        zeta_exec::start_signals(
+            group
+                .first()
+                .and_then(|g| g.to_str()?.parse().ok())
+                .unwrap_or(0),
+        );
         let status = fd
             .to_str()
             .and_then(|s| s.parse().ok())
@@ -278,6 +285,7 @@ fn main() {
             }
         }
     }
+    zeta_exec::start_signals(0);
     match run(&argv0, &args, io::stdin(), io::stdout()) {
         Ok(status) => std::process::exit(status),
         Err((code, msg)) => {

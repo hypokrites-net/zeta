@@ -18,6 +18,7 @@ const PERMISSIVE: &[&str] = &[
     "ISC",
     "MIT",
     "MIT-0",
+    "Unicode-3.0",
     "Unlicense",
     "Zlib",
 ];
@@ -55,6 +56,16 @@ const LOCKED: &[LockedPackage] = &[
         licence: "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception",
     },
     LockedPackage {
+        name: "block-buffer",
+        version: "0.10.4",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "bytes",
+        version: "1.12.2",
+        licence: "MIT",
+    },
+    LockedPackage {
         name: "cc",
         version: "1.12.0",
         licence: "MIT OR Apache-2.0",
@@ -71,8 +82,28 @@ const LOCKED: &[LockedPackage] = &[
     },
     LockedPackage {
         name: "cpufeatures",
+        version: "0.2.17",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "cpufeatures",
         version: "0.3.1",
         licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "crypto-common",
+        version: "0.1.7",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "digest",
+        version: "0.10.7",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "equivalent",
+        version: "1.0.3",
+        licence: "Apache-2.0 OR MIT",
     },
     LockedPackage {
         name: "errno",
@@ -90,8 +121,43 @@ const LOCKED: &[LockedPackage] = &[
         licence: "MIT OR Apache-2.0",
     },
     LockedPackage {
+        name: "foldhash",
+        version: "0.2.0",
+        licence: "Zlib",
+    },
+    LockedPackage {
+        name: "generic-array",
+        version: "0.14.7",
+        licence: "MIT",
+    },
+    LockedPackage {
+        name: "getrandom",
+        version: "0.3.4",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
         name: "getrandom",
         version: "0.4.4",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "hashbrown",
+        version: "0.17.2",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "hmac",
+        version: "0.12.1",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "indexmap",
+        version: "2.15.0",
+        licence: "Apache-2.0 OR MIT",
+    },
+    LockedPackage {
+        name: "itoa",
+        version: "1.0.19",
         licence: "MIT OR Apache-2.0",
     },
     LockedPackage {
@@ -105,9 +171,24 @@ const LOCKED: &[LockedPackage] = &[
         licence: "MIT OR Apache-2.0",
     },
     LockedPackage {
+        name: "liminal-net",
+        version: "0.2.3",
+        licence: "0BSD",
+    },
+    LockedPackage {
         name: "linux-raw-sys",
         version: "0.12.1",
         licence: "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+    },
+    LockedPackage {
+        name: "memchr",
+        version: "2.8.4",
+        licence: "Unlicense OR MIT",
+    },
+    LockedPackage {
+        name: "mio",
+        version: "1.2.6",
+        licence: "MIT",
     },
     LockedPackage {
         name: "once_cell",
@@ -130,9 +211,29 @@ const LOCKED: &[LockedPackage] = &[
         licence: "Unlicense OR MIT",
     },
     LockedPackage {
+        name: "pin-project-lite",
+        version: "0.2.19",
+        licence: "Apache-2.0 OR MIT",
+    },
+    LockedPackage {
         name: "pkg-config",
         version: "0.3.34",
         licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "proc-macro2",
+        version: "1.0.107",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "quote",
+        version: "1.0.47",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "r-efi",
+        version: "5.3.0",
+        licence: "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
     },
     LockedPackage {
         name: "r-efi",
@@ -155,8 +256,53 @@ const LOCKED: &[LockedPackage] = &[
         licence: "Apache-2.0 OR GPL-2.0-only",
     },
     LockedPackage {
+        name: "serde",
+        version: "1.0.230",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "serde_core",
+        version: "1.0.230",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "serde_derive",
+        version: "1.0.230",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "serde_json",
+        version: "1.0.157",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "sha1",
+        version: "0.10.7",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "sha2",
+        version: "0.10.9",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
         name: "shlex",
         version: "2.0.1",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "socket2",
+        version: "0.6.7",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "subtle",
+        version: "2.6.1",
+        licence: "BSD-3-Clause",
+    },
+    LockedPackage {
+        name: "syn",
+        version: "3.0.10",
         licence: "MIT OR Apache-2.0",
     },
     LockedPackage {
@@ -165,9 +311,54 @@ const LOCKED: &[LockedPackage] = &[
         licence: "MIT OR Apache-2.0",
     },
     LockedPackage {
+        name: "thiserror",
+        version: "2.0.21",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "thiserror-impl",
+        version: "2.0.21",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "tokio",
+        version: "1.54.2",
+        licence: "MIT",
+    },
+    LockedPackage {
+        name: "tokio-macros",
+        version: "2.7.2",
+        licence: "MIT",
+    },
+    LockedPackage {
+        name: "typenum",
+        version: "1.20.1",
+        licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "unicode-ident",
+        version: "1.0.27",
+        licence: "(MIT OR Apache-2.0) AND Unicode-3.0",
+    },
+    LockedPackage {
         name: "unicode-width",
         version: "0.2.3",
         licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "version_check",
+        version: "0.9.5",
+        licence: "MIT/Apache-2.0",
+    },
+    LockedPackage {
+        name: "wasi",
+        version: "0.11.1+wasi-snapshot-preview1",
+        licence: "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+    },
+    LockedPackage {
+        name: "wasip2",
+        version: "1.0.4+wasi-0.2.12",
+        licence: "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
     },
     LockedPackage {
         name: "windows-link",
@@ -178,6 +369,11 @@ const LOCKED: &[LockedPackage] = &[
         name: "windows-sys",
         version: "0.61.2",
         licence: "MIT OR Apache-2.0",
+    },
+    LockedPackage {
+        name: "wit-bindgen",
+        version: "0.57.1",
+        licence: "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
     },
     LockedPackage {
         name: "xtask",
@@ -203,6 +399,11 @@ const LOCKED: &[LockedPackage] = &[
         name: "zeta-parse",
         version: "0.1.0",
         licence: "unknown",
+    },
+    LockedPackage {
+        name: "zmij",
+        version: "1.0.23",
+        licence: "MIT",
     },
 ];
 
@@ -285,6 +486,27 @@ fn classify(licence: &str) -> Classification {
         return Classification {
             verdict: Verdict::Unclear,
             selected: None,
+        };
+    }
+    // The old `A/B` form (version_check) means `A OR B`.
+    if licence.contains('/') && !licence.contains(' ') {
+        return combine_or(&licence.replace('/', " OR "));
+    }
+    // `(A OR B) AND C`, as unicode-ident: both sides must be allowed.
+    if let Some(rest) = licence.strip_prefix('(')
+        && let Some((group, tail)) = rest.split_once(") AND ")
+        && !group.contains(['(', ')'])
+        && !tail.contains(['(', ')'])
+        && !tail.contains(" OR ")
+    {
+        let (left, right) = (classify(group), classify(tail));
+        return Classification {
+            verdict: match (left.verdict, right.verdict) {
+                (Verdict::Ok, Verdict::Ok) => Verdict::Ok,
+                (Verdict::Forbidden, _) | (_, Verdict::Forbidden) => Verdict::Forbidden,
+                _ => Verdict::Unclear,
+            },
+            selected: left.selected,
         };
     }
     if licence.contains(" AND ") && licence.contains(" OR ") {
@@ -841,10 +1063,20 @@ fn inventory_problems(inputs: &InventoryInputs<'_>) -> Vec<String> {
         });
     }
     for row in &deps {
-        if deps.iter().filter(|other| other.name == row.name).count() > 1 {
+        // A crate may be locked at two versions (getrandom 0.3 and 0.4): one row each.
+        if deps
+            .iter()
+            .filter(|other| other.name == row.name && other.version == row.version)
+            .count()
+            > 1
+        {
             problems.push(format!("duplicate dependency row {}", row.name));
         }
-        let Some(pkg) = LOCKED.iter().find(|pkg| pkg.name == row.name) else {
+        let Some(pkg) = LOCKED
+            .iter()
+            .find(|pkg| pkg.name == row.name && pkg.version == row.version)
+            .or_else(|| LOCKED.iter().find(|pkg| pkg.name == row.name))
+        else {
             problems.push(format!("{}: not a locked package", row.name));
             continue;
         };
@@ -969,6 +1201,14 @@ fn list_or_none(problems: &mut Vec<String>, row: &str, label: &str, names: &[Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grouped_and_slash_licences_are_classified() {
+        use super::{Verdict, classify};
+        assert_eq!(classify("(MIT OR Apache-2.0) AND Unicode-3.0").verdict, Verdict::Ok);
+        assert_eq!(classify("(MIT OR Apache-2.0) AND GPL-3.0").verdict, Verdict::Forbidden);
+        assert_eq!(classify("(MIT OR Apache-2.0) AND Foo").verdict, Verdict::Unclear);
+        assert_eq!(classify("MIT/Apache-2.0").verdict, Verdict::Ok);
+    }
     use super::*;
 
     fn repo() -> InventoryInputs<'static> {

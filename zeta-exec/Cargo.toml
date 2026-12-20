@@ -21,6 +21,8 @@ zeta-lex = { path = "../zeta-lex" }
 zeta-parse = { path = "../zeta-parse" }
 tempfile = { version = "3", default-features = false }
 libc = "0.2"
+# The Liminal Net signal client (T997b): POSIX pass-through on Unix, the node network on Windows.
+liminal-net = { path = "../../net/liminal-net" }
 unicode-width = "0.2"
 onig = { version = "6.5.3", default-features = false }
 pcre2-sys = "=0.2.10"

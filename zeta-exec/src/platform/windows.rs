@@ -893,6 +893,7 @@ pub(super) fn spawn(
             job: job.map(Arc::new),
             pid: process.dwProcessId,
             wait_for_pty_job: pty.is_some(),
+            ended_by: Default::default(),
         };
         if let Some(group) = &child.job {
             let result = check_group_launch(group, &child, &thread, environment);
@@ -931,6 +932,8 @@ pub(crate) struct Child {
     job: Option<Arc<OwnedHandle>>,
     pid: u32,
     wait_for_pty_job: bool,
+    /// The last ending signal sent: an exit of 128 + it reads as killed by it.
+    ended_by: Arc<std::sync::atomic::AtomicI32>,
 }
 impl Child {
     #[cfg(test)]
@@ -943,6 +946,7 @@ impl Child {
             job: None,
             pid: std::process::id(),
             wait_for_pty_job: false,
+            ended_by: Default::default(),
         }
     }
     pub(crate) fn copy_fd(&self, file: &File) -> io::Result<usize> {
@@ -975,7 +979,20 @@ impl JobBackend for Child {
         self.pid
     }
     fn signal(&self, sig: i32) -> io::Result<()> {
-        deliver(self, sig)
+        // A registered zeta or Liminal process runs its trap or default action; others
+        // keep the Windows mapping. CONT has no effect on Windows and is not sent.
+        let result = if !matches!(sig, 0 | 9 | 18)
+            && let Some(result) =
+                crate::netsig::send(liminal_net::SignalTarget::Pid(self.pid), sig)
+        {
+            result
+        } else {
+            deliver(self, sig)
+        };
+        if result.is_ok() && sig > 0 && sig != 18 {
+            self.ended_by.store(sig, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
     }
     fn event(&self, block: bool) -> io::Result<Option<JobState>> {
         let handle = &self.handle;
@@ -1023,14 +1040,38 @@ impl JobBackend for Child {
             CHILD_PEAK_KIB.fetch_max(peak, std::sync::atomic::Ordering::Relaxed);
         }
         // STATUS_CONTROL_C_EXIT is the Windows console interrupt termination.
-        Ok(Some(JobState::Done(if code == 0xc000013a {
-            130
-        } else {
-            code as i32
-        })))
+        let code = if code == 0xc000013a { 130 } else { code as i32 };
+        Ok(Some(ended_by(code, self.ended_by.load(std::sync::atomic::Ordering::Relaxed))))
     }
 }
+/// An exit of 128 + N after signal N was sent: killed by N, as the target's
+/// default action (or TerminateProcess) reports it.
+fn ended_by(code: i32, sent: i32) -> JobState {
+    if sent > 0 && code == 128 + sent {
+        JobState::Signaled(sent)
+    } else {
+        JobState::Done(code)
+    }
+}
+#[test]
+fn an_exit_of_128_plus_the_sent_signal_reads_as_killed_by_it() {
+    assert_eq!(ended_by(143, 15), JobState::Signaled(15));
+    assert_eq!(ended_by(143, 0), JobState::Done(143));
+    assert_eq!(ended_by(130, 15), JobState::Done(130));
+    assert_eq!(ended_by(130, 2), JobState::Signaled(2));
+}
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
+    // A zeta or Liminal target takes the signal through Liminal Net; KILL always ends the process.
+    if sig != 9 {
+        let target = match pid {
+            p if p > 0 => liminal_net::SignalTarget::Pid(p as u32),
+            0 => liminal_net::SignalTarget::Group(crate::netsig::pgid()),
+            p => liminal_net::SignalTarget::Group(p.unsigned_abs()),
+        };
+        if let Some(result) = crate::netsig::send(target, sig) {
+            return result;
+        }
+    }
     if pid <= 0 {
         // Windows has no process groups addressed by a negative pid.
         return Err(unsupported_signal());
@@ -1495,6 +1536,7 @@ impl SignalHandlers {
         self.set(sig, true)
     }
     pub(crate) fn unwatch(&mut self, sig: i32) {
+        crate::netsig::dispose(sig, false, false);
         if !matches!(sig, 2 | 3) || self.0 & (1 << sig) == 0 {
             return;
         }
@@ -1510,6 +1552,7 @@ impl SignalHandlers {
         self.set(sig, false)
     }
     fn set(&mut self, sig: i32, ignore: bool) -> io::Result<()> {
+        crate::netsig::dispose(sig, true, ignore);
         if !matches!(sig, 2 | 3) {
             return Ok(());
         }

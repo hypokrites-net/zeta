@@ -160,10 +160,17 @@ impl WorkerLaunch {
             let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
             child_fds.insert(fd, Some(Arc::new(input)));
             let num = fd.to_string();
+            // The worker's process group for signals: 0 is a group of its own.
+            let pgid = match launch {
+                platform::Launch::Inherited => crate::netsig::pgid(),
+                platform::Launch::Join(leader) => leader,
+                platform::Launch::Group | platform::Launch::Pty(_) => 0,
+            }
+            .to_string();
             key_span!(Worker);
             Ok(platform::spawn(
                 self.exe.as_os_str(),
-                &[OsStr::new("--zeta-worker"), OsStr::new(&num)],
+                &[OsStr::new("--zeta-worker"), OsStr::new(&num), OsStr::new(&pgid)],
                 &self.cwd,
                 &child_fds,
                 &self.env,
