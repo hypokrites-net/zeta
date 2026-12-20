@@ -816,6 +816,7 @@ impl Shell<'_> {
             let mut widget = Shell {
                 script: self.script,
                 source: self.source,
+                script_aliases: None,
                 line_index: self.line_index,
                 first_line: self.first_line,
                 parse_options: self.parse_options,
@@ -830,6 +831,7 @@ impl Shell<'_> {
         let mut widget = Shell {
             script: self.script,
             source: self.source,
+            script_aliases: None,
             line_index: self.line_index,
             first_line: self.first_line,
             parse_options: self.parse_options,

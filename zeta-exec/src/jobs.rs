@@ -1336,6 +1336,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let mut shell = Shell {
         script: &script,
         source: &source,
+        script_aliases: None,
         line_index: None,
         first_line: 1,
         parse_options: Default::default(),
