@@ -2,12 +2,33 @@ use super::{eval, expect};
 
 #[test]
 fn failed_builtin_is_not_timed_as_an_external_job() {
-    let (status, _, err) = eval("TIMEFMT=%J; time; time builtin missing_cmd $(print x)");
-    assert_eq!(status.last, 1);
-    assert!(err.contains("no such builtin: missing_cmd"), "{err}");
-    // The fork emits extra timing rows for builtins. Neither shell
-    // reports an external job for a failed builtin lookup.
-    assert!(!err.contains("builtin missing_cmd"), "{err}");
+    for name in ["missing_cmd", "other_missing"] {
+        let (status, out, err) = eval(&format!(
+            "TIMEFMT=%J; time builtin $(print {name}) $(print argument >&2)"
+        ));
+        assert_eq!(status.last, 1);
+        assert!(out.is_empty());
+        assert!(err.starts_with("argument\n"), "{err}");
+        assert!(
+            err.ends_with(&format!("no such builtin: {name}\nshell\nchildren\n")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn time_uses_the_command_resolved_after_substitution() {
+    for (command, argument, expected) in [
+        ("print", "$(print first)", "first\n"),
+        ("readback", "<(print second)", "second\n"),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "TIMEFMT=%J; readback() {{ print -r -- $(<$1); }}; time $(print {command}) {argument}"
+        ));
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, expected);
+        assert_eq!(err, "shell\nchildren\n");
+    }
 }
 
 #[test]
