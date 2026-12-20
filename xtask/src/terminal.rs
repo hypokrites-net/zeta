@@ -429,6 +429,11 @@ const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
         "the case's `chmod 000` (MSYS) only sets the read-only attribute, so the \
          file's ACL still grants read; -r is mapped to the ACL (owner decision 2026-12-19)",
     ),
+    (
+        "W02jobs",
+        "fg %- with function superjob does not pick internal job as previous",
+        "needs a stopped job; Windows has no stopped jobs (owner decision 2026-12-19, T995)",
+    ),
 ];
 
 /// The failed cases of one ztst run that are not applicable on Windows, and
@@ -462,6 +467,22 @@ fn not_applicable_cases_are_reported_apart_and_never_hide_a_failure() {
     assert_eq!((na.len(), rest), (1, 1));
     // Only the named suite's cases.
     assert_eq!(not_applicable("C03traps", out).1, 2);
+    let w02 = b"Was testing: fg %- with function superjob does not pick internal job as previous\n";
+    assert_eq!(
+        not_applicable("W02jobs", w02),
+        (
+            vec![(
+                "fg %- with function superjob does not pick internal job as previous".to_string(),
+                NOT_APPLICABLE_ON_WINDOWS[5].2
+            )],
+            0
+        )
+    );
+    assert_eq!(
+        not_applicable("W02jobs", b"Was testing: jobs -d\n").1,
+        1,
+        "only that case"
+    );
     let mut lines = vec![];
     let ok = run_suites(
         &["C02cond".into(), "A01x".into()],
