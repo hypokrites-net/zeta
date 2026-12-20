@@ -299,11 +299,13 @@ fn alt_release_delivers_composed_text_once() {
 #[test]
 fn alt_keys_keep_the_escape_conpty_folded_into_them() {
     let key = |down: bool, state: u32, unit: u16| {
-        let mut k = KEY_EVENT_RECORD::default();
-        k.bKeyDown = i32::from(down);
-        k.wRepeatCount = 1;
-        k.wVirtualKeyCode = 0x12;
-        k.dwControlKeyState = state;
+        let mut k = KEY_EVENT_RECORD {
+            bKeyDown: i32::from(down),
+            wRepeatCount: 1,
+            wVirtualKeyCode: 0x12,
+            dwControlKeyState: state,
+            ..Default::default()
+        };
         k.uChar.UnicodeChar = unit;
         let mut out = Vec::new();
         decode_key(k, &mut None, |b| out.extend_from_slice(b));
