@@ -6,6 +6,7 @@ use std::{
 use zeta_parse::{decode_source, parse};
 
 mod default_shell;
+mod terminal_default;
 
 fn login_shell(argv0: &std::ffi::OsStr) -> bool {
     argv0.as_encoded_bytes().starts_with(b"-")
@@ -50,6 +51,9 @@ fn run(
                     .into(),
             ));
         }
+        #[cfg(windows)]
+        return terminal_default::cli(install, dry_run, &mut stdout);
+        #[cfg(not(windows))]
         return default_shell::cli(install, dry_run, &mut stdout);
     }
     let mut startup = startup_options(argv0);
@@ -513,7 +517,8 @@ mod tests {
             Ok(String::new())
         );
     }
-    #[cfg(not(target_os = "linux"))]
+    // Windows runs the real Windows Terminal change: never from a test.
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
     fn default_shell_is_linux_only_for_now() {
         for args in [
@@ -522,7 +527,10 @@ mod tests {
         ] {
             let (code, message) = check(args, b"").unwrap_err();
             assert_eq!(code, 1);
-            assert!(message.contains("only Linux is supported"), "{message}");
+            assert!(
+                message.contains("only Linux and Windows are supported"),
+                "{message}"
+            );
         }
     }
     #[test]
