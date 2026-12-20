@@ -4562,9 +4562,15 @@ impl Shell<'_> {
         let mut escaped = false;
         let mut chars = 0;
         let mut char_start = 0;
+        #[cfg(windows)]
+        let cooked = input.is_some_and(platform::cooked_input);
+        #[cfg(not(windows))]
+        let cooked = false;
+        let mut buffered_line = false;
         while count.is_none_or(|n| chars < n) {
             let mut b = [0];
             if let Some(input) = input
+                && !buffered_line
                 && (self.polls_signals() || timeout.is_some())
             {
                 if self.signal_ready() {
@@ -4599,6 +4605,10 @@ impl Shell<'_> {
                 Err(e) => return Err(e.into()),
             }
             let c = b[0];
+            // A cooked Windows console consumes the whole line of key events
+            // on the first one-byte read. PeekConsoleInput cannot see the
+            // remaining bytes held by conhost, including the final LF.
+            buffered_line = cooked && c != b'\n';
             let prefix = &delim[..delim.len() - 1];
             if !from_stack
                 && count.is_none()

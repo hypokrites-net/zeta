@@ -1489,6 +1489,13 @@ pub(crate) struct Pty {
     pub stop_reader: Arc<File>,
     pub stop_writer: Option<File>,
 }
+pub(crate) fn cooked_input(file: &File) -> bool {
+    use windows_sys::Win32::System::Console::{ENABLE_LINE_INPUT, GetConsoleMode};
+    let mut mode = 0;
+    // SAFETY: the file owns the handle and mode is writable.
+    unsafe { GetConsoleMode(file.as_raw_handle(), &mut mode) != 0 && mode & ENABLE_LINE_INPUT != 0 }
+}
+
 pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Console::{
         ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, GetConsoleMode, SetConsoleMode,
