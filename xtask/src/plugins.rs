@@ -1,4 +1,5 @@
 use super::runner;
+pub(super) mod startup;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},

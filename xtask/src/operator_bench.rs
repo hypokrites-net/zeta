@@ -575,7 +575,7 @@ fn search_path_returns_an_absolute_zsh() {
 
 // The fork's newer compinit and compdump use substitutions that zsh 5.9
 // rejects. Use the same compatible completion scripts in both shells.
-const ZSH_59: &str = "73d317384c9225e46d66444f93b46f0fbe7084ef";
+pub(super) const ZSH_59: &str = "73d317384c9225e46d66444f93b46f0fbe7084ef";
 
 pub(super) fn completion_pin(zsh: Option<&OsStr>) -> &'static str {
     if let Some(shell) = zsh
@@ -607,6 +607,17 @@ pub(super) fn stage_functions(
     root: &Path,
     completion: &'static str,
 ) -> io::Result<PathBuf> {
+    let functions = write_functions(forks, root, completion)?;
+    restrict(&root.join("private"))?;
+    restrict(&functions)?;
+    Ok(functions)
+}
+
+pub(super) fn write_functions(
+    forks: &Path,
+    root: &Path,
+    completion: &'static str,
+) -> io::Result<PathBuf> {
     let private = root.join("private");
     let functions = private.join("functions");
     fs::create_dir_all(&functions)?;
@@ -624,6 +635,7 @@ pub(super) fn stage_functions(
             .ok_or_else(|| io::Error::other(format!("bad function path {line}")))?;
         let spec = format!("{}:{line}", function_pin(line, completion));
         let out = Command::new("git")
+            .env("GIT_NO_LAZY_FETCH", "1")
             .arg("-C")
             .arg(&zsh)
             .args(["show", &spec])
@@ -639,8 +651,6 @@ pub(super) fn stage_functions(
     if count == 0 {
         return Err(io::Error::other("reviewed function list was empty"));
     }
-    restrict(&private)?;
-    restrict(&functions)?;
     Ok(functions)
 }
 

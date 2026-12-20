@@ -167,6 +167,33 @@ fn nested_scripts_reuse_the_callers_unmodified_bindings() {
 }
 
 #[test]
+fn history_scans_follow_event_order_across_decimal_boundaries() {
+    // D06subscript.ztst "Associative array lookup (reverse subscripting)"
+    // applied to V01zmodload's history table. Unlike ordinary associations,
+    // mod_parameter.yo guarantees newest first (Src/Modules/parameter.c).
+    expect(
+        r#"zmodload zsh/parameter
+        print -s 'pick old'
+        for i in {2..8}; do print -s noise$i; done
+        print -s 'pick middle'
+        print -s 'pick new'
+        print -s unrelated
+        print -r -- ${(k)history}
+        print -r -- ${history[@]}
+        print -r -- ${(k)history[(R)pick *]}
+        print -r -- ${(kv)history[(R)pick *]}
+        print -r -- ${history[(R)pick *]}
+        print -r -- ${(k)history[(r)pick *]} ${history[9]}
+        print -r -- ${#history[(R)absent*]}"#,
+        0,
+        "11 10 9 8 7 6 5 4 3 2 1\n\
+         unrelated pick new pick middle noise8 noise7 noise6 noise5 noise4 noise3 noise2 pick old\n\
+         10 9 1\n10 pick new 9 pick middle 1 pick old\n\
+         pick new pick middle pick old\n10 pick middle\n0\n",
+    );
+}
+
+#[test]
 fn history_pattern_selects_the_newest_matching_entry() {
     expect(
         r#"zmodload zsh/parameter; print -rs -- 'echo one'; print -rs -- 'echo two'

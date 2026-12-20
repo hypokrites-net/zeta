@@ -15,7 +15,7 @@ const KEYS: &[u8] = b"echo history-li";
 const LIMIT: Duration = Duration::from_millis(2);
 type Packet = (Instant, Vec<u8>);
 
-fn forward(mut output: impl Read, tx: mpsc::SyncSender<Packet>) {
+pub(super) fn forward(mut output: impl Read, tx: mpsc::SyncSender<Packet>) {
     let mut buf = [0; 8192];
     while let Ok(n) = output.read(&mut buf) {
         if n == 0 {
@@ -31,7 +31,7 @@ fn forward(mut output: impl Read, tx: mpsc::SyncSender<Packet>) {
     }
 }
 
-fn settled(
+pub(super) fn settled(
     rx: &Receiver<Packet>,
     input: &mut fs::File,
     start: Instant,
