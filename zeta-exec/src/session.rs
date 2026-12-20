@@ -1,4 +1,5 @@
 //! Interactive input events. The caller owns the terminal and edit buffer.
+mod correction;
 #[cfg(test)]
 mod tests;
 use super::*;
@@ -537,6 +538,7 @@ impl Interactive {
             interactive_comments: sh.options.contains_id(opt!("interactivecomments")),
             ..sh.parser_options()
         };
+        let candidates = correction::Candidates::default();
         let parsed = zeta_parse::parse_with(&source, options);
         if !eof
             && (line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
@@ -552,7 +554,7 @@ impl Interactive {
             sh.history.substitution = saved_sub;
             return Ok(InputResult::Continue);
         }
-        let script = match parsed {
+        let mut script = match parsed {
             Ok(v) => v,
             Err(e) => {
                 sh.last = sh.report(Fault::error(e.message), &self.fds, None);
@@ -579,6 +581,10 @@ impl Interactive {
         }
         if changed {
             display(Some(&line))?;
+        }
+        if source.encoding() == SourceEncoding::Utf8 && sh.options.contains_id(opt!("interactive"))
+        {
+            candidates.correct(sh, &mut script.list, &self.fds)?;
         }
         display(None)?;
         let revision = sh.fd_revision;

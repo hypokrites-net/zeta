@@ -5684,6 +5684,27 @@ fn descriptor_limits_remain_local_to_the_shell_scope() {
 }
 
 #[test]
+fn d02_brace_arguments_and_named_descriptors() {
+    for (left, right, name) in [("a", "b", "channel"), ("first", "last", "fd_2")] {
+        let dir = tempdir().unwrap();
+        let source = format!(
+            "print {{{left},{right}}}>out; exec {{{name}}}>file; print ${name}; print {right} >&${name}; exec {{{name}}}>&-"
+        );
+        let (status, out, err) = eval_at(&source, dir.path());
+        assert_eq!((status.last, err), (0, String::new()));
+        assert!(out.trim().parse::<i32>().unwrap() >= 10);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("out")).unwrap(),
+            format!("{left} {right}\n")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("file")).unwrap(),
+            format!("{right}\n")
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+}
+#[test]
 fn named_fds_and_dump_substitutions() {
     expect(
         r#"a=(suggest accept); b=(.\* _\* ${a/#/autosuggest-}); w=(autosuggest-suggest self-insert _helper .builtin); print -l -- ${w:#${(j:|:)~b}}; print ${a/%/!}"#,
