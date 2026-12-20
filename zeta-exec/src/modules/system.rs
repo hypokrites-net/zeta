@@ -4,6 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn flock_error(message: impl std::fmt::Display) -> Fault {
+    Fault {
+        builtin: Some("zsystem"),
+        ..Fault::error(format!("flock: {message}"))
+    }
+}
+
 fn name(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes)
         .ok()
@@ -123,28 +130,55 @@ impl Shell<'_> {
         let mut unlock = false;
         while args.first().is_some_and(|a| a.starts_with(b"-")) {
             let option = operand(&mut args)?;
-            if option == b"--" {
+            if matches!(option, b"-" | b"--") {
                 break;
             }
-            match option {
-                b"-f" => dest = Some(name(operand(&mut args)?)?),
-                b"-r" => shared = true,
-                b"-u" => unlock = true,
-                b"-t" | b"-i" => {
-                    let secs = number::<f64>(operand(&mut args)?)?;
-                    if !(0.0..=1073741823.0).contains(&secs) {
-                        return Err(Fault::error("invalid timeout"));
+            for (index, &flag) in option.iter().enumerate().skip(1) {
+                match flag {
+                    b'r' => shared = true,
+                    b'u' => unlock = true,
+                    b'f' | b't' | b'i' => {
+                        // An option taking a value consumes the rest of the word.
+                        let value = match &option[index + 1..] {
+                            [] => operand(&mut args).map_err(|_| {
+                                flock_error(match flag {
+                                    b'f' => "option f requires a variable name",
+                                    b't' => "option t requires a numeric timeout",
+                                    _ => "option i requires a numeric retry interval",
+                                })
+                            })?,
+                            rest => rest,
+                        };
+                        if flag == b'f' {
+                            dest =
+                                Some(name(value).map_err(|_| {
+                                    flock_error("option f requires a variable name")
+                                })?);
+                            break;
+                        }
+                        let expr = String::from_utf8_lossy(value);
+                        let seconds = self.math(&expr)?.float();
+                        if flag == b't' {
+                            if !seconds.is_finite() || seconds > 1_073_741_823.0 {
+                                return Err(flock_error(format!(
+                                    "invalid timeout value: '{expr}'"
+                                )));
+                            }
+                            timeout = (seconds >= 0.0).then(|| Duration::from_secs_f64(seconds));
+                        } else {
+                            // Match zsh's 64-bit signed microsecond limit on both hosts.
+                            let micros = (seconds * 1e6).ceil();
+                            if !(1.0..=0.999 * i64::MAX as f64).contains(&micros) {
+                                return Err(flock_error(format!(
+                                    "invalid interval value: '{expr}'"
+                                )));
+                            }
+                            interval = Duration::from_micros(micros as u64);
+                        }
+                        break;
                     }
-                    let d = Duration::from_secs_f64(secs);
-                    if option == b"-t" {
-                        timeout = Some(d)
-                    } else if d.is_zero() {
-                        return Err(Fault::error("invalid interval"));
-                    } else {
-                        interval = d
-                    }
+                    _ => return Err(Fault::error("invalid flock option")),
                 }
-                _ => return Err(Fault::error("invalid flock option")),
             }
         }
         let [path] = args else {
@@ -473,4 +507,46 @@ pub(super) fn errnos() -> Vec<Vec<u8>> {
                 .map_or_else(|| format!("E{n}").into_bytes(), |s| s.as_bytes().to_vec())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::eval_at;
+
+    #[test]
+    fn flock_time_errors_preserve_expression_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        for (args, message) in [
+            ("-t 1073741824 file", "invalid timeout value: '1073741824'"),
+            ("-t'2**31' file", "invalid timeout value: '2**31'"),
+            ("-i -3 file", "invalid interval value: '-3'"),
+            ("-i0 file", "invalid interval value: '0'"),
+            ("-i 1e14 file", "invalid interval value: '1e14'"),
+            ("-t", "option t requires a numeric timeout"),
+            ("-i", "option i requires a numeric retry interval"),
+        ] {
+            let (status, out, err) = eval_at(
+                &format!("zmodload zsh/system\nzsystem flock {args}"),
+                dir.path(),
+            );
+            assert_eq!(status.last, 1, "{args}");
+            assert!(out.is_empty());
+            assert_eq!(err, format!("zsh:zsystem:2: flock: {message}\n"));
+        }
+    }
+
+    #[test]
+    fn flock_accepts_time_boundaries_and_attached_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        for args in ["-t 1073741823 -i 1e-12", "-rt0 -i1e10", "-t-1 -i 1.0/3"] {
+            let (status, out, err) = eval_at(
+                &format!(
+                    "zmodload zsh/system; : >lock; zsystem flock {args} -ffd lock && zsystem flock -u $fd"
+                ),
+                dir.path(),
+            );
+            assert_eq!(status.last, 0, "{args}: {err}");
+            assert!(out.is_empty() && err.is_empty(), "{args}: {err}");
+        }
+    }
 }
