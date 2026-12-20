@@ -9980,3 +9980,59 @@ fn always_construct_status_does_not_trigger_errexit_again() {
         "Trapped!\n1\n",
     );
 }
+
+#[test]
+fn d08_alias_scope_and_globals() {
+    for (left, right) in [("$(", ")"), ("`", "`")] {
+        for value in ["amber", "violet"] {
+            expect(
+                &format!(
+                    "alias say='print outer'\nalias -g COLOR={value}\nprint \"{left}say COLOR{right}\"\nprint \"{left}alias say='print inner'; eval 'say COLOR'{right}\"\neval 'say COLOR'"
+                ),
+                0,
+                &format!("outer {value}\ninner {value}\nouter {value}\n"),
+            );
+        }
+    }
+}
+
+#[test]
+fn d08_alias_boundaries() {
+    for (source, want) in [
+        (
+            "alias guard='while {false}'\neval 'print pre$(guard :)post'",
+            "prepost\n",
+        ),
+        (
+            "alias wrap='print $('\neval 'print $(wrap print one); wrap print two))'",
+            "one two\n",
+        ),
+        (
+            "alias wrap='print $('\neval 'wrap wrap print nested))'",
+            "nested\n",
+        ),
+        (
+            "alias wrap='print $(' pair='print $(wrap'\neval 'pair print deep))'",
+            "deep\n",
+        ),
+        (
+            "alias -g WRAP='$('\neval 'print $(print WRAP print blue))'",
+            "blue\n",
+        ),
+        (
+            "alias -g STOP='red) tail'\neval 'print $(print start STOP; print done'",
+            "start STOPred tail\ndone\n",
+        ),
+        (
+            "alias wrap='print $('\neval 'print \"`wrap print shade)`\"'",
+            "shade\n",
+        ),
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, want, ""),
+            "{source}"
+        );
+    }
+}

@@ -310,3 +310,41 @@ impl<'a> Lexer<'a> {
         Ok(self.token(start, Kind::Word))
     }
 }
+
+/// Candidate command bodies for alias lookahead, even when the word cannot
+/// yet be parsed. Backquotes are read as a separate command at execution.
+pub fn substitution_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut quote = None;
+    let mut ansi = false;
+    let mut escaped = false;
+    let mut backquote = false;
+    text.char_indices().filter_map(move |(i, c)| {
+        if std::mem::take(&mut escaped) {
+            return None;
+        }
+        match c {
+            '\\' if quote != Some('\'') || ansi => escaped = true,
+            '`' if quote != Some('\'') => backquote = !backquote,
+            _ if backquote => {}
+            c if quote == Some(c) => {
+                quote = None;
+                ansi = false;
+            }
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(c);
+                ansi = c == '\'' && text[..i].ends_with('$');
+            }
+            '$' if quote != Some('\'') => {
+                let mut rest = &text[i + 1..];
+                if quote.is_none() {
+                    rest = rest.trim_start_matches("\\\n");
+                }
+                if rest.starts_with('(') {
+                    return Some(text.len() - rest.len() + 1);
+                }
+            }
+            _ => {}
+        }
+        None
+    })
+}

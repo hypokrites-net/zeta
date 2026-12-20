@@ -1,6 +1,7 @@
 // Follows zsh Src/lex.c and Src/zsh.h; zsh's licence applies, see LICENSE.md.
 pub mod heredoc;
 mod word;
+pub use word::substitution_starts;
 
 use std::{cell::RefCell, collections::HashSet};
 

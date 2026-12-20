@@ -49,3 +49,15 @@ fn redirects_and_comment_context() {
     o.csh_junkie_quotes = true;
     assert!(scan("'a\nb'", Context::Argument, o).is_err());
 }
+
+#[test]
+fn alias_lookahead_respects_quote_boundaries() {
+    for source in [
+        r#""`print $(hidden)`$(visible)""#,
+        r#"$'can\'t $(hidden)'$(visible)"#,
+        "\\$(hidden) $\\\n(visible)",
+    ] {
+        let starts: Vec<_> = substitution_starts(source).collect();
+        assert_eq!(starts, [source.find("visible").unwrap()], "{source}");
+    }
+}

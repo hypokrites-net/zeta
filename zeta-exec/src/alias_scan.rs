@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::VecDeque;
 use zeta_lex::heredoc::HereDoc;
-use zeta_lex::{Context, Kind};
+use zeta_lex::{Context, Kind, substitution_starts};
 
 const MAX_FRAMES: usize = 64;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -102,8 +102,10 @@ fn scan(
     let mut parens = 0usize;
     let mut alias_start = (0, 0);
     let mut probe_bytes = 0usize;
+    // Preserve ordinary aliases for execution, even between two replacements
+    // that each consume a delimiter from the caller.
+    let mut committed = String::new();
     let probe = boundary.is_none()
-        && source.contains("$(")
         && shell
             .aliases
             .values()
@@ -120,11 +122,16 @@ fn scan(
         }
         let context = cursor.context();
         let mut token = look(&frames, context, options, encoding);
-        if probe && frames.len() == 1 && frames[0].alias.is_none() {
+        if probe && !token.as_ref().is_ok_and(|t| !t.raw.contains('$')) {
             let mut resume = 0;
             loop {
-                let frame = &mut frames[0];
-                let tail = &frame.text[frame.pos..];
+                let combined;
+                let tail = if frames.len() == 1 {
+                    &frames[0].text[frames[0].pos..]
+                } else {
+                    combined = joined(&frames);
+                    &combined
+                };
                 let limit = token.as_ref().map_or(tail.len(), |t| t.end);
                 let Some(start) = substitution_starts(&tail[..limit])
                     .find(|&at| at > resume && !tail[at..].starts_with('('))
@@ -142,21 +149,18 @@ fn scan(
                 let Some(body) = scan(shell, &tail[start..], encoding, Some(&mut consumed))? else {
                     continue;
                 };
-                if frame.text.len() - consumed + body.len() > MAX_BYTES {
+                if tail.len() - consumed + body.len() > MAX_BYTES {
                     return Err(Fault::error("alias expansion too large"));
                 }
-                let end = start + consumed;
                 resume = start + body.len();
-                frame
-                    .text
-                    .replace_range(frame.pos + start..frame.pos + end, &body);
+                replace_body(&mut frames, start, consumed, &body);
                 token = look(&frames, context, options, encoding);
                 changed = true;
             }
         }
         let seen = match token {
             Ok(seen) => seen,
-            Err(_) if boundary.is_some() => return Ok(None),
+            Err(_) if boundary.is_some() => break,
             // The parser normally locates the end of $(...). When aliases
             // supply grammar tokens the body may not parse until expanded.
             Err(_) if frames.len() == 1 && frames[0].alias.is_none() => {
@@ -188,11 +192,14 @@ fn scan(
                 .map(|f| f.text.len() - f.pos)
                 .sum::<usize>();
             if seen.start < inserted && seen.end > inserted {
+                committed.push_str(&source[*end..alias_start.0]);
+                committed.push_str(&output[alias_start.1..]);
+                committed.push_str(&seen.gap);
+                committed.push_str(&seen.raw);
                 *end = root.pos + seen.end - inserted;
-                output.push_str(&seen.gap);
-                output.push_str(&seen.raw);
-                output.replace_range(..alias_start.1, &source[..alias_start.0]);
-                return Ok(Some(output));
+                consume(&mut frames, seen.end);
+                cursor.note(&seen);
+                continue;
             }
             if seen.kind == Kind::Operator {
                 match seen.raw.as_str() {
@@ -203,14 +210,15 @@ fn scan(
                             // zsh retains the spelling read before the alias
                             // supplied the substitution terminator.
                             if output.len() == alias_start.1 {
-                                return Ok(None);
+                                break;
                             }
+                            committed.push_str(&source[*end..root.pos]);
                             *end = root.pos;
-                            output.push_str(&joined(&frames[1..]));
-                            output.replace_range(..alias_start.1, &source[..root.pos]);
-                            return Ok(Some(output));
+                            committed.push_str(&output[alias_start.1..]);
+                            committed.push_str(&joined(&frames[1..]));
+                            break;
                         }
-                        return Ok(None);
+                        break;
                     }
                     _ => {}
                 }
@@ -286,7 +294,10 @@ fn scan(
             cursor.drain_heredocs(&mut frames, &mut output)?;
         }
     }
-    if !changed || boundary.is_some() {
+    if boundary.is_some() {
+        return Ok((!committed.is_empty()).then_some(committed));
+    }
+    if !changed {
         return Ok(None);
     }
     // A failed arithmetic scan falls back to two subshells. Expanding
@@ -302,26 +313,6 @@ fn scan(
     Ok(Some(output))
 }
 
-fn substitution_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
-    let mut quote = None;
-    let mut escaped = false;
-    text.char_indices().filter_map(move |(i, c)| {
-        if std::mem::take(&mut escaped) {
-            return None;
-        }
-        match c {
-            '\\' if quote != Some('\'') => escaped = true,
-            c if quote == Some(c) => quote = None,
-            '\'' | '"' | '`' if quote.is_none() => quote = Some(c),
-            '$' if !matches!(quote, Some('\'' | '`')) && text[i..].starts_with("$(") => {
-                return Some(i + 2);
-            }
-            _ => {}
-        }
-        None
-    })
-}
-
 fn expand_substitution(
     shell: &Shell<'_>,
     text: &str,
@@ -333,7 +324,7 @@ fn expand_substitution(
         let end = start + n - 2;
         let body = &text[start..end];
         // Do not recurse on malformed or deeply nested substitutions.
-        if !body.contains("$(")
+        if substitution_starts(body).next().is_none()
             && let Some(expanded) = expand(shell, body, encoding)?
         {
             return Ok(Some((start, end, expanded)));
@@ -391,6 +382,28 @@ fn look(
         gap: text[..token.start].to_string(),
         next_blank,
     })
+}
+
+// The opener and the first command may both come from alias text.
+// Keep its frame active while reading the replacement, consuming only
+// the overlapping bytes from each subsequent frame.
+fn replace_body(frames: &mut [Frame], mut start: usize, mut len: usize, mut body: &str) {
+    for frame in frames.iter_mut().rev() {
+        let available = frame.text.len() - frame.pos;
+        if start >= available {
+            start -= available;
+            continue;
+        }
+        let at = frame.pos + start;
+        let take = len.min(available - start);
+        frame.text.replace_range(at..at + take, body);
+        len -= take;
+        if len == 0 {
+            return;
+        }
+        body = "";
+        start = 0;
+    }
 }
 
 fn joined(frames: &[Frame]) -> String {
