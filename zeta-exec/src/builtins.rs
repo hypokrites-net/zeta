@@ -2750,20 +2750,15 @@ impl Shell<'_> {
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
             {
                 matches.push(("alias", None));
-            } else if command
+            }
+            if !external
+                && (all || matches.is_empty())
                 && let Some(dot) = arg.iter().rposition(|&b| b == b'.')
                 && dot != 0
                 && dot + 1 < arg.len()
-                && let Some(value) = self.suffix_aliases.get(&arg[dot + 1..])
+                && self.suffix_aliases.contains_key(&arg[dot + 1..])
             {
-                let mut out = platform::file(fds, 1)?;
-                if verbose {
-                    out.write_all(&arg[dot + 1..])?;
-                    out.write_all(b" is a suffix alias for ")?;
-                }
-                out.write_all(value)?;
-                writeln!(out)?;
-                continue;
+                matches.push(("suffix alias", Some(arg[dot + 1..].to_vec())));
             }
             if (all || matches.is_empty())
                 && !external
@@ -2814,14 +2809,33 @@ impl Shell<'_> {
             }
             let ascii = self.ascii_locale();
             let mut out = platform::file(fds, 1)?;
-            for (category, path) in matches {
-                if kind {
+            for (category, detail) in matches {
+                if category == "suffix alias"
+                    && let Some(suffix) = &detail
+                {
+                    if kind || verbose || csh {
+                        out.write_all(suffix)?;
+                    }
+                    if kind {
+                        writeln!(out, ": suffix alias")?;
+                        continue;
+                    }
+                    if csh {
+                        out.write_all(b": suffix aliased to ")?;
+                    } else if verbose {
+                        out.write_all(b" is a suffix alias for ")?;
+                    }
+                    out.write_all(&self.suffix_aliases[suffix])?;
+                    writeln!(out)?;
+                } else if kind && category == "alias" && self.global_aliases.contains_key(arg) {
+                    writeln!(out, "{n}: global alias")?;
+                } else if kind {
                     writeln!(out, "{n}: {category}")?;
                 } else if category == "none" {
                     if verbose || csh {
                         writeln!(out, "{n} not found")?;
                     }
-                } else if let Some(p) = path {
+                } else if let Some(p) = detail {
                     if verbose && category == "hashed" {
                         write!(out, "{n} is hashed to ")?;
                     } else if verbose {
