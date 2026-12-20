@@ -343,7 +343,7 @@ fn feature(kind: char, name: &str) -> Option<(usize, usize)> {
     Some((module, id))
 }
 
-fn module_id(name: &str) -> Option<usize> {
+pub(crate) fn module_id(name: &str) -> Option<usize> {
     CATALOG.binary_search_by_key(&name, |m| m.0).ok()
 }
 
