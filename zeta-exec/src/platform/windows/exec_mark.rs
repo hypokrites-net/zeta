@@ -25,7 +25,20 @@ fn stream(path: &Path) -> std::ffi::OsString {
 }
 
 /// Whether `chmod +x` through zeta marked this regular file.
+/// A symbolic link carries its target's mark, as a Unix link its target's mode.
 pub(crate) fn marked(path: &Path) -> bool {
+    let target;
+    let path = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        match std::fs::canonicalize(path) {
+            Ok(resolved) => {
+                target = resolved;
+                target.as_path()
+            }
+            Err(_) => return false,
+        }
+    } else {
+        path
+    };
     std::fs::symlink_metadata(stream(path)).is_ok_and(|m| m.is_file())
 }
 
@@ -197,6 +210,29 @@ mod tests {
                 String::from_utf8_lossy(mode)
             );
         }
+    }
+
+    // T991: B13whence; a link chain to a marked file is executable, as on Unix.
+    #[test]
+    fn a_symbolic_link_carries_its_targets_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::write(&real, b"").unwrap();
+        let link = tmp.path().join("link");
+        let chain = tmp.path().join("chain");
+        if std::os::windows::fs::symlink_file("real", &link).is_err() {
+            eprintln!("skipped: symbolic links need developer mode or elevation");
+            return;
+        }
+        std::os::windows::fs::symlink_file("link", &chain).unwrap();
+        assert!(!marked(&chain));
+        set_mark(&real, true).unwrap();
+        assert!(marked(&link) && marked(&chain));
+        set_mark(&real, false).unwrap();
+        assert!(!marked(&chain));
+        let dangling = tmp.path().join("dangling");
+        std::os::windows::fs::symlink_file("missing", &dangling).unwrap();
+        assert!(!marked(&dangling));
     }
 
     #[test]

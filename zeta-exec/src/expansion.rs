@@ -1007,10 +1007,11 @@ pub(super) fn display_quoted(word: &[u8], extended: bool, rc_quotes: bool) -> Ve
     if word.iter().any(u8::is_ascii_control) || std::str::from_utf8(word).is_err() {
         return dollar_quote(word, true);
     }
+    // hasspecial: SPECCHARS marks = # ^ ~ special anywhere in the word.
     if !word
         .iter()
         .enumerate()
-        .any(|(i, &b)| needs_backslash(b, i == 0, extended))
+        .any(|(i, &b)| needs_backslash(b, i == 0, extended) || b"=#^~".contains(&b))
     {
         return word.to_vec();
     }
@@ -2440,9 +2441,17 @@ impl Shell<'_> {
             }
         } else if nested {
             self.expand_depth += 1;
+            let inner = &name[2..name.len() - 1];
+            // zsh: a nested ${(P)name} names the target parameter, so an outer
+            // subscript selects from it even inside double quotes.
+            let reference = rest.starts_with('[')
+                && !quoted_nested
+                && inner.strip_prefix("(P)").is_some_and(|n| {
+                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
             let result = self.parameter(
-                &name[2..name.len() - 1],
-                explicitly_quoted || quoted_nested,
+                inner,
+                !reference && (explicitly_quoted || quoted_nested),
                 Mode::Argument,
                 fds,
                 &mut ParameterSyntax::default(),

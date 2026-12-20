@@ -1994,6 +1994,28 @@ fn quoted_association_keys() {
     );
 }
 
+// T991: V12zparseopts' order_assoc; a nested ${(P)name} names the
+// parameter, so the outer subscript selects from it inside double quotes too.
+#[test]
+fn quoted_nested_indirect_reference_takes_the_outer_subscript() {
+    expect(
+        r#"typeset -A o; o=(b 1 x 2); n=o; a=(p q r); m=a
+           print -r -- "<${${(P)n}[x]}>" "<${(q-)${(P)n}[b]}>" "<${${(P)m}[2]}>" "<${${a}[2]}>" "<${${(P)n}}>""#,
+        0,
+        "<2> <1> <q> < > <1 2>\n",
+    );
+}
+
+// T991: (q+) quotes as quotedzputs: = # ^ ~ are special anywhere.
+#[test]
+fn quote_plus_quotes_words_with_special_characters_inside() {
+    expect(
+        r#"x=--foo=; y=a#b; z=a^b; w=a~b; v=a%b; print -r -- ${(q+)x} ${(q+)y} ${(q+)z} ${(q+)w} ${(q+)v} ${(q-)x}"#,
+        0,
+        "'--foo=' 'a#b' 'a^b' 'a~b' a%b --foo=\n",
+    );
+}
+
 #[test]
 fn nested_association_keys_preserve_escaped_quotes() {
     expect(
