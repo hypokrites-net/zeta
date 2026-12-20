@@ -406,10 +406,7 @@ mod tests {
     fn parse_lookahead_compiled() {
         let owned = toks(&["/a/", "%b%"]);
         let (g, _start, _end) = parse_ok(&owned);
-        assert!(matches!(
-            first_match(&g),
-            Node::Match { look: Some(_), .. }
-        ));
+        assert!(matches!(first_match(&g), Node::Match { look: Some(_), .. }));
     }
 
     #[test]

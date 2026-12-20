@@ -300,6 +300,13 @@ impl Parser<'_> {
                 '(' if self.extended && !disabled(self.disabled, '#') && self.eat('#') => {
                     while !self.eat(')') {
                         match self.take()? {
+                            // Filename qualifiers have no effect in a string pattern.
+                            'q' => {
+                                while !self.eat(')') {
+                                    self.take()?;
+                                }
+                                break;
+                            }
                             'i' => flags.case = Case::Fold,
                             'l' => flags.case = Case::Lower,
                             'I' => flags.case = Case::Exact,
