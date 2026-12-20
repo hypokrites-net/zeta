@@ -607,6 +607,34 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
+            // zle -T tc func installs, zle -Tr tc removes and zle -LT lists
+            // the capability transformation (Src/Zle/zle_thingy.c).
+            b"-T" | b"-Tr" | b"-LT" | b"-TL" => {
+                if name != b"-T" && name != b"-Tr" {
+                    if let Some(func) = &self.tc_transform {
+                        let mut out = platform::file(fds, 1)?;
+                        out.write_all(b"zle -T tc ")?;
+                        out.write_all(&expansion::quote_bytes(func))?;
+                        writeln!(out)?;
+                    }
+                    return Ok(0);
+                }
+                match (name == b"-Tr", args) {
+                    (false, [kind, func]) if kind == b"tc" => {
+                        self.tc_transform = Some(func.clone());
+                        Ok(0)
+                    }
+                    (true, [kind]) if kind == b"tc" => {
+                        self.tc_transform = None;
+                        Ok(0)
+                    }
+                    (_, [kind, ..]) if kind != b"tc" => Err(Fault::error(format!(
+                        "invalid transformation type: {}",
+                        String::from_utf8_lossy(kind)
+                    ))),
+                    _ => Err(Fault::error("wrong number of arguments")),
+                }
+            }
             _ if self.editor.is_none() => Err(Fault::error(
                 "widgets can only be called when ZLE is active",
             )),
@@ -687,6 +715,52 @@ impl Shell<'_> {
                 self.invoke(&String::from_utf8_lossy(name), args, fds)
             }
         }
+    }
+    /// Paint a frame. With zle -T tc, each terminal capability in the
+    /// output is replaced by $REPLY from the transformation function, called
+    /// with the termcap name and any count, as zsh's tcout_via_func does.
+    fn paint_frame(
+        &mut self,
+        fds: &Descriptors,
+        term: &mut impl Terminal,
+        frame: &Redisplay,
+        paint: &mut impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.transformed(fds, term, |t| paint(t, frame))
+    }
+    fn transformed(
+        &mut self,
+        fds: &Descriptors,
+        term: &mut impl Terminal,
+        write: impl FnOnce(&mut dyn Terminal) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(func) = self.tc_transform.clone() else {
+            return write(term);
+        };
+        let mut capture = Capture {
+            size: term.size()?,
+            output: Vec::new(),
+        };
+        write(&mut capture)?;
+        let mut out = Vec::new();
+        for piece in capabilities(&capture.output) {
+            match piece {
+                Piece::Text(text) => out.extend_from_slice(text),
+                Piece::Cap(name, count) => {
+                    let mut args = vec![name.as_bytes().to_vec()];
+                    args.extend(count.map(|n| n.to_string().into_bytes()));
+                    if self.functions.contains_key(func.as_slice()) {
+                        if let Err(error) = self.call_function(&func, &args, fds) {
+                            self.report(error, fds, None);
+                        }
+                        if let Some(reply) = self.get("REPLY") {
+                            out.extend_from_slice(&reply.scalar());
+                        }
+                    }
+                }
+            }
+        }
+        term.write(&out)
     }
     fn editor_hook(
         &mut self,
@@ -1359,8 +1433,18 @@ impl Interactive {
                     let editor = self.shell.editor.as_mut().unwrap();
                     editor.terminal_pending = term.pending_input();
                     editor.queued = decoder.queued();
-                    self.shell
-                        .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
+                    let exiting = self.shell.jump == Some(Jump::Exit);
+                    let e = self.shell.editor.as_mut().unwrap();
+                    e.deferred_paint =
+                        !(first_paint && integration.prompt) && typeahead(e, &decoder, exiting);
+                    // As zsh's zlecore, the redraw hook follows each executed
+                    // key with no keys pushed back, not the line's first
+                    // refresh and not after the line is done (X04: a hook
+                    // that sets BUFFER must not fill a prompt or block EOF).
+                    if !first_paint && decoder.queued() == 0 && e.result == Outcome::Editing {
+                        self.shell
+                            .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
+                    }
                     let last_prompt = self.shell.options.contains("alwayslastprompt");
                     let nearcolor = self.shell.nearcolor_mode();
                     let hlgroups = self
@@ -1368,14 +1452,13 @@ impl Interactive {
                         .modules
                         .available('p', ".zle.hlgroups")
                         .then(|| self.shell.hlgroups.0.clone());
-                    let exiting = self.shell.jump == Some(Jump::Exit);
                     let e = self.shell.editor.as_mut().unwrap();
-                    e.deferred_paint =
-                        !(first_paint && integration.prompt) && typeahead(e, &decoder, exiting);
                     if !e.deferred_paint {
                         let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
-                        paint(term, &frame)?;
+                        self.shell
+                            .paint_frame(&self.fds, term, &frame, &mut paint)?;
                     }
+                    let e = self.shell.editor.as_mut().unwrap();
                     if e.result != Outcome::Editing || exiting {
                         break;
                     }
@@ -1412,7 +1495,8 @@ impl Interactive {
                 self.shell
                     .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
                 cursor.lock().unwrap().reset(term)?;
-                display.finish(term)
+                let fds = &self.fds;
+                self.shell.transformed(fds, term, |t| display.finish(t))
             })();
             let keys = if modkeys {
                 term.write(b"\x1b[>4m")
@@ -1830,24 +1914,32 @@ impl Shell<'_> {
             } else {
                 self.editor_hook("zle-line-init", fds, term, &mut paint);
             }
+            let mut first_refresh = true;
             loop {
                 let editor = self.editor.as_mut().unwrap();
                 editor.terminal_pending = term.pending_input();
                 editor.queued = decoder.queued();
-                self.editor_hook("zle-line-pre-redraw", fds, term, &mut paint);
+                let exiting = self.jump == Some(Jump::Exit);
+                let e = self.editor.as_mut().unwrap();
+                e.deferred_paint = typeahead(e, &decoder, exiting);
+                if !std::mem::take(&mut first_refresh)
+                    && decoder.queued() == 0
+                    && e.result == Outcome::Editing
+                {
+                    self.editor_hook("zle-line-pre-redraw", fds, term, &mut paint);
+                }
                 let last_prompt = self.options.contains("alwayslastprompt");
                 let nearcolor = self.nearcolor_mode();
                 let hlgroups = self
                     .modules
                     .available('p', ".zle.hlgroups")
                     .then(|| self.hlgroups.0.clone());
-                let exiting = self.jump == Some(Jump::Exit);
                 let e = self.editor.as_mut().unwrap();
-                e.deferred_paint = typeahead(e, &decoder, exiting);
                 if !e.deferred_paint {
                     let frame = Redisplay::take(e, last_prompt, hlgroups, nearcolor);
-                    paint(term, &frame)?;
+                    self.paint_frame(fds, term, &frame, &mut paint)?;
                 }
+                let e = self.editor.as_mut().unwrap();
                 if e.result != Outcome::Editing || exiting {
                     break;
                 }
@@ -1871,7 +1963,7 @@ impl Shell<'_> {
                 self.editor_hook("zle-line-finish", fds, term, &mut paint);
             }
             cursor.lock().unwrap().reset(term)?;
-            display.finish(term)
+            self.transformed(fds, term, |t| display.finish(t))
         })();
         let restore = cursor.into_inner().unwrap().finish(self, term);
         let e = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
@@ -1914,4 +2006,104 @@ fn dynamic_prefix_uses_shell_characters_and_rejects_bad_lengths() {
             .unwrap();
         assert_eq!(sh.expand_prompt_percent("%~", &session.fds), expected);
     }
+}
+
+/// Collects one frame's output so capabilities can be transformed.
+struct Capture {
+    size: (usize, usize),
+    output: Vec<u8>,
+}
+impl Terminal for Capture {
+    fn enter(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        Ok(self.size)
+    }
+    fn read(&mut self, _: Option<std::time::Duration>) -> io::Result<terminal::Input> {
+        Ok(terminal::Input::Timeout)
+    }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.output.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Piece<'a> {
+    Text(&'a [u8]),
+    Cap(&'static str, Option<usize>),
+}
+
+/// Split display output into text (attributes included, as zsh sets those
+/// without tcout) and the cursor and erase capabilities zsh sends by tcout.
+fn capabilities(mut bytes: &[u8]) -> Vec<Piece<'_>> {
+    let mut pieces = Vec::new();
+    let mut text = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let Some(csi) = rest.strip_prefix(b"\x1b[") else {
+            i += 1;
+            continue;
+        };
+        let params = csi.iter().take_while(|b| b.is_ascii_digit()).count();
+        let Some(&end) = csi.get(params) else { break };
+        let count = std::str::from_utf8(&csi[..params])
+            .ok()
+            .and_then(|n| n.parse().ok());
+        let step = |one: &'static str, many: &'static str| match count {
+            None | Some(1) => Some((one, None)),
+            Some(n) => Some((many, Some(n))),
+        };
+        let cap = match (end, count) {
+            (b'K', None) => Some(("ce", None)),
+            (b'J', None) => Some(("cd", None)),
+            (b'J', Some(2)) => Some(("cl", None)),
+            (b'H', None) => Some(("ho", None)),
+            (b'A', _) => step("up", "UP"),
+            (b'B', _) => step("do", "DO"),
+            (b'C', _) => step("nd", "RI"),
+            (b'D', _) => step("le", "LE"),
+            _ => None,
+        };
+        let length = 2 + params + 1;
+        if let Some((name, count)) = cap {
+            if text < i {
+                pieces.push(Piece::Text(&bytes[text..i]));
+            }
+            pieces.push(Piece::Cap(name, count));
+            bytes = &bytes[i + length..];
+            i = 0;
+            text = 0;
+        } else {
+            i += length;
+        }
+    }
+    if text < bytes.len() {
+        pieces.push(Piece::Text(&bytes[text..]));
+    }
+    pieces
+}
+
+#[cfg(test)]
+#[test]
+fn transformation_sees_capabilities_and_keeps_attributes() {
+    assert_eq!(
+        capabilities(b"\x1b[0m\x1b[Kab\x1b[3A\r\x1b[1C\x1b[32mc\x1b[2J\x1b[H"),
+        [
+            Piece::Text(b"\x1b[0m"),
+            Piece::Cap("ce", None),
+            Piece::Text(b"ab"),
+            Piece::Cap("UP", Some(3)),
+            Piece::Text(b"\r"),
+            Piece::Cap("nd", None),
+            Piece::Text(b"\x1b[32mc"),
+            Piece::Cap("cl", None),
+            Piece::Cap("ho", None),
+        ]
+    );
 }

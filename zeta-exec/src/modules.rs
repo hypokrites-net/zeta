@@ -187,7 +187,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
         ],
         true,
     ),
-    ("zsh/termcap", &["b:echotc"], true),
+    ("zsh/termcap", &["b:echotc", "p:termcap"], true),
     ("zsh/terminfo", &["p:terminfo", "b:echoti"], true),
     (
         "zsh/watch",

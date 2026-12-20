@@ -71,10 +71,7 @@ impl Console {
             check(libc::ioctl(0, libc::TIOCGWINSZ, ws.as_mut_ptr()))?;
             ws.assume_init()
         };
-        Ok((
-            usize::from(size.ws_col).max(1),
-            usize::from(size.ws_row).max(1),
-        ))
+        Ok(window_size(size.ws_col, size.ws_row))
     }
     pub(super) fn input(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         let start = Instant::now();
@@ -247,4 +244,19 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
     assert_eq!(modes(fd).c_lflag & libc::ICANON, libc::ICANON);
     assert_eq!(modes(fd).c_iflag & libc::IXON, libc::IXON);
+}
+
+/// A pty that was never sized reports 0x0. Like zsh, which keeps its
+/// termcap co/li sizes then, draw on 80x24 rather than one column (X04).
+fn window_size(cols: u16, rows: u16) -> (usize, usize) {
+    let or = |n: u16, default: usize| if n == 0 { default } else { usize::from(n) };
+    (or(cols, 80), or(rows, 24))
+}
+
+#[cfg(test)]
+#[test]
+fn an_unsized_pty_draws_on_eighty_columns() {
+    assert_eq!(window_size(0, 0), (80, 24));
+    assert_eq!(window_size(132, 0), (132, 24));
+    assert_eq!(window_size(1, 2), (1, 2));
 }

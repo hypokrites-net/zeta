@@ -254,17 +254,31 @@ fn decode_key(key: KEY_EVENT_RECORD, surrogate: &mut Option<u16>, mut emit: impl
         *surrogate = Some(unit);
         return;
     }
+    let meta = meta_prefix(key.bKeyDown != 0, key.dwControlKeyState, unit);
     let units = surrogate.take().into_iter().chain(Some(unit));
     for c in char::decode_utf16(units) {
-        let mut buf = [0; 4];
-        let bytes = c
+        let mut buf = [0; 5];
+        let start = usize::from(!meta);
+        buf[0] = 0x1b;
+        let n = c
             .unwrap_or(char::REPLACEMENT_CHARACTER)
-            .encode_utf8(&mut buf)
-            .as_bytes();
+            .encode_utf8(&mut buf[1..])
+            .len();
         for _ in 0..key.wRepeatCount.max(1) {
-            emit(bytes);
+            emit(&buf[start..=n]);
         }
     }
+}
+
+/// ConPTY turns an ESC followed at once by another key (typed ahead, or a
+/// terminal's meta encoding) into one Alt-modified key event. Restore the
+/// ESC, as a Unix tty would deliver it, so vi-cmd-mode and meta bindings
+/// still see it (X05: `0\e\C-n`). AltGr (right Alt with left Ctrl) composes
+/// printable text and is not meta; it never yields a control character.
+fn meta_prefix(down: bool, state: u32, unit: u16) -> bool {
+    let alt = state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
+    let altgr = state & RIGHT_ALT_PRESSED != 0 && state & LEFT_CTRL_PRESSED != 0;
+    down && alt && (unit < 0x20 || unit == 0x7f || !altgr)
 }
 
 fn text_event(down: bool, virtual_key: u16, unit: u16) -> bool {
@@ -279,6 +293,34 @@ fn alt_release_delivers_composed_text_once() {
     assert!(!text_event(false, 0x12, 0));
     assert!(text_event(true, 0x41, 65));
     assert!(!text_event(false, 0x41, 65));
+}
+
+#[cfg(test)]
+#[test]
+fn alt_keys_keep_the_escape_conpty_folded_into_them() {
+    let key = |down: bool, state: u32, unit: u16| {
+        let mut k = KEY_EVENT_RECORD::default();
+        k.bKeyDown = i32::from(down);
+        k.wRepeatCount = 1;
+        k.wVirtualKeyCode = 0x12;
+        k.dwControlKeyState = state;
+        k.uChar.UnicodeChar = unit;
+        let mut out = Vec::new();
+        decode_key(k, &mut None, |b| out.extend_from_slice(b));
+        out
+    };
+    assert_eq!(
+        key(true, LEFT_ALT_PRESSED | LEFT_CTRL_PRESSED, 0x0e),
+        b"\x1b\x0e"
+    );
+    assert_eq!(key(true, LEFT_ALT_PRESSED, u16::from(b'2')), b"\x1b2");
+    assert_eq!(key(true, 0, u16::from(b'2')), b"2");
+    // AltGr composes text; an Alt release delivers composed text unprefixed.
+    assert_eq!(
+        key(true, RIGHT_ALT_PRESSED | LEFT_CTRL_PRESSED, '€' as u16),
+        "€".as_bytes()
+    );
+    assert_eq!(key(false, LEFT_ALT_PRESSED, '€' as u16), "€".as_bytes());
 }
 
 #[cfg(test)]

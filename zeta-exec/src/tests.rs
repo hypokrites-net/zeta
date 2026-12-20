@@ -8602,6 +8602,36 @@ fn echotc_maps_terminal_names() {
 }
 
 #[test]
+fn termcap_parameter_reads_strings_and_colours_from_terminfo() {
+    // A compiled entry: legacy magic, 14 numbers (max_colors is index 13)
+    // and 40 strings (exit_attribute_mode, termcap me, is index 39).
+    let mut entry = Vec::new();
+    for v in [0x11au16, 3, 0, 14, 40, 4] {
+        entry.extend(v.to_le_bytes());
+    }
+    entry.extend(b"xt\0\0");
+    for i in 0..14u16 {
+        entry.extend(if i == 13 { 256u16 } else { 0xffff }.to_le_bytes());
+    }
+    for i in 0..40u16 {
+        entry.extend(if i == 39 { 0u16 } else { 0xffff }.to_le_bytes());
+    }
+    entry.extend(b"\x1b[m\0");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("x")).unwrap();
+    std::fs::write(dir.path().join("x").join("xt"), entry).unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    expect(
+        &format!(
+            "export TERMINFO='{root}' TERM=xt; print ${{+termcap}} $termcap[Co]; \
+             print -r ${{(V)termcap[me]}}; echotc me"
+        ),
+        0,
+        "1 256\n^[[m\n\x1b[m",
+    );
+}
+
+#[test]
 fn diagnostic_tables_and_patterns() {
     let (_, out, err) = eval("alias probe=yes; hashinfo; mem -v; patdebug 'a*' '[a-z]?'");
     assert!(err.is_empty(), "{err}");

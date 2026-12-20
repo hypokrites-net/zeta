@@ -377,6 +377,41 @@ fn assoc<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Data {
 
 // The compiled terminfo header has six little-endian 16-bit fields.
 // The wide-number format changes only the width of numeric capabilities.
+/// Termcap names of the terminfo strings zeta reads (Src/Modules/termcap.c).
+const TERMCAP_NAMES: &[(&str, &str)] = &[
+    ("bl", "bel"),
+    ("cr", "cr"),
+    ("cl", "clear"),
+    ("ce", "el"),
+    ("cd", "ed"),
+    ("ho", "home"),
+    ("vi", "civis"),
+    ("ve", "cnorm"),
+    ("vs", "cvvis"),
+    ("up", "cuu1"),
+    ("do", "cud1"),
+    ("le", "cub1"),
+    ("bc", "cub1"),
+    ("nd", "cuf1"),
+    ("ku", "kcuu1"),
+    ("kd", "kcud1"),
+    ("kl", "kcub1"),
+    ("kr", "kcuf1"),
+    ("kh", "khome"),
+    ("@7", "kend"),
+    ("kI", "kich1"),
+    ("kD", "kdch1"),
+    ("kP", "kpp"),
+    ("kN", "knp"),
+    ("mb", "blink"),
+    ("md", "bold"),
+    ("me", "sgr0"),
+    ("so", "smso"),
+    ("se", "rmso"),
+    ("us", "smul"),
+    ("ue", "rmul"),
+];
+
 fn compiled_caps(data: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
     let short = |i: usize| Some(u16::from_le_bytes(data.get(i..i + 2)?.try_into().ok()?));
     let width = match short(0)? {
@@ -708,6 +743,7 @@ impl Shell<'_> {
             ])),
             "langinfo" => self.locale_info(),
             "terminfo" => Data::association(self.terminal_caps()),
+            "termcap" => Data::association(self.termcap_caps()),
             "ZCURSES_WINDOWS" | "zcurses_windows" => self.modules.curses.names(),
             "ZCURSES_ATTRS" | "zcurses_attrs" => curses::attributes(),
             "mapfile" => Data::association(self.mapfile_scan(false)),
@@ -843,6 +879,21 @@ impl Shell<'_> {
             }
         }
         Some(zle::NearColor::Colors256)
+    }
+    /// $termcap: the terminfo strings under their termcap names, and the
+    /// colour count as Co, as zsh/termcap reads them from the database.
+    fn termcap_caps(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let info = self.terminal_caps();
+        let mut caps: BTreeMap<Vec<u8>, Vec<u8>> = TERMCAP_NAMES
+            .iter()
+            .filter_map(|(tc, name)| {
+                Some((tc.as_bytes().to_vec(), info.get(name.as_bytes())?.clone()))
+            })
+            .collect();
+        if let Some(colors) = self.terminal_colors(&self.current("TERM").data.scalar()) {
+            caps.insert(b"Co".to_vec(), colors.to_string().into_bytes());
+        }
+        caps
     }
     fn terminal_colors(&self, term: &[u8]) -> Option<u32> {
         if term.is_empty()
@@ -2135,37 +2186,10 @@ impl Shell<'_> {
                 writeln!(out, "{v}")?;
                 return Ok(0);
             }
-            b"bl" => "bel",
-            b"cr" => "cr",
-            b"cl" => "clear",
-            b"ce" => "el",
-            b"cd" => "ed",
-            b"ho" => "home",
-            b"vi" => "civis",
-            b"ve" => "cnorm",
-            b"vs" => "cvvis",
-            b"up" => "cuu1",
-            b"do" => "cud1",
-            b"le" | b"bc" => "cub1",
-            b"nd" => "cuf1",
-            b"ku" => "kcuu1",
-            b"kd" => "kcud1",
-            b"kl" => "kcub1",
-            b"kr" => "kcuf1",
-            b"kh" => "khome",
-            b"@7" => "kend",
-            b"kI" => "kich1",
-            b"kD" => "kdch1",
-            b"kP" => "kpp",
-            b"kN" => "knp",
-            b"mb" => "blink",
-            b"md" => "bold",
-            b"me" => "sgr0",
-            b"so" => "smso",
-            b"se" => "rmso",
-            b"us" => "smul",
-            b"ue" => "rmul",
-            _ => return Ok(1),
+            other => match TERMCAP_NAMES.iter().find(|(tc, _)| tc.as_bytes() == other) {
+                Some((_, info)) => *info,
+                None => return Ok(1),
+            },
         };
         let Some(value) = caps.get(key.as_bytes()) else {
             return Ok(1);

@@ -2749,3 +2749,73 @@ fn compset_quoted_words() {
     t.keys(b"pick \"git che\"\x02\t");
     assert_eq!(play(&mut s, &mut t, false).0, "pick \"git checkout\"");
 }
+
+fn without_attributes(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    let mut out = String::new();
+    let mut rest = text.as_ref();
+    while let Some(at) = rest.find("\x1b[") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 2..];
+        let end = tail
+            .find(|c: char| ('@'..='~').contains(&c))
+            .unwrap_or(tail.len() - 1);
+        if !tail[end..].starts_with('m') {
+            out.push_str(&rest[at..at + 3 + end]);
+        }
+        rest = &tail[end + 1..];
+    }
+    out + rest
+}
+
+#[test]
+fn tc_transformation_replaces_each_terminal_capability() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"PS1=; tcfunc() { REPLY="<$1${2:+:$2}>" }; zle -T tc tcfunc"#,
+    );
+    let mut t = Scripted::default();
+    t.keys(b": abcd\x02\x02\x02x\r");
+    s.edit(&mut t).unwrap();
+    let painted = without_attributes(&t.output);
+    assert!(!painted.contains("\x1b["), "{painted:?}");
+    assert!(
+        painted.contains("<RI:") || painted.contains("<nd>"),
+        "{painted:?}"
+    );
+    eval(&mut s, "zle -LT >&2; zle -Tr tc; zle -LT");
+    assert_eq!(output(&s, 2), "zle -T tc tcfunc\n");
+    assert_eq!(output(&s, 1), "");
+}
+
+#[test]
+fn redraw_hook_waits_for_the_first_key() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "PS1=; zle-line-pre-redraw() { BUFFER=hooked }; zle -N zle-line-pre-redraw",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x04");
+    s.edit(&mut t).unwrap();
+    let painted = String::from_utf8_lossy(&t.output);
+    assert!(!painted.contains("hooked"), "{painted:?}");
+}
+
+#[test]
+fn widget_lists_region_highlight_at_its_own_level() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "PS1=; w() { region_highlight=( '0 1 bold memo=m,x' ); typeset -p region_highlight }
+         zle -N w; bindkey '^A' w",
+    );
+    let mut t = Scripted::default();
+    t.keys(b"\x01\x15\r");
+    s.edit(&mut t).unwrap();
+    assert_eq!(
+        output(&s, 1),
+        "typeset -a region_highlight=( '0 1 bold memo=m' )\n"
+    );
+}

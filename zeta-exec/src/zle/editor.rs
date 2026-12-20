@@ -412,7 +412,12 @@ impl Editor {
             return Some(Ok(()));
         }
         if name == "region_highlight" {
-            self.regions = value.clone().fields();
+            self.regions = value
+                .clone()
+                .fields()
+                .iter()
+                .map(|r| region_entry(r))
+                .collect();
             return Some(Ok(()));
         }
         if !matches!(
@@ -640,5 +645,40 @@ impl Editor {
             at
         };
         self.line.splice(at..end, &chars);
+    }
+}
+
+/// zsh keeps a region_highlight entry as its start, end and attributes plus
+/// a memo that ends at a comma, a blank or a NUL; later fields are dropped
+/// (Src/Zle/zle_refresh.c set_region_highlight).
+fn region_entry(raw: &[u8]) -> Vec<u8> {
+    let raw = raw.split(|b| *b == 0).next().unwrap_or_default();
+    let blank = |b: &u8| matches!(b, b' ' | b'\t');
+    let mut fields = raw.split(blank).filter(|f| !f.is_empty());
+    let (Some(start), Some(end), Some(spec)) = (fields.next(), fields.next(), fields.next()) else {
+        return raw.to_vec();
+    };
+    let mut entry = [start, end, spec].join(&b' ');
+    if let Some(memo) = fields.next().and_then(|f| f.strip_prefix(b"memo=")) {
+        entry.extend_from_slice(b" memo=");
+        entry.extend(memo.iter().take_while(|b| **b != b','));
+    }
+    entry
+}
+
+#[cfg(test)]
+#[test]
+fn region_entries_keep_one_memo_up_to_its_end() {
+    for (raw, kept) in [
+        (
+            "0 4 fg=green memo=someplugin",
+            "0 4 fg=green memo=someplugin",
+        ),
+        ("0 4 fg=green memo=a,future=b", "0 4 fg=green memo=a"),
+        ("0 4 fg=green memo=a fifth", "0 4 fg=green memo=a"),
+        ("0 4 fg=green memo=so\0me", "0 4 fg=green memo=so"),
+        ("0 4 bold", "0 4 bold"),
+    ] {
+        assert_eq!(region_entry(raw.as_bytes()), kept.as_bytes(), "{raw}");
     }
 }

@@ -1881,7 +1881,12 @@ impl Shell<'_> {
                     continue;
                 }
                 let mut out = platform::file(fds, 1)?;
-                let local = self.scopes.last().is_some_and(|s| s.contains_key(name));
+                // zsh makes the zle parameters at the widget's own level.
+                let local = self.scopes.last().is_some_and(|s| s.contains_key(name))
+                    || self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| e.parameter(name).is_some());
                 let command = if p.exported && local {
                     "local"
                 } else if p.exported && matches!(p.data, Data::Scalar(_)) {
