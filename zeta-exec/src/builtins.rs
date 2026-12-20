@@ -3502,6 +3502,10 @@ impl Shell<'_> {
         if !OPTION_NAMES.contains(&key) {
             return Err(Fault::error(format!("no such option: {name}")));
         }
+        #[cfg(windows)]
+        if key == "hup" {
+            self.update_job_hup(enable);
+        }
         if enable {
             self.options.insert(key);
         } else {

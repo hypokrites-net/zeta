@@ -1876,6 +1876,14 @@ impl Shell<'_> {
         }
         Ok(false)
     }
+    #[cfg(windows)]
+    pub(super) fn update_job_hup(&self, enabled: bool) {
+        if !self.inherited_jobs {
+            for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
+                platform::protect_programs(&job.stages(), !enabled);
+            }
+        }
+    }
     // Src/signals.c killrunjobs: only running jobs get SIGHUP. A stopped
     // job is left to the kernel, which hangs up and continues an orphaned
     // stopped process group when the shell exits.
@@ -2044,6 +2052,10 @@ impl Shell<'_> {
             JobState::Running,
         );
         self.jobs.spawned(id);
+        #[cfg(windows)]
+        if item.end == Terminator::Disown || !self.options.contains_id(opt!("hup")) {
+            platform::protect_programs(&self.jobs.entries[&id].stages(), true);
+        }
         if item.end == Terminator::Disown {
             self.jobs.remove(id);
         } else if self.options.contains_id(opt!("monitor")) {
@@ -2074,7 +2086,7 @@ impl Shell<'_> {
                 if let Some(code) = child.event(false)?.and_then(JobState::exit_status) {
                     break Ok(code);
                 }
-                if signals::pending() {
+                if self.signal_ready() {
                     self.pending_signals(fds);
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -2128,7 +2140,7 @@ impl Shell<'_> {
                     return Ok(state);
                 }
                 if let Some(fds) = trap_fds {
-                    if signals::pending() {
+                    if self.signal_ready() {
                         self.pending_signals(fds);
                     }
                     thread::sleep(Duration::from_millis(5));
@@ -2484,6 +2496,8 @@ impl Shell<'_> {
                     if flags.contains('r') && state != JobState::Running {
                         continue;
                     }
+                    #[cfg(windows)]
+                    platform::protect_programs(&job.stages(), true);
                     if flags.contains('h') {
                         self.jobs.entries.get_mut(&id).unwrap().no_hup = true;
                     } else {

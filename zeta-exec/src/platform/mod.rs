@@ -249,7 +249,7 @@ pub(crate) fn get_limit(_: u32) -> io::Result<[u64; 2]> {
 #[cfg(target_os = "linux")]
 pub(crate) use unix::locale_info;
 #[cfg(windows)]
-pub(crate) use windows::validate_limit;
+pub(crate) use windows::{end_programs, protect_programs, validate_limit};
 
 pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
     let t = calendar_time(start, false)?;
@@ -383,6 +383,8 @@ pub(crate) struct Environment {
     #[cfg(test)]
     pub(crate) worker_probe: Option<Arc<WorkerProbe>>,
     #[cfg(windows)]
+    pub(crate) signal_owners: Vec<u32>,
+    #[cfg(windows)]
     pub(crate) launch_slot: Option<Arc<std::sync::OnceLock<Child>>>,
     pub clear_for_exec: bool,
     pub use_default_path: bool,
@@ -432,6 +434,8 @@ impl Environment {
             worker_probe: None,
             #[cfg(test)]
             substitution_tty: None,
+            #[cfg(windows)]
+            signal_owners: Vec::new(),
             #[cfg(windows)]
             launch_slot: None,
             clear_for_exec: false,

@@ -27,6 +27,9 @@ static SERVING: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 pub(crate) struct Subshell {
     pid: u32,
+    // Earlier pipeline stages run in nested subshells. A signal to any
+    // enclosing subshell must also reach their external programs.
+    pub(crate) lineage: Vec<u32>,
     handle: OnceLock<Option<liminal_net::signals::Handle>>,
 }
 
@@ -36,7 +39,7 @@ impl Subshell {
         pid > 0 && pid & 0x4000_0001 == 0x4000_0001
     }
 
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(parent: Option<&Self>) -> Self {
         static NEXT: OnceLock<AtomicU32> = OnceLock::new();
         // Randomize the starting point across processes, then walk the
         // upper half of the signed pid space without reusing live ids.
@@ -44,8 +47,12 @@ impl Subshell {
             use std::hash::BuildHasher;
             AtomicU32::new(std::hash::RandomState::new().hash_one(std::process::id()) as u32)
         });
+        let pid = (next.fetch_add(2, Ordering::Relaxed) & 0x3fff_ffff) | 0x4000_0001;
+        let mut lineage = parent.map(|p| p.lineage.clone()).unwrap_or_default();
+        lineage.push(pid);
         Self {
-            pid: (next.fetch_add(2, Ordering::Relaxed) & 0x3fff_ffff) | 0x4000_0001,
+            pid,
+            lineage,
             handle: OnceLock::new(),
         }
     }
@@ -65,6 +72,10 @@ impl Subshell {
     }
 
     pub(crate) fn terminated(&self, signal: Signal) {
+        drop(crate::platform::end_programs(
+            Some(self.pid),
+            signal.number(),
+        ));
         if let Some(Some(handle)) = self.handle.get() {
             handle.report_exit(Exit::Signaled(signal));
         }
@@ -141,6 +152,8 @@ fn act(handle: &liminal_net::signals::Handle, sig: i32) {
             return;
         }
     }
+    #[cfg(windows)]
+    let _launch_guard = crate::platform::end_programs(None, sig);
     if let Some(signal) = Signal::from_number(sig) {
         handle.report_exit(Exit::Signaled(signal));
     }

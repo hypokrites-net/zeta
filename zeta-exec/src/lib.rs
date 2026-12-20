@@ -1044,7 +1044,9 @@ impl<'a> Shell<'a> {
         child.host = None;
         #[cfg(windows)]
         {
-            child.signal_target = Some(Arc::new(netsig::Subshell::new()));
+            child.signal_target = Some(Arc::new(netsig::Subshell::new(
+                self.signal_target.as_deref(),
+            )));
         }
         child.owns_process = false;
         child.inherited_jobs = true;
@@ -1686,7 +1688,7 @@ impl<'a> Shell<'a> {
         // Resolve arguments before opening files. An unsupported expansion
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
-        let trap_fds = self.host.as_ref().map(|_| fds.clone());
+        let trap_fds = self.polls_signals().then(|| fds.clone());
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
         let token = match &cmd.form {
