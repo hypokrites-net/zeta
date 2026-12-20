@@ -947,7 +947,7 @@ impl Shell<'_> {
         // A hidden local path array lives under its own name; the saved
         // value belongs to the scalar.
         if path_scalar(&name).is_some() {
-            self.variables.remove(&*name);
+            self.variables.remove(&name);
         }
         let storage = match path_scalar(&name) {
             Some(storage) => std::borrow::Cow::Borrowed(storage),

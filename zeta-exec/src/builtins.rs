@@ -1815,19 +1815,19 @@ impl Shell<'_> {
                     .filter(|_| !self.variables.get(name).is_some_and(|p| p.hide_special))
             };
             for (name, other) in [(scalar, array), (array, scalar)] {
-                if let Some(partner) = special(name) {
-                    if other != partner || special(other).is_none() {
-                        return Err(Fault {
-                            builtin: DECLARATIONS
-                                .iter()
-                                .copied()
-                                .find(|&cmd| cmd == kind)
-                                .or_else(|| (kind == "private").then_some("private")),
-                            ..Fault::error(format!(
-                                "{name} special parameter can only be tied to special parameter {partner}"
-                            ))
-                        });
-                    }
+                if let Some(partner) = special(name)
+                    && (other != partner || special(other).is_none())
+                {
+                    return Err(Fault {
+                        builtin: DECLARATIONS
+                            .iter()
+                            .copied()
+                            .find(|&cmd| cmd == kind)
+                            .or_else(|| (kind == "private").then_some("private")),
+                        ..Fault::error(format!(
+                            "{name} special parameter can only be tied to special parameter {partner}"
+                        ))
+                    });
                 }
             }
             Some((scalar.clone(), array.clone(), sep))
@@ -4954,6 +4954,29 @@ impl Shell<'_> {
     }
 }
 
+/// A pattern as cond.c traces it (QT_BACKSLASH_PATTERN): characters the
+/// pattern already escapes stay escaped and quoted shell syntax gets a
+/// backslash, so the traced line reads back as the same pattern.
+fn trace_pattern(source: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(source.len());
+    let mut bytes = source.iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'\\' {
+            out.push(b);
+            out.extend(bytes.next());
+            continue;
+        }
+        if matches!(
+            b,
+            b' ' | b'\t' | b'\n' | b'\'' | b'"' | b'$' | b'`' | b';' | b'&'
+        ) {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5255,27 +5278,4 @@ mod tests {
             assert!(err.is_empty(), "{expr}: {err}");
         }
     }
-}
-
-/// A pattern as cond.c traces it (QT_BACKSLASH_PATTERN): characters the
-/// pattern already escapes stay escaped and quoted shell syntax gets a
-/// backslash, so the traced line reads back as the same pattern.
-fn trace_pattern(source: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(source.len());
-    let mut bytes = source.iter();
-    while let Some(&b) = bytes.next() {
-        if b == b'\\' {
-            out.push(b);
-            out.extend(bytes.next());
-            continue;
-        }
-        if matches!(
-            b,
-            b' ' | b'\t' | b'\n' | b'\'' | b'"' | b'$' | b'`' | b';' | b'&'
-        ) {
-            out.push(b'\\');
-        }
-        out.push(b);
-    }
-    out
 }
