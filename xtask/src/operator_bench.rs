@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WARMUPS: usize = 5;
-const MEASURED: usize = 30;
+pub(super) const WARMUPS: usize = 5;
+pub(super) const MEASURED: usize = 30;
 const CONFIRM: usize = 3;
 const PIN: &str = "a37653f18db2cc0cc05378b3d6d21d95bcd6f7de";
 const T77_COLD_US: u128 = 720_000;
@@ -465,7 +465,7 @@ fn powershell_text(script: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-fn build_release(root: &Path) -> io::Result<PathBuf> {
+pub(super) fn build_release(root: &Path) -> io::Result<PathBuf> {
     let target = root.join("target");
     let status = Command::new(env!("CARGO"))
         .current_dir(root)

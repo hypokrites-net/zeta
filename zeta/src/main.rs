@@ -287,7 +287,12 @@ fn main() {
         }
     }
     zeta_exec::start_signals(0);
-    match run(&argv0, &args, io::stdin(), io::stdout()) {
+    let stats = env::var_os("ZETA_PARSE_STATS").is_some_and(|v| v == "1");
+    let result = run(&argv0, &args, io::stdin(), io::stdout());
+    if stats {
+        eprintln!("zeta: file_parses={}", zeta_exec::file_parse_count());
+    }
+    match result {
         Ok(status) => std::process::exit(status),
         Err((code, msg)) => {
             eprintln!("{msg}");

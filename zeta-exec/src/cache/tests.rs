@@ -290,10 +290,11 @@ fn startup_files_use_the_cache_before_commands_run() {
     fs::write(tmp.path().join(".zshenv"), "alias -g ARG=env").unwrap();
     fs::write(
         tmp.path().join(".zshrc"),
-        "seen=before; f() { print ARG; }; seen=after",
+        "seen=before; source ./plugin.zsh; seen=after",
     )
     .unwrap();
-    for (disable, expected_hits) in [(true, 0), (false, 0), (false, 2)] {
+    fs::write(tmp.path().join("plugin.zsh"), "f() { print ARG; }").unwrap();
+    for (disable, expected_hits, parses) in [(true, 0, 3), (false, 0, 3), (false, 3, 0)] {
         let mut session =
             crate::Interactive::with_io(tmp.path().into(), crate::Descriptors::new(), false)
                 .unwrap();
@@ -305,7 +306,9 @@ fn startup_files_use_the_cache_before_commands_run() {
             .environment
             .set("ZETA_NO_CACHE", if disable { "1" } else { "0" }.as_ref());
         HITS.set(0);
+        let before = file_parse_count();
         session.shell.startup(&mut session.fds).unwrap();
+        assert_eq!(file_parse_count() - before, parses);
         assert_eq!(HITS.get(), expected_hits);
         let (status, out, err) = eval_in("print $seen; f", (*session.shell.state).clone());
         assert_eq!(

@@ -123,6 +123,7 @@ impl Shell<'_> {
         let tree = {
             let _ = name;
             key_span!(Parse);
+            cache::FILE_PARSES.set(cache::file_parse_count() + 1);
             FunctionTree::compile(&source, source.encoding(), self.parser_options())
         };
         if let (Some(entry), Ok(tree)) = (entry, &tree)
