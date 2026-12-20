@@ -2059,10 +2059,20 @@ impl Shell<'_> {
         if item.end == Terminator::Disown {
             self.jobs.remove(id);
         } else if self.options.contains_id(opt!("monitor")) {
-            writeln!(platform::file(fds, 2)?, "{}", self.jobs.spawn_line(id))?;
+            self.announce_job(id, fds)?;
         }
         Ok(())
     }
+    fn announce_job(&self, id: usize, fds: &Descriptors) -> io::Result<()> {
+        // spawnjob uses the interactive shell's terminal stream, otherwise stdout.
+        let fd = if self.options.contains_id(opt!("interactive")) {
+            2
+        } else {
+            1
+        };
+        writeln!(platform::file(fds, fd)?, "{}", self.jobs.spawn_line(id))
+    }
+
     fn restore_frozen_tty(&self) {
         if self.tty_frozen
             && let Some(modes) = &self.saved_tty
@@ -2343,6 +2353,20 @@ impl Shell<'_> {
             self.job_warning_delay = 2;
         }
         self.jobs.observe();
+        // Noninteractive shells have no prompt loop to collect completed
+        // jobs. Keep their wait statuses, but omit them from the listing.
+        if name == "jobs" && !self.options.contains_id(opt!("interactive")) && !self.inherited_jobs
+        {
+            let finished = self
+                .jobs
+                .entries
+                .iter()
+                .filter_map(|(&id, job)| Some((id, job.seen.exit_status()?)))
+                .collect::<Vec<_>>();
+            for (id, status) in finished {
+                self.jobs.retire(id, status);
+            }
+        }
         self.jobs.set_current();
         enum Target {
             Live(usize),
@@ -2803,6 +2827,21 @@ mod tests {
         session
     }
 
+    #[test]
+    fn monitor_needs_a_terminal_only_when_being_enabled() {
+        let mut session = monitored_session();
+        let shell = &mut session.shell;
+        shell.option_with_tty("MONITOR", true, || false).unwrap();
+        shell.option_with_tty("nomonitor", true, || false).unwrap();
+        for (name, value) in [("MONITOR", true), ("no_monitor", false)] {
+            assert!(shell.option_with_tty(name, value, || false).is_err());
+            assert!(!shell.options.contains_id(opt!("monitor")));
+            shell.option_with_tty(name, value, || true).unwrap();
+            assert!(shell.options.contains_id(opt!("monitor")));
+            shell.option_with_tty("monitor", false, || false).unwrap();
+        }
+    }
+
     fn transcript(fds: &Descriptors, fd: i32) -> String {
         let mut file = platform::file(fds, fd).unwrap();
         file.rewind().unwrap();
@@ -2871,6 +2910,26 @@ mod tests {
             panic!()
         };
         (*states).clone()
+    }
+
+    #[test]
+    fn script_jobs_list_only_live_children_and_keep_wait_status() {
+        for (pid, status) in [(63, 7), (172, 0)] {
+            let mut session = monitored_session();
+            let (sh, fds) = (&mut session.shell, &session.fds);
+            sh.options.remove_id(opt!("interactive"));
+            let child = Simulated::insert(&mut sh.jobs, pid, "producer", None);
+            sh.announce_job(1, fds).unwrap();
+            child.emit(Done(status));
+            sh.job_builtin("jobs", &[b"-l".to_vec()], fds).unwrap();
+            assert_eq!(transcript(fds, 1), format!("[1] {pid}\n"));
+            assert_eq!(transcript(fds, 2), "");
+            assert_eq!(
+                sh.job_builtin("wait", &[pid.to_string().into_bytes()], fds)
+                    .unwrap(),
+                status
+            );
+        }
     }
 
     #[test]

@@ -780,7 +780,99 @@ pub(crate) fn end_programs(owner: Option<u32>, sig: i32) -> impl Drop {
     programs
 }
 
+// A Windows interpreter path can itself contain spaces. Prefer a complete
+// absolute filename before splitting off the optional shebang argument.
+fn script_command(path: &Path, cwd: &Path, env: &Environment) -> Option<(PathBuf, Option<String>)> {
+    if !marked(path) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let (name, arg) = match script_header(&bytes)? {
+        ScriptHeader::Shell => ("sh", None),
+        ScriptHeader::Interpreter(name, arg) => {
+            let line = std::str::from_utf8(bytes[2..].split(|b| *b == b'\n').next()?)
+                .ok()?
+                .trim();
+            let full = Path::new(line);
+            if full.is_absolute() && full.is_file() {
+                return Some((full.to_owned(), None));
+            }
+            (
+                std::str::from_utf8(name).ok()?.trim_end_matches('\r'),
+                arg.map(std::str::from_utf8)
+                    .transpose()
+                    .ok()?
+                    .map(|a| a.trim_end_matches('\r').to_owned()),
+            )
+        }
+    };
+    Some((find_executable(OsStr::new(name), cwd, env)?, arg))
+}
+
+#[test]
+fn script_retry_resolves_interpreters_and_preserves_one_argument() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut env = Environment::default();
+    env.set("PATH", tmp.path().as_os_str());
+    env.set("PATHEXT", OsStr::new(".EXE"));
+    let script = tmp.path().join("run");
+    for (exe, arg) in [
+        ("my tool.EXE", None),
+        ("other.EXE", Some("-a b")),
+        ("sh.EXE", None),
+    ] {
+        let interpreter = tmp.path().join(exe);
+        std::fs::write(&interpreter, []).unwrap();
+        let source = match arg {
+            Some(a) => format!("#!other {a}\r\n"),
+            None if exe.contains(' ') => format!("#!{}\n", interpreter.display()),
+            None => "echo hello\n".to_owned(),
+        };
+        std::fs::write(&script, source).unwrap();
+        exec_mark::set_mark(&script, false).unwrap();
+        assert!(script_command(&script, tmp.path(), &env).is_none());
+        exec_mark::set_mark(&script, true).unwrap();
+        assert_eq!(
+            script_command(&script, tmp.path(), &env),
+            Some((interpreter, arg.map(String::from)))
+        );
+    }
+    std::fs::write(&script, b"MZ\0binary").unwrap();
+    assert!(script_command(&script, tmp.path(), &env).is_none());
+}
+
 pub(super) fn spawn(
+    path: &Path,
+    name: &OsStr,
+    args: &[&OsStr],
+    cwd: &Path,
+    fds: &Descriptors,
+    environment: &Environment,
+    launch: Launch<'_>,
+) -> io::Result<Child> {
+    use windows_sys::Win32::Foundation::ERROR_BAD_EXE_FORMAT;
+    match spawn_native(path, name, args, cwd, fds, environment, launch) {
+        Err(error) if error.raw_os_error() == Some(ERROR_BAD_EXE_FORMAT as i32) => {
+            let (exe, arg) = script_command(path, cwd, environment).ok_or(error)?;
+            let script = path.to_string_lossy().replace('\\', "/");
+            let mut argv = Vec::with_capacity(args.len() + 2);
+            if let Some(arg) = &arg {
+                argv.push(OsStr::new(arg));
+            }
+            argv.push(OsStr::new(&script));
+            argv.extend_from_slice(args);
+            spawn_native(&exe, exe.as_os_str(), &argv, cwd, fds, environment, launch)
+        }
+        result => result,
+    }
+}
+
+fn spawn_native(
     path: &Path,
     name: &OsStr,
     args: &[&OsStr],
