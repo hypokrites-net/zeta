@@ -101,6 +101,161 @@ fn scan(file: &Path, bytes: &[u8]) -> Vec<Issue> {
     }
 }
 
+/// Splits one line into simple commands of words, quotes removed. A `#` at
+/// the start of a word ends the line; `;`, `&` and `|` outside quotes end a
+/// command. Each word carries whether it is literal (no `$` or backquote),
+/// so computed words are never taken as names.
+fn commands(line: &str) -> Vec<Vec<(String, bool)>> {
+    let mut all = vec![];
+    let mut cmd: Vec<(String, bool)> = vec![];
+    let mut word = String::new();
+    let mut started = false;
+    let mut literal = true;
+    let mut chars = line.chars().peekable();
+    let mut quote: Option<char> = None;
+    macro_rules! end_word {
+        () => {
+            if started {
+                cmd.push((std::mem::take(&mut word), literal));
+                started = false;
+                literal = true;
+            }
+        };
+    }
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            } else {
+                if q == '"' && (c == '$' || c == '`') {
+                    literal = false;
+                }
+                word.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                started = true;
+                quote = Some(c);
+            }
+            '\\' => {
+                started = true;
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            '#' if !started => break,
+            ' ' | '\t' => end_word!(),
+            ';' | '&' | '|' | '(' | ')' | '{' | '}' if !started || c != '{' && c != '}' => {
+                end_word!();
+                if !cmd.is_empty() {
+                    all.push(std::mem::take(&mut cmd));
+                }
+            }
+            _ => {
+                if c == '$' || c == '`' {
+                    literal = false;
+                }
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if started {
+        cmd.push((word, literal));
+    }
+    if !cmd.is_empty() {
+        all.push(cmd);
+    }
+    all
+}
+
+/// Lists `zmodload` modules outside zeta's catalog and `setopt`, `unsetopt`
+/// or `set -o` names zeta keeps as state only or does not know. Reads the
+/// text only; nothing is evaluated.
+fn scan_names(file: &Path, text: &str) -> Vec<Issue> {
+    use zeta_exec::compat::{OptionSupport, module_known, option_support};
+    let mut issues = vec![];
+    let mut report = |line: usize, message: String| {
+        issues.push(Issue {
+            file: file.to_owned(),
+            line,
+            message,
+        });
+    };
+    for (n, line) in text.lines().enumerate() {
+        for cmd in commands(line) {
+            let mut words = cmd.iter().skip_while(|(w, l)| {
+                *l && matches!(w.as_str(), "builtin" | "command" | "noglob" | "-")
+            });
+            let Some((name, true)) = words.next() else {
+                continue;
+            };
+            let args: Vec<_> = words.collect();
+            let mut option = |word: &str| match option_support(word) {
+                OptionSupport::Active => {}
+                OptionSupport::StateOnly => report(
+                    n + 1,
+                    format!("option {word} is kept as state only (no effect)"),
+                ),
+                OptionSupport::Unknown => report(n + 1, format!("unknown option {word}")),
+            };
+            match name.as_str() {
+                "zmodload" => {
+                    let flags: String = args
+                        .iter()
+                        .take_while(|(w, _)| w.starts_with('-'))
+                        .map(|(w, _)| w.as_str())
+                        .collect();
+                    if flags.contains(['u', 'e', 'l', 'L']) {
+                        continue;
+                    }
+                    let mut modules = args.iter().filter(|(w, _)| !w.starts_with('-'));
+                    let take = if flags.contains(['F', 'a', 'A', 'R', 'b', 'c', 'p', 'f']) {
+                        1
+                    } else {
+                        usize::MAX
+                    };
+                    for (module, literal) in modules.by_ref().take(take) {
+                        if *literal && !module_known(module) {
+                            report(n + 1, format!("zmodload {module}: module not in zeta"));
+                        }
+                    }
+                }
+                "setopt" | "unsetopt" => {
+                    if args.iter().any(|(w, _)| w == "-m") {
+                        continue;
+                    }
+                    for (word, literal) in &args {
+                        if *literal && !word.starts_with(['-', '+']) {
+                            option(word);
+                        }
+                    }
+                }
+                "set" => {
+                    let mut it = args.iter();
+                    while let Some((word, _)) = it.next() {
+                        if word == "-o" || word == "+o" {
+                            if let Some((opt, true)) = it.next() {
+                                option(opt);
+                            }
+                        } else if !word.starts_with(['-', '+']) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    issues
+}
+
 /// Counts history entries by reading a private copy, so no lock files appear
 /// beside the user's history.
 fn count_history(path: &Path) -> io::Result<usize> {
@@ -150,6 +305,9 @@ pub fn detect(places: &Places) -> Found {
             histfile = assignment(&String::from_utf8_lossy(&bytes), "HISTFILE", home);
         }
         found.issues.extend(scan(&path, &bytes));
+        found
+            .issues
+            .extend(scan_names(&path, &String::from_utf8_lossy(&bytes)));
         found.rc_files.push(path);
     }
     let histfile = histfile.or_else(|| {
@@ -444,6 +602,44 @@ mod tests {
             "{text}"
         );
         assert_eq!(fs::read(&rc).unwrap(), b"echo ok\nif true; then\n");
+    }
+
+    #[test]
+    fn unsupported_modules_and_options_are_listed_with_file_and_line() {
+        let f = fixture();
+        let rc = f.places.home.join(".zshrc");
+        let text = "zmodload zsh/complist\n\
+                    zmodload -i zsh/nosuch # comment setopt frob\n\
+                    # setopt menu_complete\n\
+                    echo 'setopt menu_complete' \"zmodload zsh/x\"; print '# set -o vi'\n\
+                    setopt extended_glob NO_MENU_COMPLETE frobnicate\n\
+                    unsetopt \"$opt\" ; set -o vi && set +o histignoredups\n\
+                    zmodload -F zsh/stat b:zstat\n";
+        fs::write(&rc, text).unwrap();
+        let found = detect(&f.places);
+        let got: Vec<_> = found
+            .issues
+            .iter()
+            .filter(|i| i.file == rc)
+            .map(|i| (i.line, i.message.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (2, "zmodload zsh/nosuch: module not in zeta"),
+                (
+                    5,
+                    "option NO_MENU_COMPLETE is kept as state only (no effect)"
+                ),
+                (5, "unknown option frobnicate"),
+                (6, "option vi is kept as state only (no effect)"),
+            ]
+        );
+        let mut out = vec![];
+        install(&f.places, false, true, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(".zshrc:2: zmodload zsh/nosuch"), "{out}");
+        assert_eq!(fs::read(&rc).unwrap(), text.as_bytes());
     }
 
     #[test]

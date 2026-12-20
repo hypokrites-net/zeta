@@ -43,6 +43,7 @@ mod ztie;
 pub use jobs::execute_worker;
 #[cfg(any(windows, target_os = "linux"))]
 mod capabilities;
+pub mod compat;
 pub mod history;
 #[cfg(any(windows, target_os = "linux"))]
 mod limits;
