@@ -115,6 +115,12 @@ impl Jump {
         )
     }
 }
+#[derive(Default)]
+struct PipelineInfo {
+    checked_in_body: bool,
+    shell_only: bool,
+}
+
 enum Stage {
     Finished(i32),
     Running(platform::Child),
@@ -1467,7 +1473,7 @@ impl<'a> Shell<'a> {
                         self.suppress_error = ErrorSuppression::ExitAndReturn;
                     }
                     self.error_handled = false;
-                    let checked_in_body = self.eval_pipeline(pipe, effective);
+                    let checked_in_body = self.eval_pipeline(pipe, effective).checked_in_body;
                     self.pending_signals(effective);
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
@@ -1544,14 +1550,14 @@ impl<'a> Shell<'a> {
         true
     }
 
-    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> bool {
-        let mut checked_in_body = false;
+    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
+        let mut info = PipelineInfo::default();
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
             (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
             (_, []) => Ok(vec![0]),
             (_, [cmd]) => {
-                let (code, checked) = self.command(cmd, fds.clone(), Connected::new(), false);
-                checked_in_body = checked;
+                let (code, command_info) = self.command(cmd, fds.clone(), Connected::new(), false);
+                info = command_info;
                 Ok(vec![code])
             }
             _ if self.monitor_foreground()
@@ -1591,7 +1597,7 @@ impl<'a> Shell<'a> {
         } else {
             last
         };
-        checked_in_body
+        info
     }
 
     fn stages(&mut self, pipe: &'a Pipeline<'a>, inherited: &Descriptors) -> Result<Vec<i32>> {
@@ -1656,7 +1662,7 @@ impl<'a> Shell<'a> {
         fds: Descriptors,
         connected: Connected,
         pipe_err: bool,
-    ) -> (i32, bool) {
+    ) -> (i32, PipelineInfo) {
         let files = self.substitution_files.len();
         #[cfg(windows)]
         let outputs = self.output_spools.0.len();
@@ -1684,7 +1690,7 @@ impl<'a> Shell<'a> {
         fds: Descriptors,
         connected: Connected,
         pipe_err: bool,
-    ) -> (i32, bool) {
+    ) -> (i32, PipelineInfo) {
         // Resolve arguments before opening files. An unsupported expansion
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
@@ -1894,7 +1900,7 @@ impl<'a> Shell<'a> {
                             io.into_relays(),
                         )
                         .unwrap_or(1),
-                        false,
+                        PipelineInfo::default(),
                     );
                 }
                 self.foreground_child(
@@ -1906,11 +1912,14 @@ impl<'a> Shell<'a> {
             }
             Stage::Finished(code) => code,
         };
-        if io.finish().is_ok() {
-            (status, checked_in_body)
-        } else {
-            (1, false)
-        }
+        let finished = io.finish().is_ok();
+        // Use dispatch after expansion. A substitution can supply the command
+        // name, and a failed external launch still counts as a timed job.
+        let info = PipelineInfo {
+            checked_in_body: finished && checked_in_body,
+            shell_only: !external && !matches!(cmd.form, Form::Subshell(_)),
+        };
+        (if finished { status } else { 1 }, info)
     }
 
     fn form(&mut self, cmd: &'a Command<'a>, fds: &mut Descriptors) -> Result<i32> {

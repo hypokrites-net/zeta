@@ -113,9 +113,7 @@ impl<'a> Shell<'a> {
         } else {
             Default::default()
         };
-        if let Some(p) = pipeline {
-            self.eval_pipeline(p, fds);
-        }
+        let shell_only = pipeline.is_none_or(|p| self.eval_pipeline(p, fds).shell_only);
         let status = pipeline.map_or(0, |_| self.last);
         let end = platform::cpu_times()?;
         let cpu: Vec<_> = end
@@ -150,26 +148,6 @@ impl<'a> Shell<'a> {
                 )
             )
         };
-        let shell_only = pipeline.is_none_or(|p| {
-            let [cmd] = p.commands.as_slice() else {
-                return false;
-            };
-            match &cmd.form {
-                Form::Subshell(_) => false,
-                Form::Simple(parts) => parts
-                    .iter()
-                    .find_map(|part| match part {
-                        Part::Precommand("builtin") => Some(true),
-                        Part::Word(name) => Some(
-                            builtins::is_core_builtin(name)
-                                || self.functions.contains_key(name.as_bytes()),
-                        ),
-                        _ => None,
-                    })
-                    .unwrap_or(true),
-                _ => true,
-            }
-        });
         if shell_only {
             print("shell", cpu[0], cpu[1], &resources[0])?;
             print("children", cpu[2], cpu[3], &resources[1])?;
