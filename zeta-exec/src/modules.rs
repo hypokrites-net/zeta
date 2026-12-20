@@ -676,6 +676,28 @@ impl Modules {
         removed
     }
 
+    fn listed_features(
+        &self,
+        module: &str,
+        catalog: impl Iterator<Item = &'static str>,
+        wanted: &[&str],
+        signed: bool,
+    ) -> Vec<String> {
+        catalog
+            .filter(|&f| {
+                wanted.is_empty() || wanted.iter().any(|w| w.trim_start_matches(['+', '-']) == f)
+            })
+            .filter_map(|f| {
+                let on = self.enabled_in(module, f);
+                if signed {
+                    Some(format!("{}{f}", if on { '+' } else { '-' }))
+                } else {
+                    on.then(|| f.to_owned())
+                }
+            })
+            .collect()
+    }
+
     fn enabled_in(&self, module: &str, spec: &str) -> bool {
         if module == "zsh/parameter" && self.extra_enabled.contains(spec) {
             return true;
@@ -712,6 +734,19 @@ mod services;
 mod stat;
 mod system;
 pub(super) use services::{fixed_zone, format_time};
+
+fn write_feature_listing(
+    out: &mut impl std::io::Write,
+    module: &str,
+    listed: &[String],
+) -> std::io::Result<()> {
+    write!(out, "zmodload -F {module}")?;
+    for feature in listed {
+        write!(out, " {feature}")?;
+    }
+    writeln!(out)
+}
+
 impl Shell<'_> {
     pub(super) fn zmodload(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let loaded = self.modules.loaded.contains_key("zsh/complist");
@@ -807,7 +842,18 @@ impl Shell<'_> {
                         && let Some(name) = feature.strip_prefix(&prefix)
                     {
                         if opt('L') {
-                            writeln!(out, "zmodload -a{kind} {module} {name}")?;
+                            write!(out, "zmodload -a{kind} {module}")?;
+                            if kind != 'b' || name != module {
+                                write!(out, " ")?;
+                                out.write_all(&expansion::display_quoted(
+                                    name.as_bytes(),
+                                    true,
+                                    self.options.contains("rcquotes"),
+                                ))?;
+                            }
+                            writeln!(out)?;
+                        } else if kind == 'b' && name == module {
+                            writeln!(out, "{name}")?;
                         } else {
                             writeln!(out, "{name} ({module})")?;
                         }
@@ -836,7 +882,11 @@ impl Shell<'_> {
                     return Err(Fault::error(format!("failed to load module: {module}")));
                 }
                 if rest.len() == 1 {
-                    let name = derived_autoload_name(module);
+                    let name = if kind == 'b' {
+                        module.to_owned()
+                    } else {
+                        derived_autoload_name(module)
+                    };
                     self.modules.add_autoload(kind, module, &name);
                 } else {
                     for &name in &rest[1..] {
@@ -847,6 +897,24 @@ impl Shell<'_> {
             return Ok(0);
         }
         if opt('F') {
+            if opt('L') && rest.is_empty() {
+                if dest.is_some() {
+                    return Err(Fault::error("-P is only allowed with a module name"));
+                }
+                for (id, &(module, catalog, _)) in CATALOG.iter().enumerate() {
+                    // A module with all features disabled still needs a load command.
+                    if self.modules.loaded.has(id) && !catalog.is_empty() {
+                        let listed = self.modules.listed_features(
+                            module,
+                            catalog.iter().copied(),
+                            &[],
+                            opt('l'),
+                        );
+                        write_feature_listing(&mut out, module, &listed)?;
+                    }
+                }
+                return Ok(0);
+            }
             let Some((&module, wanted)) = rest.split_first() else {
                 return Err(Fault::error("module name required"));
             };
@@ -885,18 +953,9 @@ impl Shell<'_> {
                         return Err(fault);
                     }
                 }
-                let mut listed = vec![];
-                for f in catalog {
-                    if !wanted.is_empty() && !wanted.contains(&f) {
-                        continue;
-                    }
-                    let on = self.modules.enabled_in(module, f);
-                    if opt('l') {
-                        listed.push(format!("{}{f}", if on { '+' } else { '-' }));
-                    } else if on {
-                        listed.push(f.into());
-                    }
-                }
+                let listed = self
+                    .modules
+                    .listed_features(module, catalog, wanted, opt('l'));
                 if let Some(p) = dest {
                     self.assign(
                         p,
@@ -905,11 +964,7 @@ impl Shell<'_> {
                         fds,
                     )?;
                 } else if opt('L') {
-                    writeln!(
-                        out,
-                        "zmodload -F {module}{}",
-                        listed.iter().map(|f| format!(" {f}")).collect::<String>()
-                    )?;
+                    write_feature_listing(&mut out, module, &listed)?;
                 } else {
                     for f in listed {
                         writeln!(out, "{f}")?;
@@ -1050,6 +1105,93 @@ impl Shell<'_> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    fn listing(script: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, stdout, stderr) = crate::tests::eval_at(script, dir.path());
+        assert_eq!((status.last, stderr.as_str()), (0, ""), "{script}");
+        stdout
+    }
+
+    #[test]
+    fn zmodload_lists_loaded_modules_and_feature_states() {
+        assert_eq!(listing("zmodload -LF"), "");
+        assert_eq!(
+            listing(
+                "zmodload zsh/terminfo
+                     zmodload -F zsh/datetime p:epochtime
+                     zmodload -L
+                     zmodload -LF
+                     zmodload -F zsh/terminfo -b:echoti -p:terminfo
+                     zmodload -LF
+                     zmodload -lLF
+                     zmodload -u zsh/datetime
+                     zmodload -L"
+            ),
+            concat!(
+                "zmodload zsh/datetime\nzmodload zsh/main\nzmodload zsh/terminfo\n",
+                "zmodload -F zsh/datetime p:epochtime\n",
+                "zmodload -F zsh/terminfo p:terminfo b:echoti\n",
+                "zmodload -F zsh/datetime p:epochtime\n",
+                "zmodload -F zsh/terminfo\n",
+                "zmodload -F zsh/datetime -b:strftime -p:EPOCHSECONDS -p:EPOCHREALTIME +p:epochtime\n",
+                "zmodload -F zsh/terminfo -p:terminfo -b:echoti\n",
+                "zmodload zsh/main\nzmodload zsh/terminfo\n",
+            )
+        );
+    }
+
+    #[test]
+    fn zmodload_listing_array_requires_a_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, stdout, stderr) = crate::tests::eval_at("zmodload -LFP features", dir.path());
+        assert_eq!(status.last, 1);
+        assert!(stdout.is_empty());
+        assert!(stderr.contains("-P is only allowed with a module name"));
+    }
+
+    #[test]
+    fn zmodload_listing_filters_ignore_requested_signs() {
+        assert_eq!(
+            listing(
+                "zmodload -F zsh/datetime b:strftime p:epochtime
+                     zmodload -LF zsh/datetime +p:EPOCHSECONDS -b:strftime
+                     zmodload -LlF zsh/datetime -p:epochtime +p:EPOCHREALTIME"
+            ),
+            concat!(
+                "zmodload -F zsh/datetime b:strftime\n",
+                "zmodload -F zsh/datetime -p:EPOCHREALTIME +p:epochtime\n",
+            )
+        );
+    }
+
+    #[test]
+    fn zmodload_lists_pending_builtin_autoloads_as_shell_words() {
+        let output = listing(
+            "zmodload -a zsh/stat zstat 'two words'
+                              zmodload -ab zsh/stat
+                              zmodload -La
+                              zmodload zsh/stat
+                              zmodload -La
+                              zmodload -u zsh/stat
+                              zmodload -ub zstat
+                              zmodload -La",
+        );
+        let commands: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("zsh/stat"))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "zmodload -ab zsh/stat 'two words'",
+                "zmodload -ab zsh/stat",
+                "zmodload -ab zsh/stat zstat",
+                "zmodload -ab zsh/stat 'two words'",
+                "zmodload -ab zsh/stat",
+            ]
+        );
+    }
 
     fn enabled(modules: &Modules, module: &str) -> BTreeSet<String> {
         features(module)
