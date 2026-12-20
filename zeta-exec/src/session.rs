@@ -437,7 +437,6 @@ impl Interactive {
         err.write_all(prompt.as_bytes())?;
         err.flush()
     }
-    #[cfg(unix)]
     pub fn wait_for_cooked_input(&mut self) -> io::Result<()> {
         while self.shell.options.contains_id(opt!("monitor"))
             && self.shell.options.contains_id(opt!("notify"))

@@ -464,7 +464,11 @@ impl Shell<'_> {
                         group.leader = c.pid();
                     }
                     group.last_pid = c.pid();
-                    Member::running(c, cmd.source, relays)
+                    Member::running(
+                        c,
+                        &functions::job_command_text(cmd, &self.script.documents),
+                        relays,
+                    )
                 }
                 Err(e) => {
                     let code = self.clone().report(
@@ -474,7 +478,7 @@ impl Shell<'_> {
                     );
                     Member {
                         pid: 0,
-                        text: cmd.source.into(),
+                        text: functions::job_command_text(cmd, &self.script.documents),
                         child: None,
                         state: JobState::Done(code),
                         relays,
@@ -507,12 +511,13 @@ impl Shell<'_> {
         let runtime = &mut *self.state;
         let id = runtime.jobs.insert(
             &runtime.cwd,
-            p.source.into(),
+            functions::job_pipeline_text(p, &self.script.documents),
             Box::new(group),
             JobState::Running,
         );
+        self.jobs.spawned(id);
         if self.options.contains_id(opt!("monitor")) {
-            writeln!(platform::file(fds, 2)?, "[{id}] {}", self.last_pid)?;
+            writeln!(platform::file(fds, 2)?, "{}", self.jobs.spawn_line(id))?;
         }
         Ok(vec![0])
     }
@@ -544,11 +549,15 @@ impl Shell<'_> {
         if group.leader == 0 {
             return Ok(group.statuses());
         }
-        let (mut statuses, state) =
-            self.foreground(group, p.source, Some(fds), |pipeline, state| {
+        let (mut statuses, state) = self.foreground(
+            group,
+            &functions::job_pipeline_text(p, &self.script.documents),
+            Some(fds),
+            |pipeline, state| {
                 pipeline.report_relay_error(Some(fds));
                 (pipeline.statuses(), state)
-            })?;
+            },
+        )?;
         if let Some(file) = file {
             if matches!(state, JobState::Stopped(_)) {
                 // Mutations made after fg/bg belong to the resumed shell.

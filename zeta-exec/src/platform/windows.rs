@@ -1614,6 +1614,7 @@ impl Foreground {
     pub(crate) fn take(_: u32) -> io::Result<Option<Self>> {
         Ok(None)
     }
+    pub(crate) fn adopt(&mut self) {}
 }
 
 pub(crate) fn current_terminal_modes() -> Option<TerminalModes> {

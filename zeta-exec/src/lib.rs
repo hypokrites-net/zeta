@@ -49,10 +49,10 @@ mod limits;
 mod noexec;
 mod output;
 pub use noexec::check_noexec;
+mod netsig;
 mod params;
 mod pattern;
 mod platform;
-mod netsig;
 pub use netsig::start as start_signals;
 #[cfg(feature = "pty-driver")]
 pub use platform::drive_pty;
@@ -273,6 +273,9 @@ struct Runtime {
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
     in_pipeline: bool,
+    // Compound commands and functions running in this shell process. A job
+    // stopped inside one is shown the way zsh shows its superjob.
+    current_shell_depth: usize,
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     host: Option<signals::Host>,
@@ -885,6 +888,7 @@ fn runtime_from_environment(
         pipeline_result: None,
         coprocess: None,
         in_pipeline: false,
+        current_shell_depth: 0,
         inherited_jobs: false,
         fd_handlers: Default::default(),
         host: None,
@@ -1818,7 +1822,9 @@ impl<'a> Shell<'a> {
                             | Form::Repeat { .. }
                     ));
                     self.loops += is_loop;
+                    self.current_shell_depth += 1;
                     let result = self.form(cmd, &mut io.fds);
+                    self.current_shell_depth -= 1;
                     self.loops -= is_loop;
                     result.map(Stage::Finished)
                 }
@@ -1860,7 +1866,7 @@ impl<'a> Shell<'a> {
                     return (
                         self.foreground_relay_child(
                             child,
-                            cmd.source,
+                            &functions::job_command_text(cmd, &self.script.documents),
                             trap_fds.as_ref(),
                             io.into_relays(),
                         )
@@ -1868,8 +1874,12 @@ impl<'a> Shell<'a> {
                         false,
                     );
                 }
-                self.foreground_child(child, cmd.source, trap_fds.as_ref())
-                    .unwrap_or(1)
+                self.foreground_child(
+                    child,
+                    &functions::job_command_text(cmd, &self.script.documents),
+                    trap_fds.as_ref(),
+                )
+                .unwrap_or(1)
             }
             Stage::Finished(code) => code,
         };

@@ -1255,7 +1255,9 @@ impl JobBackend for Child {
     }
 }
 
-pub(crate) struct Foreground(File, libc::pid_t, libc::termios);
+// The tty, the shell's process group, its modes, and whether to put those
+// modes back (not after a job that ended: zsh keeps the modes it left).
+pub(crate) struct Foreground(File, libc::pid_t, libc::termios, bool);
 pub(crate) type TerminalModes = libc::termios;
 pub(crate) struct BlockedSignals(libc::sigset_t);
 impl BlockedSignals {
@@ -1390,6 +1392,11 @@ impl Foreground {
         }
         Ok(())
     }
+    /// Src/jobs.c update_job: when the foreground job has ended, the modes it
+    /// left become the shell's (gettyinfo(&shttyinfo)); only a stop restores.
+    pub(crate) fn adopt(&mut self) {
+        self.3 = false;
+    }
     pub(crate) fn take(pid: u32) -> io::Result<Option<Self>> {
         let tty = File::options().read(true).write(true).open("/dev/tty")?;
         let fd = tty.as_raw_fd();
@@ -1403,7 +1410,7 @@ impl Foreground {
             {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Some(Self(tty, shell, modes.assume_init())))
+            Ok(Some(Self(tty, shell, modes.assume_init(), true)))
         }
     }
 }
@@ -1414,7 +1421,9 @@ impl Drop for Foreground {
         };
         unsafe {
             libc::tcsetpgrp(self.0.as_raw_fd(), self.1);
-            libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, &self.2);
+            if self.3 {
+                libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, &self.2);
+            }
         }
     }
 }

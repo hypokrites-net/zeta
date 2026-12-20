@@ -170,7 +170,11 @@ impl WorkerLaunch {
             key_span!(Worker);
             Ok(platform::spawn(
                 self.exe.as_os_str(),
-                &[OsStr::new("--zeta-worker"), OsStr::new(&num), OsStr::new(&pgid)],
+                &[
+                    OsStr::new("--zeta-worker"),
+                    OsStr::new(&num),
+                    OsStr::new(&pgid),
+                ],
                 &self.cwd,
                 &child_fds,
                 &self.env,
@@ -658,8 +662,13 @@ impl Drop for Process {
 trait TerminalLease {
     fn save(&self, job: &mut Job) -> io::Result<()>;
     fn resume(&self, job: &Job) -> io::Result<()>;
+    // The job ended: keep the terminal modes it left.
+    fn adopt(&mut self);
 }
 impl TerminalLease for Foreground {
+    fn adopt(&mut self) {
+        Foreground::adopt(self);
+    }
     fn save(&self, job: &mut Job) -> io::Result<()> {
         job.modes = Some(self.modes()?);
         Ok(())
@@ -679,6 +688,8 @@ struct Job {
     text: String,
     no_hup: bool,
     reported: JobState,
+    // The state the job table last saw, to notice a stop once.
+    seen: JobState,
     #[cfg(windows)]
     child_event_reported: bool,
     modes: Option<platform::TerminalModes>,
@@ -728,6 +739,9 @@ struct FinishedJob {
 pub(super) struct Table {
     entries: BTreeMap<usize, Job>,
     order: Vec<usize>,
+    // zsh's curjob and prevjob: %+ and %-, marked + and - by `jobs`.
+    current: Option<usize>,
+    previous: Option<usize>,
     recent: std::collections::VecDeque<FinishedJob>,
     #[cfg(windows)]
     pending_child_event: bool,
@@ -795,7 +809,6 @@ impl Table {
         })
     }
 
-    #[cfg(unix)]
     pub(super) fn awaiting_notifications(&self) -> bool {
         self.entries
             .values()
@@ -815,15 +828,17 @@ impl Table {
         changed
     }
     pub(super) fn parameter(&self, name: &str) -> Data {
+        // zsh has already taken a stop into account when SIGCHLD arrived.
+        let mut marks = self.clone();
+        marks.observe();
         let mut entries = BTreeMap::new();
         for (&id, job) in &self.entries {
             let value = if name == "jobtexts" {
                 job.text.clone()
             } else {
-                let mark = match self.order.iter().rev().position(|i| *i == id) {
-                    Some(0) => "+",
-                    Some(1) => "-",
-                    _ => "",
+                let mark = match marks.mark(id) {
+                    ' ' => String::new(),
+                    mark => mark.to_string(),
                 };
                 let state = match job.state(false) {
                     Ok(JobState::Running) => "running",
@@ -869,6 +884,7 @@ impl Table {
                 text,
                 no_hup: false,
                 reported: JobState::Running,
+                seen: state,
                 #[cfg(windows)]
                 child_event_reported: false,
                 modes: None,
@@ -885,88 +901,309 @@ impl Table {
     fn remove(&mut self, id: usize) {
         self.entries.remove(&id);
         self.order.retain(|i| *i != id);
+        // Src/jobs.c printjob after deletejob.
+        if self.current == Some(id) {
+            self.current = self.previous;
+            self.previous = Some(id);
+        }
+        if self.previous == Some(id) {
+            self.set_previous(None);
+        }
     }
-    fn resolve(&self, spec: &str) -> Result<usize> {
-        let id = match spec {
-            "%" | "%%" | "%+" => self.order.last().copied(),
-            "%-" => self.order.iter().rev().nth(1).copied(),
-            _ if spec.starts_with('%') => {
-                let name = &spec[1..];
-                if let Ok(id) = name.parse::<usize>() {
-                    Some(id)
-                } else {
-                    let mut hits = self.entries.iter().filter(|(_, job)| {
-                        if let Some(part) = name.strip_prefix('?') {
-                            job.text.contains(part)
-                        } else {
-                            job.text.starts_with(name)
-                        }
-                    });
-                    let id = hits.next().map(|(&id, _)| id);
-                    if hits.next().is_some() {
-                        return Err(Fault::error(format!("ambiguous job: {spec}")));
-                    }
-                    id
-                }
+    // Src/jobs.c setprevjob: the newest stopped job, else the newest job,
+    // other than the current one and `this`.
+    fn set_previous(&mut self, this: Option<usize>) {
+        let candidates = || {
+            self.entries
+                .iter()
+                .rev()
+                .filter(|(id, _)| Some(**id) != self.current && Some(**id) != this)
+        };
+        self.previous = candidates()
+            .find(|(_, j)| matches!(j.state(false), Ok(JobState::Stopped(_))))
+            .or_else(|| candidates().next())
+            .map(|(&id, _)| id);
+    }
+    fn is_stopped(&self, id: Option<usize>) -> bool {
+        id.and_then(|id| self.entries.get(&id))
+            .is_some_and(|j| matches!(j.state(false), Ok(JobState::Stopped(_))))
+    }
+    // Src/jobs.c spawnjob: a new background job becomes current unless the
+    // current job is stopped.
+    fn spawned(&mut self, id: usize) {
+        if !self.is_stopped(self.current) {
+            self.current = Some(id);
+            self.set_previous(Some(id));
+        } else if !self.is_stopped(self.previous) {
+            self.previous = Some(id);
+        }
+    }
+    // Src/jobs.c update_job: a job that stops becomes current.
+    fn stopped(&mut self, id: usize) {
+        self.previous = self.current;
+        self.current = Some(id);
+    }
+    // Notice stops that happened since the table was last looked at.
+    fn observe(&mut self) {
+        let stops: Vec<usize> = self
+            .entries
+            .iter_mut()
+            .filter_map(|(&id, j)| {
+                let state = j.state(false).ok()?;
+                let was = std::mem::replace(&mut j.seen, state);
+                (matches!(state, JobState::Stopped(_)) && !matches!(was, JobState::Stopped(_)))
+                    .then_some(id)
+            })
+            .collect();
+        for id in stops {
+            self.stopped(id);
+        }
+    }
+    // Src/jobs.c setcurjob: drop a current job that no longer exists.
+    fn set_current(&mut self) {
+        for _ in 0..2 {
+            if self
+                .current
+                .is_some_and(|id| !self.entries.contains_key(&id))
+            {
+                self.current = self.previous;
+                self.set_previous(None);
             }
-            _ => spec.parse::<u32>().ok().and_then(|pid| {
+        }
+    }
+    // Src/jobs.c spawnjob: the job number and every process id.
+    fn spawn_line(&self, id: usize) -> String {
+        let mut line = format!("[{id}]");
+        for stage in self.entries[&id].stages() {
+            line.push_str(&format!(" {}", stage.pid));
+        }
+        line
+    }
+    fn mark(&self, id: usize) -> char {
+        if self.current == Some(id) {
+            '+'
+        } else if self.previous == Some(id) {
+            '-'
+        } else {
+            ' '
+        }
+    }
+    // Src/jobs.c getjob.
+    fn resolve(&self, spec: &str) -> Result<usize> {
+        let no_such = || Fault::error(format!("{spec}: no such job"));
+        let Some(name) = spec.strip_prefix('%') else {
+            return spec
+                .parse::<u32>()
+                .ok()
+                .and_then(|pid| {
+                    self.entries
+                        .iter()
+                        .find(|(_, j)| j.pid == pid || j.last_pid == pid)
+                        .map(|(&i, _)| i)
+                })
+                .or_else(|| self.find_name(spec))
+                .ok_or_else(|| Fault::error(format!("job not found: {spec}")));
+        };
+        match name {
+            "" | "%" | "+" => self.current.ok_or_else(no_such),
+            "-" => self.previous.ok_or_else(no_such),
+            _ if name.starts_with(|c: char| c.is_ascii_digit()) => name
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .try_fold(0usize, |n, d| {
+                    n.checked_mul(10)?.checked_add(usize::from(d - b'0'))
+                })
+                .filter(|id| self.entries.contains_key(id))
+                .ok_or_else(no_such),
+            _ => if let Some(part) = name.strip_prefix('?') {
                 self.entries
                     .iter()
-                    .find(|(_, j)| j.pid == pid || j.last_pid == pid)
-                    .map(|(&i, _)| i)
-            }),
-        };
-        id.filter(|i| self.entries.contains_key(i))
-            .ok_or_else(|| Fault::error(format!("no such job: {spec}")))
-    }
-    fn line(&self, id: usize, state: JobState, long: bool, group_only: bool) -> String {
-        let job = &self.entries[&id];
-        let mark = match self.order.iter().rev().position(|n| *n == id) {
-            Some(0) => '+',
-            Some(1) => '-',
-            _ => ' ',
-        };
-        if long && !group_only {
-            let mut prefix = format!("[{id}]  {mark} ");
-            let mut lines = vec![];
-            for stage in job.stages() {
-                lines.push(format!(
-                    "{prefix}{} {:16}{}",
-                    stage.pid,
-                    state_name(stage.state),
-                    stage.text
-                ));
-                prefix = " ".repeat(prefix.len());
+                    .rev()
+                    .find(|(_, j)| j.stages().iter().any(|s| s.text.contains(part)))
+                    .map(|(&id, _)| id)
+            } else {
+                self.find_name(name)
             }
-            return lines.join(" |\n");
+            .ok_or_else(|| Fault::error(format!("job not found: {name}"))),
         }
-        let state = state_name(state);
-        let pid = if group_only {
-            format!("{} ", job.pid)
-        } else {
-            String::new()
-        };
-        format!("[{id}]  {mark} {pid}{state:16}{}", job.text)
+    }
+    // Src/jobs.c findjobnam: the newest job whose first process starts so.
+    fn find_name(&self, name: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(_, j)| {
+                j.stages()
+                    .first()
+                    .is_some_and(|s| !s.text.is_empty() && s.text.starts_with(name))
+            })
+            .map(|(&id, _)| id)
+    }
+    // Src/jobs.c printjob: one job's lines without the final newline.
+    fn render(&self, id: usize, view: &View) -> String {
+        let job = &self.entries[&id];
+        format_job(id, self.mark(id), job.pid, job.stages(), view)
     }
 }
+fn format_job(
+    id: usize,
+    mark: char,
+    leader: u32,
+    mut stages: Vec<platform::JobStage>,
+    view: &View,
+) -> String {
+    if let ([stage], Some(state)) = (stages.as_mut_slice(), view.state) {
+        stage.state = state;
+    }
+    if view.continued {
+        // makerunning: every stopped process of a resumed job is running.
+        for stage in &mut stages {
+            if matches!(stage.state, JobState::Stopped(_)) {
+                stage.state = JobState::Running;
+            }
+        }
+    }
+    if view.plain {
+        return stages
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    // The state column fits the longest signal message, at least "continued".
+    let len = stages
+        .iter()
+        .filter_map(|s| match s.state {
+            JobState::Stopped(sig) | JobState::Signaled(sig) => Some(signal_message(sig).len()),
+            _ => None,
+        })
+        .fold(9, usize::max);
+    let mut out = String::new();
+    let mut first = true;
+    let mut group = view.group;
+    let mut skip = 0;
+    let mut i = 0;
+    while i < stages.len() {
+        // Without -l, processes in the same state share a line while it fits.
+        let mut end = i + 1;
+        if !view.long {
+            let mut width = if view.this { 5 } else { 10 } + len;
+            while end < stages.len()
+                && stages[end].state == stages[i].state
+                && stages[end].text.len() + width + if end + 1 < stages.len() { 3 } else { 0 }
+                    <= view.columns
+            {
+                width += stages[end].text.len() + 2;
+                end += 1;
+            }
+        }
+        if !view.this || view.long || view.group {
+            if first {
+                out.push_str(&format!("[{id}]  {mark} "));
+            } else {
+                out.push_str(if id > 9 { "        " } else { "       " });
+            }
+        } else {
+            out.push_str("zsh: ");
+        }
+        if view.long {
+            out.push_str(&format!("{} ", stages[i].pid));
+        } else if group {
+            let leader = leader.to_string();
+            skip = leader.len() + 1;
+            out.push_str(&leader);
+            out.push(' ');
+            group = false;
+        } else {
+            out.push_str(&" ".repeat(skip));
+        }
+        let state = match stages[i].state {
+            JobState::Running if view.continued => "continued".to_string(),
+            state => state_name(state),
+        };
+        out.push_str(&format!("{state:w$}", w = len + 2));
+        for (n, stage) in stages[i..end].iter().enumerate() {
+            out.push_str(&stage.text);
+            if i + n + 1 < stages.len() {
+                out.push_str(" | ");
+            }
+        }
+        i = end;
+        first = false;
+        if i < stages.len() {
+            out.push('\n');
+        }
+    }
+    out
+}
+// How printjob shows a job: `jobs` (and its -l, -p), a notice, or the
+// foreground job's own `zsh: ` line.
+#[derive(Default)]
+struct View {
+    long: bool,
+    group: bool,
+    this: bool,
+    continued: bool,
+    plain: bool,
+    state: Option<JobState>,
+    columns: usize,
+}
+// The state of one process as zsh's printjob and $jobstates name it.
 fn state_name(state: JobState) -> String {
     match state {
         JobState::Running => "running".into(),
-        JobState::Stopped(_) => "suspended".into(),
         JobState::Done(0) => "done".into(),
-        JobState::Done(code) => format!("exit {code}"),
-        JobState::Signaled(sig) => match sig {
-            1 => "hangup".into(),
-            2 => "interrupt".into(),
-            9 => "killed".into(),
-            15 => "terminated".into(),
-            _ => signals::NAMES
-                .get(sig as usize)
-                .copied()
-                .unwrap_or("signal")
-                .to_lowercase(),
-        },
+        JobState::Done(code) => format!("exit {code:<4}").trim_end().to_string(),
+        JobState::Stopped(sig) | JobState::Signaled(sig) => signal_message(sig),
     }
+}
+// Src/signames2.awk sig_msg and Src/jobs.c sigmsg.
+fn signal_message(sig: i32) -> String {
+    #[cfg(target_os = "linux")]
+    if (libc::SIGRTMIN()..=libc::SIGRTMAX()).contains(&sig) {
+        return format!("real-time event {}", sig - libc::SIGRTMIN() + 1);
+    }
+    let Some(name) = usize::try_from(sig)
+        .ok()
+        .and_then(|n| signals::NAMES.get(n))
+    else {
+        return "unknown signal".into();
+    };
+    match *name {
+        "EXIT" => "done",
+        "ABRT" => "abort",
+        "ALRM" => "alarm",
+        "BUS" => "bus error",
+        "CHLD" => "death of child",
+        "CONT" => "continued",
+        "FPE" => "floating point exception",
+        "HUP" => "hangup",
+        "ILL" => "illegal hardware instruction",
+        "INT" => "interrupt",
+        "IO" => "i/o ready",
+        "KILL" => "killed",
+        "PIPE" => "broken pipe",
+        "PROF" => "profile signal",
+        "PWR" => "power fail",
+        "QUIT" => "quit",
+        "SEGV" => "segmentation fault",
+        "SYS" => "invalid system call",
+        "TERM" => "terminated",
+        "TRAP" => "trace trap",
+        "URG" => "urgent condition",
+        "USR1" => "user-defined signal 1",
+        "USR2" => "user-defined signal 2",
+        "VTALRM" => "virtual time alarm",
+        "WINCH" => "window size changed",
+        "XCPU" => "cpu limit exceeded",
+        "XFSZ" => "file size limit exceeded",
+        "STOP" => "suspended (signal)",
+        "TSTP" => "suspended",
+        "TTIN" => "suspended (tty input)",
+        "TTOU" => "suspended (tty output)",
+        other => return format!("SIG{other}"),
+    }
+    .into()
 }
 
 // A worker reads its script from an anonymous inherited pipe so the command
@@ -1607,28 +1844,15 @@ impl Shell<'_> {
         }
         Ok(false)
     }
+    // Src/signals.c killrunjobs: only running jobs get SIGHUP. A stopped
+    // job is left to the kernel, which hangs up and continues an orphaned
+    // stopped process group when the shell exits.
     pub(super) fn hangup_jobs(&self, fds: &Descriptors) {
-        #[cfg(unix)]
-        let resume = Some(libc::SIGCONT);
-        #[cfg(windows)]
-        let resume = None;
-        self.hangup_jobs_with(fds, resume);
-    }
-    fn hangup_jobs_with(&self, fds: &Descriptors, resume: Option<i32>) {
         if self.options.contains_id(opt!("interactive")) && self.options.contains_id(opt!("hup")) {
             let mut signalled = 0;
             for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
-                let follow_up = match job.state(false) {
-                    Ok(JobState::Running) => None,
-                    Ok(JobState::Stopped(_)) if resume.is_some() => resume,
-                    _ => continue,
-                };
-                if job.signal(1).is_ok() {
+                if matches!(job.state(false), Ok(JobState::Running)) && job.signal(1).is_ok() {
                     signalled += 1;
-                    // A stopped group needs SIGCONT to process its pending HUP.
-                    if let Some(sig) = follow_up {
-                        let _ = job.signal(sig);
-                    }
                 }
             }
             if signalled > 0
@@ -1648,18 +1872,28 @@ impl Shell<'_> {
             return;
         }
         let long = self.options.contains_id(opt!("longlistjobs"));
+        self.jobs.observe();
         let mut changed = Vec::new();
         for (&id, j) in &mut self.jobs.entries {
             if let Ok(state) = j.state(false)
                 && j.reported != state
             {
                 j.reported = state;
-                changed.push((id, state));
+                // update_job prints nothing for a job that was continued.
+                if state != JobState::Running {
+                    changed.push((id, state));
+                }
             }
         }
         for (id, state) in changed {
+            let view = View {
+                long,
+                state: Some(state),
+                columns: self.columns(),
+                ..View::default()
+            };
             if let Ok(mut out) = platform::file(fds, 2) {
-                let _ = writeln!(out, "{}", self.jobs.line(id, state, long, false));
+                let _ = writeln!(out, "{}", self.jobs.render(id, &view));
             }
         }
         if retire {
@@ -1771,13 +2005,17 @@ impl Shell<'_> {
         self.local_job_table();
         self.job_warning_delay = 0;
         let runtime = &mut *self.state;
-        let id = runtime
-            .jobs
-            .insert(&runtime.cwd, item.source.into(), child, JobState::Running);
+        let id = runtime.jobs.insert(
+            &runtime.cwd,
+            functions::job_item_text(item, &self.script.documents),
+            child,
+            JobState::Running,
+        );
+        self.jobs.spawned(id);
         if item.end == Terminator::Disown {
             self.jobs.remove(id);
         } else if self.options.contains_id(opt!("monitor")) {
-            writeln!(platform::file(fds, 2)?, "[{id}] {}", self.last_pid)?;
+            writeln!(platform::file(fds, 2)?, "{}", self.jobs.spawn_line(id))?;
         }
         Ok(())
     }
@@ -1826,16 +2064,35 @@ impl Shell<'_> {
         trap_fds: Option<&Descriptors>,
         result: impl FnOnce(&C, JobState) -> T,
     ) -> io::Result<T> {
+        self.foreground_with(child, text, trap_fds, Foreground::take, result)
+    }
+    fn foreground_with<C: JobBackend + 'static, L: TerminalLease, T>(
+        &mut self,
+        child: C,
+        text: &str,
+        trap_fds: Option<&Descriptors>,
+        take: impl FnOnce(u32) -> io::Result<Option<L>>,
+        result: impl FnOnce(&C, JobState) -> T,
+    ) -> io::Result<T> {
         let mut tty = None;
         let wait = (|| {
-            tty = Foreground::take(child.pid())?;
-            // A child may already have stopped on a tty read before the handoff.
-            child.signal(18)?;
+            tty = take(child.pid())?;
+            // The child may have read or written the tty before the handoff
+            // and stopped for it (SIGTTIN, SIGTTOU): continue it once. Any
+            // other stop, even one before the handoff, is the job's own
+            // (`kill -TSTP 0` in a quick child), as zsh's child takes the
+            // terminal itself before it runs.
+            let mut woken = false;
             loop {
                 if let Some(
                     state @ (JobState::Done(_) | JobState::Signaled(_) | JobState::Stopped(_)),
                 ) = child.event(trap_fds.is_none())?
                 {
+                    if matches!(state, JobState::Stopped(21 | 22)) && tty.is_some() && !woken {
+                        woken = true;
+                        child.signal(18)?;
+                        continue;
+                    }
                     return Ok(state);
                 }
                 if let Some(fds) = trap_fds {
@@ -1850,28 +2107,42 @@ impl Shell<'_> {
             Ok(state) => state,
             Err(e) => {
                 let runtime = &mut *self.state;
-                runtime.jobs.insert(
+                let id = runtime.jobs.insert(
                     &runtime.cwd,
                     text.into(),
                     Box::new(child),
                     JobState::Running,
                 );
+                self.jobs.spawned(id);
                 return Err(e);
             }
         };
         let value = result(&child, state);
+        let mut stages = child.stages();
+        if stages.is_empty() {
+            stages.push(platform::JobStage {
+                pid: child.pid(),
+                text: text.into(),
+                state,
+            });
+        }
+        let leader = child.pid();
+        let mut id = None;
         if matches!(state, JobState::Stopped(_)) {
             let runtime = &mut *self.state;
-            let id = runtime
+            let new = runtime
                 .jobs
                 .insert(&runtime.cwd, text.into(), Box::new(child), state);
+            self.jobs.stopped(new);
             if let Some(t) = &tty {
-                self.jobs.entries.get_mut(&id).unwrap().modes = Some(t.modes()?);
+                t.save(self.jobs.entries.get_mut(&new).unwrap())?;
             }
-            if let Some(fds) = trap_fds {
-                writeln!(platform::file(fds, 2)?, "zsh: suspended  {text}")?;
-                self.jobs.entries.get_mut(&id).unwrap().reported = state;
-            }
+            id = Some(new);
+        } else if let Some(t) = &mut tty {
+            t.adopt();
+        }
+        if let Some(fds) = trap_fds {
+            self.foreground_notice(fds, id, leader, stages, state)?;
         }
         // Unix releases the tty before frozen modes are put back. Windows
         // foreground is a marker with no destructor.
@@ -1879,6 +2150,61 @@ impl Shell<'_> {
         drop(tty);
         self.restore_frozen_tty();
         Ok(value)
+    }
+    // The terminal width printjob fits a line of processes into.
+    fn columns(&self) -> usize {
+        String::from_utf8(self.current("COLUMNS").data.scalar())
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(80)
+    }
+    // Src/jobs.c printjob for the job that held the terminal: a stop, or an
+    // end by a signal other than SIGINT and SIGPIPE, gets its `zsh: ` line.
+    // After ^C or ^Z the next output starts on a new line.
+    fn foreground_notice(
+        &mut self,
+        fds: &Descriptors,
+        id: Option<usize>,
+        leader: u32,
+        stages: Vec<platform::JobStage>,
+        state: JobState,
+    ) -> io::Result<()> {
+        if !self.options.contains_id(opt!("interactive"))
+            || !self.options.contains_id(opt!("monitor"))
+        {
+            return Ok(());
+        }
+        let states = || std::iter::once(state).chain(stages.iter().map(|s| s.state));
+        // A stop inside a compound command or function is printed for zsh's
+        // superjob (handle_sub, synchronous): no extra line break.
+        let newline = self.current_shell_depth == 0
+            && states().any(|s| matches!(s, JobState::Signaled(2) | JobState::Stopped(20)));
+        let show = matches!(state, JobState::Stopped(_))
+            || states().any(|s| matches!(s, JobState::Signaled(sig) if sig != 2 && sig != 13));
+        let mut out = platform::file(fds, 2)?;
+        if newline {
+            writeln!(out)?;
+        }
+        if show {
+            let view = self.this_view(Some(state));
+            let (number, mark) = id.map_or((0, ' '), |id| (id, self.jobs.mark(id)));
+            writeln!(out, "{}", format_job(number, mark, leader, stages, &view))?;
+            if let Some(job) = id.and_then(|id| self.jobs.entries.get_mut(&id)) {
+                job.reported = state;
+            }
+        }
+        Ok(())
+    }
+    // The current job's own line: `zsh: suspended  text`.
+    fn this_view(&self, state: Option<JobState>) -> View {
+        View {
+            long: self.options.contains_id(opt!("longlistjobs")),
+            this: true,
+            state,
+            columns: self.columns(),
+            ..View::default()
+        }
     }
     pub(super) fn monitor_foreground(&self) -> bool {
         cfg!(unix)
@@ -1972,6 +2298,8 @@ impl Shell<'_> {
         if name == "jobs" {
             self.job_warning_delay = 2;
         }
+        self.jobs.observe();
+        self.jobs.set_current();
         enum Target {
             Live(usize),
             Finished(FinishedJob),
@@ -2091,13 +2419,15 @@ impl Shell<'_> {
                     if (!flags.contains('r') || state == JobState::Running)
                         && (!flags.contains('s') || matches!(state, JobState::Stopped(_)))
                     {
-                        let long =
-                            flags.contains('l') || self.options.contains_id(opt!("longlistjobs"));
-                        writeln!(
-                            platform::file(fds, 1)?,
-                            "{}",
-                            self.jobs.line(id, state, long, flags.contains('p'))
-                        )?;
+                        // `jobs` ignores LONG_LIST_JOBS (bin_fg sets lng from -l and -p).
+                        let view = View {
+                            long: flags.contains('l'),
+                            group: !flags.contains('l') && flags.contains('p'),
+                            state: Some(state),
+                            columns: self.columns(),
+                            ..View::default()
+                        };
+                        writeln!(platform::file(fds, 1)?, "{}", self.jobs.render(id, &view))?;
                         if flags.contains('d') {
                             let home = self.current("HOME").data.scalar();
                             let home = PathBuf::from(word::native(&home)?);
@@ -2125,9 +2455,11 @@ impl Shell<'_> {
                     if flags.contains('h') {
                         self.jobs.entries.get_mut(&id).unwrap().no_hup = true;
                     } else {
+                        // AUTO_CONTINUE makes this a bg before the job is dropped.
                         if matches!(state, JobState::Stopped(_))
                             && self.options.contains_id(opt!("autocontinue"))
                         {
+                            self.resume_job(id, "bg", fds)?;
                             job.signal(18)?;
                         }
                         self.jobs.remove(id);
@@ -2135,12 +2467,14 @@ impl Shell<'_> {
                 }
                 "bg" => {
                     if !matches!(state, JobState::Stopped(_)) {
-                        return Err(Fault::error("job already running"));
+                        return Err(Fault::error("job already in background"));
                     }
+                    self.resume_job(id, "bg", fds)?;
+                    self.last_pid = job.last_pid;
                     job.signal(18)?;
                 }
                 "wait" | "fg" => {
-                    let tty = if name == "fg"
+                    let mut tty = if name == "fg"
                         && self.options.contains_id(opt!("monitor"))
                         && state.exit_status().is_none()
                     {
@@ -2148,18 +2482,18 @@ impl Shell<'_> {
                     } else {
                         None
                     };
+                    if state.exit_status().is_none() {
+                        self.resume_job(id, name, fds)?;
+                    }
                     if name == "fg" && matches!(state, JobState::Stopped(_)) {
                         if let Some(t) = &tty {
                             t.resume(&job)?;
                         }
                         job.signal(18)?;
                         // A second stop may have exactly the same signal.
-                        self.jobs.entries.get_mut(&id).unwrap().reported = JobState::Running;
-                        writeln!(
-                            platform::file(fds, 2)?,
-                            "[{id}]    continued       {}",
-                            job.text
-                        )?;
+                        let entry = self.jobs.entries.get_mut(&id).unwrap();
+                        entry.reported = JobState::Running;
+                        entry.seen = JobState::Running;
                     }
                     loop {
                         match job.state(false)? {
@@ -2173,8 +2507,19 @@ impl Shell<'_> {
                                 thread::sleep(Duration::from_millis(5));
                             }
                             finished @ (JobState::Done(_) | JobState::Signaled(_)) => {
+                                if let Some(t) = &mut tty {
+                                    t.adopt();
+                                }
                                 if name == "wait" {
                                     self.report_jobs(fds, false);
+                                } else {
+                                    self.foreground_notice(
+                                        fds,
+                                        Some(id),
+                                        job.pid,
+                                        job.stages(),
+                                        finished,
+                                    )?;
                                 }
                                 #[cfg(windows)]
                                 self.child_trap(fds);
@@ -2182,9 +2527,21 @@ impl Shell<'_> {
                                 self.jobs.remove(id);
                                 break;
                             }
-                            JobState::Stopped(sig) => {
+                            state @ JobState::Stopped(sig) => {
                                 if let Some(t) = &tty {
                                     t.save(self.jobs.entries.get_mut(&id).unwrap())?;
+                                }
+                                if name == "fg" {
+                                    // The resumed job stopped in the foreground.
+                                    self.jobs.stopped(id);
+                                    self.jobs.entries.get_mut(&id).unwrap().seen = state;
+                                    self.foreground_notice(
+                                        fds,
+                                        Some(id),
+                                        job.pid,
+                                        job.stages(),
+                                        state,
+                                    )?;
                                 }
                                 result = 128 + sig;
                                 break;
@@ -2200,6 +2557,38 @@ impl Shell<'_> {
         } else {
             result
         })
+    }
+    // Src/jobs.c bin_fg for fg, bg and wait: reorder %+ and %-, then
+    // show fg and bg's job (`continued` when it was stopped).
+    fn resume_job(&mut self, id: usize, name: &str, fds: &Descriptors) -> Result<()> {
+        let table = &mut self.jobs;
+        let stopped = table.is_stopped(Some(id));
+        let bg = name == "bg";
+        if !bg && table.current == Some(id) {
+            table.current = table.previous;
+            table.previous = Some(id);
+        }
+        if table.previous == Some(id) {
+            let exclude = (!bg && table.current.is_some()).then_some(id);
+            table.set_previous(exclude);
+        } else if table.previous.is_none() {
+            table.set_previous(None);
+        }
+        if table.current.is_none() {
+            table.current = table.previous;
+            table.set_previous(None);
+        }
+        if name != "wait" {
+            let view = View {
+                long: self.options.contains_id(opt!("longlistjobs")),
+                continued: stopped,
+                plain: self.options.contains_id(opt!("posixjobs")),
+                columns: self.columns(),
+                ..View::default()
+            };
+            writeln!(platform::file(fds, 2)?, "{}", self.jobs.render(id, &view))?;
+        }
+        Ok(())
     }
     fn kill_builtin(&mut self, mut args: &[&str], fds: &Descriptors) -> Result<i32> {
         if args.first() == Some(&"-L") {
@@ -2283,9 +2672,17 @@ impl Shell<'_> {
         for target in args {
             let failed = |e| Fault::from(platform::signal_failure(target, e));
             let result = if target.starts_with('%') {
-                self.jobs
-                    .resolve(target)
-                    .and_then(|id| self.jobs.entries[&id].signal(sig).map_err(failed))
+                self.jobs.resolve(target).and_then(|id| {
+                    let job = &self.jobs.entries[&id];
+                    let stopped = matches!(job.state(false), Ok(JobState::Stopped(_)));
+                    job.signal(sig).map_err(failed)?;
+                    // bin_kill continues a stopped job so a terminating
+                    // signal takes effect.
+                    if stopped && !matches!(sig, 0 | 9 | 18 | 19 | 20 | 21 | 22) {
+                        let _ = job.signal(18);
+                    }
+                    Ok(())
+                })
             } else if let Ok(pid) = target.parse::<i32>() {
                 if pid == std::process::id() as i32
                     && sig > 0
@@ -2381,12 +2778,13 @@ mod tests {
                 trace: Arc::default(),
                 on_resume,
             };
-            table.insert(
+            let id = table.insert(
                 Path::new("."),
                 name.into(),
                 Box::new(child.clone()),
                 Running,
             );
+            table.spawned(id);
             child
         }
         fn emit(&self, state: JobState) {
@@ -2456,13 +2854,17 @@ mod tests {
         let third = Simulated::insert(&mut sh.jobs, 105, "helper", None);
         sh.job_builtin("disown", &[b"-h".to_vec(), b"%3".to_vec()], fds)
             .unwrap();
-        first.emit(Stopped(20));
         let states = jobstates(&sh.jobs);
-        assert_eq!(states[b"1".as_slice()], b"suspended::71=suspended");
         assert_eq!(states[b"2".as_slice()], b"running:-:94=running");
         assert_eq!(states[b"3".as_slice()], b"running:+:105=running");
+        // A job that stops becomes current (update_job), the old one previous.
+        first.emit(Stopped(20));
+        let states = jobstates(&sh.jobs);
+        assert_eq!(states[b"1".as_slice()], b"suspended:+:71=suspended");
+        assert_eq!(states[b"2".as_slice()], b"running::94=running");
+        assert_eq!(states[b"3".as_slice()], b"running:-:105=running");
         sh.job_builtin("jobs", &[b"-s".to_vec()], fds).unwrap();
-        assert_eq!(transcript(fds, 1), "[1]    suspended       reader\n");
+        assert_eq!(transcript(fds, 1), "[1]  + suspended  reader\n");
         sh.notify_jobs(fds);
         assert_eq!(transcript(fds, 2), "");
         sh.options.remove_id(opt!("checkjobs"));
@@ -2473,7 +2875,7 @@ mod tests {
         assert!(first.trace.lock().unwrap().is_empty());
         assert!(third.trace.lock().unwrap().is_empty());
         assert_eq!(*second.trace.lock().unwrap(), ["hup"]);
-        assert_eq!(jobstates(&sh.jobs)[b"2".as_slice()], b"done:-:94=hangup");
+        assert_eq!(jobstates(&sh.jobs)[b"2".as_slice()], b"done::94=hangup");
         sh.notify_jobs(fds);
         first.emit(Running);
         sh.notify_jobs(fds);
@@ -2486,10 +2888,10 @@ mod tests {
             transcript(fds, 2),
             concat!(
                 "zsh: warning: 1 jobs SIGHUPed\n",
-                "[2]  - hangup          writer\n",
-                "[1]  - running         reader\n",
-                "[1]  - exit 129        reader\n",
-                "[3]  + done            helper\n",
+                "[2]    hangup     writer\n",
+                // No notice when a job is continued.
+                "[1]  + exit 129   reader\n",
+                "[3]  - done       helper\n",
             )
         );
         assert!(jobstates(&sh.jobs).is_empty());
@@ -2510,6 +2912,9 @@ mod tests {
         fn resume(&self, _: &Job) -> io::Result<()> {
             self.0.lock().unwrap().push("restore job");
             Ok(())
+        }
+        fn adopt(&mut self) {
+            self.0.lock().unwrap().push("adopt");
         }
     }
     impl Drop for FakeTerminal {
@@ -2538,14 +2943,21 @@ mod tests {
                 |_| child.trace.lock().unwrap().push("restore frozen modes"),
             );
             let mut trace = vec!["take", "restore job", "continue"];
-            let mut expected = "[1]  + suspended       filter\n".to_string();
+            // fg shows the job it resumes (bin_fg printjob); the job that
+            // then stops or is killed in the foreground gets its `zsh:` line,
+            // after a line break for ^Z.
+            let mut expected = "[1]  + suspended  filter\n[1]  + continued  filter\n".to_string();
             if let Some(state) = outcome {
-                expected.push_str("[1]    continued       filter\n");
                 if state == Stopped(20) {
                     trace.push("save");
-                    expected.push_str("[1]  + suspended       filter\n");
+                    expected.push_str("\nzsh: suspended  filter\n");
                     assert_eq!(result.unwrap(), 148);
                 } else {
+                    // The job ended: its terminal modes stay (update_job).
+                    trace.push("adopt");
+                    if state == Signaled(1) {
+                        expected.push_str("zsh: hangup     filter\n");
+                    }
                     assert_eq!(result.unwrap(), state.exit_status().unwrap());
                     assert_eq!(sh.jobs.count(), 0);
                 }
@@ -2669,7 +3081,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_hangup_continues_only_stopped_owned_jobs() {
+    fn exit_hangup_signals_only_running_owned_jobs() {
         let mut session = monitored_session();
         let (sh, fds) = (&mut session.shell, &session.fds);
         let signals = Arc::new(Mutex::new(Vec::new()));
@@ -2691,18 +3103,10 @@ mod tests {
             );
         }
         sh.job_builtin("disown", &[b"%3".to_vec()], fds).unwrap();
-        #[cfg(unix)]
-        {
-            sh.hangup_jobs(fds);
-            assert_eq!(*signals.lock().unwrap(), [1, libc::SIGCONT, 1]);
-        }
-        #[cfg(windows)]
-        {
-            // Exercise the Unix sequence with a simulated backend on Windows too.
-            sh.hangup_jobs_with(fds, Some(18));
-            assert_eq!(*signals.lock().unwrap(), [1, 18, 1]);
-        }
-        assert_eq!(transcript(fds, 2), "zsh: warning: 2 jobs SIGHUPed\n");
+        sh.hangup_jobs(fds);
+        // zsh's killrunjobs skips stopped jobs: no HUP, no CONT, no count.
+        assert_eq!(*signals.lock().unwrap(), [1]);
+        assert_eq!(transcript(fds, 2), "zsh: warning: 1 jobs SIGHUPed\n");
     }
 
     #[test]
@@ -2720,7 +3124,7 @@ mod tests {
             (30, JobState::Stopped(19), "first"),
             (31, JobState::Running, "second"),
         ] {
-            shell.jobs.insert(
+            let id = shell.jobs.insert(
                 Path::new("launch"),
                 name.into(),
                 Box::new(Controlled {
@@ -2730,6 +3134,7 @@ mod tests {
                 }),
                 state,
             );
+            shell.jobs.spawned(id);
         }
         assert!(shell.warn_jobs(fds).unwrap());
         assert!(!shell.warn_jobs(fds).unwrap());
@@ -2747,7 +3152,9 @@ mod tests {
         assert!(
             output.contains("suspended") && output.contains("first") && !output.contains("second")
         );
-        shell.job_builtin("bg", &[b"%-".to_vec()], fds).unwrap();
+        // A stopped current job keeps %+; the running one became %- (spawnjob).
+        assert!(shell.job_builtin("bg", &[b"%-".to_vec()], fds).is_err());
+        shell.job_builtin("bg", &[b"%+".to_vec()], fds).unwrap();
         shell
             .job_builtin("disown", &[b"-h".to_vec(), b"%second".to_vec()], fds)
             .unwrap();
@@ -2784,19 +3191,318 @@ mod tests {
         assert_eq!(state_name(JobState::Done(143)), "exit 143");
     }
 
+    fn stage(pid: u32, text: &str, state: JobState) -> platform::JobStage {
+        platform::JobStage {
+            pid,
+            text: text.into(),
+            state,
+        }
+    }
+
+    // Src/jobs.c printjob layouts, each line checked against zsh 5.9.
+    #[test]
+    fn printjob_layouts_follow_zsh() {
+        let pipe = || vec![stage(11, "sleep 3", Running), stage(12, "cat", Running)];
+        let view = |f: fn(&mut View)| {
+            let mut v = View {
+                columns: 80,
+                ..View::default()
+            };
+            f(&mut v);
+            v
+        };
+        let cases: Vec<(View, Vec<platform::JobStage>, &str)> = vec![
+            (view(|_| {}), pipe(), "[1]  + running    sleep 3 | cat"),
+            (
+                view(|v| v.long = true),
+                pipe(),
+                "[1]  + 11 running    sleep 3 | \n       12 running    cat",
+            ),
+            (
+                view(|v| v.group = true),
+                pipe(),
+                "[1]  + 11 running    sleep 3 | cat",
+            ),
+            (
+                view(|v| v.this = true),
+                pipe(),
+                "zsh: running    sleep 3 | cat",
+            ),
+            (view(|v| v.plain = true), pipe(), "sleep 3 | cat"),
+            (
+                view(|v| v.continued = true),
+                vec![
+                    stage(11, "sleep 3", Stopped(20)),
+                    stage(12, "cat", Stopped(20)),
+                ],
+                "[1]  + continued  sleep 3 | cat",
+            ),
+            (
+                view(|_| {}),
+                vec![
+                    stage(11, "sleep 3", Signaled(10)),
+                    stage(12, "cat", Done(0)),
+                ],
+                "[1]  + user-defined signal 1  sleep 3 | \n       done                   cat",
+            ),
+            (
+                view(|_| {}),
+                vec![stage(11, "x", Done(1))],
+                "[1]  + exit 1     x",
+            ),
+            (
+                view(|v| v.columns = 20),
+                vec![stage(11, "aaaa", Running), stage(12, "bbbbbbb", Running)],
+                "[1]  + running    aaaa | \n       running    bbbbbbb",
+            ),
+        ];
+        for (view, stages, expected) in cases {
+            assert_eq!(format_job(1, '+', 11, stages, &view), expected);
+        }
+        for (sig, message) in [
+            (1, "hangup"),
+            (10, "user-defined signal 1"),
+            (16, "SIGSTKFLT"),
+            (19, "suspended (signal)"),
+            (20, "suspended"),
+            (21, "suspended (tty input)"),
+            (22, "suspended (tty output)"),
+            (200, "unknown signal"),
+        ] {
+            assert_eq!(signal_message(sig), message);
+        }
+        assert_eq!(state_name(Done(3)), "exit 3");
+    }
+
+    #[test]
+    fn job_lines_name_every_process_and_kill_continues_a_stopped_job() {
+        struct Piped(Controlled);
+        impl JobBackend for Piped {
+            fn pid(&self) -> u32 {
+                self.0.pid()
+            }
+            fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+                self.0.event(block)
+            }
+            fn signal(&self, sig: i32) -> io::Result<()> {
+                self.0.signal(sig)
+            }
+            fn stages(&self) -> Vec<platform::JobStage> {
+                let state = *self.0.state.lock().unwrap();
+                vec![stage(40, "sleep 9", state), stage(41, "cat", state)]
+            }
+        }
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        let id = sh.jobs.insert(
+            Path::new("."),
+            "sleep 9 | cat".into(),
+            Box::new(Piped(Controlled {
+                pid: 40,
+                state: Mutex::new(Stopped(19)),
+                signals: signals.clone(),
+            })),
+            Stopped(19),
+        );
+        sh.jobs.spawned(id);
+        assert_eq!(sh.jobs.spawn_line(id), "[1] 40 41");
+        // A stopping signal leaves the job stopped; another one is followed
+        // by SIGCONT so it takes effect.
+        sh.job_builtin("kill", &[b"-STOP".to_vec(), b"%1".to_vec()], fds)
+            .unwrap();
+        assert_eq!(*signals.lock().unwrap(), [19]);
+        sh.job_builtin("kill", &[b"%1".to_vec()], fds).unwrap();
+        assert_eq!(*signals.lock().unwrap(), [19, 15, 18]);
+    }
+
+    #[test]
+    fn fg_and_bg_show_the_job_and_reorder_current_and_previous() {
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        for (pid, state) in [(50, Running), (51, Running)] {
+            let id = sh.jobs.insert(
+                Path::new("."),
+                format!("job{pid}"),
+                Box::new(Controlled {
+                    pid,
+                    state: Mutex::new(state),
+                    signals: signals.clone(),
+                }),
+                state,
+            );
+            sh.jobs.spawned(id);
+        }
+        sh.job_builtin("kill", &[b"-STOP".to_vec(), b"%1".to_vec()], fds)
+            .unwrap();
+        sh.notify_jobs(fds);
+        assert_eq!((sh.jobs.mark(1), sh.jobs.mark(2)), ('+', '-'));
+        sh.job_builtin("bg", &[], fds).unwrap();
+        assert_eq!((sh.jobs.mark(1), sh.jobs.mark(2)), ('+', '-'));
+        // bg sets $! (bin_fg); `jobs` ignores LONG_LIST_JOBS; -p shows the
+        // group leader.
+        assert_eq!(sh.last_pid, 50);
+        sh.options.insert_id(opt!("longlistjobs"));
+        sh.job_builtin("jobs", &[b"%2".to_vec()], fds).unwrap();
+        sh.options.remove_id(opt!("longlistjobs"));
+        sh.job_builtin("jobs", &[b"-p".to_vec(), b"%2".to_vec()], fds)
+            .unwrap();
+        assert_eq!(
+            transcript(fds, 2),
+            "[1]  + suspended (signal)  job50\n[1]  + continued  job50\n"
+        );
+        assert_eq!(
+            transcript(fds, 1),
+            "[2]  - running    job51\n[2]  - 51 running    job51\n"
+        );
+        assert!(sh.job_builtin("bg", &[b"%2".to_vec()], fds).is_err());
+    }
+
+    #[test]
+    fn foreground_notice_breaks_the_line_only_for_its_own_stop_or_interrupt() {
+        for (depth, state, expected) in [
+            (0, Stopped(20), "\nzsh: suspended  cmd\n"),
+            (1, Stopped(20), "zsh: suspended  cmd\n"),
+            (0, Stopped(19), "zsh: suspended (signal)  cmd\n"),
+            (0, Signaled(2), "\n"),
+            (1, Signaled(2), ""),
+            (0, Signaled(13), ""),
+            (0, Signaled(15), "zsh: terminated  cmd\n"),
+            (0, Done(1), ""),
+        ] {
+            let mut session = monitored_session();
+            let (sh, fds) = (&mut session.shell, &session.fds);
+            sh.current_shell_depth = depth;
+            sh.foreground_notice(fds, None, 7, vec![stage(7, "cmd", state)], state)
+                .unwrap();
+            assert_eq!(transcript(fds, 2), expected, "{depth} {state:?}");
+        }
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        sh.options.remove_id(opt!("interactive"));
+        sh.foreground_notice(
+            fds,
+            None,
+            7,
+            vec![stage(7, "cmd", Signaled(15))],
+            Signaled(15),
+        )
+        .unwrap();
+        assert_eq!(transcript(fds, 2), "");
+    }
+
+    // A new foreground job: the terminal comes back with the shell's modes
+    // after a stop, and with the job's modes after it ended.
+    #[test]
+    fn foreground_job_keeps_its_modes_only_when_it_ended() {
+        for (first, outcome, trace) in [
+            (Done(0), Done(0), vec!["take", "adopt", "restore shell"]),
+            (
+                Signaled(15),
+                Signaled(15),
+                vec!["take", "adopt", "restore shell"],
+            ),
+            // A stop of its own, even before the handoff, is reported as is.
+            (
+                Stopped(20),
+                Stopped(20),
+                vec!["take", "save", "restore shell"],
+            ),
+            // A stop for tty input before the handoff is continued once.
+            (
+                Stopped(21),
+                Done(0),
+                vec!["take", "continue", "adopt", "restore shell"],
+            ),
+        ] {
+            let mut session = monitored_session();
+            let (sh, fds) = (&mut session.shell, &session.fds);
+            let child = Simulated {
+                pid: 90,
+                event: Arc::default(),
+                trace: Arc::default(),
+                on_resume: Some(outcome),
+            };
+            child.emit(first);
+            let lease = child.trace.clone();
+            let code = sh
+                .foreground_with(
+                    child.clone(),
+                    "cmd",
+                    Some(fds),
+                    |_| {
+                        lease.lock().unwrap().push("take");
+                        Ok(Some(FakeTerminal(lease.clone())))
+                    },
+                    |_, state| state,
+                )
+                .unwrap();
+            assert_eq!(code, outcome);
+            assert_eq!(*child.trace.lock().unwrap(), trace, "{outcome:?}");
+            if outcome == Stopped(20) {
+                child.emit(Done(0));
+                sh.notify_jobs(fds);
+            }
+        }
+    }
+
+    // NOTIFY: a job that ends while the shell waits for a line is reported
+    // before the line arrives, on every platform.
+    #[test]
+    fn cooked_input_wait_reports_a_finished_job() {
+        let (reader, _writer) = platform::pipe().unwrap();
+        let fds = Descriptors::from([
+            (0, Some(Arc::new(reader))),
+            (2, Some(Arc::new(tempfile::tempfile().unwrap()))),
+        ]);
+        let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
+        for opt in ["interactive", "monitor", "notify"] {
+            session.shell.options.insert(opt);
+        }
+        let id = session.shell.jobs.insert(
+            Path::new("."),
+            "job".into(),
+            Box::new(Controlled {
+                pid: 60,
+                state: Mutex::new(Running),
+                signals: Arc::default(),
+            }),
+            Running,
+        );
+        session.shell.jobs.spawned(id);
+        *session.shell.jobs.entries[&id].process.lock().unwrap() = Process {
+            child: None,
+            finished_stages: vec![],
+            state: Done(0),
+        };
+        session.wait_for_cooked_input().unwrap();
+        assert_eq!(transcript(&session.fds, 2), "[1]  + done       job\n");
+        assert_eq!(session.shell.jobs.count(), 0);
+    }
+
     #[test]
     fn jobspecs_track_recency_when_numbers_are_reused() {
         let mut table = Table::default();
         for (id, name) in ["sleep 2", "sleep 1", "cat"].into_iter().enumerate() {
-            table.insert(
+            let id = table.insert(
                 Path::new("."),
                 name.into(),
                 Box::new(Finished(id as u32 + 80, 7)),
                 JobState::Running,
             );
+            table.spawned(id);
         }
-        assert!(table.resolve("%sleep").is_err());
+        // getjob's messages; findjobnam takes the newest match.
+        for (spec, message) in [
+            ("%9", "%9: no such job"),
+            ("%zz", "job not found: zz"),
+            ("%?zz", "job not found: ?zz"),
+        ] {
+            assert_eq!(table.resolve(spec).unwrap_err().message, message);
+        }
         for (spec, id) in [
+            ("%sleep", 2),
             ("%", 3),
             ("%%", 3),
             ("%+", 3),
@@ -2809,12 +3515,15 @@ mod tests {
             assert_eq!(table.resolve(spec).unwrap(), id);
         }
         table.remove(2);
-        table.insert(
+        // deletejob: the removed %- is replaced by the newest other job.
+        assert_eq!(table.resolve("%-").unwrap(), 1);
+        let id = table.insert(
             Path::new("."),
             "new".into(),
             Box::new(Finished(99, 19)),
             JobState::Running,
         );
+        table.spawned(id);
         assert_eq!(table.resolve("%%").unwrap(), 2);
         assert_eq!(table.resolve("%-").unwrap(), 3);
         let job = &table.entries[&2];

@@ -398,11 +398,18 @@ struct Text<'s, 'd> {
     indent: usize,
     documents: &'s mut [Option<&'d zeta_lex::heredoc::HereDoc>],
     pending: Vec<String>,
+    // getjobtext: one line, a function body shown as `{ ... }`, no
+    // here-document bodies.
+    job: bool,
 }
 
 impl Text<'_, '_> {
     // taddnl: pending here-documents go out before the line break.
     fn newline(&mut self) {
+        if self.job {
+            self.push("; ");
+            return;
+        }
         self.flush();
         self.out.push('\n');
         for _ in 0..self.indent {
@@ -424,7 +431,10 @@ impl Text<'_, '_> {
 
     fn list(&mut self, list: &[ListItem<'_>]) {
         for (i, item) in list.iter().enumerate() {
-            if i > 0 {
+            if i > 0 && self.job {
+                let after_async = list[i - 1].end != Terminator::Sync;
+                self.push(if after_async { " " } else { "; " });
+            } else if i > 0 {
                 self.newline();
             }
             self.item(item);
@@ -467,7 +477,12 @@ impl Text<'_, '_> {
     fn block(&mut self, open: &str, body: &[ListItem<'_>], close: &str) {
         self.push(open);
         self.indent += 1;
-        self.newline();
+        // taddnl(1) after an opening ( or {: no semicolon on one line.
+        if self.job && matches!(open, "(" | "{" | "() {" | " () {" | " {") {
+            self.push(" ");
+        } else {
+            self.newline();
+        }
         self.list(body);
         self.indent -= 1;
         self.newline();
@@ -490,7 +505,14 @@ impl Text<'_, '_> {
             Form::Group(body) => self.block("{", body, "}"),
             Form::Subshell(body) => self.block("(", body, ")"),
             Form::Always { body, cleanup } => {
-                self.block("{", body, "} always {");
+                // WC_TRY puts a semicolon after its brace (taddnl(0)).
+                self.push("{");
+                self.indent += 1;
+                self.newline();
+                self.list(body);
+                self.indent -= 1;
+                self.newline();
+                self.push("} always {");
                 self.indent += 1;
                 self.newline();
                 self.list(cleanup);
@@ -640,6 +662,14 @@ impl Text<'_, '_> {
                     self.push("function ");
                 }
                 self.push(&names.join(" "));
+                if self.job {
+                    self.push(match names.len() {
+                        0 => "() { ... }",
+                        1 => " () { ... }",
+                        _ => " { ... }",
+                    });
+                    return;
+                }
                 let open = match names.len() {
                     0 => "() {",
                     1 => " () {",
@@ -751,6 +781,25 @@ impl Text<'_, '_> {
             // `<<X` keeps the delimiter word as written.
             self.out.pop();
             self.push(redir.target);
+            if self.job {
+                // getjobtext shows a here-document as a here-string.
+                self.out.truncate(self.out.len() - redir.target.len() - 2);
+                self.push("<<<");
+                let doc = redir
+                    .document
+                    .and_then(|i| self.documents.get(i).copied().flatten());
+                let body = doc.map_or("", |d| d.text.strip_suffix('\n').unwrap_or(&d.text));
+                if doc.is_some_and(|d| d.quoted) || !body.contains(['$', '`', '\\']) {
+                    self.push("'");
+                    self.push(&body.replace('\'', r"'\''"));
+                    self.push("'");
+                } else {
+                    self.push("\"");
+                    self.push(&body.replace('"', "\\\""));
+                    self.push("\"");
+                }
+                return;
+            }
             if let Some(doc) = redir.document.and_then(|i| self.documents[i].take()) {
                 let mut text = doc.text.clone();
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -843,10 +892,59 @@ fn list_text(
         indent: depth,
         documents,
         pending: vec![],
+        job: false,
     };
     text.newline();
     text.list(list);
     text.flush();
+}
+
+// zsh's JOBTEXTSIZE buffer keeps 79 bytes of a job's text.
+const JOB_TEXT_LIMIT: usize = 79;
+
+type Documents = [zeta_lex::heredoc::HereDoc];
+
+fn job_text(documents: &Documents, write: impl FnOnce(&mut Text<'_, '_>)) -> String {
+    let mut out = String::new();
+    let mut documents = documents.iter().map(Some).collect::<Vec<_>>();
+    let mut text = Text {
+        out: &mut out,
+        unit: "",
+        indent: 0,
+        documents: &mut documents,
+        pending: vec![],
+        job: true,
+    };
+    write(&mut text);
+    if out.len() > JOB_TEXT_LIMIT {
+        let mut end = JOB_TEXT_LIMIT;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+/// The text `jobs` shows for a list run in the background (Src/text.c getjobtext).
+pub(crate) fn job_item_text(item: &ListItem<'_>, documents: &Documents) -> String {
+    job_text(documents, |t| {
+        t.pipeline(&item.first);
+        for (logic, pipe) in &item.rest {
+            t.push(if *logic == Logic::And { " && " } else { " || " });
+            t.pipeline(pipe);
+        }
+    })
+}
+
+/// The text of one pipeline as a job.
+pub(crate) fn job_pipeline_text(pipe: &Pipeline<'_>, documents: &Documents) -> String {
+    job_text(documents, |t| t.pipeline(pipe))
+}
+
+/// The text of one process of a job.
+pub(crate) fn job_command_text(cmd: &Command<'_>, documents: &Documents) -> String {
+    job_text(documents, |t| t.command(cmd, false))
 }
 
 pub(super) fn debug_command(
@@ -1132,6 +1230,17 @@ impl Shell<'_> {
         result
     }
     fn run_function(&mut self, name: &[u8], function: &Function, fds: &Descriptors) -> Result<i32> {
+        self.current_shell_depth += 1;
+        let result = self.run_function_body(name, function, fds);
+        self.current_shell_depth -= 1;
+        result
+    }
+    fn run_function_body(
+        &mut self,
+        name: &[u8],
+        function: &Function,
+        fds: &Descriptors,
+    ) -> Result<i32> {
         let label = String::from_utf8_lossy(name);
         match &function.kind {
             FunctionKind::Defined(def) => {
@@ -1668,6 +1777,43 @@ impl Shell<'_> {
 #[cfg(test)]
 mod tests {
     use crate::tests::eval_at;
+
+    // zsh 5.9 `jobs` text for each line (getjobtext), checked against zsh.
+    #[test]
+    fn job_text_is_the_parsed_command_on_one_line() {
+        for (source, expected) in [
+            (
+                "sleep </dev/null >/dev/null 2>&1 5",
+                "sleep 5 < /dev/null > /dev/null 2>&1",
+            ),
+            ("echo   a    b>x", "echo a b > x"),
+            ("a && b || c", "a && b || c"),
+            ("{ a; b } >x", "{ a; b; } > x"),
+            ("( a\nb )", "( a; b; )"),
+            ("( a & b )", "( a & b; )"),
+            ("a | b |& c", "a | b 2>&1 | c"),
+            ("if a; then b; else c; fi", "if a; then; b; else; c; fi"),
+            ("for i in 1 2; do :; done", "for i in 1 2; do; :; done"),
+            ("f() { a; b }", "f () { ... }"),
+            ("() { a } x", "() { ... }"),
+            ("{ a } always { b }", "{; a; } always {; b; }"),
+            ("cat <<E\nit's\nE", r"cat <<<'it'\''s'"),
+            ("cat <<E\n$x\nE", "cat <<<\"$x\""),
+            ("cat <<'E'\n$x\nE", "cat <<<'$x'"),
+        ] {
+            let script = zeta_parse::parse(source).unwrap();
+            let text = super::job_item_text(&script.list[0], &script.documents);
+            assert_eq!(text, expected, "{source:?}");
+        }
+        let long = format!("print {}", "x".repeat(100));
+        let script = zeta_parse::parse(&long).unwrap();
+        assert_eq!(super::job_item_text(&script.list[0], &[]), long[..79]);
+        let script = zeta_parse::parse("a; b & c").unwrap();
+        let [_, b, _] = script.list.as_slice() else {
+            panic!()
+        };
+        assert_eq!(super::job_pipeline_text(&b.first, &[]), "b");
+    }
 
     #[test]
     fn autoload_preload_attempts_each_name() {
