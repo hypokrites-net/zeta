@@ -691,11 +691,11 @@ impl<'a> Parser<'a> {
         {
             return Err(unexpected(target));
         }
-        let target = target.raw;
         let document = if matches!(operator, "<<" | "<<-") {
             let i = self.documents.len();
-            self.documents.push(HereDoc::with_encoding(
-                target,
+            self.documents.push(HereDoc::from_source(
+                self.lex.source,
+                target.start..target.end,
                 operator == "<<-",
                 self.lex.options.rc_quotes,
                 self.lex.encoding,
@@ -708,7 +708,7 @@ impl<'a> Parser<'a> {
         Ok(Redirect {
             fd: (i != 0).then_some(&t.raw[..i]),
             operator,
-            target,
+            target: target.raw,
             document,
         })
     }

@@ -631,6 +631,7 @@ impl Interactive {
 
 pub struct SessionOptions {
     startup: StartupOptions,
+    pub no_cache: bool,
     pub posix_builtins: Option<bool>,
     login: bool,
     rcs: bool,
@@ -641,6 +642,7 @@ impl StartupOptions {
     pub fn session(self, login: bool, rcs: bool, global_rcs: bool) -> SessionOptions {
         SessionOptions {
             startup: self,
+            no_cache: false,
             posix_builtins: None,
             login,
             rcs,
@@ -651,6 +653,7 @@ impl StartupOptions {
 
 impl SessionOptions {
     pub(super) fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
+        shell.no_cache = self.no_cache;
         self.startup.apply(shell, fds)?;
         if let Some(enabled) = self.posix_builtins {
             shell

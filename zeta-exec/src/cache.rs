@@ -31,7 +31,6 @@ fn root(mut var: impl FnMut(&str) -> Option<OsString>) -> Option<PathBuf> {
 
 const TEMP_PREFIX: &str = ".zeta-compile-";
 const STALE_TEMP: Duration = Duration::from_secs(600);
-const TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 struct Directory {
     path: PathBuf,
@@ -211,7 +210,22 @@ impl Entry {
         raw: &[u8],
         suppress_alias: bool,
     ) -> Option<Self> {
-        if !shell.options.contains_id(opt!("zetacompilecache"))
+        Self::for_build(
+            shell,
+            raw,
+            suppress_alias,
+            crate::version::cache_build_stamp(),
+        )
+    }
+
+    fn for_build(
+        shell: &mut Shell<'_>,
+        raw: &[u8],
+        suppress_alias: bool,
+        build: &str,
+    ) -> Option<Self> {
+        if shell.no_cache
+            || !shell.options.contains_id(opt!("zetacompilecache"))
             || shell
                 .get("ZETA_NO_CACHE")
                 .is_some_and(|v| v.scalar() == b"1")
@@ -224,7 +238,7 @@ impl Entry {
                 .map(Into::into)
         })?;
         let mut hash = blake3::Hasher::new();
-        field(&mut hash, crate::version::cache_build_stamp().as_bytes());
+        field(&mut hash, build.as_bytes());
         field(&mut hash, env!("ZETA_BUILD_ID").as_bytes());
         field(&mut hash, shell.emulation.as_bytes());
         let mut flags = vec![binary::VERSION];
@@ -246,6 +260,13 @@ impl Entry {
         flags.push(u8::from(aliases));
         field(&mut hash, &flags);
         if aliases {
+            // Recursive expansion suppresses aliases active in the caller.
+            let mut active: Vec<_> = shell.active_aliases.iter().collect();
+            active.sort_unstable();
+            field(&mut hash, &(active.len() as u64).to_le_bytes());
+            for name in active {
+                field(&mut hash, name);
+            }
             for table in [&shell.aliases, &shell.global_aliases, &shell.suffix_aliases] {
                 field(&mut hash, &(table.len() as u64).to_le_bytes());
                 for (name, value) in table.iter() {
@@ -287,11 +308,7 @@ impl Entry {
         {
             return None;
         }
-        Some(Hit {
-            file,
-            modified: meta.modified().ok(),
-            bytes,
-        })
+        Some(Hit { file, bytes })
     }
     pub(super) fn store(&self, payload: &[u8]) -> io::Result<()> {
         if payload.len() as u64 + HEADER as u64 > CAP {
@@ -461,20 +478,14 @@ fn clear_directory(path: &Path) -> io::Result<()> {
 pub(super) struct Hit {
     bytes: Vec<u8>,
     file: fs::File,
-    modified: Option<SystemTime>,
 }
 impl Hit {
     pub(super) fn payload(&self) -> &[u8] {
         &self.bytes[HEADER..]
     }
     pub(super) fn touch(self) {
-        if self
-            .modified
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age >= TOUCH_INTERVAL)
-        {
-            let _ = self.file.set_modified(SystemTime::now());
-        }
+        // A second hit in the same day must still promote the entry at trim.
+        let _ = self.file.set_modified(SystemTime::now());
         #[cfg(test)]
         HITS.set(HITS.get() + 1);
     }

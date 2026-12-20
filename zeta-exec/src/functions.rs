@@ -24,9 +24,7 @@ self_cell::self_cell! {
     }
 }
 impl FunctionTree {
-    fn unpack(raw: &[u8], payload: &[u8]) -> Option<Arc<Self>> {
-        // Only accept source-relative spans. Never restore embedded alias text.
-        let code = payload.strip_prefix(&u32::MAX.to_le_bytes())?;
+    fn unpack(raw: &[u8], code: &[u8]) -> Option<Arc<Self>> {
         let source = zeta_parse::decode_source(raw);
         Self::try_new(Self::source(&source, source.encoding()), |owner| {
             zeta_parse::binary::decode(&owner.text, code).ok_or(())
@@ -95,9 +93,17 @@ impl Shell<'_> {
         let bytes = zeta_lex::normalize_script(raw);
         let cached = {
             key_span!(CacheLoad);
-            entry.as_ref().and_then(|entry| {
-                let hit = entry.load()?;
-                let tree = FunctionTree::unpack(&bytes, hit.payload())?;
+            entry.as_ref().and_then(cache::Entry::load).and_then(|hit| {
+                // Replay only expansions needed for these spans. A malformed
+                // payload falls through to normal alias processing and parsing.
+                let tree = match hit.payload() {
+                    [0, code @ ..] => FunctionTree::unpack(&bytes, code),
+                    [1, code @ ..] if !no_alias => {
+                        let input = self.alias_input(&bytes).ok()?;
+                        FunctionTree::unpack(&input, code)
+                    }
+                    _ => None,
+                }?;
                 hit.touch();
                 Some(tree)
             })
@@ -119,13 +125,11 @@ impl Shell<'_> {
             key_span!(Parse);
             FunctionTree::compile(&source, source.encoding(), self.parser_options())
         };
-        if matches!(input, std::borrow::Cow::Borrowed(_))
-            && let (Some(entry), Ok(tree)) = (entry, &tree)
-            && tree.borrow_dependent().documents.is_empty()
+        if let (Some(entry), Ok(tree)) = (entry, &tree)
             && let Some(code) =
                 zeta_parse::binary::encode(&tree.borrow_owner().text, tree.borrow_dependent())
         {
-            let mut payload = u32::MAX.to_le_bytes().to_vec();
+            let mut payload = vec![u8::from(matches!(input, std::borrow::Cow::Owned(_)))];
             payload.extend(code);
             let _ = entry.store(&payload);
         }

@@ -134,7 +134,9 @@ pub(crate) fn send(target: SignalTarget, sig: i32) -> Option<io::Result<()>> {
             if to_self {
                 // As kill(2) to oneself: the signal is acted on before kill returns.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while TAKEN.load(Ordering::Acquire) == before && std::time::Instant::now() < deadline {
+                while TAKEN.load(Ordering::Acquire) == before
+                    && std::time::Instant::now() < deadline
+                {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
@@ -149,7 +151,10 @@ pub(crate) fn send(target: SignalTarget, sig: i32) -> Option<io::Result<()>> {
 fn refusal(why: &str) -> io::Error {
     why.rsplit_once("(os error ")
         .and_then(|(_, n)| n.strip_suffix(')')?.parse().ok())
-        .map_or_else(|| io::Error::other(why.to_owned()), io::Error::from_raw_os_error)
+        .map_or_else(
+            || io::Error::other(why.to_owned()),
+            io::Error::from_raw_os_error,
+        )
 }
 
 #[cfg(test)]
@@ -157,7 +162,10 @@ mod tests {
     use super::*;
     #[test]
     fn refusals_keep_the_system_error() {
-        assert_eq!(refusal("Operation not permitted (os error 1)").raw_os_error(), Some(1));
+        assert_eq!(
+            refusal("Operation not permitted (os error 1)").raw_os_error(),
+            Some(1)
+        );
         assert_eq!(refusal("no").raw_os_error(), None);
     }
     #[test]

@@ -45,7 +45,7 @@ fn empty_startup_settings_do_not_select_the_working_directory() {
 }
 
 #[test]
-fn expanded_aliases_and_heredocs_never_publish_cache_entries() {
+fn expanded_aliases_and_heredocs_cache_only_spans() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     fs::write(home.join("aliased"), "print ARG").unwrap();
@@ -54,7 +54,8 @@ fn expanded_aliases_and_heredocs_never_publish_cache_entries() {
         "read value <<END\nbody-marker\nEND\nprint $value\n",
     )
     .unwrap();
-    for _ in 0..2 {
+    for hits in [0, 2] {
+        HITS.set(0);
         let (status, out, err) = run(
             home,
             "alias -g ARG=expanded-marker",
@@ -64,7 +65,20 @@ fn expanded_aliases_and_heredocs_never_publish_cache_entries() {
             (status.last, out.as_str(), err.as_str()),
             (0, "expanded-marker\nbody-marker\n", "")
         );
-        assert!(!root(|_| Some(home.into())).unwrap().exists());
+        assert_eq!(HITS.get(), hits);
+    }
+    for shard in root(|_| Some(home.into()))
+        .unwrap()
+        .read_dir()
+        .unwrap()
+        .flatten()
+    {
+        if shard.path().is_dir() {
+            for entry in shard.path().read_dir().unwrap().flatten() {
+                let bytes = fs::read(entry.path()).unwrap();
+                assert!(!bytes.windows(6).any(|s| s == b"marker"));
+            }
+        }
     }
 }
 
@@ -126,9 +140,7 @@ fn file_and_autoload_semantics_across_sessions() {
             baseline,
             "{code} warm"
         );
-        if code.starts_with("alias -g ") {
-            assert_eq!(HITS.get(), 0, "expanded input must stay in memory");
-        } else if !code.starts_with("source ./bad") {
+        if !code.starts_with("source ./bad") {
             assert!(HITS.get() > 0, "{code} missed");
         }
         HITS.set(0);
@@ -149,6 +161,95 @@ fn fixture(root: &Path, value: u8) -> Entry {
         path: root.join(&hex[..2]).join(format!("{}.ztc", &hex[2..])),
         key,
     }
+}
+
+#[test]
+fn plugin_hit_and_miss_on_same_length_edit_or_version_change() {
+    let home = tempfile::tempdir().unwrap();
+    let mut session =
+        crate::Interactive::with_io(home.path().into(), crate::Descriptors::new(), false).unwrap();
+    let sh = &mut session.shell;
+    for key in ["XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        sh.environment.set(key, home.path().as_os_str());
+    }
+    sh.environment.set("ZETA_NO_CACHE", OsStr::new("0"));
+    let plugin = home.path().join("plugin");
+    for (text, hits) in [
+        ("print first", 0),
+        ("print first", 1),
+        ("print other", 0),
+        ("print other", 1),
+    ] {
+        fs::write(&plugin, text).unwrap();
+        HITS.set(0);
+        let (status, out, err) = run(home.path(), "", ". ./plugin");
+        assert_eq!((status.last, out.trim(), err.as_str()), (0, &text[6..], ""));
+        assert_eq!(HITS.get(), hits);
+    }
+    let raw = fs::read(plugin).unwrap();
+    let current = Entry::for_file(sh, &raw, false).unwrap();
+    assert!(current.load().is_some());
+    let other = Entry::for_build(sh, &raw, false, "another-version").unwrap();
+    assert!(other.load().is_none());
+}
+
+#[test]
+fn active_alias_suppression_changes_the_cached_input() {
+    let home = tempfile::tempdir().unwrap();
+    let mut session =
+        crate::Interactive::with_io(home.path().into(), crate::Descriptors::new(), false).unwrap();
+    let sh = &mut session.shell;
+    for key in ["XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        sh.environment.set(key, home.path().as_os_str());
+    }
+    sh.environment.set("ZETA_NO_CACHE", OsStr::new("0"));
+    sh.global_aliases
+        .insert(b"ARG".to_vec(), b"expanded".to_vec());
+    for (active, hits, value) in [
+        (true, 0, "ARG"),
+        (false, 0, "expanded"),
+        (false, 1, "expanded"),
+    ] {
+        sh.active_aliases.clear();
+        if active {
+            sh.active_aliases.insert(b"ARG".to_vec());
+        }
+        HITS.set(0);
+        sh.evaluate_file(
+            b"set -- ARG; seen=$1".to_vec(),
+            "plugin",
+            b"plugin",
+            &session.fds,
+        )
+        .unwrap();
+        assert_eq!(sh.get("seen").unwrap().scalar(), value.as_bytes());
+        assert_eq!(HITS.get(), hits);
+    }
+}
+
+#[test]
+fn no_cache_precedes_startup_and_survives_setopt() {
+    let home = tempfile::tempdir().unwrap();
+    let mut session =
+        crate::Interactive::with_io(home.path().into(), crate::Descriptors::new(), false).unwrap();
+    let sh = &mut session.shell;
+    for key in ["HOME", "ZDOTDIR", "XDG_CACHE_HOME", "LOCALAPPDATA"] {
+        sh.environment.set(key, home.path().as_os_str());
+    }
+    sh.environment.set("ZETA_NO_CACHE", OsStr::new("0"));
+    fs::write(
+        home.path().join(".zshenv"),
+        "setopt ZETA_COMPILE_CACHE; source ./plugin",
+    )
+    .unwrap();
+    fs::write(home.path().join("plugin"), "seen=yes").unwrap();
+    let mut startup = crate::StartupOptions::default().session(false, true, false);
+    startup.no_cache = true;
+    startup.apply(sh, &session.fds).unwrap();
+    sh.startup(&mut session.fds).unwrap();
+    assert_eq!(sh.get("seen").unwrap().scalar(), b"yes");
+    assert!(!root(|_| Some(home.path().into())).unwrap().exists());
+    assert!(Entry::for_file(sh, b"seen=yes", false).is_none());
 }
 
 #[test]
@@ -192,8 +293,7 @@ fn startup_files_use_the_cache_before_commands_run() {
         "seen=before; f() { print ARG; }; seen=after",
     )
     .unwrap();
-    // Only .zshenv is reusable. The .zshrc definition expands ARG.
-    for (disable, expected_hits) in [(true, 0), (false, 0), (false, 1)] {
+    for (disable, expected_hits) in [(true, 0), (false, 0), (false, 2)] {
         let mut session =
             crate::Interactive::with_io(tmp.path().into(), crate::Descriptors::new(), false)
                 .unwrap();
@@ -325,18 +425,35 @@ fn pruning_uses_hit_order_and_preserves_unrelated_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
     let (first, second) = (fixture(&root, 1), fixture(&root, 2));
-    for (epoch, e) in [(1, &first), (2, &second)] {
+    let now = SystemTime::now();
+    for (age, e) in [(120, &first), (60, &second)] {
         e.store(b"x").unwrap();
         fs::File::options()
             .write(true)
             .open(&e.path)
             .unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(epoch))
+            .set_modified(now - Duration::from_secs(age))
             .unwrap();
     }
     fs::write(root.join("unrelated"), b"keep").unwrap();
     first.load().unwrap().touch();
-    prune(&open_root(&root, false).unwrap(), Some((HEADER + 1) as u64)).unwrap();
+    // Fill the budget with a newer sparse file. Publishing one more entry
+    // must evict exactly the least recently used file to leave the headroom.
+    let filler = fixture(&root, 3);
+    filler.store(b"x").unwrap();
+    let size = (HEADER + 1) as u64;
+    fs::File::options()
+        .write(true)
+        .open(&filler.path)
+        .unwrap()
+        .set_len(CAP - PRUNE_HEADROOM - 2 * size)
+        .unwrap();
+    // Simulate an interrupted reservation so the writer recounts the shard.
+    fs::write(root.join(".compile-lock"), []).unwrap();
+    let newest = fixture(&root, 4);
+    newest.store(b"x").unwrap();
+    assert!(newest.load().is_some());
+    assert!(filler.path.exists());
     assert!(first.path.exists());
     assert!(!second.path.exists());
     prune(&open_root(&root, false).unwrap(), None).unwrap();
@@ -427,7 +544,7 @@ fn malformed_payloads_are_reparsed_and_repaired() {
     let mut tree = zeta_parse::parse(source).unwrap();
     tree.list[0].first.commands.clear();
     for code in [vec![0xff], binary::encode(source, &tree).unwrap()] {
-        let mut payload = u32::MAX.to_le_bytes().to_vec();
+        let mut payload = vec![0];
         payload.extend(code);
         let mut broken = valid[..41].to_vec();
         broken.extend(blake3::keyed_hash(valid[9..41].try_into().unwrap(), &payload).as_bytes());
@@ -458,9 +575,6 @@ fn pressure_reclaims_abandoned_publications_and_counts_recent_ones() {
     fs::write(&fresh, b"recent").unwrap();
     e.store(b"second").unwrap();
     assert!(stale.exists(), "a normal write scanned the cache");
-    let modified = fs::metadata(&e.path).unwrap().modified().unwrap();
-    e.load().unwrap().touch();
-    assert_eq!(fs::metadata(&e.path).unwrap().modified().unwrap(), modified);
     let mut lock = lock_file(&root).unwrap();
     lock.lock().unwrap();
     write_total(&mut lock, CAP).unwrap();
