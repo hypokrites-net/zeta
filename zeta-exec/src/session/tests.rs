@@ -26,6 +26,70 @@ fn stream(s: &Interactive, fd: i32) -> String {
 }
 
 #[test]
+fn interactive_correction_obeys_nocorrect_until_next_submission() {
+    for (typo, name) in [("grete", "greet"), ("salut", "salute")] {
+        let dir = tempdir().unwrap();
+        let mut s = session(dir.path());
+        submit(
+            &mut s,
+            &format!("path=(); {name}() {{ print ok; }}; setopt correct"),
+        );
+        let mut input = s.stdin().unwrap();
+        input.write_all(b"y\n").unwrap();
+        input.rewind().unwrap();
+        submit(&mut s, &format!("nocorrect print start; {typo}"));
+        assert!(!stream(&s, 2).contains("correct '"));
+        assert_eq!(input.stream_position().unwrap(), 0);
+        submit(&mut s, typo);
+        assert!(stream(&s, 2).contains(&format!("correct '{typo}' to '{name}'")));
+        assert_eq!(stream(&s, 1), "start\nok\n");
+    }
+}
+
+#[test]
+fn interactive_correction_follows_group_order_and_continued_modifier() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    fs::write(dir.path().join("résumé"), "").unwrap();
+    let mut input = s.stdin().unwrap();
+    input.write_all(b"y\ny\n").unwrap();
+    input.rewind().unwrap();
+    submit(&mut s, "path=(); setopt correct_all");
+    submit(
+        &mut s,
+        "{ print nocorrect résum; no\\\ncorrect print résum; }; print résum",
+    );
+    assert_eq!(stream(&s, 1), "nocorrect résumé\nrésum\nrésum\n");
+    assert_eq!(input.stream_position().unwrap(), 2);
+}
+
+#[test]
+fn interactive_correction_files_accept_decline_and_skip_literals() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    for name in ["notes", "draft.txt"] {
+        fs::write(dir.path().join(name), "").unwrap();
+    }
+    let mut input = s.stdin().unwrap();
+    input.write_all(b"n\ny\ny\n").unwrap();
+    input.rewind().unwrap();
+    submit(&mut s, "path=(); setopt correct");
+    submit(&mut s, "print notex; setopt correct_all");
+    submit(&mut s, "nocorrect print notex; print drafft.txt");
+    submit(&mut s, "print 'notex' notes xyz; print notex drafft.txt");
+    submit(&mut s, "pritn notexx");
+    assert_eq!(
+        stream(&s, 1),
+        "notex\nnotex\ndrafft.txt\nnotex notes xyz\nnotex draft.txt\nnotexx\n"
+    );
+    let prompts = stream(&s, 2);
+    assert_eq!(prompts.matches("correct '").count(), 3, "{prompts}");
+    assert!(prompts.contains("correct 'notex' to 'notes'"));
+    assert!(prompts.contains("correct 'drafft.txt' to 'draft.txt'"));
+    assert!(prompts.contains("correct 'pritn' to 'print'"));
+}
+
+#[test]
 fn aliases_expand_once_per_input_word() {
     for interactive in [true, false] {
         let dir = tempdir().unwrap();

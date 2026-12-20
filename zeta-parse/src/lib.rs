@@ -927,6 +927,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn d02_only_single_names_bind_output_descriptors() {
+        for (pair, fd) in [("{a,b}", "{channel}"), ("{first,last}", "{fd_2}")] {
+            let source = format!("print {pair}>out; exec {fd}>file");
+            let script = parse(&source).unwrap();
+            let print = &script.list[0].first.commands[0];
+            assert_eq!(
+                print.form,
+                Form::Simple(vec![Part::Word("print"), Part::Word(pair)])
+            );
+            assert_eq!(print.redirections.len(), 1);
+            assert_eq!(print.redirections[0].fd, None);
+            assert_eq!(print.redirections[0].target, "out");
+            let exec = &script.list[1].first.commands[0];
+            assert_eq!(exec.redirections.len(), 1);
+            assert_eq!(exec.redirections[0].fd, Some(fd));
+            assert_eq!(exec.redirections[0].target, "file");
+        }
+    }
+
+    #[test]
     fn nocorrect_is_an_enabled_reserved_word_only_at_command_head() {
         let source = "no\\\ncorrect command -v print; print nocorrect";
         let script = parse(source).unwrap();
