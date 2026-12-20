@@ -6,6 +6,7 @@ use std::{
 use zeta_parse::{decode_source, parse};
 
 mod default_shell;
+mod migrate;
 mod terminal_default;
 
 fn login_shell(argv0: &std::ffi::OsStr) -> bool {
@@ -25,36 +26,63 @@ fn startup_options(argv0: &std::ffi::OsStr) -> zeta_exec::StartupOptions {
     }
 }
 
+type DefaultFlags = Result<(bool, bool, bool), (u8, String)>;
+
+/// `--install-default`/`--revert-default` with `--dry-run` and, for install,
+/// `--import-psreadline`. Only leading flags count: later words may be a
+/// script's own arguments.
+fn default_flags(args: &[OsString]) -> Option<DefaultFlags> {
+    const EXTRA: [&str; 2] = ["--dry-run", "--import-psreadline"];
+    let words: Vec<_> = args.iter().map(|a| a.to_str()).collect();
+    let at = words
+        .iter()
+        .take(3)
+        .position(|w| matches!(w, Some("--install-default" | "--revert-default")))?;
+    if !words[..at]
+        .iter()
+        .all(|w| w.is_some_and(|w| EXTRA.contains(&w)))
+    {
+        return None;
+    }
+    let install = words[at] == Some("--install-default");
+    let rest: Vec<_> = words
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != at)
+        .map(|(_, w)| *w)
+        .collect();
+    let valid = rest.iter().all(|w| w.is_some_and(|w| EXTRA.contains(&w)))
+        && (0..rest.len()).all(|i| !rest[..i].contains(&rest[i]));
+    let psreadline = rest.contains(&Some("--import-psreadline"));
+    if !valid || (psreadline && !install) {
+        return Some(Err((
+            2,
+            "usage: zeta --install-default [--dry-run] [--import-psreadline] | zeta --revert-default [--dry-run]"
+                .into(),
+        )));
+    }
+    Some(Ok((install, rest.contains(&Some("--dry-run")), psreadline)))
+}
+
 fn run(
     argv0: &std::ffi::OsStr,
     mut args: &[OsString],
     stdin: impl Read,
     mut stdout: impl Write,
 ) -> Result<i32, (u8, String)> {
-    // Only a leading flag counts: later words may be a script's own arguments.
-    let leading: Vec<_> = args.iter().take(2).map(|a| a.to_str()).collect();
-    let install = match leading.as_slice() {
-        [Some("--install-default"), ..] | [Some("--dry-run"), Some("--install-default")] => {
-            Some(true)
-        }
-        [Some("--revert-default"), ..] | [Some("--dry-run"), Some("--revert-default")] => {
-            Some(false)
-        }
-        _ => None,
-    };
-    if let Some(install) = install {
-        let dry_run = args.len() == 2 && args.iter().any(|a| a == "--dry-run");
-        if args.len() > 2 || (args.len() == 2 && !dry_run) {
-            return Err((
-                2,
-                "usage: zeta --install-default [--dry-run] | zeta --revert-default [--dry-run]"
-                    .into(),
-            ));
-        }
+    if let Some(flags) = default_flags(args) {
+        let (install, dry_run, psreadline) = flags?;
         #[cfg(windows)]
-        return terminal_default::cli(install, dry_run, &mut stdout);
+        let code = terminal_default::cli(install, dry_run, &mut stdout)?;
         #[cfg(not(windows))]
-        return default_shell::cli(install, dry_run, &mut stdout);
+        let code = default_shell::cli(install, dry_run, &mut stdout)?;
+        let places = migrate::places().ok_or_else(|| (1, "zeta: HOME is not set".to_owned()))?;
+        return if install {
+            migrate::install(&places, psreadline, dry_run, &mut stdout)
+        } else {
+            migrate::revert(&places, dry_run, &mut stdout)
+        }
+        .map(|c| c.max(code));
     }
     let mut startup = startup_options(argv0);
     let mut no_cache = false;
@@ -176,7 +204,7 @@ fn run(
     let usage = || {
         (
             2,
-            "usage: zeta [-ilfdn] [--no-cache] [--dump-ast] [FILE | -c STRING] | zeta --clear-cache | zeta --install-default|--revert-default [--dry-run]".to_owned(),
+            "usage: zeta [-ilfdn] [--no-cache] [--dump-ast] [FILE | -c STRING] | zeta --clear-cache | zeta --install-default|--revert-default [--dry-run] [--import-psreadline]".to_owned(),
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
@@ -501,6 +529,33 @@ mod tests {
             assert_eq!(check(&["-n"], input).unwrap_err().0, 1);
         }
         assert!(check(&["-n"], b"#\xff\ncat <<$'\\u00e9'\n\xe9\n)\n").is_ok());
+    }
+    #[test]
+    fn default_flags_parse_dry_run_and_psreadline() {
+        let parse = |a: &[&str]| default_flags(&a.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(
+            parse(&["--install-default"]),
+            Some(Ok((true, false, false)))
+        );
+        assert_eq!(
+            parse(&["--dry-run", "--import-psreadline", "--install-default"]),
+            Some(Ok((true, true, true)))
+        );
+        assert_eq!(
+            parse(&["--revert-default", "--dry-run"]),
+            Some(Ok((false, true, false)))
+        );
+        for bad in [
+            &["--revert-default", "--import-psreadline"][..],
+            &[
+                "--install-default",
+                "--import-psreadline",
+                "--import-psreadline",
+            ],
+        ] {
+            assert_eq!(parse(bad).unwrap().unwrap_err().0, 2, "{bad:?}");
+        }
+        assert_eq!(parse(&["-c", "true", "--install-default"]), None);
     }
     #[test]
     fn default_shell_flags_take_only_dry_run() {
