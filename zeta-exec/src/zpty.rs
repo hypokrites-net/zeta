@@ -1064,6 +1064,38 @@ mod driver_tests {
     }
 
     #[test]
+    fn pipeline_drains_output_after_worker_exit() {
+        let (runtime, _, mut output) = driver();
+        output.write_all(b"last reply\n").unwrap();
+        drop(output);
+        let (status, out, err) = tests::eval_in(
+            r#"zmodload zsh/zpty
+            { zpty -r p } | while read -r line; do print -r -- "$line"; done
+            ! zpty -r p REPLY"#,
+            runtime,
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "last reply\n", "{err}");
+    }
+
+    #[test]
+    fn pipeline_drains_a_reply_larger_than_the_copy_buffer() {
+        let (runtime, _, mut output) = driver();
+        let reply = "long reply\n".repeat(1024);
+        thread::scope(|scope| {
+            let bytes = reply.as_bytes();
+            scope.spawn(move || output.write_all(bytes).unwrap());
+            let (status, out, err) = tests::eval_in(
+                r#"zmodload zsh/zpty
+                { zpty -r p } | while read -r line; do print -r -- "$line"; done"#,
+                runtime,
+            );
+            assert_eq!(status.last, 0, "{err}");
+            assert_eq!(out, reply, "{err}");
+        });
+    }
+
+    #[test]
     fn pattern_and_pipeline_wait_for_the_stream() {
         let (mut runtime, mut input, mut output) = driver();
         runtime.options.insert("monitor");
