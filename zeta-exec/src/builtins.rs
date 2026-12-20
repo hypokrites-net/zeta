@@ -4561,9 +4561,9 @@ impl Shell<'_> {
         while count.is_none_or(|n| chars < n) {
             let mut b = [0];
             if let Some(input) = input
-                && (self.host.is_some() || timeout.is_some())
+                && (self.polls_signals() || timeout.is_some())
             {
-                if signals::pending() {
+                if self.signal_ready() {
                     self.pending_signals(fds);
                     if self.jump.is_some() {
                         return Ok(self.last);

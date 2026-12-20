@@ -814,7 +814,7 @@ impl Shell<'_> {
                 return computed(Data::Scalar(self.invocation_name.clone()));
             }
             "0" => return computed(Data::Scalar(self.argzero.clone())),
-            "$" => self.shell_pid.to_string(),
+            "$" => self.signal_pid(self.shell_pid).to_string(),
             "EUID" | "UID" | "GID" | "EGID" => platform::identity(name).to_string(),
             "!" => self.last_pid.to_string(),
             "-" => {

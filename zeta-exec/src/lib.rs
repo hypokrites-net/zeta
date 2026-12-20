@@ -284,6 +284,8 @@ struct Runtime {
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     host: Option<signals::Host>,
+    #[cfg(windows)]
+    signal_target: Option<Arc<netsig::Subshell>>,
     traps: signals::Traps,
     active_traps: u64,
     replaced: bool,
@@ -900,6 +902,8 @@ fn runtime_from_environment(
         inherited_jobs: false,
         fd_handlers: Default::default(),
         host: None,
+        #[cfg(windows)]
+        signal_target: None,
         traps: Default::default(),
         active_traps: 0,
         replaced: false,
@@ -1038,6 +1042,10 @@ impl<'a> Shell<'a> {
             _ => None,
         };
         child.host = None;
+        #[cfg(windows)]
+        {
+            child.signal_target = Some(Arc::new(netsig::Subshell::new()));
+        }
         child.owns_process = false;
         child.inherited_jobs = true;
         child.ancestor_loops |= child.loops != 0;

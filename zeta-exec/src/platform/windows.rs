@@ -1064,8 +1064,9 @@ fn an_exit_of_128_plus_the_sent_signal_reads_as_killed_by_it() {
     assert_eq!(ended_by(130, 2), JobState::Signaled(2));
 }
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
-    // A zeta or Liminal target takes the signal through Liminal Net; KILL always ends the process.
-    if sig != 9 {
+    // Virtual pids have no OS fallback, even for KILL or a stale registration.
+    let virtual_pid = crate::netsig::Subshell::is_virtual(pid);
+    if sig != 9 || virtual_pid {
         let target = match pid {
             p if p > 0 => liminal_net::SignalTarget::Pid(p as u32),
             0 => liminal_net::SignalTarget::Group(crate::netsig::pgid()),
@@ -1073,6 +1074,9 @@ pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
         };
         if let Some(result) = crate::netsig::send(target, sig) {
             return result;
+        }
+        if virtual_pid {
+            return Err(io::ErrorKind::NotFound.into());
         }
     }
     if pid <= 0 {

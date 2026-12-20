@@ -21,6 +21,56 @@ static TAKEN: AtomicU64 = AtomicU64::new(0);
 /// Whether this process serves its own queue.
 static SERVING: AtomicU32 = AtomicU32::new(0);
 
+/// A Windows subshell has no OS process. Publish a positive, odd virtual
+/// pid on first observation, keeping the registration alive with the runtime.
+/// The shell drains this queue itself, never through the process exit thread.
+#[cfg(windows)]
+pub(crate) struct Subshell {
+    pid: u32,
+    handle: OnceLock<Option<liminal_net::signals::Handle>>,
+}
+
+#[cfg(windows)]
+impl Subshell {
+    pub(crate) fn is_virtual(pid: i32) -> bool {
+        pid > 0 && pid & 0x4000_0001 == 0x4000_0001
+    }
+
+    pub(crate) fn new() -> Self {
+        static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+        // Randomize the starting point across processes, then walk the
+        // upper half of the signed pid space without reusing live ids.
+        let next = NEXT.get_or_init(|| {
+            use std::hash::BuildHasher;
+            AtomicU32::new(std::hash::RandomState::new().hash_one(std::process::id()) as u32)
+        });
+        Self {
+            pid: (next.fetch_add(2, Ordering::Relaxed) & 0x3fff_ffff) | 0x4000_0001,
+            handle: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.handle
+            .get_or_init(|| client()?.register(self.pid, pgid()).ok());
+        self.pid
+    }
+
+    pub(crate) fn registered(&self) -> bool {
+        self.handle.get().is_some_and(Option::is_some)
+    }
+
+    pub(crate) fn receive(&self) -> Option<Signal> {
+        Some(self.handle.get()?.as_ref()?.try_recv()?.signal)
+    }
+
+    pub(crate) fn terminated(&self, signal: Signal) {
+        if let Some(Some(handle)) = self.handle.get() {
+            handle.report_exit(Exit::Signaled(signal));
+        }
+    }
+}
+
 /// Built on first use. Under POSIX it starts no threads (a forking shell stays safe).
 fn client() -> Option<&'static Signals> {
     CLIENT.get_or_init(|| Signals::from_env().ok()).as_ref()
@@ -98,7 +148,7 @@ fn act(handle: &liminal_net::signals::Handle, sig: i32) {
     std::process::exit(128 + sig);
 }
 
-fn default_ignored(sig: i32) -> bool {
+pub(crate) fn default_ignored(sig: i32) -> bool {
     // 0 probe, CHLD, CONT, STOP, TSTP, TTIN, TTOU, URG, WINCH
     matches!(sig, 0 | 17..=23 | 28)
 }

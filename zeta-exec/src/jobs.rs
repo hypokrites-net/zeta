@@ -2716,11 +2716,13 @@ impl Shell<'_> {
                     Ok(())
                 })
             } else if let Ok(pid) = target.parse::<i32>() {
-                if pid == std::process::id() as i32
+                if pid == self.signal_pid(std::process::id()) as i32
                     && sig > 0
                     && (self.dispatch_trap(signals::NAMES[sig as usize], fds)
                         || sig == 3
-                        || sig == 15 && self.options.contains_id(opt!("interactive"))
+                        || sig == 15
+                            && pid == std::process::id() as i32
+                            && self.options.contains_id(opt!("interactive"))
                         || matches!(sig, 20..=22) && self.options.contains_id(opt!("monitor")))
                 {
                     if self.jump.is_some() {

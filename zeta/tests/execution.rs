@@ -5,6 +5,57 @@ use std::{
 };
 use tempfile::tempdir;
 const SHELL: &str = env!("CARGO_BIN_EXE_zeta");
+
+#[cfg(windows)]
+#[test]
+fn subshell_signal_targets() {
+    let ipc = tempdir().unwrap();
+    let output = shell_command()
+        .env("LIMINAL_IPC_DIR", ipc.path())
+        .args([
+            "-fc",
+            r#"
+            zmodload zsh/system || exit 10
+            trap 'print parent-trap' TERM
+            (kill -TERM $$; print unreachable)
+            print term:$?
+            (kill -INT $sysparams[pid]; print unreachable)
+            print int:$?
+            (trap 'print inner-trap' TERM; "$1" -fc 'kill -TERM $1' sender $$; exit 37)
+            print trapped:$?
+            kill -TERM $$
+            (
+                outer=$sysparams[pid]
+                ( [[ $$ != $outer ]] || exit 11; kill -INT $$; print unreachable )
+                print nested:$?
+                kill -TERM $outer
+                print unreachable
+            )
+            print outer:$?
+            value=$(kill -TERM $$; print unreachable)
+            print substitution:$?:$value
+            (kill -KILL $$; print unreachable)
+            print killed:$?
+            (trap '' TERM; kill -TERM $$; exit 41)
+            print ignored:$?
+            ("$1" -fc 'kill -TERM $1' sender $sysparams[pid]; print unreachable)
+            print remote:$?
+            exit 23
+        "#,
+            "receiver",
+            SHELL,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "term:143\nint:130\ninner-trap\ntrapped:37\nparent-trap\nnested:130\nouter:143\n\
+         substitution:143:\nkilled:137\nignored:41\nremote:143\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 fn shell_command() -> Command {
     thread_local! { static HOME: tempfile::TempDir = tempdir().unwrap(); }
     HOME.with(|home| {

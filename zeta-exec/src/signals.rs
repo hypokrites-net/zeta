@@ -137,6 +137,30 @@ fn canonical(s: &[u8]) -> Result<&'static str> {
     }
 }
 impl Shell<'_> {
+    pub(super) fn signal_pid(&self, fallback: u32) -> u32 {
+        #[cfg(windows)]
+        if let Some(target) = &self.signal_target {
+            return target.pid();
+        }
+        fallback
+    }
+
+    pub(super) fn polls_signals(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(target) = &self.signal_target {
+            return target.registered();
+        }
+        self.host.is_some()
+    }
+
+    pub(super) fn signal_ready(&self) -> bool {
+        #[cfg(windows)]
+        if self.signal_target.is_some() {
+            return self.polls_signals();
+        }
+        pending()
+    }
+
     pub(super) fn child_environment(&self) -> platform::Environment {
         #[cfg(unix)]
         {
@@ -444,6 +468,37 @@ impl Shell<'_> {
         }
     }
     pub(super) fn pending_signals(&mut self, fds: &Descriptors) -> Option<i32> {
+        #[cfg(windows)]
+        if let Some(target) = self.signal_target.clone() {
+            let mut caught = None;
+            while let Some(signal) = target.receive() {
+                let n = signal.number();
+                if n != 9 {
+                    if let Some(&name) = NAMES.get(n as usize)
+                        && n != 0
+                    {
+                        if self.traps.get(name).is_some_and(Vec::is_empty) {
+                            continue;
+                        }
+                        if self.run_trap(name, fds, true) {
+                            caught = Some(n);
+                            if self.jump.is_some() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if netsig::default_ignored(n) || n == 3 {
+                        continue;
+                    }
+                }
+                target.terminated(signal);
+                self.last = 128 + n;
+                self.jump = Some(Jump::Exit);
+                break;
+            }
+            return caught;
+        }
         if self.host.is_none() || self.active_traps != 0 {
             return None;
         }

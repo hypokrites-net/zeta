@@ -739,7 +739,10 @@ impl Shell<'_> {
                     b"procsubstpid".into(),
                     self.modules.procsubst_pid.to_string().into_bytes(),
                 ),
-                (b"pid".into(), std::process::id().to_string().into_bytes()),
+                (
+                    b"pid".into(),
+                    self.signal_pid(std::process::id()).to_string().into_bytes(),
+                ),
             ])),
             "langinfo" => self.locale_info(),
             "terminfo" => Data::association(self.terminal_caps()),
