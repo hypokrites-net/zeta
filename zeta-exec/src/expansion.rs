@@ -1547,6 +1547,16 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            if c == '$' && tail.starts_with('[') {
+                // Let the arithmetic lexer skip nested subscripts and substitutions.
+                let part = &raw[i - 1..];
+                let end = zeta_parse::word_part_end(part, self.encoding)
+                    .map_err(|e| Fault::error(e.message))?;
+                let text = self.math_text(&part[2..end - 1], fds)?;
+                field.bytes.extend(text.bytes());
+                i += end - 1;
+                continue;
+            }
             // The lexer retains the source spelling. A continuation between
             // an unquoted dollar and '(' belongs to the substitution opener.
             let mut tail = tail;

@@ -780,6 +780,44 @@ mod tests {
     use crate::tests::eval_at;
 
     #[test]
+    fn bracket_arithmetic_elapsed_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "typeset -F SECONDS
+             start=$SECONDS
+             elapsed=$[ $SECONDS - $start ]
+             [[ $elapsed -ge 0 && $elapsed -le $(( $SECONDS - $start )) ]] && print ok",
+            dir.path(),
+        );
+        assert_eq!(out, "ok\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn bracket_arithmetic_subtracts_expanded_operands() {
+        let dir = tempfile::tempdir().unwrap();
+        for (end, start, expected) in [("4.125", "1.75", "2.375"), ("-2", "3", "-5")] {
+            let source =
+                format!("end={end}; start={start}; delta=$[ $end - $start ]; print $delta");
+            let (_, out, err) = eval_at(&source, dir.path());
+            assert_eq!(out, format!("{expected}\n"), "{err}");
+            assert!(err.is_empty(), "{err}");
+        }
+    }
+
+    #[test]
+    fn bracket_arithmetic_respects_nesting_format_and_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            r#"a=(3 7); i=1
+               print -r -- "x$[ a[$[ ++i ]] + 2 ]y" $i $[ [#16] 31 ] '$[1+2]'"#,
+            dir.path(),
+        );
+        assert_eq!(out, "x9y 2 16#1F $[1+2]\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
     fn let_requires_an_expression() {
         let dir = tempfile::tempdir().unwrap();
         let (_, out, err) = eval_at("let; print $?", dir.path());
