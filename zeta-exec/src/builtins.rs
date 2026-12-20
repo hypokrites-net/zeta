@@ -3563,7 +3563,7 @@ impl Shell<'_> {
             }
             Condition::Word(w) => {
                 self.cond_line(w);
-                let value = self.scalar(w, fds)?;
+                let value = self.condition_operand(w, fds)?;
                 self.cond_note(&[b" -n ", &params::declaration_word(&value)]);
                 Ok(!value.is_empty())
             }
@@ -3608,7 +3608,7 @@ impl Shell<'_> {
                 }
                 let mut args = vec![operator.as_bytes().into()];
                 for w in arguments {
-                    args.push(self.scalar(w, fds)?);
+                    args.push(self.condition_operand(w, fds)?);
                 }
                 if self.cond_trace.is_some() {
                     let mut text = vec![b' '];
@@ -3637,7 +3637,7 @@ impl Shell<'_> {
                 {
                     self.line = line;
                 }
-                let left = self.scalar(left, fds)?;
+                let left = self.condition_operand(left, fds)?;
                 if *operator == "-ex" && self.modules.resolve('C', "ex") {
                     let value = self.scalar(right, fds)?;
                     self.cond_binary_note(&left, operator, &params::declaration_word(&value));
@@ -3699,7 +3699,7 @@ impl Shell<'_> {
                             ..Fault::error(format!("unknown condition: {operator}"))
                         });
                     }
-                    let value = self.scalar(right, fds)?;
+                    let value = self.condition_operand(right, fds)?;
                     self.cond_binary_note(&left, operator, &params::declaration_word(&value));
                     self.test(&[left, operator.as_bytes().into(), value], None, fds)
                 }

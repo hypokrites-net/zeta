@@ -740,6 +740,35 @@ fn empty_substitution_lhs_requires_a_previous_modifier() {
 }
 
 #[test]
+fn condition_patterns_ignore_glob_qualifiers_and_keep_captures() {
+    expect(
+        r#"setopt extendedglob
+        [[ amber.txt == (#b)(a*).txt(#q/) ]] && print $match[1]
+        [[ green != b*(#q.) ]] && print different"#,
+        0,
+        "amber\ndifferent\n",
+    );
+}
+
+#[test]
+fn explicit_glob_qualifiers_in_conditions() {
+    expect(
+        r#": >'blue sky.log'; : >blueberry.log; : >red.txt
+        [[ -n missing*(#qN) ]] && print disabled
+        setopt extendedglob
+        [[ -z missing*(#qN) ]] && print empty
+        [[ blue*(#q.N) = 'blue sky.log blueberry.log' ]] && print joined
+        [[ -f r*(#q.) ]] && print file
+        [[ missing*(#qN) ]] || print absent
+        [[ -n missing*(N) && -n 'missing*(#qN)' ]] && print literal
+        setopt nonomatch
+        [[ missing*(#q) = 'missing*(#q)' ]] && print unchanged"#,
+        0,
+        "disabled\nempty\njoined\nfile\nabsent\nliteral\nunchanged\n",
+    );
+}
+
+#[test]
 fn negated_full_directory_and_byte_size_qualifiers() {
     expect(
         r#": >empty; print -rn x >one

@@ -291,7 +291,7 @@ fn unquote(s: &[u8]) -> Vec<u8> {
 
 // Only a final, unescaped parenthesis pair without alternation or nested
 // groups is a bare qualifier. Slash inside the pair is a file-type test.
-fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<usize> {
+pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<usize> {
     let mut open = None;
     let mut nested = 0;
     let mut explicit = false;

@@ -1146,6 +1146,26 @@ impl Shell<'_> {
         group.finish()?;
         Ok(out)
     }
+    pub(super) fn condition_operand(&mut self, word: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+        // Only an explicit qualifier in the original word requests filename
+        // generation. A substitution that produces "(#q)" stays scalar.
+        if word.ends_with(')')
+            && self.options.contains_id(opt!("extendedglob"))
+            && !pattern::disabled(self.disabled.patterns, '#')
+            && glob::qualifier_start(
+                word.as_bytes(),
+                false,
+                true,
+                self.options.contains_id(opt!("kshglob")),
+            )
+            .is_some()
+        {
+            let names = self.expand_words(&[word], fds)?;
+            return Ok(names.join(self.join_separator().as_slice()));
+        }
+        self.scalar(word, fds)
+    }
+
     pub fn scalar(&mut self, word: &str, fds: &Descriptors) -> Result<Vec<u8>> {
         self.scalar_in_mode(word, fds, Mode::Scalar)
     }
