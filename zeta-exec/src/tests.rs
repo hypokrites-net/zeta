@@ -9851,3 +9851,53 @@ fn windows_link_and_same_file_conditions() {
     );
     assert_eq!(out, "-h 0\n-L 0\nsym 0\nhard 0\n", "{err}");
 }
+
+// T993: zsh exit_trap_posix. A POSIX_TRAPS EXIT trap belongs to the shell:
+// a function neither hides nor runs it, LOCAL_TRAPS does not restore it, and
+// a native function-local EXIT trap set over it gives it back afterwards.
+#[test]
+fn posix_exit_traps_outlive_the_function_that_sets_them() {
+    expect(
+        "setopt posixtraps localtraps; TRAPEXIT() { print first }; f1() { trap }; f2() { TRAPEXIT() { print second } }; f1; f2; f1",
+        0,
+        "TRAPEXIT () {\n\tprint first\n}\nTRAPEXIT () {\n\tprint second\n}\nsecond\n",
+    );
+    expect(
+        "print begin; emulate sh -c 'spt() { trap \"print posix\" EXIT; }'; f() { trap 'print native' EXIT; print in f }; spt; f; print end",
+        0,
+        "begin\nin f\nnative\nend\nposix\n",
+    );
+    expect(
+        "f() { trap 'print local' EXIT }; f; print after",
+        0,
+        "local\nafter\n",
+    );
+}
+
+// T993: zsh bin_set prints printoptionstates for a lone -o or +o.
+#[test]
+fn set_o_alone_lists_every_option_state() {
+    let (status, out, err) = eval("emulate sh -c 'set -o'; set +o");
+    assert_eq!(status.last, 0);
+    assert!(err.is_empty(), "{err}");
+    assert!(out.lines().any(|l| l == "noposixtraps          off"));
+    assert!(out.lines().any(|l| l == "errexit               off"));
+    assert!(out.lines().any(|l| l == "set +o noaliases"));
+    assert!(out.lines().any(|l| l == "set +o allexport"));
+}
+
+// T993: zsh exectry: the status an always construct ends with is not a new
+// failure for ERR_EXIT or the ZERR trap; its lists already applied them.
+#[test]
+fn always_construct_status_does_not_trigger_errexit_again() {
+    expect(
+        "(setopt errexit; { false && true } always { print ALWAYS }; print OK); print $?",
+        0,
+        "ALWAYS\nOK\n0\n",
+    );
+    expect(
+        "(trap 'print Trapped!' ERR; true && {false} always {true}); print $?",
+        0,
+        "Trapped!\n1\n",
+    );
+}

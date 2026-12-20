@@ -363,6 +363,9 @@ struct Runtime {
     calls: usize,
     // A function entered since the last subshell boundary defers explicit exit.
     defer_exit: bool,
+    // zsh exit_trap_posix: the EXIT trap was set under POSIX_TRAPS, so it
+    // belongs to the shell, not to the function that set it.
+    exit_trap_posix: bool,
     // The exit builtin's chosen status survives execution of an EXIT trap.
     explicit_exit_status: Option<i32>,
     // A return or exit suspended while an always block runs.
@@ -975,6 +978,7 @@ fn runtime_from_environment(
         depth: 0,
         calls: 0,
         defer_exit: false,
+        exit_trap_posix: false,
         explicit_exit_status: None,
         cleanup_status: None,
         in_eval: false,
@@ -1833,6 +1837,7 @@ impl<'a> Shell<'a> {
             && matches!(
                 cmd.form,
                 Form::Group(_)
+                    | Form::Always { .. }
                     | Form::If { .. }
                     | Form::Case { .. }
                     | Form::For { .. }
@@ -2407,8 +2412,24 @@ impl<'a> Shell<'a> {
         } else {
             Vec::new()
         };
-        let exit = self.traps.remove("EXIT");
-        let exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
+        // zsh starttrapscope: a native EXIT trap is hidden for the call. A
+        // POSIX one stays in place and is saved only if this frame sets a
+        // native EXIT trap over it.
+        let entry_posix = self.exit_trap_posix;
+        let (exit, exit_func) = if entry_posix {
+            (None, None)
+        } else {
+            (
+                self.traps.remove("EXIT"),
+                self.functions.remove(b"TRAPEXIT".as_slice()),
+            )
+        };
+        let posix_exit = entry_posix.then(|| {
+            (
+                self.traps.get("EXIT").cloned(),
+                self.functions.get(b"TRAPEXIT".as_slice()).cloned(),
+            )
+        });
         self.eval_context.push("shfunc".into());
         let suppression = self.suppress_error;
         if suppression == ErrorSuppression::ExitAndReturn {
@@ -2418,8 +2439,21 @@ impl<'a> Shell<'a> {
         let mut status = work(self);
         self.suppress_error = suppression;
         self.eval_context.pop();
-        let local_exit = self.traps.remove("EXIT");
-        let local_exit_func = self.functions.remove(b"TRAPEXIT".as_slice());
+        // zsh endtrapscope: only a native EXIT trap ends with the frame.
+        let (local_exit, local_exit_func) = if self.exit_trap_posix {
+            (None, None)
+        } else {
+            (
+                self.traps.remove("EXIT"),
+                self.functions.remove(b"TRAPEXIT".as_slice()),
+            )
+        };
+        let shell_exit = self.exit_trap_posix.then(|| {
+            (
+                self.traps.remove("EXIT"),
+                self.functions.remove(b"TRAPEXIT".as_slice()),
+            )
+        });
         if self.options.contains_id(opt!("localtraps")) {
             let traps_changed = !self.traps.same(&saved_traps);
             self.traps = saved_traps;
@@ -2457,6 +2491,19 @@ impl<'a> Shell<'a> {
             if let Some(func) = exit_func {
                 self.functions.insert(b"TRAPEXIT".to_vec(), func);
             }
+        }
+        // A POSIX EXIT trap outlives the frame (LOCAL_TRAPS does not apply);
+        // one saved under a native function trap comes back with its mode.
+        if let Some((body, func)) = shell_exit.or(posix_exit) {
+            self.traps.remove("EXIT");
+            self.functions.remove(b"TRAPEXIT".as_slice());
+            if let Some(v) = body {
+                self.traps.insert("EXIT".into(), v);
+            }
+            if let Some(v) = func {
+                self.functions.insert(b"TRAPEXIT".to_vec(), v);
+            }
+            self.exit_trap_posix = true;
         }
         if !self.options.contains_id(opt!("posixbuiltins")) {
             if let Some(optind) = optind {

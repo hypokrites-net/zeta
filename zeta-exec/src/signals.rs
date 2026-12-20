@@ -219,6 +219,9 @@ impl Shell<'_> {
                 "can't trap SIG{name} in interactive shells"
             )));
         }
+        if name == "EXIT" {
+            self.exit_trap_posix = self.options.contains_id(opt!("posixtraps"));
+        }
         if let Some(host) = &self.host
             && let Some(sig) = NAMES.iter().position(|&s| s == name)
             && sig != 0

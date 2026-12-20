@@ -3339,8 +3339,11 @@ impl Shell<'_> {
     fn set_options(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut args = args;
         let mut status = 0;
-        if args.is_empty() {
-            if cmd == "set" {
+        // zsh bin_set: a trailing -o or +o prints every option's state,
+        // printoptionstates' table or its +o form of set commands.
+        let states = cmd == "set" && matches!(args, [o] if o == b"-o" || o == b"+o");
+        if args.is_empty() || states {
+            if cmd == "set" && !states {
                 return self.declarations("typeset", vec![], fds);
             }
             let mut names: Vec<_> = OPTION_NAMES
@@ -3356,7 +3359,11 @@ impl Shell<'_> {
                 let (key, invert) = option_key(name);
                 let enabled = self.options.contains(key) != invert;
                 let default = option_default(name, self.emulation);
-                if ksh {
+                if states && args[0][0] == b'+' {
+                    let sign = if enabled != default { '-' } else { '+' };
+                    let no = if default { "no" } else { "" };
+                    writeln!(out, "set {sign}o {no}{name}")?;
+                } else if ksh || states {
                     let label = if default {
                         format!("no{name}")
                     } else {
