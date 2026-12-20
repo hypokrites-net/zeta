@@ -175,8 +175,16 @@ impl Shell<'_> {
             }
             env
         }
-        #[cfg(not(unix))]
-        self.environment.clone()
+        #[cfg(windows)]
+        {
+            let mut env = self.environment.clone();
+            env.signal_owners = self
+                .signal_target
+                .as_ref()
+                .map(|target| target.lineage.clone())
+                .unwrap_or_default();
+            env
+        }
     }
     pub(super) fn initialize_signals(&self) -> io::Result<()> {
         for sig in [

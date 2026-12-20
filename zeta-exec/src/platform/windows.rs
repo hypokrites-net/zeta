@@ -743,6 +743,43 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
     }
 }
 
+// The signal thread cannot borrow the interpreter's job table. Weak
+// handles let completed stages release their jobs without a second reaper.
+struct Program {
+    pid: u32,
+    owners: Vec<u32>,
+    job: std::sync::Weak<OwnedHandle>,
+    protected: bool,
+}
+
+static PROGRAMS: std::sync::Mutex<Vec<Program>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn protect_programs(stages: &[JobStage], protected: bool) {
+    for p in PROGRAMS.lock().unwrap().iter_mut() {
+        if stages.iter().any(|s| s.pid == p.pid) {
+            p.protected = protected;
+        }
+    }
+}
+
+// Hold the launch lock through process exit so another stage cannot start
+// between the last termination and ExitProcess.
+pub(crate) fn end_programs(owner: Option<u32>, sig: i32) -> impl Drop {
+    let programs = PROGRAMS.lock().unwrap();
+    for p in programs.iter() {
+        if !p.protected
+            && owner.is_none_or(|id| p.owners.contains(&id))
+            && let Some(job) = p.job.upgrade()
+        {
+            // SAFETY: the upgraded handle owns the job for this call.
+            unsafe {
+                TerminateJobObject(job.as_raw_handle(), (128 + sig) as u32);
+            }
+        }
+    }
+    programs
+}
+
 pub(super) fn spawn(
     path: &Path,
     name: &OsStr,
@@ -856,18 +893,18 @@ pub(super) fn spawn(
     // initialized startup structures above. Returned handles are newly owned.
     unsafe {
         let limits = limits::settings(environment)?;
-        let job = if grouped || limits.is_some() {
+        let job = {
             let raw = CreateJobObjectW(ptr::null(), ptr::null());
             if raw.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            Some(OwnedHandle::from_raw_handle(raw))
-        } else {
-            None
+            Arc::new(OwnedHandle::from_raw_handle(raw))
         };
-        if let (Some(job), Some(info)) = (&job, limits) {
-            limits::apply(job, &info)?;
+        if let Some(info) = limits {
+            limits::apply(&job, &info)?;
         }
+        // Serialize creation through registration with default signal exit.
+        let mut programs = PROGRAMS.lock().unwrap();
         if CreateProcessW(
             path.as_ptr(),
             line.as_mut_ptr(),
@@ -877,7 +914,7 @@ pub(super) fn spawn(
             EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT
                 | if grouped { CREATE_NEW_PROCESS_GROUP } else { 0 }
-                | if job.is_some() { CREATE_SUSPENDED } else { 0 },
+                | CREATE_SUSPENDED,
             env_block.as_ptr().cast(),
             cwd.as_ptr(),
             &startup.StartupInfo,
@@ -890,18 +927,22 @@ pub(super) fn spawn(
         let handle = OwnedHandle::from_raw_handle(process.hProcess);
         let child = Child {
             handle: Arc::new(handle),
-            job: job.map(Arc::new),
+            job: Some(job.clone()),
             pid: process.dwProcessId,
             wait_for_pty_job: pty.is_some(),
             ended_by: Default::default(),
         };
-        if let Some(group) = &child.job {
-            let result = check_group_launch(group, &child, &thread, environment);
-            if let Err(error) = result {
-                TerminateProcess(child.handle.as_raw_handle(), 1);
-                return Err(error);
-            }
+        if let Err(error) = check_group_launch(&job, &child, &thread, environment) {
+            TerminateProcess(child.handle.as_raw_handle(), 1);
+            return Err(error);
         }
+        programs.retain(|p| p.job.strong_count() != 0);
+        programs.push(Program {
+            pid: child.pid,
+            owners: environment.signal_owners.clone(),
+            job: Arc::downgrade(&job),
+            protected: false,
+        });
         Ok(child)
     }
 }
@@ -981,7 +1022,8 @@ impl JobBackend for Child {
     fn signal(&self, sig: i32) -> io::Result<()> {
         // A registered zeta or Liminal process runs its trap or default action; others
         // keep the Windows mapping. CONT has no effect on Windows and is not sent.
-        let result = if !matches!(sig, 0 | 9 | 18)
+        let result = if !matches!(sig, 0 | 18)
+            && !(sig == 9 && self.wait_for_pty_job)
             && let Some(result) = crate::netsig::send(liminal_net::SignalTarget::Pid(self.pid), sig)
         {
             result
@@ -1065,19 +1107,16 @@ fn an_exit_of_128_plus_the_sent_signal_reads_as_killed_by_it() {
 }
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
     // Virtual pids have no OS fallback, even for KILL or a stale registration.
-    let virtual_pid = crate::netsig::Subshell::is_virtual(pid);
-    if sig != 9 || virtual_pid {
-        let target = match pid {
-            p if p > 0 => liminal_net::SignalTarget::Pid(p as u32),
-            0 => liminal_net::SignalTarget::Group(crate::netsig::pgid()),
-            p => liminal_net::SignalTarget::Group(p.unsigned_abs()),
-        };
-        if let Some(result) = crate::netsig::send(target, sig) {
-            return result;
-        }
-        if virtual_pid {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+    let target = match pid {
+        p if p > 0 => liminal_net::SignalTarget::Pid(p as u32),
+        0 => liminal_net::SignalTarget::Group(crate::netsig::pgid()),
+        p => liminal_net::SignalTarget::Group(p.unsigned_abs()),
+    };
+    if let Some(result) = crate::netsig::send(target, sig) {
+        return result;
+    }
+    if crate::netsig::Subshell::is_virtual(pid) {
+        return Err(io::ErrorKind::NotFound.into());
     }
     if pid <= 0 {
         // Windows has no process groups addressed by a negative pid.
