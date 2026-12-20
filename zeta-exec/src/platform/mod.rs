@@ -136,14 +136,12 @@ pub(crate) enum JobState {
     Done(i32),
 }
 
-#[cfg(any(unix, test))]
 #[derive(Debug, PartialEq)]
 enum ScriptHeader<'a> {
     Shell,
     Interpreter(&'a [u8], Option<&'a [u8]>),
 }
 
-#[cfg(any(unix, test))]
 fn script_header(bytes: &[u8]) -> Option<ScriptHeader<'_>> {
     if let Some(line) = bytes.strip_prefix(b"#!") {
         let end = line.iter().position(|&b| b == b'\n')?;

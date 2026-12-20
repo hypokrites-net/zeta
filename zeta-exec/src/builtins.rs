@@ -3502,10 +3502,26 @@ impl Shell<'_> {
         ) || std::str::from_utf8(name).is_ok_and(|n| DECLARATIONS.contains(&n))
     }
 
-    pub(super) fn option(&mut self, name: &str, mut enable: bool) -> Result<()> {
+    pub(super) fn option(&mut self, name: &str, enable: bool) -> Result<()> {
+        self.option_with_tty(name, enable, || {
+            platform::current_terminal_modes().is_some()
+        })
+    }
+
+    pub(super) fn option_with_tty(
+        &mut self,
+        name: &str,
+        mut enable: bool,
+        has_tty: impl FnOnce() -> bool,
+    ) -> Result<()> {
         let normalized = name.to_ascii_lowercase().replace('_', "");
         let (key, invert) = option_key(&normalized);
         enable ^= invert;
+        // Like zsh's dosetopt, require a controlling terminal only when
+        // switching job control on. Reasserting the current state is harmless.
+        if key == "monitor" && enable && !self.options.contains_id(opt!("monitor")) && !has_tty() {
+            return Err(Fault::error(format!("can't change option: {name}")));
+        }
         if key == "interactive" {
             return if enable == self.options.contains_id(opt!("interactive")) {
                 Ok(())
