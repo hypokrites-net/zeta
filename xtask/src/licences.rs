@@ -1204,9 +1204,18 @@ mod tests {
     #[test]
     fn grouped_and_slash_licences_are_classified() {
         use super::{Verdict, classify};
-        assert_eq!(classify("(MIT OR Apache-2.0) AND Unicode-3.0").verdict, Verdict::Ok);
-        assert_eq!(classify("(MIT OR Apache-2.0) AND GPL-3.0").verdict, Verdict::Forbidden);
-        assert_eq!(classify("(MIT OR Apache-2.0) AND Foo").verdict, Verdict::Unclear);
+        assert_eq!(
+            classify("(MIT OR Apache-2.0) AND Unicode-3.0").verdict,
+            Verdict::Ok
+        );
+        assert_eq!(
+            classify("(MIT OR Apache-2.0) AND GPL-3.0").verdict,
+            Verdict::Forbidden
+        );
+        assert_eq!(
+            classify("(MIT OR Apache-2.0) AND Foo").verdict,
+            Verdict::Unclear
+        );
         assert_eq!(classify("MIT/Apache-2.0").verdict, Verdict::Ok);
     }
     use super::*;
