@@ -641,6 +641,7 @@ pub struct SessionOptions {
     startup: StartupOptions,
     pub no_cache: bool,
     pub posix_builtins: Option<bool>,
+    pub sh_word_split: Option<bool>,
     login: bool,
     rcs: bool,
     global_rcs: bool,
@@ -652,6 +653,7 @@ impl StartupOptions {
             startup: self,
             no_cache: false,
             posix_builtins: None,
+            sh_word_split: None,
             login,
             rcs,
             global_rcs,
@@ -663,9 +665,13 @@ impl SessionOptions {
     pub(super) fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
         shell.no_cache = self.no_cache;
         self.startup.apply(shell, fds)?;
-        if let Some(enabled) = self.posix_builtins {
+        for (name, value) in [
+            ("posixbuiltins", self.posix_builtins),
+            ("shwordsplit", self.sh_word_split),
+        ] {
+            let Some(enabled) = value else { continue };
             shell
-                .option("posixbuiltins", enabled)
+                .option(name, enabled)
                 .map_err(|e| io::Error::other(e.message))?;
         }
         if self.login {

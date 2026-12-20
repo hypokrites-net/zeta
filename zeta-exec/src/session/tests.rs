@@ -26,6 +26,23 @@ fn stream(s: &Interactive, fd: i32) -> String {
 }
 
 #[test]
+fn word_splitting_overrides_emulation_defaults() {
+    let dir = tempdir().unwrap();
+    for (mode, enabled) in [("sh", false), ("zsh", true)] {
+        let mut s = session(dir.path());
+        let mut options = StartupOptions {
+            emulation: Some(mode),
+            ..Default::default()
+        }
+        .session(false, false, false);
+        options.sh_word_split = Some(enabled);
+        options.apply(&mut s.shell, &s.fds).unwrap();
+        submit(&mut s, "value='one two'; set -- $value; echo $#");
+        assert_eq!(stream(&s, 1), if enabled { "2\n" } else { "1\n" });
+    }
+}
+
+#[test]
 fn interactive_correction_obeys_nocorrect_until_next_submission() {
     for (typo, name) in [("grete", "greet"), ("salut", "salute")] {
         let dir = tempdir().unwrap();

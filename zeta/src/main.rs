@@ -25,6 +25,8 @@ fn run(
     let mut login = login_shell(argv0);
     let mut global_rcs = true;
     let mut posix_builtins = None;
+    let mut sh_word_split = None;
+    let mut saw_option = false;
     let mut rcs = true;
     let mut edit = true;
     let mut ignore_space = false;
@@ -32,8 +34,11 @@ fn run(
         match arg.to_str() {
             Some("--emulate") => {
                 let Some((mode, rest)) = tail.split_first() else {
-                    return Err((1, "zeta: --emulate requires an argument".into()));
+                    return Err((1, "zeta: --emulate: argument required".into()));
                 };
+                if saw_option {
+                    return Err((1, "zeta: --emulate: must precede other options".into()));
+                }
                 startup.emulation = Some(match mode.to_str() {
                     Some("bash" | "sh") => "sh",
                     Some("ksh") => "ksh",
@@ -81,9 +86,11 @@ fn run(
                     "rcs" => rcs = enabled,
                     "globalrcs" => global_rcs = enabled,
                     "posixbuiltins" => posix_builtins = Some(enabled),
+                    "shwordsplit" => sh_word_split = Some(enabled),
                     _ => return Err((1, format!("zeta: unsupported option: {normalized}"))),
                 }
                 args = rest;
+                saw_option = true;
                 continue;
             }
             Some("--login") => login = true,
@@ -115,6 +122,7 @@ fn run(
             }
             _ => break,
         }
+        saw_option = true;
         args = tail;
         if command {
             break;
@@ -123,6 +131,7 @@ fn run(
     let mut startup = startup.session(login, rcs, global_rcs);
     startup.no_cache = no_cache;
     startup.posix_builtins = posix_builtins;
+    startup.sh_word_split = sh_word_split;
     let usage = || {
         (
             2,
@@ -355,6 +364,30 @@ mod tests {
             .is_ok()
         );
         assert_eq!(check(&["-flnc", "true"], b""), Ok(String::new()));
+    }
+    #[test]
+    fn emulate_requires_a_mode_before_ordinary_options() {
+        for prefix in [&["-f"][..], &["--no-rcs"], &["-o", "rcs"]] {
+            let args = [prefix, &["--emulate", "ksh", "-nc", "true"]].concat();
+            assert_eq!(
+                check(&args, b"").unwrap_err(),
+                (1, "zeta: --emulate: must precede other options".into())
+            );
+        }
+        for args in [&["--emulate"][..], &["-f", "--emulate"]] {
+            assert_eq!(
+                check(args, b"").unwrap_err(),
+                (1, "zeta: --emulate: argument required".into())
+            );
+        }
+        check(&["--emulate", "sh", "--emulate", "ksh", "-nc", "true"], b"").unwrap();
+        check(&["-nc", "true", "--emulate", "sh"], b"").unwrap();
+    }
+    #[test]
+    fn emulate_accepts_word_splitting_overrides() {
+        for option in ["SH_WORD_SPLIT", "noshwordsplit"] {
+            check(&["--emulate", "sh", "-o", option, "-nc", "true"], b"").unwrap();
+        }
     }
     #[test]
     fn emulation_and_trace_are_startup_options() {
