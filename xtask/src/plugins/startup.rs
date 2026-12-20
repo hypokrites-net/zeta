@@ -168,6 +168,95 @@ fn exercise(
     verify(home, case)
 }
 
+const BENCH_RC: &str = r#"
+source "$ZSH_FORKS/zsh-autosuggestions/zsh-autosuggestions.plugin.zsh" || exit 1
+unset ZSH_AUTOSUGGEST_USE_ASYNC
+source "$ZSH_FORKS/zsh-completions/zsh-completions.plugin.zsh" || exit 1
+source "$ZSH_FORKS/zsh-history-substring-search/zsh-history-substring-search.plugin.zsh" || exit 1
+source "$ZSH_FORKS/zsh-syntax-highlighting/zsh-syntax-highlighting.plugin.zsh" || exit 1
+(( $+functions[_zsh_autosuggest_start] && $+functions[history-substring-search-up] &&
+   $+functions[_zsh_highlight_preexec_hook] )) || exit 1
+[[ -f ${fpath[-1]}/_hello ]] || exit 1
+print registered
+"#;
+
+fn parse_stat(stderr: &[u8], warm: bool) -> io::Result<u64> {
+    let count = std::str::from_utf8(stderr)
+        .ok()
+        .and_then(|s| s.trim_end().strip_prefix("zeta: file_parses="))
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::other("missing parse count or unexpected diagnostics"))?;
+    if (warm && count != 0) || (!warm && count < 5) {
+        return Err(io::Error::other(format!(
+            "unexpected file_parses={count} (warm={warm})"
+        )));
+    }
+    Ok(count)
+}
+
+#[test]
+fn benchmark_requires_cold_parses_and_zero_warm_parses() {
+    assert_eq!(parse_stat(b"zeta: file_parses=5\n", false).unwrap(), 5);
+    assert_eq!(parse_stat(b"zeta: file_parses=0\r\n", true).unwrap(), 0);
+    assert!(parse_stat(b"zeta: file_parses=1\n", true).is_err());
+    assert!(parse_stat(b"zeta: file_parses=0\n", false).is_err());
+    assert!(parse_stat(b"", true).is_err());
+}
+
+pub(crate) fn bench() -> io::Result<bool> {
+    use operator_bench::{MEASURED, WARMUPS, median, percentile};
+    let forks = checkout_root()?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let zeta = operator_bench::build_release(root)?;
+    let tmp = tempfile::tempdir()?;
+    let functions = operator_bench::write_functions(&forks, tmp.path(), operator_bench::ZSH_59)?;
+    let mut samples = [Vec::new(), Vec::new()];
+    let mut counts = [None; 2];
+    for pair in 0..WARMUPS + MEASURED {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        fs::write(home.join(".zshrc"), BENCH_RC.replace("\r\n", "\n"))?;
+        let mut cmd = std::process::Command::new(&zeta);
+        crate::runner::isolate(&mut cmd, home);
+        cmd.env("PATH", home)
+            .env("ZSH_FORKS", shell_path(&forks))
+            .env("FPATH", shell_path(&functions))
+            .env("TERM", "xterm-256color")
+            .env("LC_ALL", "C")
+            .env("ZETA_PARSE_STATS", "1")
+            .args(["-dic", ":"])
+            .stdin(std::process::Stdio::null());
+        for (index, times) in samples.iter_mut().enumerate() {
+            let start = Instant::now();
+            let out = crate::runner::capture(&mut cmd, None)?;
+            let elapsed = start.elapsed().as_micros();
+            if !out.status.success() || out.stdout != b"registered\n" {
+                return Err(io::Error::other(crate::runner::summary(
+                    out.status,
+                    &out.stdout,
+                    &out.stderr,
+                )));
+            }
+            let count = parse_stat(&out.stderr, index == 1)?;
+            if *counts[index].get_or_insert(count) != count {
+                return Err(io::Error::other("parse count changed"));
+            }
+            if pair >= WARMUPS {
+                times.push(elapsed);
+            }
+        }
+    }
+    for ((label, values), count) in ["cold", "warm"].into_iter().zip(samples).zip(counts) {
+        let count = count.unwrap();
+        println!(
+            "plugins {label} n={MEASURED} median_us={} p95_us={} file_parses={count}",
+            median(&values).unwrap(),
+            percentile(&values, 95).unwrap()
+        );
+    }
+    Ok(true)
+}
+
 fn checkout_root() -> io::Result<PathBuf> {
     if let Some(dir) = env::var_os("ZETA_PLUGIN_DIR").or_else(|| env::var_os("ZSH_FORKS")) {
         return fs::canonicalize(dir);

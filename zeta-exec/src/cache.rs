@@ -13,6 +13,16 @@ use zeta_parse::binary;
 #[cfg(test)]
 mod tests;
 
+thread_local! {
+    pub(super) static FILE_PARSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// File parser calls on this shell thread, including uncached files.
+/// Command strings and eval are outside this count.
+pub fn file_parse_count() -> u64 {
+    FILE_PARSES.get()
+}
+
 const MAGIC: &[u8; 8] = b"ZETATREE";
 const HEADER: usize = 8 + 1 + 32 + 32;
 const CAP: u64 = 64 << 20;

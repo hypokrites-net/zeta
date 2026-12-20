@@ -23,7 +23,7 @@ mod pcre;
 mod sched;
 mod watch;
 mod zprof;
-pub use cache::clear_cache;
+pub use cache::{clear_cache, file_parse_count};
 mod commands;
 mod expansion;
 mod fc;
