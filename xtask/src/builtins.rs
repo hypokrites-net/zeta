@@ -365,13 +365,13 @@ mod tests {
 
     #[test]
     fn removing_a_classified_name_fails() {
-        let doc = DOC.replace("`enable disable`", "`enable`");
+        let doc = DOC.replace("`print printf`", "`print`");
         assert_ne!(doc, DOC);
         let problems = problems_for(&doc);
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "disable: no workflow classification"),
+                .any(|problem| problem == "printf: no workflow classification"),
             "{problems:#?}"
         );
     }

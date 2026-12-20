@@ -172,7 +172,7 @@ const LOCKED: &[LockedPackage] = &[
     },
     LockedPackage {
         name: "liminal-net",
-        version: "0.2.3",
+        version: "0.2.4",
         licence: "0BSD",
     },
     LockedPackage {
