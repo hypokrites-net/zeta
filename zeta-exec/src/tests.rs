@@ -6329,6 +6329,42 @@ fn groups_subshells_and_last_pipeline_stage_own_the_right_state() {
     expect("false | { f() { echo final; }; }; f", 0, "final\n");
 }
 #[test]
+fn sh_emulation_runs_the_last_pipeline_stage_in_a_subshell() {
+    // B07emulate "emulate sh uses subshell for last pipe entry".
+    expect(
+        "emulate sh -c 'abc=def; echo | abc=ghi; echo $abc'",
+        0,
+        "def\n",
+    );
+    expect(
+        "emulate sh -c 'func() { echo | local def=abc; echo $def; }; func'",
+        0,
+        "\n",
+    );
+    expect(
+        "emulate sh -c 'cd sub; cd ..; : | cd sub; : | g() { :; }; echo ok >p; whence g || echo none'; <p",
+        0,
+        "none\nok\n",
+    );
+    expect("emulate sh; v=1; echo | v=2; echo $v", 0, "1\n");
+    // Sticky emulation and emulate -L in a function.
+    expect(
+        "emulate sh -c 'f() { v=1; echo | v=2; echo $v; }'; f; v=1; echo | v=3; echo $v",
+        0,
+        "1\n3\n",
+    );
+    expect(
+        "f() { emulate -L sh; v=1; echo | v=2; echo $v; }; f; echo | v=4; echo $v",
+        0,
+        "1\n4\n",
+    );
+    // ksh and zsh keep the last stage in the current shell (EMULATE_SH only).
+    expect("emulate ksh -c 'v=1; echo | v=2; echo $v'", 0, "2\n");
+    expect("v=1; echo | v=2; echo $v", 0, "2\n");
+    // A stage's exit status still reaches the pipeline.
+    expect("emulate sh -c ': | exit 3'; echo $?", 0, "3\n");
+}
+#[test]
 fn functions_and_nonlocal_control() {
     expect(
         "f() { return 17; echo lost; }; g() { if f; then false; else echo $?; fi; }; g; f; ! return; : ",
