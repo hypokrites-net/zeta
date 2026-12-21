@@ -10646,3 +10646,35 @@ fn hash_flag_math_errors_report_only_with_x() {
     );
     expect("a=( '1 +' '@' ); printf 'a%sz\\n' ${(#)a}", 0, "az\n");
 }
+
+// zsh 5.9.999 W02: `alias print='print X'` typed interactively, then
+// `print a &` prints `X a` once. The job's text is the parent's expansion.
+#[test]
+fn background_job_text_is_not_alias_expanded_again() {
+    for (mode, expands) in crate::jobs::WORKER_MODES {
+        assert_eq!(
+            crate::jobs::worker_expands_aliases(mode),
+            expands,
+            "mode {mode}"
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (reparse, want) in [(false, "X a\n"), (true, "X X a\n")] {
+        let source = "print X a >>out";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("zsh", dir.path().into(), &[]);
+        state.aliases.insert(b"print".to_vec(), b"print X".to_vec());
+        let status = crate::run_with(
+            &script,
+            source,
+            "zsh",
+            &mut state,
+            Descriptors::new(),
+            reparse,
+        );
+        assert_eq!(status.last, 0);
+        let path = dir.path().join("out");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
+        std::fs::remove_file(path).unwrap();
+    }
+}
