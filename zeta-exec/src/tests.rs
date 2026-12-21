@@ -7449,6 +7449,32 @@ fn clone_reports_argument_errors_without_starting_a_process() {
 }
 
 #[test]
+fn typeset_plus_m_lists_declared_unset_but_not_unset_parameters() {
+    expect(
+        r#"zmodload zsh/param/private
+        setopt typesettounset
+        typeset scalar_test=toplevel g
+        typeset +m g
+        typeset -m g
+        () {
+            print $scalar_test
+            private scalar_test
+            typeset +m scalar_test
+            inner() { print in:$+scalar_test:$scalar_test; }
+            inner
+            unset scalar_test
+            print $+scalar_test
+            typeset +m scalar_test
+            local -a a; typeset +m a
+            local z=1; unset z; typeset +m z
+        }
+        print $scalar_test"#,
+        0,
+        "g\ntoplevel\nlocal hide scalar_test\nin:1:toplevel\n0\narray local a\ntoplevel\n",
+    );
+}
+
+#[test]
 fn private_hides_function_local_parameters_from_called_functions() {
     expect(
         r#"zmodload -e zsh/param/private || print absent

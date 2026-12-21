@@ -982,6 +982,7 @@ impl Shell<'_> {
             if (name == "SHLVL" || !params::prompt_names(name).is_empty()) && !p.hide_special {
                 if !p.unset {
                     p.unset = true;
+                    p.declared = false;
                     p.data = Data::default();
                     p.numeric_value = None;
                     self.store_single(name, p)?;
@@ -1766,7 +1767,7 @@ impl Shell<'_> {
                     .filter(|n| pattern.matches(n.as_bytes()))
                 {
                     let p = self.current(name);
-                    if p.unset {
+                    if p.unset && !(remove == "m" && p.declared) {
                         continue;
                     }
                     if remove == "m" {
@@ -2172,6 +2173,7 @@ impl Shell<'_> {
             if declare_unset || p.unset && value.is_none() {
                 p.readonly |= readonly;
                 p.unset = true;
+                p.declared = true;
                 self.store_single(name, p)?;
                 continue;
             }
