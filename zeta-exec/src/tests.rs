@@ -10554,6 +10554,7 @@ print -r - ${(q):-a = b}, ${(qq):-a = b}, ${(q-):-a = b}
 print -r - ${(qq):-a= {b,c}*}, ${(qqq):-a= {b,c}*}, ${(qqqq):-a= {b,c}*}, ${(q+):-a= {b,c}*}, ${(q-):-a= {b,c}*}
 print -r - ${(q):-a {b,c}} \"${(q):-=}\"
 ( print -r - ${(q):-=}a )
+( print -r - ${(q+):-= } )
 ( print -r - ${(q+):-=a} )
 ( print -r - ${(q):-a= {b,c}*} )",
         dir.path(),
@@ -10567,10 +10568,26 @@ print -r - ${(q):-a {b,c}} \"${(q):-=}\"
          a\\ b a\\ c \\=\n"
     );
     let lines: Vec<_> = err.lines().collect();
-    assert_eq!(lines.len(), 3, "{err}");
+    assert_eq!(lines.len(), 4, "{err}");
     assert!(lines[0].ends_with("a not found"), "{err}");
-    assert!(lines[1].ends_with("a not found"), "{err}");
-    assert!(lines[2].ends_with("no matches found: a=\\ b*"), "{err}");
+    assert!(lines[1].ends_with(":   not found"), "{err}");
+    assert!(lines[2].ends_with("a not found"), "{err}");
+    assert!(lines[3].ends_with("no matches found: a=\\ b*"), "{err}");
+}
+
+#[test]
+fn quoting_flags_preserve_only_plain_q_globs_after_brace_expansion() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("b-one"), "").unwrap();
+    std::fs::write(dir.path().join("c-one"), "").unwrap();
+
+    let (status, out, err) = eval_at(
+        "print -r -- ${(q):-{b,c}-*}\nprint -r -- ${(qq):-{b,c}-*}",
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(out, "b-one c-one\n'b-*' 'c-*'\n");
+    assert!(err.is_empty(), "{err}");
 }
 
 #[test]
