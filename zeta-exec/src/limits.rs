@@ -222,7 +222,12 @@ impl Resource {
             ('t', "") => 1,
             ('t', "h" | "H") => 3600,
             ('t', "m" | "M") => 60,
-            (_, "" | "k" | "K") if self.unit > 1 => 1024,
+            (_, "" | "k" | "K") if self.unit > 1 => {
+                if n == INFINITY {
+                    return Ok(INFINITY);
+                }
+                1024
+            }
             (_, "m" | "M") if self.unit > 1 => 1024 * 1024,
             (_, "g" | "G") if self.unit > 1 => 1024 * 1024 * 1024,
             _ => return Err(Fault::error(format!("unknown scaling factor: {suffix}"))),
@@ -266,6 +271,49 @@ impl LimitValue {
     }
 }
 
+impl LimitOptions {
+    fn updated_pair(
+        &self,
+        [old_soft, old_hard]: [u64; 2],
+        ceiling: u64,
+        value: LimitValue,
+        privileged: bool,
+    ) -> Result<[u64; 2]> {
+        let removing = matches!(value, LimitValue::Remove);
+        let value = match value {
+            LimitValue::Number(n) => n,
+            LimitValue::Hard => ceiling,
+            LimitValue::Remove if self.hard => INFINITY,
+            LimitValue::Remove => old_hard,
+        };
+        if !self.hard && !self.ulimit && value > old_hard {
+            return Err(Fault::error("limit exceeds hard limit"));
+        }
+        if value > ceiling && !privileged {
+            return Err(Fault::error(if removing {
+                "can't remove hard limits"
+            } else if self.hard {
+                "can't raise hard limits"
+            } else {
+                "value exceeds hard limit"
+            }));
+        }
+        // ulimit may lift a pending hard limit up to the applied ceiling.
+        let maximum = if self.hard {
+            value
+        } else {
+            old_hard.max(value)
+        };
+        let hard_only = self.hard && !self.soft;
+        let current = if hard_only {
+            old_soft.min(maximum)
+        } else {
+            value
+        };
+        Ok([current, maximum])
+    }
+}
+
 impl Shell<'_> {
     fn limit_pair(&self, r: &Resource) -> Result<[u64; 2]> {
         r.check()?;
@@ -284,47 +332,19 @@ impl Shell<'_> {
     }
 
     fn change_limit(&mut self, r: &Resource, value: LimitValue, opts: &LimitOptions) -> Result<()> {
-        let [old_soft, old_hard] = self.limit_pair(r)?;
-        let ceiling = self.applied_hard(r)?;
-        let removing = matches!(value, LimitValue::Remove);
-        let value = match value {
-            LimitValue::Number(n) => n,
-            LimitValue::Hard => ceiling,
-            LimitValue::Remove if opts.hard => INFINITY,
-            LimitValue::Remove => old_hard,
-        };
-        if !opts.hard && !opts.ulimit && value > old_hard {
-            return Err(Fault::error("limit exceeds hard limit"));
-        }
-        if value > ceiling && platform::identity("EUID") != 0 {
-            return Err(Fault::error(if removing {
-                "can't remove hard limits"
-            } else if opts.hard {
-                "can't raise hard limits"
-            } else {
-                "value exceeds hard limit"
-            }));
-        }
-        // ulimit may lift a pending hard limit up to the applied ceiling.
-        let maximum = if opts.hard {
-            value
-        } else {
-            old_hard.max(value)
-        };
-        let hard_only = opts.hard && !opts.soft;
-        let current = if hard_only {
-            old_soft.min(maximum)
-        } else {
-            value
-        };
+        let pair = opts.updated_pair(
+            self.limit_pair(r)?,
+            self.applied_hard(r)?,
+            value,
+            platform::identity("EUID") == 0,
+        )?;
         #[cfg(windows)]
-        platform::validate_limit(r.id, value)?;
-        let pair = [current, maximum];
+        platform::validate_limit(r.id, pair[usize::from(opts.hard)])?;
         #[cfg(target_os = "linux")]
         {
             self.environment.limit_worker = self.worker.clone();
             // Setting only the hard limit stages it, even with limit -hs.
-            if opts.apply && !hard_only {
+            if opts.apply && (!opts.hard || opts.soft) {
                 self.environment.limits.insert(r.id | APPLIED, pair);
             }
         }
@@ -648,8 +668,95 @@ fn symbolic_mask(mask: u32, arg: &[u8]) -> Result<u32> {
     Ok(!mode & 0o777)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn check_table(source: &str, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::new_runtime("zsh", dir.path().into(), &[]);
+        for (name, pair) in [
+            ("cputime", [3723, 7200]),
+            ("addressspace", [1024, INFINITY]),
+            ("maxproc", [10, 20]),
+        ] {
+            let id = Resource::id_by_name(name).unwrap();
+            state.environment.limits.insert(id, pair);
+            #[cfg(target_os = "linux")]
+            state.environment.limits.insert(id | APPLIED, pair);
+        }
+        let (status, out, err) = crate::tests::eval_in(source, state);
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn time_input_uses_minutes_and_seconds_but_output_includes_hours() {
+        check_table(
+            "limit cputime; limit -h cputime; limit cputime 1:02:03; ulimit -t; \
+             limit cputime 62:03; ulimit -t; limit cputime 2m; ulimit -t; limit cputime 1h; ulimit -t",
+            "cputime         1:02:03\ncputime         2:00:00\n62\n3723\n120\n3600\n",
+        );
+    }
+
+    #[test]
+    fn memory_scales_and_unlimited_columns() {
+        check_table(
+            "limit addressspace 3k; limit addressspace; limit addressspace 2m; limit addressspace; \
+             limit addressspace 1g; ulimit -v; limit addressspace unlimited; limit addressspace; ulimit -tv",
+            "addressspace    3kB\naddressspace    2MB\n1048576\naddressspace    unlimited\n\
+             -t: cpu time (seconds)              3723\n-v: address space (kbytes)          unlimited\n",
+        );
+    }
+
+    #[test]
+    fn infinity_is_never_multiplied_by_the_default_kilobyte_scale() {
+        let memory = Resource::by_id(Resource::id_by_name("addressspace").unwrap()).unwrap();
+        for suffix in ["", "k", "K"] {
+            assert_eq!(
+                memory.parse(&format!("{INFINITY}{suffix}")).unwrap(),
+                INFINITY
+            );
+        }
+        assert!(memory.parse(&format!("{}k", INFINITY - 1)).is_err());
+    }
+
+    #[test]
+    fn hard_changes_clamp_soft_and_removal_restores_the_pending_maximum() {
+        check_table(
+            "limit -h maxproc 8; ulimit -Su; limit maxproc 4; ulimit -Hu; unlimit maxproc; \
+             ulimit -Su; ulimit -Su 3; ulimit -Su unlimited; ulimit -Su",
+            "8\n8\n8\n8\n",
+        );
+    }
+
+    #[test]
+    fn non_root_cannot_raise_or_remove_an_applied_hard_limit() {
+        let opts = LimitOptions {
+            hard: true,
+            ..LimitOptions::default()
+        };
+        let pending = [5, 8];
+        let update = |value| opts.updated_pair(pending, 10, value, false);
+        assert_eq!(update(LimitValue::Number(10)).unwrap(), [5, 10]);
+        assert_eq!(
+            update(LimitValue::Number(11)).unwrap_err().message,
+            "can't raise hard limits"
+        );
+        assert_eq!(
+            update(LimitValue::Remove).unwrap_err().message,
+            "can't remove hard limits"
+        );
+        assert_eq!(
+            opts.updated_pair(pending, 10, LimitValue::Number(11), true)
+                .unwrap(),
+            [5, 11]
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
     // zsh 5.9, Linux, unprivileged. Only the shell's private limits change.
     fn check(source: &str, code: i32, stdout: &str, stderr: &str) {
         let dir = tempfile::tempdir().unwrap();
