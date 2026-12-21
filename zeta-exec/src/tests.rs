@@ -100,6 +100,33 @@ fn login_startup_order() {
 }
 
 #[test]
+fn login_logout_files_run_before_the_exit_trap() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(".zlogout"), "marker+=zlogout").unwrap();
+    let etc = dir.path().join("etc");
+    fs::create_dir(&etc).unwrap();
+    fs::write(etc.join("zlogout"), "marker+=/zlogout/").unwrap();
+    let mut s = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+    StartupOptions::default()
+        .session(true, true, true)
+        .apply(&mut s.shell, &s.fds)
+        .unwrap();
+    s.shell
+        .evaluate(
+            b"ZDOTDIR=.; marker=; trap 'marker+=trap:$?' EXIT; exit 3",
+            "test",
+            &s.fds,
+        )
+        .unwrap();
+    s.shell.exit_files(&mut s.fds, &etc).unwrap();
+    assert_eq!(s.shell.last, 3);
+    assert_eq!(
+        String::from_utf8(s.shell.get("marker").unwrap().scalar()).unwrap(),
+        "zlogout/zlogout/trap:3"
+    );
+}
+
+#[test]
 fn function_copies_keep_their_tree_until_the_last_name_is_removed() {
     let dir = tempdir().unwrap();
     let fds = Descriptors::new();

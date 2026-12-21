@@ -97,7 +97,7 @@ impl Shell<'_> {
     }
 
     pub(super) fn exit_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
-        self.dispatch_trap("EXIT", fds);
+        // zsh's zexit sources the logout files before the EXIT trap.
         if self.options.contains_id(opt!("interactive")) && self.options.contains_id(opt!("login"))
         {
             let status = self.last;
@@ -106,6 +106,7 @@ impl Shell<'_> {
             self.rc_file(fds, etc, "zlogout", true)?;
             self.last = status;
         }
+        self.dispatch_trap("EXIT", fds);
         Ok(())
     }
 
