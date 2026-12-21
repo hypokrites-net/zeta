@@ -17,15 +17,11 @@ impl Editor {
         let bol = self.line.bol(p);
         let eol = self.line.eol(p);
         if w == "digit-argument" || w == "vi-digit-or-beginning-of-line" && self.numeric.is_some() {
-            let digit = self
-                .keys
-                .last()
-                .copied()
-                .unwrap_or(b'0')
-                .saturating_sub(b'0') as i32;
-            if digit > 9 {
+            let key = self.keys.last().copied().unwrap_or(b'0');
+            if !key.is_ascii_digit() {
                 return false;
             }
+            let digit = i32::from(key - b'0');
             let old = self.numeric.unwrap_or(0);
             self.numeric = Some(if self.last == "neg-argument" {
                 -digit
@@ -697,5 +693,59 @@ impl Editor {
         }
         self.clamp_vi();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editor(text: &str) -> Editor {
+        Editor::new(text, "", 1, Memory::default(), false, false)
+    }
+
+    fn run(editor: &mut Editor, widget: &str) -> bool {
+        editor.builtin(widget, &[], &History::default(), "", false)
+    }
+
+    #[test]
+    fn digit_arguments_validate_and_accumulate() {
+        let mut e = editor("");
+        for (key, expected) in [(b'2', 2), (b'7', 27), (b'0', 270)] {
+            e.keys = vec![key];
+            assert!(run(&mut e, "digit-argument"));
+            assert_eq!(e.numeric, Some(expected));
+        }
+        for key in [b'/', b':', 0] {
+            e.keys = vec![key];
+            assert!(!run(&mut e, "digit-argument"));
+            assert_eq!(e.numeric, Some(270));
+        }
+    }
+
+    #[test]
+    fn editing_and_empty_boundaries() {
+        let mut e = editor("aβc");
+        e.numeric = Some(2);
+        assert!(run(&mut e, "backward-delete-char"));
+        assert_eq!(e.text(), "a");
+        assert_eq!(e.cursor(), 1);
+        e.numeric = None;
+        assert!(run(&mut e, "backward-delete-char"));
+        assert_eq!(e.text(), "");
+        assert!(!run(&mut e, "transpose-chars"));
+        assert!(!run(&mut e, "unknown-widget"));
+        assert!(run(&mut e, "delete-char-or-list"));
+        assert!(matches!(e.result, Outcome::Eof));
+    }
+
+    #[test]
+    fn negative_count_reverses_deletion() {
+        let mut e = editor("abcd");
+        e.line.cursor = 2;
+        e.numeric = Some(-2);
+        assert!(run(&mut e, "delete-char"));
+        assert_eq!(e.text(), "cd");
+        assert_eq!(e.cursor(), 0);
     }
 }
