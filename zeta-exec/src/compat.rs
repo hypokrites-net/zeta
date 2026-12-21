@@ -126,4 +126,44 @@ mod tests {
         assert!(module_known("zsh/complist"));
         assert!(!module_known("zsh/nosuch"));
     }
+
+    #[test]
+    fn option_spellings_and_invalid_inputs() {
+        for (name, expected) in [
+            ("globdots", OptionSupport::Active),
+            ("DOT_GLOB", OptionSupport::Active),
+            ("no_dot_glob", OptionSupport::Active),
+            ("nomatch", OptionSupport::Active),
+            ("notify", OptionSupport::Active),
+            ("mailwarn", OptionSupport::StateOnly),
+            ("NO_MAIL_WARN", OptionSupport::StateOnly),
+            ("onecmd", OptionSupport::StateOnly),
+            ("", OptionSupport::Unknown),
+            ("___", OptionSupport::Unknown),
+            ("no", OptionSupport::Unknown),
+            (" globdots", OptionSupport::Unknown),
+            ("globdots!", OptionSupport::Unknown),
+            ("glöbdots", OptionSupport::Unknown),
+        ] {
+            assert_eq!(option_support(name), expected, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn module_names_are_exact() {
+        for name in ["zsh/complist", "zsh/zle"] {
+            assert!(module_known(name), "{name:?}");
+        }
+        for name in [
+            "",
+            "zsh/",
+            "complist",
+            "ZSH/complist",
+            "zsh/complist/",
+            "zsh/complist\0",
+            "zsh/zzzz",
+        ] {
+            assert!(!module_known(name), "{name:?}");
+        }
+    }
 }
