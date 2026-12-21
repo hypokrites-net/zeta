@@ -799,6 +799,80 @@ mod tests {
     use crate::tests::eval_at;
 
     #[test]
+    fn numeric_radix_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        for base in 2..=36 {
+            let digit = char::from_digit(base - 1, base).unwrap();
+            let source = format!("print $(({base}#1{digit}))");
+            let (_, out, err) = eval_at(&source, dir.path());
+            assert_eq!(out, format!("{}\n", 2 * base - 1), "{source}: {err}");
+            assert!(err.is_empty(), "{err}");
+        }
+    }
+
+    #[test]
+    fn numeric_invalid_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        for expr in ["1#0", "37#1", "[#37] 1", "[##37] 1"] {
+            let (_, out, err) = eval_at(&format!("print $(( {expr} ))"), dir.path());
+            assert!(err.contains("invalid base"), "{expr}: {err}");
+            assert!(out.is_empty(), "{expr}: {out}");
+        }
+    }
+
+    #[test]
+    fn numeric_output_bases_and_leading_zeroes() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "print $(( [#16] 255 )) $(( [##16] 255 )) $(( [#8] 63 )) $((077)) $((10#077))";
+        let source = format!(
+            "{line}; setopt cbases; {line}; setopt octalzeroes; {line}; unsetopt cbases; {line}"
+        );
+        let (_, out, err) = eval_at(&source, dir.path());
+        assert_eq!(
+            out,
+            "16#FF FF 8#77 77 77\n0xFF FF 8#77 77 77\n0xFF FF 077 63 77\n16#FF FF 8#77 63 77\n",
+            "{err}"
+        );
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn numeric_float_precision_only_rounds_display() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "typeset -F 2 fixed=12.375; typeset -E 3 sci=0.012375; print $fixed $sci $((fixed*8)) $((sci*1000))",
+            dir.path(),
+        );
+        assert_eq!(out, "12.38 1.24e-02 99. 12.375\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn numeric_integer_operations_wrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "print $((9223372036854775807+1)) $((2**63-1)) $((2**62*4)) $((2**64))",
+            dir.path(),
+        );
+        assert_eq!(
+            out, "-9223372036854775808 9223372036854775807 0 0\n",
+            "{err}"
+        );
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn numeric_negative_exponents() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(
+            "print $((2**-3)) $(((-2)**(-3))) $((4.0**-0.5))",
+            dir.path(),
+        );
+        assert_eq!(out, "0.125 -0.125 0.5\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+
+    #[test]
     fn sh_arithmetic_reads_and_updates_special_float_names() {
         let dir = tempfile::tempdir().unwrap();
         for (name, value) in [("inf", 17), ("NaN", -6), ("iNF", 31), ("nan", 0)] {
