@@ -955,6 +955,29 @@ fn numeric_glob_sort_and_added_words_apply_after_match_selection() {
 }
 
 #[test]
+fn short_circuit_glob_qualifier_stops_after_n_matches() {
+    expect(
+        r#"mkdir g g/dir1 g/dir2 g/dir3 g/dir4 g/dir1/subdir g/dir2/subdir; : >g/a
+        (){ print $#@ } g/dir*(Y1)
+        (){ print $#@ } g/file*(NY1)
+        (){ [[ "$*" == */dir?\ */dir? ]] && print two } g/dir*(Y2)
+        (){ print ${(o)@:t} } g/dir*(Y5)
+        (){ print $@:t } g/dir*(Y1^Y)
+        (){ print $@:t } g/dir*(Y4On)
+        (){ print $# } g/dir?/subdir(NY1)
+        (){ print $1 } g/**/a(Y1)
+        (){ print $# } g/dir*(NY1.)
+        (){ print $# } g/dir*(Y0)
+        (print -- *(Y)) 2>/dev/null || print required"#,
+        0,
+        "1\n0\ntwo\ndir1 dir2 dir3 dir4\ndir1 dir2 dir3 dir4\ndir4 dir3 dir2 dir1\n1\ng/a\n0\n4\nrequired\n",
+    );
+    let (status, _, stderr) = eval("print *(Y)");
+    assert_eq!(status.last, 1);
+    assert!(stderr.contains("number expected"), "{stderr}");
+}
+
+#[test]
 fn numeric_order_flag_compares_embedded_digit_runs() {
     expect(
         "order=(12a 2b); print -l ${(On)order}; order=(10 2); print -l ${(on)order}",
