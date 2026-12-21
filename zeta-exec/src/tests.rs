@@ -3213,6 +3213,27 @@ fn tied_scalar_updates_the_array_hidden_by_a_local() {
 }
 
 #[test]
+fn listing_a_tie_shows_the_partner_visible_in_the_current_scope() {
+    // B02typeset "uniquifying a hidden tied array": the fork lists the partner
+    // by its name in the current scope, so a local hiding it shows its value.
+    expect(
+        "typeset -T VAR var=(a b c b a); () { typeset -i var=1; typeset -g -U VAR; typeset -p VAR var }; typeset -p VAR var",
+        0,
+        "typeset -g -UT VAR var=1\ntypeset -i var=1\ntypeset -UT VAR var=( a b c )\ntypeset -aT VAR var=( a b c )\n",
+    );
+    expect(
+        "typeset -T ZS zs=(x y); f() { local zs=7; typeset -p ZS }; f; typeset -p ZS",
+        0,
+        "typeset -g -T ZS zs=7\ntypeset -T ZS zs=( x y )\n",
+    );
+    expect(
+        "typeset -T L3=a,b it3 ','; h() { local -a it3=(q r); typeset -p L3; }; h",
+        0,
+        "typeset -g -T L3 it3=( q r ) ,\n",
+    );
+}
+
+#[test]
 fn repeat_keeps_exec_descriptors() {
     expect(
         r#"repeat 3 { exec {x}>/dev/null; print -n "$x " }; print"#,
@@ -9654,7 +9675,8 @@ fn typeset_attrs_tie_uses_its_own_scope() {
     expect(
         "typeset -T LIST=a,b items ','; f() { local items=other; typeset -p LIST; }; f; typeset -p items",
         0,
-        "typeset -g -T LIST items=( a b ) ,\ntypeset -aT LIST items=( a b ) ,\n",
+        // The zsh 5.9.999 fork lists the local partner's value here.
+        "typeset -g -T LIST items=other ,\ntypeset -aT LIST items=( a b ) ,\n",
     );
 }
 
