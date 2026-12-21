@@ -1084,3 +1084,56 @@ fn inherited_path_takes_its_canonical_name_whatever_the_spelling() {
     // Other names keep their spelling; only zsh's tied PATH is canonical.
     assert_eq!(values[OsStr::new("TEMP")].0, OsString::from("Temp"));
 }
+
+/// The directory the shell last entered, held open so it can be found again
+/// after it was renamed under the shell (zsh's chdir(dest) relative to the
+/// process's real working directory, then getcwd()).
+#[derive(Debug)]
+pub(crate) enum DirectoryAnchor {
+    Open(std::fs::File),
+    /// Unit tests stand in for a rename without touching the filesystem.
+    #[cfg(test)]
+    Moved(PathBuf),
+}
+
+impl DirectoryAnchor {
+    pub(crate) fn open(path: &Path) -> Option<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_DIRECTORY);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        options.open(path).ok().map(Self::Open)
+    }
+
+    /// Where the anchored directory is now.
+    pub(crate) fn locate(&self) -> io::Result<PathBuf> {
+        match self {
+            #[cfg(test)]
+            Self::Moved(path) => Ok(path.clone()),
+            Self::Open(file) => locate_open_directory(file),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn locate_open_directory(file: &std::fs::File) -> io::Result<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(windows)]
+use windows::locate_open_directory;
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn locate_open_directory(_file: &std::fs::File) -> io::Result<PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
