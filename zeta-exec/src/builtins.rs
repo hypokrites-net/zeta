@@ -992,7 +992,7 @@ impl Shell<'_> {
             if name == "OLDPWD" {
                 self.old_cwd = None;
             }
-            if name == "argv" {
+            if name == "argv" && !p.hide_special {
                 self.positional = Arc::default();
             }
             self.unset_tied_peer(name, &p);
@@ -1820,10 +1820,12 @@ impl Shell<'_> {
                         .map(str::to_owned),
                 );
             }
+            // A hidden local stands apart from the tied scalar, so -h takes path too.
+            let hide = flags.contains('h');
             keys = matched
                 .into_iter()
                 .filter(|n| {
-                    params::path_scalar(n)
+                    hide || params::path_scalar(n)
                         .is_none_or(|upper| !self.environment.names().any(|v| v == upper))
                 })
                 .map(|n| (n, None))
