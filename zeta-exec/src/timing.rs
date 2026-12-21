@@ -188,3 +188,56 @@ fn timefmt_units_share_one_measurement() {
         "job 0.50s 0.250 2000ms 2000000us 2000000000ns 37% % %m%mm"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literals_unknown_and_incomplete_directives_are_preserved() {
+        let counters = BTreeMap::new();
+        for (input, expected) in [
+            ("", ""),
+            ("plain", "plain"),
+            ("%", "%"),
+            ("%q %m %*", "%q %m %*"),
+            ("%%%J", "%task"),
+        ] {
+            assert_eq!(
+                format_time(input, "task", 1.0, 0.0, 0.0, &counters),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn formats_time_boundaries_and_cpu_percentage() {
+        let counters = BTreeMap::new();
+        assert_eq!(
+            format_time("%*E %P", "", 59.5, 1.0, 0.5, &counters),
+            "59.500 2%"
+        );
+        assert_eq!(
+            format_time("%*E %P", "", 60.25, 12.0, 3.0, &counters),
+            "1:00.250 24%"
+        );
+        assert_eq!(
+            format_time("%*E %P", "", 3661.5, 600.0, 300.0, &counters),
+            "1:01:01.500 24%"
+        );
+        assert_eq!(format_time("%P", "", 0.0, 2.0, 1.0, &counters), "0%");
+    }
+
+    #[test]
+    fn resource_rates_and_direct_counts_vary() {
+        let counters = BTreeMap::from([('X', 30), ('D', 15), ('K', 9), ('W', -3)]);
+        assert_eq!(
+            format_time("%X %D %K %W", "", 2.0, 2.0, 1.0, &counters),
+            "10 5 3 -3"
+        );
+        assert_eq!(
+            format_time("%X %D %K", "", 2.0, 0.0, 0.0, &counters),
+            "0 0 0"
+        );
+    }
+}
