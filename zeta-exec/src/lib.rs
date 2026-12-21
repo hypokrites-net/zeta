@@ -227,6 +227,8 @@ type SourceLocation = (Arc<str>, usize);
 #[derive(Clone)]
 struct CallFrame {
     name: Vec<u8>,
+    /// A function frame, not an `eval` or `source` one (zsh's FS_FUNC).
+    function: bool,
     source: SourceLocation,
     caller: SourceLocation,
     caller_function: SourceLocation,
@@ -1146,7 +1148,7 @@ impl<'a> Shell<'a> {
         if self.options.contains_id(opt!("functionargzero")) {
             self.argzero = argzero.into();
         }
-        self.push_frame(path.as_bytes(), (path.into(), 0));
+        self.push_frame(path.as_bytes(), (path.into(), 0), false);
         self.eval_context.push("file".into());
         let result = (|| {
             let file = self.compile_file(source, path, false)?;
@@ -2386,12 +2388,13 @@ impl<'a> Shell<'a> {
         }
         (self.name.into(), line)
     }
-    fn push_frame(&mut self, name: &[u8], source: SourceLocation) {
+    fn push_frame(&mut self, name: &[u8], source: SourceLocation, function: bool) {
         let caller = self.file_location(self.line);
         let caller_function = (self.name.into(), self.line);
         self.callstack.push(CallFrame {
             caller_function,
             name: name.into(),
+            function,
             source,
             caller,
         });
@@ -2473,7 +2476,7 @@ impl<'a> Shell<'a> {
             self.options.remove_id(opt!("xtrace"));
         }
         let emulation = self.emulation;
-        self.push_frame(name.unwrap_or(b"(anon)"), location);
+        self.push_frame(name.unwrap_or(b"(anon)"), location, true);
         let optind = (self.variables.contains_key("OPTIND")
             || self.environment.get("OPTIND").is_some())
         .then(|| self.snapshot("OPTIND"));
