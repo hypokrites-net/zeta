@@ -76,6 +76,8 @@ pub struct History {
     entries: std::sync::Arc<Vec<Entry>>,
     pub(crate) number: usize,
     pub(crate) substitution: Option<(Vec<u8>, Vec<u8>)>,
+    // Whether the last :s was :S, so :& repeats it as a pattern (zsh hsubpatopt).
+    pub(crate) substitution_pattern: bool,
     // The last observed tail identifies our position after a sibling rewrites a shared file.
     tails: HashMap<PathBuf, file::Cursor>,
 }

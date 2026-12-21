@@ -10437,3 +10437,38 @@ fn malformed_slice_length_reads_as_an_unknown_modifier() {
     assert!(err.contains("unrecognized modifier `$'"), "{err}");
     expect("foo=abcd; print ${foo:1:2}", 0, "bc\n");
 }
+
+#[test]
+fn capital_s_modifier_matches_patterns_and_ampersand_repeats_it() {
+    expect(
+        r#"s="string with spaces"
+        print ${s:gs/[[:space:]]/ /}; print ${s:g&}
+        print ${s:gS/[[:space:]]//}; print ${s:g&}
+        t=aXbXc; print ${t:S/X/-/}; print ${t:&}; print ${t:gs/X/+/}:${t:g&}"#,
+        0,
+        "string with spaces\nstring with spaces\nstringwithspaces\nstringwithspaces\na-bXc\na-bXc\na+b+c:a+b+c\n",
+    );
+}
+
+#[test]
+fn hash_flag_math_errors_report_only_with_x() {
+    let (status, out, err) = eval(": ${(#X):-@}");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (1, "", "zsh:1: bad math expression: invalid character: @\n")
+    );
+    expect(
+        "echo a${(#):-@}z; printf 'a%sz\\n' ${(#):-@}",
+        0,
+        "az\naz\n",
+    );
+    let (status, _, err) = eval("a=( '1 +' '@' ); : ${(#X)a}");
+    assert_eq!(
+        (status.last, err.as_str()),
+        (
+            1,
+            "zsh:1: bad math expression: operand expected at end of string\n"
+        )
+    );
+    expect("a=( '1 +' '@' ); printf 'a%sz\\n' ${(#)a}", 0, "az\n");
+}

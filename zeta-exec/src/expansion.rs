@@ -2898,9 +2898,10 @@ impl Shell<'_> {
                     .filter(|v| values.contains(v) == rest.starts_with(":*"))
                     .collect(),
             );
-        } else if rest.starts_with(":gs")
-            || rest.starts_with(":fs")
-            || rest.starts_with(":s") && rest.len() > 2
+        } else if [":gs", ":fs", ":gS", ":fS", ":&", ":g&", ":f&"]
+            .iter()
+            .any(|p| rest.starts_with(p))
+            || (rest.starts_with(":s") || rest.starts_with(":S")) && rest.len() > 2
         {
             let mut modifiers = rest;
             let array = matches!(data, Data::Array(_));
@@ -3803,7 +3804,11 @@ fn unbraced_modifiers(tail: &str) -> usize {
     let bytes = tail.as_bytes();
     while bytes.get(n) == Some(&b':') {
         let raw = &tail[n + 1..];
-        if raw.starts_with('s') || raw.starts_with("gs") || raw.starts_with("fs") {
+        if raw.starts_with(['s', 'S', '&'])
+            || ["gs", "fs", "gS", "fS", "g&", "f&"]
+                .iter()
+                .any(|p| raw.starts_with(p))
+        {
             if let Ok((_, rest)) = modifiers::Substitution::parse(raw) {
                 n = tail.len() - rest.len();
             }
