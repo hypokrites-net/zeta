@@ -306,7 +306,7 @@ fn cd_symlink_option_rejects_intermediate_links() {
     std::os::unix::fs::symlink("real", dir.path().join("link")).unwrap();
     let (status, _, err) = super::eval_at("cd -s link/sub", dir.path());
     assert_eq!(status.last, 1);
-    assert!(err.contains("not a directory: link/sub"), "{err}");
+    assert!(err.contains("Not a directory: link/sub"), "{err}");
 }
 
 #[test]

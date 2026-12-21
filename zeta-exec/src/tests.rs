@@ -2332,7 +2332,7 @@ fn launch_enoent_for_an_existing_executable_is_command_not_found() {
     let missing_cwd = dir.path().join("missing");
     assert!(std::path::Path::new("/bin/sh").is_file());
     for (source, message) in [
-        ("/bin/sh", "no such file or directory: /bin/sh"),
+        ("/bin/sh", "No such file or directory: /bin/sh"),
         ("PATH=/bin; sh", "command not found: sh"),
     ] {
         let (status, out, err) = eval_at(source, &missing_cwd);
@@ -2372,7 +2372,12 @@ fn missing_shebang_interpreter_reports_126_without_running_the_handler() {
             );
             assert_eq!(status.last, 126, "{invocation}: {out} {err}");
             assert!(out.is_empty(), "{out}");
-            assert!(err.contains(&format!("bad interpreter: {name}")), "{err}");
+            assert!(
+                err.contains(&format!(
+                    "bad interpreter: {name}: No such file or directory"
+                )),
+                "{err}"
+            );
         }
     }
 }
@@ -5040,7 +5045,7 @@ fn dot_searches_path_and_source_prefers_the_working_directory() {
     }
     for setup in ["path=(missing)", "unset PATH", "PATH=''", "path=()"] {
         let (_, out, err) = eval_at(&format!("{setup}; . marker; print x$project"), dir.path());
-        assert!(err.contains("no such file or directory"), "{setup}: {err}");
+        assert!(err.contains("No such file or directory"), "{setup}: {err}");
         assert_eq!(out, "x\n", "{setup}");
     }
     let (_, out, err) = eval_at("path=(.); . marker; print $project", dir.path());
@@ -5809,7 +5814,7 @@ fn match_lengths_and_clobber_overrides() {
     );
     assert_eq!(s.last, 0);
     assert_eq!(out, "one\ntwo\nthree\n");
-    assert!(err.contains("file exists: f"), "{err}");
+    assert!(err.contains("File exists: f"), "{err}");
 }
 
 #[test]
@@ -7495,7 +7500,7 @@ fn attr_rejects_bad_arguments_without_changing_the_file() {
         ("zdelattr", "usage: zdelattr"),
         ("zlistattr seed extra extra", "usage: zlistattr"),
         ("zsetattr -q seed zeta nope", "bad option"),
-        ("zgetattr missing-file zeta", "no such file"),
+        ("zgetattr missing-file zeta", "No such file"),
         ("zgetattr seed ''", "invalid attribute name"),
     ] {
         let (status, out, err) = eval_at(script, dir.path());
@@ -7531,7 +7536,7 @@ fn clone_reports_argument_errors_without_starting_a_process() {
     assert_ne!(status.last, 0, "{out} {err}");
     assert!(out.is_empty(), "{out}");
     if cfg!(target_os = "linux") {
-        assert!(err.contains("no such file"), "{err}");
+        assert!(err.contains("No such file"), "{err}");
     } else {
         assert!(err.contains("not supported"), "{err}");
     }
@@ -7989,6 +7994,10 @@ fn files_module_links_and_moves() {
     }
     assert!(!p.join("box/b").exists());
     assert!(!p.join("a").exists());
+    // zsh prints the system text unchanged since 55277.
+    let (s, _, err) = eval_at("zmodload zsh/files; ln box linked", p);
+    assert_eq!(s.last, 1, "{err}");
+    assert!(err.ends_with("box: Is a directory\n"), "{err}");
 }
 
 #[test]

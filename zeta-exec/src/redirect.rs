@@ -796,7 +796,7 @@ mod tests {
         let (status, out, err) =
             crate::tests::eval_at("fd=old; exec {fd}>bad/path; print $fd", dir.path());
         assert_eq!((status.last, out.as_str()), (0, "old\n"));
-        assert_eq!(err, "zsh:1: no such file or directory: bad/path\n");
+        assert_eq!(err, "zsh:1: No such file or directory: bad/path\n");
     }
 
     #[test]
@@ -853,7 +853,7 @@ mod tests {
             assert_eq!((result.last, stdout.as_str()), (status, out), "{source}");
             assert_eq!(
                 stderr,
-                "zsh:2: no such file or directory: ./nonexistent/nonexistent\n"
+                "zsh:2: No such file or directory: ./nonexistent/nonexistent\n"
             );
         }
         check_output(

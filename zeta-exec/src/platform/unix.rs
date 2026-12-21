@@ -430,7 +430,7 @@ impl ScriptCommand {
     fn launch_error(&self, error: io::Error) -> io::Error {
         if self.shebang && error.raw_os_error() == Some(libc::ENOENT) {
             io::Error::other(format!(
-                "bad interpreter: {}: no such file or directory",
+                "bad interpreter: {}: No such file or directory",
                 self.path.to_string_lossy()
             ))
         } else {
