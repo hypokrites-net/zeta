@@ -251,3 +251,78 @@ pub(crate) mod codec {
         assert_eq!(Caps::parse("all=p all-p").unwrap().text(), "=");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::codec::Caps;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn parse_operations_and_boundaries() {
+        assert_eq!(Caps::parse("").unwrap(), Caps([0, 0, 0]));
+        assert_eq!(Caps::parse("  =  ").unwrap().text(), "=");
+        assert_eq!(
+            Caps::parse("CAP_CHOWN,63=ep cap_chown+i 63-e").unwrap(),
+            Caps([1, 1, 1 | (1u64 << 63)])
+        );
+        assert_eq!(
+            Caps::parse("all=p cap_kill-p").unwrap().0[2],
+            ((1u64 << 41) - 1) & !(1 << 5)
+        );
+        for input in [
+            "cap_chown",
+            "cap_chown=q",
+            "64=p",
+            "-1=p",
+            "cap_chown,=p",
+            "cap_kill+p-",
+            "cap_kill==p",
+        ] {
+            assert!(Caps::parse(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn text_round_trips_distinct_sets() {
+        for caps in [
+            Caps([0, 0, 0]),
+            Caps([1, 2, 4]),
+            Caps([u64::MAX, 1 << 63, 1 << 40]),
+            Caps([3, 3, 3]),
+        ] {
+            assert_eq!(Caps::parse(&caps.text()).unwrap(), caps);
+        }
+    }
+
+    #[test]
+    fn xattr_versions_and_invalid_inputs() {
+        let v1 = [1, 0, 0, 1, 5, 0, 0, 0, 2, 0, 0, 0];
+        assert_eq!(Caps::decode(&v1).unwrap(), Caps([7, 2, 5]));
+        let caps = Caps([0, 1u64 << 63, 0x1234_5678_9abc_def0]);
+        let v2 = caps.encode().unwrap();
+        assert_eq!(Caps::decode(&v2).unwrap(), caps);
+        let mut v3 = v2.to_vec();
+        v3[3] = 3;
+        v3.extend_from_slice(&123u32.to_le_bytes());
+        assert_eq!(Caps::decode(&v3).unwrap(), caps);
+        for bytes in [
+            &[][..],
+            &v1[..11],
+            &v2[..19],
+            &[2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        ] {
+            assert_eq!(
+                Caps::decode(bytes).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        assert!(Caps([1, 2, 4]).encode().is_err());
+        assert_eq!(
+            Caps([6, 2, 4])
+                .encode()
+                .and_then(|b| Caps::decode(&b).map_err(Into::into))
+                .unwrap(),
+            Caps([6, 2, 4])
+        );
+    }
+}
