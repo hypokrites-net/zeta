@@ -10415,3 +10415,25 @@ print -r - ${(q):-a {b,c}} \"${(q):-=}\"
     assert!(lines[1].ends_with("a not found"), "{err}");
     assert!(lines[2].ends_with("no matches found: a=\\ b*"), "{err}");
 }
+
+#[test]
+fn eight_bit_ifs_bytes_split_separately_without_multibyte() {
+    expect(
+        "unsetopt multibyte; IFS=$'\\xc3\\xa9'; s=$'foo\\xc3bar\\xa9boo'; echo ${${=s}[2]}",
+        0,
+        "bar\n",
+    );
+    expect(
+        "IFS=$'\\xc3\\xa9'; s=$'foo\\xc3\\xa9bar'; echo ${${=s}[2]}",
+        0,
+        "bar\n",
+    );
+}
+
+#[test]
+fn malformed_slice_length_reads_as_an_unknown_modifier() {
+    let (status, out, err) = eval(": \"${foo:0:${\\\"}}\"");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert!(err.contains("unrecognized modifier `$'"), "{err}");
+    expect("foo=abcd; print ${foo:1:2}", 0, "bc\n");
+}
