@@ -199,3 +199,83 @@ impl Editor {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (History, Editor) {
+        let mut h = History::default();
+        h.record(b"alpha one", 0);
+        h.record(b"beta two", 0);
+        h.record(b"alpha three", 0);
+        (
+            h,
+            Editor::new("draft", "", 4, Memory::default(), false, false),
+        )
+    }
+
+    fn begin(e: &mut Editor, query: &str, forward: bool) {
+        e.search = Some(Search {
+            origin: e.line.clone(),
+            query: query.into(),
+            forward,
+            failed: false,
+            vi: false,
+            original_direction: forward,
+            pattern: false,
+            extended_glob: false,
+            matched: None,
+            sensitive: true,
+        });
+    }
+
+    #[test]
+    fn navigation_preserves_drafts_and_handles_missing_events() {
+        let (h, mut e) = setup();
+        assert!(e.visit(&h, 4));
+        assert!(!e.visit(&h, 99));
+        assert!(e.history(&h, false, Some("alpha")));
+        assert_eq!(e.text(), "alpha three");
+        e.line = Line::new("edited", 3);
+        assert!(e.history(&h, false, Some("alpha")));
+        assert_eq!(e.text(), "alpha one");
+        assert!(!e.history(&h, false, Some("alpha")));
+        assert!(e.history(&h, true, Some("alpha")));
+        assert_eq!(e.text(), "edited");
+        assert!(e.history(&h, true, Some("absent")));
+        assert_eq!(e.text(), "draft");
+        assert!(!e.history(&History::default(), false, None));
+    }
+
+    #[test]
+    fn incremental_search_handles_repeat_anchor_and_empty_query() {
+        let (h, mut e) = setup();
+        begin(&mut e, "alpha", false);
+        assert!(e.search(&h, false));
+        assert_eq!(e.text(), "alpha three");
+        assert!(e.search(&h, true));
+        assert_eq!(e.text(), "alpha one");
+        assert!(!e.search(&h, true));
+        assert!(e.search.as_ref().unwrap().failed);
+        begin(&mut e, "^two", false);
+        assert!(!e.search(&h, false));
+        begin(&mut e, "", false);
+        assert!(e.search(&h, false));
+        assert!(!e.search.as_ref().unwrap().failed);
+    }
+
+    #[test]
+    fn vi_search_remembers_query_and_respects_direction() {
+        let (h, mut e) = setup();
+        assert!(!e.vi_search(&h, false));
+        begin(&mut e, "^alpha", false);
+        assert!(e.finish_vi_search(&h));
+        assert_eq!(e.text(), "alpha three");
+        assert!(e.vi_search(&h, false));
+        assert_eq!(e.text(), "alpha one");
+        assert!(!e.vi_search(&h, false));
+        assert!(e.vi_search(&h, true));
+        assert_eq!(e.text(), "alpha three");
+    }
+}
