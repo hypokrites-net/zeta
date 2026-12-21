@@ -10134,14 +10134,12 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
         zmodload -af"#,
         0,
         concat!(
-            "after (zsh/complete)\n",
-            "between (zsh/complete)\n",
-            "len (zsh/example)\n",
-            "prefix (zsh/complete)\n",
-            "suffix (zsh/complete)\n",
+            "post after (zsh/complete)\n",
+            "post between (zsh/complete)\n",
+            "post prefix (zsh/complete)\n",
+            "post suffix (zsh/complete)\n",
             "zmodload -ac zsh/complete after\n",
             "zmodload -ac zsh/complete between\n",
-            "zmodload -ac zsh/example len\n",
             "zmodload -ac zsh/complete prefix\n",
             "zmodload -ac zsh/complete suffix\n",
             "sin (zsh/mathfunc)\n",
@@ -10150,7 +10148,8 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
         ),
     );
     expect(
-        r#"zmodload -F zsh/parameter -p:options
+        r#"zmodload -F zsh/parameter p:options
+        zmodload -F zsh/parameter -p:options
         print ${+options}
         zmodload -F zsh/parameter +p:options
         print ${+options}
@@ -10186,7 +10185,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
         ),
         ("enable bad", 1, "no such hash table element: bad"),
         (
-            "zmodload -ab custom/mod fake_cmd",
+            "zmodload -ab custom/mod fake_cmd; fake_cmd",
             1,
             "failed to load module: custom/mod",
         ),
@@ -10297,7 +10296,10 @@ fn condition_option_test_on_an_unknown_name_returns_three_and_warns() {
 #[test]
 fn unknown_prefix_and_infix_conditions_return_two() {
     // Expected from zsh 5.9 (C02cond "Error message for unknown ... condition").
-    let (_, out, err) = eval("[[ -fail badly ]]; echo $?\n[[ really -fail badly ]]; echo $?");
+    // The error ends the list, so each runs in an eval of its own.
+    let (_, out, err) = eval(
+        "eval '[[ -fail badly ]]; echo no'; echo $?\neval '[[ really -fail badly ]]; echo no'; echo $?",
+    );
     assert_eq!(out, "2\n2\n");
     assert_eq!(err.matches("unknown condition: -fail").count(), 2, "{err}");
 }

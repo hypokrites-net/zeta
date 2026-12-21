@@ -902,6 +902,13 @@ impl Shell<'_> {
         index: Option<&str>,
         fds: &Descriptors,
     ) -> Result<()> {
+        if index.is_none()
+            && !self.variables.contains_key(name)
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
+            && self.modules.unset_parameter(name)?
+        {
+            return Ok(());
+        }
         if name == "options"
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
@@ -2486,6 +2493,21 @@ impl Shell<'_> {
         Ok(0)
     }
 
+    /// The result of a builtin whose module could not be autoloaded or did
+    /// not define it. None when no autoload was tried.
+    fn builtin_autoload_failure(&mut self, fds: &Descriptors) -> Option<Result<i32>> {
+        self.autoload_notices(fds, self.line);
+        Some(match self.modules.take_failure()? {
+            modules::Failure::Status => Ok(1),
+            modules::Failure::Abort(message) => {
+                if self.jump.is_none() {
+                    self.abort_expansion();
+                }
+                Err(Fault::error(message))
+            }
+        })
+    }
+
     pub fn builtin(
         &mut self,
         name: &[u8],
@@ -2498,14 +2520,13 @@ impl Shell<'_> {
             if self.modules.has_extra_autoloads() && self.modules.resolve('b', name) {
                 return Some(Err(Fault::error(format!("{name}: unsupported operation"))));
             }
-            return None;
+            return self.builtin_autoload_failure(fds);
         };
         if let Some(feature) = id.module_feature() {
             if !self.modules.resolve_feature('b', name, Some(feature)) {
-                return None;
+                return self.builtin_autoload_failure(fds);
             }
-        } else if self.modules.has_extra_autoloads() {
-            self.modules.resolve('b', name);
+            self.autoload_notices(fds, self.line);
         }
         if matches!(
             id,
@@ -3725,7 +3746,7 @@ impl Shell<'_> {
                 arguments,
             } => {
                 if let Some(name) = operator.strip_prefix('-')
-                    && self.modules.resolve('c', name)
+                    && self.resolve_condition('c', name, arguments.first().copied(), fds)
                 {
                     if name == "len" {
                         if let Some(first) = arguments.first() {
@@ -3773,7 +3794,7 @@ impl Shell<'_> {
                     self.cond_note(&[&text]);
                 }
                 let result = self.test(&args, None, fds);
-                if matches!(&result, Err(f) if f.code == 3)
+                if matches!(&result, Err(f) if matches!(f.code, 2 | 3))
                     && let Some(line) = arguments.first().and_then(|w| self.source_line(w))
                 {
                     self.line = line;
@@ -3791,7 +3812,11 @@ impl Shell<'_> {
                     self.line = line;
                 }
                 let left = self.condition_operand(left, fds)?;
-                if *operator == "-ex" && self.modules.resolve('C', "ex") {
+                if let Some(name) = operator.strip_prefix('-')
+                    && (name == "ex" || self.modules.has_extra_autoloads())
+                    && self.resolve_condition('C', name, Some(right), fds)
+                    && name == "ex"
+                {
                     let value = self.scalar(right, fds)?;
                     self.cond_binary_note(&left, operator, &params::declaration_word(&value));
                     return Ok(b"example".strip_prefix(left.as_slice()) == Some(value.as_slice()));
@@ -3834,6 +3859,7 @@ impl Shell<'_> {
                         return Ok((left.as_slice() == source.as_ref()) != (*operator == "!="));
                     }
                     let pattern = self.compile_pattern(&source).map_err(|mut error| {
+                        self.line = self.source_line(right).unwrap_or(self.line);
                         self.abort_expansion();
                         error.code = 2;
                         error
@@ -3847,6 +3873,7 @@ impl Shell<'_> {
                             "-nt" | "-ot" | "-ef" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
                         )
                     {
+                        self.line = self.source_line(right).unwrap_or(self.line);
                         return Err(Fault {
                             code: 2,
                             ..Fault::error(format!("unknown condition: {operator}"))
@@ -3858,6 +3885,21 @@ impl Shell<'_> {
                 }
             }
         }
+    }
+    /// Whether a module defines this condition, loading it for an autoload.
+    fn resolve_condition(
+        &mut self,
+        kind: char,
+        name: &str,
+        operand: Option<&str>,
+        fds: &Descriptors,
+    ) -> bool {
+        let found = self.modules.resolve(kind, name);
+        if self.modules.is_pending() {
+            let line = operand.and_then(|w| self.source_line(w));
+            self.autoload_notices(fds, line.unwrap_or(self.line));
+        }
+        found
     }
     /// A traced condition reports the line of the part it evaluates.
     fn cond_line(&mut self, word: &str) {

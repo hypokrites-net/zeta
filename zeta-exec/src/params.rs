@@ -1546,6 +1546,10 @@ impl Shell<'_> {
         kind: Option<&str>,
     ) -> Result<()> {
         let base = target.split('[').next().unwrap();
+        if self.modules.has_extra_autoloads() && !self.variables.contains_key(base) {
+            self.modules.resolve('p', base);
+            self.autoload_result()?;
+        }
         if self
             .variables
             .get(base)

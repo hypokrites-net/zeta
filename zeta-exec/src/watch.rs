@@ -112,7 +112,14 @@ impl Shell<'_> {
 
     /// `watch` is the array and `WATCH` is the colon-separated scalar.
     pub(super) fn normalize_watch_assignment(&mut self, name: &str, param: &mut Parameter) {
-        if !self.modules.loaded.contains_key("zsh/watch") || !matches!(name, "watch" | "WATCH") {
+        if !matches!(name, "watch" | "WATCH") {
+            return;
+        }
+        // Assigning either one uses its autoload, so the pair is tied at once.
+        if !self.variables.contains_key(name) && self.modules.resolve('p', name) {
+            self.install_watch_defaults();
+        }
+        if !self.modules.loaded.contains_key("zsh/watch") {
             return;
         }
         match name {

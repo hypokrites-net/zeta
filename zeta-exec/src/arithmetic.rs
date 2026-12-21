@@ -346,6 +346,7 @@ impl<'a> Parser<'a, '_, '_> {
                     return Ok(n);
                 }
                 let parameter = self.shell.get(name);
+                self.shell.autoload_result()?;
                 if parameter.is_none() && self.shell.options.contains_id(opt!("nounset")) {
                     return Err(Fault::error(format!("{name}: parameter not set")));
                 }
@@ -547,11 +548,14 @@ impl<'a> Parser<'a, '_, '_> {
                 Operand::Number(Float(f64::NAN))
             } else if variable
                 && self.rest.starts_with('(')
-                && self
-                    .shell
-                    .math_functions
-                    .get(&text[..end])
-                    .map_or(&text[..end] == "rand48", |f| f.string)
+                && self.shell.math_functions.get(&text[..end]).map_or_else(
+                    || match &text[..end] {
+                        "rand48" => true,
+                        "length" => self.shell.modules.available('f', "length"),
+                        _ => false,
+                    },
+                    |f| f.string,
+                )
             {
                 let len = crate::expansion::balanced(self.rest, '(', ')')?;
                 let arg = crate::word::bytes(&self.rest[1..len - 1], self.shell.encoding);
@@ -561,6 +565,10 @@ impl<'a> Parser<'a, '_, '_> {
                 } else if self.shell.math_functions.contains_key(&text[..end]) {
                     self.shell
                         .call_math(&text[..end], &[arg], &text[..end + len])?
+                } else if &text[..end] == "length" {
+                    // zsh/example math_length: the bytes of the argument's text.
+                    self.shell.modules.resolve('f', "length");
+                    Int(arg.len() as i64)
                 } else {
                     self.shell.rand48(text[end + 1..end + len - 1].trim())?
                 })
