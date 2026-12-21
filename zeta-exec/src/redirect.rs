@@ -163,7 +163,8 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
         }
         "&>>" | ">>&" | ">>" => {
             opts.append = true;
-            opts.create = shell.options.contains_id(opt!("clobber"));
+            opts.create = shell.options.contains_id(opt!("clobber"))
+                || shell.options.contains_id(opt!("appendcreate"));
         }
         ">>|" | ">>!" | ">>&|" | ">>&!" | "&>>|" | "&>>!" => {
             opts.append = true;
@@ -589,6 +590,88 @@ pub(crate) fn write_fd(
 mod tests {
     use super::*;
     use std::io::Seek;
+
+    fn check_redirect(source: &str, expected: (i32, &str, &str), files: &[(&str, &str)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at(source, dir.path());
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            expected,
+            "{source}"
+        );
+        for (name, contents) in files {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                *contents,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_clobber_overrides() {
+        for option in ["clobber", "no_clobber"] {
+            for op in [">|", ">!"] {
+                check_redirect(
+                    &format!(
+                        "setopt {option}; print original >f; print x {op}f; print y >>|f; print z >>|g"
+                    ),
+                    (0, "", ""),
+                    &[("f", "x\ny\n"), ("g", "z\n")],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redirect_both_streams_and_clobber_errors() {
+        check_redirect(
+            "setopt clobber; print original >f; { print a; print -u2 b; } &>f; setopt noclobber; { print c; print -u2 d; } &>>f; print blocked &>f",
+            (1, "", "zsh:1: File exists: f\n"),
+            &[("f", "a\nb\nc\nd\n")],
+        );
+        check_redirect(
+            "setopt noclobber noappendcreate; print blocked &>>missing",
+            (1, "", "zsh:1: No such file or directory: missing\n"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn redirect_append_create_without_clobber() {
+        check_redirect(
+            "setopt noclobber appendcreate; print a >>f; print -u2 b &>>g",
+            (0, "", ""),
+            &[("f", "a\n"), ("g", "b\n")],
+        );
+    }
+
+    #[test]
+    fn redirect_read_write_creates_and_preserves_tail() {
+        check_redirect(
+            "setopt noclobber; print -u3 abcdef 3<>f; { read -k 1 -u3 ch; print -nu3 X; print $ch; } 3<>f",
+            (0, "a\n", ""),
+            &[("f", "aXcdef\n")],
+        );
+    }
+
+    #[test]
+    fn redirect_close_resets_multios() {
+        check_redirect(
+            "setopt multios; print ok >a >b >&- >c >d",
+            (0, "", ""),
+            &[("a", ""), ("b", ""), ("c", "ok\n"), ("d", "ok\n")],
+        );
+    }
+
+    #[test]
+    fn redirect_named_close_persists_and_keeps_parameter() {
+        check_redirect(
+            "exec {fd}>f; print ok >&$fd; : {fd}>&-; print $fd; print bad >&$fd",
+            (1, "10\n", "zsh:1: 10: bad file descriptor\n"),
+            &[("f", "ok\n")],
+        );
+    }
 
     #[test]
     fn here_inputs_are_bounded_and_drained_without_a_file() {
