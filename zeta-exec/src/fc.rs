@@ -420,3 +420,88 @@ impl Shell<'_> {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<Vec<u8>> {
+        values.iter().map(|s| s.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn parses_options_and_editor_arguments() {
+        let input = args(&["-ln", "-eedit", "--", "-3"]);
+        let flags = Flags::parse("fc", &input).unwrap();
+        assert!(flags.has(b'l') && flags.has(b'n'));
+        assert_eq!(flags.editor, Some(&b"edit"[..]));
+        assert_eq!(flags.args, args(&["-3"]));
+        let input = args(&["-e", "other", "7"]);
+        let flags = Flags::parse("r", &input).unwrap();
+        assert!(flags.has(b's'));
+        assert_eq!(flags.editor, Some(&b"other"[..]));
+        assert_eq!(flags.args, args(&["7"]));
+        assert!(Flags::parse("fc", &args(&["-e"])).is_err());
+        assert!(Flags::parse("fc", &args(&["-z"])).is_err());
+        let input = args(&["-", "-l"]);
+        assert_eq!(Flags::parse("fc", &input).unwrap().args, input);
+    }
+
+    #[test]
+    fn selects_ranges_relative_events_and_prefixes() {
+        let mut history = History::default();
+        for command in [b"alpha".as_slice(), b"beta", b"alpine", b"delta"] {
+            history.record(command, 1).unwrap();
+        }
+        let entries = history.entries();
+        let input = args(&[]);
+        let list = Flags::parse("history", &input).unwrap();
+        let numbers =
+            |selected: Vec<&history::Entry>| selected.iter().map(|e| e.number).collect::<Vec<_>>();
+        assert_eq!(
+            numbers(list.select(entries, Some(4), &[]).unwrap()),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            numbers(list.select(entries, Some(4), &args(&["-2", "-1"])).unwrap()),
+            vec![2, 3]
+        );
+        assert_eq!(
+            numbers(list.select(entries, None, &args(&["al", "2"])).unwrap()),
+            vec![3, 2]
+        );
+        assert!(list.select(entries, None, &args(&["missing"])).is_err());
+        assert!(list.select(entries, None, &args(&["-99"])).is_err());
+        assert!(list.select(&[], None, &[]).is_err());
+        let execute = Flags::parse("fc", &input).unwrap();
+        assert!(execute.select(entries, Some(4), &args(&["4"])).is_err());
+        assert!(execute.select(entries, None, &args(&["3", "1"])).is_err());
+        assert_eq!(
+            numbers(execute.select(entries, Some(4), &[]).unwrap()),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn shell_history_stack_and_invalid_fc_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let shell = &mut session.shell;
+        let fds = &session.fds;
+        assert!(shell.pop_history().is_err());
+        assert!(shell.fc("fc", &args(&["-p", "", "bad"]), fds).is_err());
+        assert!(shell.fc("fc", &args(&["-P", "extra"]), fds).is_err());
+        assert!(shell.fc("fc", &args(&["=value"]), fds).is_err());
+        assert!(shell.fc("fc", &args(&["1", "2", "3"]), fds).is_err());
+        assert_eq!(
+            shell.fc("fc", &args(&["-p", "", "7", "3"]), fds).unwrap(),
+            0
+        );
+        assert_eq!(shell.history.settings.size, 7);
+        assert_eq!(shell.history.settings.save, 3);
+        assert_eq!(shell.pop_history().unwrap(), 0);
+        shell.finish_history_event();
+        assert!(shell.fc("history", &[], fds).is_err());
+    }
+}
