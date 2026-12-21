@@ -967,16 +967,42 @@ impl Table {
     // Src/jobs.c setprevjob: the newest stopped job, else the newest job,
     // other than the current one and `this`.
     fn set_previous(&mut self, this: Option<usize>) {
+        self.previous = self.pick_previous(this, None);
+    }
+    // `running` is a job being continued: bin_fg's makerunning has already
+    // cleared its STAT_STOPPED when setprevjob runs.
+    fn pick_previous(&self, this: Option<usize>, running: Option<usize>) -> Option<usize> {
         let candidates = || {
             self.entries
                 .iter()
                 .rev()
                 .filter(|(id, _)| Some(**id) != self.current && Some(**id) != this)
         };
-        self.previous = candidates()
-            .find(|(_, j)| matches!(j.state(false), Ok(JobState::Stopped(_))))
+        candidates()
+            .find(|(id, j)| {
+                Some(**id) != running && matches!(j.state(false), Ok(JobState::Stopped(_)))
+            })
             .or_else(|| candidates().next())
-            .map(|(&id, _)| id);
+            .map(|(&id, _)| id)
+    }
+    // Src/jobs.c bin_fg (zsh 5.9.999) for fg, bg and wait on job `id`: fg and
+    // wait exclude the job itself from setprevjob while a current job is
+    // left, so `fg %-` moves the `-` mark to another job.
+    fn resumed(&mut self, id: usize, bg: bool) {
+        if !bg && self.current == Some(id) {
+            self.current = self.previous;
+            self.previous = Some(id);
+        }
+        if self.previous == Some(id) {
+            let exclude = (!bg && self.current.is_some()).then_some(id);
+            self.previous = self.pick_previous(exclude, Some(id));
+        } else if self.previous.is_none() {
+            self.previous = self.pick_previous(None, Some(id));
+        }
+        if self.current.is_none() {
+            self.current = self.previous;
+            self.previous = self.pick_previous(None, Some(id));
+        }
     }
     fn is_stopped(&self, id: Option<usize>) -> bool {
         id.and_then(|id| self.entries.get(&id))
@@ -2707,23 +2733,8 @@ impl Shell<'_> {
     // Src/jobs.c bin_fg for fg, bg and wait: reorder %+ and %-, then
     // show fg and bg's job (`continued` when it was stopped).
     fn resume_job(&mut self, id: usize, name: &str, fds: &Descriptors) -> Result<()> {
-        let table = &mut self.jobs;
-        let stopped = table.is_stopped(Some(id));
-        let bg = name == "bg";
-        if !bg && table.current == Some(id) {
-            table.current = table.previous;
-            table.previous = Some(id);
-        }
-        if table.previous == Some(id) {
-            let exclude = (!bg && table.current.is_some()).then_some(id);
-            table.set_previous(exclude);
-        } else if table.previous.is_none() {
-            table.set_previous(None);
-        }
-        if table.current.is_none() {
-            table.current = table.previous;
-            table.set_previous(None);
-        }
+        let stopped = self.jobs.is_stopped(Some(id));
+        self.jobs.resumed(id, name == "bg");
         if name != "wait" {
             let view = View {
                 long: self.options.contains_id(opt!("longlistjobs")),
@@ -3252,6 +3263,70 @@ mod tests {
             };
             Ok(())
         }
+    }
+    // `stop[n]` jobs are spawned and then stopped, as `kill -STOP` makes them.
+    fn marked_table(stop: &[bool]) -> Table {
+        let mut table = Table::default();
+        for n in 0..stop.len() {
+            let id = table.insert(
+                Path::new("."),
+                format!("job{n}"),
+                Box::new(Controlled {
+                    pid: 70 + n as u32,
+                    state: Mutex::new(JobState::Running),
+                    signals: Arc::default(),
+                }),
+                JobState::Running,
+            );
+            table.spawned(id);
+        }
+        for (n, &stopped) in stop.iter().enumerate() {
+            if stopped {
+                let id = n + 1;
+                table.entries[&id].signal(19).unwrap();
+                table.entries.get_mut(&id).unwrap().seen = JobState::Stopped(19);
+                table.stopped(id);
+            }
+        }
+        table
+    }
+    fn marks(table: &Table) -> String {
+        table.entries.keys().map(|&id| table.mark(id)).collect()
+    }
+    // zsh 5.9.999 (the fork's Src/jobs.c bin_fg, setprevjob, deletejob).
+    #[test]
+    fn fg_and_bg_reorder_current_and_previous_as_the_fork_does() {
+        // One stopped job: `fg %+` keeps it current.
+        let mut table = marked_table(&[true]);
+        table.resumed(1, false);
+        assert_eq!(marks(&table), "+");
+        // Two stopped: `fg %+` makes job 1 current, no previous is left.
+        let mut table = marked_table(&[true, true]);
+        assert_eq!(marks(&table), "-+");
+        table.resumed(2, false);
+        assert_eq!(marks(&table), "+ ");
+        // It ends in the foreground: job 1 stays current.
+        table.remove(2);
+        assert_eq!(marks(&table), "+");
+        // One running, two stopped: `fg %-` moves `-` to job 1 (W02).
+        let mut table = marked_table(&[false, true, true]);
+        assert_eq!(marks(&table), " -+");
+        table.resumed(2, false);
+        assert_eq!(marks(&table), "- +");
+        table.remove(2);
+        assert_eq!(marks(&table), "-+");
+        // `bg %-` with three stopped: the continued job no longer counts as
+        // stopped, so the other stopped job takes `-`.
+        let mut table = marked_table(&[true, true, true]);
+        assert_eq!(marks(&table), " -+");
+        table.resumed(2, true);
+        assert_eq!(marks(&table), "- +");
+        // `bg %+` keeps the marks.
+        table.resumed(3, true);
+        assert_eq!(marks(&table), "- +");
+        // Deleting %+ makes %- current and picks a new %-.
+        table.remove(3);
+        assert_eq!(marks(&table), "+-");
     }
     #[test]
     fn notified_jobs_release_text_and_keep_only_recent_wait_statuses() {
