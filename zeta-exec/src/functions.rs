@@ -351,38 +351,47 @@ impl Function {
         ascii: bool,
         out: &mut impl Write,
     ) -> Result<()> {
-        if let FunctionKind::Defined(def) = &self.kind {
-            let tree = def.tree()?;
-            let script = tree.borrow_dependent();
-            let command = &script.list[0].first.commands[0];
-            if let Form::Function { body, .. } = &command.form
-                && command.redirections.is_empty()
-            {
-                match nice_quote(name, ascii) {
-                    Some(nice) => out.write_all(&nice)?,
-                    None => out.write_all(&expansion::quote_bytes(name))?,
-                }
-                out.write_all(b" () {")?;
-                let mut text = String::new();
-                if self.trace.local || self.trace.nested {
-                    text.push('\n');
-                    text.push_str(indent);
-                    text.push_str("# traced");
-                }
-                let mut documents: Vec<_> = script.documents.iter().map(Some).collect();
-                list_text(body, indent, 1, &mut documents, &mut text);
-                out.write_all(&word::bytes(&text, tree.borrow_owner().encoding))?;
+        let (tree, function) = match &self.kind {
+            FunctionKind::Defined(def) => (def.tree()?, true),
+            // zsh prints a loaded file's body from its wordcode (getpermtext).
+            FunctionKind::Body { tree, .. } => (tree, false),
+            FunctionKind::Pending { .. } => {
+                out.write_all(&expansion::quote_bytes(name))?;
+                out.write_all(b" () {\n")?;
+                out.write_all(indent.as_bytes())?;
+                out.write_all(&self.listing())?;
                 out.write_all(b"\n}")?;
-            } else {
-                out.write_all(&def.definition)?;
+                return Ok(());
+            }
+        };
+        let script = tree.borrow_dependent();
+        let body = if function {
+            let command = &script.list[0].first.commands[0];
+            match &command.form {
+                Form::Function { body, .. } if command.redirections.is_empty() => body,
+                _ => {
+                    out.write_all(&self.listing())?;
+                    return Ok(());
+                }
             }
         } else {
-            out.write_all(&expansion::quote_bytes(name))?;
-            out.write_all(b" () {\n")?;
-            out.write_all(indent.as_bytes())?;
-            out.write_all(&self.listing())?;
-            out.write_all(b"\n}")?;
+            &script.list
+        };
+        match nice_quote(name, ascii) {
+            Some(nice) => out.write_all(&nice)?,
+            None => out.write_all(&expansion::quote_bytes(name))?,
         }
+        out.write_all(b" () {")?;
+        let mut text = String::new();
+        if self.trace.local || self.trace.nested {
+            text.push('\n');
+            text.push_str(indent);
+            text.push_str("# traced");
+        }
+        let mut documents: Vec<_> = script.documents.iter().map(Some).collect();
+        list_text(body, indent, 1, &mut documents, &mut text);
+        out.write_all(&word::bytes(&text, tree.borrow_owner().encoding))?;
+        out.write_all(b"\n}")?;
         Ok(())
     }
 
@@ -1444,7 +1453,9 @@ impl Shell<'_> {
         if flags.contains('X') && !plus {
             let name = self
                 .callstack
-                .last()
+                .iter()
+                .rev()
+                .find(|frame| frame.function)
                 .map(|frame| frame.name.clone())
                 .ok_or_else(|| Fault::error("autoload -X outside function"))?;
             let path = match args {
@@ -1833,6 +1844,37 @@ mod tests {
         assert_eq!(status.last, 0, "{err}");
         assert_eq!(out, "failed\nloaded\n");
         assert!(err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn autoload_x_inside_eval_loads_the_enclosing_function() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("oops"), "print oops loaded\n").unwrap();
+        let (status, out, err) = eval_at(
+            "fpath=(.); oops() { eval autoload -X }; oops; which -x2 oops",
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(
+            out, "oops loaded\noops () {\n  print oops loaded\n}\n",
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn loaded_file_body_prints_from_its_parse_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("f"),
+            "print   a  # c\nif true; then print b; fi\n",
+        )
+        .unwrap();
+        let (status, out, err) = eval_at("fpath=(.); autoload f; f; functions -x 3 f", dir.path());
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(
+            out, "a\nb\nf () {\n   print a\n   if true\n   then\n      print b\n   fi\n}\n",
+            "{err}"
+        );
     }
 
     #[test]

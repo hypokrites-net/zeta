@@ -2734,7 +2734,7 @@ impl Shell<'_> {
                 // funcstack names this frame `(eval)` even when evallineno
                 // keeps the outer script name for error lines.
                 let (file, line) = self.file_location(self.line);
-                self.push_frame(b"(eval)", (file, line.saturating_sub(1)));
+                self.push_frame(b"(eval)", (file, line.saturating_sub(1)), false);
                 let result = self.evaluate(&args.join(&b' '), name, fds);
                 self.callstack.pop();
                 self.eval_line = saved_line;
