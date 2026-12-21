@@ -261,6 +261,31 @@ impl Editor {
             }
             "exchange-point-and-mark" => std::mem::swap(&mut self.line.cursor, &mut self.line.mark),
             "overwrite-mode" => self.overwrite = !self.overwrite,
+            // undo N rolls back to change number N (zle_utils.c undo with
+            // an argument); reaching it, even with nothing left, succeeds.
+            "undo" if !args.is_empty() => {
+                let Some(target) = std::str::from_utf8(&args[0])
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                else {
+                    return false;
+                };
+                if let Some(base) = self.base.take() {
+                    self.remember(base);
+                    self.base = Some(self.line.clone());
+                }
+                while self.undo.len() > target {
+                    let change = self.undo.last().unwrap();
+                    if change.event != self.line.event || !change.apply(&mut self.line, false) {
+                        return false;
+                    }
+                    let change = self.undo.pop().unwrap();
+                    self.redo.push(change);
+                }
+                if let Some(base) = &mut self.base {
+                    *base = self.line.clone();
+                }
+            }
             "undo" | "redo" => {
                 for _ in 0..n {
                     let redo = w == "redo";

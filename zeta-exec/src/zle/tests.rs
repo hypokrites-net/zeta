@@ -1728,8 +1728,11 @@ fn upstream(suite: &str, titles: &[&str], vi: bool, setup: &str) {
             .map_or(0, |i| i + 1);
         let mut expected = Vec::new();
         for line in &lines[end + 1..] {
+            // `*>` lines are patterns; the fork's `[ ]` only quotes a space.
             if let Some(v) = line.strip_prefix('>') {
-                expected.push(v);
+                expected.push(v.to_owned());
+            } else if let Some(v) = line.strip_prefix("*>") {
+                expected.push(v.replace("[ ]", " "));
             } else if !line.starts_with('#') {
                 break;
             }
@@ -1798,7 +1801,17 @@ zletest() { actions+=(edit "$#" "$@"); }"#,
 fn upstream_x01_undo() {
     upstream(
         "X01zleemacs.ztst",
-        &["Undo history line changes"],
+        // Gaps: "undo a paste on an empty line" and "bracketed-paste-magic
+        // preserves the command line with ALLEXPORT" need `zle .bracketed-paste`
+        // to read the paste from inside a user widget (bracketed-paste-magic),
+        // which zeta's line editor does not do yet.
+        &[
+            "redo the first paste only once",
+            "undo a paste on an unedited history line",
+            "undo to a saved change number succeeds after undoing all edits",
+            "ordinary undo still fails when there is no previous edit",
+            "Undo history line changes",
+        ],
         false,
         "",
     );
