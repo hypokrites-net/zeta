@@ -255,6 +255,24 @@ impl<C: JobBackend> JobBackend for NativePipeline<C> {
         Ok(())
     }
 }
+impl<'a> Shell<'a> {
+    /// Runs the last stage as a subshell on this thread: its assignments,
+    /// `cd` and definitions stay in the child.
+    pub(crate) fn subshell_stage(
+        &self,
+        cmd: &'a Command<'a>,
+        fds: Descriptors,
+        connected: Connected,
+    ) -> io::Result<(i32, Option<Jump>)> {
+        let mut child = self.subshell(true);
+        let exit_fds = fds.clone();
+        let (code, _) = child.command(cmd, fds, connected, false);
+        child.last = code;
+        child.dispatch_trap("EXIT", &exit_fds);
+        child.close_redirections()?;
+        Ok((platform::process_status(code), child.jump))
+    }
+}
 impl Shell<'_> {
     pub(crate) fn foreground_relay_child(
         &mut self,
@@ -424,6 +442,13 @@ impl Shell<'_> {
             ":" | "true" | "false" | "echo" | "print" | "pwd" => Some(false),
             _ => None,
         }
+    }
+
+    /// zsh's execcmd_exec forks the last stage of a multi-stage pipeline
+    /// only under sh emulation (`last1 == 2 && input && EMULATION(EMULATE_SH)`);
+    /// other modes, ksh included, run it in the current shell.
+    pub(crate) fn last_stage_in_subshell(&self, p: &Pipeline<'_>) -> bool {
+        self.emulation == "sh" && p.commands.len() > 1
     }
 
     pub(crate) fn group_tail(&self, cmd: &Command<'_>) -> bool {
@@ -622,7 +647,8 @@ impl Shell<'_> {
         let capture = p
             .commands
             .last()
-            .is_some_and(|cmd| self.copy_back_tail(cmd, true) == Some(true));
+            .is_some_and(|cmd| self.copy_back_tail(cmd, true) == Some(true))
+            && !self.last_stage_in_subshell(p);
         let file = if capture {
             let mut file = tempfile::tempfile()?;
             file.write_all(&[1])?;

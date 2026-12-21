@@ -1643,6 +1643,12 @@ impl<'a> Shell<'a> {
                         child.close_redirections()?;
                         Ok::<_, io::Error>((platform::process_status(code), child.jump))
                     })?);
+                } else if self.last_stage_in_subshell(pipe) {
+                    let (code, jump) = self.subshell_stage(cmd, fds, connected)?;
+                    if jump == Some(Jump::Unsupported) {
+                        self.jump = jump;
+                    }
+                    last = code;
                 } else {
                     (last, _) = self.command(cmd, fds, connected, false);
                 }
