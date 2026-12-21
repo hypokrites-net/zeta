@@ -264,3 +264,52 @@ fn validation_does_not_execute_declarations_or_commands() {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameter_boundaries_and_unset_values() {
+        for (expr, missing, expected) in [
+            ("", true, None),
+            (".alpha.beta", true, None),
+            (".alpha.", true, Some("bad substitution")),
+            (".alpha.beta.gamma", true, Some("bad substitution")),
+            ("value:4:", true, Some("unrecognized modifier")),
+            ("value:4:-3", true, Some("substring expression: -3 < 4")),
+            ("value:4:-3", false, None),
+            ("value:-1:-3", true, None),
+            ("value:^^^other", true, Some("not an identifier: ^other")),
+            ("(e)$value", true, Some("bad substitution")),
+            (
+                "(X#):-@",
+                true,
+                Some("bad math expression: invalid character: @"),
+            ),
+        ] {
+            assert_eq!(
+                check_parameter(expr, &mut |_| missing).err().as_deref(),
+                expected,
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_points_handle_empty_and_simple_scripts() {
+        for code in ["", "echo hello", "x=42", "echo ${.valid}"] {
+            let script = zeta_parse::parse(code).unwrap();
+            assert_eq!(check_noexec(&script), Ok(()), "{code}");
+            for item in &script.list {
+                assert_eq!(check_item(item, |_| true), Ok(()), "{code}");
+            }
+        }
+        let script = zeta_parse::parse("echo ${.bad.}").unwrap();
+        assert_eq!(
+            check_item(&script.list[0], |_| true).unwrap_err(),
+            "bad substitution"
+        );
+        assert_eq!(check_noexec(&script).unwrap_err(), "bad substitution");
+    }
+}
