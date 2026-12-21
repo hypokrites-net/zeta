@@ -539,6 +539,7 @@ pub enum CliInput {
 pub struct StartupOptions {
     pub emulation: Option<&'static str>,
     pub xtrace: bool,
+    pub monitor: bool,
 }
 
 impl StartupOptions {
@@ -550,6 +551,9 @@ impl StartupOptions {
         }
         if self.xtrace {
             shell.options.insert_id(opt!("xtrace"));
+        }
+        if self.monitor {
+            shell.options.insert_id(opt!("monitor"));
         }
         Ok(())
     }
@@ -872,6 +876,10 @@ fn runtime_from_environment(
             ..Default::default()
         },
     );
+    let exe = env::current_exe().ok();
+    for (key, value) in params::startup_specials(&environment, exe.as_deref()) {
+        variables.insert(key.into(), value);
+    }
     let mut automatic_fpath = HashSet::new();
     if environment.get("FPATH").is_none() {
         let value = environment

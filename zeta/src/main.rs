@@ -175,9 +175,10 @@ fn run(
             Some(s)
                 if s.starts_with('-')
                     && s.len() > 1
-                    && s[1..].bytes().all(|b| b"cdfgilnsVx".contains(&b)) =>
+                    && s[1..].bytes().all(|b| b"cdfgilmnsVx".contains(&b)) =>
             {
                 startup.xtrace |= s.contains('x');
+                startup.monitor |= s.contains('m');
                 interactive |= s.contains('i');
                 if s.contains('i') {
                     script_input = false;
