@@ -359,3 +359,69 @@ impl Shell<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(user: &[u8], line: &[u8], host: &[u8], time: i64) -> LoginRecord {
+        LoginRecord {
+            user: user.to_vec(),
+            line: line.to_vec(),
+            host: host.to_vec(),
+            time,
+        }
+    }
+
+    #[test]
+    fn split_preserves_empty_fields_except_empty_input() {
+        assert!(split_watch(b"").is_empty());
+        assert_eq!(
+            split_watch(b":alice::bob:"),
+            vec![
+                b"".to_vec(),
+                b"alice".to_vec(),
+                b"".to_vec(),
+                b"bob".to_vec(),
+                b"".to_vec()
+            ]
+        );
+        assert_eq!(split_watch(b"one"), vec![b"one".to_vec()]);
+    }
+
+    #[test]
+    fn names_and_hosts_handle_boundaries() {
+        assert_eq!(line_name(b"tty42"), b"42");
+        assert_eq!(line_name(b"tty"), b"");
+        assert_eq!(line_name(b"pts/3"), b"pts/3");
+        for (host, expected) in [
+            (b"".as_slice(), b"".as_slice()),
+            (b"node.example", b"node"),
+            (b"192.0.2.7", b"192.0.2.7"),
+            (b"2001:db8::1", b"2001:db8::1"),
+            (b".example", b""),
+            (b"localhost", b"localhost"),
+        ] {
+            assert_eq!(short_host(host), expected);
+        }
+    }
+
+    #[test]
+    fn formatting_handles_codes_unknown_and_trailing_percent() {
+        let rec = record(b"ana", b"tty7", b"host.example", 19);
+        assert_eq!(
+            format_watch(b"%n %a %l %M %m %% %q %", &rec, true),
+            b"ana logged on 7 host.example host % %q %"
+        );
+        assert_eq!(format_watch(b"%a:%n", &rec, false), b"logged off:ana");
+        assert!(format_watch(b"", &rec, false).is_empty());
+    }
+
+    #[test]
+    fn session_identity_uses_user_and_line() {
+        let rec = record(b"ana", b"tty7", b"host", 1);
+        assert!(same_session(&rec, &record(b"ana", b"tty7", b"other", 99)));
+        assert!(!same_session(&rec, &record(b"bob", b"tty7", b"host", 1)));
+        assert!(!same_session(&rec, &record(b"ana", b"tty8", b"host", 1)));
+    }
+}
