@@ -343,6 +343,9 @@ pub(crate) struct Parameter {
     pub readonly: bool,
     // Keep the binding in scope while parameter expansion treats it as unset.
     pub unset: bool,
+    // Set when typeset made the binding unset (TYPESET_TO_UNSET): zsh's
+    // PM_DECLARED, which typeset +m still lists while the value is unset.
+    pub declared: bool,
     pub case: Option<bool>,
     // Justification applies during substitution. Keep the stored spelling
     // for typeset -p and subsequent substring assignments.
