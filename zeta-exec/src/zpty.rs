@@ -168,6 +168,39 @@ pub(super) struct Session {
 // The shell indexes sessions by name, but zpty lists the newest first.
 static NEXT_ORDER: AtomicUsize = AtomicUsize::new(0);
 
+pub(super) fn write_input(mut input: impl Write, data: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        // ConPTY holds an unfinished CSI in its input parser and can drop it
+        // when the next key arrives. Send its ESC as a Win32 key-down event
+        // so the child receives the prefix and can apply its own key timeout.
+        const ESC_KEY_DOWN: &[u8] = b"\x1b[0;0;27;1;0;1_";
+        let mut encoded = Vec::new();
+        let mut copied = 0;
+        for (index, _) in data
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| *pair == b"\x1b[")
+        {
+            let end = data[index + 2..]
+                .iter()
+                .copied()
+                .find(|byte| !(0x20..=0x3f).contains(byte));
+            if matches!(end, Some(0x40..=0x7e)) {
+                continue;
+            }
+            encoded.extend_from_slice(&data[copied..index]);
+            encoded.extend_from_slice(ESC_KEY_DOWN);
+            copied = index + 1;
+        }
+        if copied != 0 {
+            encoded.extend_from_slice(&data[copied..]);
+            return input.write_all(&encoded);
+        }
+    }
+    input.write_all(data)
+}
+
 impl Session {
     fn test(&self, interruptible: bool) -> io::Result<bool> {
         let Ok(mut reader) = self.reader.try_lock() else {
@@ -217,7 +250,7 @@ impl Session {
                 break;
             }
             // Do not keep the worker's input open while waiting on stdin.
-            self.input()?.as_ref().write_all(&buf[..n])?;
+            write_input(self.input()?.as_ref(), &buf[..n])?;
         }
         Ok(())
     }
@@ -740,10 +773,10 @@ impl Shell<'_> {
                             data.iter_mut()
                                 .filter(|b| **b == b'\n')
                                 .for_each(|b| *b = b'\r');
-                            input.write_all(&data)?;
+                            write_input(&mut input, &data)?;
                             continue;
                         }
-                        input.write_all(arg)?;
+                        write_input(&mut input, arg)?;
                     }
                     if !has('n') {
                         input.write_all(if cfg!(windows) { b"\r" } else { b"\n" })?;

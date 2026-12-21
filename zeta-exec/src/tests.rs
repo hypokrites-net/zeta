@@ -6259,6 +6259,24 @@ fn substituted_pattern_ending_in_backslash_keeps_the_following_alternative() {
         "2 2\nno\nliteral\n",
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn conpty_input_keeps_a_csi_prefix_across_writes() {
+    let mut wire = Vec::new();
+    zpty::write_input(&mut wire, b"a\x1b[23$").unwrap();
+    zpty::write_input(&mut wire, b"\x18q").unwrap();
+    assert_eq!(wire, b"a\x1b[0;0;27;1;0;1_[23$\x18q");
+}
+
+#[cfg(windows)]
+#[test]
+fn conpty_input_preserves_interrupted_and_complete_csi_in_one_write() {
+    let mut wire = Vec::new();
+    zpty::write_input(&mut wire, b"\x1b[5\x02\x1b[A\x1b[").unwrap();
+    assert_eq!(wire, b"\x1b[0;0;27;1;0;1_[5\x02\x1b[A\x1b[0;0;27;1;0;1_[");
+}
+
 #[test]
 fn filenames_expand_after_substitutions_and_before_redirects() {
     expect(
