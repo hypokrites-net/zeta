@@ -27,7 +27,10 @@ physical resolution for directory operands containing `..`.
 
 T1572 activated `printexitvalue` (builtin and function failures on
 standard input), `verbose` (input lines echoed as read), `sourcetrace`,
-`shnullcmd` and `warncreateglobal`.
+`shnullcmd` and `warncreateglobal`. T1587 extended `warncreateglobal`
+to parameters a function creates through arithmetic assignment (`(( x = 1 ))`,
+`let`), reported as numeric like zsh setnparam; `read` and `for` loop
+variables already warned through the ordinary assignment path.
 
 These 51 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.

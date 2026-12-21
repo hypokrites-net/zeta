@@ -1160,6 +1160,11 @@ impl<'a> Shell<'a> {
     }
     // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
     // reports a builtin's or function's failure on input read from stdin.
+    // Math functions run commands, and WARN_CREATE_GLOBAL reports
+    // arithmetic creations, on the command's own descriptors.
+    fn math_needs_fds(&self) -> bool {
+        !self.math_functions.is_empty() || self.options.contains_id(opt!("warncreateglobal"))
+    }
     fn print_exit_value(&self, code: i32, fds: &Descriptors) {
         if code != 0
             && self.subshell_level == 0
@@ -1821,7 +1826,7 @@ impl<'a> Shell<'a> {
         let mut external = false;
         let owner = self.owns_process;
         let math_fds = std::mem::take(&mut self.math_fds);
-        if !self.math_functions.is_empty() {
+        if self.math_needs_fds() {
             self.math_fds = io.fds.clone();
         }
         // Restore the caller's set after nested commands replace it.
@@ -1930,7 +1935,7 @@ impl<'a> Shell<'a> {
                 return Ok(Stage::Finished(0));
             }
             self.owns_process &= !io.has_relays();
-            if !self.math_functions.is_empty() {
+            if self.math_needs_fds() {
                 self.math_fds = io.fds.clone();
             }
             match words {
@@ -2445,7 +2450,7 @@ impl<'a> Shell<'a> {
         fds: &mut Descriptors,
         eval: impl FnOnce(&mut Self, &Descriptors) -> Result<T>,
     ) -> Result<T> {
-        if !self.math_functions.is_empty() {
+        if self.math_needs_fds() {
             self.math_fds.clone_from(fds);
         }
         let revision = self.fd_revision;
