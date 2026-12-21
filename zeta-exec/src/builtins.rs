@@ -1753,7 +1753,7 @@ impl Shell<'_> {
                             name,
                             precision == Some(1),
                             kind,
-                            self.tied_peer(name, p),
+                            self.listed_tied_peer(name, p),
                         ))?;
                         writeln!(out)?;
                         continue;
@@ -1943,7 +1943,7 @@ impl Shell<'_> {
                 } else {
                     "typeset"
                 };
-                let peer = self.tied_peer(name, &p);
+                let peer = self.listed_tied_peer(name, &p);
                 out.write_all(&p.declaration(name, precision == Some(1), command, peer))?;
                 writeln!(out)?;
                 continue;

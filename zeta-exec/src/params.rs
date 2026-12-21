@@ -1047,6 +1047,15 @@ impl Shell<'_> {
         self.binding_parameter(peer, self.tied_slot(name, peer))
     }
 
+    /// The partner a declaration listing shows: zsh looks the tied name up in
+    /// the current scope, so a local hiding the partner lists its own value
+    /// (B02typeset, an F:BUG the suite expects). Without a visible binding the
+    /// partner at the declaring scope is shown.
+    pub(super) fn listed_tied_peer(&self, name: &str, p: &Parameter) -> Option<&Parameter> {
+        let (peer, _) = p.tied_to.as_ref()?;
+        self.variables.get(peer).or_else(|| self.tied_peer(name, p))
+    }
+
     pub(super) fn unset_tied_peer(&mut self, name: &str, p: &Parameter) {
         let Some((peer, _)) = &p.tied_to else {
             return;
