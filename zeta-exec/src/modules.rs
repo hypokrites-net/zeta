@@ -172,6 +172,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     #[cfg(any(windows, target_os = "linux"))]
     ("zsh/rlimits", &["b:ulimit", "b:limit", "b:unlimit"], true),
     ("zsh/sched", &["b:sched"], true),
+    (sleep::NAME, sleep::FEATURES, true),
     (stat::NAME, stat::FEATURES, false),
     (
         "zsh/system",
@@ -731,6 +732,7 @@ mod files;
 mod ftp;
 mod net;
 mod services;
+mod sleep;
 mod stat;
 mod system;
 pub(super) use services::{fixed_zone, format_time};

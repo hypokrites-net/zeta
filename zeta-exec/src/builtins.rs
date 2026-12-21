@@ -234,6 +234,7 @@ builtin_ids! {
         Sched => "sched",
         #[cfg(any(windows, target_os = "linux"))]
         Setcap => "setcap",
+        Sleep => "sleep",
         Stat => "stat",
         Strftime => "strftime",
         Sync => "sync",
