@@ -25,21 +25,22 @@ Directory option tests at T1192 confirmed existing reads for `posixcd`,
 `autocd` now handles bare directory commands, and `chasedots` selects
 physical resolution for directory operands containing `..`.
 
-These 56 names remain state only. Scripts can inspect their values, but
+T1572 activated `printexitvalue` (builtin and function failures on
+standard input), `verbose` (input lines echoed as read), `sourcetrace`,
+`shnullcmd` and `warncreateglobal`.
+
+These 51 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
 alwaystoend appendcreate autonamedirs autoparamkeys autoparamslash
-autoremoveslash autoresume bgnice casepaths
-combiningchars completealiases completeinword continueonerror cshjunkiehistory
-dvorak emacs flowcontrol globcomplete
-histallowclobber histbeep histfcntllock histlexwords
-ignoreeof incappendhistorytime listambiguous listbeep
+autoremoveslash autoresume bgnice casepaths combiningchars
+completealiases completeinword continueonerror cshjunkiehistory dvorak
+emacs flowcontrol globcomplete histallowclobber histbeep histfcntllock
+histlexwords ignoreeof incappendhistorytime listambiguous listbeep
 listpacked listrowsfirst listtypes magicequalsubst mailwarning
-menucomplete pathdirs pathscript printeightbit
-printexitvalue privileged promptbang promptcr promptsp
-recexact rmstarsilent rmstarwait
-shfileexpansion shnullcmd shoptionletters singlecommand singlelinezle
-sourcetrace sunkeyboardhack transientrprompt trapsasync verbose vi
-warncreateglobal warnnestedvar
+menucomplete pathdirs pathscript printeightbit privileged promptbang
+promptcr promptsp recexact rmstarsilent rmstarwait shfileexpansion
+shoptionletters singlecommand singlelinezle sunkeyboardhack
+transientrprompt trapsasync vi warnnestedvar
 ```
