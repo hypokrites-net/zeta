@@ -170,6 +170,40 @@ impl Drop for Span {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_varied_values_and_counts_failed_writes() {
+        let mut recorder = Recorder::new(Vec::new());
+        recorder.record(Category::PatternCompile, 0);
+        recorder.record(Category::Spawn, u128::MAX);
+        recorder.flush();
+        let output = String::from_utf8(recorder.writer.take().unwrap()).unwrap();
+        assert_eq!(
+            output,
+            format!(
+                "{}\tPatternCompile\t0\t0\n{}\tSpawn\t{}\t0\n",
+                std::process::id(),
+                std::process::id(),
+                u128::MAX
+            )
+        );
+        recorder.record(Category::Read, 5);
+        assert_eq!(recorder.lost, 1);
+        recorder.writer = Some(Vec::new());
+        recorder.record(Category::Write, 17);
+        assert_eq!(
+            String::from_utf8(recorder.writer.unwrap()).unwrap(),
+            format!("{}\tWrite\t17\t1\n", std::process::id())
+        );
+    }
+
+    #[test]
+    fn open_rejects_directory_and_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(open(dir.path()).is_err());
+        assert!(open(&dir.path().join("missing").join("trace")).is_err());
+        assert!(open(Path::new("")).is_err());
+    }
     #[test]
     fn trace_records_only_categories_timings_and_counts() {
         let dir = tempfile::tempdir().unwrap();
