@@ -6,22 +6,35 @@ pub(super) struct Substitution {
     to: String,
     global: bool,
     repeat: bool,
+    // :S forces pattern matching; :& repeats the last substitution.
+    force_pattern: bool,
+    again: bool,
 }
 
 impl Substitution {
     pub fn parse(text: &str) -> Result<(Self, &str)> {
-        let (global, repeat, raw) = if let Some(s) = text.strip_prefix("gs") {
+        let (global, repeat, raw) = if let Some(s) = text.strip_prefix('g') {
             (true, false, s)
-        } else if let Some(s) = text.strip_prefix("fs") {
+        } else if let Some(s) = text.strip_prefix('f') {
             (false, true, s)
         } else {
-            (
-                false,
-                false,
-                text.strip_prefix('s')
-                    .ok_or_else(|| Fault::error("unrecognized modifier"))?,
-            )
+            (false, false, text)
         };
+        if let Some(rest) = raw.strip_prefix('&') {
+            let sub = Self {
+                from: String::new(),
+                to: String::new(),
+                global,
+                repeat,
+                force_pattern: false,
+                again: true,
+            };
+            return Ok((sub, rest));
+        }
+        let force_pattern = raw.starts_with('S');
+        let raw = raw
+            .strip_prefix(['s', 'S'])
+            .ok_or_else(|| Fault::error("unrecognized modifier"))?;
         let delim = raw
             .chars()
             .next()
@@ -46,6 +59,8 @@ impl Substitution {
                 to: to.into(),
                 global,
                 repeat,
+                force_pattern,
+                again: false,
             },
             rest,
         ))
@@ -59,6 +74,17 @@ impl Substitution {
         filename: bool,
     ) -> Result<()> {
         let reuse = self.from.is_empty();
+        let (to, force_pattern) = if self.again {
+            let (_, rhs) = shell
+                .history
+                .substitution
+                .as_ref()
+                .ok_or_else(|| Fault::error("no previous substitution"))?;
+            let rhs = String::from_utf8_lossy(rhs).into_owned();
+            (rhs, shell.history.substitution_pattern)
+        } else {
+            (self.to.clone(), self.force_pattern)
+        };
         let source = if reuse {
             shell
                 .history
@@ -69,7 +95,7 @@ impl Substitution {
         } else {
             self.from.as_bytes()
         };
-        let pattern = shell.options.contains_id(opt!("histsubstpattern"));
+        let pattern = force_pattern || shell.options.contains_id(opt!("histsubstpattern"));
         let start = pattern && source.starts_with(b"#");
         let end = pattern && source[usize::from(start)..].starts_with(b"%");
         let prefix = usize::from(start) + usize::from(end);
@@ -82,7 +108,8 @@ impl Substitution {
             shell.scalar(&self.from[prefix..], fds)?
         };
         lhs.extend_from_slice(&literal);
-        shell.history.substitution = Some((lhs, word::bytes(&self.to, shell.encoding)));
+        shell.history.substitution = Some((lhs, word::bytes(&to, shell.encoding)));
+        shell.history.substitution_pattern = force_pattern;
         let pat = pattern
             .then(|| shell.compile_pattern(&literal))
             .transpose()?;
@@ -92,7 +119,7 @@ impl Substitution {
                 field,
                 fds,
                 filename,
-                &literal,
+                (&to, &literal),
                 pat.as_ref().map(|p| (p, start, end)),
             )?;
         }
@@ -105,7 +132,7 @@ impl Substitution {
         input: &mut Vec<u8>,
         fds: &Descriptors,
         filename: bool,
-        literal: &[u8],
+        (to, literal): (&str, &[u8]),
         pattern: Option<(&pattern::Pattern, bool, bool)>,
     ) -> Result<()> {
         let matched = if literal.is_empty() {
@@ -116,7 +143,7 @@ impl Substitution {
         let replacement = if pattern.is_some() {
             Vec::new()
         } else if filename {
-            let raw = word::bytes(&self.to, shell.encoding);
+            let raw = word::bytes(to, shell.encoding);
             let mut bytes = raw.into_iter();
             let mut out = Vec::new();
             while let Some(b) = bytes.next() {
@@ -128,7 +155,7 @@ impl Substitution {
             }
             out
         } else {
-            shell.scalar_in_mode(&self.to, fds, expansion::Mode::ModifierReplacement(matched))?
+            shell.scalar_in_mode(to, fds, expansion::Mode::ModifierReplacement(matched))?
         };
         loop {
             let mut out = Vec::new();
@@ -144,7 +171,7 @@ impl Substitution {
                     };
                     if let Some(stop) = shell.match_at(pat, &subject, i, how, fds)? {
                         out.extend(subject.slice(copied..i));
-                        out.extend(shell.scalar(&self.to, fds)?);
+                        out.extend(shell.scalar(to, fds)?);
                         copied = stop;
                         if !self.global || start || stop == subject.len() {
                             break;

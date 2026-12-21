@@ -96,6 +96,17 @@ fn character_tail(text: &str) -> Option<&str> {
 fn bad(detail: &str) -> Fault {
     Fault::error(format!("bad math expression: {detail}"))
 }
+// A character the zsh math lexer has no token for ends the expression
+// there; matheval reports the leftover as an invalid character.
+fn invalid_character(text: &str) -> Option<Fault> {
+    let mut chars = text.chars();
+    let c = chars.next()?;
+    let lexed = c.is_alphanumeric()
+        || c.is_whitespace()
+        || "_+-*/%<>=!&|^~?:,()[]#$'\"`".contains(c)
+        || c == '.' && chars.next().is_some_and(|d| d.is_ascii_digit());
+    (!lexed).then(|| bad(&format!("invalid character: {c}")))
+}
 fn constant(text: &str, rest: &str, octal: bool) -> Result<Number> {
     let text = text.replace('_', "");
     let mut negative = false;
@@ -751,6 +762,9 @@ impl Shell<'_> {
         self.math_depth += 1;
         let result = (|| {
             let c = self.options.contains_id(opt!("cprecedences"));
+            if let Some(e) = invalid_character(text.trim_start()) {
+                return Err(e);
+            }
             let mut p = Parser {
                 rest: text,
                 shell: self,
@@ -758,6 +772,9 @@ impl Shell<'_> {
                 format: OutputFormat::default(),
             };
             let v = p.expr(1, true, 0)?;
+            if let Some(e) = invalid_character(p.rest.trim_start()) {
+                return Err(e);
+            }
             if !p.rest.trim().is_empty() {
                 return Err(bad(if p.rest.starts_with(':') {
                     "':' without '?'"
