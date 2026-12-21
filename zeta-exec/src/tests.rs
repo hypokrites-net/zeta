@@ -7475,6 +7475,27 @@ fn typeset_plus_m_lists_declared_unset_but_not_unset_parameters() {
 }
 
 #[test]
+fn local_dash_p_declares_private_once_the_module_is_loaded() {
+    // V10private "nested scope with different type, correctly restored".
+    expect(
+        r#"zmodload zsh/param/private
+        typeset -a array_test=(top level)
+        () {
+            local -Pa array_test=(in function)
+            () {
+                private array_test
+                typeset +m array_test
+            }
+            print $array_test
+        }
+        print $array_test"#,
+        0,
+        "local hide array_test\nin function\ntop level\n",
+    );
+    expect("f() { local -P x=1; }; f 2>/dev/null; print $?", 0, "1\n");
+}
+
+#[test]
 fn private_hides_function_local_parameters_from_called_functions() {
     expect(
         r#"zmodload -e zsh/param/private || print absent

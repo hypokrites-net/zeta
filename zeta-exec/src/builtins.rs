@@ -1580,7 +1580,32 @@ impl Shell<'_> {
         }
         result
     }
-    fn declarations(&mut self, kind: &str, args: Vec<Operand>, fds: &Descriptors) -> Result<i32> {
+    fn declarations(
+        &mut self,
+        mut kind: &str,
+        mut args: Vec<Operand>,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        // zsh/param/private swaps local's handler for private's: once it is
+        // loaded, `local -P` declares private parameters (param_private.c).
+        if kind == "local" && self.modules.loaded.contains_key("zsh/param/private") {
+            let mut private = false;
+            for arg in &mut args {
+                match arg {
+                    Operand::Word(v) if v.first() == Some(&b'-') && v.len() > 1 => {
+                        if v[1..].contains(&b'P') {
+                            private = true;
+                            v.retain(|&c| c != b'P');
+                        }
+                    }
+                    Operand::Word(v) if v.first() == Some(&b'+') => {}
+                    _ => break,
+                }
+            }
+            if private {
+                kind = "private";
+            }
+        }
         let mut flags = String::new();
         let mut remove = String::new();
         let mut precision = None;
