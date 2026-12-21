@@ -8,7 +8,7 @@ use std::{
 };
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) enum Binding {
+pub(crate) enum Binding {
     Widget(String),
     String(Vec<u8>),
 }
@@ -258,6 +258,9 @@ impl Keymaps {
     pub fn vi(&mut self) {
         let viins = self.names["viins"];
         self.names.insert("main".into(), viins);
+    }
+    pub(super) fn shared(&self, name: &str) -> Option<Arc<Map>> {
+        self.maps.get(self.names.get(name)?).cloned()
     }
     pub(super) fn get(&self, name: &str) -> Option<&Map> {
         self.maps.get(self.names.get(name)?).map(Arc::as_ref)

@@ -1228,7 +1228,11 @@ impl Shell<'_> {
             self.sticky = Some(sticky);
         }
         let started = self.profile_enter();
+        // zsh runs the body of a function file it has just loaded in the
+        // loadautofunc context (execautofn_basic); later calls are shfunc only.
+        let loading = matches!(entry.kind, FunctionKind::Pending { .. });
         let result = self.resolve_function(handler, entry).and_then(|loaded| {
+            let loading = loading && matches!(loaded.kind, FunctionKind::Body { .. });
             let (no_alias, location) = match &loaded.kind {
                 FunctionKind::Defined(d) => (d.no_alias, d.location.clone()),
                 FunctionKind::Body {
@@ -1239,7 +1243,13 @@ impl Shell<'_> {
             let previous = std::mem::replace(&mut self.no_alias, no_alias);
             let result = self.with_completion_parameters(|sh| {
                 sh.function_scope(Some(name), location, args, fds, loaded.trace, |sh| {
-                    sh.run_function(name, &loaded, fds)
+                    if !loading {
+                        return sh.run_function(name, &loaded, fds);
+                    }
+                    sh.eval_context.push("loadautofunc".into());
+                    let result = sh.run_function(name, &loaded, fds);
+                    sh.eval_context.pop();
+                    result
                 })
             });
             self.no_alias = previous;

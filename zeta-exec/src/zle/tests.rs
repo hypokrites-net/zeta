@@ -1738,6 +1738,16 @@ fn upstream(suite: &str, titles: &[&str], vi: bool, setup: &str) {
             }
         }
         let mut s = session();
+        // ztst.zsh puts every Functions directory of the source tree on fpath.
+        let functions = xtask::test_dir().join("..").join("Functions");
+        let mut fpath: Vec<_> = fs::read_dir(functions)
+            .unwrap()
+            .filter_map(|d| d.ok().map(|d| d.path()))
+            .filter(|d| d.is_dir())
+            .map(|d| format!("'{}'", d.to_string_lossy().replace('\\', "/")))
+            .collect();
+        fpath.sort();
+        eval(&mut s, &format!("fpath=( {} )", fpath.join(" ")));
         eval(&mut s, if vi { "bindkey -v" } else { "bindkey -e" });
         if !setup.is_empty() {
             eval(&mut s, setup);
@@ -1801,16 +1811,14 @@ zletest() { actions+=(edit "$#" "$@"); }"#,
 fn upstream_x01_undo() {
     upstream(
         "X01zleemacs.ztst",
-        // Gaps: "undo a paste on an empty line" and "bracketed-paste-magic
-        // preserves the command line with ALLEXPORT" need `zle .bracketed-paste`
-        // to read the paste from inside a user widget (bracketed-paste-magic),
-        // which zeta's line editor does not do yet.
         &[
+            "undo a paste on an empty line",
             "redo the first paste only once",
             "undo a paste on an unedited history line",
             "undo to a saved change number succeeds after undoing all edits",
             "ordinary undo still fails when there is no previous edit",
             "Undo history line changes",
+            "bracketed-paste-magic preserves the command line with ALLEXPORT",
         ],
         false,
         "",
@@ -1923,7 +1931,7 @@ fn transferable_widget_writer_evaluates_on_the_editor_thread() {
         .shell
         .with_refresh(
             |shell| {
-                assert!(matches!(shell.widget_refresh, Some(Refresh::Direct(_))));
+                assert!(matches!(shell.widget_refresh, Some(Refresh::Direct(..))));
                 assert_eq!(std::thread::current().id(), owner);
                 Ok(0)
             },

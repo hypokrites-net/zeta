@@ -1041,7 +1041,7 @@ fn needs_backslash(b: u8, initial: bool, extended: bool) -> bool {
         || initial && b"~=#".contains(&b)
 }
 
-fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
+pub(crate) fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
     if word.is_empty() {
         return b"''".to_vec();
     }

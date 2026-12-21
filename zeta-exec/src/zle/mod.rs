@@ -56,10 +56,63 @@ fn prompt_abbreviates_a_non_utf8_directory_on_byte_boundaries() {
 }
 
 type Paint<'a> = dyn Fn(&Redisplay) -> io::Result<()> + Sync + 'a;
+/// The editor's input lent to a widget: `zle .read-command` and
+/// `zle .bracketed-paste` read the terminal as the editor loop would, after
+/// the keys `zle -U` pushed.
+type Reader<'a> = dyn Fn(WidgetRead, Vec<u8>) -> io::Result<WidgetGot> + Sync + 'a;
 #[derive(Clone)]
 pub(super) enum Refresh<'a> {
-    Direct(&'a Paint<'a>),
-    Relay(std::sync::mpsc::Sender<WidgetRefresh>),
+    Direct(&'a Paint<'a>, Option<&'a Reader<'a>>),
+    /// The relay, and whether the editor lent its input.
+    Relay(std::sync::mpsc::Sender<WidgetRequest>, bool),
+}
+pub(super) enum WidgetRead {
+    Key(std::sync::Arc<keymap::Map>),
+    Paste,
+}
+pub(super) enum WidgetGot {
+    Key(input::Key),
+    Paste(String),
+}
+pub(super) enum WidgetRequest {
+    Paint(Box<WidgetRefresh>),
+    Read(
+        WidgetRead,
+        Vec<u8>,
+        std::sync::mpsc::SyncSender<io::Result<WidgetGot>>,
+    ),
+}
+fn serve_read(
+    decoder: &mut input::Decoder,
+    t: &mut impl Terminal,
+    wait: Option<Duration>,
+    read: WidgetRead,
+    pushed: &[u8],
+) -> io::Result<WidgetGot> {
+    decoder.push(pushed);
+    Ok(match read {
+        WidgetRead::Key(map) => WidgetGot::Key(decoder.key(t, &map, None, wait, None)?),
+        WidgetRead::Paste => WidgetGot::Paste(decoder.paste(t, b"")?),
+    })
+}
+/// A widget writer lent for reading on the widget's own thread.
+struct Lent<'a>(&'a mut (dyn Terminal + Send));
+impl Terminal for Lent<'_> {
+    fn enter(&mut self) -> io::Result<()> {
+        self.0.enter()
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        self.0.restore()
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        self.0.size()
+    }
+    fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
+        self.0.read(timeout)
+    }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.write(bytes)
+    }
 }
 
 /// Like zsh's zlecore, skip the refresh while more input is already waiting:
@@ -428,11 +481,14 @@ impl Shell<'_> {
 
     fn send_refresh(output: Refresh<'_>, frame: Redisplay) -> Result<()> {
         match output {
-            Refresh::Direct(draw) => draw(&frame)?,
-            Refresh::Relay(output) => {
+            Refresh::Direct(draw, _) => draw(&frame)?,
+            Refresh::Relay(output, _) => {
                 let (painted, reply) = std::sync::mpsc::sync_channel(0);
                 output
-                    .send(WidgetRefresh { frame, painted })
+                    .send(WidgetRequest::Paint(Box::new(WidgetRefresh {
+                        frame,
+                        painted,
+                    })))
                     .map_err(|_| Fault::error("editor display closed"))?;
                 reply
                     .recv()
@@ -688,7 +744,11 @@ impl Shell<'_> {
                 "widgets can only be called when ZLE is active",
             )),
             b"-U" => {
-                let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
+                // As zsh's option parser, a lone `-` also ends the options.
+                let args = match args {
+                    [first, rest @ ..] if first == b"--" || first == b"-" => rest,
+                    _ => args,
+                };
                 let [keys] = args else {
                     return Err(Fault::error("zle -U expects one string"));
                 };
@@ -848,11 +908,33 @@ impl Shell<'_> {
         &mut self,
         run: impl FnOnce(&mut Shell<'_>) -> Result<i32> + Send,
         term: &mut impl Terminal,
-        mut paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
+        paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
     ) -> Result<i32> {
+        self.with_refresh_input(run, term, paint, None)
+    }
+    /// with_refresh, lending the editor's decoder (and key timeout) so the
+    /// widget can read keys and pastes as zsh's widgets do.
+    fn with_refresh_input(
+        &mut self,
+        run: impl FnOnce(&mut Shell<'_>) -> Result<i32> + Send,
+        term: &mut impl Terminal,
+        mut paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
+        mut input: Option<(&mut input::Decoder, Option<Duration>)>,
+    ) -> Result<i32> {
+        let lends = input.is_some();
         if let Some(writer) = term.widget_writer() {
-            let draw = std::sync::Mutex::new(|frame: &Redisplay| paint(writer, frame));
-            let render = |frame: &Redisplay| draw.lock().unwrap()(frame);
+            let lent = std::sync::Mutex::new((writer, paint, input));
+            let render = |frame: &Redisplay| {
+                let mut lent = lent.lock().unwrap();
+                let (writer, paint, _) = &mut *lent;
+                paint(&mut **writer, frame)
+            };
+            let reader = |read: WidgetRead, pushed: Vec<u8>| {
+                let mut lent = lent.lock().unwrap();
+                let (writer, _, input) = &mut *lent;
+                let (decoder, wait) = input.as_mut().expect("lent input");
+                serve_read(decoder, &mut Lent(&mut **writer), *wait, read, &pushed)
+            };
             let mut widget = Shell {
                 script: self.script,
                 source: self.source,
@@ -863,11 +945,14 @@ impl Shell<'_> {
                 encoding: self.encoding,
                 name: self.name,
                 state: crate::ShellState::Borrowed(&mut self.state),
-                widget_refresh: Some(Refresh::Direct(&render)),
+                widget_refresh: Some(Refresh::Direct(
+                    &render,
+                    lends.then_some(&reader as &Reader<'_>),
+                )),
             };
             return run(&mut widget);
         }
-        let (tx, requests) = std::sync::mpsc::channel::<WidgetRefresh>();
+        let (tx, requests) = std::sync::mpsc::channel::<WidgetRequest>();
         let mut widget = Shell {
             script: self.script,
             source: self.source,
@@ -878,15 +963,52 @@ impl Shell<'_> {
             encoding: self.encoding,
             name: self.name,
             state: crate::ShellState::Borrowed(&mut self.state),
-            widget_refresh: Some(Refresh::Relay(tx)),
+            widget_refresh: Some(Refresh::Relay(tx, lends)),
         };
         std::thread::scope(|scope| {
             let task = std::thread::Builder::new().spawn_scoped(scope, move || run(&mut widget))?;
             for request in requests {
-                let _ = request.painted.send(paint(term, &request.frame));
+                match request {
+                    WidgetRequest::Paint(request) => {
+                        let _ = request.painted.send(paint(term, &request.frame));
+                    }
+                    WidgetRequest::Read(read, pushed, reply) => {
+                        let (decoder, wait) = input.as_mut().expect("lent input");
+                        let _ = reply.send(serve_read(decoder, term, *wait, read, &pushed));
+                    }
+                }
             }
             task.join().expect("shell widget panicked")
         })
+    }
+    /// Read for a widget: the keys `zle -U` pushed first (the latest push
+    /// first, as in perform), then the terminal when the editor lent it.
+    fn widget_read(&mut self, read: WidgetRead) -> Result<WidgetGot> {
+        let mut decoder = input::Decoder::default();
+        for keys in self.editor.as_mut().unwrap().pushed_keys.drain(..) {
+            decoder.push(&keys);
+        }
+        let pushed = decoder.take_queue();
+        match self.widget_refresh.clone() {
+            Some(Refresh::Direct(_, Some(reader))) => Ok(reader(read, pushed)?),
+            Some(Refresh::Relay(output, true)) => {
+                let (tx, reply) = std::sync::mpsc::sync_channel(0);
+                output
+                    .send(WidgetRequest::Read(read, pushed, tx))
+                    .map_err(|_| Fault::error("editor input closed"))?;
+                Ok(reply
+                    .recv()
+                    .map_err(|_| Fault::error("editor input closed"))??)
+            }
+            _ => {
+                let got = serve_read(&mut decoder, &mut input::Exhausted, None, read, &pushed)?;
+                let rest = decoder.take_queue();
+                if !rest.is_empty() {
+                    self.editor.as_mut().unwrap().pushed_keys.push(rest);
+                }
+                Ok(got)
+            }
+        }
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         key_span!(Widget);
@@ -897,6 +1019,47 @@ impl Shell<'_> {
             self.complete(&base, Some(&func), fds)
         } else if completion::widget(w.trim_start_matches('.')) {
             self.complete(w.trim_start_matches('.'), None, fds)
+        } else if w.trim_start_matches('.') == "read-command" {
+            // zsh's read-command: read one key sequence, put its widget in
+            // REPLY and the keys in KEYS.
+            let map = self
+                .keymaps
+                .shared(&self.editor.as_ref().unwrap().map)
+                .or_else(|| self.keymaps.shared(".safe"))
+                .unwrap();
+            match self.widget_read(WidgetRead::Key(map))? {
+                WidgetGot::Key(input::Key::Bound(keys, binding)) => {
+                    let name = match binding {
+                        keymap::Binding::Widget(name) => name,
+                        keymap::Binding::String(_) => String::new(),
+                    };
+                    self.editor.as_mut().unwrap().keys = keys;
+                    self.assign("REPLY", crate::Data::Scalar(name.into_bytes()), false, fds)?;
+                    Ok(0)
+                }
+                _ => Ok(1),
+            }
+        } else if w.trim_start_matches('.') == "bracketed-paste" {
+            // zsh's bracketed-paste: read the paste, then assign it to a
+            // named parameter or insert it, quoted as ${(q-)} under a numeric
+            // argument other than 1 (zle_misc.c bracketedpaste).
+            let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
+            let WidgetGot::Paste(text) = self.widget_read(WidgetRead::Paste)? else {
+                return Ok(1);
+            };
+            if let Some(name) = args.first() {
+                let name = String::from_utf8_lossy(name).into_owned();
+                self.assign(&name, crate::Data::Scalar(text.into_bytes()), false, fds)?;
+            } else {
+                let editor = self.editor.as_mut().unwrap();
+                if editor.numeric.is_some_and(|n| n != 1) {
+                    let quoted = expansion::minimal_quotes(text.as_bytes(), false);
+                    editor.insert(&String::from_utf8_lossy(&quoted));
+                } else {
+                    editor.insert(&text);
+                }
+            }
+            Ok(0)
         } else if matches!(w.trim_start_matches('.'), "magic-space" | "expand-history") {
             let magic = w.ends_with("magic-space");
             let comments = self.options.contains("interactivecomments");
@@ -1350,7 +1513,7 @@ fn perform<T: Terminal>(
             || shell.completion_widgets.contains_key(&w)
             || completion::widget(w.trim_start_matches('.'))
         {
-            shell.with_refresh(
+            shell.with_refresh_input(
                 |sh| {
                     // A widget may print or block before requesting a redraw.
                     // Show the input batched during typeahead before its output.
@@ -1361,6 +1524,7 @@ fn perform<T: Terminal>(
                 },
                 t,
                 &mut paint,
+                Some((&mut *decoder, wait)),
             )
         } else {
             shell.invoke(&w, &[], fds)
