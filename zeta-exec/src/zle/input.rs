@@ -238,48 +238,130 @@ impl Decoder {
     }
 }
 
-#[test]
-fn oversized_paste_drains_through_the_delimiter_and_never_replays() {
-    struct Bytes(&'static [u8]);
-    impl Terminal for Bytes {
-        fn enter(&mut self) -> io::Result<()> {
-            unreachable!()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_order_and_macro_limit() {
+        let mut d = Decoder::default();
+        d.push(b"ab");
+        assert_eq!(d.queued(), 2);
+        assert!(d.expand(b"cd"));
+        for _ in 0..19 {
+            assert!(d.expand(b"x"));
         }
-        fn restore(&mut self) -> io::Result<()> {
-            unreachable!()
-        }
-        fn size(&self) -> io::Result<(usize, usize)> {
-            unreachable!()
-        }
-        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-            assert_eq!(bytes, b"\x07");
-            Ok(())
-        }
-        fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
-            let (&b, rest) = self.0.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
-            self.0 = rest;
-            Ok(Input::Byte(b))
-        }
+        assert!(!d.expand(b"y"));
+        assert_eq!(d.queued(), 0);
     }
-    let mut decoder = Decoder::default();
-    let mut t = Bytes(b"12345\r\x1b\x1b[201~Z");
-    assert!(
-        decoder
-            .paste_limited(&mut t, b"start", 4)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(t.0, b"Z");
-    assert_eq!(
-        decoder
-            .paste_limited(&mut Bytes(b"1234\x1b[201~"), b"start", 4)
-            .unwrap(),
-        "1234"
-    );
-    assert!(
-        decoder
-            .paste_limited(&mut Bytes(b"1234567"), b"start", 4)
-            .is_err()
-    );
-    assert_eq!(decoder.queued(), 0);
+
+    #[test]
+    fn character_preserves_non_continuation_and_builds_utf8() {
+        struct Bytes(&'static [u8]);
+        impl Terminal for Bytes {
+            fn enter(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn restore(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn size(&self) -> io::Result<(usize, usize)> {
+                unreachable!()
+            }
+            fn write(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
+                let (&b, r) = self.0.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+                self.0 = r;
+                Ok(Input::Byte(b))
+            }
+        }
+        let mut d = Decoder::default();
+        let mut t = Bytes(b"\xa9Z");
+        assert_eq!(d.character(&mut t, 0xc3, None).unwrap(), [0xc3, 0xa9]);
+        assert_eq!(d.character(&mut t, 0xe2, None).unwrap(), [0xe2]);
+        assert!(matches!(d.raw(&mut t, None).unwrap(), Input::Byte(b'Z')));
+    }
+
+    #[test]
+    fn paste_normalizes_lines_and_handles_empty_input() {
+        struct Bytes(&'static [u8]);
+        impl Terminal for Bytes {
+            fn enter(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn restore(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn size(&self) -> io::Result<(usize, usize)> {
+                unreachable!()
+            }
+            fn write(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
+                let (&b, r) = self.0.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+                self.0 = r;
+                Ok(Input::Byte(b))
+            }
+        }
+        let mut d = Decoder::default();
+        assert_eq!(
+            d.paste(&mut Bytes(b"a\r\nb\rc\x1b[201~"), b"paste")
+                .unwrap(),
+            "a\nb\nc"
+        );
+        assert!(
+            d.paste(&mut Bytes(b"\x1b[201~"), b"paste")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn oversized_paste_drains_through_the_delimiter_and_never_replays() {
+        struct Bytes(&'static [u8]);
+        impl Terminal for Bytes {
+            fn enter(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn restore(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+            fn size(&self) -> io::Result<(usize, usize)> {
+                unreachable!()
+            }
+            fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+                assert_eq!(bytes, b"\x07");
+                Ok(())
+            }
+            fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
+                let (&b, rest) = self.0.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
+                self.0 = rest;
+                Ok(Input::Byte(b))
+            }
+        }
+        let mut decoder = Decoder::default();
+        let mut t = Bytes(b"12345\r\x1b\x1b[201~Z");
+        assert!(
+            decoder
+                .paste_limited(&mut t, b"start", 4)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(t.0, b"Z");
+        assert_eq!(
+            decoder
+                .paste_limited(&mut Bytes(b"1234\x1b[201~"), b"start", 4)
+                .unwrap(),
+            "1234"
+        );
+        assert!(
+            decoder
+                .paste_limited(&mut Bytes(b"1234567"), b"start", 4)
+                .is_err()
+        );
+        assert_eq!(decoder.queued(), 0);
+    }
 }
