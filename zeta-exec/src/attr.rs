@@ -258,3 +258,78 @@ mod system_error {
         assert_eq!(missing.message, "link: No data available");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(values: &[&str]) -> Vec<Vec<u8>> {
+        values
+            .iter()
+            .map(|value| value.as_bytes().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn names_and_boundaries() {
+        assert_eq!(storage_name("color"), "user.color");
+        assert_eq!(storage_name("other.key"), "other.key");
+        assert_eq!(display_name("user.color"), "color");
+        assert_eq!(display_name("other.key"), "other.key");
+        assert_eq!(attribute_key("zsetattr", b"colour").unwrap(), "user.colour");
+        assert_eq!(attribute_key("zsetattr", "é".as_bytes()).unwrap(), "user.é");
+        assert_eq!(
+            attribute_key("zsetattr", "x".repeat(250).as_bytes())
+                .unwrap()
+                .len(),
+            NAME_MAX
+        );
+        for invalid in [Vec::new(), vec![0xff], b"a\0b".to_vec(), vec![b'x'; 251]] {
+            assert!(attribute_key("zsetattr", &invalid).is_err());
+        }
+        assert!(attribute_key("zgetattr", format!("a.{}", "x".repeat(253)).as_bytes()).is_ok());
+        assert!(attribute_key("zgetattr", format!("a.{}", "x".repeat(254)).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn option_parsing_stops_at_operands_and_double_dash() {
+        let args = words(&["-hh", "--", "-file", "key"]);
+        let (nofollow, rest) = options("zgetattr", &args).unwrap();
+        assert!(nofollow);
+        assert_eq!(rest, &args[2..]);
+        let args = words(&["-", "-h"]);
+        let (nofollow, rest) = options("zlistattr", &args).unwrap();
+        assert!(!nofollow);
+        assert_eq!(rest, args);
+        let args = words(&["-hx"]);
+        let error = options("zdelattr", &args).unwrap_err();
+        assert_eq!(error.builtin, Some("zdelattr"));
+        assert_eq!(error.message, "bad option: x");
+        assert!(options("zsetattr", &[]).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn builtin_rejects_bad_arguments_before_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell =
+            crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        for (cmd, args) in [
+            ("zgetattr", words(&["file"])),
+            ("zsetattr", words(&["file", "key"])),
+            ("zdelattr", words(&[])),
+            ("zlistattr", words(&["a", "b", "c"])),
+        ] {
+            let error = shell
+                .shell
+                .attr_builtin(cmd, &args, &shell.fds)
+                .unwrap_err();
+            assert_eq!(error.builtin, Some(cmd));
+            assert_eq!(error.message, usage(cmd));
+        }
+        for args in [words(&[]), words(&["a", "b"])] {
+            let error = shell.shell.clone_builtin(&args, &shell.fds).unwrap_err();
+            assert_eq!(error.builtin, Some("clone"));
+            assert_eq!(error.message, "usage: clone tty");
+        }
+    }
+}
