@@ -141,6 +141,8 @@ struct Qualifiers {
     subscript: Option<String>,
     modifiers: Vec<Modifier>,
     tests: Vec<(Vec<u8>, bool)>,
+    // `Y n`: stop scanning after n matches (zsh's short-circuit). 0 is no limit.
+    limit: usize,
 }
 
 enum SortKey {
@@ -334,6 +336,7 @@ impl Qualifiers {
         let mut negate = false;
         let mut alternatives = vec![];
         let mut order = Vec::new();
+        let mut limit = 0;
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
             match b {
@@ -345,6 +348,21 @@ impl Qualifiers {
                 b'-' => q.follow_links = !q.follow_links,
                 b'M' => mark_dirs = !negate,
                 b'N' => null = !negate,
+                b'Y' if negate => limit = 0,
+                b'Y' => {
+                    let len = s.iter().take_while(|c| c.is_ascii_digit()).count();
+                    if len == 0 {
+                        return Err(Fault::error("number expected"));
+                    }
+                    let digits = &s[..len];
+                    limit = std::str::from_utf8(digits)
+                        .ok()
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .ok_or_else(|| {
+                            Fault::error(format!("value too big: Y{}", String::from_utf8_lossy(s)))
+                        })? as usize;
+                    s = &s[len..];
+                }
                 b'e' | b'P' => {
                     let (&open, tail) = s
                         .split_first()
@@ -556,6 +574,7 @@ impl Qualifiers {
         q.null = null;
         q.mark_dirs = mark_dirs;
         q.order = order;
+        q.limit = limit;
         Ok(q)
     }
     fn accepts(
@@ -1266,6 +1285,9 @@ impl Shell<'_> {
                                 modified: if by_time { meta.modified().ok() } else { None },
                                 keys: Vec::new(),
                             });
+                            if q.limit != 0 && matches.len() >= q.limit {
+                                break 'scan;
+                            }
                         }
                         break;
                     }
