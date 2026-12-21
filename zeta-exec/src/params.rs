@@ -1116,6 +1116,10 @@ impl Shell<'_> {
             && param.unique
             && let Data::Scalar(value) = &mut param.data
         {
+            #[cfg(windows)]
+            if name == "PATH" && !param.hide_special {
+                commands::normalize_path_list(value);
+            }
             let paths = env::split_paths(word::native(value)?);
             let mut seen = HashSet::new();
             let unique = paths.filter(|p| seen.insert(p.as_os_str().to_owned()));
@@ -1213,6 +1217,10 @@ impl Shell<'_> {
             }
             if bytes.contains(&0) {
                 return Err(Fault::error("NUL in exported parameter"));
+            }
+            #[cfg(windows)]
+            if name == "PATH" && !param.hide_special {
+                commands::normalize_path_list(&mut bytes);
             }
             self.environment.set(name, word::native(&bytes)?);
         } else if !(cfg!(windows)
@@ -1393,6 +1401,14 @@ impl Shell<'_> {
         if let Some(storage) = path_scalar(name) {
             let mut p = self.current(storage);
             let value = p.data.scalar();
+            #[cfg(windows)]
+            let value = {
+                let mut value = value;
+                if storage == "PATH" && !p.hide_special {
+                    commands::normalize_path_list(&mut value);
+                }
+                value
+            };
             p.data = Data::Array(if storage == "MANPATH" && !value.is_empty() {
                 value.split(|b| *b == b':').map(Vec::from).collect()
             } else if value.is_empty() {
