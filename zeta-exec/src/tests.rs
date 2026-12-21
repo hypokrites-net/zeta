@@ -2818,6 +2818,96 @@ eval 'f() { x=$(print hi) a arg; x=`print hi` a arg; x=${zz:-hi} a arg; x=$((1+2
     );
 }
 
+// A worker inherits DEBUG traps. Changing the alias before the command runs
+// must leave the command text already read by the parent alone.
+fn run_read_alias_job(sh: &mut Prompt, source: &str, trap: &str) -> (i32, String, String) {
+    assert_eq!(sh.eval(trap), 0);
+    let script = zeta_parse::parse(source).unwrap();
+    let status = run_with(
+        &script,
+        source,
+        "zsh",
+        &mut sh.session.shell.state,
+        sh.fds.clone(),
+        false,
+    );
+    (status.last, sh.take_out(), sh.take_err())
+}
+
+#[test]
+fn self_referential_alias_direct_job_expands_once() {
+    let mut sh = prompt(None);
+    assert_eq!(sh.eval("alias print='print X'"), 0);
+    let source = sh.session.shell.alias_input(b"print a").unwrap();
+    let (status, out, err) = run_read_alias_job(
+        &mut sh,
+        str::from_utf8(&source).unwrap(),
+        r#"trap "alias print='print X '" DEBUG"#,
+    );
+    assert_eq!((status, out.as_str(), err.as_str()), (0, "X a\n", ""));
+}
+
+fn check_interactive_alias_job(lines: &[&str]) {
+    let mut sh = prompt(None);
+    for line in [
+        "alias print='print X'",
+        "trap 'if [[ $ZSH_DEBUG_CMD == print* ]]; then job_command=$ZSH_DEBUG_CMD; fi' DEBUG",
+    ]
+    .into_iter()
+    .chain(lines.iter().copied())
+    {
+        assert!(matches!(
+            sh.session.submit(line.as_bytes(), false).unwrap(),
+            session::InputResult::Complete
+        ));
+        assert_eq!(sh.session.shell.last, 0, "{line}");
+    }
+    assert_eq!(sh.take_out(), "X a\n");
+    assert_eq!(sh.take_err(), "");
+    let source = sh.session.shell.get("job_command").unwrap().scalar();
+    let (status, out, err) = run_read_alias_job(
+        &mut sh,
+        str::from_utf8(&source).unwrap(),
+        r#"trap "alias print='print X '" DEBUG"#,
+    );
+    assert_eq!((status, out.as_str(), err.as_str()), (0, "X a\n", ""));
+}
+
+#[test]
+fn self_referential_alias_interactive_job_expands_once() {
+    check_interactive_alias_job(&["print a"]);
+}
+
+#[test]
+fn self_referential_alias_function_job_expands_once() {
+    check_interactive_alias_job(&["f() { print a; }", "f"]);
+}
+
+#[test]
+fn self_referential_alias_job_preserves_redirection_order() {
+    let mut sh = prompt(None);
+    assert_eq!(
+        sh.eval("setopt noclobber nomultios; alias print='print X >alias.out'"),
+        0
+    );
+    let source = sh
+        .session
+        .shell
+        .alias_input(b"print a >caller.out")
+        .unwrap();
+    let (status, out, err) = run_read_alias_job(
+        &mut sh,
+        str::from_utf8(&source).unwrap(),
+        r#"trap "alias print='print X >alias.out '" DEBUG"#,
+    );
+    assert_eq!((status, out.as_str(), err.as_str()), (0, "", ""));
+    assert_eq!(fs::read(sh._dir.path().join("alias.out")).unwrap(), b"");
+    assert_eq!(
+        fs::read(sh._dir.path().join("caller.out")).unwrap(),
+        b"X a\n"
+    );
+}
+
 #[test]
 fn aliases_in_substitutions_use_execution_time_definitions() {
     for source in [
