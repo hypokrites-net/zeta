@@ -65,7 +65,6 @@ const STATE_ONLY: &[&str] = &[
     "transientrprompt",
     "trapsasync",
     "vi",
-    "warnnestedvar",
 ];
 
 /// Whether `zmodload` of `name` (e.g. `zsh/complist`) is in zeta's catalog.

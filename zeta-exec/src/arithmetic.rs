@@ -369,6 +369,13 @@ impl<'a> Parser<'a, '_, '_> {
             // zsh setnparam: an arithmetic assignment that creates the
             // parameter warns once it holds its value.
             let created = !name.contains('[') && self.shell.creates_global(name);
+            if !name.contains('[') && self.shell.sets_nested(name) {
+                let fds = self.shell.math_fds.clone();
+                self.shell.warn_function(
+                    &format!("numeric parameter {name} set in enclosing scope"),
+                    &fds,
+                );
+            }
             if !name.contains('[')
                 && match self.shell.get(name) {
                     None => !self.shell.options.contains_id(opt!("posixidentifiers")),
@@ -383,7 +390,7 @@ impl<'a> Parser<'a, '_, '_> {
                 p.data = Data::default();
                 p.number = match n {
                     Int(_) => params::Numeric::Integer(self.format.base.unwrap_or(10)),
-                    Float(_) => params::Numeric::Scientific(10),
+                    Float(_) => params::Numeric::Fixed(params::DEFAULT_FLOAT_PRECISION),
                 };
                 self.shell.store_param(name, p, &Descriptors::new())?;
             }
@@ -393,11 +400,12 @@ impl<'a> Parser<'a, '_, '_> {
                 }
                 _ => n.text(),
             };
-            self.shell.assign(
+            self.shell.assign_as(
                 name,
                 Data::Scalar(text.into_bytes()),
                 false,
                 &Descriptors::new(),
+                None,
             )?;
             if created && self.shell.get(name).is_some() {
                 let fds = self.shell.math_fds.clone();

@@ -10791,3 +10791,41 @@ fn warncreateglobal_warns_for_read_for_and_arithmetic_creations() {
         "f: scalar parameter r created globally in function f\nf: array parameter ra created globally in function f\nf: scalar parameter i created globally in function f\nf: scalar parameter k created globally in function f\nf: scalar parameter v created globally in function f\nf: numeric parameter n created globally in function f\nf: numeric parameter m created globally in function f\nf: numeric parameter q created globally in function f\n"
     );
 }
+
+#[test]
+fn warnnestedvar_warns_for_parameters_set_in_enclosing_scopes() {
+    let (status, _, err) = eval(
+        "setopt warnnestedvar; f() { PATH=$PATH; IFS=x; REPLY=1; (g=1); g=1; local -a L; g() { L[1]=2; L+=(3) }; g }; g=0; f; () { g=4 }",
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(
+        err,
+        "f: scalar parameter g set in enclosing scope in function f\nf: scalar parameter g set in enclosing scope in function f\ng: array parameter L set in enclosing scope in function g\n(anon): scalar parameter g set in enclosing scope in function (anon)\n"
+    );
+    let (status, _, err) = eval(
+        "setopt warnnestedvar; g=1; a=(1); f() { g=2; local x=1; h; a[2]=3 }; h() { x=2; unset x; y=1; local g; g=5 }; f; typeset -A B; i() { B[x]=1; B=(a b); g+=1; integer n=1 }; i; j() { local w; k }; k() { w=1; (( w = 3 )); w=(x); read w <<<z; for w in 1; do :; done; typeset w=4 }; j",
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(
+        err,
+        "f: scalar parameter g set in enclosing scope in function f\nh: scalar parameter x set in enclosing scope in function h\ni: array parameter B set in enclosing scope in function i\ni: scalar parameter g set in enclosing scope in function i\nk: scalar parameter w set in enclosing scope in function k\nk: numeric parameter w set in enclosing scope in function k\nk: array parameter w set in enclosing scope in function k\nk: scalar parameter w set in enclosing scope in function k\nk: scalar parameter w set in enclosing scope in function k\n"
+    );
+    let (status, out, err) = eval(
+        "setopt warnnestedvar; g=1; n=3; a=(1); f() { typeset -g g=2; typeset -gi n; typeset -ga a=(2); export g=5; readonly g=6 }; f; echo done",
+    );
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "done\n", ""));
+}
+
+#[test]
+fn arithmetic_creates_fixed_point_floats() {
+    let (status, out, _) = eval(
+        "f() { let q=3.5; (( r = 2.25 )); typeset -p q r }; f; let s=1.0/3; typeset -p s; print $s; (( t = 1e20 )); typeset -p t; print $t",
+    );
+    assert_eq!(
+        (status.last, out.as_str()),
+        (
+            0,
+            "typeset -g -F q=3.5000000000\ntypeset -g -F r=2.2500000000\ntypeset -F s=0.3333333333\n0.3333333333\ntypeset -F t=100000000000000000000.0000000000\n100000000000000000000.0000000000\n"
+        )
+    );
+}

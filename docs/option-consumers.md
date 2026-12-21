@@ -31,8 +31,11 @@ standard input), `verbose` (input lines echoed as read), `sourcetrace`,
 to parameters a function creates through arithmetic assignment (`(( x = 1 ))`,
 `let`), reported as numeric like zsh setnparam; `read` and `for` loop
 variables already warned through the ordinary assignment path.
+T1592 activated `warnnestedvar`: a function that sets a parameter from an
+enclosing scope warns as zsh check_warn_pm does (not for specials,
+subscripted elements or typeset).
 
-These 51 names remain state only. Scripts can inspect their values, but
+These 50 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
@@ -45,5 +48,5 @@ listpacked listrowsfirst listtypes magicequalsubst mailwarning
 menucomplete pathdirs pathscript printeightbit privileged promptbang
 promptcr promptsp recexact rmstarsilent rmstarwait shfileexpansion
 shoptionletters singlecommand singlelinezle sunkeyboardhack
-transientrprompt trapsasync vi warnnestedvar
+transientrprompt trapsasync vi
 ```

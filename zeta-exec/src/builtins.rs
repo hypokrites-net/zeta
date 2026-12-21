@@ -2212,11 +2212,16 @@ impl Shell<'_> {
                     .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()))
             });
             self.store_param(name, p, fds)?;
-            if let Some((v, append)) = value {
-                self.initialize(&target, v, append, fds)?;
+            let declaring = std::mem::replace(&mut self.declaring, true);
+            let set = if let Some((v, append)) = value {
+                self.initialize(&target, v, append, fds)
             } else if let Some(default) = default {
-                self.assign(name, default, false, fds)?;
-            }
+                self.assign(name, default, false, fds)
+            } else {
+                Ok(())
+            };
+            self.declaring = declaring;
+            set?;
             if readonly {
                 self.variables.get_mut(name).unwrap().readonly = true;
             }
