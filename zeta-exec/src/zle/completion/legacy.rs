@@ -444,3 +444,76 @@ fn condition(sh: &Shell<'_>, ctx: &Context, input: &str) -> Result<Option<usize>
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zle::editor::Line;
+
+    fn args(words: &[&str]) -> Vec<Vec<u8>> {
+        words.iter().map(|word| word.as_bytes().to_vec()).collect()
+    }
+
+    fn context(text: &str) -> Context {
+        Context::new(&Line {
+            text: text.chars().collect(),
+            cursor: text.chars().count(),
+            ..Line::default()
+        })
+    }
+
+    #[test]
+    fn conditions_parse_groups_and_reject_malformed_input() {
+        let groups = parse_condition("s[pre][alt] p[1,3], W[-1,a[b]]").unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0][0].kind, 's');
+        assert_eq!(groups[0][0].alternatives, ["pre", "alt"]);
+        assert_eq!(groups[1][0].alternatives, ["-1,a[b]"]);
+        for invalid in ["", ",", "s", "s[", "z[x]", "s[x],", "s[x],,p[1]"] {
+            assert!(parse_condition(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn control_operations_and_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds: Descriptors = (0..3)
+            .map(|i| (i, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .collect();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        assert!(sh.compcall(&[], &fds).is_err());
+        for bad in [
+            vec!["-"],
+            vec!["-k"],
+            vec!["-z"],
+            vec!["-x", "s["],
+            vec!["-C", "cmd"],
+        ] {
+            assert!(sh.compctl(&args(&bad), &fds).is_err(), "{bad:?}");
+        }
+        assert!(sh.compctl(&[vec![0xff]], &fds).is_err());
+        assert_eq!(
+            sh.compctl(&args(&["-k", "(alpha alpine beta)", "demo"]), &fds)
+                .unwrap(),
+            0
+        );
+        assert_eq!(sh.compctl(&args(&["-L", "demo"]), &fds).unwrap(), 0);
+        assert_eq!(sh.compctl(&args(&["-L", "missing"]), &fds).unwrap(), 1);
+        let ctx = context("demo al");
+        assert_eq!(
+            sh.legacy_matches(&ctx, false, false, &fds).unwrap(),
+            (true, Some(vec!["alpha".into(), "alpine".into()]))
+        );
+        assert_eq!(condition(sh, &ctx, "s[a]p[1]").unwrap(), Some(1));
+        assert_eq!(condition(sh, &ctx, "s[z],s[al]").unwrap(), Some(2));
+        assert_eq!(condition(sh, &ctx, "w[0,demo]m[1]").unwrap(), Some(0));
+        assert_eq!(condition(sh, &ctx, "p[2]").unwrap(), None);
+        assert!(condition(sh, &ctx, "p[invalid]").is_err());
+        assert_eq!(sh.compctl(&args(&["+", "demo"]), &fds).unwrap(), 0);
+        assert_eq!(
+            sh.legacy_matches(&ctx, false, false, &fds).unwrap(),
+            (false, Some(vec![]))
+        );
+    }
+}
