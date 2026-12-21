@@ -547,6 +547,46 @@ impl Shell<'_> {
                 );
                 Ok(0)
             }
+            // zle -A old new: new names the same widget as old (bin_zle_link).
+            b"-A" => {
+                let [old, new] = args else {
+                    return Err(Fault::error("zle -A requires two widget names"));
+                };
+                let old = String::from_utf8_lossy(old).into_owned();
+                let new = String::from_utf8_lossy(new).into_owned();
+                if new.starts_with('.') {
+                    return Err(Fault::error(format!("can't link to `{new}'")));
+                }
+                let user = if old.starts_with('.') {
+                    None
+                } else {
+                    self.widgets
+                        .get(&old)
+                        .cloned()
+                        .map(Ok)
+                        .or_else(|| self.completion_widgets.get(&old).cloned().map(Err))
+                };
+                let base = old.trim_start_matches('.');
+                match user {
+                    Some(Ok(func)) => {
+                        self.completion_widgets.remove(&new);
+                        self.widgets.insert(new, func);
+                    }
+                    Some(Err(completion)) => {
+                        self.widgets.remove(&new);
+                        self.completion_widgets.insert(new, completion);
+                    }
+                    // A builtin linked back under its own name restores it.
+                    None if base == new
+                        && (old.starts_with('.') || builtin_widgets().any(|w| w == base)) =>
+                    {
+                        self.widgets.remove(&new);
+                        self.completion_widgets.remove(&new);
+                    }
+                    None => return Err(Fault::error(format!("no such widget `{old}'"))),
+                }
+                Ok(0)
+            }
             b"-l" | b"-L" | b"-lL" | b"-Ll" => {
                 let mut definitions = name.contains(&b'L');
                 let mut args = args;
@@ -1256,6 +1296,7 @@ fn perform<T: Terminal>(
         return Ok(true);
     }
     let old = e.line.clone();
+    e.base = Some(old.clone());
     if let Some((at, suffix)) = e.auto_suffix.take()
         && at == e.line.cursor
         && at > 0
@@ -1339,6 +1380,8 @@ fn perform<T: Terminal>(
     for (reg, text) in e.copies.drain(..) {
         terminal::copy_clipboard(t, reg, text.as_bytes())?;
     }
+    // undo N or UNDO_CHANGE_NO may have recorded part of the edit already.
+    let old = e.base.take().unwrap_or(old);
     if !matches!(w.trim_start_matches('.'), "undo" | "redo" | "vi-cmd-mode") {
         e.remember(old);
     }

@@ -135,6 +135,9 @@ pub(crate) struct Editor {
     pub(super) computil: super::computil::State,
     undo: Vec<Change>,
     redo: Vec<Change>,
+    /// The line as the running widget found it: edits since then are not yet
+    /// on the undo list (UNDO_CHANGE_NO and undo N record them).
+    pub(super) base: Option<Line>,
     drafts: BTreeMap<usize, Line>,
     current: usize,
     pub(super) overwrite: bool,
@@ -238,6 +241,7 @@ impl Editor {
             listing: String::new(),
             computil: Default::default(),
             undo: Vec::new(),
+            base: None,
             vi_undo_start: 0,
             redo: vec![],
             drafts: BTreeMap::new(),
@@ -376,6 +380,9 @@ impl Editor {
             "MARK" => l.mark.to_string(),
             "HISTNO" => l.event.to_string(),
             "NUMERIC" => self.numeric?.to_string(),
+            "UNDO_CHANGE_NO" => (self.undo.len()
+                + usize::from(self.base.as_ref().is_some_and(|b| b.text != l.text)))
+            .to_string(),
             "PREBUFFER" => self.prebuffer.clone(),
             "WIDGET" => self.widget.clone(),
             "LASTWIDGET" => self.last.clone(),
@@ -389,7 +396,10 @@ impl Editor {
             }
             _ => return None,
         };
-        let num = matches!(name, "CURSOR" | "MARK" | "HISTNO" | "NUMERIC");
+        let num = matches!(
+            name,
+            "CURSOR" | "MARK" | "HISTNO" | "NUMERIC" | "UNDO_CHANGE_NO"
+        );
         Some(Parameter {
             numeric_value: if num {
                 s.parse().ok().map(crate::arithmetic::Number::Int)
@@ -397,7 +407,10 @@ impl Editor {
                 None
             },
             data: Data::Scalar(s.into_bytes()),
-            readonly: matches!(name, "WIDGET" | "LASTWIDGET" | "PREBUFFER" | "KEYMAP"),
+            readonly: matches!(
+                name,
+                "WIDGET" | "LASTWIDGET" | "PREBUFFER" | "KEYMAP" | "UNDO_CHANGE_NO"
+            ),
             number: if num {
                 Numeric::Integer(10)
             } else {
