@@ -337,6 +337,7 @@ fn apply_modifiers(bytes: &mut [u8], control: bool, meta: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SourceEncoding;
     #[test]
     fn quoted_and_tab_stripped() {
         let mut h = HereDoc::new("'E'OF", true, false);
@@ -344,5 +345,81 @@ mod tests {
         assert_eq!(&src[h.read(src, 0)..], "rest");
         assert_eq!(h.text, "$HOME\\\n");
         assert!(h.quoted);
+    }
+
+    #[test]
+    fn constructors_preserve_flags_and_source_ranges() {
+        let h = HereDoc::new("\\E'OF", true, false);
+        assert_eq!(h.delimiter, "EOF");
+        assert_eq!(h.raw_delimiter(), (b"EOF".as_slice(), SourceEncoding::Utf8));
+        assert!(h.quoted);
+        assert!(h.strip_tabs);
+        assert!(!h.terminated);
+        assert_eq!(h.text, "");
+
+        let source = "x 'END' y";
+        let h = HereDoc::from_source(source, 2..7, false, true, SourceEncoding::Utf8);
+        assert_eq!(h.delimiter, "END");
+        assert_eq!(
+            h.origin(),
+            Some(&HereDocSource {
+                delimiter: 2..7,
+                body: None,
+                rc_quotes: true
+            })
+        );
+    }
+
+    #[test]
+    fn read_handles_empty_body_eof_and_terminator() {
+        let mut h = HereDoc::new("END", false, false);
+        assert_eq!(h.read("END\ntrailing", 0), 4);
+        assert!(h.terminated);
+        assert_eq!(h.text, "");
+
+        let mut h = HereDoc::new("OTHER", false, false);
+        assert_eq!(h.read("one\ntwo", 0), 7);
+        assert!(!h.terminated);
+        assert_eq!(h.text, "one\ntwo");
+        assert_eq!(h.origin(), None);
+
+        let mut h = HereDoc::from_source("END\n", 0..3, false, false, SourceEncoding::Utf8);
+        assert_eq!(h.read("body\nEND\n", 0), 9);
+        assert_eq!(h.origin().unwrap().body, Some(0..9));
+    }
+
+    #[test]
+    fn compiled_single_byte_and_dollar_escapes() {
+        let h = HereDoc::from_compiled(&[0xe9], SourceEncoding::SingleByte, true, true, true, "ok");
+        assert_eq!(h.raw_delimiter(), (&[0xe9][..], SourceEncoding::SingleByte));
+        assert_eq!(h.delimiter, "é");
+        assert_eq!(h.text, "ok");
+
+        assert_eq!(
+            dollar_quoted_bytes("A\\n\\x41\\101", SourceEncoding::Utf8),
+            b"A\nAA"
+        );
+        assert_eq!(
+            dollar_quoted_in_locale("\\u00e9?", SourceEncoding::Utf8, true),
+            (b"??".to_vec(), true)
+        );
+        assert_eq!(
+            dollar_quoted_with_replacements("?", SourceEncoding::Utf8, true),
+            (b"?".to_vec(), 0)
+        );
+    }
+
+    #[test]
+    fn escaped_character_reports_value_and_consumption() {
+        assert_eq!(
+            escaped_character("nrest", SourceEncoding::Utf8),
+            Some((10, 1))
+        );
+        assert_eq!(
+            escaped_character("x41z", SourceEncoding::Utf8),
+            Some((65, 3))
+        );
+        assert_eq!(escaped_character("", SourceEncoding::Utf8), None);
+        assert_eq!(escaped_character("u", SourceEncoding::Utf8), Some((0, 1)));
     }
 }
