@@ -1328,7 +1328,7 @@ fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if meta.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::IsADirectory,
-                "is a directory",
+                "Is a directory",
             ));
         }
     }

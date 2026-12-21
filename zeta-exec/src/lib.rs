@@ -153,10 +153,10 @@ impl Fault {
     }
     fn path(path: &str, e: io::Error) -> Self {
         let msg = match e.kind() {
-            io::ErrorKind::AlreadyExists => "file exists".into(),
-            io::ErrorKind::NotFound => "no such file or directory".into(),
-            io::ErrorKind::PermissionDenied => "permission denied".into(),
-            io::ErrorKind::NotADirectory => "not a directory".into(),
+            io::ErrorKind::AlreadyExists => "File exists".into(),
+            io::ErrorKind::NotFound => "No such file or directory".into(),
+            io::ErrorKind::PermissionDenied => "Permission denied".into(),
+            io::ErrorKind::NotADirectory => "Not a directory".into(),
             _ => e.to_string(),
         };
         Self::error(format!("{msg}: {path}"))

@@ -260,7 +260,7 @@ impl Command<'_> {
     fn transfer(&self, raw: &Path, src: &Path, to: &Path) -> io::Result<()> {
         let symbolic = self.has('s');
         if !symbolic && src.symlink_metadata()?.is_dir() && self.cmd == "ln" && !self.has('d') {
-            return Err(invalid("is a directory"));
+            return Err(invalid("Is a directory"));
         }
         if to.symlink_metadata().is_ok() {
             if !self.confirm(to, "replace")? {
