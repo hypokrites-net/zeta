@@ -344,6 +344,8 @@ struct Runtime {
     tty_frozen: bool,
     saved_tty: Option<platform::TerminalModes>,
     cwd: PathBuf,
+    // The directory cd last entered, found again if renamed under the shell.
+    cwd_anchor: Option<Arc<platform::DirectoryAnchor>>,
     old_cwd: Option<PathBuf>,
     disabled: builtins::Disabled,
     functions: functions::Functions,
@@ -969,6 +971,7 @@ fn runtime_from_environment(
         history_stack: vec![],
         active_event: None,
         cwd,
+        cwd_anchor: None,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
         disabled: Default::default(),
         functions: Default::default(),
@@ -2913,7 +2916,15 @@ impl<'a> Shell<'a> {
         };
         for dir in search {
             let candidate = self.cwd.join(&dir).join(&dest);
-            match resolve(&candidate) {
+            // zsh retries a relative operand from the real working
+            // directory, which follows the directory if it was renamed.
+            let moved = || {
+                let base = self.cwd_anchor.as_ref()?.locate().ok()?;
+                (dir.as_os_str().is_empty() && dest.is_relative())
+                    .then(|| platform::physical_directory(&base.join(&dest)).ok())
+                    .flatten()
+            };
+            match resolve(&candidate).or_else(|e| moved().ok_or(e)) {
                 Ok(path) => {
                     selected = Some((
                         path,

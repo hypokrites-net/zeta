@@ -2179,3 +2179,34 @@ pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
         .open(path)?;
     list_streams(&file)
 }
+
+pub(super) fn locate_open_directory(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        // SAFETY: the handle is open for the call; the buffer length is passed.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as _,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        if n == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n < buffer.len() {
+            buffer.truncate(n);
+            break;
+        }
+        buffer.resize(n + 1, 0);
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer));
+    Ok(match path.to_str() {
+        Some(s) if s.starts_with(r"\\?\UNC\") => PathBuf::from(format!(r"\\{}", &s[8..])),
+        Some(s) => PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s)),
+        None => path,
+    })
+}

@@ -2439,6 +2439,7 @@ impl Shell<'_> {
             self.assign("dirstack", Data::Array(stack), false, fds)?;
         }
         self.environment.set("PWD", path.as_os_str());
+        self.cwd_anchor = platform::DirectoryAnchor::open(&path).map(Arc::new);
         let old = std::mem::replace(&mut self.cwd, path);
         self.environment.set("OLDPWD", old.as_os_str());
 
@@ -5200,6 +5201,60 @@ mod tests {
             .unwrap();
         let opts = cmd.spawn_options(&session.shell.environment).unwrap();
         (cmd.words, opts)
+    }
+
+    #[test]
+    fn cd_dot_follows_a_directory_renamed_under_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("bar")).unwrap();
+        let bar = platform::physical_path(&dir.path().join("bar")).unwrap();
+        for (case, chase) in [None, Some(opt!("chaselinks")), Some(opt!("chasedots"))]
+            .into_iter()
+            .enumerate()
+        {
+            let mut session =
+                Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+            let shell = &mut session.shell;
+            if let Some(option) = chase {
+                shell.options.insert_id(option);
+            }
+            let fds = Descriptors::new();
+            // The logical PWD is gone; the real directory now lives at bar.
+            let gone = dir.path().join("foo");
+            shell.cwd = gone.clone();
+            shell.cwd_anchor = None;
+            let error = shell.change_directory("cd", &[b".".to_vec()], &fds);
+            assert!(error.is_err(), "{case}: nothing to follow");
+            shell.cwd_anchor = Some(Arc::new(platform::DirectoryAnchor::Moved(bar.clone())));
+            assert_eq!(
+                shell
+                    .change_directory("cd", &[b".".to_vec()], &fds)
+                    .unwrap(),
+                0
+            );
+            assert_eq!(shell.cwd, bar, "{case}");
+            assert_eq!(shell.old_cwd.as_deref(), Some(gone.as_path()), "{case}");
+            assert_eq!(shell.environment.get("PWD").unwrap(), bar.as_os_str());
+            // An operand that exists logically still wins over the anchor.
+            shell.cwd = gone.clone();
+            shell.cwd_anchor = Some(Arc::new(platform::DirectoryAnchor::Moved(bar.clone())));
+            shell
+                .change_directory("cd", &[b"..".to_vec()], &fds)
+                .unwrap();
+            assert_eq!(
+                platform::physical_path(&shell.cwd).unwrap(),
+                platform::physical_path(dir.path()).unwrap(),
+                "{case}"
+            );
+            // Absolute operands are never retried from the anchor.
+            shell.cwd = gone.clone();
+            shell.cwd_anchor = Some(Arc::new(platform::DirectoryAnchor::Moved(bar.clone())));
+            assert!(
+                shell
+                    .change_directory("cd", &[word::directory_bytes(&gone)], &fds)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
