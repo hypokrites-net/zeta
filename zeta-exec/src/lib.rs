@@ -390,6 +390,10 @@ struct Runtime {
     jump: Option<Jump>,
     depth: usize,
     calls: usize,
+    // Function depth when this subshell was made (zsh forklevel).
+    fork_calls: usize,
+    // SOURCE_TRACE: the next file's shell reports it before it runs.
+    source_trace_pending: bool,
     // A function entered since the last subshell boundary defers explicit exit.
     defer_exit: bool,
     // zsh exit_trap_posix: the EXIT trap was set under POSIX_TRAPS, so it
@@ -644,6 +648,9 @@ pub fn execute_cli_input(
     if interactive {
         shell.options.insert_id(opt!("interactive"));
         shell.options.insert_id(opt!("hashdirs"));
+    }
+    if input == CliInput::Stdin {
+        shell.options.insert_id(opt!("shinstdin"));
     }
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
@@ -1037,6 +1044,8 @@ fn runtime_from_environment(
         jump: None,
         depth: 0,
         calls: 0,
+        fork_calls: 0,
+        source_trace_pending: false,
         defer_exit: false,
         exit_trap_posix: false,
         explicit_exit_status: None,
@@ -1073,6 +1082,7 @@ impl<'a> Shell<'a> {
             child.standby_launches = Default::default();
         }
         child.subshell_level += 1;
+        child.fork_calls = child.calls;
         child.defer_exit = false;
         child.explicit_exit_status = None;
         // entersubsh resets exit_val to zero but inherits exit_pending.
@@ -1148,6 +1158,18 @@ impl<'a> Shell<'a> {
         }
         Ok(())
     }
+    // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
+    // reports a builtin's or function's failure on input read from stdin.
+    fn print_exit_value(&self, code: i32, fds: &Descriptors) {
+        if code != 0
+            && self.subshell_level == 0
+            && self.options.contains_id(opt!("printexitvalue"))
+            && self.options.contains_id(opt!("shinstdin"))
+            && let Ok(mut err) = platform::file(fds, 2)
+        {
+            let _ = writeln!(err, "zsh: exit {code}");
+        }
+    }
     fn evaluate_file(
         &mut self,
         source: Vec<u8>,
@@ -1162,6 +1184,10 @@ impl<'a> Shell<'a> {
         }
         self.push_frame(path.as_bytes(), (path.into(), 0), false);
         self.eval_context.push("file".into());
+        // zsh source(): the file is not standard input for its duration.
+        let stdin = self.options.remove_id(opt!("shinstdin"));
+        // The file's own shell reports it, so PS4's %N names the file.
+        self.source_trace_pending = self.options.contains_id(opt!("sourcetrace"));
         let result = (|| {
             let file = self.compile_file(source, path, false)?;
             match file.tree {
@@ -1172,6 +1198,10 @@ impl<'a> Shell<'a> {
                 }
             }
         })();
+        self.source_trace_pending = false;
+        if stdin {
+            self.options.insert_id(opt!("shinstdin"));
+        }
         self.eval_context.pop();
         self.callstack.pop();
         self.argzero = saved;
@@ -1252,6 +1282,11 @@ impl<'a> Shell<'a> {
             widget_refresh: self.widget_refresh.clone(),
         };
         let context = std::mem::take(&mut nested.prompt_context);
+        if std::mem::take(&mut nested.source_trace_pending) {
+            let line = std::mem::replace(&mut nested.line, 1);
+            let _ = nested.trace_line(b"<sourcetrace>", fds);
+            nested.line = line;
+        }
         let result = (|| {
             if start_line.is_none() {
                 let cmd = &script.list[0].first.commands[0];
@@ -1434,7 +1469,17 @@ impl<'a> Shell<'a> {
         // Keep the quoting mode fixed within each input event, including
         // multiline compound commands and commands separated by semicolons.
         let top_level = std::ptr::eq(list, &self.script.list);
+        // Lines of script, stdin and sourced-file input are read as the
+        // commands on them run; eval strings and -c strings are not.
+        let read_input = top_level
+            && self.script_aliases.is_some()
+            && match self.eval_context.last().map(AsRef::as_ref) {
+                Some("file") => true,
+                Some("toplevel") => self.subshell_level == 0,
+                _ => false,
+            };
         let mut previous_end = 0;
+        let mut read_end = 0;
         for item in list {
             if top_level
                 && let Some(start) =
@@ -1445,6 +1490,18 @@ impl<'a> Shell<'a> {
                     self.parse_options.rc_quotes = self.options.contains_id(opt!("rcquotes"));
                 }
                 previous_end = start + item.source.len();
+                if read_input && start >= read_end {
+                    let begin = self.source[..start].rfind('\n').map_or(0, |i| i + 1);
+                    read_end = self.source[previous_end..]
+                        .find('\n')
+                        .map_or(self.source.len(), |i| previous_end + i + 1);
+                    if self.options.contains_id(opt!("verbose"))
+                        && let Ok(mut err) = platform::file(effective, 2)
+                    {
+                        let _ = err
+                            .write_all(&word::bytes(&self.source[begin..read_end], self.encoding));
+                    }
+                }
             }
             if !self.options.contains_id(opt!("exec")) {
                 let checked = noexec::check_item(item, |name| self.get(name).is_none());
@@ -1819,7 +1876,12 @@ impl<'a> Shell<'a> {
                 } else {
                     None
                 };
-                if let Some(command) = readcmd.or(nullcmd) {
+                // SH_NULLCMD runs `:` in place of NULLCMD and READNULLCMD.
+                let shnull = self
+                    .options
+                    .contains_id(opt!("shnullcmd"))
+                    .then(|| b":".to_vec());
+                if let Some(command) = shnull.or(readcmd).or(nullcmd) {
                     prepared.words.push(command);
                 }
             }
@@ -1879,8 +1941,15 @@ impl<'a> Shell<'a> {
                         self.source_trace_fd = parent_trace;
                     }
                     let context = (!temporary.contains_key("SHLVL")).then_some(cmd);
+                    let named = !prepared.words.is_empty();
                     let result = self.execute_simple(prepared, &io.fds, &mut external, context);
                     self.source_trace_fd = previous;
+                    if named
+                        && !external
+                        && let Ok(Stage::Finished(code)) = result
+                    {
+                        self.print_exit_value(code, &io.fds);
+                    }
                     if replacing
                         && (result.is_ok() || !self.options.contains_id(opt!("interactive")))
                     {
@@ -1902,6 +1971,11 @@ impl<'a> Shell<'a> {
                     let result = self.form(cmd, &mut io.fds);
                     self.current_shell_depth -= 1;
                     self.loops -= is_loop;
+                    if matches!(&cmd.form, Form::Function { names, .. } if names.is_empty())
+                        && let Ok(code) = result
+                    {
+                        self.print_exit_value(code, &io.fds);
+                    }
                     result.map(Stage::Finished)
                 }
             }
@@ -2480,6 +2554,9 @@ impl<'a> Shell<'a> {
         self.scopes.push(empty_scope());
         let opts = self.options;
         let patterns = self.disabled.patterns;
+        // zsh doshfunc: PRINT_EXIT_VALUE is off inside the body; the call
+        // itself reports the function's status.
+        self.options.remove_id(opt!("printexitvalue"));
         let parent_trace = self.local_trace;
         self.local_trace = trace.local || (name.is_none() && parent_trace);
         if trace.nested || self.local_trace {
@@ -2624,10 +2701,14 @@ impl<'a> Shell<'a> {
         if self.options.contains_id(opt!("localoptions")) {
             self.options = opts;
             self.emulation = emulation;
-        } else if opts.contains_id(opt!("xtrace")) {
-            self.options.insert_id(opt!("xtrace"));
         } else {
-            self.options.remove_id(opt!("xtrace"));
+            for id in [opt!("xtrace"), opt!("printexitvalue")] {
+                if opts.contains_id(id) {
+                    self.options.insert_id(id);
+                } else {
+                    self.options.remove_id(id);
+                }
+            }
         }
         self.leave_parameter_scope();
         self.positional = argv;

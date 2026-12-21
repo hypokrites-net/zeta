@@ -1475,7 +1475,47 @@ impl Shell<'_> {
                 s.assign_direct(&format!("{n}{}", &target[base.len()..]), data, append, fds)
             });
         }
-        self.assign_direct(target, data, append, fds)
+        let created = self.options.contains_id(opt!("warncreateglobal"))
+            && self.calls > self.fork_calls
+            && self.get(base).is_none();
+        self.assign_direct(target, data, append, fds)?;
+        if created {
+            self.warn_create_global(base, fds);
+        }
+        Ok(())
+    }
+
+    // zsh check_warn_pm: a parameter a function body creates globally.
+    pub(super) fn warn_create_global(&mut self, name: &str, fds: &Descriptors) {
+        let Some(function) = self
+            .callstack
+            .iter()
+            .rev()
+            .find(|frame| frame.function)
+            .map(|frame| String::from_utf8_lossy(&frame.name).into_owned())
+        else {
+            return;
+        };
+        let Some(param) = self.variables.get(name) else {
+            return;
+        };
+        if param.reference_depth.is_some() {
+            return;
+        }
+        let kind = match &param.data {
+            Data::Array(_) => "array",
+            Data::Association(_) => "associative array",
+            _ if param.number != Numeric::None => "numeric",
+            _ => "scalar",
+        };
+        let line = self.line;
+        self.report_at(
+            Fault::error(format!(
+                "{kind} parameter {name} created globally in function {function}"
+            )),
+            fds,
+            line,
+        );
     }
 
     // Only references that survive their target's frame need work on return.

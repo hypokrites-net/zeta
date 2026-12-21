@@ -1498,9 +1498,11 @@ impl Shell<'_> {
     fn trace_write(&mut self, line: &[u8], newline: bool, fds: &Descriptors) -> Result<()> {
         let prompt = self.current("PS4").data.scalar();
         // Expanding PS4 can itself evaluate commands.
-        self.options.remove_id(opt!("xtrace"));
+        let xtrace = self.options.remove_id(opt!("xtrace"));
         let prefix = self.expand_prompt(String::from_utf8_lossy(&prompt).into_owned(), fds);
-        self.options.insert_id(opt!("xtrace"));
+        if xtrace {
+            self.options.insert_id(opt!("xtrace"));
+        }
         let Some(mut out) = self
             .source_trace_fd
             .as_deref()

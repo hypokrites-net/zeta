@@ -10678,3 +10678,81 @@ fn background_job_text_is_not_alias_expanded_again() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+fn eval_stdin(source: &str) -> (Status, String, String) {
+    let dir = tempdir().unwrap();
+    let mut state = new_runtime("zsh", dir.path().to_owned(), &[]);
+    state.options.insert_id(opt!("shinstdin"));
+    eval_in(source, state)
+}
+
+#[test]
+fn printexitvalue_reports_builtin_and_function_failures_on_stdin() {
+    let (status, out, err) = eval_stdin(
+        "setopt printexitvalue\nfalse 2>/dev/null\nprint A\nf() { false; true }\nf\ng() { return 4 }\ng\nif false; then :; fi\n! false\nx=$(false)\n(false)\n() { return 5 }\nfalse && true\nprint $?",
+    );
+    assert_eq!((status.last, out.as_str()), (0, "A\n1\n"));
+    assert_eq!(
+        err,
+        "zsh: exit 4\nzsh: exit 1\nzsh: exit 1\nzsh: exit 5\nzsh: exit 1\n"
+    );
+    // Without SHINSTDIN (a script or -c string) nothing is reported.
+    let (_, _, err) = eval("setopt printexitvalue; false; g() { return 2 }; g");
+    assert_eq!(err, "");
+    // The option is off inside a function body and back on after it.
+    let (_, _, err) =
+        eval_stdin("setopt printexitvalue; f() { [[ -o printexitvalue ]] }; f; print -u2 x; false");
+    assert_eq!(err, "zsh: exit 1\nx\nzsh: exit 1\n");
+}
+
+#[test]
+fn verbose_echoes_input_lines_as_they_are_read() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("srcd"), "print in\n").unwrap();
+    let (status, out, err) = eval_at(
+        "setopt verbose; print a\nprint b; print c\nif true\nthen print d\nfi\neval 'print e'\nf() { print g }\nf\n. ./srcd\n",
+        dir.path(),
+    );
+    assert_eq!((status.last, out.as_str()), (0, "a\nb\nc\nd\ne\ng\nin\n"));
+    assert_eq!(
+        err,
+        "print b; print c\nif true\nthen print d\nfi\neval 'print e'\nf() { print g }\nf\n. ./srcd\nprint in\n"
+    );
+    let (_, _, err) = eval("print x; print y\nunsetopt verbose");
+    assert_eq!(err, "");
+}
+
+#[test]
+fn sourcetrace_reports_each_sourced_file() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("srcd"), "print in\n").unwrap();
+    let (status, out, err) = eval_at(
+        ". ./srcd; setopt sourcetrace; source ./srcd; f() { . ./srcd }; f; [[ ! -o xtrace ]]",
+        dir.path(),
+    );
+    assert_eq!((status.last, out.as_str()), (0, "in\nin\nin\n"));
+    assert_eq!(err, "+./srcd:1> <sourcetrace>\n+./srcd:1> <sourcetrace>\n");
+}
+
+#[test]
+fn shnullcmd_runs_colon_for_a_bare_redirection() {
+    let (status, out, err) = eval(
+        "setopt shnullcmd; NULLCMD=cat; READNULLCMD=cat; print x >o2; <o2; print $?; >o1; print -r -- \"[$(<o1)]\"; unset NULLCMD; (>o3) 2>/dev/null; print $?",
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "0\n[]\n1\n", "")
+    );
+}
+
+#[test]
+fn warncreateglobal_warns_for_parameters_created_globally_in_functions() {
+    let (status, out, err) = eval(
+        "setopt warncreateglobal; f() { (y=1); a=1; local b=2; typeset -g c=3; d=(x); integer e=1; x=1; x=2; print $x }; f; g=1; () { an=1 }",
+    );
+    assert_eq!((status.last, out.as_str()), (0, "2\n"));
+    assert_eq!(
+        err,
+        "f: scalar parameter a created globally in function f\nf: array parameter d created globally in function f\nf: scalar parameter x created globally in function f\n(anon): scalar parameter an created globally in function (anon)\n"
+    );
+}
