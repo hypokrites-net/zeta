@@ -186,7 +186,12 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
         opts.open(&path, &shell.environment)
     };
     Ok(Arc::new(file.map_err(|e| {
-        Fault::path(&String::from_utf8_lossy(bytes), e)
+        let missing = e.kind() == io::ErrorKind::NotFound;
+        let mut fault = Fault::path(&String::from_utf8_lossy(bytes), e);
+        if missing && let Some(first) = fault.message.get_mut(..1) {
+            first.make_ascii_lowercase();
+        }
+        fault
     })?))
 }
 
@@ -632,7 +637,7 @@ mod tests {
         );
         check_redirect(
             "setopt noclobber noappendcreate; print blocked &>>missing",
-            (1, "", "zsh:1: No such file or directory: missing\n"),
+            (1, "", "zsh:1: no such file or directory: missing\n"),
             &[],
         );
     }
@@ -879,7 +884,7 @@ mod tests {
         let (status, out, err) =
             crate::tests::eval_at("fd=old; exec {fd}>bad/path; print $fd", dir.path());
         assert_eq!((status.last, out.as_str()), (0, "old\n"));
-        assert_eq!(err, "zsh:1: No such file or directory: bad/path\n");
+        assert_eq!(err, "zsh:1: no such file or directory: bad/path\n");
     }
 
     #[test]
@@ -936,7 +941,7 @@ mod tests {
             assert_eq!((result.last, stdout.as_str()), (status, out), "{source}");
             assert_eq!(
                 stderr,
-                "zsh:2: No such file or directory: ./nonexistent/nonexistent\n"
+                "zsh:2: no such file or directory: ./nonexistent/nonexistent\n"
             );
         }
         check_output(
