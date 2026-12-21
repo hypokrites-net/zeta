@@ -178,4 +178,53 @@ mod tests {
         assert!(parse_linux_utmp(&[0, 1, 2]).is_err());
         assert!(parse_linux_utmp(&[]).unwrap().is_empty());
     }
+
+    #[test]
+    fn linux_utmp_handles_empty_user_and_exact_width_fields() {
+        let empty_user = linux_utmp_record(7, b"", b"tty9", b"remote", -7);
+        let user = [b'x'; 32];
+        let line = [b'y'; 32];
+        let host = [b'z'; 256];
+        let full = linux_utmp_record(7, &user, &line, &host, i32::MIN);
+        let mut bytes = Vec::new();
+        bytes.extend(empty_user);
+        bytes.extend(full);
+        let rows = parse_linux_utmp(&bytes).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].user, user);
+        assert_eq!(rows[0].line, line);
+        assert_eq!(rows[0].host, host);
+        assert_eq!(rows[0].time, i64::from(i32::MIN));
+    }
+
+    #[test]
+    fn c_field_stops_at_first_nul_and_preserves_bytes_without_one() {
+        assert_eq!(c_field(&[0xff, b'a', 0, b'b']), vec![0xff, b'a']);
+        assert_eq!(c_field(b"123"), b"123");
+        assert!(c_field(&[]).is_empty());
+    }
+
+    #[test]
+    fn fixture_logins_clones_records_and_replaces_them() {
+        let first = LoginRecord {
+            user: b"one".to_vec(),
+            line: b"tty1".to_vec(),
+            host: b"h1".to_vec(),
+            time: 11,
+        };
+        let second = LoginRecord {
+            user: b"two".to_vec(),
+            line: b"pts/4".to_vec(),
+            host: b"h2".to_vec(),
+            time: 22,
+        };
+        let fixture = FixtureLogins::ready(vec![first.clone()]);
+        assert_eq!(fixture.records(), Ok(vec![first]));
+        fixture.set(vec![second.clone()]);
+        assert_eq!(fixture.records(), Ok(vec![second]));
+        assert_eq!(
+            FixtureLogins::unsupported().records(),
+            Err(LoginError::Unsupported)
+        );
+    }
 }
