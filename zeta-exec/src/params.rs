@@ -2611,22 +2611,20 @@ impl Parameter {
                     flags.push_str(&base.to_string());
                 }
             }
-            Numeric::Fixed(DEFAULT_FLOAT_PRECISION) => flags.push('F'),
-            Numeric::Scientific(DEFAULT_FLOAT_PRECISION) => flags.push('E'),
-            Numeric::Fixed(p) => flags.push_str(&format!("F{p}")),
-            Numeric::Scientific(p) => flags.push_str(&format!("E{p}")),
+            // zsh never lists a float's precision, only its form.
+            Numeric::Fixed(_) => flags.push('F'),
+            Numeric::Scientific(_) => flags.push('E'),
             _ => {}
         }
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
         if let Some(j) = self.justification {
+            out.push(b'-');
             if matches!(self.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
-                out.push(b'-');
+                // Floats share the dash with the justification: -FL6.
                 out.extend(flags.bytes());
-                out.push(b' ');
                 flags.clear();
             }
-            out.push(b'-');
             if j.left {
                 out.push(b'L');
             }
