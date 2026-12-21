@@ -270,6 +270,41 @@ impl Data {
     }
 }
 
+/// Startup specials the fork creates for every shell: the running executable
+/// and the terminal dimensions (integers; 0 without a terminal, the
+/// environment's numeric prefix when imported).
+pub(super) fn startup_specials(
+    environment: &platform::Environment,
+    exe: Option<&std::path::Path>,
+) -> Vec<(&'static str, Parameter)> {
+    let mut specials = vec![];
+    if let Some(exe) = exe {
+        specials.push((
+            "ZSH_EXEPATH",
+            Parameter {
+                data: Data::Scalar(word::directory_bytes(exe)),
+                exported: environment.get("ZSH_EXEPATH").is_some(),
+                ..Default::default()
+            },
+        ));
+    }
+    for name in ["COLUMNS", "LINES"] {
+        let imported = environment.get(name);
+        let size = imported.map_or(0, |v| imported_integer(v.as_encoded_bytes()));
+        specials.push((
+            name,
+            Parameter {
+                data: Data::Scalar(size.to_string().into_bytes()),
+                number: Numeric::Integer(10),
+                numeric_value: Some(arithmetic::Number::Int(size)),
+                exported: imported.is_some(),
+                ..Default::default()
+            },
+        ));
+    }
+    specials
+}
+
 pub(super) fn imported_integer(bytes: &[u8]) -> i64 {
     let start = bytes
         .iter()

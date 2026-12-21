@@ -277,6 +277,40 @@ fn windows_profile_and_login_names_supply_shell_defaults() {
 }
 
 #[test]
+fn zsh_exepath_names_the_running_executable() {
+    let shell = runtime_from_environment(
+        "zsh",
+        std::env::current_dir().unwrap(),
+        &[],
+        platform::Environment::inherited(),
+    );
+    let (_, out, err) = eval_in(
+        "print -r -- $ZSH_EXEPATH; ZSH_EXEPATH=x; print -r -- $ZSH_EXEPATH",
+        shell,
+    );
+    let exe = std::env::current_exe().unwrap();
+    assert!(exe.is_absolute());
+    let expected = format!(
+        "{}\nx\n",
+        String::from_utf8(word::directory_bytes(&exe)).unwrap()
+    );
+    assert_eq!((out.as_str(), err.as_str()), (expected.as_str(), ""));
+}
+
+#[test]
+fn terminal_dimensions_are_integers_imported_or_zero() {
+    let mut env = platform::Environment::inherited();
+    env.set("COLUMNS", "47".as_ref());
+    env.remove("LINES");
+    let shell = runtime_from_environment("zsh", std::env::current_dir().unwrap(), &[], env);
+    let (_, out, err) = eval_in(
+        "print $COLUMNS $LINES; LINES=3+4; COLUMNS=74; print $COLUMNS $LINES; unset LINES; print x$LINES",
+        shell,
+    );
+    assert_eq!((out.as_str(), err.as_str()), ("47 0\n74 7\nx\n", ""));
+}
+
+#[test]
 fn inherited_function_path_uses_the_native_separator() {
     let mut env = platform::Environment::inherited();
     env.remove("FPATH");

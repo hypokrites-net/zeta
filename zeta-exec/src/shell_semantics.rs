@@ -461,15 +461,18 @@ fn startup_installs_the_mode_and_traces_from_the_first_command() {
     StartupOptions {
         emulation: Some("ksh"),
         xtrace: true,
+        monitor: true,
     }
     .apply(&mut s.shell, &s.fds)
     .unwrap();
     assert_eq!(s.shell.emulation, "ksh");
     assert!(s.shell.options.contains("xtrace"));
+    assert!(s.shell.options.contains("monitor"));
     // The source-tracing prompt uses zsh's default PROMPT_PERCENT.
     StartupOptions {
         emulation: Some("zsh"),
         xtrace: true,
+        ..Default::default()
     }
     .apply(&mut s.shell, &s.fds)
     .unwrap();
