@@ -1256,7 +1256,8 @@ impl Shell<'_> {
             .map_or_else(|| DEFAULT_IFS.to_vec(), Data::scalar)
     }
     pub fn split_fields(&mut self, s: &[u8]) -> Vec<Vec<u8>> {
-        field_ranges(s, &self.ifs(), &[])
+        let multibyte = self.options.contains_id(opt!("multibyte"));
+        split_ranges(s, &self.ifs(), &[], false, multibyte)
             .into_iter()
             .map(|r| s[r].to_vec())
             .collect()
@@ -2995,7 +2996,16 @@ impl Shell<'_> {
                 if l.is_empty() {
                     return Err(Fault::error("unrecognized modifier"));
                 }
-                let l = self.scalar(l, fds)?;
+                // zsh reads a length that does not parse as the start of
+                // modifiers, so a malformed one is an unknown modifier.
+                let l = self.scalar(l, fds).map_err(|e| {
+                    if e.message == "bad substitution" {
+                        let c = l.chars().next().unwrap_or_default();
+                        Fault::error(format!("unrecognized modifier `{c}'"))
+                    } else {
+                        e
+                    }
+                })?;
                 let n = self.math(&String::from_utf8_lossy(&l))?.integer();
                 if n < 0 {
                     size.saturating_add(n)
@@ -3399,10 +3409,11 @@ impl Shell<'_> {
             // separators, including a final separator, even when unquoted.
             syntax.keep_empty = true;
             let ifs = self.ifs();
+            let multibyte = self.options.contains_id(opt!("multibyte"));
             fields = fields
                 .iter()
                 .flat_map(|v| {
-                    split_ranges(v, &ifs, &[], true)
+                    split_ranges(v, &ifs, &[], true, multibyte)
                         .into_iter()
                         .map(|r| v[r].to_vec())
                 })
@@ -3916,7 +3927,7 @@ pub(super) fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {
 }
 
 pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Range<usize>> {
-    split_ranges(s, ifs, escaped, false)
+    split_ranges(s, ifs, escaped, false, true)
 }
 
 fn split_ranges(
@@ -3924,8 +3935,14 @@ fn split_ranges(
     ifs: &[u8],
     escaped: &[bool],
     keep_trailing: bool,
+    multibyte: bool,
 ) -> Vec<std::ops::Range<usize>> {
-    let delimiters = params::characters(ifs);
+    // Without MULTIBYTE every IFS byte is a separator of its own.
+    let delimiters = if multibyte {
+        params::characters(ifs)
+    } else {
+        ifs.iter().map(|&b| vec![b]).collect()
+    };
     let sep = |i: usize| {
         delimiters
             .iter()
