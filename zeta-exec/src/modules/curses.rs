@@ -870,3 +870,89 @@ impl Shell<'_> {
         Ok(0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(data: Data) -> Vec<String> {
+        match data {
+            Data::Array(items) => items
+                .into_iter()
+                .map(|s| String::from_utf8(s).unwrap())
+                .collect(),
+            _ => panic!("expected array"),
+        }
+    }
+
+    fn command(screen: &mut Screen, args: &[&str]) -> Option<Vec<(String, Data)>> {
+        let mut out = String::new();
+        let mut assigned = Vec::new();
+        screen.command(args, &mut out, &mut assigned)?;
+        Some(assigned)
+    }
+
+    #[test]
+    fn attributes_and_window_names() {
+        assert_eq!(
+            strings(attributes()),
+            ["blink", "bold", "dim", "reverse", "standout", "underline"]
+        );
+        let mut screen = Screen::default();
+        assert!(strings(screen.names()).is_empty());
+        assert!(screen.add("stdscr", [4, 6, 0, 0], None).is_some());
+        assert!(screen.add("child", [0, 0, 1, 2], Some("stdscr")).is_some());
+        assert_eq!(strings(screen.names()), ["stdscr", "child"]);
+        assert!(screen.add("child", [1, 1, 0, 0], None).is_none());
+        assert!(screen.add("", [1, 1, 0, 0], None).is_none());
+        assert!(screen.add("outside", [1, 1, 4, 0], None).is_none());
+        assert!(screen.add("huge", [usize::MAX, 2, 0, 0], None).is_none());
+    }
+
+    #[test]
+    fn commands_share_cells_and_validate_inputs() {
+        let mut screen = Screen::default();
+        assert!(command(&mut screen, &["refresh"]).is_none());
+        screen.add("stdscr", [4, 6, 0, 0], None).unwrap();
+        assert!(
+            command(
+                &mut screen,
+                &["addwin", "sub", "2", "3", "1", "2", "stdscr"]
+            )
+            .is_some()
+        );
+        assert!(command(&mut screen, &["move", "sub", "1", "1"]).is_some());
+        assert!(command(&mut screen, &["attr", "sub", "bold", "red/blue"]).is_some());
+        assert!(command(&mut screen, &["char", "sub", "Q"]).is_some());
+        assert!(command(&mut screen, &["move", "stdscr", "2", "3"]).is_some());
+        let mut result = command(&mut screen, &["querychar", "stdscr", "cell"]).unwrap();
+        let (name, data) = result.pop().unwrap();
+        assert_eq!(name, "cell");
+        assert_eq!(strings(data), ["Q", "red/blue", "bold"]);
+        assert!(command(&mut screen, &["move", "sub", "2", "0"]).is_none());
+        assert!(command(&mut screen, &["move", "sub", "x", "0"]).is_none());
+        assert!(command(&mut screen, &["char", "sub", ""]).is_none());
+        assert!(command(&mut screen, &["delwin", "stdscr"]).is_none());
+        assert!(command(&mut screen, &["delwin", "sub"]).is_some());
+    }
+
+    #[test]
+    fn mouse_and_key_sequences() {
+        assert_eq!(key("[A"), Some("UP"));
+        assert_eq!(key("[24~"), Some("F12"));
+        assert_eq!(key(""), None);
+        assert_eq!(key("[25~"), None);
+        let mut screen = Screen::default();
+        assert_eq!(
+            strings(screen.mouse("[<28;4;7M").unwrap()),
+            ["0", "3", "6", "0", "PRESSED1", "SHIFT", "CTRL", "ALT"]
+        );
+        assert_eq!(
+            strings(screen.mouse("[<64;1;2m").unwrap()),
+            ["0", "0", "1", "0", "RELEASED4"]
+        );
+        for bad in ["", "[<0;0;1M", "[<0;1;0M", "[<0;1;2;3M", "[<x;1;2M"] {
+            assert!(screen.mouse(bad).is_none(), "{bad}");
+        }
+    }
+}
