@@ -506,3 +506,84 @@ fn files_module_detects_replaced_directory() {
     fs::create_dir(&path).unwrap();
     assert!(verify_directory(&path, &original).is_err());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<Vec<u8>> {
+        words.iter().map(|word| word.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn modes_accept_octal_and_reject_invalid_values() {
+        for (input, expected) in [("0", 0), ("17", 0o17), ("0754", 0o754), ("7777", 0o7777)] {
+            assert_eq!(octal(input.as_bytes()).unwrap(), expected);
+        }
+        for input in ["", "8", "128", "10000", "-1", " 7", "777777777777777777777"] {
+            assert_eq!(
+                octal(input.as_bytes()).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(octal(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn builtin_validates_arguments_and_handles_empty_force_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let fds = Descriptors::new();
+        for (name, words) in [
+            ("zf_mkdir", vec![]),
+            ("zf_mkdir", vec!["-x", "a"]),
+            ("zf_mkdir", vec!["-m"]),
+            ("zf_mkdir", vec!["-m8", "a"]),
+            ("zf_mkdir", vec![""]),
+            ("zf_mkdir", vec!["bad\0name"]),
+            ("zf_mv", vec!["one"]),
+            ("zf_ln", vec!["one"]),
+            ("zf_sync", vec!["extra"]),
+        ] {
+            assert!(
+                state
+                    .shell
+                    .files_builtin(name, &args(&words), &fds)
+                    .is_err(),
+                "{name} {words:?}"
+            );
+        }
+        assert_eq!(
+            state
+                .shell
+                .files_builtin("zf_rm", &args(&["-f"]), &fds)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn builtin_creates_moves_links_and_removes_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let fds = Descriptors::new();
+        let run =
+            |name, words: &[&str]| state.shell.files_builtin(name, &args(words), &fds).unwrap();
+        assert_eq!(run("zf_mkdir", &["-p", "nested/child"]), 0);
+        assert_eq!(run("zf_mkdir", &["-p", "nested/child"]), 0);
+        fs::write(dir.path().join("first"), b"contents").unwrap();
+        assert_eq!(run("zf_ln", &["first", "second"]), 0);
+        assert_eq!(fs::read(dir.path().join("second")).unwrap(), b"contents");
+        assert_eq!(run("zf_mv", &["second", "nested/child"]), 0);
+        assert_eq!(
+            fs::read(dir.path().join("nested/child/second")).unwrap(),
+            b"contents"
+        );
+        assert_eq!(run("zf_rm", &["-r", "nested"]), 0);
+        assert!(!dir.path().join("nested").exists());
+        assert_eq!(run("zf_rm", &["-f", "missing"]), 0);
+        assert_eq!(run("zf_rm", &["first"]), 0);
+    }
+}
