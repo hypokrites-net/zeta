@@ -224,6 +224,67 @@ fn refusal(why: &str) -> io::Error {
 mod tests {
     use super::*;
     #[test]
+    fn invalid_signal_numbers_are_rejected_without_delivery() {
+        for sig in [i32::MIN, -100, -1, 65, 1000, i32::MAX] {
+            let result = send(SignalTarget::Pid(0), sig).expect("invalid signal must be rejected");
+            assert_eq!(
+                result.unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{sig}"
+            );
+        }
+    }
+
+    #[test]
+    fn disposition_rejects_out_of_range_and_toggles_boundary_bits() {
+        let mask = (1u64 << 1) | (1u64 << 63);
+        dispose(1, true, false);
+        dispose(63, true, true);
+        assert_eq!(WATCHED.load(Ordering::Relaxed) & mask, mask);
+        assert_eq!(IGNORED.load(Ordering::Relaxed) & mask, 1u64 << 63);
+        for sig in [i32::MIN, -1, 0, 64, i32::MAX] {
+            dispose(sig, false, false);
+        }
+        assert_eq!(WATCHED.load(Ordering::Relaxed) & mask, mask);
+        assert_eq!(IGNORED.load(Ordering::Relaxed) & mask, 1u64 << 63);
+        dispose(1, false, false);
+        dispose(63, false, false);
+        assert_eq!(WATCHED.load(Ordering::Relaxed) & mask, 0);
+        assert_eq!(IGNORED.load(Ordering::Relaxed) & mask, 0);
+    }
+
+    #[test]
+    fn refusal_parses_only_complete_numeric_suffixes() {
+        for (input, expected) in [
+            ("(os error 2)", 2),
+            ("x (os error 13)", 13),
+            ("x (os error -1)", -1),
+        ] {
+            assert_eq!(refusal(input).raw_os_error(), Some(expected));
+        }
+        for input in [
+            "",
+            "(os error )",
+            "(os error x)",
+            "(os error 2",
+            "(os error 2) trailing",
+        ] {
+            let error = refusal(input);
+            assert_eq!(error.raw_os_error(), None);
+            assert_eq!(error.to_string(), input);
+        }
+    }
+
+    #[test]
+    fn default_disposition_covers_edges() {
+        for sig in [0, 17, 23, 28] {
+            assert!(default_ignored(sig));
+        }
+        for sig in [i32::MIN, -1, 1, 16, 24, 27, 29, i32::MAX] {
+            assert!(!default_ignored(sig));
+        }
+    }
+    #[test]
     fn refusals_keep_the_system_error() {
         assert_eq!(
             refusal("Operation not permitted (os error 1)").raw_os_error(),
