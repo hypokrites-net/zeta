@@ -248,6 +248,57 @@ fn output_pipe(fds: &Descriptors) -> Result<(std::fs::File, Descriptors)> {
     Ok((writer, input))
 }
 
+/// zsh gettempfile(): the =(...) file is $TMPPREFIX followed by six random
+/// characters, so its directory part names the directory and the rest starts
+/// the file name. An unset TMPPREFIX means zsh's DEFAULT_TMPPREFIX, "zsh" in
+/// the temporary directory.
+fn temp_prefix_file(prefix: Option<&[u8]>) -> Result<tempfile::NamedTempFile> {
+    let default;
+    let bytes = match prefix {
+        Some(p) => p,
+        None => {
+            default = std::env::temp_dir()
+                .join("zsh")
+                .into_os_string()
+                .into_encoded_bytes();
+            &default
+        }
+    };
+    let split = bytes
+        .iter()
+        .rposition(|&b| b == b'/' || cfg!(windows) && b == b'\\');
+    let (dir, name) = match split {
+        Some(i) => (&bytes[..=i], &bytes[i + 1..]),
+        None => (&b"."[..], bytes),
+    };
+    Ok(tempfile::Builder::new()
+        .prefix(word::native(name)?)
+        .rand_bytes(6)
+        .tempfile_in(word::native(dir)?)?)
+}
+
+#[test]
+fn equals_substitution_file_starts_with_tmpprefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut prefix = dir.path().as_os_str().as_encoded_bytes().to_vec();
+    prefix.extend_from_slice(b"/exit");
+    let file = temp_prefix_file(Some(&prefix)).unwrap();
+    let name = file.path().file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("exit"), "{name}");
+    assert_eq!(name.len(), "exit".len() + 6, "{name}");
+    assert_eq!(
+        std::fs::canonicalize(file.path().parent().unwrap()).unwrap(),
+        std::fs::canonicalize(dir.path()).unwrap()
+    );
+    // A prefix that ends in a separator is a directory with no name start.
+    prefix.truncate(prefix.len() - "exit".len());
+    let file = temp_prefix_file(Some(&prefix)).unwrap();
+    assert_eq!(file.path().file_name().unwrap().len(), 6);
+    let file = temp_prefix_file(None).unwrap();
+    let name = file.path().file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("zsh") && name.len() == 9, "{name}");
+}
+
 #[cfg(unix)]
 #[test]
 fn output_substitution_path_writes_to_child_stdin_and_preserves_stdout() {
@@ -1301,7 +1352,7 @@ impl Shell<'_> {
                 widget_refresh: None,
             };
             child.last = child
-                .evaluate(&spool.code, self.name, &spool.input)
+                .evaluate_substitution(&spool.code, &spool.input)
                 .unwrap_or_else(|e| child.report(e, &spool.input, None));
             child.dispatch_trap("EXIT", &spool.input);
             if let Err(e) = child.close_redirections() {
@@ -1339,7 +1390,13 @@ impl Shell<'_> {
         let spool_input =
             kind == '<' && (cfg!(windows) || (!self.owns_process && self.worker.is_none()));
         if kind == '=' || spool_input {
-            let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
+            let (file, path) = if kind == '=' {
+                let prefix = self.get("TMPPREFIX").map(Data::scalar);
+                temp_prefix_file(prefix.as_deref())?
+            } else {
+                tempfile::NamedTempFile::new()?
+            }
+            .into_parts();
             let mut output = fds.clone();
             output.insert(1, Some(Arc::new(file)));
             let mut child = self.subshell(false);
@@ -1348,7 +1405,7 @@ impl Shell<'_> {
             } else {
                 "equalsubst".into()
             });
-            child.last = child.evaluate(code, self.name, &output)?;
+            child.last = child.evaluate_substitution(code, &output)?;
             child.dispatch_trap("EXIT", &output);
             child.close_redirections()?;
             let name = word::directory_bytes(&path);
@@ -1400,7 +1457,7 @@ impl Shell<'_> {
             }
             child.options.remove_id(opt!("cshnullcmd"));
         }
-        child.last = child.evaluate(code, self.name, &cloned)?;
+        child.last = child.evaluate_substitution(code, &cloned)?;
         child.dispatch_trap("EXIT", &cloned);
         child.close_redirections()?;
         let status = child.last;

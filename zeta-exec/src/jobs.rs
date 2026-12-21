@@ -1862,7 +1862,7 @@ impl Shell<'_> {
                     }
                     drop(blocked);
                     child.last = child
-                        .evaluate(code, self.name, fds)
+                        .evaluate_substitution(code, fds)
                         .unwrap_or_else(|e| child.report(e, fds, None));
                     child.dispatch_trap("EXIT", fds);
                     if child.close_redirections().is_err() {

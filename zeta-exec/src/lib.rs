@@ -1211,7 +1211,33 @@ impl<'a> Shell<'a> {
         }
         result
     }
+    // Arithmetic sees descriptors only through shell math functions and the
+    // zsh/system systell function. Keep the copy off the path otherwise.
+    fn math_needs_fds(&self) -> bool {
+        !self.math_functions.is_empty() || self.modules.systell_enabled()
+    }
     fn evaluate(&mut self, bytes: &[u8], name: &str, fds: &Descriptors) -> Result<i32> {
+        let start =
+            if self.active_traps != 0 && self.eval_context.last().is_some_and(|s| s == "trap") {
+                self.line
+            } else {
+                1
+            };
+        self.evaluate_at(bytes, name, fds, start)
+    }
+    /// Command and process substitutions: zsh keeps lineno while it runs the
+    /// substitution's text, so its lines count on from the enclosing command.
+    fn evaluate_substitution(&mut self, bytes: &[u8], fds: &Descriptors) -> Result<i32> {
+        let line = self.line.max(1);
+        self.evaluate_at(bytes, self.name, fds, line)
+    }
+    fn evaluate_at(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        fds: &Descriptors,
+        start: usize,
+    ) -> Result<i32> {
         let bytes = self.alias_input(bytes)?;
         let decoded = zeta_parse::decode_source(&bytes);
         let source = &decoded;
@@ -1223,21 +1249,16 @@ impl<'a> Shell<'a> {
         let script = match parsed {
             Ok(script) => script,
             Err(error) => {
-                let line = 1 + source[..error.offset]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .count();
+                let line = start
+                    + source[..error.offset]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count();
                 writeln!(platform::file(fds, 2)?, "{name}:{line}: {}", error.message)?;
                 return Ok(1);
             }
         };
         let line = self.line;
-        let start =
-            if self.active_traps != 0 && self.eval_context.last().is_some_and(|s| s == "trap") {
-                self.line
-            } else {
-                1
-            };
         let result = self.evaluate_script(&script, source, name, fds, Some(start), options);
         self.line = line;
         result
@@ -1821,7 +1842,7 @@ impl<'a> Shell<'a> {
         let mut external = false;
         let owner = self.owns_process;
         let math_fds = std::mem::take(&mut self.math_fds);
-        if !self.math_functions.is_empty() {
+        if self.math_needs_fds() {
             self.math_fds = io.fds.clone();
         }
         // Restore the caller's set after nested commands replace it.
@@ -1930,7 +1951,7 @@ impl<'a> Shell<'a> {
                 return Ok(Stage::Finished(0));
             }
             self.owns_process &= !io.has_relays();
-            if !self.math_functions.is_empty() {
+            if self.math_needs_fds() {
                 self.math_fds = io.fds.clone();
             }
             match words {
@@ -2445,7 +2466,7 @@ impl<'a> Shell<'a> {
         fds: &mut Descriptors,
         eval: impl FnOnce(&mut Self, &Descriptors) -> Result<T>,
     ) -> Result<T> {
-        if !self.math_functions.is_empty() {
+        if self.math_needs_fds() {
             self.math_fds.clone_from(fds);
         }
         let revision = self.fd_revision;

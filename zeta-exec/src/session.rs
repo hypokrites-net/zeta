@@ -643,6 +643,8 @@ pub struct SessionOptions {
     pub no_cache: bool,
     pub posix_builtins: Option<bool>,
     pub sh_word_split: Option<bool>,
+    /// Other `-o NAME` (true) and `+o NAME` (false) options, in order.
+    pub options: Vec<(String, bool)>,
     login: bool,
     rcs: bool,
     global_rcs: bool,
@@ -655,6 +657,7 @@ impl StartupOptions {
             no_cache: false,
             posix_builtins: None,
             sh_word_split: None,
+            options: Vec::new(),
             login,
             rcs,
             global_rcs,
@@ -673,6 +676,11 @@ impl SessionOptions {
             let Some(enabled) = value else { continue };
             shell
                 .option(name, enabled)
+                .map_err(|e| io::Error::other(e.message))?;
+        }
+        for (name, enabled) in &self.options {
+            shell
+                .option(name, *enabled)
                 .map_err(|e| io::Error::other(e.message))?;
         }
         if self.login {

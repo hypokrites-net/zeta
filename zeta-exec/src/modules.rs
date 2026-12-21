@@ -177,14 +177,15 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     (
         "zsh/system",
         &[
+            "b:syserror",
             "b:sysread",
             "b:syswrite",
             "b:sysopen",
             "b:sysseek",
-            "b:syserror",
             "b:zsystem",
-            "p:sysparams",
+            "f:systell",
             "p:errnos",
+            "p:sysparams",
         ],
         true,
     ),
@@ -281,6 +282,15 @@ const fn before(a: &str, b: &str) -> bool {
     a.len() < b.len()
 }
 
+// Features of an implicitly autoloaded module that get no stub of their
+// own. The zsh builds this follows list no systell math function under
+// `zmodload -af`, so it is there only once zsh/system is loaded.
+const NOT_IMPLICIT: &str = "f:systell";
+
+const fn same(a: &str, b: &str) -> bool {
+    !before(a, b) && !before(b, a)
+}
+
 static INDEX: Index = {
     assert!(CATALOG.len() <= 64);
     let mut index = Index {
@@ -305,7 +315,7 @@ static INDEX: Index = {
             }
             assert!(pos == 0 || before(index.by_name[pos - 1].0, spec));
             index.by_name[pos] = (spec, module, id);
-            index.defaults.set(id, auto);
+            index.defaults.set(id, auto && !same(spec, NOT_IMPLICIT));
             i += 1;
             id += 1;
         }
@@ -636,6 +646,12 @@ impl Modules {
             self.extra_enabled = Arc::default();
         }
         true
+    }
+
+    /// systell reads a descriptor, so arithmetic then needs the command's fds.
+    pub(super) fn systell_enabled(&self) -> bool {
+        const SYSTELL: usize = builtin_feature("f:systell").1;
+        self.enabled.has(SYSTELL)
     }
 
     pub fn has_extra_autoloads(&self) -> bool {
@@ -1185,6 +1201,32 @@ mod tests {
     }
 
     #[test]
+    fn system_features_follow_zsh_table_order_with_systell() {
+        // V01zmodload: bintab, then math functions, then partab.
+        assert_eq!(
+            listing(
+                "zmodload zsh/system; zmodload -F zsh/system -f:systell; zmodload -lF zsh/system"
+            ),
+            "+b:syserror\n+b:sysread\n+b:syswrite\n+b:sysopen\n+b:sysseek\n+b:zsystem\n-f:systell\n+p:errnos\n+p:sysparams\n"
+        );
+        assert_eq!(
+            listing(
+                "print 0123456789abcdef >file; exec 5<file; zmodload zsh/system
+                 sysseek -u 5 10; print $(( systell(5) )) $(( systell(5.9) )) $(( systell(9) ))"
+            ),
+            "10 10 -1\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (status, _, stderr) =
+            crate::tests::eval_at("zmodload zsh/system; print $(( systell(-1) ))", dir.path());
+        assert_eq!(status.last, 1);
+        assert!(
+            stderr.ends_with(": file descriptor out of range\n"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
     fn zmodload_listing_array_requires_a_module() {
         let dir = tempfile::tempdir().unwrap();
         let (status, stdout, stderr) = crate::tests::eval_at("zmodload -LFP features", dir.path());
@@ -1262,6 +1304,7 @@ mod tests {
                 let name = &spec[2..];
                 let expected = Some((module, INDEX.offsets[module] + offset));
                 assert_eq!(feature(kind, name), expected, "{spec}");
+                let implicit = implicit && spec != NOT_IMPLICIT;
                 assert_eq!(modules.available(kind, name), implicit, "{spec}");
                 if kind == 'b' {
                     let id = builtins::BuiltinId::lookup(name).unwrap();

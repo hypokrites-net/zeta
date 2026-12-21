@@ -2067,6 +2067,26 @@ fn eval_lineno_uses_call_site_for_every_line_when_unset() {
 }
 
 #[test]
+fn substitution_lines_count_on_from_the_enclosing_command() {
+    // zsh keeps lineno while it runs a substitution's text (D03procsubst).
+    expect(
+        "\n\nprint $(print $LINENO) $(\nprint $LINENO)\nf() { print -r -- $(<$1) }\nf =(print $LINENO)\neval '\n\nprint $(print $LINENO)'",
+        0,
+        "3 4\n6\n3\n",
+    );
+}
+
+#[test]
+fn equals_substitution_files_start_with_tmpprefix() {
+    // zsh gettempfile(): D03procsubst looks for $TMPPREFIX* while it runs.
+    expect(
+        "TMPPREFIX=$PWD/sub/pre; f() { print -r -- ${1:h:t} ${${1:t}[1,3]} ${#1:t} }; f =(:)",
+        0,
+        "sub pre 9\n",
+    );
+}
+
+#[test]
 fn closed_standard_output_warns_and_preserves_print_status() {
     expect("print silence >&-; print $?", 0, "0\n");
     let (status, out, err) = eval("(exec >&-\nprint message); print $?");

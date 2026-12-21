@@ -1121,6 +1121,17 @@ impl Shell<'_> {
         let x = args.first().copied().unwrap_or(Number::Int(0));
         let a = x.float();
         let wrong = || Fault::error(format!("wrong number of arguments: {expression}"));
+        if name == "systell" {
+            // zsh/system math_systell: lseek(fd, 0, SEEK_CUR), -1 when that fails.
+            if args.len() != 1 {
+                return Err(wrong());
+            }
+            let Some(fd) = i32::try_from(x.integer()).ok().filter(|&fd| fd >= 0) else {
+                return Err(Fault::error("file descriptor out of range"));
+            };
+            let position = platform::file(&self.math_fds, fd).and_then(|mut f| f.stream_position());
+            return Ok(Number::Int(position.map_or(-1, |p| p as i64)));
+        }
         if args.len() == 2 {
             let b = args[1].float();
             return Ok(Number::Float(match name {

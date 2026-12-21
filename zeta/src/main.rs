@@ -95,6 +95,7 @@ fn run(
     let mut global_rcs = true;
     let mut posix_builtins = None;
     let mut sh_word_split = None;
+    let mut options = Vec::new();
     let mut saw_option = false;
     let mut rcs = true;
     let mut edit = true;
@@ -156,7 +157,16 @@ fn run(
                     "globalrcs" => global_rcs = enabled,
                     "posixbuiltins" => posix_builtins = Some(enabled),
                     "shwordsplit" => sh_word_split = Some(enabled),
-                    _ => return Err((1, format!("zeta: unsupported option: {normalized}"))),
+                    // zsh parseopts: any other option name is set in order.
+                    _ if zeta_exec::compat::option_support(&normalized)
+                        == zeta_exec::compat::OptionSupport::Unknown =>
+                    {
+                        return Err((
+                            1,
+                            format!("zeta: no such option: {}", option.to_string_lossy()),
+                        ));
+                    }
+                    _ => options.push((normalized, arg == "-o")),
                 }
                 args = rest;
                 saw_option = true;
@@ -202,6 +212,7 @@ fn run(
     startup.no_cache = no_cache;
     startup.posix_builtins = posix_builtins;
     startup.sh_word_split = sh_word_split;
+    startup.options = options;
     let usage = || {
         (
             2,
@@ -494,6 +505,28 @@ mod tests {
         assert_eq!(
             check(&["-f", "-o", "POSIX_BUILTINS", "-nc", "true"], b""),
             Ok(String::new())
+        );
+    }
+    #[test]
+    fn other_options_are_set_by_name_and_unknown_names_fail() {
+        assert_eq!(
+            check(
+                &[
+                    "-f",
+                    "-o",
+                    "SH_FILE_EXPANSION",
+                    "+o",
+                    "equals",
+                    "-nc",
+                    "true"
+                ],
+                b""
+            ),
+            Ok(String::new())
+        );
+        assert_eq!(
+            check(&["-f", "-o", "nosuchoption", "-nc", "true"], b"").unwrap_err(),
+            (1, "zeta: no such option: nosuchoption".into())
         );
     }
     #[test]

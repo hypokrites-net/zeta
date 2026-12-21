@@ -427,3 +427,22 @@ fn stdin_script_joins_backslash_continued_lines() {
     assert_eq!(stream(&s, 1), "foo bar\na \\\nb\nc\n");
     assert!(stream(&s, 2).is_empty());
 }
+
+#[test]
+fn startup_options_set_any_named_option_in_order() {
+    let dir = tempdir().unwrap();
+    let mut s = crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+    s.shell.options.remove("interactive");
+    assert!(!s.shell.options.contains("shfileexpansion"));
+    assert!(s.shell.options.contains("equals"));
+    let mut options = crate::StartupOptions::default().session(false, false, true);
+    options.options = vec![
+        ("shfileexpansion".into(), true),
+        ("equals".into(), false),
+        ("noequals".into(), false),
+        ("noequals".into(), true),
+    ];
+    options.apply(&mut s.shell, &s.fds).unwrap();
+    assert!(s.shell.options.contains("shfileexpansion"));
+    assert!(!s.shell.options.contains("equals"));
+}
