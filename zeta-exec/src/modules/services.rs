@@ -1211,6 +1211,7 @@ impl Shell<'_> {
             Id::Sysread | Id::Syswrite | Id::Sysseek => self.sysio(name, args, fds),
             Id::Syserror => self.syserror(args, fds),
             Id::Zselect => self.zselect(args, fds),
+            Id::Sleep => self.sleep(args, fds),
             Id::Zsystem => self.zsystem(args, fds),
             Id::Example => self.example(args, fds),
             Id::Zgetattr | Id::Zsetattr | Id::Zdelattr | Id::Zlistattr => {
