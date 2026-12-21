@@ -466,7 +466,16 @@ impl Shell<'_> {
             if fmt.is_some() && values.is_empty() {
                 return Ok(0);
             }
-            if insensitive {
+            if insensitive && self.options.contains_id(opt!("multibyte")) {
+                values.sort_by_cached_key(|s| {
+                    let mut key = Vec::with_capacity(s.len());
+                    for chunk in s.utf8_chunks() {
+                        key.extend_from_slice(chunk.valid().to_lowercase().as_bytes());
+                        key.extend_from_slice(chunk.invalid());
+                    }
+                    key
+                });
+            } else if insensitive {
                 values.sort_by_cached_key(|s| s.to_ascii_lowercase());
             } else {
                 values.sort();
@@ -919,6 +928,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (status, out, err) = crate::tests::eval_at(script, dir.path());
         assert_eq!((status.last, out.as_str(), err.as_str()), (0, expected, ""));
+    }
+
+    #[test]
+    fn columns_fit_wide_and_combining_names_at_the_screen_boundary() {
+        check(
+            "COLUMNS=6; print -c é 界 e\u{301} x
+             COLUMNS=7; print -c é 界 e\u{301} x; print -ac é 界 e\u{301} x
+             COLUMNS=1; print -aC 2 界 long é x",
+            "é\n界\ne\u{301}\nx\né   e\u{301}\n界  x\né   界\ne\u{301}   x\n界  long\né   x\n",
+        );
+    }
+
+    #[test]
+    fn column_sort_folds_multibyte_names_before_filling_rows() {
+        check("unsetopt multibyte; print -ioC1 éa Éb", "Éb\néa\n");
+        check(
+            "COLUMNS=7; print -ioc Éb éd éa Éc; print -iaOC2 Éb éd éa Éc",
+            "éa  Éc\nÉb  éd\néd  Éc\nÉb  éa\n",
+        );
+    }
+
+    #[test]
+    fn printf_reuses_escapes_quotes_and_dynamic_width_in_groups() {
+        check(
+            r#"printf '<%b|%q|%*d>' '\0101' 'a b' 4 12 'x\t' '' -3 7 end"#,
+            "<A|a\\ b|  12><x\t|''|7  ><end||0>",
+        );
     }
 
     #[test]
