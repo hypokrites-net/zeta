@@ -287,11 +287,75 @@ impl Dump {
     }
 }
 
-#[test]
-fn dump_fixture() {
-    let script = crate::parse("a+=(one 'two') f |& cat <<-END &\n\tx\n\tEND").unwrap();
-    assert_eq!(
-        script.dump(),
-        r#"(script (list (async (pipeline (simple (append "a" (array "one" "'two'")) "f") |& (redirected (simple "cat") (redirect default <<- "END" 0))))) (heredoc <<- unquoted "END" "x\n"))"#
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dump_fixture() {
+        let script = crate::parse("a+=(one 'two') f |& cat <<-END &\n\tx\n\tEND").unwrap();
+        assert_eq!(
+            script.dump(),
+            r#"(script (list (async (pipeline (simple (append "a" (array "one" "'two'")) "f") |& (redirected (simple "cat") (redirect default <<- "END" 0))))) (heredoc <<- unquoted "END" "x\n"))"#
+        );
+    }
+
+    #[test]
+    fn empty_and_distinct_commands() {
+        for (source, expected) in [
+            ("", "(script (list))"),
+            (
+                "echo hi",
+                "(script (list (sync (pipeline (simple \"echo\" \"hi\")))))",
+            ),
+            (
+                "a && b || c",
+                "(script (list (sync (pipeline (simple \"a\")) && (pipeline (simple \"b\")) || (pipeline (simple \"c\")))))",
+            ),
+        ] {
+            assert_eq!(crate::parse(source).unwrap().dump(), expected);
+        }
+    }
+
+    #[test]
+    fn escaping_and_empty_values() {
+        let script = Script {
+            list: vec![ListItem {
+                source: "",
+                pending_documents: vec![],
+                first: Pipeline {
+                    source: "",
+                    prefix: None,
+                    commands: vec![Command {
+                        source: "",
+                        form: Form::Simple(vec![Part::Word(""), Part::Word("a\\\"\n\r\t\u{1}é")]),
+                        redirections: vec![],
+                    }],
+                    pipes: vec![],
+                },
+                rest: vec![],
+                end: Terminator::Sync,
+            }],
+            documents: vec![],
+        };
+        assert_eq!(
+            script.dump(),
+            "(script (list (sync (pipeline (simple \"\" \"a\\\\\\\"\\n\\r\\t\\u{1}é\")))))"
+        );
+    }
+
+    #[test]
+    fn depth_limit_and_invalid_source() {
+        let script = crate::parse("x").unwrap();
+        assert_eq!(script.dump_at_depth(4), None);
+        assert_eq!(script.dump_at_depth(5), Some(script.dump()));
+        assert_eq!(crate::parse("").unwrap().dump_at_depth(1), None);
+        assert_eq!(
+            crate::parse("").unwrap().dump_at_depth(2).as_deref(),
+            Some("(script (list))")
+        );
+        for source in ["echo |", "if then", "echo '"] {
+            assert!(crate::parse(source).is_err(), "{source}");
+        }
+    }
 }
