@@ -2402,6 +2402,15 @@ fn autoloaded_function_lists_and_applies_output_redirections() {
     assert_eq!(out, "report () {\n\tprint saved\n} > result\n");
 }
 
+#[test]
+fn failed_exec_redirection_uses_zsh_error_casing() {
+    let dir = tempdir().unwrap();
+    let (status, out, err) = eval_at("exec >./missing/path", dir.path());
+    assert_eq!(status.last, 1);
+    assert_eq!(out, "");
+    assert_eq!(err, "zsh:1: no such file or directory: ./missing/path\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn launch_enoent_for_an_existing_executable_is_command_not_found() {
