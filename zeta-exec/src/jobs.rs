@@ -1449,8 +1449,21 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     shell.last = status;
     shell.shell_pid = shell_pid;
     shell.last_pid = last_pid;
-    Ok(run(&script, &source, "zsh", &mut shell.state, fds).last)
+    let reparse = worker_expands_aliases(mode);
+    Ok(crate::run_with(&script, &source, "zsh", &mut shell.state, fds, reparse).last)
 }
+// A substitution body is read again when it runs, so its aliases are those
+// current then. Any other job is text the parent already alias-expanded.
+pub(crate) fn worker_expands_aliases(mode: u8) -> bool {
+    matches!(mode, ASYNC_SUBSTITUTION | MONITORED_SUBSTITUTION)
+}
+#[cfg(test)]
+pub(crate) const WORKER_MODES: [(u8, bool); 4] = [
+    (0, false),
+    (1, false),
+    (ASYNC_SUBSTITUTION, true),
+    (MONITORED_SUBSTITUTION, true),
+];
 fn eval_context_entry(name: &str) -> std::borrow::Cow<'static, str> {
     match name {
         "toplevel" => "toplevel".into(),

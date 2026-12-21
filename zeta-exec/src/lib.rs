@@ -676,7 +676,19 @@ pub(crate) fn run(
     source: &(impl ParseSource + ?Sized),
     name: &str,
     state: &mut Runtime,
+    fds: Descriptors,
+) -> Status {
+    run_with(script, source, name, state, fds, true)
+}
+// A background job's text was read, and its aliases expanded, by the parent
+// shell. Expanding it again would apply a self-referential alias twice.
+pub(crate) fn run_with(
+    script: &Script<'_>,
+    source: &(impl ParseSource + ?Sized),
+    name: &str,
+    state: &mut Runtime,
     mut fds: Descriptors,
+    reparse_aliases: bool,
 ) -> Status {
     let (source, encoding) = source.source();
     let mut shell = Shell {
@@ -693,7 +705,7 @@ pub(crate) fn run(
     };
     if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
-        if !shell.has_aliases() {
+        if !reparse_aliases || !shell.has_aliases() {
             shell.list(&script.list, &fds);
         } else {
             // Startup files and worker state can define aliases after
