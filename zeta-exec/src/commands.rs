@@ -8,6 +8,33 @@ use std::{
 
 type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
 
+#[cfg(windows)]
+pub(super) fn normalize_path_list(path: &mut [u8]) {
+    // Convert zsh's colon separators for Windows path list consumers.
+    if path.contains(&b';') {
+        return;
+    }
+    let mut start = 0;
+    let mut quoted = false;
+    for i in 0..path.len() {
+        match path[i] {
+            b'"' => quoted = !quoted,
+            b':' if !quoted => {
+                let entry = &path[start..i];
+                let drive = entry
+                    .strip_prefix(br"\\?\")
+                    .or_else(|| entry.strip_prefix(br"\\.\"))
+                    .unwrap_or(entry);
+                if !matches!(drive, [letter] if letter.is_ascii_alphabetic()) {
+                    path[i] = b';';
+                    start = i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 // Per PATH snapshot, including watched names, folded aliases and temporary
 // stem records. Never publish a partially enumerated directory.
 #[derive(Clone, Copy)]

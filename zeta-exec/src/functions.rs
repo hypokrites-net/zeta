@@ -365,33 +365,44 @@ impl Function {
             }
         };
         let script = tree.borrow_dependent();
-        let body = if function {
+        let (body, redirects) = if function {
             let command = &script.list[0].first.commands[0];
             match &command.form {
-                Form::Function { body, .. } if command.redirections.is_empty() => body,
+                Form::Function { body, .. } => (body, command.redirections.as_slice()),
                 _ => {
                     out.write_all(&self.listing())?;
                     return Ok(());
                 }
             }
         } else {
-            &script.list
+            (&script.list, &[][..])
         };
         match nice_quote(name, ascii) {
             Some(nice) => out.write_all(&nice)?,
             None => out.write_all(&expansion::quote_bytes(name))?,
         }
-        out.write_all(b" () {")?;
-        let mut text = String::new();
-        if self.trace.local || self.trace.nested {
-            text.push('\n');
-            text.push_str(indent);
-            text.push_str("# traced");
-        }
+        let mut source = String::from(" () {");
         let mut documents: Vec<_> = script.documents.iter().map(Some).collect();
-        list_text(body, indent, 1, &mut documents, &mut text);
-        out.write_all(&word::bytes(&text, tree.borrow_owner().encoding))?;
-        out.write_all(b"\n}")?;
+        let mut text = Text {
+            out: &mut source,
+            unit: indent,
+            indent: 1,
+            documents: &mut documents,
+            pending: vec![],
+            job: false,
+        };
+        if self.trace.local || self.trace.nested {
+            text.newline();
+            text.push("# traced");
+        }
+        text.newline();
+        text.list(body);
+        text.indent = 0;
+        text.newline();
+        text.push("}");
+        text.redirects(redirects);
+        text.flush();
+        out.write_all(&word::bytes(&source, tree.borrow_owner().encoding))?;
         Ok(())
     }
 
@@ -697,14 +708,9 @@ impl Text<'_, '_> {
             }
             Form::Function { .. } => self.push(cmd.source),
         }
-        if !cmd.redirections.is_empty() || merge {
-            for redir in &cmd.redirections {
-                self.push(" ");
-                self.redirect(redir);
-            }
-            if merge {
-                self.push(" 2>&1");
-            }
+        self.redirects(&cmd.redirections);
+        if merge {
+            self.push(" 2>&1");
         }
     }
 
@@ -767,6 +773,13 @@ impl Text<'_, '_> {
         }
         if trailing || assigned {
             self.push(" ");
+        }
+    }
+
+    fn redirects(&mut self, redirections: &[Redirect<'_>]) {
+        for redir in redirections {
+            self.push(" ");
+            self.redirect(redir);
         }
     }
 

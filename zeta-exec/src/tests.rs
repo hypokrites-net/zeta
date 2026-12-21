@@ -2323,6 +2323,51 @@ fn slashless_shebang_retries_with_the_interpreter_from_path() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn colon_separated_path_prefix_finds_commands_in_both_directories() {
+    let dir = tempdir().unwrap();
+    for (parent, executable) in [("bin", "runner.exe"), ("tools", "script.exe")] {
+        fs::create_dir(dir.path().join(parent)).unwrap();
+        fs::write(dir.path().join(parent).join(executable), []).unwrap();
+    }
+    let (status, out, err) = eval_at(
+        r#"path=(.); PATH=$PWD/bin:$PWD/tools whence -p runner script; print -r -- $path"#,
+        dir.path(),
+    );
+    let lines: Vec<_> = out.lines().map(|line| line.replace('\\', "/")).collect();
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(err, "");
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(
+        lines[0].to_ascii_lowercase().ends_with("/bin/runner.exe"),
+        "{out}"
+    );
+    assert!(
+        lines[1].to_ascii_lowercase().ends_with("/tools/script.exe"),
+        "{out}"
+    );
+    assert_eq!(lines[2], ".");
+}
+
+#[test]
+fn autoloaded_function_lists_and_applies_output_redirections() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("report"),
+        b"report() { print saved; } 1>result\n",
+    )
+    .unwrap();
+    let (status, out, err) = eval_at(
+        r#"fpath=(.); autoload -Uk report; report; functions report"#,
+        dir.path(),
+    );
+    assert_eq!(status.last, 0, "{err}");
+    assert_eq!(err, "");
+    assert_eq!(fs::read(dir.path().join("result")).unwrap(), b"saved\n");
+    assert_eq!(out, "report () {\n\tprint saved\n} > result\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn launch_enoent_for_an_existing_executable_is_command_not_found() {
