@@ -503,3 +503,68 @@ impl Hit {
 
 #[cfg(test)]
 thread_local! { pub(super) static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    fn entry(root: &Path, value: u8) -> Entry {
+        let key = blake3::hash(&[value]);
+        let hex = key.to_hex();
+        Entry {
+            root: root.into(),
+            dirs: Default::default(),
+            path: root.join(&hex[..2]).join(format!("{}.ztc", &hex[2..])),
+            key,
+        }
+    }
+
+    #[test]
+    fn empty_and_distinct_payloads_round_trip_and_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let a = entry(&root, 19);
+        let b = entry(&root, 42);
+        assert!(a.load().is_none());
+        for (item, payload) in [(&a, &b""[..]), (&b, &b"different\0bytes"[..])] {
+            item.store(payload).unwrap();
+            assert_eq!(item.load().unwrap().payload(), payload);
+        }
+        clear_directory(&root).unwrap();
+        assert!(a.load().is_none());
+        assert!(b.load().is_none());
+        clear_directory(&tmp.path().join("missing")).unwrap();
+    }
+
+    #[test]
+    fn rejects_short_and_oversized_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = entry(&tmp.path().join("cache"), 7);
+        e.store(b"payload").unwrap();
+        for size in [0, HEADER as u64 - 1, CAP + 1] {
+            fs::File::options()
+                .write(true)
+                .open(&e.path)
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+            assert!(e.load().is_none(), "size {size}");
+        }
+        e.store(b"repaired").unwrap();
+        assert_eq!(e.load().unwrap().payload(), b"repaired");
+    }
+
+    #[test]
+    fn hex_names_require_exact_lowercase_ascii() {
+        for (value, len, expected) in [
+            ("", 0, true),
+            ("0a9f", 4, true),
+            ("0A9f", 4, false),
+            ("0g", 2, false),
+            ("abc", 2, false),
+            ("é", 2, false),
+        ] {
+            assert_eq!(hex(value, len), expected, "{value}");
+        }
+    }
+}
