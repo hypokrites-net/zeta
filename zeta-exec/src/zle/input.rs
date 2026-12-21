@@ -12,13 +12,37 @@ pub(super) struct Decoder {
     macros: usize,
     pub signal_aware: bool,
 }
-pub(super) enum Key {
+pub(crate) enum Key {
     Bound(Vec<u8>, Binding),
     Resize,
     Poll,
     Eof,
 }
+/// The end of input for a widget reading what `zle -U` pushed: nothing past
+/// the pushed keys is read.
+pub(super) struct Exhausted;
+impl Terminal for Exhausted {
+    fn enter(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        Ok((80, 24))
+    }
+    fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
+        Ok(Input::Eof)
+    }
+    fn write(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+}
 impl Decoder {
+    /// Take back the bytes not yet read.
+    pub fn take_queue(&mut self) -> Vec<u8> {
+        self.queue.drain(..).collect()
+    }
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
