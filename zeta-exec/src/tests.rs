@@ -10776,3 +10776,18 @@ fn warncreateglobal_warns_for_parameters_created_globally_in_functions() {
         "f: scalar parameter a created globally in function f\nf: array parameter d created globally in function f\nf: scalar parameter x created globally in function f\n(anon): scalar parameter an created globally in function (anon)\n"
     );
 }
+
+#[test]
+fn warncreateglobal_warns_for_read_for_and_arithmetic_creations() {
+    let (status, out, err) = eval(
+        "setopt warncreateglobal; f() { read r <<< x; read -A ra <<< \"x y\"; for i in 1; do :; done; for k v in 1 2; do :; done; (( n = 1 )); let m=2 q=3.5; (( n = 4 )); local l; read l <<< y; for l in 2; do :; done; (( l = 3 )) }; f; typeset -p n m",
+    );
+    assert_eq!(
+        (status.last, out.as_str()),
+        (0, "typeset -i n=4\ntypeset -i m=2\n")
+    );
+    assert_eq!(
+        err,
+        "f: scalar parameter r created globally in function f\nf: array parameter ra created globally in function f\nf: scalar parameter i created globally in function f\nf: scalar parameter k created globally in function f\nf: scalar parameter v created globally in function f\nf: numeric parameter n created globally in function f\nf: numeric parameter m created globally in function f\nf: numeric parameter q created globally in function f\n"
+    );
+}

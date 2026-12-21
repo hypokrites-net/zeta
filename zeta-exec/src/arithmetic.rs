@@ -366,6 +366,9 @@ impl<'a> Parser<'a, '_, '_> {
             return Err(bad("lvalue required"));
         };
         if active {
+            // zsh setnparam: an arithmetic assignment that creates the
+            // parameter warns once it holds its value.
+            let created = !name.contains('[') && self.shell.creates_global(name);
             if !name.contains('[')
                 && match self.shell.get(name) {
                     None => !self.shell.options.contains_id(opt!("posixidentifiers")),
@@ -396,6 +399,10 @@ impl<'a> Parser<'a, '_, '_> {
                 false,
                 &Descriptors::new(),
             )?;
+            if created && self.shell.get(name).is_some() {
+                let fds = self.shell.math_fds.clone();
+                self.shell.warn_create_global(name, &fds);
+            }
             if matches!(self.shell.current(name).number, params::Numeric::Integer(_)) {
                 return Ok(Int(n.integer()));
             }

@@ -1160,6 +1160,11 @@ impl<'a> Shell<'a> {
     }
     // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
     // reports a builtin's or function's failure on input read from stdin.
+    // Math functions run commands, and WARN_CREATE_GLOBAL reports
+    // arithmetic creations, on the command's own descriptors.
+    fn math_needs_fds(&self) -> bool {
+        !self.math_functions.is_empty() || self.options.contains_id(opt!("warncreateglobal"))
+    }
     fn print_exit_value(&self, code: i32, fds: &Descriptors) {
         if code != 0
             && self.subshell_level == 0

@@ -1475,14 +1475,19 @@ impl Shell<'_> {
                 s.assign_direct(&format!("{n}{}", &target[base.len()..]), data, append, fds)
             });
         }
-        let created = self.options.contains_id(opt!("warncreateglobal"))
-            && self.calls > self.fork_calls
-            && self.get(base).is_none();
+        let created = self.creates_global(base);
         self.assign_direct(target, data, append, fds)?;
         if created {
             self.warn_create_global(base, fds);
         }
         Ok(())
+    }
+
+    // WARN_CREATE_GLOBAL: setting `name` now would create it inside a function.
+    pub(super) fn creates_global(&mut self, name: &str) -> bool {
+        self.options.contains_id(opt!("warncreateglobal"))
+            && self.calls > self.fork_calls
+            && self.get(name).is_none()
     }
 
     // zsh check_warn_pm: a parameter a function body creates globally.
