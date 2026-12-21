@@ -280,6 +280,21 @@ impl super::Shell<'_> {
         fallback: bool,
     ) -> super::Result<(PathBuf, File)> {
         if let Some(path) = path {
+            // -w and resolved compiled functions already point at the digest.
+            // Otherwise try the same dumps as an fpath lookup before -d fallback.
+            use super::zwc;
+            if !zwc::is_digest(path) {
+                let mut single = path.as_os_str().to_owned();
+                single.push(".zwc");
+                let directory = path.parent().and_then(zwc::directory_digest);
+                for dump in std::iter::once(PathBuf::from(single)).chain(directory) {
+                    match zwc::prefer(&dump, path, name, &self.automatic_fpath)? {
+                        zwc::Hit::File(path, file) => return Ok((path, file)),
+                        zwc::Hit::Refuse(message) => return Err(super::Fault::error(message)),
+                        zwc::Hit::Miss => {}
+                    }
+                }
+            }
             match open(path, &self.automatic_fpath) {
                 Ok(file) => return Ok((path.to_owned(), file)),
                 Err(e) if fallback && e.kind() == io::ErrorKind::NotFound => {}
@@ -294,6 +309,103 @@ impl super::Shell<'_> {
 mod tests {
     use super::*;
 
+    fn check_autoload(root: &Path, script: &str, expected: &str) {
+        let (status, out, err) = crate::tests::eval_at(script, root);
+        assert_eq!(status.last, 0, "{script}: {err}");
+        assert_eq!(out, expected, "{script}: {err}");
+        assert_eq!(err, "", "{script}");
+    }
+
+    #[test]
+    fn autoload_u_suppresses_aliases_only_for_the_marked_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["normal", "literal"] {
+            fs::write(dir.path().join(name), "print body\n").unwrap();
+        }
+        check_autoload(
+            dir.path(),
+            "fpath=(.); alias print='print expanded'\nautoload -U literal; autoload normal; literal; normal",
+            "body\nexpanded body\n",
+        );
+    }
+
+    #[test]
+    fn autoload_styles_control_the_first_call_of_a_multi_function_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("entry"),
+            "helper() { print helper $1; }\nentry() { helper $1; }\nprint init\n",
+        )
+        .unwrap();
+        for (option, flags, immediate) in [
+            ("unsetopt", "", false),
+            ("setopt", "", true),
+            ("unsetopt", "-k", true),
+            ("setopt", "-z", false),
+        ] {
+            check_autoload(
+                dir.path(),
+                &format!(
+                    "fpath=(.); {option} KSH_AUTOLOAD; autoload {flags} entry; entry first; entry second"
+                ),
+                if immediate {
+                    "init\nhelper first\nhelper second\n"
+                } else {
+                    "init\nhelper second\n"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn autoload_x_replaces_the_stub_and_plus_x_only_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("stub"), "print loaded $1\n").unwrap();
+        check_autoload(
+            dir.path(),
+            "fpath=(.); stub() { print stub; autoload -X; }; stub one; fpath=(); stub two",
+            "stub\nloaded one\nloaded two\n",
+        );
+        check_autoload(
+            dir.path(),
+            "fpath=(.); autoload +X stub && print ready; fpath=(); autoload +X stub || print defined; stub later",
+            "ready\ndefined\nloaded later\n",
+        );
+    }
+
+    #[test]
+    fn autoload_absolute_path_finds_single_function_dump() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("solo"), "print single\n").unwrap();
+        check_autoload(root, "zcompile solo", "");
+        fs::remove_file(root.join("solo")).unwrap();
+        check_autoload(root, r#"fpath=(); autoload "$PWD/solo"; solo"#, "single\n");
+    }
+
+    #[test]
+    fn autoload_absolute_path_checks_dumps_before_d_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("lib")).unwrap();
+        fs::write(root.join("lib/first"), "print compiled\n").unwrap();
+        fs::write(root.join("lib/second"), "print second\n").unwrap();
+        fs::write(root.join("first"), "print shadow\n").unwrap();
+        fs::write(root.join("third"), "print fallback\n").unwrap();
+        check_autoload(root, "zcompile lib", "");
+        fs::remove_file(root.join("lib/first")).unwrap();
+        check_autoload(
+            root,
+            r#"fpath=(); autoload -w "$PWD/lib.zwc" && second && first"#,
+            "second\ncompiled\n",
+        );
+        check_autoload(
+            root,
+            r#"fpath=(.); autoload -d "$PWD/lib/first" "$PWD/lib/third"; first; third"#,
+            "compiled\nfallback\n",
+        );
+    }
+
     #[test]
     fn autoload_default_path_and_resolution() {
         let dir = tempfile::tempdir().unwrap();
@@ -301,12 +413,7 @@ mod tests {
         for name in ["fallback", "pinned", "later", "early"] {
             fs::write(dir.path().join("lib").join(name), format!("print {name}")).unwrap();
         }
-        let check = |script: &str, expected: &str| {
-            let (status, out, err) = crate::tests::eval_at(script, dir.path());
-            assert_eq!(status.last, 0, "{script}: {err}");
-            assert_eq!(out, expected, "{script}: {err}");
-            assert_eq!(err, "", "{script}");
-        };
+        let check = |script: &str, expected: &str| check_autoload(dir.path(), script, expected);
         check(
             r#"fpath=(); autoload -d "$PWD/missing/fallback"; fpath=(lib); fallback"#,
             "fallback\n",
