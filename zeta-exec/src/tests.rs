@@ -1012,6 +1012,20 @@ fn short_circuit_glob_qualifier_stops_after_n_matches() {
 }
 
 #[test]
+fn short_circuit_recursive_glob_checks_the_current_directory_first() {
+    expect(
+        r#"zmodload -F zsh/files b:zf_mkdir
+        zf_mkdir -p tree/branch/leaf tree/skip.txt
+        : >tree/hit.txt; : >tree/branch/hit.txt
+        : >tree/branch/skip.txt; : >tree/branch/leaf/skip.txt
+        print -r -- tree/**/hit.txt(Y1)
+        print -r -- tree/***/skip.*(Y1.)"#,
+        0,
+        "tree/hit.txt\ntree/branch/skip.txt\n",
+    );
+}
+
+#[test]
 fn numeric_order_flag_compares_embedded_digit_runs() {
     expect(
         "order=(12a 2b); print -l ${(On)order}; order=(10 2); print -l ${(on)order}",

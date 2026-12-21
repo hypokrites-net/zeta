@@ -849,6 +849,7 @@ struct Cursor {
     name: Vec<u8>,
     segment: usize,
     ancestors: Vec<PathBuf>,
+    resume_descent: bool,
     #[cfg(windows)]
     metadata: Option<fs::Metadata>,
     edited: usize,
@@ -1202,6 +1203,7 @@ impl Shell<'_> {
                 name: prefix,
                 segment: 0,
                 ancestors: vec![],
+                resume_descent: false,
                 #[cfg(windows)]
                 metadata: None,
                 edited: 0,
@@ -1286,6 +1288,7 @@ impl Shell<'_> {
                                 keys: Vec::new(),
                             });
                             if q.limit != 0 && matches.len() >= q.limit {
+                                budget.pending += todo.iter().map(Cursor::size).sum::<usize>();
                                 break 'scan;
                             }
                         }
@@ -1302,8 +1305,10 @@ impl Shell<'_> {
                 continue;
             }
             let recursive = matches!(segment, Segment::Recursive(_));
-            if recursive {
-                if matches!(segment, Segment::Recursive(true)) {
+            if let Segment::Recursive(follow) = segment
+                && !std::mem::take(&mut here.resume_descent)
+            {
+                if *follow {
                     let Ok(real) = here.path.canonicalize() else {
                         continue;
                     };
@@ -1315,6 +1320,14 @@ impl Shell<'_> {
                 let mut next = here.clone();
                 next.segment += 1;
                 next.ancestors.clear();
+                if q.limit != 0 {
+                    // Try zero more directories before looking for descendants.
+                    // A match here can satisfy Y before scanning for subdirectories.
+                    here.resume_descent = true;
+                    budget.enqueue(&mut todo, here)?;
+                    budget.enqueue(&mut todo, next)?;
+                    continue;
+                }
                 budget.enqueue(&mut todo, next)?;
             }
             let Ok(entries) = fs::read_dir(&here.path) else {
