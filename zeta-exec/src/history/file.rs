@@ -989,6 +989,115 @@ mod tests {
         history
     }
 
+    #[test]
+    fn shared_writer_retries_after_peer_publishes_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut first = session(&path, 5, 10, true, false);
+        let mut second = first.clone();
+        second.accept(b"seed", 1).unwrap();
+
+        let held = lock(&path, true).unwrap();
+        let mut rows = load(held.file.as_ref()).unwrap();
+        first.import(&held.path, &rows, true, true);
+        first.record(b"first", 3);
+        assert!(matches!(lock_until(&path, true, Instant::now()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        first
+            .write_locked(held, &mut rows, WritePolicy::Event, true)
+            .unwrap();
+        second.accept(b"second", 2).unwrap();
+        first.accept(b"last", 4).unwrap();
+        assert_eq!(
+            fs::read(path).unwrap(),
+            b": 1:0;seed\n: 3:0;first\n: 2:0;second\n: 4:0;last\n"
+        );
+        assert_eq!(second.entries().len(), 3);
+        assert!(second.entries()[1].foreign);
+        assert_eq!(second.entries()[1].command, b"first");
+        assert_eq!(first.entries().len(), 4);
+        assert!(first.entries()[2].foreign);
+        assert_eq!(first.entries()[2].command, b"second");
+    }
+
+    #[test]
+    fn read_only_history_refuses_session_save_and_preserves_pending_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = session(&path, 5, 10, false, false);
+        h.record(b"old", 1);
+        h.save().unwrap();
+        h.record(b"pending", 2);
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut restricted = original.clone();
+        restricted.set_readonly(true);
+        fs::set_permissions(&path, restricted).unwrap();
+        let result = h.save();
+        fs::set_permissions(&path, original).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
+        assert!(!h.entries()[1].written);
+        h.save().unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"old\npending\n");
+    }
+
+    #[test]
+    fn extended_history_round_trips_start_and_elapsed_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = session(&path, 2, 4, false, false);
+        h.settings.extended = true;
+        let n = h.record(b"long", 1_700_000_000).unwrap();
+        h.finish(n, 1_700_003_601);
+        h.record(b"instant", 4_300_000_000);
+        h.save().unwrap();
+        let expected = b": 1700000000:3601;long\n: 4300000000:0;instant\n";
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        let mut next = session(&path, 2, 4, false, false);
+        next.settings.extended = true;
+        next.read_file(&path, false).unwrap();
+        let copy = dir.path().join("copy");
+        next.write_file(&copy, WriteMode::Replace, false).unwrap();
+        assert_eq!(fs::read(copy).unwrap(), expected);
+    }
+
+    #[test]
+    fn save_no_dups_filters_before_trimming_to_savehist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let mut h = option_history(&path, "histsavenodups", true);
+        h.settings.save = 3;
+        h.settings.extended = true;
+        h.record(b"old", 1);
+        h.record(b"keep", 2);
+        h.record(b"repeat", 3);
+        h.save().unwrap();
+        h.record(b"middle", 4);
+        h.record(b"repeat", 5);
+        h.save().unwrap();
+        assert_eq!(
+            fs::read(path).unwrap(),
+            b": 2:0;keep\n: 4:0;middle\n: 5:0;repeat\n"
+        );
+        assert_eq!(h.entries().len(), 5);
+    }
+
+    #[test]
+    fn expire_dups_first_on_import_only_removes_excess_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let input = b"unique\na\nb\na\nb\nlast\n";
+        fs::write(&path, input).unwrap();
+        let mut h = session(&path, 3, 5, false, false);
+        h.settings.expire_dups_first = true;
+        h.read_file(&path, false).unwrap();
+        assert_eq!(
+            h.entries().iter().map(|e| e.number).collect::<Vec<_>>(),
+            [1, 3, 4, 5, 6]
+        );
+        assert_eq!(fs::read(path).unwrap(), input);
+    }
+
     fn option_history(path: &Path, option: &str, enabled: bool) -> History {
         let mut h = session(path, 10, 20, false, false);
         h.configure_save_options(|name| {
