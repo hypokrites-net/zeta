@@ -7852,6 +7852,28 @@ fn zstat_reads_metadata_and_supports_output_modes_and_element_formatting() {
 }
 
 #[test]
+fn zstat_array_into_association_takes_key_value_pairs() {
+    // D07 workers/50150: zsh's setaparam fills an existing association from
+    // the name/value pairs `zstat -n -A` produces.
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a"), b"").unwrap();
+    fs::write(dir.path().join("bb"), b"xy").unwrap();
+    let (status, out, err) = eval_at(
+        "zmodload zsh/stat\n\
+         typeset -A sizes\n\
+         zstat +size -A sizes -n -- a bb\n\
+         print -r -- ${(t)sizes} ${#sizes} $sizes[a] $sizes[bb]\n\
+         zstat +size -A plain -- a bb\n\
+         print -r -- ${(t)plain} $plain\n\
+         typeset -A odd\n\
+         zstat +size -A odd -- a",
+        dir.path(),
+    );
+    assert_eq!(out, "association 2 0 2\narray 0 2\n", "{err}");
+    assert_eq!(status.last, 1, "{err}");
+}
+
+#[test]
 fn files_module_features_and_parents() {
     let dir = tempfile::tempdir().unwrap();
     let (status, out, err) = eval_at(

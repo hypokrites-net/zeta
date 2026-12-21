@@ -1588,7 +1588,23 @@ impl Shell<'_> {
             if p.readonly {
                 return Err(Fault::error(format!("read-only variable: {target}")));
             }
-            p.data = Data::Array(values);
+            // zsh's setaparam fills an existing association from key/value
+            // pairs (D07 workers/50150: `typeset -A h; zstat -nA h`).
+            p.data = if matches!(p.data, Data::Association(_)) {
+                if !values.len().is_multiple_of(2) {
+                    return Err(Fault::error(
+                        "bad set of key/value pairs for associative array",
+                    ));
+                }
+                let mut pairs = values.into_iter();
+                let mut map = BTreeMap::new();
+                while let (Some(k), Some(v)) = (pairs.next(), pairs.next()) {
+                    map.insert(k, v);
+                }
+                Data::association(map)
+            } else {
+                Data::Array(values)
+            };
             p.number = params::Numeric::None;
             p.numeric_value = None;
             sh.store_param(target, p, fds)
