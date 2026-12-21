@@ -1160,10 +1160,12 @@ impl<'a> Shell<'a> {
     }
     // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
     // reports a builtin's or function's failure on input read from stdin.
-    // Math functions run commands, and WARN_CREATE_GLOBAL reports
+    // Math functions and zsh/system systell run commands, and WARN_CREATE_GLOBAL reports
     // arithmetic creations, on the command's own descriptors.
     fn math_needs_fds(&self) -> bool {
-        !self.math_functions.is_empty() || self.options.contains_id(opt!("warncreateglobal"))
+        !self.math_functions.is_empty()
+            || self.modules.systell_enabled()
+            || self.options.contains_id(opt!("warncreateglobal"))
     }
     fn print_exit_value(&self, code: i32, fds: &Descriptors) {
         if code != 0
@@ -1215,11 +1217,6 @@ impl<'a> Shell<'a> {
             return Ok(126);
         }
         result
-    }
-    // Arithmetic sees descriptors only through shell math functions and the
-    // zsh/system systell function. Keep the copy off the path otherwise.
-    fn math_needs_fds(&self) -> bool {
-        !self.math_functions.is_empty() || self.modules.systell_enabled()
     }
     fn evaluate(&mut self, bytes: &[u8], name: &str, fds: &Descriptors) -> Result<i32> {
         let start =
