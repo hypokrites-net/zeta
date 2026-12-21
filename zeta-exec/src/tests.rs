@@ -10297,3 +10297,22 @@ fn d08_alias_boundaries() {
         );
     }
 }
+
+#[test]
+fn v04_module_parameter_refused_while_a_local_parameter_exists() {
+    let (status, stdout, stderr) = eval(
+        "fn() {\n  local EPOCHSECONDS=scrimf\n  zmodload zsh/datetime\n}\nfn; print $?; print ${+EPOCHSECONDS}\nzmodload -lF zsh/datetime\nzmodload -F zsh/datetime p:EPOCHSECONDS; zmodload -Fe zsh/datetime +p:EPOCHSECONDS; print $?\ng() {\n  local EPOCHREALTIME=x; zmodload -F zsh/datetime -p:EPOCHREALTIME\n  zmodload -F zsh/datetime +p:EPOCHREALTIME; print $? $EPOCHREALTIME\n}\ng",
+    );
+    assert_eq!(status.last, 0);
+    assert_eq!(
+        stdout,
+        "2\n0\n+b:strftime\n-p:EPOCHSECONDS\n+p:EPOCHREALTIME\n+p:epochtime\n0\n2 x\n"
+    );
+    assert_eq!(
+        stderr,
+        "fn:2: Can't add module parameter `EPOCHSECONDS': local parameter exists\n\
+         fn:zsh/datetime:2: error when adding parameter `EPOCHSECONDS'\n\
+         g:2: Can't add module parameter `EPOCHREALTIME': local parameter exists\n\
+         g:zsh/datetime:2: error when adding parameter `EPOCHREALTIME'\n"
+    );
+}

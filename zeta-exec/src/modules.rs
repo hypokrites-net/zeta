@@ -987,8 +987,15 @@ impl Shell<'_> {
                         }
                         continue;
                     }
-                    self.modules
-                        .set_feature_enabled(module, f, !w.starts_with('-'));
+                    let enable = !w.starts_with('-');
+                    if enable
+                        && !self.modules.enabled_in(module, f)
+                        && self.local_blocks_module_parameter(module, f, fds)
+                    {
+                        status = 2;
+                        continue;
+                    }
+                    self.modules.set_feature_enabled(module, f, enable);
                 }
                 return Ok(status);
             }
@@ -1062,6 +1069,12 @@ impl Shell<'_> {
                 if self.modules.load(module, true) {
                     if !was_loaded {
                         self.note_module_loaded(module);
+                        for f in features(module).into_iter().flatten() {
+                            if self.local_blocks_module_parameter(module, f, fds) {
+                                self.modules.set_feature_enabled(module, f, false);
+                                status = 2;
+                            }
+                        }
                     }
                 } else if !opt('s') {
                     return Err(Fault::error(format!("failed to load module: {module}")));
@@ -1071,6 +1084,34 @@ impl Shell<'_> {
             }
         }
         Ok(status)
+    }
+
+    /// zsh's checkaddparam: a module parameter is not added over a local of that name.
+    fn local_blocks_module_parameter(
+        &mut self,
+        module: &str,
+        feature: &str,
+        fds: &Descriptors,
+    ) -> bool {
+        let Some(name) = feature.strip_prefix("p:") else {
+            return false;
+        };
+        if !self.scopes.iter().any(|scope| scope.contains_key(name)) {
+            return false;
+        }
+        let owner = module_id(module).map(|m| CATALOG[m].0);
+        for (builtin, message) in [
+            (
+                None,
+                format!("Can't add module parameter `{name}': local parameter exists"),
+            ),
+            (owner, format!("error when adding parameter `{name}'")),
+        ] {
+            let mut fault = Fault::error(message);
+            fault.builtin = builtin;
+            self.report_at(fault, fds, self.line);
+        }
+        true
     }
 
     fn note_module_loaded(&mut self, module: &str) {
