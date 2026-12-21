@@ -256,6 +256,16 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+const STALE_LOCK: Duration = Duration::from_secs(10);
+
+fn stale_marker(marker: &Path) -> bool {
+    fs::symlink_metadata(marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age > STALE_LOCK)
+}
+
 fn lock(path: &Path, append: bool) -> io::Result<HistoryLock> {
     lock_until(path, append, Instant::now() + Duration::from_secs(12))
 }
@@ -272,8 +282,17 @@ fn lock_until(path: &Path, append: bool, deadline: Instant) -> io::Result<Histor
     let marker_file = loop {
         match File::create_new(&marker) {
             Ok(file) => break file,
-            // A native writer may still be alive regardless of mtime.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => pause(deadline)?,
+            // Like zsh's lockhistfile, a marker untouched for more than ten
+            // seconds is stale and is removed; a fresher one is waited on.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if stale_marker(&marker) {
+                    match fs::remove_file(&marker) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                        _ => continue,
+                    }
+                }
+                pause(deadline)?
+            }
             Err(e) => return Err(e),
         }
     };
@@ -653,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn history_lock_deadline_preserves_old_native_markers_and_busy_sidecars() {
+    fn history_lock_deadline_preserves_fresh_native_markers_and_busy_sidecars() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hist");
         let marker = dir.path().join("hist.LOCK");
@@ -667,14 +686,24 @@ mod tests {
         assert!(!marker.exists());
         drop(sidecar);
         fs::write(&marker, b"peer").unwrap();
-        File::options()
-            .write(true)
-            .open(&marker)
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100))
-            .unwrap();
         blocked();
         assert_eq!(fs::read(&marker).unwrap(), b"peer");
+    }
+
+    // W01history: fc -R removes a stale history lock file (zsh 55194).
+    #[test]
+    fn history_read_removes_stale_native_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let marker = dir.path().join("hist.LOCK");
+        fs::write(&path, b"echo old\n").unwrap();
+        File::create_new(&marker)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(946_684_800))
+            .unwrap();
+        let held = lock_until(&path, false, Instant::now() + Duration::from_secs(2)).unwrap();
+        drop(held);
+        assert!(!marker.exists() && !marker.is_symlink());
     }
 
     #[test]
