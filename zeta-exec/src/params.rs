@@ -351,6 +351,94 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
+// zsh's special parameters (params.c): assigning one never warns WARN_NESTED_VAR.
+const SPECIAL_PARAMETERS: &[&str] = &[
+    "ARGC",
+    "argv",
+    "status",
+    "pipestatus",
+    "LINENO",
+    "PPID",
+    "PWD",
+    "OLDPWD",
+    "RANDOM",
+    "SECONDS",
+    "USERNAME",
+    "UID",
+    "EUID",
+    "GID",
+    "EGID",
+    "HISTCHARS",
+    "histchars",
+    "HISTSIZE",
+    "SAVEHIST",
+    "IFS",
+    "PATH",
+    "path",
+    "CDPATH",
+    "cdpath",
+    "FPATH",
+    "fpath",
+    "MANPATH",
+    "manpath",
+    "MAILPATH",
+    "mailpath",
+    "MODULE_PATH",
+    "module_path",
+    "PSVAR",
+    "psvar",
+    "TERM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "WORDCHARS",
+    "KEYBOARD_HACK",
+    "LANG",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "HOME",
+    "PROMPT",
+    "PROMPT2",
+    "PROMPT3",
+    "PROMPT4",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+    "RPS1",
+    "RPS2",
+    "RPROMPT",
+    "RPROMPT2",
+    "SPROMPT",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "ERRNO",
+    "TTYIDLE",
+    "ZSH_SUBSHELL",
+    "SHLVL",
+    "signals",
+    "COLUMNS",
+    "LINES",
+    "NULLCMD",
+    "READNULLCMD",
+    "POSTEDIT",
+    "TMPPREFIX",
+    "OPTIND",
+    "OPTARG",
+    "ZSH_EXEPATH",
+    "ZSH_EVAL_CONTEXT",
+    "zsh_eval_context",
+    "funcstack",
+    "funcfiletrace",
+    "funcsourcetrace",
+    "functrace",
+    "EPOCHSECONDS",
+    "EPOCHREALTIME",
+];
+
 pub(super) const DEFAULT_FLOAT_PRECISION: usize = 10;
 
 #[derive(PartialEq, Default, Clone, Copy)]
@@ -1440,6 +1528,23 @@ impl Shell<'_> {
         append: bool,
         fds: &Descriptors,
     ) -> Result<()> {
+        let kind = match data {
+            Data::Scalar(_) => "scalar",
+            _ => "array",
+        };
+        self.assign_as(target, data, append, fds, Some(kind))
+    }
+
+    // `kind` names the assignment for WARN_NESTED_VAR (zsh check_warn_pm);
+    // None when the caller has already checked.
+    pub(super) fn assign_as(
+        &mut self,
+        target: &str,
+        data: Data,
+        append: bool,
+        fds: &Descriptors,
+        kind: Option<&str>,
+    ) -> Result<()> {
         let base = target.split('[').next().unwrap();
         if self
             .variables
@@ -1476,11 +1581,61 @@ impl Shell<'_> {
             });
         }
         let created = self.creates_global(base);
+        if let Some(kind) = kind
+            && !created
+            && base == target
+            && self.sets_nested(base)
+        {
+            self.warn_function(
+                &format!("{kind} parameter {base} set in enclosing scope"),
+                fds,
+            );
+        }
         self.assign_direct(target, data, append, fds)?;
         if created {
             self.warn_create_global(base, fds);
         }
         Ok(())
+    }
+
+    // WARN_NESTED_VAR: `name` lives in a scope outside the running function.
+    pub(super) fn sets_nested(&mut self, name: &str) -> bool {
+        if !self.options.contains_id(opt!("warnnestedvar"))
+            || self.declaring
+            || self.scopes.is_empty()
+            || SPECIAL_PARAMETERS.contains(&name)
+            || self.get(name).is_none()
+            || self
+                .variables
+                .get(name)
+                .is_some_and(|p| p.reference_depth.is_some() || p.hide_special)
+        {
+            return false;
+        }
+        let level = (0..self.scopes.len())
+            .rev()
+            .find(|&i| self.scopes[i].contains_key(name))
+            .map_or(0, |i| i + 1);
+        level < self.scopes.len()
+    }
+
+    // Reports `message` with the running function's name, as zsh does.
+    pub(super) fn warn_function(&mut self, message: &str, fds: &Descriptors) {
+        let Some(function) = self
+            .callstack
+            .iter()
+            .rev()
+            .find(|frame| frame.function)
+            .map(|frame| String::from_utf8_lossy(&frame.name).into_owned())
+        else {
+            return;
+        };
+        let line = self.line;
+        self.report_at(
+            Fault::error(format!("{message} in function {function}")),
+            fds,
+            line,
+        );
     }
 
     // WARN_CREATE_GLOBAL: setting `name` now would create it inside a function.

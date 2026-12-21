@@ -392,6 +392,8 @@ struct Runtime {
     calls: usize,
     // Function depth when this subshell was made (zsh forklevel).
     fork_calls: usize,
+    // typeset is setting a value: WARN_NESTED_VAR stays quiet.
+    declaring: bool,
     // SOURCE_TRACE: the next file's shell reports it before it runs.
     source_trace_pending: bool,
     // A function entered since the last subshell boundary defers explicit exit.
@@ -1045,6 +1047,7 @@ fn runtime_from_environment(
         depth: 0,
         calls: 0,
         fork_calls: 0,
+        declaring: false,
         source_trace_pending: false,
         defer_exit: false,
         exit_trap_posix: false,
@@ -1160,12 +1163,13 @@ impl<'a> Shell<'a> {
     }
     // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
     // reports a builtin's or function's failure on input read from stdin.
-    // Math functions and zsh/system systell run commands, and WARN_CREATE_GLOBAL reports
-    // arithmetic creations, on the command's own descriptors.
+    // Math functions and zsh/system systell run commands, and WARN_CREATE_GLOBAL/WARN_NESTED_VAR
+    // report arithmetic assignments, on the command's own descriptors.
     fn math_needs_fds(&self) -> bool {
         !self.math_functions.is_empty()
             || self.modules.systell_enabled()
             || self.options.contains_id(opt!("warncreateglobal"))
+            || self.options.contains_id(opt!("warnnestedvar"))
     }
     fn print_exit_value(&self, code: i32, fds: &Descriptors) {
         if code != 0
