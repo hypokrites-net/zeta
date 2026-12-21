@@ -53,6 +53,10 @@ impl Substitution {
         let raw = &raw[end + delim.len_utf8()..];
         let (to, rest) =
             field(raw).map_or((raw, ""), |i| (&raw[..i], &raw[i + delim.len_utf8()..]));
+        let (global, rest) = match rest.strip_prefix(":G") {
+            Some(tail) => (true, tail),
+            None => (global, rest),
+        };
         Ok((
             Self {
                 from,
@@ -140,9 +144,7 @@ impl Substitution {
         } else {
             literal
         };
-        let replacement = if pattern.is_some() {
-            Vec::new()
-        } else if filename {
+        let filename_replacement = if filename && pattern.is_none() {
             let raw = word::bytes(to, shell.encoding);
             let mut bytes = raw.into_iter();
             let mut out = Vec::new();
@@ -153,9 +155,9 @@ impl Substitution {
                     _ => out.push(b),
                 }
             }
-            out
+            Some(out)
         } else {
-            shell.scalar_in_mode(to, fds, expansion::Mode::ModifierReplacement(matched))?
+            None
         };
         loop {
             let mut out = Vec::new();
@@ -195,7 +197,15 @@ impl Substitution {
                     && let Some(i) = rest.windows(needle.len()).position(|v| v == needle)
                 {
                     out.extend_from_slice(&rest[..i]);
-                    out.extend_from_slice(&replacement);
+                    if let Some(replacement) = &filename_replacement {
+                        out.extend_from_slice(replacement);
+                    } else {
+                        out.extend(shell.scalar_in_mode(
+                            to,
+                            fds,
+                            expansion::Mode::ModifierReplacement(needle),
+                        )?);
+                    }
                     rest = &rest[i + needle.len()..];
                     if !self.global {
                         break;
@@ -212,5 +222,91 @@ impl Substitution {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::eval_at;
+
+    fn check(code: &str, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(code, dir.path());
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, expected, ""),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn parameter_replacement_expands_only_for_actual_matches() {
+        check(
+            "n=0; a=(aba xxx aa); print ${a:gs/a/$((++n))/} $n",
+            "1b2 xxx 34 4\n",
+        );
+    }
+
+    #[test]
+    fn parameter_global_suffix_and_repeated_substitutions() {
+        check(
+            r#"a=(aba aa); print ${a:s/a/&X/:G}
+            print ${a:&}
+            print ${a:gs/a/A/:gs/A/z/}"#,
+            "aXbaX aXaX\naXba aXa\nzbz zz\n",
+        );
+    }
+
+    #[test]
+    fn glob_global_suffix_and_repeated_substitutions() {
+        check(
+            r#": >aba; print a*(:s/a/\&X/:G)
+            print a*(:gs/a/A/:gs/A/z/)"#,
+            "aXbaX\nzbz\n",
+        );
+    }
+
+    #[test]
+    fn parameter_components_and_empty_paths() {
+        check(
+            r#"p=/one/two/file.tar.gz
+            print ${p:h2} ${p:t2} ${p:r:t} ${p:e}
+            p=/; print "<${p:h}><${p:t}><${p:r}><${p:e}>"
+            p=''; print "<${p:t}><${p:r}><${p:e}>""#,
+            "/one two/file.tar.gz file.tar gz\n</></></><>\n<><><>\n",
+        );
+    }
+
+    #[test]
+    fn absolute_paths_and_glob_components() {
+        check(
+            r#": >file.txt; p=./file.txt
+            print ${p:a:t} ${p:A:t} ${p:P:t}
+            print *.txt(:P:t) *.txt(:r) *.txt(:e) *.txt(:h)"#,
+            "file.txt file.txt file.txt\nfile.txt file txt .\n",
+        );
+    }
+
+    #[test]
+    fn parameter_case_and_quoting() {
+        check(
+            r#"p='MiX me'; print -r -- ${p:u} ${p:l} ${p:q} ${p:q:Q}"#,
+            "MIX ME mix me MiX\\ me MiX me\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (status, _, _) = eval_at("p=word; print ${p:x}", dir.path());
+        assert_ne!(status.last, 0);
+    }
+
+    #[test]
+    #[ignore = "requires :c dispatch in expansion.rs"]
+    fn command_path_lookup() {
+        check("p=dir/tool; print ${p:c}", "dir/tool\n");
+    }
+
+    #[test]
+    #[ignore = "requires component count parsing in glob.rs"]
+    fn glob_counted_head() {
+        check(": >file.txt; print *.txt(:h2)", "file.txt\n");
     }
 }
