@@ -1365,6 +1365,8 @@ impl<'a> Shell<'a> {
             self.jump = Some(Jump::Exit);
             return e.code;
         }
+        // An autoload explains itself before the failure it led to.
+        self.autoload_notices(fds, line);
         if let Ok(mut err) = platform::file(fds, 2) {
             if let Some((name, line)) = &e.location {
                 let _ = writeln!(err, "{name}:{line}: {}", e.message);
@@ -1697,6 +1699,7 @@ impl<'a> Shell<'a> {
             Ok(statuses) => statuses,
             Err(e) => vec![self.report(e, fds, None)],
         };
+        self.autoload_notices(fds, self.line);
         let last = if self.options.contains_id(opt!("pipefail")) {
             self.pipeline
                 .iter()
@@ -2306,6 +2309,13 @@ impl<'a> Shell<'a> {
                     Err(fault) if fault.code == 3 => {
                         self.report_at(fault, fds, self.line);
                         Ok(3)
+                    }
+                    // An unknown condition or a bad pattern is zsh's zerr.
+                    Err(fault) if fault.code == 2 => {
+                        if self.jump.is_none() {
+                            self.abort_expansion();
+                        }
+                        Ok(self.report_at(fault, fds, self.line))
                     }
                     result => Ok(i32::from(!result?)),
                 }

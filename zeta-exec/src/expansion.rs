@@ -2527,6 +2527,11 @@ impl Shell<'_> {
             None
         };
         let table = resolved_table.as_deref().unwrap_or(name);
+        if self.modules.has_extra_autoloads() && !self.variables.contains_key(table) {
+            self.modules.resolve('p', table);
+            self.autoload_notices(fds, self.line);
+            self.autoload_result()?;
+        }
         let keyed_table = matches!(
             table,
             "commands"

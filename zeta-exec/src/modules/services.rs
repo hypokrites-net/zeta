@@ -726,9 +726,9 @@ impl Shell<'_> {
                     .collect(),
             ),
             "jobstates" | "jobtexts" => self.jobs.parameter(name),
-            "exint" => scalar(0),
-            "exstr" => scalar(""),
-            "exarr" => Data::Array(vec![]),
+            "exint" => scalar(42),
+            "exstr" => scalar("example"),
+            "exarr" => Data::Array(vec![b"example".to_vec(), b"array".to_vec()]),
             "errnos" => Data::Array(system::errnos()),
             "sysparams" => Data::association(BTreeMap::from([
                 (
@@ -1116,6 +1116,7 @@ impl Shell<'_> {
         expression: &str,
     ) -> Result<Number> {
         if !self.modules.resolve('f', name) {
+            self.autoload_result()?;
             return Err(Fault::error(format!("unknown function: {name}")));
         }
         let x = args.first().copied().unwrap_or(Number::Int(0));
@@ -1131,6 +1132,18 @@ impl Shell<'_> {
             };
             let position = platform::file(&self.math_fds, fd).and_then(|mut f| f.stream_position());
             return Ok(Number::Int(position.map_or(-1, |p| p as i64)));
+        }
+        if name == "sum" {
+            // zsh/example math_sum: a float once an argument is one, else an integer.
+            if args.is_empty() {
+                return Err(wrong());
+            }
+            let float = args.iter().any(|n| matches!(n, Number::Float(_)));
+            return Ok(if float {
+                Number::Float(args.iter().map(|n| n.float()).sum())
+            } else {
+                Number::Int(args.iter().fold(0, |sum, n| sum.wrapping_add(n.integer())))
+            });
         }
         if args.len() == 2 {
             let b = args[1].float();
