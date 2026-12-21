@@ -540,6 +540,20 @@ struct Truncation {
     marker: String,
 }
 
+#[test]
+fn truncation_matches_zsh_marker_boundaries() {
+    let p = Prompt::default();
+    for (input, expected) in [
+        ("%[0<marker]text", "text"),
+        ("%[2>abcde]fgh", "abcde"),
+        ("%[2<abcde]fgh", "abcde"),
+        ("%[2<abc界]fgh", "abc界"),
+        ("A%[2<..]abcdef%[0<x]ZZ", "A..ZZ"),
+    ] {
+        assert_eq!(p.expand(input), expected, "{input}");
+    }
+}
+
 impl Truncation {
     fn apply(self, prompt: &mut String) {
         let text = &prompt[self.start..];
