@@ -144,6 +144,26 @@ fn unset_hidden_locals_are_absent_from_pattern_listings() {
 }
 
 #[test]
+fn hidden_local_argv_and_path_unset_by_pattern_leave_the_caller_alone() {
+    // B02typeset stress00: -h +g -m makes argv and path hidden locals too.
+    expect(
+        "PATH=/a:/b; f() { typeset -h +g -m 'argv' 'pa*'; typeset +m argv path; print $#; unset -m argv 'pa*'; typeset +m argv path; print $# $+argv $PATH; }; f x y; print $PATH $#path",
+        0,
+        "local hide argv\nlocal hide path\n2\n2 0 /a:/b\n/a:/b 2\n",
+    );
+}
+
+#[test]
+fn hiding_both_halves_of_path_restores_the_outer_value() {
+    expect(
+        // Restore order across one scope is unspecified, so repeat the calls.
+        "PATH=/a:/b; f() { typeset -h PATH path; unset PATH path; }; repeat 20 f; print $PATH $#path; g() { typeset -h path PATH; unset path PATH; }; repeat 20 g; print $PATH $path",
+        0,
+        "/a:/b 2\n/a:/b /a /b\n",
+    );
+}
+
+#[test]
 fn builtin_declarations_split_unquoted_substitutions_by_option() {
     expect(
         r#"disable -r typeset

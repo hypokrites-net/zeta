@@ -956,6 +956,23 @@ impl Shell<'_> {
 
     pub fn snapshot(&self, name: &str) -> Saved {
         let storage = path_scalar(name).unwrap_or(name);
+        // A path array and its scalar share one value: once either half is
+        // saved in this scope, the other half saves the same outer value.
+        let partner = ["path", "fpath", "manpath"]
+            .into_iter()
+            .find(|&array| array != name && path_scalar(array) == Some(storage))
+            .or_else(|| (storage != name).then_some(storage));
+        if let Some(saved) = partner
+            .and_then(|partner| self.scopes.last()?.get(partner))
+            .filter(|saved| saved.special.is_none())
+        {
+            return Saved {
+                parameter: saved.parameter.clone(),
+                environment: saved.environment.clone(),
+                special: None,
+                private: false,
+            };
+        }
         Saved {
             parameter: if prompt_names(name).is_empty() {
                 self.variables.shared(storage).cloned()
@@ -1110,7 +1127,7 @@ impl Shell<'_> {
         if name == "PATH" {
             self.command_cache = Default::default();
         }
-        if name == "argv" {
+        if name == "argv" && !param.hide_special {
             self.positional = Arc::new(param.data.fields());
             return Ok(());
         }
