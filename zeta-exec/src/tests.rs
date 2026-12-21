@@ -10386,3 +10386,32 @@ fn v04_module_parameter_refused_while_a_local_parameter_exists() {
          g:zsh/datetime:2: error when adding parameter `EPOCHREALTIME'\n"
     );
 }
+
+#[test]
+fn quoting_flags_brace_expand_the_operand_and_q_leaves_its_syntax_active() {
+    // zsh 5.9.999 D04parameter "regression: workers/54909".
+    let dir = tempdir().unwrap();
+    let (status, out, err) = eval_at(
+        "path=(); print -r - ${(q):-=} ${(qq):-=} ${(qqq):-=} ${(qqqq):-=} ${(q+):-=} ${(q-):-=}
+print -r - ${(q):-a = b}, ${(qq):-a = b}, ${(q-):-a = b}
+print -r - ${(qq):-a= {b,c}*}, ${(qqq):-a= {b,c}*}, ${(qqqq):-a= {b,c}*}, ${(q+):-a= {b,c}*}, ${(q-):-a= {b,c}*}
+print -r - ${(q):-a {b,c}} \"${(q):-=}\"
+( print -r - ${(q):-=}a )
+( print -r - ${(q+):-=a} )
+( print -r - ${(q):-a= {b,c}*} )",
+        dir.path(),
+    );
+    assert_eq!(status.last, 1);
+    assert_eq!(
+        out,
+        "= '=' \"=\" $'=' '=' '='\n\
+         a\\ =\\ b, 'a = b', 'a = b'\n\
+         'a= b*' 'a= c*', \"a= b*\" \"a= c*\", $'a= b*' $'a= c*', 'a= b*' 'a= c*', 'a= b*' 'a= c*'\n\
+         a\\ b a\\ c \\=\n"
+    );
+    let lines: Vec<_> = err.lines().collect();
+    assert_eq!(lines.len(), 3, "{err}");
+    assert!(lines[0].ends_with("a not found"), "{err}");
+    assert!(lines[1].ends_with("a not found"), "{err}");
+    assert!(lines[2].ends_with("no matches found: a=\\ b*"), "{err}");
+}

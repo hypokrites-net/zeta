@@ -571,6 +571,30 @@ impl Field {
             keep: true,
         }
     }
+    /// (q) quoting of the literal bytes; active syntax passes through unquoted.
+    fn quote_inactive(&self, extended: bool) -> Self {
+        if self.bytes.is_empty() {
+            return Self::literal(b"''".to_vec());
+        }
+        let mut out = Self::default();
+        let mut start = 0;
+        for &at in self.syntax.iter().chain(std::iter::once(&self.bytes.len())) {
+            if at > start {
+                out.bytes.extend(quote_parameter_run(
+                    &self.bytes[start..at],
+                    extended,
+                    start == 0,
+                ));
+            }
+            if at < self.bytes.len() {
+                out.syntax.push(out.bytes.len());
+                out.bytes.push(self.bytes[at]);
+            }
+            start = at + 1;
+        }
+        out.keep = true;
+        out
+    }
     fn append(&mut self, other: &Field) {
         self.syntax
             .extend(other.syntax.iter().map(|i| self.bytes.len() + i));
@@ -1064,13 +1088,17 @@ fn quote_parameter(word: &[u8], extended: bool) -> Vec<u8> {
     if word.is_empty() {
         return b"''".to_vec();
     }
+    quote_parameter_run(word, extended, true)
+}
+
+fn quote_parameter_run(word: &[u8], extended: bool, initial: bool) -> Vec<u8> {
     let mut out = Vec::new();
     for chunk in word.utf8_chunks() {
         for c in chunk.valid().chars() {
             if c.is_control() {
                 out.extend(dollar_quote(c.encode_utf8(&mut [0; 4]).as_bytes(), false));
             } else {
-                if c.is_ascii() && needs_backslash(c as u8, out.is_empty(), extended) {
+                if c.is_ascii() && needs_backslash(c as u8, initial && out.is_empty(), extended) {
                     out.push(b'\\');
                 }
                 out.extend(c.encode_utf8(&mut [0; 4]).bytes());
@@ -2752,7 +2780,7 @@ impl Shell<'_> {
                     )
                 } else if matches!(kind, b'+' | b'-')
                     && !length
-                    && flags.is_empty()
+                    && (flags.is_empty() || flags.chars().all(|c| matches!(c, 'q' | '+' | '-')))
                     && getkeys.is_none()
                     && join.is_none()
                     && split.is_none()
@@ -2767,7 +2795,22 @@ impl Shell<'_> {
                         .filter(|f| f.keep || !f.bytes.is_empty())
                         .map(|f| f.bytes.clone())
                         .collect();
-                    syntax.operand = Some(parts);
+                    // As in zsh, the operand is brace expanded before quoting.
+                    // Plain (q) leaves its unquoted syntax active, so a leading
+                    // = or a * still expands in the outer word; the other
+                    // quoting forms quote each word through the flags below.
+                    if flags.is_empty() {
+                        syntax.operand = Some(parts);
+                    } else if flags == "q" {
+                        let extended = self.options.contains_id(opt!("extendedglob"));
+                        syntax.operand = Some(
+                            parts
+                                .iter()
+                                .filter(|f| f.keep || !f.bytes.is_empty())
+                                .map(|f| f.quote_inactive(extended))
+                                .collect(),
+                        );
+                    }
                     if words.len() <= 1 {
                         Data::Scalar(words.pop().unwrap_or_default())
                     } else {
