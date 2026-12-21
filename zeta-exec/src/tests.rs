@@ -734,7 +734,7 @@ fn justified_declarations_preserve_raw_values_and_measure_characters() {
         typeset -L 6 -F 2 c=3.456; print "[$c]"; typeset -p c; typeset +m c
         typeset -R3 d=abcde; typeset +m d; typeset +L a; print "[$a]"; }; f"#,
         0,
-        "[éxy]\n[2   ]\n[3.46  ]\ntypeset -F2 -L6 c=3.46\nfloat local left justified 6 c\nlocal right justified 3 d\n[  éxyz]\n",
+        "[éxy]\n[2   ]\n[3.46  ]\ntypeset -FL6 c=3.46\nfloat local left justified 6 c\nlocal right justified 3 d\n[  éxyz]\n",
     );
 }
 
@@ -1688,6 +1688,17 @@ fn glob_assign_numeric_parameters_distinguish_expressions_from_filenames() {
 }
 
 #[test]
+fn b02_float_precision_is_kept_but_not_listed() {
+    expect(
+        "fn() { float f=3.14159; typeset +m f; float -E3 f; print $f; float -F f; print $f; \
+         typeset -p f; typeset -m f; typeset +m f; }; fn; typeset -R5 -F2 c=3; typeset -p c",
+        0,
+        "float local f\n3.14e+00\n3.142\ntypeset -F f=3.142\nf=3.142\nfloat local f\n\
+         typeset -FR5 c=3.00\n",
+    );
+}
+
+#[test]
 fn float_declarations_omit_only_the_default_precision() {
     expect(
         "float a=2; typeset -E10 b=2; typeset -F c=2; typeset -F10 d=2; \
@@ -1695,7 +1706,7 @@ fn float_declarations_omit_only_the_default_precision() {
         0,
         "typeset -E a=2.000000000e+00\ntypeset -E b=2.000000000e+00\n\
          typeset -F c=2.0000000000\ntypeset -F d=2.0000000000\n\
-         typeset -E3 e=2.00e+00\ntypeset -F2 f=2.00\n",
+         typeset -E e=2.00e+00\ntypeset -F f=2.00\n",
     );
     expect(
         "typeset -E0 a=2; typeset -F0 b=2; typeset -p a b",
@@ -9593,7 +9604,7 @@ fn typeset_attrs_shadow_and_restore() {
               float -E3 n; typeset -p n; }
         f; n+=1; typeset -p n; print $n"#,
         0,
-        "typeset -F2 n=3.25\ntypeset -E3 n=3.25e+00\nexport -i16 n=16\n16#10\n",
+        "typeset -F n=3.25\ntypeset -E n=3.25e+00\nexport -i16 n=16\n16#10\n",
     );
 }
 
