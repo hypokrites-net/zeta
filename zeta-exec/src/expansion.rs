@@ -95,6 +95,29 @@ fn replacement_visits_terminal_boundary_only_in_an_unfinished_scan() {
 
 #[cfg(test)]
 #[test]
+fn process_substitution_unclosed_inside_parameter_is_unterminated() {
+    // D03procsubst: the quoted `)` leaves =( without a body end; zsh's
+    // parsecmd reports the opener before any process starts.
+    let dir = tempfile::tempdir().unwrap();
+    for (code, opener) in [
+        ("print something=${:-=(echo 'C,D),(F,G)'}", "="),
+        ("print ${:-<(echo 'a)'}", "<"),
+    ] {
+        let (status, out, err) = crate::tests::eval_at(code, dir.path());
+        assert_eq!(
+            (status.last, out.as_str(), err.trim_end()),
+            (
+                1,
+                "",
+                format!("zsh:1: unterminated `{opener}(...)'").as_str()
+            ),
+            "{code}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn replacement_requires_both_anchors_when_combined() {
     let dir = tempfile::tempdir().unwrap();
     for (word, expected) in [
@@ -1779,8 +1802,14 @@ impl Shell<'_> {
                     && mode != Mode::Pattern
                     && tail.starts_with('(')
                 {
-                    let n = zeta_parse::command_sub_end(&tail[1..], self.encoding)
-                        .map_err(|e| Fault::error(e.message))?;
+                    // exec.c parsecmd: a body that never closes, as inside
+                    // ${..:-=(..}, is reported as an unterminated opener.
+                    let n = zeta_parse::command_sub_end(&tail[1..], self.encoding).map_err(
+                        |e| match e.is_nesting_limit() {
+                            true => Fault::error(e.message),
+                            false => Fault::error(format!("unterminated `{c}(...)'")),
+                        },
+                    )?;
                     let code = word::bytes(&tail[1..n], self.encoding);
                     field.bytes.extend(self.substitution_path(c, &code, fds)?);
                     i += n + 1;
