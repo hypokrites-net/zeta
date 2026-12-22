@@ -603,6 +603,7 @@ fn file_list_and_menu_survive_a_reporting_widget_redraw() {
         r#"
         PS1='>'
         setopt noalwayslastprompt
+        zmodload zsh/complist
         ZLS_COLORS='lc=[:rc=]:ec=;:fi=file:di=dir'
         _fileset() { compadd -f -J files -X 'File choices' -- note folder }
         zle -C pick complete-word _fileset
@@ -624,7 +625,7 @@ fn file_list_and_menu_survive_a_reporting_widget_redraw() {
     let screen = String::from_utf8(t.output).unwrap();
     assert_eq!(
         screen
-            .matches("File choices\r\n[dir]folder;  [file]note;")
+            .matches("File choices\r\n[dir]folder;[0]/;[0]  ;[file]note;[0]   ;")
             .count(),
         1,
         "{screen:?}"
@@ -816,7 +817,6 @@ fn file_listing_sorts_literal_names_before_display_quoting() {
         &mut s,
         r#"
         names=(bfoo '|foo' '\foo' '!foo' Afoo '~foo' '#foo')
-        ZLS_COLORS='lc=[:rc=]:ec=;:fi=file'
         offer() {
             local -a quoted=("$names[@]" hidden) omit=(hid\*)
             compquote quoted
@@ -831,13 +831,9 @@ fn file_listing_sorts_literal_names_before_display_quoting() {
     t.keys(b": \t\r\x04");
     s.edit(&mut t).unwrap();
     let screen = String::from_utf8(t.output).unwrap().replace('\r', "");
-    assert_eq!(s.shell.get("rows").unwrap().scalar(), b"7");
-    let rows = [
-        r"\!foo", r"\#foo", "Afoo", r"\\foo", "bfoo", r"\|foo", r"\~foo",
-    ]
-    .map(|s| format!("[file]{s};"))
-    .join("\n");
-    assert!(screen.contains(&rows), "{screen:?}");
+    assert_eq!(s.shell.get("rows").unwrap().scalar(), b"2");
+    let rows = "\\!foo  Afoo   bfoo   \\~foo  \n\\#foo  \\\\foo  \\|foo  ";
+    assert!(screen.contains(rows), "{screen:?}");
 }
 #[test]
 fn plugin_entry_points_use_local_fixtures() {
@@ -1080,7 +1076,7 @@ fn completion_burst(s: &mut Interactive, keys: &str) -> String {
         zstyle ':completion:*' group-name ''
         zstyle ':completion:*:descriptions' format 'DESCRIPTION:{%d}'
         zstyle ':completion:*:messages' format 'MESSAGE:{%d}'
-        zstyle ':completion:*:default' list-colors 'lc=<' 'rc=>' 'ec=;\n' 'no=NO' 'di=DI' 'fi=FI'
+
         report() {
             print -r -- '<tab>'
             zle complete-word
@@ -1139,7 +1135,7 @@ fn completion_burst_y01_files_and_menu() {
             "{: dir2/}{}"
         ]
     );
-    let list = "DESCRIPTION:{file}\n<DI>dir1;\n<DI>dir2;\n<FI>file1;\n<FI>file2;";
+    let list = "DESCRIPTION:{file}\ndir1/  dir2/  file1  file2";
     assert!(
         records.split("<tab>").next().unwrap().contains(list),
         "{records:?}"
@@ -1224,7 +1220,7 @@ fn completion_burst_y05_escaped_colon() {
     let records = completion_burst(&mut s, "tst \t");
     assert_eq!(completion_lines(&records), ["{tst }{}"]);
     assert!(
-        records.contains("DESCRIPTION:{desc}\n<NO>b    -- descb;\n<NO>c:c  -- descc;\n<NO>a;"),
+        records.contains("DESCRIPTION:{desc}\nb    -- descb\nc:c  -- descc\na"),
         "{records:?}"
     );
 }
@@ -1236,7 +1232,7 @@ fn completion_burst_y06_values() {
     eval(&mut s, "_tst() { _values desc a b }; compdef _tst tst");
     let records = completion_burst(&mut s, "tst \t");
     assert_eq!(completion_lines(&records), ["{tst }{}"]);
-    assert!(records.contains("DESCRIPTION:{desc}\n<NO>a;\n<NO>b;"));
+    assert!(records.contains("DESCRIPTION:{desc}\na  b"), "{records:?}");
 }
 
 #[test]

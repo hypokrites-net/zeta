@@ -1,6 +1,8 @@
 // Match groups and list colors follow Src/Zle/compresult.c and complist.c.
 // Copyright (c) 1999 Sven Wischnowsky. See LICENSE.md.
-use std::{collections::HashMap, path::Path};
+use crate::pattern::{Flags, Pattern};
+use std::{collections::HashSet, path::Path};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone)]
 pub(super) struct Alignment {
@@ -16,8 +18,12 @@ pub(super) struct Candidate {
     pub quoted: bool,
     pub ignored_suffix: String,
     pub display: String,
+    pub quoted_display: Option<String>,
     pub explicit_display: bool,
     pub kind: &'static str,
+    pub target_kind: &'static str,
+    pub hidden: bool,
+    pub line: bool,
     pub add_space: bool,
     pub auto_slash: bool,
 }
@@ -38,18 +44,32 @@ pub(super) fn quote_filename(value: &[u8]) -> Vec<u8> {
 
 pub(super) fn file_kind(path: &Path) -> &'static str {
     let Ok(meta) = path.symlink_metadata() else {
-        return "fi";
+        return "no";
     };
+    metadata_kind(&meta)
+}
+
+pub(super) fn target_kind(path: &Path) -> &'static str {
+    path.metadata().as_ref().map_or("or", metadata_kind)
+}
+
+fn metadata_kind(meta: &std::fs::Metadata) -> &'static str {
     if meta.is_symlink() {
         return "ln";
-    }
-    if meta.is_dir() {
-        return "di";
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         let ty = meta.file_type();
+        let mode = meta.permissions().mode();
+        if meta.is_dir() {
+            return match mode & 0o1002 {
+                0o1002 => "tw",
+                0o1000 => "st",
+                0o0002 => "ow",
+                _ => "di",
+            };
+        }
         if ty.is_socket() {
             return "so";
         }
@@ -62,11 +82,17 @@ pub(super) fn file_kind(path: &Path) -> &'static str {
         if ty.is_char_device() {
             return "cd";
         }
-        if meta.permissions().mode() & 0o111 != 0 {
+        if mode & 0o4000 != 0 {
+            return "su";
+        }
+        if mode & 0o2000 != 0 {
+            return "sg";
+        }
+        if mode & 0o111 != 0 {
             return "ex";
         }
     }
-    "fi"
+    if meta.is_dir() { "di" } else { "fi" }
 }
 
 #[derive(Default, Clone)]
@@ -76,9 +102,9 @@ pub(super) struct Group {
     pub reverse: bool,
     pub numeric: bool,
     pub sort_match: bool,
-    pub explanation: Option<String>,
-    pub hidden: bool,
-    pub lines: bool,
+    pub explanations: Vec<(String, Option<usize>)>,
+    pub packed: bool,
+    pub rows_first: bool,
     pub entries: Vec<Candidate>,
 }
 
@@ -86,140 +112,844 @@ pub(super) struct Group {
 pub(super) struct Matches {
     pub groups: Vec<Group>,
 }
+
+#[derive(Default)]
+pub(super) struct Listing {
+    pub text: String,
+    lines: Vec<(usize, usize)>,
+}
+impl Listing {
+    fn push(&mut self, text: &str, width: usize, columns: usize, matches: usize) {
+        if !self.lines.is_empty() {
+            self.text.push('\n');
+        }
+        self.text.push_str(text);
+        let lines = width.div_ceil(columns).max(1);
+        self.lines.push((lines, matches));
+    }
+
+    pub fn count(&self) -> usize {
+        self.lines.iter().map(|&(_, matches)| matches).sum()
+    }
+
+    pub fn rows(&self) -> usize {
+        self.lines.iter().map(|&(rows, _)| rows).sum()
+    }
+}
+
+struct Entry<'a> {
+    candidate: &'a Candidate,
+    display: std::borrow::Cow<'a, str>,
+    width: usize,
+    marker: Option<char>,
+}
+
+struct Grid<'a> {
+    group: &'a Group,
+    entries: Vec<Entry<'a>>,
+    rows: usize,
+    widths: Vec<usize>,
+    uniform_span: usize,
+    packed: bool,
+}
+
+impl<'a> Grid<'a> {
+    fn new(group: &'a Group, columns: usize, follow_links: bool) -> Self {
+        let mut candidates: Vec<_> = visible_entries(group).collect();
+        if !group.unsorted {
+            candidates.sort_by(|a, b| group.compare(a, b));
+        }
+        let entries: Vec<_> = candidates
+            .into_iter()
+            .map(|candidate| {
+                let display = super::display::visible(
+                    candidate
+                        .quoted_display
+                        .as_deref()
+                        .unwrap_or(&candidate.display),
+                );
+                let kind = if candidate.kind == "ln" && follow_links {
+                    candidate.target_kind
+                } else {
+                    candidate.kind
+                };
+                let marker = type_marker(kind);
+                let width = cell_width(&display) + usize::from(marker.is_some());
+                Entry {
+                    candidate,
+                    display,
+                    width,
+                    marker,
+                }
+            })
+            .collect();
+        let cell = entries
+            .iter()
+            .filter(|e| !e.candidate.line)
+            .map(|e| e.width)
+            .max()
+            .unwrap_or(1)
+            .max(1)
+            + 2;
+        let count = entries.iter().filter(|e| !e.candidate.line).count();
+        let cols = (columns / cell).min(count);
+        let mut grid = Self {
+            group,
+            entries,
+            rows: count.div_ceil(cols.max(1)),
+            widths: vec![if cols == 0 { 0 } else { cell }; cols.max(1)],
+            uniform_span: (cell * cols).saturating_sub(2),
+            packed: false,
+        };
+        if group.packed && cols != 0 {
+            let widths: Vec<_> = grid
+                .entries
+                .iter()
+                .filter(|e| !e.candidate.line)
+                .map(|e| e.width)
+                .collect();
+            grid.pack(columns, &widths);
+        }
+        grid
+    }
+
+    fn pack(&mut self, columns: usize, entries: &[usize]) {
+        // Try denser layouts only while they save a row. For column-first
+        // lists, a different row count also changes which entries share a column.
+        let max_cols =
+            (columns / (entries.iter().copied().min().unwrap_or(0) + 4)).min(entries.len());
+        for cols in (self.widths.len() + 1..=max_cols).rev() {
+            let rows = entries.len().div_ceil(cols);
+            if rows >= self.rows {
+                break;
+            }
+            let mut widths = vec![0; cols];
+            for (i, &width) in entries.iter().enumerate() {
+                let col = if self.group.rows_first {
+                    i % cols
+                } else {
+                    i / rows
+                };
+                widths[col] = widths[col].max(width + 2 * usize::from(col + 1 < cols));
+            }
+            if widths.iter().sum::<usize>() < columns {
+                if !self.group.rows_first {
+                    widths.truncate(entries.len().div_ceil(rows));
+                }
+                self.rows = rows;
+                self.widths = widths;
+                self.packed = true;
+                break;
+            }
+        }
+    }
+
+    fn widen(&mut self, span: usize) {
+        let count = self.widths.len();
+        if self.packed || count > 1 {
+            let extra = (span + 2).saturating_sub(self.widths.iter().sum()) / count;
+            for width in &mut self.widths {
+                *width += extra;
+            }
+        }
+    }
+}
+
+impl Group {
+    fn compare(&self, a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+        let (a, b) = if self.sort_match {
+            (&a.word, &b.word)
+        } else {
+            (&a.display, &b.display)
+        };
+        let order = if self.numeric {
+            numeric_order(a.as_bytes(), b.as_bytes())
+        } else {
+            a.cmp(b)
+        };
+        if self.reverse { order.reverse() } else { order }
+    }
+}
+
+fn visible_entries(group: &Group) -> impl Iterator<Item = &Candidate> {
+    let mut seen = HashSet::new();
+    group.entries.iter().filter(move |m| {
+        !m.hidden && seen.insert((&m.display, m.explicit_display.then_some(&m.word)))
+    })
+}
+
 impl Matches {
-    pub fn add(&mut self, group: Group) {
+    pub fn add(&mut self, mut group: Group) {
         if let Some(existing) = self.groups.iter_mut().find(|g| {
             g.name == group.name
                 && g.unsorted == group.unsorted
                 && g.reverse == group.reverse
                 && g.numeric == group.numeric
                 && g.sort_match == group.sort_match
-                && g.explanation == group.explanation
-                && g.hidden == group.hidden
-                && g.lines == group.lines
         }) {
-            existing.entries.extend(group.entries);
-        } else {
+            if !group.entries.is_empty() {
+                if existing.entries.is_empty() {
+                    existing.packed = group.packed;
+                    existing.rows_first = group.rows_first;
+                } else {
+                    existing.packed &= group.packed;
+                    existing.rows_first &= group.rows_first;
+                }
+            }
+            for (header, count) in group.explanations {
+                if let Some((_, previous)) =
+                    existing.explanations.iter_mut().find(|(s, _)| *s == header)
+                {
+                    *previous = previous.zip(count).map(|(a, b)| a + b);
+                } else {
+                    existing.explanations.push((header, count));
+                }
+            }
+            existing.entries.append(&mut group.entries);
+        } else if !group.entries.is_empty() || !group.explanations.is_empty() {
             self.groups.push(group);
         }
     }
+
     pub fn words(&self) -> impl Iterator<Item = &str> {
         self.groups
             .iter()
             .flat_map(|g| g.entries.iter().map(|m| m.word.as_str()))
     }
-    pub fn list_lines(&self, columns: usize) -> usize {
-        self.groups
-            .iter()
-            .map(|g| {
-                let explanation = g.explanation.as_ref().map_or(0, |s| s.lines().count());
-                if g.hidden {
-                    return explanation;
-                }
-                let entries: std::collections::HashSet<_> = g
-                    .entries
-                    .iter()
-                    .map(|m| (&m.display, m.explicit_display.then_some(&m.word)))
-                    .collect();
-                let width = entries
-                    .iter()
-                    .map(|(s, _)| unicode_width::UnicodeWidthStr::width(s.as_str()))
-                    .max()
-                    .unwrap_or(0);
-                let per_row = if g.lines {
-                    1
-                } else {
-                    (columns.saturating_add(2) / (width + 2)).max(1)
-                };
-                explanation + entries.len().div_ceil(per_row)
-            })
-            .sum()
+
+    fn sort(&mut self) {
+        for g in &mut self.groups {
+            if g.unsorted {
+                continue;
+            }
+            let mut entries = std::mem::take(&mut g.entries);
+            entries.sort_by(|a, b| g.compare(a, b));
+            g.entries = entries;
+        }
     }
+
     pub fn finish(
         &mut self,
-        colors: &str,
+        columns: usize,
+        types: bool,
+        complist: bool,
+        colors: Option<&str>,
         prompt: &super::display::Prompt<'_>,
-    ) -> (Vec<Candidate>, String) {
-        let colors: HashMap<_, _> = colors
-            .split(':')
-            .filter_map(|entry| entry.split_once('='))
-            .collect();
+    ) -> (Vec<Candidate>, Listing) {
+        self.sort();
         let mut words = vec![];
-        let mut text = String::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut explanations = std::collections::HashSet::new();
-        for g in &mut self.groups {
-            if !g.unsorted {
-                g.entries.sort_by(|a, b| {
-                    let (a, b) = if g.sort_match {
-                        (&a.word, &b.word)
-                    } else {
-                        (&a.display, &b.display)
-                    };
-                    if g.numeric {
-                        numeric_order(a.as_bytes(), b.as_bytes())
-                    } else {
-                        a.cmp(b)
-                    }
-                });
-                if g.reverse {
-                    g.entries.reverse();
-                }
-            }
-            if let Some(s) = &g.explanation
-                && explanations.insert((&g.name, g.unsorted, g.reverse, s))
-            {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&prompt.expand(s));
-                if !text.ends_with('\n') {
-                    text.push('\n');
-                }
-            }
-            let mut listed = std::collections::HashSet::new();
-            for m in &g.entries {
-                if seen.insert(m.word.clone()) {
-                    words.push(m.clone());
-                }
-                if g.hidden || !listed.insert((&m.display, m.explicit_display.then_some(&m.word))) {
-                    continue;
-                }
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push_str(if g.lines { "\n" } else { "  " });
-                }
-                let escaped;
-                let display = if m.kind != "no" && !m.explicit_display {
-                    escaped = quote_filename(m.display.as_bytes());
-                    std::str::from_utf8(&escaped).unwrap()
-                } else {
-                    &m.display
-                };
-                let display = super::display::visible(display);
-                if let Some(style) = colors.get(m.kind).or_else(|| colors.get("no")) {
-                    let left = colors.get("lc").copied().unwrap_or("\x1b[");
-                    let right = colors.get("rc").copied().unwrap_or("m");
-                    text.push_str(left);
-                    text.push_str(style);
-                    text.push_str(right);
-                    text.push_str(&display);
-                    if let Some(end) = colors.get("ec") {
-                        text.push_str(&end.replace("\\n", "\n"));
-                    } else {
-                        text.push_str(left);
-                        text.push_str(colors.get("no").copied().unwrap_or("0"));
-                        text.push_str(right);
-                    }
-                } else {
-                    text.push_str(&display);
-                }
-                if g.lines && !text.ends_with('\n') {
-                    text.push('\n');
-                }
+        let mut seen = HashSet::new();
+        for candidate in self.groups.iter().flat_map(|g| &g.entries) {
+            if seen.insert(&candidate.word) {
+                words.push(candidate.clone());
             }
         }
-        (words, text)
+        (words, self.render(columns, types, complist, colors, prompt))
     }
+
+    pub fn list_lines(&self, columns: usize, types: bool) -> usize {
+        self.render(columns, types, false, None, &Default::default())
+            .rows()
+    }
+
+    fn render(
+        &self,
+        columns: usize,
+        types: bool,
+        complist: bool,
+        colors: Option<&str>,
+        prompt: &super::display::Prompt<'_>,
+    ) -> Listing {
+        let columns = columns.max(1);
+        let mut colors = Colors::new(colors, complist);
+        let mut grids: Vec<_> = self
+            .groups
+            .iter()
+            .map(|g| Grid::new(g, columns, colors.follow_links))
+            .collect();
+        let uniform_span = grids.iter().map(|g| g.uniform_span).max().unwrap_or(0);
+        for grid in grids.iter_mut().filter(|g| !g.packed) {
+            grid.widen(uniform_span);
+        }
+        let span = grids
+            .iter()
+            .map(|g| {
+                if g.packed {
+                    g.widths.iter().sum::<usize>().saturating_sub(2)
+                } else {
+                    g.uniform_span
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let mut listing = Listing::default();
+        for mut grid in grids {
+            grid.widen(span);
+            let group = &grid.group.name;
+            colors.group = group;
+            for (header, count) in &grid.group.explanations {
+                let header = header
+                    .replace("%%", "\0")
+                    .replace("%n", &count.map_or_else(|| "-1".into(), |n| n.to_string()))
+                    .replace('\0', "%%");
+                for line in prompt.expand(&header).split('\n') {
+                    listing.push(line, screen_width(line), columns, 0);
+                }
+            }
+            let (lines, entries): (Vec<_>, Vec<_>) =
+                grid.entries.iter().partition(|e| e.candidate.line);
+            for entry in lines {
+                for (i, line) in entry.candidate.display.split('\n').enumerate() {
+                    let line = prompt.expand(&super::display::visible(line));
+                    let mut styled = String::new();
+                    colors.paint(&mut styled, "no", &line);
+                    colors.end(&mut styled);
+                    listing.push(&styled, screen_width(&line), columns, usize::from(i == 0));
+                }
+            }
+            let mut remaining = entries.len();
+            for row in 0..grid.rows {
+                let mut text = String::new();
+                let mut count = 0;
+                let mut row_width = 0;
+                for (col, &width) in grid.widths.iter().enumerate() {
+                    let i = if grid.group.rows_first {
+                        row * grid.widths.len() + col
+                    } else {
+                        col * grid.rows + row
+                    };
+                    let last = col + 1 == grid.widths.len();
+                    if let Some(entry) = entries.get(i) {
+                        colors.entry(&mut text, entry, types);
+                        count += 1;
+                        remaining -= 1;
+                        let has_marker = types
+                            && entry.marker.is_some()
+                            && (complist || !entry.candidate.explicit_display);
+                        let display_width =
+                            entry.width - usize::from(entry.marker.is_some() && !has_marker);
+                        let pad = width.saturating_sub(display_width);
+                        row_width += if last {
+                            entry.width
+                        } else {
+                            width.max(entry.width)
+                        };
+                        if complist {
+                            colors.padding(&mut text, pad.saturating_sub(2));
+                            if !last {
+                                colors.padding(&mut text, 2);
+                            }
+                        } else if !last {
+                            text.extend(std::iter::repeat_n(' ', pad));
+                        }
+                    } else {
+                        if complist {
+                            colors.padding(
+                                &mut text,
+                                if last { width.saturating_sub(2) } else { width },
+                            );
+                        }
+                        if remaining > 0 {
+                            break;
+                        }
+                    }
+                }
+                listing.push(&text, row_width, columns, count);
+            }
+        }
+        listing
+    }
+}
+
+fn type_marker(kind: &str) -> Option<char> {
+    match kind {
+        "di" | "st" | "ow" | "tw" => Some('/'),
+        "ln" | "or" => Some('@'),
+        "ex" | "su" | "sg" => Some('*'),
+        "pi" => Some('|'),
+        "so" => Some('='),
+        "bd" => Some('#'),
+        "cd" => Some('%'),
+        _ => None,
+    }
+}
+
+fn cell_width(text: &str) -> usize {
+    text.chars().filter_map(UnicodeWidthChar::width).sum()
+}
+
+fn screen_width(text: &str) -> usize {
+    let mut chars = text.chars();
+    let mut width = 0;
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.as_str().starts_with('[') {
+            chars.next();
+            chars.by_ref().find(|c| ('@'..='~').contains(c));
+        } else {
+            width += c.width().unwrap_or(0);
+        }
+    }
+    width
+}
+
+#[derive(Clone)]
+pub(super) struct Pager {
+    lines: std::collections::VecDeque<(String, (usize, usize))>,
+    shown: usize,
+    shown_matches: usize,
+    total_rows: usize,
+    total_matches: usize,
+    prompt: String,
+    columns: usize,
+    page_size: usize,
+    local: super::keymap::Map,
+    main: super::keymap::Map,
+    keys: Vec<u8>,
+}
+
+impl Pager {
+    pub fn new(
+        text: String,
+        list: Listing,
+        prompt: String,
+        columns: usize,
+        page_size: usize,
+        local: super::keymap::Map,
+        main: super::keymap::Map,
+    ) -> Self {
+        Self {
+            total_rows: list.rows(),
+            total_matches: list.count(),
+            lines: text
+                .split('\n')
+                .map(str::to_owned)
+                .zip(list.lines)
+                .collect(),
+            shown: 0,
+            shown_matches: 0,
+            prompt: if prompt.is_empty() {
+                "%SAt %p: Hit TAB for more, or the character to insert%s".into()
+            } else {
+                prompt
+            },
+            columns,
+            page_size,
+            local,
+            main,
+            keys: vec![],
+        }
+    }
+
+    pub fn advance(&mut self, editor: &mut super::Editor, amount: usize) -> bool {
+        let start = self.shown;
+        let mut lines = vec![];
+        while self.shown - start < amount {
+            let Some((line, (height, matches))) = self.lines.pop_front() else {
+                break;
+            };
+            lines.push(line);
+            self.shown_matches += matches;
+            self.shown += height;
+        }
+        editor.listing = lines.join("\n");
+        if self.lines.is_empty() {
+            editor.message.clear();
+            return false;
+        }
+        editor.message = self.prompt(start == 0);
+        true
+    }
+
+    pub fn input(&mut self, editor: &mut super::Editor, key: Option<u8>) -> bool {
+        use super::keymap::Binding;
+        let Some(key) = key else {
+            editor.message.clear();
+            return false;
+        };
+        self.keys.push(key);
+        let local = self
+            .local
+            .get(&self.keys)
+            .filter(|b| **b != Binding::name("undefined-key"));
+        let binding = local.or_else(|| self.main.get(&self.keys));
+        let widget = match binding {
+            Some(Binding::Widget(widget)) => widget.trim_start_matches('.'),
+            None if self
+                .local
+                .keys()
+                .chain(self.main.keys())
+                .any(|k| k.starts_with(&self.keys)) =>
+            {
+                return true;
+            }
+            _ => "",
+        };
+        let amount = match widget {
+            "accept-line"
+            | "down-history"
+            | "down-line-or-history"
+            | "down-line-or-search"
+            | "vi-down-line-or-history" => 1,
+            "complete-word"
+            | "menu-complete"
+            | "expand-or-complete"
+            | "expand-or-complete-prefix"
+            | "menu-expand-or-complete"
+            | "menu-select" => self.page_size,
+            _ => {
+                editor.message.clear();
+                if !matches!(widget, "send-break" | "accept-search") && key != 3 {
+                    editor.pushed_keys.push(std::mem::take(&mut self.keys));
+                }
+                return false;
+            }
+        };
+        self.keys.clear();
+        self.advance(editor, amount)
+    }
+
+    fn prompt(&self, top: bool) -> String {
+        let total = self.total_rows;
+        let line = format!("{}/{total}", self.shown);
+        let matches = format!("{}/{}", self.shown_matches, self.total_matches);
+        let position = if top {
+            "Top".into()
+        } else {
+            format!("{}%", self.shown * 100 / total)
+        };
+        let mut format = String::new();
+        let mut chars = self.prompt.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                format.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('l') => format.push_str(&line),
+                Some('L') => format.push_str(&format!("{line:9}")),
+                Some('m') => format.push_str(&matches),
+                Some('M') => format.push_str(&format!("{matches:9}")),
+                Some('p') => format.push_str(&position.replace('%', "%%")),
+                Some('P') => format.push_str(&format!("{position:6}").replace('%', "%%")),
+                Some(c) => format.extend(['%', c]),
+                None => break,
+            }
+        }
+        let expanded = super::display::Prompt::default().expand(&format);
+        let mut result = String::new();
+        let mut chars = expanded.chars();
+        let mut width = 0;
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.as_str().starts_with('[') {
+                result.push(c);
+                result.push(chars.next().unwrap());
+                for c in chars.by_ref() {
+                    result.push(c);
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if c == '\n' {
+                break;
+            }
+            width += c.width().unwrap_or(0);
+            if width <= self.columns.saturating_sub(3) {
+                result.push(c);
+            }
+        }
+        result
+    }
+}
+
+struct ColorRule {
+    group: Option<Pattern>,
+    selector: ColorSelector,
+    styles: Vec<String>,
+}
+enum ColorSelector {
+    Kind(String),
+    Suffix(String),
+    Pattern(Pattern),
+}
+struct Colors<'a> {
+    enabled: bool,
+    left: String,
+    right: String,
+    reset: Option<String>,
+    active: Option<String>,
+    rules: Vec<ColorRule>,
+    group: &'a str,
+    follow_links: bool,
+    complist: bool,
+}
+
+impl<'a> Colors<'a> {
+    fn new(source: Option<&str>, complist: bool) -> Self {
+        let mut colors = Self {
+            enabled: source.is_some(),
+            left: "\x1b[".into(),
+            right: "m".into(),
+            reset: None,
+            active: None,
+            rules: vec![],
+            group: "",
+            follow_links: false,
+            complist,
+        };
+        let mut rest = source.unwrap_or("").trim_start_matches(':');
+        while !rest.is_empty() {
+            let (group, rule) = if let Some(group) = rest.strip_prefix('(') {
+                let (name, Some(rule)) = color_split(group, ')', true) else {
+                    break;
+                };
+                (Some(name), rule)
+            } else {
+                (None, rest)
+            };
+            let (pat, rule) = rule.strip_prefix('=').map_or((false, rule), |r| (true, r));
+            let (name, Some(value)) = color_split(rule, '=', pat) else {
+                break;
+            };
+            let (value, next) = color_split(value, ':', false);
+            rest = next.unwrap_or("").trim_start_matches(':');
+
+            let group = if let Some(group) = group {
+                let Ok(group) = Pattern::compile(group.as_bytes(), true, Flags::default()) else {
+                    continue;
+                };
+                Some(group)
+            } else {
+                None
+            };
+            let selector = if pat {
+                let Ok(pattern) = Pattern::compile(name.as_bytes(), true, Flags::default()) else {
+                    continue;
+                };
+                ColorSelector::Pattern(pattern)
+            } else if let Some(suffix) = name.strip_prefix('*') {
+                ColorSelector::Suffix(decode_color(suffix))
+            } else {
+                ColorSelector::Kind(name.into())
+            };
+            let mut styles = vec![];
+            let mut next_style = Some(value);
+            while let Some(value) = next_style {
+                let (style, next) = if pat {
+                    color_split(value, '=', false)
+                } else {
+                    (value, None)
+                };
+                styles.push(decode_color(style));
+                next_style = next;
+            }
+            if !pat && name == "ln" && styles[0] == "target" {
+                colors.follow_links = true;
+                continue;
+            }
+            colors.rules.push(ColorRule {
+                group,
+                selector,
+                styles,
+            });
+        }
+        if let Some(rule) = colors.rule("lc", None) {
+            colors.left = rule.styles[0].clone();
+        }
+        if let Some(rule) = colors.rule("rc", None) {
+            colors.right = rule.styles[0].clone();
+        }
+        colors.reset = colors.rule("ec", None).map(|rule| rule.styles[0].clone());
+        colors
+    }
+
+    fn rule(&self, kind: &str, group: Option<&str>) -> Option<&ColorRule> {
+        self.rules.iter().find(|rule| {
+            matches!(&rule.selector, ColorSelector::Kind(k) if k == kind)
+                && in_color_group(rule, group)
+        })
+    }
+
+    fn style(&self, kind: &str, group: Option<&str>) -> String {
+        self.rule(kind, group)
+            .map(|rule| rule.styles[0].clone())
+            .unwrap_or_else(|| {
+                match kind {
+                    "di" => "1;31",
+                    "ex" => "1;32",
+                    "or" => return self.style("ln", group),
+                    "ln" => "1;36",
+                    "pi" => "33",
+                    "so" => "1;35",
+                    "bd" | "cd" => "1;33",
+                    "su" => "37;41",
+                    "sg" => "30;43",
+                    "tw" => "30;42",
+                    "ow" => "34;42",
+                    "st" => "37;44",
+                    _ => "0",
+                }
+                .into()
+            })
+    }
+
+    fn set(&mut self, out: &mut String, style: String) {
+        if self.enabled && self.active.as_ref() != Some(&style) {
+            out.push_str(&self.left);
+            out.push_str(&style);
+            out.push_str(&self.right);
+            self.active = Some(style);
+        }
+    }
+
+    fn paint(&mut self, out: &mut String, kind: &str, text: &str) {
+        self.set(out, self.style(kind, Some(self.group)));
+        out.push_str(text);
+    }
+
+    fn end(&mut self, out: &mut String) {
+        if let Some(reset) = &self.reset {
+            out.push_str(reset);
+            self.active = None;
+        } else {
+            self.set(out, self.style("no", None));
+        }
+    }
+
+    fn padding(&mut self, out: &mut String, width: usize) {
+        if width != 0 {
+            self.set(out, self.style("sp", Some(self.group)));
+            out.extend(std::iter::repeat_n(' ', width));
+            self.end(out);
+        }
+    }
+
+    fn entry(&mut self, out: &mut String, entry: &Entry<'_>, types: bool) {
+        let m = entry.candidate;
+        let mut kind = m.kind;
+        if kind == "ln" && (self.follow_links || m.target_kind == "or") {
+            kind = m.target_kind;
+        }
+        let subject = m.quoted_display.as_deref().unwrap_or(&m.display);
+        let selected = self
+            .enabled
+            .then(|| {
+                self.rules.iter().find_map(|rule| {
+                    if !in_color_group(rule, Some(self.group)) {
+                        return None;
+                    }
+                    let ColorSelector::Pattern(pattern) = &rule.selector else {
+                        return None;
+                    };
+                    let captures = pattern.capture_ranges(subject)?;
+                    Some((rule.styles.clone(), captures))
+                })
+            })
+            .flatten();
+
+        if let Some((styles, captures)) = selected {
+            self.set(out, styles[0].clone());
+            if styles.len() == 1 || entry.display != subject {
+                out.push_str(&entry.display);
+            } else {
+                let mut active = vec![0];
+                let mut next = vec![0];
+                for (i, c) in entry.display.chars().enumerate() {
+                    next.truncate(1);
+                    next.extend(
+                        captures
+                            .iter()
+                            .take(styles.len() - 1)
+                            .enumerate()
+                            .filter(|(_, range)| range.as_ref().is_some_and(|r| r.contains(&i)))
+                            .map(|(n, _)| n + 1),
+                    );
+                    let shared = active.iter().zip(&next).take_while(|(a, b)| a == b).count();
+                    while active.len() > shared {
+                        active.pop();
+                        self.set(out, self.style("no", None));
+                        self.set(out, styles[*active.last().unwrap()].clone());
+                    }
+                    for &color in &next[shared..] {
+                        self.set(out, self.style("no", None));
+                        self.set(out, styles[color].clone());
+                        active.push(color);
+                    }
+                    out.push(c);
+                }
+            }
+        } else if kind == "fi" {
+            let suffix = self.rules.iter().find(|rule| {
+                matches!(&rule.selector, ColorSelector::Suffix(suffix) if subject.ends_with(suffix))
+                    && in_color_group(rule, Some(self.group))
+            });
+            self.set(
+                out,
+                suffix.map_or_else(
+                    || self.style(kind, Some(self.group)),
+                    |rule| rule.styles[0].clone(),
+                ),
+            );
+            out.push_str(&entry.display);
+        } else {
+            self.paint(out, kind, &entry.display);
+        }
+        if types
+            && let Some(marker) = entry.marker
+            && (self.complist || !m.explicit_display)
+        {
+            self.end(out);
+            self.set(out, self.style("tc", Some(self.group)));
+            out.push(marker);
+        }
+        self.end(out);
+    }
+}
+
+fn in_color_group(rule: &ColorRule, group: Option<&str>) -> bool {
+    group
+        .zip(rule.group.as_ref())
+        .is_none_or(|(name, pattern)| pattern.matches(name.as_bytes()))
+}
+
+fn color_split(s: &str, separator: char, nesting: bool) -> (&str, Option<&str>) {
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            _ if c == separator && depth == 0 => return (&s[..i], Some(&s[i + c.len_utf8()..])),
+            '(' if nesting => depth += 1,
+            ')' if nesting => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    (s, None)
+}
+
+fn decode_color(s: &str) -> String {
+    let mut chars = s.chars();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('e' | 'E') => out.push('\x1b'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(c) => out.push(c),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn numeric_order(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
@@ -246,3 +976,7 @@ fn numeric_order(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
     }
     a.len().cmp(&b.len())
 }
+
+#[cfg(test)]
+#[path = "../tests/listing_differential.rs"]
+mod listing_differential;
