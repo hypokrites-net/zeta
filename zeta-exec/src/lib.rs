@@ -8,6 +8,7 @@ macro_rules! key_span {
         let _span = crate::keytrace::span(crate::keytrace::Category::$category);
     };
 }
+
 macro_rules! opt {
     ($name:literal) => {
         const { crate::builtins::OptionId::from_name($name) }
@@ -2739,7 +2740,7 @@ impl<'a> Shell<'a> {
             self.options = opts;
             self.emulation = emulation;
         } else {
-            for id in [opt!("xtrace"), opt!("printexitvalue")] {
+            for id in [opt!("xtrace"), opt!("printexitvalue"), opt!("localoptions")] {
                 if opts.contains_id(id) {
                     self.options.insert_id(id);
                 } else {
@@ -3219,3 +3220,7 @@ fn line_source<'a>(definition: &'a str, body: &List<'_>) -> &'a str {
         &definition[definition.len()..]
     }
 }
+
+#[cfg(test)]
+#[path = "tests/e01options_local_options.rs"]
+mod e01options_local_options;
