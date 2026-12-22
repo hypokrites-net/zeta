@@ -2461,6 +2461,20 @@ impl Shell<'_> {
             ..View::default()
         }
     }
+    pub(super) fn acquire_job_terminal<T>(
+        &mut self,
+        acquire: impl FnOnce() -> io::Result<Option<T>>,
+    ) -> io::Result<Option<T>> {
+        if !self.options.contains_id(opt!("monitor")) {
+            return Ok(None);
+        }
+        let terminal = acquire()?;
+        if terminal.is_none() {
+            self.options.remove_id(opt!("monitor"));
+        }
+        Ok(terminal)
+    }
+
     pub(super) fn monitor_foreground(&self) -> bool {
         cfg!(unix)
             && self.options.contains_id(opt!("monitor"))

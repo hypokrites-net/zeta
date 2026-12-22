@@ -317,7 +317,7 @@ struct Runtime {
     continuation: bool,
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
-    /// The terminal size last given to COLUMNS and LINES.
+    /// The last size reported by the terminal, with zero for unknown axes.
     window: Option<(usize, usize)>,
     /// A foreground job ended and the size could not be read: the next prompt
     /// reads it, over a value the user assigned.

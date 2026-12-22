@@ -34,6 +34,10 @@ pub trait Terminal {
     }
     fn restore(&mut self) -> io::Result<()>;
     fn size(&self) -> io::Result<(usize, usize)>;
+    /// Size reported by the terminal. A zero axis has no reported size.
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
+        self.size()
+    }
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input>;
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
 }
@@ -88,6 +92,9 @@ impl Terminal for Console {
         self.cooked().and(paste)
     }
     fn size(&self) -> io::Result<(usize, usize)> {
+        self.reported_size().map(drawing_size)
+    }
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
         self.dimensions()
     }
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
@@ -110,6 +117,11 @@ impl Terminal for Console {
         self.record_write();
         Ok(())
     }
+}
+
+pub(crate) fn drawing_size((cols, rows): (usize, usize)) -> (usize, usize) {
+    let or = |size, default| if size == 0 { default } else { size };
+    (or(cols, 80), or(rows, 24))
 }
 impl Drop for Console {
     fn drop(&mut self) {
@@ -202,6 +214,15 @@ fn read_query(
     for _ in 0..8192 {
         let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
+        };
+        // A DA1 can follow a submitted line. Allow the console reader to
+        // skip key-up records (a zero timeout stops on the first one),
+        // without waiting out the query deadline on an ordinary Enter.
+        #[cfg(windows)]
+        let left = if matches!(replies.phase, QueryPhase::Submitted) {
+            left.min(Duration::from_millis(1))
+        } else {
+            left
         };
         match term.read(Some(left))? {
             Input::Timeout | Input::Eof => break,
@@ -376,15 +397,27 @@ fn decode_clipboard(encoded: &[u8]) -> Option<Vec<char>> {
     Some(String::from_utf8(bytes).ok()?.chars().collect())
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+enum QueryPhase {
+    #[default]
+    Initial,
+    Host,
+    LocalDa,
+    Submitted,
+}
+
 #[derive(Default)]
 struct Replies {
     // Keep unfinished sequences with typeahead until positively identified.
     keys: Vec<u8>,
     start: usize,
+    #[cfg(windows)]
+    phase: QueryPhase,
 }
 
 impl Replies {
-    /// Return true only for DA1. An ESC inside OSC or DCS may start ST,
+    /// Return true to end negotiation. An ESC inside OSC or DCS may start ST,
     /// so wait for its second byte even across terminal reads.
     fn feed(
         &mut self,
@@ -403,6 +436,9 @@ impl Replies {
         self.keys.push(b);
         let seq = &self.keys[self.start..];
         let complete = match seq {
+            // Don't consume a string belonging to a later widget.
+            #[cfg(windows)]
+            [ESC, b']' | b'P'] if matches!(self.phase, QueryPhase::Submitted) => return true,
             [ESC] | [ESC, b'[' | b']' | b'P'] | [ESC, b'[', b'?'] => false,
             [ESC, b'[', b'?', ..] => !b.is_ascii_digit() && b != b';',
             [ESC, b']' | b'P', ..] => b == 7 || seq[seq.len() - 2] == ESC,
@@ -411,7 +447,25 @@ impl Replies {
         if !complete && seq.len() < 514 {
             return false;
         }
-        if attributes(seq) {
+        let da = attributes(seq);
+        #[cfg(windows)]
+        match self.phase {
+            // ConPTY answers DA1 before the host sees the forwarded queries.
+            // The feature list varies by console version. Only a DA1 at
+            // stream offset zero is local, even across resize events.
+            QueryPhase::Initial if da && self.start == 0 => {
+                self.phase = QueryPhase::LocalDa;
+                self.keys.clear();
+                return false;
+            }
+            QueryPhase::Initial => self.phase = QueryPhase::Host,
+            QueryPhase::Submitted if !da => return true,
+            QueryPhase::LocalDa if matches!(b, b'\r' | b'\n') => {
+                self.phase = QueryPhase::Submitted;
+            }
+            _ => {}
+        }
+        if da {
             self.keys.truncate(self.start);
             return true;
         }
