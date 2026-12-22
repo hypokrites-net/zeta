@@ -7,7 +7,7 @@ mod limits;
 pub(crate) use limits::validate_limit;
 pub(crate) use permissions::{
     ancestor_access, check_access, check_handle_access, file_access, handle_access, handle_owned,
-    id_name, identity, identity_name, owned,
+    id_name, identity, identity_name, owned, user_groups,
 };
 pub(crate) use permissions::{
     check_history_replacement, create_private_history, private_history, same_history_file,
@@ -2318,4 +2318,75 @@ pub(crate) fn open_file_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
         Some(s) => PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(s)),
         None => path,
     })
+}
+
+/// Atomically publish a new snapshot while readers with delete sharing keep
+/// their handles to the old one.
+pub(crate) fn replace_open_file(source: &File, destination: &Path) -> io::Result<()> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
+        FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileRenameInfoEx, ReOpenFile,
+    };
+
+    let name = wide(destination.as_os_str())?;
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let len = (offset + size_of_val(name.as_slice())).max(size_of::<FILE_RENAME_INFO>());
+    let mut info = vec![0usize; len.div_ceil(size_of::<usize>())];
+    let header = info.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the aligned buffer contains the header and its trailing name.
+    unsafe {
+        (*header).Anonymous = FILE_RENAME_INFO_0 {
+            Flags: FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS,
+        };
+        (*header).FileNameLength = ((name.len() - 1) * size_of::<u16>()) as u32;
+        ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            ptr::addr_of_mut!((*header).FileName).cast(),
+            name.len(),
+        );
+    }
+    // SAFETY: source is open, and the newly opened handle is owned by this call.
+    let handle = unsafe {
+        ReOpenFile(
+            source.as_raw_handle(),
+            DELETE | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // The failed tempfile persist restored the temporary attribute.
+    let attrs = FILE_BASIC_INFO {
+        FileAttributes: FILE_ATTRIBUTE_NORMAL,
+        ..Default::default()
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            ptr::from_ref(&attrs).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileRenameInfoEx,
+            header.cast(),
+            len as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

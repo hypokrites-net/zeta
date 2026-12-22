@@ -303,6 +303,12 @@ impl Shell<'_> {
         else {
             return false;
         };
+        // On Windows the evaluator must run the output substitution after
+        // the stage closes its writers. Direct launch drops the evaluator
+        // that queued the consumer before the external command finishes.
+        if cfg!(windows) && self.worker.is_some() && cmd.source.contains(">(") {
+            return false;
+        }
         !name.is_empty()
             && name
                 .bytes()
@@ -734,6 +740,31 @@ impl Shell<'_> {
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::mpsc};
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_with_an_output_substitution_keeps_an_evaluator() {
+        let source = "writer ordinary | writer prefix,>(read line),suffix | writer > >(read line)";
+        let script = zeta_parse::parse(source).unwrap();
+        let mut state = new_runtime("zsh", std::env::temp_dir(), &[]);
+        state.worker = Some(PathBuf::from("worker"));
+        let shell = Shell {
+            script: &script,
+            source,
+            script_aliases: None,
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding: source.source().1,
+            name: "zsh",
+            state: ShellState::Borrowed(&mut state),
+            widget_refresh: None,
+        };
+        let commands = &script.list[0].first.commands;
+        assert!(shell.native_command(&commands[0]));
+        assert!(!shell.native_command(&commands[1]));
+        assert!(!shell.native_command(&commands[2]));
+    }
 
     #[test]
     fn closed_stdout_native_setup_reports_on_the_stage_line() {

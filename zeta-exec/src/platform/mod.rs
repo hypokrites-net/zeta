@@ -78,11 +78,11 @@ pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair}
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{clone_tty, get_limit, set_limit};
 #[cfg(unix)]
-pub(crate) use unix::{primary_group, sync_files, user_groups};
+pub(crate) use unix::{primary_group, sync_files};
 #[cfg(all(test, windows))]
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
-pub(crate) use windows::{chmod, mirror_external_chmod, mkdir, owned};
+pub(crate) use windows::{chmod, mirror_external_chmod, mkdir, owned, replace_open_file};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
@@ -95,7 +95,7 @@ pub(crate) enum ReadEvent {
 #[cfg(test)]
 pub(crate) use logins::FixtureLogins;
 pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
-pub(crate) use os::{check_access, file_access, id_name, identity, identity_name};
+pub(crate) use os::{check_access, file_access, id_name, identity, identity_name, user_groups};
 pub(crate) use os::{drop_privileges, privileged};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::lock_whole_file;

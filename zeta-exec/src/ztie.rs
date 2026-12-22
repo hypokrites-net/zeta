@@ -76,7 +76,21 @@ impl Database {
         let mut tmp = crate::temp::create(parent, || tempfile::NamedTempFile::new_in(parent))?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
+        #[cfg(not(windows))]
         tmp.persist(&self.path).map_err(|e| e.error)?;
+        #[cfg(windows)]
+        if let Err(mut failure) = tmp.persist(&self.path) {
+            use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+            if !matches!(
+                failure.error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+            ) {
+                return Err(failure.error.into());
+            }
+            platform::replace_open_file(failure.file.as_file(), &self.path)?;
+            failure.file.disable_cleanup(true);
+        }
         Ok(())
     }
 }
