@@ -378,18 +378,23 @@ mod tests {
 
     #[test]
     fn removing_punctuation_names_fails() {
-        let dash = DOC.replace(
-            "`- builtin command exec noglob nocorrect`",
-            "`builtin command exec noglob nocorrect`",
+        // `-` exists since T1768, so its row is made a gap again here.
+        let gaps = GAPS.replace(
+            "| Exists | `- builtin command exec noglob`",
+            "| Partial | `- builtin command exec noglob`",
         );
-        assert_ne!(dash, DOC);
-        let dash_problems = problems_for(&dash);
-        assert!(
-            dash_problems
-                .iter()
-                .any(|problem| problem == "-: no workflow classification"),
-            "{dash_problems:#?}"
+        assert_ne!(gaps, GAPS);
+        let missing = "-: no workflow classification".to_string();
+        let named = DOC.replace(
+            "| core | `nocorrect` |",
+            "| core | `- builtin command exec noglob nocorrect` |",
         );
+        assert_ne!(named, DOC);
+        assert!(!classification_problems(&gaps, &named, CHANGELOG).contains(&missing));
+        let dash = named.replace("`- builtin command", "`builtin command");
+        assert_ne!(dash, named);
+        let dash_problems = classification_problems(&gaps, &dash, CHANGELOG);
+        assert!(dash_problems.contains(&missing), "{dash_problems:#?}");
         let bracket = DOC.replace("`test [ let`", "`test let`");
         assert_ne!(bracket, DOC);
         let bracket_problems = problems_for(&bracket);

@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `cd old new` goes to the current directory with the first `old` replaced by `new`, `chdir` is another name for `cd`, and `cd -` prints nothing in scripts, all as in zsh 5.9.3. `echotc cm` takes the line before the column. On Windows a script without a shebang runs with `sh` whatever `PATH` says, and `zpty` no longer reports empty lines when the console repaints a screen that was just cleared.
+
 - On Windows, `usergroups` lists the groups of the user's token, `$GID` is the primary group's relative ID, a database tied with `ztie` is replaced while others read it, and `>(...)` works in every stage of a pipeline.
 
 - `GLOB_COMPLETE`, `SINGLE_LINE_ZLE`, `COMBINING_CHARS` and `MAIL_WARNING` act as in zsh, so every option name has its effect. With `COMBINING_CHARS` off, as by default, a combining mark is shown as `<0301>`. New mail in `MAIL` or `MAILPATH` is reported before a prompt.
