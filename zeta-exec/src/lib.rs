@@ -379,6 +379,7 @@ struct Runtime {
     argzero: Vec<u8>,
     invocation_name: Vec<u8>,
     shell_pid: u32,
+    parent_pid: usize,
     previous_arg: Vec<u8>,
     line: usize,
     options: builtins::ShellOptions,
@@ -1025,6 +1026,7 @@ fn runtime_from_environment(
         argzero: name.as_bytes().to_vec(),
         invocation_name: name.as_bytes().to_vec(),
         shell_pid: std::process::id(),
+        parent_pid: platform::readiness::parent_pid(),
         previous_arg: vec![],
         line: 1,
         options: {

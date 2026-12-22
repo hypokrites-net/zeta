@@ -300,6 +300,7 @@ fn unquote(s: &[u8]) -> Vec<u8> {
 // groups is a bare qualifier. Slash inside the pair is a file-type test.
 pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<usize> {
     let mut open = None;
+    let mut chain = None;
     let mut nested = 0;
     let mut explicit = false;
     let mut ksh_operator = false;
@@ -314,18 +315,25 @@ pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -
             b'\\' => escaped = true,
             b'(' if explicit => nested += 1,
             b'(' => {
-                open = (!ksh_operator).then_some(i);
+                // An explicit qualifier takes precedence over a ksh group.
                 explicit = extended && s[i + 1..].starts_with(b"#q");
+                open = (explicit || !ksh_operator).then_some(i);
             }
             b')' if nested > 0 => nested -= 1,
             b'|' if explicit => {}
             b'|' => open = None,
             b')' if i + 1 == s.len() => {
-                return open.filter(|&j| {
+                return chain.or(open).filter(|&j| {
                     bare && s[j + 1] != b'#' || extended && s[j + 1..].starts_with(b"#q")
                 });
             }
             b')' => {
+                // Adjacent (#q...) groups form one list of qualifiers.
+                chain = if explicit && s[i + 1..].starts_with(b"(#q") {
+                    chain.or(open)
+                } else {
+                    None
+                };
                 open = None;
                 explicit = false;
             }
@@ -393,6 +401,7 @@ impl Qualifiers {
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
             match b {
+                b')' if s.starts_with(b"(#q") => s = &s[3..],
                 b',' => {
                     alternatives.push(std::mem::take(&mut q));
                     negate = false;
