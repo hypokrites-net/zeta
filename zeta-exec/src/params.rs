@@ -356,77 +356,77 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
     }
 }
 
-// zsh's special parameters (params.c): assigning one never warns WARN_NESTED_VAR.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpecialType {
+    Scalar,
+    Integer,
+    Seconds,
+}
+
+impl SpecialType {
+    pub(super) fn numeric(self) -> bool {
+        matches!(self, Self::Integer | Self::Seconds)
+    }
+}
+
+// The core scalar and integer bindings retain their declared type. SECONDS
+// starts as an integer and also supports the two floating-point formats.
+pub(super) fn special_type(name: &str) -> Option<SpecialType> {
+    Some(match name {
+        "SECONDS" => SpecialType::Seconds,
+        "!"
+        | "#"
+        | "$"
+        | "?"
+        | "ARGC"
+        | "COLUMNS"
+        | "EGID"
+        | "ERRNO"
+        | "EUID"
+        | "FUNCNEST"
+        | "GID"
+        | "HISTCMD"
+        | "HISTSIZE"
+        | "LINENO"
+        | "LINES"
+        | "OPTIND"
+        | "PPID"
+        | "RANDOM"
+        | "SAVEHIST"
+        | "SHLVL"
+        | "status"
+        | "TRY_BLOCK_ERROR"
+        | "TRY_BLOCK_INTERRUPT"
+        | "TTYIDLE"
+        | "UID"
+        | "ZLE_RPROMPT_INDENT"
+        | "ZSH_SUBSHELL" => SpecialType::Integer,
+        "-" | "0" | "_" | "CDPATH" | "FIGNORE" | "FPATH" | "HISTCHARS" | "histchars" | "HOME"
+        | "IFS" | "KEYBOARD_HACK" | "LANG" | "LC_ALL" | "LC_COLLATE" | "LC_CTYPE"
+        | "LC_MESSAGES" | "LC_NUMERIC" | "LC_TIME" | "MAILPATH" | "MANPATH" | "MODULE_PATH"
+        | "NULLCMD" | "OPTARG" | "PATH" | "POSTEDIT" | "PROMPT" | "prompt" | "PROMPT2"
+        | "PROMPT3" | "PROMPT4" | "PS1" | "PS2" | "PS3" | "PS4" | "PSVAR" | "READNULLCMD"
+        | "RPROMPT" | "RPROMPT2" | "RPS1" | "RPS2" | "SPROMPT" | "TERM" | "TERMINFO"
+        | "TERMINFO_DIRS" | "USERNAME" | "WORDCHARS" | "ZSH_EVAL_CONTEXT" => SpecialType::Scalar,
+        _ => return None,
+    })
+}
+
+// Other names that suppress WARN_NESTED_VAR.
 const SPECIAL_PARAMETERS: &[&str] = &[
     "argv",
     "pipestatus",
     "PWD",
     "OLDPWD",
-    "RANDOM",
-    "SECONDS",
-    "USERNAME",
-    "UID",
-    "EUID",
-    "GID",
-    "EGID",
-    "HISTCHARS",
-    "histchars",
-    "HISTSIZE",
-    "SAVEHIST",
-    "IFS",
-    "PATH",
     "path",
-    "CDPATH",
     "cdpath",
-    "FPATH",
     "fpath",
-    "MANPATH",
     "manpath",
-    "MAILPATH",
     "mailpath",
-    "MODULE_PATH",
     "module_path",
-    "PSVAR",
     "psvar",
-    "TERM",
-    "TERMINFO",
-    "TERMINFO_DIRS",
-    "WORDCHARS",
-    "KEYBOARD_HACK",
-    "LANG",
-    "LC_ALL",
-    "LC_COLLATE",
-    "LC_CTYPE",
-    "LC_MESSAGES",
-    "LC_NUMERIC",
-    "LC_TIME",
-    "HOME",
-    "PROMPT",
-    "PROMPT2",
-    "PROMPT3",
-    "PROMPT4",
-    "PS1",
-    "PS2",
-    "PS3",
-    "PS4",
-    "RPS1",
-    "RPS2",
-    "RPROMPT",
-    "RPROMPT2",
-    "SPROMPT",
-    "TRY_BLOCK_ERROR",
-    "TRY_BLOCK_INTERRUPT",
-    "ERRNO",
-    "SHLVL",
     "signals",
-    "COLUMNS",
-    "LINES",
-    "NULLCMD",
-    "READNULLCMD",
-    "POSTEDIT",
     "TMPPREFIX",
-    "OPTIND",
-    "OPTARG",
     "ZSH_EXEPATH",
     "funcstack",
     "funcfiletrace",
@@ -516,10 +516,14 @@ pub(crate) struct Parameter {
     pub unique: bool,
     pub tagged: bool,
     pub hide_special: bool,
+    // An explicit -h is visible in expansion. Detaching a local from a
+    // special or private binding can outlive the attribute itself.
+    pub hide_attribute: bool,
     // Set only on the binding supplied by zsh/parameter. A local declaration
     // with the same name starts with the ordinary parameter defaults.
     pub live: bool,
     pub hide_value: bool,
+    pub named_directory: bool,
     pub reference_depth: Option<usize>,
     pub reference_upscope: bool,
     pub reference_expired: bool,
@@ -1507,7 +1511,7 @@ impl Shell<'_> {
         }
         self.store_single(name, param)
     }
-    pub(super) fn store_single(&mut self, name: &str, param: Parameter) -> Result<()> {
+    pub(super) fn store_single(&mut self, name: &str, mut param: Parameter) -> Result<()> {
         if param.exported && !param.unset && matches!(param.data, Data::Scalar(_)) {
             let mut bytes = param.data.clone().scalar();
             match param.case {
@@ -1535,6 +1539,26 @@ impl Shell<'_> {
             // On Windows an array named "outer" shares an environment slot
             // with the exported scalar "OUTER". Only its scalar owns the slot.
             self.environment.remove(name);
+        }
+        let auto_name = self.options.contains_id(opt!("autonamedirs"));
+        if (auto_name || param.named_directory)
+            && self.options.contains_id(opt!("interactive"))
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
+        {
+            let key = name.as_bytes();
+            if auto_name || self.named_dirs.contains_key(key) {
+                if let Data::Scalar(bytes) = &param.data
+                    && !param.unset
+                    && param.number == Numeric::None
+                    && param.reference_depth.is_none()
+                    && let Some(path) = named_directory_path(bytes)
+                {
+                    self.named_dirs.insert(key.into(), path.into());
+                    param.named_directory = true;
+                } else if param.named_directory || matches!(param.data, Data::Scalar(_)) {
+                    self.named_dirs.remove(key);
+                }
+            }
         }
         self.update_prompt_peers(name, &param);
         self.variables.insert(name.to_owned(), param);
@@ -1739,10 +1763,7 @@ impl Shell<'_> {
                 };
                 p.tied_to = Some((peer.to_owned(), b':'));
             }
-            if !matches!(
-                name,
-                "-" | "@" | "*" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context"
-            ) {
+            if special_type(name).is_some_and(SpecialType::numeric) {
                 p.number = Numeric::Integer(10);
             }
             return p;
@@ -1803,6 +1824,9 @@ impl Shell<'_> {
                 ..Default::default()
             }
         });
+        if p.number == Numeric::None && special_type(name).is_some_and(SpecialType::numeric) {
+            p.number = Numeric::Integer(10);
+        }
         if self.is_path_tie(name)
             && let Some(peer) = special_tie_partner(name)
         {
@@ -1906,6 +1930,7 @@ impl Shell<'_> {
             || self.declaring
             || self.scopes.is_empty()
             || readonly_special(name)
+            || special_type(name).is_some()
             || SPECIAL_PARAMETERS.contains(&name)
             || self.get(name).is_none()
             || self
@@ -2283,9 +2308,7 @@ impl Shell<'_> {
             return Ok(());
         }
         let mut param = self.for_update(name)?;
-        if matches!(name, "HISTSIZE" | "SAVEHIST")
-            || name == "ZLE_RPROMPT_INDENT" && !param.hide_special
-        {
+        if matches!(name, "HISTSIZE" | "SAVEHIST" | "ZLE_RPROMPT_INDENT") && !param.hide_special {
             param.number = Numeric::Integer(10);
             if append && param.numeric_value.is_none() {
                 let previous = self.get(name).map(Data::scalar).unwrap_or_default();
@@ -2542,7 +2565,7 @@ impl Shell<'_> {
                 data = Data::Scalar(value.into_bytes());
             }
             match name {
-                "HISTSIZE" | "SAVEHIST" => {
+                "HISTSIZE" | "SAVEHIST" if !param.hide_special => {
                     let n = param
                         .numeric_value
                         .unwrap_or(arithmetic::Number::Int(0))
@@ -3055,6 +3078,19 @@ impl Shell<'_> {
             Data::Array(slice)
         }))
     }
+}
+
+fn named_directory_path(bytes: &[u8]) -> Option<&[u8]> {
+    let path = std::path::Path::new(word::native(bytes).ok()?);
+    if !(bytes.starts_with(b"/") || path.is_absolute()) || bytes.contains(&0) {
+        return None;
+    }
+    let end = if path.parent().is_some() {
+        bytes.iter().rposition(|&b| !directory_separator(b))? + 1
+    } else {
+        bytes.len()
+    };
+    Some(&bytes[..end])
 }
 
 pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {

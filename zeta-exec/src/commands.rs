@@ -811,6 +811,7 @@ impl Shell<'_> {
         if default_path || Path::new(name).file_name() != Some(name) {
             let mut env = self.environment.clone();
             env.use_default_path = default_path;
+            env.path_dirs = self.options.contains_id(opt!("pathdirs"));
             return platform::find_executable(name, &self.cwd, &env);
         }
         let t = self.command_table().as_ref()?.clone();

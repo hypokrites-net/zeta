@@ -847,7 +847,17 @@ fn script_command(path: &Path, cwd: &Path, env: &Environment) -> Option<(PathBuf
             )
         }
     };
-    Some((find_executable(OsStr::new(name), cwd, env)?, arg))
+    let interpreter = find_executable(OsStr::new(name), cwd, env).or_else(|| {
+        if name.strip_prefix('/')? != "bin/sh" {
+            return None;
+        }
+        // An absolute POSIX sh shebang should still work after the shell's
+        // PATH changes. Find the native sh installed on the host's PATH.
+        let mut host = env.clone();
+        host.use_default_path = true;
+        find_executable(OsStr::new("sh.exe"), cwd, &host)
+    })?;
+    Some((interpreter, arg))
 }
 
 #[test]

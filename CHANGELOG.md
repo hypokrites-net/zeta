@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `AUTO_NAME_DIRS` names the directory of a parameter set to an absolute path, and `PATH_DIRS` looks for `dir/command` below the `path` directories. Any option can be given as `--name` on the command line. Special parameters keep their type (`typeset +i UID` is refused) unless they are local and hidden with `-h`.
+
 - Startup files run one command at a time as in zsh: an error skips the rest of its command or file, an alias or option takes effect from the next line, and a file with one very long command starts quickly. `sh` and `ksh` read `profile`, `.profile` and `$ENV`; `-s`, `+i` and other single letters work in any order and with `+`. Completion functions see `compstate[unambiguous]`.
 
 - `alias +g`, `+r`, `+s`, `+m` and `alias +` list only the names, and an unknown option of `alias` or `unalias` is named in the error. `alias -L` warns about a name that cannot be written as a definition. A function whose name comes from an alias is refused unless `ALIAS_FUNC_DEF` is set. `nocorrect` with no command after it is a syntax error in `then` and `do` bodies too.

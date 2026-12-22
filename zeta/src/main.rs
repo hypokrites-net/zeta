@@ -132,16 +132,24 @@ fn run(
                 .map_err(|e| (1, e.to_string()))?;
                 return Ok(0);
             }
-            Some("-o" | "+o") => {
-                let Some((option, rest)) = tail.split_first() else {
-                    return Err((1, "zeta: missing option name".into()));
+            Some(flag)
+                if matches!(flag, "-o" | "+o")
+                    || flag.strip_prefix("--").is_some_and(|name| {
+                        zeta_exec::compat::option_support(name)
+                            != zeta_exec::compat::OptionSupport::Unknown
+                    }) =>
+            {
+                let (option, rest) = if let Some(name) = flag.strip_prefix("--") {
+                    (std::borrow::Cow::Borrowed(name), tail)
+                } else {
+                    let Some((option, rest)) = tail.split_first() else {
+                        return Err((1, "zeta: missing option name".into()));
+                    };
+                    (option.to_string_lossy(), rest)
                 };
-                let normalized = option
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .replace('_', "");
+                let normalized = option.to_ascii_lowercase().replace('_', "");
                 let positive = normalized.strip_prefix("no");
-                let enabled = (arg == "-o") != positive.is_some();
+                let enabled = (flag != "+o") != positive.is_some();
                 let option_name = positive.unwrap_or(&normalized);
                 match option_name {
                     _ if invocation.set_named(option_name, enabled) => {}
@@ -151,12 +159,9 @@ fn run(
                     _ if zeta_exec::compat::option_support(&normalized)
                         == zeta_exec::compat::OptionSupport::Unknown =>
                     {
-                        return Err((
-                            1,
-                            format!("zeta: no such option: {}", option.to_string_lossy()),
-                        ));
+                        return Err((1, format!("zeta: no such option: {option}")));
                     }
-                    _ => options.push((normalized, arg == "-o")),
+                    _ => options.push((normalized, flag != "+o")),
                 }
                 args = rest;
                 saw_option = true;

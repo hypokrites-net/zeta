@@ -88,11 +88,9 @@ pub enum OptionSupport {
 
 /// Options zeta keeps as state only; mirrors docs/option-consumers.md.
 const STATE_ONLY: &[&str] = &[
-    "autonamedirs",
     "combiningchars",
     "globcomplete",
     "mailwarning",
-    "pathdirs",
     "singlelinezle",
 ];
 
