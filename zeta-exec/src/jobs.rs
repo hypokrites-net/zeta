@@ -69,6 +69,7 @@ struct WorkerState {
     global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     suffix_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
+    dir_stack: Shared<Vec<Vec<u8>>>,
 }
 struct WorkerLaunch {
     state: WorkerState,
@@ -285,6 +286,7 @@ impl WorkerState {
             global_aliases: sh.global_aliases.clone(),
             suffix_aliases: sh.suffix_aliases.clone(),
             named_dirs: sh.named_dirs.clone(),
+            dir_stack: sh.dir_stack.clone(),
         }
     }
     fn source(
@@ -303,6 +305,14 @@ impl WorkerState {
         for (name, dir) in self.named_dirs.iter() {
             src.extend(b"hash -d -- ");
             literal(&mut src, &[name.as_slice(), b"=", dir.as_slice()].concat());
+            src.push(b'\n');
+        }
+        if !self.dir_stack.is_empty() {
+            src.extend(b"dirs --");
+            for dir in self.dir_stack.iter() {
+                src.push(b' ');
+                literal(&mut src, dir);
+            }
             src.push(b'\n');
         }
         for (name, p) in self.variables.iter() {
@@ -863,6 +873,13 @@ impl Table {
         marks.observe();
         let mut entries = BTreeMap::new();
         for (&id, job) in &self.entries {
+            if name == "jobdirs" {
+                entries.insert(
+                    id.to_string().into_bytes(),
+                    word::directory_bytes(&job.cwd).to_vec(),
+                );
+                continue;
+            }
             let value = if name == "jobtexts" {
                 job.text.clone()
             } else {
@@ -3030,6 +3047,41 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn jobdirs_keeps_each_jobs_starting_directory() {
+        let mut session = monitored_session();
+        let sh = &mut session.shell;
+        let first = sh.cwd.clone();
+        Simulated::insert(&mut sh.jobs, 47, "one", None);
+        let second = first.join("elsewhere");
+        Simulated::insert(&mut sh.jobs, 48, "two", None);
+        sh.jobs.entries.get_mut(&1).unwrap().cwd = first.clone();
+        sh.jobs.entries.get_mut(&2).unwrap().cwd = second.clone();
+        let expected = [(b"1", first), (b"2", second)]
+            .map(|(id, dir)| (id.to_vec(), word::directory_bytes(&dir).to_vec()));
+        assert_eq!(
+            sh.get("jobdirs"),
+            Some(Data::association(BTreeMap::from(expected)))
+        );
+    }
+
+    #[test]
+    fn worker_state_carries_the_directory_stack() {
+        let mut session = monitored_session();
+        let sh = &mut session.shell;
+        sh.dir_stack = Shared::new(vec![b"/a b".to_vec(), b"/c".to_vec()]);
+        let prelude = WorkerState::capture(sh, true)
+            .source(false, &mut Vec::new(), &mut Vec::new())
+            .unwrap();
+        sh.dir_stack = Shared::default();
+        let line = prelude
+            .split(|&b| b == b'\n')
+            .find(|line| line.starts_with(b"dirs "))
+            .unwrap();
+        sh.evaluate(line, "zsh", &session.fds).unwrap();
+        assert_eq!(*sh.dir_stack, [b"/a b".to_vec(), b"/c".to_vec()]);
     }
 
     #[test]

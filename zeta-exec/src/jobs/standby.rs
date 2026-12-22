@@ -73,6 +73,7 @@ impl Baseline {
             || self.state.global_aliases != sh.global_aliases
             || self.state.suffix_aliases != sh.suffix_aliases
             || self.state.named_dirs != sh.named_dirs
+            || self.state.dir_stack != sh.dir_stack
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.ignored.iter().ne(worker_ignores(sh, true)))
     }
@@ -633,6 +634,18 @@ pub(super) fn run_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_directory_stack_retires_a_standby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        let base = Baseline::capture(sh);
+        assert!(base.compatible(sh));
+        sh.dir_stack = Shared::new(vec![b"/x".to_vec()]);
+        assert!(!base.compatible(sh));
+    }
 
     #[cfg(windows)]
     #[test]

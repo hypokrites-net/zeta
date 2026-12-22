@@ -896,6 +896,19 @@ impl Shell<'_> {
         }))
     }
 
+    /// Whether the word `private` runs zsh/param/private's builtin. A function
+    /// of that name comes first, as it does for any other builtin.
+    fn declares_private(&self, precommand: Option<&str>) -> bool {
+        (match precommand {
+            Some("command") => false,
+            Some("builtin") => true,
+            _ => {
+                !self.functions.contains_key(b"private".as_slice())
+                    && !self.disabled.builtins.contains(b"private".as_slice())
+            }
+        }) && self.modules.available('b', "private")
+    }
+
     fn unset_parameter(
         &mut self,
         name: &str,
@@ -905,23 +918,36 @@ impl Shell<'_> {
         if index.is_none()
             && !self.variables.contains_key(name)
             && !self.scopes.iter().any(|scope| scope.contains_key(name))
-            && self.modules.unset_parameter(name)?
         {
-            return Ok(());
-        }
-        if name == "options"
-            && !self.variables.contains_key(name)
-            && self.modules.resolve('p', name)
-            && let Some(index) = index
-        {
-            let key = self.scalar(index, fds)?;
-            let name = String::from_utf8_lossy(&key)
-                .to_ascii_lowercase()
-                .replace('_', "");
-            if OPTION_NAMES.contains(&option_key(&name).0) {
-                self.set_option_entry(&key, b"off", fds);
+            let hidden = self
+                .modules
+                .unset_parameter(name)
+                .inspect_err(|_| self.abort_expansion())?;
+            if hidden {
+                if name == "dirstack" {
+                    self.dir_stack = Shared::default();
+                }
+                return Ok(());
             }
-            return Ok(());
+        }
+        if let Some(index) = index
+            && let Some(table) = self.table_parameter(name)
+            && !(table.array && !table.readonly)
+        {
+            self.modules.resolve('p', name);
+            let key = self.scalar(index, fds)?;
+            if self.current(name).readonly {
+                self.abort_expansion();
+                return Err(Fault::error(format!(
+                    "read-only variable: {}",
+                    if table.array {
+                        name.into()
+                    } else {
+                        String::from_utf8_lossy(&key)
+                    }
+                )));
+            }
+            return self.unset_table_entry(name, &key, fds);
         }
         if matches!(name, ".zle.sgr" | ".zle.esc")
             && !self.variables.contains_key(name)
@@ -953,6 +979,7 @@ impl Shell<'_> {
         }
         let mut p = self.for_update(name)?;
         if p.readonly {
+            self.abort_expansion();
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
         if let Some(index) = index {
@@ -1006,7 +1033,7 @@ impl Shell<'_> {
             self.unset_tied_peer(name, &p);
             let storage = params::path_scalar(name).unwrap_or(name);
             if name == "NULLCMD"
-                || (name == "options" || p.hide_special)
+                || (modules::table_parameter(name).is_some() || p.hide_special)
                     && self.scopes.iter().any(|scope| scope.contains_key(name))
             {
                 self.variables.insert(
@@ -1084,6 +1111,9 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        if !self.variables.contains_key(name) {
+            self.modules.revive_parameter(name);
+        }
         let mut p = self.for_update(name)?;
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
@@ -1092,7 +1122,7 @@ impl Shell<'_> {
             let map = Arc::make_mut(map);
             if !append {
                 map.clear();
-            } else if p.live_options {
+            } else if p.live && params::set_by_entry(name) {
                 // An alias in the update can refer to an option under another
                 // key. Reapplying untouched entries would undo that change.
                 let keys: HashSet<_> = items
@@ -1223,9 +1253,7 @@ impl Shell<'_> {
                                 .is_some_and(|n| {
                                     !self.disabled.builtins.contains(n.as_bytes())
                                         && DECLARATIONS.contains(&n)
-                                        || (n == "private"
-                                            && precommand != Some("command")
-                                            && self.modules.available('b', "private"))
+                                        || n == "private" && self.declares_private(precommand)
                                 });
                         }
                         if declaring && !self.options.contains_id(opt!("kshtypeset")) {
@@ -1401,7 +1429,7 @@ impl Shell<'_> {
                     && let Some(old) = self.variables.get(base)
                     && matches!(old.data, Data::Array(_) | Data::Association(_))
                     && old.tied_to.is_none()
-                    && !old.live_options
+                    && !old.live
                     && !old.readonly
                 {
                     self.variables.remove(base);
@@ -1540,9 +1568,9 @@ impl Shell<'_> {
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
             && !self.disabled.builtins.contains(name.as_bytes())
             && (DECLARATIONS.contains(&name)
-                || (name == "private"
-                    && cmd.precommand != Some("command")
-                    && self.modules.resolve('b', "private")))
+                || name == "private"
+                    && self.declares_private(cmd.precommand)
+                    && self.modules.resolve('b', "private"))
         {
             return self
                 .declarations(name, cmd.declaration, fds)
@@ -1801,7 +1829,8 @@ impl Shell<'_> {
                     .into_iter()
                     .filter(|n| pattern.matches(n.as_bytes()))
                 {
-                    let p = self.current(name);
+                    let mut p = self.current(name);
+                    p.hide_special |= self.table_parameter(name).is_some();
                     if p.unset && !(remove == "m" && p.declared) {
                         continue;
                     }
@@ -1920,6 +1949,7 @@ impl Shell<'_> {
                 continue;
             }
             let mut p = self.current(name);
+            let table = self.table_parameter(name);
             if flags.contains('p') {
                 if !self.variables.contains_key(name) && self.get(name).is_none() {
                     if self.scopes.iter().any(|scope| scope.contains_key(name)) {
@@ -1938,6 +1968,15 @@ impl Shell<'_> {
                         self.line,
                     );
                     continue;
+                }
+                // The values of the zsh/parameter specials belong to their
+                // module: zsh lists the writable ones without a value.
+                if let Some(table) = table {
+                    if table.readonly {
+                        continue;
+                    }
+                    p.hide_special = true;
+                    p.unset = true;
                 }
                 let mut out = platform::file(fds, 1)?;
                 // zsh makes the zle parameters at the widget's own level.
@@ -2218,7 +2257,24 @@ impl Shell<'_> {
                 p.numeric_value
                     .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()))
             });
-            self.store_param(name, p, fds)?;
+            let table = table.filter(|_| {
+                self.scopes
+                    .last()
+                    .is_none_or(|scope| !scope.contains_key(name))
+            });
+            if let Some(table) = table {
+                if table.array != matches!(p.data, Data::Array(_)) || p.number != Numeric::None {
+                    self.abort_expansion();
+                    return Err(Fault {
+                        builtin: Some("typeset"),
+                        ..Fault::error(format!("{name}: can't change type of a special parameter"))
+                    });
+                }
+                let (frozen, _) = self.modules.table_marks(name);
+                self.modules.mark_table(name, frozen, p.unique);
+            } else {
+                self.store_param(name, p, fds)?;
+            }
             let declaring = std::mem::replace(&mut self.declaring, true);
             let set = if let Some((v, append)) = value {
                 self.initialize(&target, v, append, fds)
@@ -2229,7 +2285,10 @@ impl Shell<'_> {
             };
             self.declaring = declaring;
             set?;
-            if readonly {
+            if readonly && table.is_some() {
+                let (_, unique) = self.modules.table_marks(name);
+                self.modules.mark_table(name, true, unique);
+            } else if readonly {
                 self.variables.get_mut(name).unwrap().readonly = true;
             }
         }
@@ -2264,7 +2323,7 @@ impl Shell<'_> {
         let (path, searched) = self
             .resolve_directory_operand(PathBuf::from(native), physical, false)
             .ok()?;
-        let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
+        let mut stack = self.dir_stack.to_vec();
         if self.options.contains_id(opt!("autopushd")) {
             stack.insert(0, word::directory_bytes(&self.cwd));
         }
@@ -2344,7 +2403,7 @@ impl Shell<'_> {
         if args.len() > 1 {
             return Err(Fault::error("too many arguments"));
         }
-        let mut stack = self.get("dirstack").map(Data::fields).unwrap_or_default();
+        let mut stack = self.dir_stack.to_vec();
         let index = match args {
             [arg] => self.directory_index(arg, stack.len())?,
             _ => None,
@@ -2366,7 +2425,7 @@ impl Shell<'_> {
                     Ok((path, _)) => path,
                     Err(error) => {
                         // zsh discards an inaccessible entry when popping it.
-                        self.assign("dirstack", Data::Array(stack), false, fds)?;
+                        self.dir_stack = Shared::new(stack);
                         return Err(error);
                     }
                 }
@@ -2452,9 +2511,7 @@ impl Shell<'_> {
         {
             stack.remove(i);
         }
-        if !stack.is_empty() || self.get("dirstack").is_some() {
-            self.assign("dirstack", Data::Array(stack), false, fds)?;
-        }
+        self.dir_stack = Shared::new(stack);
         self.environment.set("PWD", path.as_os_str());
         self.cwd_anchor = platform::DirectoryAnchor::open(&path).map(Arc::new);
         let old = std::mem::replace(&mut self.cwd, path);
@@ -2484,11 +2541,9 @@ impl Shell<'_> {
             .get("DIRSTACKSIZE")
             .map(|v| params::imported_integer(&v.scalar()))
             && size > 0
-            && let Some(Data::Array(mut entries)) = self.get("dirstack")
-            && entries.len() >= size.max(2) as usize
+            && self.dir_stack.len() >= size.max(2) as usize
         {
-            entries.truncate((size.max(2) - 1) as usize);
-            self.assign("dirstack", Data::Array(entries), false, fds)?;
+            self.dir_stack.truncate((size.max(2) - 1) as usize);
         }
         Ok(0)
     }
@@ -2522,6 +2577,10 @@ impl Shell<'_> {
             }
             return self.builtin_autoload_failure(fds);
         };
+        // `private` runs as a declaration, before this lookup.
+        if id == Id::Private {
+            return None;
+        }
         if let Some(feature) = id.module_feature() {
             if !self.modules.resolve_feature('b', name, Some(feature)) {
                 return self.builtin_autoload_failure(fds);
@@ -3165,20 +3224,14 @@ impl Shell<'_> {
                 && let Some(i) = a.iter().position(|&b| b == b'=')
             {
                 let key = &a[..i];
-                if suffix {
-                    self.disabled.suffix.remove(key);
-                    self.suffix_aliases.insert(key.into(), a[i + 1..].into());
-                    continue;
-                }
-                self.disabled.aliases.remove(key);
-                self.disabled.global.remove(key);
-                if global {
-                    self.aliases.remove(key);
-                    self.global_aliases.insert(key.into(), a[i + 1..].into());
+                let table = if suffix {
+                    "saliases"
+                } else if global {
+                    "galiases"
                 } else {
-                    self.global_aliases.remove(key);
-                    self.aliases.insert(key.into(), a[i + 1..].into());
-                }
+                    "aliases"
+                };
+                self.define_alias(table, key, &a[i + 1..]);
                 continue;
             }
             if flags.contains('m') {
@@ -4944,10 +4997,45 @@ pub(super) struct Disabled {
     pub words: u64,
     pub patterns: u16,
     pub builtins: std::collections::BTreeSet<Vec<u8>>,
-    aliases: SharedMap<Vec<u8>, Vec<u8>>,
-    global: SharedMap<Vec<u8>, Vec<u8>>,
-    suffix: SharedMap<Vec<u8>, Vec<u8>>,
+    pub aliases: SharedMap<Vec<u8>, Vec<u8>>,
+    pub global: SharedMap<Vec<u8>, Vec<u8>>,
+    pub suffix: SharedMap<Vec<u8>, Vec<u8>>,
     pub functions: functions::Functions,
+}
+
+impl Runtime {
+    /// An alias table by the zsh/parameter name that shows it.
+    pub(super) fn alias_table(&mut self, name: &str) -> Option<&mut SharedMap<Vec<u8>, Vec<u8>>> {
+        Some(match name {
+            "aliases" => &mut self.aliases,
+            "galiases" => &mut self.global_aliases,
+            "saliases" => &mut self.suffix_aliases,
+            "dis_aliases" => &mut self.disabled.aliases,
+            "dis_galiases" => &mut self.disabled.global,
+            "dis_saliases" => &mut self.disabled.suffix,
+            _ => return None,
+        })
+    }
+
+    /// Regular and global aliases, enabled or not, share one set of names.
+    /// Suffix aliases have their own. A new alias replaces its namesake.
+    pub(super) fn define_alias(&mut self, name: &str, key: &[u8], value: &[u8]) {
+        let family: &[&str] = if name.ends_with("saliases") {
+            &["saliases", "dis_saliases"]
+        } else {
+            &["aliases", "galiases", "dis_aliases", "dis_galiases"]
+        };
+        for &member in family {
+            let Some(table) = self.alias_table(member) else {
+                continue;
+            };
+            if member == name {
+                table.insert(key.into(), value.into());
+            } else if table.contains_key(key) {
+                table.remove(key);
+            }
+        }
+    }
 }
 
 impl Shell<'_> {

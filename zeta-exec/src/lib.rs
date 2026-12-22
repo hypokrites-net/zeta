@@ -350,6 +350,8 @@ struct Runtime {
     // The directory cd last entered, found again if renamed under the shell.
     cwd_anchor: Option<Arc<platform::DirectoryAnchor>>,
     old_cwd: Option<PathBuf>,
+    // pushd's saved directories, nearest first, without the current one.
+    dir_stack: Shared<Vec<Vec<u8>>>,
     disabled: builtins::Disabled,
     functions: functions::Functions,
     callstack: Shared<Vec<CallFrame>>,
@@ -997,6 +999,7 @@ fn runtime_from_environment(
         cwd,
         cwd_anchor: None,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
+        dir_stack: Default::default(),
         disabled: Default::default(),
         functions: Default::default(),
         callstack: Default::default(),
@@ -2991,11 +2994,11 @@ impl<'a> Shell<'a> {
         let numbered = flags.contains(&b'v');
         let per_line = numbered || flags.contains(&b'p');
         if !per_line && (!args.is_empty() || flags.contains(&b'c')) {
-            self.assign("dirstack", Data::Array(args.to_vec()), false, fds)?;
+            self.dir_stack = Shared::new(args.to_vec());
             return Ok(0);
         }
         let mut entries = vec![word::directory_bytes(&self.cwd)];
-        entries.extend(self.get("dirstack").map(Data::fields).unwrap_or_default());
+        entries.extend(self.dir_stack.iter().cloned());
         if !flags.contains(&b'l') {
             self.abbreviate_home(&mut entries);
         }

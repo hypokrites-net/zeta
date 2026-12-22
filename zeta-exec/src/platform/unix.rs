@@ -1556,6 +1556,69 @@ impl Child {
     }
 }
 
+/// Every account in the password database with its home directory.
+pub(super) fn user_homes() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    // getpwent keeps one position for the whole process.
+    static DATABASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut homes = std::collections::BTreeMap::new();
+    // SAFETY: the lock keeps this walk to one thread. Each record is copied
+    // before the next call may overwrite it.
+    unsafe {
+        libc::setpwent();
+        while let Some(entry) = libc::getpwent().as_ref() {
+            if entry.pw_name.is_null() || entry.pw_dir.is_null() {
+                continue;
+            }
+            homes
+                .entry(CStr::from_ptr(entry.pw_name).to_bytes().to_vec())
+                .or_insert_with(|| CStr::from_ptr(entry.pw_dir).to_bytes().to_vec());
+        }
+        libc::endpwent();
+    }
+    homes
+}
+
+/// The names and ids of the groups this process belongs to.
+pub(crate) fn user_groups() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut ids = vec![0; 64];
+    loop {
+        // SAFETY: the buffer holds as many ids as the length says.
+        let n = unsafe { libc::getgroups(ids.len() as libc::c_int, ids.as_mut_ptr()) };
+        match usize::try_from(n) {
+            Ok(n) => {
+                ids.truncate(n);
+                break;
+            }
+            Err(_) if ids.len() < 1 << 17 => ids.resize(ids.len() * 2, 0),
+            Err(_) => {
+                ids.clear();
+                break;
+            }
+        }
+    }
+    group_names(ids, unsafe { libc::getegid() })
+}
+
+/// getgroups may leave out the effective group, `own`.
+fn group_names(
+    ids: Vec<libc::gid_t>,
+    own: libc::gid_t,
+) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    ids.into_iter()
+        .chain([own])
+        .filter_map(|id| Some((id_name(id, true)?.into_bytes(), id.to_string().into_bytes())))
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn group_names_include_the_effective_group() {
+    let own = identity("EGID");
+    let expected = id_name(own, true).map(|name| (name.into_bytes(), own.to_string().into_bytes()));
+    assert_eq!(group_names(Vec::new(), own), expected.into_iter().collect());
+}
+
 pub(super) fn user_home(name: &[u8]) -> Option<Vec<u8>> {
     let name = CString::new(name).ok()?;
     let mut buffer = vec![0; 1024];

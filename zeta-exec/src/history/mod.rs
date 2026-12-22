@@ -297,6 +297,28 @@ impl History {
         }
         Some(number)
     }
+    /// `$historywords`: the words of every event but the newest, latest word
+    /// first. An event read from a file splits at blanks unless `lex` is set.
+    pub(crate) fn word_list(&self, lex: bool) -> Vec<Vec<u8>> {
+        let mut list = Vec::new();
+        for event in self.entries.iter().rev() {
+            if event.number == self.number {
+                continue;
+            }
+            let line = &event.command;
+            if event.imported && !lex {
+                let words = line.split(u8::is_ascii_whitespace);
+                list.extend(words.rev().filter(|w| !w.is_empty()).map(<[u8]>::to_vec));
+                continue;
+            }
+            let ranges = match &event.injected_words {
+                Some(ranges) => ranges.clone(),
+                None => words(line),
+            };
+            list.extend(ranges.into_iter().rev().map(|r| line[r].to_vec()));
+        }
+        list
+    }
     fn discard_temporary(&mut self) {
         if self.entries.last().is_some_and(|e| e.temporary) {
             self.discard_last();
@@ -488,6 +510,27 @@ mod tests {
         assert!(h.get(1).is_none());
         assert_eq!(h.get(3).unwrap().start, 6);
     }
+    #[test]
+    fn word_list_skips_the_newest_event_and_splits_imported_lines_at_blanks() {
+        let mut history = History::default();
+        history.record(b"a 'b  c';d", 1);
+        history.inject_words(&[b"one word".to_vec(), b"two".to_vec()]);
+        history.record(b"x\n 'y  z'", 2);
+        std::sync::Arc::make_mut(&mut history.entries)[2].imported = true;
+        history.record(b"newest", 3);
+        let list = |lex| {
+            history
+                .word_list(lex)
+                .into_iter()
+                .map(|w| String::from_utf8(w).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let older = ["two", "one word", "d", ";", "'b  c'", "a"];
+        assert_eq!(list(false), [&["z'", "'y", "x"][..], &older].concat());
+        assert_eq!(list(true)[0], "'y  z'");
+        assert_eq!(list(true)[list(true).len() - 6..], older);
+    }
+
     #[test]
     fn expiration_and_bidirectional_search() {
         let mut h = History::default();

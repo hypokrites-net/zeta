@@ -546,16 +546,7 @@ impl<'a> Parser<'a, '_, '_> {
                 Operand::Number(Float(f64::INFINITY))
             } else if special_floats && text[..end].eq_ignore_ascii_case("nan") {
                 Operand::Number(Float(f64::NAN))
-            } else if variable
-                && self.rest.starts_with('(')
-                && self.shell.math_functions.get(&text[..end]).map_or_else(
-                    || match &text[..end] {
-                        "rand48" => true,
-                        "length" => self.shell.modules.available('f', "length"),
-                        _ => false,
-                    },
-                    |f| f.string,
-                )
+            } else if variable && self.rest.starts_with('(') && self.shell.takes_text(&text[..end])
             {
                 let len = crate::expansion::balanced(self.rest, '(', ')')?;
                 let arg = crate::word::bytes(&self.rest[1..len - 1], self.shell.encoding);
@@ -719,6 +710,7 @@ impl Shell<'_> {
         if !expr.contains(['$', '\x60', '"', '\'', '\\']) {
             return self.math_output(expr);
         }
+        let expr = &*self.keep_argument_quotes(expr);
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let mut word = String::from(" ");
         // Preserve the alternate character prefix through quote removal.
@@ -754,6 +746,68 @@ impl Shell<'_> {
             .join(&b' ');
         self.math_output(&String::from_utf8_lossy(&bytes))
     }
+    /// Whether a math function takes its argument as text.
+    fn takes_text(&self, name: &str) -> bool {
+        self.math_functions.get(name).map_or_else(
+            || match name {
+                "rand48" => true,
+                "length" => self.modules.available('f', "length"),
+                _ => false,
+            },
+            |f| f.string,
+        )
+    }
+
+    /// A math function that takes text sees its argument's quotes and
+    /// backslashes, so protect them from quote removal.
+    fn keep_argument_quotes<'e>(&self, expr: &'e str) -> std::borrow::Cow<'e, str> {
+        if !expr.contains(['"', '\'', '\\']) || !expr.contains('(') {
+            return expr.into();
+        }
+        let word = |c: char| c == '_' || c.is_alphanumeric();
+        let mut out = String::new();
+        let mut done = 0;
+        let mut at = 0;
+        while let Some(open) = expr[at..].find('(').map(|i| at + i) {
+            at = open + 1;
+            let start = expr[..open]
+                .char_indices()
+                .rev()
+                .take_while(|&(_, c)| word(c))
+                .last()
+                .map_or(open, |(i, _)| i);
+            if start == open || expr[..start].ends_with('$') || !self.takes_text(&expr[start..open])
+            {
+                continue;
+            }
+            let Ok(len) = crate::expansion::balanced(&expr[open..], '(', ')') else {
+                continue;
+            };
+            let end = open + len - 1;
+            out.push_str(&expr[done..at]);
+            while let Some(c) = expr[at..end].chars().next() {
+                let mut len = c.len_utf8();
+                match c {
+                    '$' | '`' => {
+                        // An expansion keeps its own quoting.
+                        len =
+                            zeta_parse::word_part_end(&expr[at..end], self.encoding).unwrap_or(len);
+                    }
+                    '"' | '\'' | '\\' => out.push('\\'),
+                    _ => {}
+                }
+                out.push_str(&expr[at..at + len]);
+                at += len;
+            }
+            done = at;
+        }
+        if done == 0 {
+            return expr.into();
+        }
+        out.push_str(&expr[done..]);
+        out.into()
+    }
+
     fn call_math(&mut self, name: &str, args: &[Vec<u8>], call: &str) -> Result<Number> {
         let func = &self.math_functions[name];
         if args.len() < func.min || func.max.is_some_and(|max| args.len() > max) {

@@ -78,7 +78,7 @@ pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair}
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{clone_tty, get_limit, set_limit};
 #[cfg(unix)]
-pub(crate) use unix::{primary_group, sync_files};
+pub(crate) use unix::{primary_group, sync_files, user_groups};
 #[cfg(all(test, windows))]
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
@@ -1031,6 +1031,24 @@ pub fn user_home(name: &[u8]) -> Option<Vec<u8>> {
             .then(|| env::var_os("USERPROFILE"))
             .flatten()
             .map(|s| s.as_encoded_bytes().to_vec())
+    }
+}
+
+/// Users and their home directories. Windows resolves the current user only,
+/// as `~name` does.
+pub(crate) fn user_homes() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+    #[cfg(unix)]
+    {
+        unix::user_homes()
+    }
+    #[cfg(windows)]
+    {
+        env::var_os("USERNAME")
+            .map(|name| name.as_encoded_bytes().to_vec())
+            .and_then(|name| Some((user_home(&name)?, name)))
+            .map(|(home, name)| (name, home))
+            .into_iter()
+            .collect()
     }
 }
 
