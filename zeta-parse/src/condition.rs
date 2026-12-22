@@ -60,6 +60,9 @@ impl<'a> Parser<'a> {
         self.cond_lines()?;
         let op = self.peek(Cond)?;
         if op.raw == "]]" || (op.kind != Kind::Word && !matches!(op.raw, "<" | ">")) {
+            if first.raw == "-" {
+                return Err(Error::new(first.start, "condition expected: -"));
+            }
             return Ok(Condition::Word(first.raw));
         }
         self.pop(Cond)?;

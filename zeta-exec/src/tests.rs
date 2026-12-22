@@ -5,6 +5,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+mod empty_command_words;
+
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {
     let dir = tempdir().unwrap();
