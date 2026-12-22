@@ -310,15 +310,12 @@ fn run(
         }
     };
     let source = decode_source(&bytes);
-    let ast = parse(&source).map_err(|err| {
-        let prefix = if args.is_empty() {
-            name.to_string()
-        } else {
-            let line = 1 + source[..err.offset].bytes().filter(|b| *b == b'\n').count();
-            format!("{name}:{line}")
-        };
-        (1, format!("{prefix}: {}", err.message))
-    })?;
+    let (ast, status) = if check {
+        zeta_parse::parse_noexec(&source)
+    } else {
+        parse(&source).map(|ast| (ast, 0))
+    }
+    .map_err(|err| (1, err.diagnostic(&name, &source, !args.is_empty())))?;
     if check {
         zeta_exec::check_noexec(&ast).map_err(|e| (1, format!("{name}: {e}")))?;
     }
@@ -326,7 +323,7 @@ fn run(
         writeln!(stdout, "{}", ast.dump()).map_err(io_error)?
     }
     if check || dump {
-        Ok(0)
+        Ok(status)
     } else {
         let input = if command && args.len() == 1 {
             zeta_exec::CliInput::CommandWithProcessName

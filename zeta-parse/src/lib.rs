@@ -20,8 +20,72 @@ pub fn parse(source: &(impl ParseSource + ?Sized)) -> Result<Script<'_>> {
     parse_with(source, Options::default())
 }
 
+/// Parse file or command input in no-execution mode. A foreground pipeline
+/// keeps the previous status, but negation and short-circuiting still apply.
+pub fn parse_noexec<'a>(source: &'a DecodedSource<'_>) -> Result<(Script<'a>, i32)> {
+    let script = parse(source)?;
+    let mut failed = false;
+    for item in &script.list {
+        if item.end != Terminator::Sync {
+            continue;
+        }
+        let check = |pipe: &Pipeline<'_>, failed: &mut bool| -> Result<()> {
+            *failed ^= matches!(pipe.prefix, Some(Prefix::Not));
+            if let [cmd] = pipe.commands.as_slice()
+                && let Form::Simple(parts) = &cmd.form
+            {
+                for part in parts {
+                    if let Part::Word(word) = part {
+                        check_substitutions(word, source)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        check(&item.first, &mut failed)?;
+        for (logic, pipe) in &item.rest {
+            if failed == matches!(logic, Logic::Or) {
+                check(pipe, &mut failed)?;
+            }
+        }
+    }
+    Ok((script, i32::from(failed)))
+}
+
+// An expanded command substitution is parsed again as standalone input.
+// Its closing parenthesis can terminate a short form in the surrounding
+// grammar, but isn't present in the standalone script. Nested expansions
+// inside that script are not executed by -n.
+fn check_substitutions(word: &str, source: &DecodedSource<'_>) -> Result<()> {
+    if !word.contains("$(") {
+        return Ok(());
+    }
+    let mut end = 0;
+    for start in zeta_lex::substitution_starts(word) {
+        if start < end || word[start..].starts_with('(') {
+            continue;
+        }
+        let Ok(len) = command_sub_end(&word[start..], source.encoding()) else {
+            continue;
+        };
+        end = start + len;
+        let body = &word[start..end - 1];
+        if let Err(mut err) = parse_encoded(body, source.encoding(), Options::default()) {
+            let base = body.as_ptr() as usize - source.as_ptr() as usize;
+            err.offset += base;
+            err.context = Some((base, "parse error in command substitution".into()));
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_with(source: &(impl ParseSource + ?Sized), options: Options) -> Result<Script<'_>> {
     let (source, encoding) = source.source();
+    parse_encoded(source, encoding, options)
+}
+
+fn parse_encoded(source: &str, encoding: SourceEncoding, options: Options) -> Result<Script<'_>> {
     // Ordinary scripts use the caller's stack. Retry deep input on a stack
     // sized for the full recursive grammar, including unoptimized builds.
     let parse_at_limit = |depth_limit| {
@@ -60,7 +124,7 @@ fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
     let list = p.list_items(&[], true)?;
     let t = p.peek(Command)?;
     if t.kind != Kind::End {
-        return Err(unexpected(t));
+        return Err(p.unexpected(t));
     }
     Ok(Script {
         list,
@@ -333,24 +397,18 @@ fn word_boundary(
 fn substitution(lex: Lexer<'_>) -> Result<usize> {
     let mut p = Parser::new(lex);
     p.list_items(&[")"], true)?;
+    if p.peek(Command)?.kind == Kind::End {
+        let mut err = p.command_error()?;
+        err.incomplete = true;
+        return Err(err);
+    }
     p.expect(Command, ")")?;
     Ok(p.lex.pos)
 }
 
-fn unexpected(t: Token<'_>) -> Error {
-    let raw = t.raw.split('\n').next().unwrap_or("");
-    let mut near: String = raw.chars().take(20).collect();
-    if near.chars().count() == 20 {
-        near.push_str("...")
-    }
-    if near.is_empty() {
-        near = "\\n".into()
-    }
-    Error::new(t.start, format!("parse error near `{near}'"))
-}
-
 struct Parser<'a> {
     lex: Lexer<'a>,
+    last: Option<Token<'a>>,
     cache: Option<(Context, Token<'a>)>,
     in_time: bool,
     documents: Vec<HereDoc>,
@@ -361,10 +419,41 @@ impl<'a> Parser<'a> {
         Self {
             lex,
             cache: None,
+            last: None,
             in_time: false,
             documents: vec![],
             pending: vec![],
         }
+    }
+    fn command_error(&mut self) -> Result<Error> {
+        let token = self.peek(Command)?;
+        Ok(self.unexpected(token))
+    }
+    fn unexpected(&self, token: Token<'a>) -> Error {
+        // EOF retains the last spelling, even though its offset must point
+        // past the input for callers deciding whether to read another line.
+        let near = if token.kind == Kind::End {
+            self.last
+                .filter(|last| {
+                    !self.lex.source[last.end..token.start]
+                        .trim_start()
+                        .starts_with('#')
+                })
+                .unwrap_or(token)
+        } else {
+            token
+        };
+        let raw = match near.kind {
+            Kind::Newline | Kind::End => "\\n",
+            Kind::Arithmetic => &near.raw[2..near.raw.len() - 2],
+            _ => near.raw,
+        };
+        let offset = if token.kind == Kind::Newline {
+            token.end
+        } else {
+            token.start
+        };
+        Error::near(offset, raw, self.lex.encoding)
     }
     fn peek(&mut self, c: Context) -> Result<Token<'a>> {
         if let Some((context, t)) = self.cache
@@ -381,6 +470,9 @@ impl<'a> Parser<'a> {
     }
     fn pop(&mut self, c: Context) -> Result<Token<'a>> {
         let t = self.peek(c)?;
+        if t.kind != Kind::End {
+            self.last = Some(t);
+        }
         self.lex.pos = t.end;
         self.cache = None;
         if t.kind == Kind::Newline {
@@ -393,8 +485,16 @@ impl<'a> Parser<'a> {
                         pos: 0,
                         ..self.lex
                     };
-                    body.here_expansions()
-                        .map_err(|err| Error::new(self.lex.pos, err.message))?;
+                    body.here_expansions().map_err(|mut err| {
+                        err.offset = self.lex.pos;
+                        if let Some((offset, _)) = &mut err.context {
+                            *offset = self.lex.pos;
+                        }
+                        if !err.is_nesting_limit() && err.context.is_none() {
+                            err.message = "parse error".into();
+                        }
+                        err
+                    })?;
                 }
             }
         }
@@ -414,7 +514,7 @@ impl<'a> Parser<'a> {
         if self.keyword(t.syntax()) == raw {
             Ok(())
         } else {
-            Err(unexpected(t))
+            Err(self.unexpected(t))
         }
     }
     fn word(&mut self, c: Context) -> Result<&'a str> {
@@ -422,7 +522,7 @@ impl<'a> Parser<'a> {
         if t.kind == Kind::Word {
             Ok(t.raw)
         } else {
-            Err(unexpected(t))
+            Err(self.unexpected(t))
         }
     }
     fn separators(&mut self) -> Result<()> {
@@ -446,12 +546,16 @@ impl<'a> Parser<'a> {
         loop {
             self.separators()?;
             let t = self.peek(Command)?;
-            if t.kind == Kind::End || stops.contains(&self.keyword(t.syntax())) {
+            let syntax = self.keyword(t.syntax());
+            if t.kind == Kind::End
+                || stops.contains(&syntax)
+                || (!event && (reserved_end(syntax) || syntax == ")"))
+            {
                 break;
             }
             let Some(mut item) = self.sublist()? else {
                 if event {
-                    return Err(unexpected(t));
+                    return Err(self.unexpected(t));
                 }
                 self.separators()?;
                 break;
@@ -547,7 +651,7 @@ impl<'a> Parser<'a> {
                 });
                 self.separators()?;
                 let Some(next) = self.command()? else {
-                    return Err(unexpected(self.peek(Command)?));
+                    return Err(self.command_error()?);
                 };
                 commands.push(next);
             }
@@ -689,7 +793,7 @@ impl<'a> Parser<'a> {
             || (matches!(operator, ">" | ">!" | ">|") && target.raw.starts_with("<("))
             || (matches!(operator, "<<" | "<<-") && target.raw.replace("\\\n", "").contains('\n'))
         {
-            return Err(unexpected(target));
+            return Err(self.unexpected(target));
         }
         let document = if matches!(operator, "<<" | "<<-") {
             let i = self.documents.len();
@@ -748,9 +852,14 @@ impl<'a> Parser<'a> {
         let body = if self.peek(Command)?.raw == "{" {
             self.braces()?
         } else if parens_form {
+            if !self.can_start()? {
+                let mut err = self.command_error()?;
+                err.previous_line = true;
+                return Err(err);
+            }
             let start = self.peek(Command)?.start;
             let Some(command) = self.command()? else {
-                return Err(unexpected(self.peek(Command)?));
+                return Err(self.command_error()?);
             };
             vec![ListItem {
                 source: &self.lex.source[start..self.lex.pos],
@@ -767,7 +876,7 @@ impl<'a> Parser<'a> {
         } else if self.lex.options.short_loops {
             self.short_body()?
         } else {
-            return Err(unexpected(self.peek(Command)?));
+            return Err(self.command_error()?);
         };
         let arguments = vec![];
         Ok(Form::Function {
@@ -805,7 +914,7 @@ impl<'a> Parser<'a> {
                     .all(|p| matches!(p, Part::Word(_) | Part::Precommand(_)))
                     || (!self.lex.options.multi_func_def && parts.len() > 1)
                 {
-                    return Err(unexpected(t));
+                    return Err(self.unexpected(t));
                 }
                 self.pop(c)?;
                 return self.function(Some(
@@ -907,10 +1016,10 @@ impl<'a> Parser<'a> {
             self.pop(c)?;
         }
         if head && matches!(self.peek(Command)?.raw, "&" | "&!" | "&|") {
-            return Err(unexpected(self.peek(Command)?));
+            return Err(self.command_error()?);
         }
         if parts.is_empty() && redirections.is_empty() {
-            return Err(unexpected(self.peek(Command)?));
+            return Err(self.command_error()?);
         }
         Ok(Form::Simple(parts))
     }
@@ -981,3 +1090,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../zeta-exec/src/tests/parser_malformed.rs"]
+mod parser_malformed;
