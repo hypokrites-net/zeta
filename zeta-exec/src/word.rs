@@ -69,3 +69,7 @@ pub fn bytes(s: &str, encoding: SourceEncoding) -> Vec<u8> {
         SourceEncoding::SingleByte => s.chars().map(|c| c as u8).collect(),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/p4_case_patterns.rs"]
+mod p4_case_patterns;

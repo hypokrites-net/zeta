@@ -242,7 +242,11 @@ impl Dump {
                 d.string(subject);
                 for arm in arms {
                     d.node("arm", |d| {
-                        d.node("patterns", |d| d.strings(&arm.patterns));
+                        d.node("patterns", |d| {
+                            for pattern in &arm.patterns {
+                                d.string(pattern);
+                            }
+                        });
                         d.list(&arm.body);
                         d.atom(match arm.action {
                             CaseAction::Stop => ";;",
