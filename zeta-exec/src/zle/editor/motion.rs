@@ -18,18 +18,66 @@ impl Editor {
                 2
             }
         };
-        let word = |c: char| c.is_alphanumeric() || words.contains(c);
+        let word = |c: char| super::words::is_word(c, words);
+        let negative = self.numeric.is_some_and(|n| n < 0);
+        if w == "vi-end-of-line" {
+            if negative || count == 0 {
+                return false;
+            }
+            for _ in 1..count {
+                p = l.eol(p) + 1;
+                if p > len {
+                    return false;
+                }
+            }
+            l.cursor = l.eol(p);
+            return true;
+        }
+        if w == "vi-goto-column" {
+            l.cursor = if negative {
+                l.eol(p).saturating_sub(count).max(l.bol(p))
+            } else {
+                (l.bol(p) + count.saturating_sub(1)).min(l.eol(p))
+            };
+            return true;
+        }
         for _ in 0..count {
             match w {
                 "backward-char" => p = p.saturating_sub(1),
                 "forward-char" => p = (p + 1).min(len),
-                "vi-backward-char" => p = p.saturating_sub(1).max(l.bol(p)),
-                "vi-forward-char" => p = (p + 1).min(l.eol(p)),
-                "beginning-of-line" | "vi-beginning-of-line" | "vi-digit-or-beginning-of-line" => {
-                    p = l.bol(p)
+                "vi-backward-char" => {
+                    if p == l.bol(p) {
+                        // Keep the empty-line key silent. A nested widget
+                        // still needs the failure status for a blocked motion.
+                        return len == 0 && !operator && self.dispatch == Dispatch::Key;
+                    }
+                    p = p.saturating_sub(count).max(l.bol(p));
+                    break;
                 }
+                "vi-forward-char" => {
+                    let limit = l
+                        .eol(p)
+                        .saturating_sub(usize::from(self.map == "vicmd" && !operator));
+                    if p >= limit {
+                        return false;
+                    }
+                    p = (p + count).min(limit);
+                    break;
+                }
+                "beginning-of-line" => {
+                    if p > 0 && p == l.bol(p) {
+                        p -= 1;
+                    }
+                    p = l.bol(p);
+                }
+                "vi-beginning-of-line" | "vi-digit-or-beginning-of-line" => p = l.bol(p),
                 "vi-first-non-blank" => p = l.first_nonblank(p),
-                "end-of-line" | "vi-end-of-line" => p = l.eol(p),
+                "end-of-line" => {
+                    if p < len && p == l.eol(p) {
+                        p += 1;
+                    }
+                    p = l.eol(p);
+                }
                 "forward-word" => {
                     while p < len && word(l.text[p]) {
                         p += 1;
@@ -96,9 +144,21 @@ impl Editor {
                         while p + 1 < len && class(l.text[p + 1]) == k {
                             p += 1;
                         }
+                        if w == "vi-forward-blank-word-end" && p + 1 == len {
+                            p = len;
+                        }
                     }
                 }
-                "vi-backward-word-end" | "vi-backward-blank-word-end" => {
+                "vi-backward-blank-word-end" => {
+                    while p > 0 && !l.text[p - 1].is_whitespace() {
+                        p -= 1;
+                    }
+                    while p > 0 && l.text[p - 1].is_whitespace() {
+                        p -= 1;
+                    }
+                    p = p.saturating_sub(1);
+                }
+                "vi-backward-word-end" => {
                     let k = l.text.get(p).copied().map(class);
                     while p > 0
                         && Some(class(l.text[p - 1])) == k
@@ -106,10 +166,7 @@ impl Editor {
                     {
                         p -= 1;
                     }
-                    while p > 0
-                        && (matches!(l.text[p - 1], ' ' | '\t')
-                            || w.contains("blank-word") && l.text[p - 1] == '\n')
-                    {
+                    while p > 0 && matches!(l.text[p - 1], ' ' | '\t') {
                         p -= 1;
                     }
                     p = p.saturating_sub(1);
@@ -145,17 +202,10 @@ impl Editor {
                         }
                     }
                 }
-                "vi-goto-column" => {
-                    p = (l.bol(p) + count.saturating_sub(1)).min(l.eol(p));
-                    break;
-                }
                 _ => return false,
             }
         }
         l.cursor = p;
-        if !operator {
-            self.clamp_vi();
-        }
         true
     }
 }

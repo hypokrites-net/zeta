@@ -80,13 +80,22 @@ impl Editor {
         let p = l.cursor;
         let n = self.count();
         match w {
-            "quoted-insert" | "vi-quoted-insert" => self.insert(&c.to_string()),
+            "quoted-insert" | "vi-quoted-insert" => {
+                self.insert(&c.to_string().repeat(n));
+                if self.numeric.is_some_and(|n| n < 0) {
+                    self.line.cursor = p;
+                }
+            }
             "vi-set-mark" => {
                 self.marks.insert(c, p);
             }
             "vi-set-buffer" => self.register = Some(c),
             "vi-goto-mark" | "vi-goto-mark-line" => {
                 let Some(&i) = self.marks.get(&c) else {
+                    if w.ends_with("-line") {
+                        self.line.cursor = self.line.first_nonblank(p);
+                        return true;
+                    }
                     return false;
                 };
                 self.marks.insert('`', p);
@@ -156,7 +165,10 @@ impl Editor {
                 self.clamp_vi();
             }
             _ => {
-                let forward = w.contains("next");
+                if n == 0 {
+                    return false;
+                }
+                let forward = w.contains("next") != self.numeric.is_some_and(|n| n < 0);
                 let skip = w.ends_with("skip");
                 let l = &mut self.line;
                 let mut i = p;

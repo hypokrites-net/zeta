@@ -2619,11 +2619,11 @@ impl Shell<'_> {
                     builtin: Some("bindkey"),
                     ..e
                 }),
-            Id::Zle => self.zle_command(args, fds).map_err(|e| Fault {
+            Id::Zle => self.run_zle_command(args, fds).map_err(|e| Fault {
                 builtin: Some("zle"),
                 ..e
             }),
-            Id::Vared => self.vared(args, fds).map_err(|e| Fault {
+            Id::Vared => self.run_vared(args, fds).map_err(|e| Fault {
                 builtin: Some("vared"),
                 ..e
             }),

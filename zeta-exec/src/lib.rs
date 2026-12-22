@@ -348,6 +348,8 @@ struct Runtime {
     // zle -T tc: the function that rewrites each terminal capability.
     tc_transform: Option<Vec<u8>>,
     editor: Option<Shared<zle::Editor>>,
+    // Some while vared owns the editor. An interrupt also ends its caller's input.
+    vared_interrupted: Option<bool>,
     buffer_stack: Vec<(Vec<u8>, usize)>,
     tty_frozen: bool,
     saved_tty: Option<platform::TerminalModes>,
@@ -996,6 +998,7 @@ fn runtime_from_environment(
         controls: Default::default(),
         tc_transform: None,
         editor: None,
+        vared_interrupted: None,
         buffer_stack: vec![],
         tty_frozen: false,
         saved_tty: None,
