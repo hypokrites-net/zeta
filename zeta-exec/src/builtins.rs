@@ -2,7 +2,123 @@
 // See LICENSE.md.
 use super::*;
 use params::Numeric;
-use std::io::Read;
+#[cfg(unix)]
+use std::path::Path;
+use std::{
+    fs::{File, Metadata},
+    io::Read,
+};
+
+enum ConditionFile<'a> {
+    Path(PathBuf),
+    Descriptor(&'a File),
+    Missing,
+}
+
+impl ConditionFile<'_> {
+    fn metadata(&self) -> Option<Metadata> {
+        match self {
+            Self::Path(path) => path.metadata().ok(),
+            Self::Descriptor(file) => file.metadata().ok(),
+            Self::Missing => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn access_path(&self) -> Option<std::borrow::Cow<'_, Path>> {
+        use std::{borrow::Cow, os::fd::AsRawFd};
+        match self {
+            Self::Path(path) => Some(Cow::Borrowed(path)),
+            Self::Descriptor(file) => {
+                // The kernel checks permissions on the open file, even after unlink.
+                Some(Cow::Owned(PathBuf::from(format!(
+                    "/proc/self/fd/{}",
+                    file.as_raw_fd()
+                ))))
+            }
+            Self::Missing => None,
+        }
+    }
+
+    fn exists(&self) -> bool {
+        match self {
+            Self::Path(path) => path.exists(),
+            Self::Descriptor(_) => true,
+            Self::Missing => false,
+        }
+    }
+
+    fn is_symlink(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.access_path().is_some_and(|path| path.is_symlink())
+        }
+        #[cfg(windows)]
+        {
+            matches!(self, Self::Path(path) if path.is_symlink())
+        }
+    }
+
+    fn can_access(&self, write: bool) -> bool {
+        #[cfg(unix)]
+        {
+            self.access_path()
+                .is_some_and(|path| platform::check_access(&path, write).is_ok())
+        }
+        #[cfg(windows)]
+        {
+            match self {
+                Self::Path(path) => platform::check_access(path, write).is_ok(),
+                Self::Descriptor(file) => platform::check_handle_access(file, write).is_ok(),
+                Self::Missing => false,
+            }
+        }
+    }
+
+    fn is_executable(&self, environment: &platform::Environment) -> bool {
+        #[cfg(unix)]
+        {
+            self.access_path()
+                .is_some_and(|path| platform::executable(&path, environment))
+        }
+        #[cfg(windows)]
+        {
+            match self {
+                Self::Path(path) => platform::executable(path, environment),
+                Self::Descriptor(file) => platform::open_file_path(file)
+                    .is_ok_and(|path| platform::executable(&path, environment)),
+                Self::Missing => false,
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn with_handle<T>(&self, query: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        match self {
+            Self::Descriptor(file) => query(file),
+            Self::Path(path) => {
+                // Query identity without read access, including for directories.
+                let file = File::options()
+                    .access_mode(0)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)?;
+                query(&file)
+            }
+            Self::Missing => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+}
+
+fn standard_descriptor(path: &[u8]) -> Option<i32> {
+    match path {
+        b"/dev/stdin" => Some(0),
+        b"/dev/stdout" => Some(1),
+        b"/dev/stderr" => Some(2),
+        _ => None,
+    }
+}
 
 pub(super) const DECLARATIONS: &[&str] = &[
     "typeset", "declare", "local", "integer", "float", "export", "readonly",
@@ -4243,6 +4359,41 @@ impl Shell<'_> {
         }
     }
 
+    fn condition_file<'a>(
+        &'a self,
+        value: &[u8],
+        fds: &'a Descriptors,
+    ) -> Result<ConditionFile<'a>> {
+        let descriptor = standard_descriptor(value).or_else(|| {
+            let number = std::str::from_utf8(value.strip_prefix(b"/dev/fd/")?).ok()?;
+            if !number.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            number.parse().ok()
+        });
+        if let Some(fd) = descriptor {
+            let file = match fds.get(&fd) {
+                Some(entry) => entry.as_deref(),
+                #[cfg(unix)]
+                // Process substitution owns these descriptors until the command ends.
+                None => {
+                    use std::os::fd::AsRawFd;
+                    self.substitution_pipes
+                        .iter()
+                        .find(|file| file.as_raw_fd() == fd)
+                        .map(Arc::as_ref)
+                }
+                #[cfg(windows)]
+                None => None,
+            };
+            return Ok(file.map_or(ConditionFile::Missing, ConditionFile::Descriptor));
+        }
+        if value.is_empty() {
+            return Ok(ConditionFile::Missing);
+        }
+        Ok(ConditionFile::Path(self.cwd.join(word::native(value)?)))
+    }
+
     fn test_atom(
         &mut self,
         args: &[Vec<u8>],
@@ -4300,19 +4451,14 @@ impl Shell<'_> {
                 }
             }
             [op, v] => {
-                // Joining an empty operand would silently test the current directory.
-                let path = if v.is_empty() {
-                    std::path::PathBuf::new()
-                } else {
-                    self.cwd.join(word::native(v)?)
-                };
+                let file = self.condition_file(v, fds)?;
                 Ok(match op.as_slice() {
-                    b"-e" | b"-a" => path.exists(),
-                    b"-f" => path.is_file(),
+                    b"-e" | b"-a" => file.exists(),
+                    b"-f" => file.metadata().is_some_and(|m| m.is_file()),
                     #[cfg(unix)]
                     b"-b" | b"-c" | b"-p" | b"-S" => {
                         use std::os::unix::fs::FileTypeExt;
-                        path.metadata().is_ok_and(|m| match op.as_slice() {
+                        file.metadata().is_some_and(|m| match op.as_slice() {
                             b"-b" => m.file_type().is_block_device(),
                             b"-c" => m.file_type().is_char_device(),
                             b"-p" => m.file_type().is_fifo(),
@@ -4326,26 +4472,38 @@ impl Shell<'_> {
                     #[cfg(windows)]
                     b"-b" | b"-c" | b"-p" | b"-S" | b"-g" | b"-k" | b"-u" => false,
                     #[cfg(windows)]
-                    b"-O" | b"-G" => platform::owned(&path, op == b"-G").unwrap_or(false),
+                    b"-O" | b"-G" => match file {
+                        ConditionFile::Path(path) => platform::owned(&path, op == b"-G"),
+                        ConditionFile::Descriptor(file) => {
+                            platform::handle_owned(file, op == b"-G")
+                        }
+                        ConditionFile::Missing => Ok(false),
+                    }
+                    .unwrap_or(false),
                     #[cfg(unix)]
-                    b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => path
-                        .metadata()
-                        .and_then(|m| platform::file_access(&path, &m, true))
-                        .is_ok_and(|(uid, gid, mode)| match op.as_slice() {
-                            b"-g" => mode & 0o2000 != 0,
-                            b"-k" => mode & 0o1000 != 0,
-                            b"-u" => mode & 0o4000 != 0,
-                            b"-O" => uid == platform::identity("EUID"),
-                            _ => gid == platform::identity("EGID"),
-                        }),
-                    b"-N" => path.metadata().is_ok_and(
+                    b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => {
+                        use std::os::unix::fs::MetadataExt;
+                        file.metadata().is_some_and(|m| match op.as_slice() {
+                            b"-g" => m.mode() & 0o2000 != 0,
+                            b"-k" => m.mode() & 0o1000 != 0,
+                            b"-u" => m.mode() & 0o4000 != 0,
+                            b"-O" => m.uid() == platform::identity("EUID"),
+                            _ => m.gid() == platform::identity("EGID"),
+                        })
+                    }
+                    b"-N" => file.metadata().is_some_and(
                         |m| matches!((m.modified(), m.accessed()), (Ok(w), Ok(r)) if w >= r),
                     ),
-                    b"-d" => path.is_dir(),
-                    b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),
-                    b"-L" | b"-h" => path.is_symlink(),
-                    b"-r" | b"-w" => platform::check_access(&path, op == b"-w").is_ok(),
-                    b"-x" => platform::executable(&path, &self.environment),
+                    b"-d" => file.metadata().is_some_and(|m| m.is_dir()),
+                    b"-s" => file.metadata().is_some_and(|m| m.len() > 0),
+                    // lstat on a standard-stream alias tests the link itself.
+                    #[cfg(unix)]
+                    b"-L" | b"-h" if standard_descriptor(v).is_some() => {
+                        Path::new(word::native(v)?).is_symlink()
+                    }
+                    b"-L" | b"-h" => file.is_symlink(),
+                    b"-r" | b"-w" => file.can_access(op == b"-w"),
+                    b"-x" => file.is_executable(&self.environment),
                     b"-o" => {
                         let key = text(v).to_ascii_lowercase().replace('_', "");
                         let (name, invert) = option_key(&key);
@@ -4379,11 +4537,9 @@ impl Shell<'_> {
             [a, op, b] if matches!(op.as_slice(), b"-nt" | b"-ot") => {
                 let modified = |value| -> Result<_> {
                     Ok(self
-                        .cwd
-                        .join(word::native(value)?)
+                        .condition_file(value, fds)?
                         .metadata()
-                        .and_then(|m| m.modified())
-                        .ok())
+                        .and_then(|m| m.modified().ok()))
                 };
                 Ok(
                     matches!((modified(a)?, modified(b)?), (Some(l), Some(r)) if if op == b"-nt" { l > r } else { l < r }),
@@ -4391,29 +4547,19 @@ impl Shell<'_> {
             }
             #[cfg(windows)]
             [a, op, b] if op == b"-ef" => {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-                // Query identity without read access, including for directories.
-                let open = |value: &[u8]| -> Result<_> {
-                    Ok(std::fs::OpenOptions::new()
-                        .access_mode(0)
-                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                        .open(self.cwd.join(word::native(value)?))
-                        .ok())
-                };
-                Ok(
-                    matches!((open(a)?, open(b)?), (Some(l), Some(r)) if platform::same_history_file(&l,&r).unwrap_or(false)),
-                )
+                let left = self.condition_file(a, fds)?;
+                let right = self.condition_file(b, fds)?;
+                Ok(left
+                    .with_handle(|l| right.with_handle(|r| platform::same_history_file(l, r)))
+                    .unwrap_or(false))
             }
             #[cfg(unix)]
             [a, op, b] if op == b"-ef" => {
                 use std::os::unix::fs::MetadataExt;
                 let identity = |value| -> Result<_> {
                     Ok(self
-                        .cwd
-                        .join(word::native(value)?)
+                        .condition_file(value, fds)?
                         .metadata()
-                        .ok()
                         .map(|m| (m.dev(), m.ino())))
                 };
                 Ok(matches!((identity(a)?, identity(b)?), (Some(l), Some(r)) if l == r))
@@ -5838,3 +5984,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/p7_dev_fd.rs"]
+mod p7_dev_fd;

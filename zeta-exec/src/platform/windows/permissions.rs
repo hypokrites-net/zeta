@@ -366,6 +366,10 @@ pub(crate) fn check_access(path: &Path, write: bool) -> io::Result<()> {
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
+    check_handle_access(&file, write)
+}
+
+pub(crate) fn check_handle_access(file: &File, write: bool) -> io::Result<()> {
     let meta = file.metadata()?;
     if write && meta.is_file() && meta.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -434,6 +438,10 @@ pub(crate) fn owned(path: &Path, group: bool) -> io::Result<bool> {
         .access_mode(READ_CONTROL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
+    handle_owned(&file, group)
+}
+
+pub(crate) fn handle_owned(file: &File, group: bool) -> io::Result<bool> {
     let primary = if group {
         Some(read_token(TokenPrimaryGroup)?)
     } else {
