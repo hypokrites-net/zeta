@@ -300,6 +300,27 @@ fn always_to_end_lets_a_menu_from_inside_a_word_drop_its_slash() {
     }
 }
 
+// _prefix asks for this before it sets `to_end`.
+#[test]
+fn the_unambiguous_part_of_the_matches_is_known_to_the_function() {
+    let (mut s, _dir) = completing("setopt completeinword");
+    eval(
+        &mut s,
+        "_ask() { ISUFFIX=$SUFFIX SUFFIX=; compadd -- ${=W}; print -r -- \"<$compstate[unambiguous]>\" }
+        zle -C words .expand-or-complete _ask",
+    );
+    for (words, keys, common) in [
+        ("foobar foobaz", "x foo\x17", "<fooba>"),
+        ("foobar", "x foo\x17", "<foobar>"),
+        ("foobar foobaz", "x foosuf\x02\x02\x02\x17", "<foobasuf>"),
+        ("none", "x foo\x17", "<>"),
+    ] {
+        eval(&mut s, &format!("W='{words}'"));
+        typed(&mut s, keys);
+        assert_eq!(output(&s, 1).lines().last(), Some(common), "{keys:?}");
+    }
+}
+
 #[test]
 fn rec_exact_accepts_a_word_that_others_begin_with() {
     for (command, lines) in [
