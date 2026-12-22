@@ -96,6 +96,24 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
+        let Some(name) = args.last().and_then(|name| std::str::from_utf8(name).ok()) else {
+            return self.database_builtin_resolved(cmd, args, fds);
+        };
+        self.with_reference(name, |shell, resolved| {
+            let mut resolved_args = args.to_vec();
+            if let Some(last) = resolved_args.last_mut() {
+                *last = resolved.as_bytes().to_vec();
+            }
+            shell.database_builtin_resolved(cmd, &resolved_args, fds)
+        })
+    }
+
+    fn database_builtin_resolved(
+        &mut self,
+        cmd: &str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
         let Some((last, options)) = args.split_last() else {
             return Err(Fault::error("missing parameter"));
         };
@@ -179,3 +197,7 @@ impl Shell<'_> {
         Ok(0)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/v11db_gdbm.rs"]
+mod v11db_gdbm;
