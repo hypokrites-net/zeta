@@ -99,7 +99,7 @@ pub(crate) use os::{check_access, file_access, id_name, identity, identity_name}
 #[cfg(unix)]
 pub(crate) use unix::{
     exit_continuation, fork_continuation, fork_substitution, release_worker_descriptors,
-    single_threaded, start_monitor, substitution_fd,
+    set_user_id, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, check_handle_access, handle_access, handle_owned};

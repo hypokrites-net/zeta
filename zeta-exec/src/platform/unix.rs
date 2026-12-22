@@ -982,6 +982,14 @@ pub(crate) fn identity(name: &str) -> u32 {
         }
     }
 }
+pub(crate) fn set_user_id(uid: u32) -> io::Result<()> {
+    // SAFETY: the caller has exclusive control of the single-threaded process.
+    if unsafe { libc::setuid(uid) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 pub(crate) fn file_access(
     _: &Path,
     meta: &std::fs::Metadata,

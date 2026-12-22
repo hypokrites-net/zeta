@@ -2889,6 +2889,8 @@ impl Shell<'_> {
                 } else {
                     value.map(params::Value::into_data)
                 }
+            } else if flags.contains('P') {
+                self.indirect_parameter_name(name)
             } else {
                 self.parameter_table(name, direct_keys)
             }
@@ -3595,14 +3597,15 @@ impl Shell<'_> {
             if param.exported {
                 text.push_str("-export");
             }
+            if param.unique {
+                text.push_str("-unique");
+            }
             if special
                 || param.database.is_some()
                 || params::terminal_dimension(name) && !param.hide_special
+                || self.is_path_tie(name)
             {
                 text.push_str("-special");
-            }
-            if param.unique {
-                text.push_str("-unique");
             }
             return Ok(Data::Scalar(text.into_bytes()));
         }
