@@ -550,12 +550,10 @@ fn command_lookup_sees_new_files_and_preserves_search_order() {
     }
 }
 
-// Quote one argv[1..] element for CommandLineToArgvW/MSVCRT. Backslashes
-// double only before a quote and at the end of a quoted argument.
+// Quote every argv[1..] element. MSYS also treats unquoted control
+// whitespace as separators and unquoted glob characters as patterns.
+// Backslashes double before a quote, including the closing delimiter.
 fn quote(s: &str) -> String {
-    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
-        return s.to_owned();
-    }
     let mut out = String::from("\"");
     let mut slashes = 0;
     for c in s.chars() {
@@ -704,6 +702,15 @@ fn argv_zero_is_a_single_valid_windows_field() {
     assert_eq!(line, r#""display name" "second word""#);
 }
 
+#[test]
+fn native_arguments_are_quoted() {
+    crate::zpty::v08zpty::check_native_arguments(|path, args| {
+        command_line(Path::new(path), OsStr::new("tool"), args)
+            .unwrap()
+            .1
+    });
+}
+
 fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathBuf, String)> {
     let batch = path
         .extension()
@@ -735,9 +742,19 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
             .filter(|s| !s.contains(['"', '\0']))
             .ok_or(io::ErrorKind::InvalidInput)?;
         let mut line = format!("\"{name}\"");
+        // cmd.exe parses the tail of /c and /k as command text. Quoting a
+        // bare command or switch changes its meaning in that grammar.
+        let cmd = path
+            .file_name()
+            .is_some_and(|file| file.eq_ignore_ascii_case("cmd.exe"));
         for arg in args {
             line.push(' ');
-            line.push_str(&quote(&arg.to_string_lossy()));
+            let arg = arg.to_string_lossy();
+            if cmd && !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+                line.push_str(&arg);
+            } else {
+                line.push_str(&quote(&arg));
+            }
         }
         Ok((path.to_owned(), line))
     }
