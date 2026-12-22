@@ -264,10 +264,31 @@ impl Shell<'_> {
             None => &mut state.buffer_stack,
         }
     }
-    fn editor_dimensions(&mut self, (cols, rows): (usize, usize)) {
-        for (name, size) in [("COLUMNS", cols), ("LINES", rows)] {
-            self.variables.get_or_default(name).data =
-                crate::Data::Scalar(size.to_string().into_bytes());
+    /// Give the terminal's size to COLUMNS and LINES (Src/utils.c,
+    /// adjustwinsize). They keep their integer type, base and export state.
+    /// A value the user assigned stands until the terminal changes size or a
+    /// foreground job ends, and an unset parameter stays unset.
+    pub(crate) fn editor_dimensions(&mut self, size: (usize, usize)) {
+        let changed = self.window.replace(size) != Some(size);
+        if !std::mem::take(&mut self.window_stale) && !changed {
+            return;
+        }
+        for (name, size) in [("COLUMNS", size.0), ("LINES", size.1)] {
+            let mut p = self.current(name);
+            if p.unset || p.hide_special || p.reference_depth.is_some() {
+                continue;
+            }
+            let value = size as i64;
+            let text = match p.number {
+                crate::params::Numeric::Integer(base) => {
+                    p.numeric_value = Some(crate::arithmetic::Number::Int(value));
+                    self.integer_text(value, base, true)
+                }
+                _ => value.to_string(),
+            };
+            p.data = crate::Data::Scalar(text.into_bytes());
+            // Digits hold no NUL, the only text an export refuses.
+            let _ = self.store_single(name, p);
         }
     }
     fn setting(&mut self, name: &str, default: &str) -> String {
@@ -1575,6 +1596,7 @@ impl Interactive {
         self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
             if pre.is_empty() {
+                self.shell.editor_dimensions(term.size()?);
                 self.shell.notify_jobs(&self.fds);
                 let revision = self.shell.fd_revision;
                 self.shell.run_hook("precmd", &[], &self.fds);

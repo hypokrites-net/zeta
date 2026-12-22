@@ -1014,7 +1014,11 @@ impl Shell<'_> {
             }
             self.store_param(name, p, fds)?;
         } else {
-            if (name == "SHLVL" || !params::prompt_names(name).is_empty()) && !p.hide_special {
+            if (name == "SHLVL"
+                || params::terminal_dimension(name)
+                || !params::prompt_names(name).is_empty())
+                && !p.hide_special
+            {
                 if !p.unset {
                     p.unset = true;
                     p.declared = false;
@@ -2061,7 +2065,23 @@ impl Shell<'_> {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         saved.private = kind == "private";
                         entry.insert(saved);
-                        p = Parameter::default();
+                        // A local terminal dimension stays an integer and
+                        // starts with the outer value.
+                        let dimension = params::terminal_dimension(name)
+                            && kind != "private"
+                            && !p.unset
+                            && !flags.contains(['h', 'a', 'A', 'T', 'n'])
+                            && matches!(p.number, params::Numeric::Integer(_));
+                        p = if dimension {
+                            Parameter {
+                                data: p.data,
+                                number: p.number,
+                                numeric_value: p.numeric_value,
+                                ..Default::default()
+                            }
+                        } else {
+                            Parameter::default()
+                        };
                         declare_unset =
                             value.is_none() && self.options.contains_id(opt!("typesettounset"));
                     }

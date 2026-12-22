@@ -512,6 +512,8 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "SECONDS",
     "RANDOM",
     "LINENO",
+    "COLUMNS",
+    "LINES",
     "path",
     "fpath",
     "argv",

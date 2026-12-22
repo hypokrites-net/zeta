@@ -392,6 +392,10 @@ impl Interactive {
             }
             s.shell.options.insert_id(opt!("zle"));
             s.shell.modules.resolve('b', "zle");
+            // Startup files may lay out a prompt from the terminal's width.
+            if let Ok(size) = zle::Terminal::size(&zle::Console::default()) {
+                s.shell.editor_dimensions(size);
+            }
         }
         s.shell.initialize_signals()?;
         s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;

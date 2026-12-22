@@ -3401,7 +3401,7 @@ impl Shell<'_> {
             if param.exported {
                 text.push_str("-export");
             }
-            if param.database.is_some() {
+            if param.database.is_some() || params::terminal_dimension(name) && !param.hide_special {
                 text.push_str("-special");
             }
             if param.unique {

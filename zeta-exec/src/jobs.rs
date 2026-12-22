@@ -2335,6 +2335,7 @@ impl Shell<'_> {
         #[cfg(unix)]
         drop(tty);
         self.restore_frozen_tty();
+        self.window_stale = true;
         Ok(value)
     }
     // The terminal width printjob fits a line of processes into.

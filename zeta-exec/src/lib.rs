@@ -303,6 +303,11 @@ struct Runtime {
     continuation: bool,
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
+    /// The terminal size last given to COLUMNS and LINES.
+    window: Option<(usize, usize)>,
+    /// A foreground job ended since: the next prompt reads the size again,
+    /// over a value the user assigned.
+    window_stale: bool,
     host: Option<signals::Host>,
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
@@ -957,6 +962,8 @@ fn runtime_from_environment(
         continuation: false,
         inherited_jobs: false,
         fd_handlers: Default::default(),
+        window: None,
+        window_stale: false,
         host: None,
         #[cfg(windows)]
         signal_target: None,
