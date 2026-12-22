@@ -319,9 +319,15 @@ struct Runtime {
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
     /// The terminal size last given to COLUMNS and LINES.
     window: Option<(usize, usize)>,
-    /// A foreground job ended since: the next prompt reads the size again,
-    /// over a value the user assigned.
+    /// A foreground job ended and the size could not be read: the next prompt
+    /// reads it, over a value the user assigned.
     window_stale: bool,
+    /// Reads the size of the terminal this process runs on. None in a shell
+    /// inside another program, whose editor gives the size.
+    window_source: Option<session::WindowSource>,
+    /// COLUMNS and LINES came from the environment of a noninteractive shell,
+    /// so the terminal's size does not replace them.
+    window_kept: [bool; 2],
     /// A hex colour loaded zsh/nearcolor, not the user. It then gives way to
     /// a terminal that turns out to have truecolor.
     nearcolor_autoloaded: bool,
@@ -995,6 +1001,8 @@ fn runtime_from_environment(
         fd_handlers: Default::default(),
         window: None,
         window_stale: false,
+        window_source: None,
+        window_kept: [false; 2],
         nearcolor_autoloaded: false,
         host: None,
         #[cfg(windows)]
@@ -1825,6 +1833,7 @@ impl<'a> Shell<'a> {
                 let nested = std::mem::replace(&mut self.in_pipeline, true);
                 let result = self.stages(pipe, fds, &mut info);
                 self.in_pipeline = nested;
+                self.ungrouped_job_ended();
                 result
             }
         };
@@ -2283,6 +2292,7 @@ impl<'a> Shell<'a> {
                 if child.jump == Some(Jump::Unsupported) {
                     self.jump = child.jump;
                 }
+                self.ungrouped_job_ended();
                 Ok(platform::process_status(code))
             }
             Form::If {

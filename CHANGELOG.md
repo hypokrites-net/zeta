@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `COLUMNS` and `LINES` follow the terminal as in zsh: right after a foreground job ends (over a value you assigned), and from the start in `zeta -c` and scripts. A noninteractive shell keeps a size from its environment. `typeset +i COLUMNS` and other changes of their type are refused.
+
 - Zeta reports the zsh release it follows, 5.9.3, in `ZSH_VERSION`, `ZSH_PATCHLEVEL`, `--version` and compiled files. `--version` shows no patch level, as zsh's releases do. The packaged functions are in `share/zeta/5.9.3`, and the library of zeta's own version comes before any other beside it. Conflicting options of `alias`, `zcompile` and `zmodload -A` and unknown options of `zsystem flock` give the text of 5.9.3.
 
 - On Windows a temporary file whose random name belongs to a directory gets another name, up to 16 times. This covers the compile cache, `=(...)`, `<(...)`, `>(...)`, `fc` and the last stage of a pipeline. The error for a folder that cannot be written names the folder and the system's reason.
