@@ -1049,6 +1049,15 @@ mod system;
 mod terminfo;
 pub(super) use services::{fixed_zone, format_time};
 
+/// Where zmodload lists. With its output closed it lists nothing, and still
+/// loads the modules named.
+fn listing(fds: &Descriptors) -> Box<dyn std::io::Write + '_> {
+    match platform::file(fds, 1) {
+        Ok(file) => Box::new(file),
+        Err(_) => Box::new(std::io::sink()),
+    }
+}
+
 fn write_feature_listing(
     out: &mut impl std::io::Write,
     module: &str,
@@ -1112,7 +1121,7 @@ impl Shell<'_> {
             }
         }
         let opt = |c| opts.contains(c);
-        let mut out = platform::file(fds, 1)?;
+        let mut out = listing(fds);
         let feature_kind = opts.contains(['b', 'c', 'f', 'p']);
         if feature_kind && !opts.contains(['a', 'u']) {
             return Err(Fault::error(
@@ -1523,7 +1532,7 @@ impl Shell<'_> {
                 Err(Fault::error(format!("invalid module name `{name}'")))
             }
         }
-        let mut out = platform::file(fds, 1)?;
+        let mut out = listing(fds);
         let mut print = |name: &str, target: &str| {
             if commands {
                 writeln!(out, "zmodload -A {name}={target}")
@@ -1589,7 +1598,7 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         let opt = |c| opts.contains(c);
-        let mut out = platform::file(fds, 1)?;
+        let mut out = listing(fds);
         let Some((&module, features)) = args.split_first() else {
             if !opt('L') {
                 return Err(Fault::error("-F requires a module name"));

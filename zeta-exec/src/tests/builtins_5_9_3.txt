@@ -2122,3 +2122,13 @@
 2|zsh:dirs:1: bad option: -z
 2|zsh:pushd:1: no such file or directory: /nosuch
 2|zsh:pushd:1: too many arguments
+### zmodload zsh/system >&-; echo $?; zmodload -e zsh/system; echo $?; zmodload >&-; echo $?; zmodload -F zsh/datetime b:strftime >&-; echo $?; TZ=UTC strftime %Y 0; zmodload -FL zsh/datetime >&-; echo $?; zmodload -A x=zsh/stat >&-; echo $?; zmodload -A >&-; echo $?
+= 0
+1|0
+1|0
+1|0
+1|0
+1|1970
+1|0
+1|0
+1|0
