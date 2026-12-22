@@ -1866,11 +1866,54 @@ impl Shell<'_> {
         0
     }
 
+    /// Settles or removes what completion left before the cursor, as the
+    /// widget `w` wants it.
+    fn settle_suffix(&mut self, w: &str, fds: &Descriptors) -> Result<()> {
+        let e = self.editor.as_deref_mut().unwrap();
+        if e.auto_suffix.is_none() && e.suffix_function.is_none() {
+            return Ok(());
+        }
+        let numeric = e.numeric.is_some();
+        match suffix_fate(w) {
+            SuffixFate::Removed if w == "vi-digit-or-beginning-of-line" && numeric => {}
+            SuffixFate::Removed => return self.remove_suffix(None, fds),
+            SuffixFate::Settled => e.auto_suffix = None,
+            SuffixFate::Pending => {
+                if w == "insert-last-word"
+                    || w == "delete-char-or-list" && e.line.cursor < e.line.text.len()
+                {
+                    e.auto_suffix = None;
+                }
+                let text = match w {
+                    "self-insert" => &e.keys[..],
+                    "self-insert-unmeta" => &e.keys[e.keys.len().saturating_sub(1)..],
+                    "magic-space" => b" ",
+                    "insert-last-word" => b"x",
+                    "quoted-insert" | "vi-quoted-insert" => {
+                        e.pushed_keys.last().map_or(&[][..], Vec::as_slice)
+                    }
+                    _ => return Ok(()),
+                };
+                if let Some(key) = String::from_utf8_lossy(text).chars().next() {
+                    return self.remove_suffix(Some(key), fds);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Text that is typed or pasted. Its first character decides about the
+    /// suffix before it.
+    fn insert_text(&mut self, text: &str, fds: &Descriptors) -> Result<()> {
+        self.remove_suffix(text.chars().next(), fds)?;
+        self.editor.as_mut().unwrap().insert(text);
+        Ok(())
+    }
+
     fn invoke_builtin(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        self.settle_suffix(w, fds)?;
         if finishes_completion(w) {
-            let e = self.editor.as_mut().unwrap();
-            e.remove_suffix(w, false);
-            e.menu = None;
+            self.editor.as_mut().unwrap().menu = None;
             if matches!(w, "auto-suffix-remove" | "auto-suffix-retain") {
                 return Ok(0);
             }
@@ -1940,7 +1983,7 @@ impl Shell<'_> {
         } else if matches!(w, "spell-word" | "expand-word" | "list-expand") {
             self.edit_word(w, fds)
         } else if w == "accept-and-menu-complete" {
-            Ok(i32::from(!self.editor.as_mut().unwrap().accept_menu()))
+            Ok(i32::from(!self.accept_menu(fds)?))
         } else if completion::widget(w) {
             self.complete(w, None, fds)
         } else if w == "read-command" {
@@ -1975,12 +2018,12 @@ impl Shell<'_> {
                 let name = String::from_utf8_lossy(name).into_owned();
                 self.assign(&name, crate::Data::Scalar(text.into_bytes()), false, fds)?;
             } else {
-                let editor = self.editor.as_mut().unwrap();
-                if editor.numeric.is_some_and(|n| n != 1) {
+                let numeric = self.editor.as_ref().unwrap().numeric;
+                if numeric.is_some_and(|n| n != 1) {
                     let quoted = expansion::minimal_quotes(text.as_bytes(), false);
-                    editor.insert(&String::from_utf8_lossy(&quoted));
+                    self.insert_text(&String::from_utf8_lossy(&quoted), fds)?;
                 } else {
-                    editor.insert(&text);
+                    self.insert_text(&text, fds)?;
                 }
             }
             Ok(0)
@@ -2035,6 +2078,95 @@ fn effective_ids() -> Option<(u32, u32)> {
     #[cfg(windows)]
     {
         None
+    }
+}
+
+/// What a widget of the editor does with a suffix that completion left.
+enum SuffixFate {
+    /// It stays removable.
+    Pending,
+    /// It becomes part of the line.
+    Settled,
+    Removed,
+}
+
+/// ZLE_KEEPSUFFIX and ZLE_MENUCMP in Src/Zle/iwidgets.list.
+fn suffix_fate(w: &str) -> SuffixFate {
+    match w {
+        "accept-and-menu-complete"
+        | "argument-base"
+        | "bracketed-paste"
+        | "clear-screen"
+        | "complete-word"
+        | "delete-char-or-list"
+        | "describe-key-briefly"
+        | "digit-argument"
+        | "end-of-list"
+        | "expand-or-complete"
+        | "expand-or-complete-prefix"
+        | "insert-last-word"
+        | "list-choices"
+        | "list-expand"
+        | "magic-space"
+        | "menu-complete"
+        | "menu-expand-or-complete"
+        | "menu-select"
+        | "neg-argument"
+        | "quoted-insert"
+        | "recursive-edit"
+        | "redisplay"
+        | "reset-prompt"
+        | "reverse-menu-complete"
+        | "run-help"
+        | "self-insert"
+        | "self-insert-unmeta"
+        | "set-mark-command"
+        | "split-undo"
+        | "universal-argument"
+        | "vi-quoted-insert"
+        | "vi-set-buffer"
+        | "vi-set-mark"
+        | "what-cursor-position"
+        | "where-is"
+        | "which-command" => SuffixFate::Pending,
+        "auto-suffix-retain"
+        | "backward-delete-char"
+        | "backward-delete-word"
+        | "backward-kill-line"
+        | "backward-kill-word"
+        | "copy-prev-shell-word"
+        | "copy-prev-word"
+        | "copy-region-as-kill"
+        | "delete-char"
+        | "delete-to-char"
+        | "delete-word"
+        | "kill-buffer"
+        | "kill-line"
+        | "kill-region"
+        | "kill-whole-line"
+        | "kill-word"
+        | "put-replace-selection"
+        | "redo"
+        | "select-a-blank-word"
+        | "select-a-shell-word"
+        | "select-a-word"
+        | "select-in-blank-word"
+        | "select-in-shell-word"
+        | "select-in-word"
+        | "undo"
+        | "vi-backward-delete-char"
+        | "vi-backward-kill-word"
+        | "vi-delete"
+        | "vi-delete-char"
+        | "vi-kill-eol"
+        | "vi-kill-line"
+        | "vi-put-after"
+        | "vi-put-before"
+        | "vi-undo-change"
+        | "yank"
+        | "yank-pop"
+        | "zap-to-char" => SuffixFate::Settled,
+        _ => SuffixFate::Removed,
     }
 }
 
@@ -2159,6 +2291,14 @@ fn perform<T: Terminal>(
             let e = shell.editor.as_mut().unwrap();
             let old = e.line.clone();
             e.pending = None;
+            if matches!(w.as_str(), "quoted-insert" | "vi-quoted-insert") {
+                let widget = std::mem::replace(&mut e.widget, w.clone());
+                if let Err(e) = shell.remove_suffix(Some(c), fds) {
+                    shell.report(e, fds, None);
+                }
+                shell.editor.as_mut().unwrap().widget = widget;
+            }
+            let e = shell.editor.as_mut().unwrap();
             e.record_literal(&bytes);
             let ok = e.literal(&w, c);
             e.finish_change(ok);
@@ -2438,12 +2578,11 @@ fn perform<T: Terminal>(
     }
     let old = e.line.clone();
     e.base = Some(old.clone());
-    let builtin = w.trim_start_matches('.');
-    if !keep_menu && !finishes_completion(builtin) {
-        e.remove_suffix(builtin, user);
-    }
     if repeat_change {
-        if let Some(keys) = e.repeat_change() {
+        if let Err(e) = shell.remove_suffix(None, fds) {
+            shell.report(e, fds, None);
+        }
+        if let Some(keys) = shell.editor.as_mut().unwrap().repeat_change() {
             decoder.push(&keys);
         } else {
             bell(t)?;
@@ -2470,9 +2609,12 @@ fn perform<T: Terminal>(
     if w == "bracketed-paste" && !shell.widgets.contains_key(&w) {
         let keys = shell.editor.as_ref().unwrap().keys.clone();
         let text = decoder.paste(t, &keys)?;
-        shell.editor.as_mut().unwrap().insert(&text);
+        if let Err(e) = shell.insert_text(&text, fds) {
+            shell.report(e, fds, None);
+        }
     } else {
-        let result = if shell.widgets.contains_key(&w)
+        let result = if shell.editor.as_ref().unwrap().suffix_function.is_some()
+            || shell.widgets.contains_key(&w)
             || shell.completion_widgets.contains_key(&w)
             || completion::widget(w.trim_start_matches('.'))
             || matches!(
@@ -2911,6 +3053,7 @@ enum VaredKind {
 }
 
 struct VaredEdit<'a> {
+    name: &'a [u8],
     allow_eof: bool,
     allow_history: bool,
     prompt: Option<&'a [u8]>,
@@ -2923,10 +3066,16 @@ struct VaredEdit<'a> {
 
 impl Shell<'_> {
     pub(crate) fn vared(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        self.vared_run(args, fds)
+        self.vared_on::<Console>(args, fds, None)
     }
 
-    fn vared_run(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    /// `term` takes the place of the console, whatever standard input is.
+    fn vared_on<T: Terminal>(
+        &mut self,
+        mut args: &[Vec<u8>],
+        fds: &Descriptors,
+        term: Option<&mut T>,
+    ) -> Result<i32> {
         let mut create = false;
         let mut make_array = false;
         let mut make_assoc = false;
@@ -3080,6 +3229,7 @@ impl Shell<'_> {
             }
         };
         let edit = VaredEdit {
+            name: raw_target,
             allow_eof,
             allow_history,
             prompt,
@@ -3089,7 +3239,9 @@ impl Shell<'_> {
             init_widget,
             finish_widget,
         };
-        let edited = if self.options.contains("interactive")
+        let edited = if let Some(term) = term {
+            self.vared_edit(&initial, &edit, fds, term)?
+        } else if self.options.contains("interactive")
             && platform::file(fds, 0).is_ok_and(std::io::IsTerminal::is_terminal)
         {
             let mut console = Console::default();
@@ -3203,6 +3355,7 @@ impl Shell<'_> {
             vi,
             self.options.contains("overstrike"),
         );
+        editor.vared_name = edit.name.to_vec();
         editor.ignore_eof = !edit.allow_eof;
         editor.prompt_status = self.last;
         editor.level = self.subshell_level;

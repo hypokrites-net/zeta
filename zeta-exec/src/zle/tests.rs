@@ -104,6 +104,7 @@ fn vared_resets_cursor_before_newline() {
     let mut s = session();
     eval(&mut s, "bindkey -v; POSTEDIT=done");
     let edit = VaredEdit {
+        name: b"",
         allow_eof: false,
         allow_history: false,
         prompt: None,
@@ -832,7 +833,7 @@ fn completion_lists_equal_labels_and_sorts_their_insertions_numerically() {
         &mut s,
         r#"
         labels=(kit kit addon)
-        _kits() { compadd -l -X '100%% ready' -omatch,num -d labels -- pkg11 pkg2 pkg10 }
+        _kits() { compadd -l -X '100%% ready' -J kits -omatch,num -d labels -- pkg11 pkg2 pkg10 }
         zle -C kits list-choices _kits
         bindkey '^I' kits
     "#,
@@ -2989,6 +2990,7 @@ fn vared_redraw_hook_follows_each_executed_key() {
         "typeset -gi n=0; zle-line-pre-redraw() { (( ++n )) }; zle -N zle-line-pre-redraw",
     );
     let edit = VaredEdit {
+        name: b"",
         allow_eof: false,
         allow_history: false,
         prompt: None,
@@ -3047,3 +3049,6 @@ mod options;
 
 #[path = "../tests/compctl_differential.rs"]
 mod compctl_differential;
+
+#[path = "../tests/completion_ends_differential.rs"]
+mod completion_ends_differential;

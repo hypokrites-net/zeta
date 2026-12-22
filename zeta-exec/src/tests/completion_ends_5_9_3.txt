@@ -1,0 +1,560 @@
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T	demo foo/|9|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^Tx	demo foo/x|10|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T/	demo foo//|10|[1 / demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T 	demo foo/ |10|[1   demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T;	demo foo/;|10|[1 ; demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^Txy	demo foo/xy|11|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^M	demo foo/|9|[1 ^M demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^A	demo foo/|0|[1 ^A demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^Ex	demo foo/x|10|[1 ^E demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^B	demo foo/|8|[1 ^B demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^?	demo foo|8|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^W	demo |5|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^U	|0|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^K	demo foo/|9|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^T	demo foo/|9|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^N	demo foo/|9|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^L	demo foo/|9|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T\e2x	demo foo/xx|11|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T\e2^B	demo foo/|7|[1 ^B demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^_	demo f|6|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^_x	demo fx|7|[0 x demo f 6]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^Y	demo foo/|9|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^@	demo foo/|9|
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^O	demo foo/|9|[demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^Ox	demo foo/x|10|[demo foo/ 9][1 x demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^V^A	demo foo/|10|[1 ^V demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^V1	demo foo/1|10|[1 ^V demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^X^E	demo foo/|9|[1 ^X^E demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T^G	|0|[1 ^G demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^T\eb	demo foo/|5|[1 ^[b demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo }	demo f	^Té	demo foo/é|10|[1 é demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo }	demo f	^Tx	demo foox|9|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T 	demo foo |9|[1   demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^M	demo foo|8|[1 ^M demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^A	demo foo|0|[1 ^A demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^E	demo foo|8|[1 ^E demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^B	demo foo|7|[1 ^B demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^?	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^W	demo |5|
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^T	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo }	demo f	^Txy	demo fooxy|10|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^Tx^_	demo foo/|9|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^Tx^_^_	demo f|6|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T\e3x	demo fooxxx|11|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^Ox	demo foox|9|[demo foo/ 9][1 x demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T^N	demo foo/|9|
+S	_c() { compadd -S ,, -R drop -- foo }	demo f	^Tx	demo foox|9|[2 x demo foo,, 10]
+S	_c() { compadd -S ,, -R drop -- foo }	demo f	^T,	demo foo,|9|[2 , demo foo,, 10]
+S	_c() { compadd -S ,, -R drop -- foo }	demo f	^T^M	demo foo|8|[2 ^M demo foo,, 10]
+S	_c() { compadd -S "" -R keep -- foo }	demo f	^Tx	demo foox|9|[0 x demo foo 8]
+S	_c() { compadd -S "" -R keep -- foo }	demo f	^T 	demo foo |9|[0   demo foo 8]
+S	_c() { compadd -R keep -- foo }	demo f	^T	demo foo |9|
+S	_c() { compadd -R keep -- foo }	demo f	^Tx	demo foo x|10|[1 x demo foo  9]
+S	_c() { compadd -R keep -- foo }	demo f	^T 	demo foo  |10|[1   demo foo  9]
+S	_c() { compadd -R drop -- foo }	demo f	^Tx	demo foox|9|[1 x demo foo  9]
+S	_c() { compadd -R drop -- foo }	demo f	^T 	demo foo |9|[1   demo foo  9]
+S	_c() { compadd -S / -R nofunc -- foo }	demo f	^Tx	demo foo/x|10|
+S	_c() { compadd -S / -R nofunc -- foo }	demo f	^T 	demo foo/ |10|
+S	_c() { compadd -S / -R nofunc -- foo }	demo f	^T^M	demo foo/|9|
+S	_c() { compadd -S / -q -R drop -- foo }	demo f	^Tx	demo foox|9|[1 x demo foo/ 9]
+S	_c() { compadd -S / -r x -R drop -- foo }	demo f	^Ty	demo fooy|9|[1 y demo foo/ 9]
+S	_c() { compadd -S / -r x -R drop -- foo }	demo f	^Tx	demo foox|9|[1 x demo foo/ 9]
+S	_c() { compadd -S / -R drop -r x -- foo }	demo f	^Ty	demo fooy|9|[1 y demo foo/ 9]
+S	_c() { compadd -S / -R keep -R drop -- foo }	demo f	^Tx	demo foo/x|10|[1 x demo foo/ 9]
+S	_c() { compadd -S é: -R keep -- foo }	demo f	^Tx	demo fooé:x|11|[2 x demo fooé: 10]
+S	_c() { compadd -S / -R keep -I zz -- foo }	demo f	^Tx	demo foo/zzx|12|[1 x demo foo/zz 11]
+S	_c() { compadd -S / -R keep -- foo }	demo f	 bar^A\ef\ef^B^Tx	demo foo/x bar|10|[1 x demo foo/ bar 9]
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^T	demo foo|8|
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^Tx	demo foox|9|
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^T^T	demo foo|8|
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^T^Tx	demo foox|9|
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^N	demo fooa/|10|
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^Nx	demo fooa/x|11|[1 x demo fooa/ 10]
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^N^N	demo foob/|10|
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^N^Nx	demo foob/x|11|[1 x demo foob/ 10]
+S	_c() { compadd -S / -R keep -- fooa foob }	demo f	^N^N^Nx	demo fooa/x|11|[1 x demo fooa/ 10]
+S	_c() { compadd -S / -R drop -- fooa foob }	demo f	^Nx	demo fooax|10|[1 x demo fooa/ 10]
+S	_c() { compadd -S / -R drop -- fooa foob }	demo f	^N^Nx	demo foobx|10|[1 x demo foob/ 10]
+S	_c() { compadd -S / -R drop -- fooa foob }	demo f	^N 	demo fooa |10|[1   demo fooa/ 10]
+S	_c() { compadd -f -R keep -- base }	demo b	^T	demo base/|10|
+S	_c() { compadd -f -R keep -- base }	demo b	^Tx	demo base/x|11|[1 x demo base/ 10]
+S	_c() { compadd -f -R keep -- base }	demo b	^T/	demo base//|11|[1 / demo base/ 10]
+S	_c() { compadd -f -R drop -- base }	demo b	^Tx	demo basex|10|[1 x demo base/ 10]
+S	_c() { compadd -f -R keep -- plain }	demo p	^T	demo plain |11|
+S	_c() { compadd -f -R keep -- plain }	demo p	^Tx	demo plain x|12|[1 x demo plain  11]
+S	_c() { compadd -S / -R decide -- foo } ; decide() { note $# $1; case $KEYS in ([a-z]) ;; (*) LBUFFER=${LBUFFER%${(l:$1::?:)~:-}} ;; esac }	demo f	^Tx	demo foo/x|10|[1 1]
+S	_c() { compadd -S / -R decide -- foo } ; decide() { note $# $1; case $KEYS in ([a-z]) ;; (*) LBUFFER=${LBUFFER%${(l:$1::?:)~:-}} ;; esac }	demo f	^T1	demo foo1|9|[1 1]
+S	_c() { compadd -S / -R fun -- foo } ; fun() { BUFFER="$BUFFER!"; CURSOR=2 }	demo f	^Tx	dexmo foo/!|3|
+S	_c() { compadd -S / -R fun -- foo } ; fun() { note $WIDGET $LASTWIDGET $funcstack[1]; return 3 }	demo f	^Tx	demo foo/x|10|[self-insert comp fun]
+S	_c() { compadd -S / -R fun -- foo } ; fun() { note $WIDGET $LASTWIDGET $funcstack[1]; return 3 }	demo f	^T^A	demo foo/|0|[beginning-of-line comp fun]
+S	_c() { compadd -S / -R fun -- foo } ; fun() { zle .backward-delete-char; LBUFFER+=Z }	demo f	^Tx	demo fooZx|10|
+S	_c() { compadd -S / -R fun -- foo } ; fun() { zle .backward-delete-char; LBUFFER+=Z }	demo f	^T^M	demo fooZ|9|
+S	_c() { compadd -S / -R fun -- foo } ; fun() { local -h x=1; note $SUFFIX_ACTIVE $SUFFIX_START $SUFFIX_END }	demo f	^Tx	demo foo/x|10|[1 8 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { note w $BUFFER; zle .self-insert; note $BUFFER }; zle -N w; bindkey x w	demo f	^Tx	demo foo/x|10|[w demo foo/][1 x demo foo/ 9][demo foo/x]
+S	_c() { compadd -S / -R drop -- foo } ; w() { note w $BUFFER; zle .self-insert; note $BUFFER }; zle -N w; bindkey x w	demo f	^Tx	demo foox|9|[w demo foo/][1 x demo foo/ 9][demo foox]
+S	_c() { compadd -S / -r x -- foo } ; w() { note w $BUFFER; zle .self-insert; note $BUFFER }; zle -N w; bindkey x w	demo f	^Tx	demo foox|9|[w demo foo/][demo foox]
+S	_c() { compadd -S / -q -- foo } ; w() { note w $BUFFER; zle .self-insert; note $BUFFER }; zle -N w; bindkey x w	demo f	^Tx	demo foo/x|10|[w demo foo/][demo foo/x]
+S	_c() { compadd -S / -R keep -- foo } ; w() { LBUFFER+=y }; zle -N w; bindkey X w	demo f	^TXa	demo foo/ya|11|[0 a demo foo/y 10]
+S	_c() { compadd -S / -R keep -- foo } ; w() { BUFFER=$BUFFER }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[0 a demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { CURSOR=3 }; zle -N w; bindkey X w	demo f	^TXa	demao foo/|4|[0 a demo foo/ 3]
+S	_c() { compadd -S / -R keep -- foo } ; w() { note hi }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[hi][1 a demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle .backward-char }; zle -N w; bindkey X w	demo f	^TXa	demo fooa/|9|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle .backward-delete-char }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[0 a demo foo 8]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle .auto-suffix-remove }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle .auto-suffix-retain }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[0 a demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle .accept-line }; zle -N w; bindkey X w	demo f	^TXa	demo foo/|9|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle .beep }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle .redisplay }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { zle -M hi }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { MARK=1 }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { RBUFFER=z }; zle -N w; bindkey X w	demo f	^TXa	demo foo/az|10|[0 a demo foo/z 9]
+S	_c() { compadd -S / -R keep -- foo } ; w() { NUMERIC=3 }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { LBUFFER+=y }; zle -N w; bindkey X w	demo f	^TXa	demo foo/ya|11|[0 a demo foo/y 10]
+S	_c() { compadd -S / -R drop -- foo } ; w() { BUFFER=$BUFFER }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[0 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { CURSOR=3 }; zle -N w; bindkey X w	demo f	^TXa	demao foo/|4|[0 a demo foo/ 3]
+S	_c() { compadd -S / -R drop -- foo } ; w() { note hi }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[hi][1 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle .backward-char }; zle -N w; bindkey X w	demo f	^TXa	demo foao|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle .backward-delete-char }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[0 a demo foo 8]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle .auto-suffix-remove }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle .auto-suffix-retain }; zle -N w; bindkey X w	demo f	^TXa	demo foo/a|10|[0 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle .accept-line }; zle -N w; bindkey X w	demo f	^TXa	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle .beep }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[1 X demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle .redisplay }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { zle -M hi }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { MARK=1 }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { RBUFFER=z }; zle -N w; bindkey X w	demo f	^TXa	demo foo/az|10|[0 a demo foo/z 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { NUMERIC=3 }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[1 a demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { note $SUFFIX_ACTIVE $SUFFIX_START $SUFFIX_END }; zle -N w; bindkey X w	demo f	^TX	demo foo/|9|[1 8 9]
+S	_c() { compadd -S / -R drop -- foo } ; w() { note $SUFFIX_ACTIVE $SUFFIX_START $SUFFIX_END }; zle -N w; bindkey X w	demo f	X	demo f|6|[0 6 6]
+S	_c() { compadd -S // -r a -- foo } ; w() { note $SUFFIX_ACTIVE $SUFFIX_START $SUFFIX_END }; zle -N w; bindkey X w	demo f	^TX	demo foo//|10|[2 8 10]
+S	_c() { compadd -S // -r a -- foo } ; w() { note $SUFFIX_ACTIVE $SUFFIX_START $SUFFIX_END }; zle -N w; bindkey X w	demo f	^TXa	demo fooa|9|[2 8 10]
+S	_c() { compadd foo } ; w() { note $SUFFIX_ACTIVE $SUFFIX_START $SUFFIX_END }; zle -N w; bindkey X w	demo f	^TX	demo foo |9|[1 8 9]
+S	_c() { compadd foo } ; w() { note $SUFFIX_ACTIVE $SUFFIX_START $SUFFIX_END }; zle -N w; bindkey X w	demo f	^TbX	demo foo b|10|[0 10 10]
+S	_c() { compadd -S / -q -- foo }	demo f	^T	demo foo/|9|
+S	_c() { compadd -S / -q -- foo }	demo f	^Tx	demo foo/x|10|
+S	_c() { compadd -S / -q -- foo }	demo f	^T/	demo foo/|9|
+S	_c() { compadd -S / -q -- foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd -S / -q -- foo }	demo f	^T;	demo foo;|9|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^M	demo foo|8|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^A	demo foo|0|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^B	demo foo|7|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^?	demo foo|8|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^W	demo |5|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^E	demo foo|8|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^T	demo foo/|9|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^N	demo foo/|9|
+S	_c() { compadd -S / -q -- foo }	demo f	^T|	demo foo||9|
+S	_c() { compadd -S / -q -- foo }	demo f	^T&	demo foo&|9|
+S	_c() { compadd -S / -q -- foo }	demo f	^T^I	demo foo/|9|
+S	_c() { compadd -S ,, -q -- foo }	demo f	^T,	demo foo,,,|11|
+S	_c() { compadd -S ,, -q -- foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd -S ,, -q -- foo }	demo f	^Tx	demo foo,,x|11|
+S	_c() { compadd -S / -- foo }	demo f	^T	demo foo/|9|
+S	_c() { compadd -S / -- foo }	demo f	^T 	demo foo/ |10|
+S	_c() { compadd -S / -- foo }	demo f	^T/	demo foo//|10|
+S	_c() { compadd -S / -- foo }	demo f	^T^M	demo foo/|9|
+S	_c() { compadd -S / -r 'x' -- foo }	demo f	^Tx	demo foox|9|
+S	_c() { compadd -S / -r 'x' -- foo }	demo f	^Ty	demo foo/y|10|
+S	_c() { compadd -S / -r 'x' -- foo }	demo f	^T 	demo foo/ |10|
+S	_c() { compadd -S / -r 'x' -- foo }	demo f	^T/	demo foo/|9|
+S	_c() { compadd -S / -r 'x' -- foo }	demo f	^T^M	demo foo/|9|
+S	_c() { compadd -S / -r 'x' -- foo }	demo f	^T^B	demo foo/|8|
+S	_c() { compadd -S / -r 'a-c' -- foo }	demo f	^Ta	demo fooa|9|
+S	_c() { compadd -S / -r 'a-c' -- foo }	demo f	^Tb	demo foob|9|
+S	_c() { compadd -S / -r 'a-c' -- foo }	demo f	^Td	demo foo/d|10|
+S	_c() { compadd -S / -r 'a-c' -- foo }	demo f	^T-	demo foo/-|10|
+S	_c() { compadd -S / -r '^a-c' -- foo }	demo f	^Tb	demo foo/b|10|
+S	_c() { compadd -S / -r '^a-c' -- foo }	demo f	^Td	demo food|9|
+S	_c() { compadd -S / -r '^a-c' -- foo }	demo f	^T^M	demo foo|8|
+S	_c() { compadd -S / -r '^a-c' -- foo }	demo f	^T^A	demo foo|0|
+S	_c() { compadd -S / -r '!a' -- foo }	demo f	^Ta	demo foo/a|10|
+S	_c() { compadd -S / -r '!a' -- foo }	demo f	^Tb	demo foob|9|
+S	_c() { compadd -S / -r '!a' -- foo }	demo f	^T!	demo foo!|9|
+S	_c() { compadd -S / -r '\-' -- foo }	demo f	^T-	demo foo/-|10|
+S	_c() { compadd -S / -r '\-' -- foo }	demo f	^Tx	demo foo/x|10|
+S	_c() { compadd -S / -r '\-' -- foo }	demo f	^T^M	demo foo|8|
+S	_c() { compadd -S / -r '\-' -- foo }	demo f	^T^B	demo foo|7|
+S	_c() { compadd -S / -r '^\-' -- foo }	demo f	^T-	demo foo/-|10|
+S	_c() { compadd -S / -r '^\-' -- foo }	demo f	^Tx	demo foo/x|10|
+S	_c() { compadd -S / -r '^\-' -- foo }	demo f	^T^M	demo foo/|9|
+S	_c() { compadd -S / -r ' \t\n\-x' -- foo }	demo f	^Tx	demo foox|9|
+S	_c() { compadd -S / -r ' \t\n\-x' -- foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd -S / -r ' \t\n\-x' -- foo }	demo f	^T^M	demo foo|8|
+S	_c() { compadd -S / -r ' \t\n\-x' -- foo }	demo f	^Ty	demo foo/y|10|
+S	_c() { compadd -S / -r ' \t\n\-x' -- foo }	demo f	^T-	demo foo/-|10|
+S	_c() { compadd -S / -r '\x41\102\e' -- foo }	demo f	^TA	demo fooA|9|
+S	_c() { compadd -S / -r '\x41\102\e' -- foo }	demo f	^TB	demo fooB|9|
+S	_c() { compadd -S / -r '\x41\102\e' -- foo }	demo f	^Tx	demo foo/x|10|
+S	_c() { compadd -S / -r 'é' -- foo }	demo f	^Té	demo fooé|9|
+S	_c() { compadd -S / -r 'é' -- foo }	demo f	^Tx	demo foo/x|10|
+S	_c() { compadd -S / -r '' -- foo }	demo f	^Tx	demo foo/x|10|
+S	_c() { compadd -S / -r '' -- foo }	demo f	^T 	demo foo/ |10|
+S	_c() { compadd -S / -r '' -- foo }	demo f	^T/	demo foo/|9|
+S	_c() { compadd -S / -r '' -- foo }	demo f	^T^M	demo foo/|9|
+S	_c() { compadd -r 'x' -- foo }	demo f	^T	demo foo |9|
+S	_c() { compadd -r 'x' -- foo }	demo f	^Tx	demo foox|9|
+S	_c() { compadd -r 'x' -- foo }	demo f	^T 	demo foo  |10|
+S	_c() { compadd -r 'x' -- foo }	demo f	^T;	demo foo ;|10|
+S	_c() { compadd -r 'x' -- foo }	demo f	^T^M	demo foo |9|
+S	_c() { compadd -r 'xy-' -- foo }	demo f	^T-	demo foo-|9|
+S	_c() { compadd -r 'xy-' -- foo }	demo f	^Ty	demo fooy|9|
+S	_c() { compadd -q -- foo }	demo f	^T	demo foo |9|
+S	_c() { compadd -q -- foo }	demo f	^Tx	demo foo x|10|
+S	_c() { compadd -q -- foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd -q -- foo }	demo f	^T;	demo foo;|9|
+S	_c() { compadd -q -- foo }	demo f	^T^M	demo foo|8|
+S	_c() { compadd foo }	demo f	^T	demo foo |9|
+S	_c() { compadd foo }	demo f	^Tx	demo foo x|10|
+S	_c() { compadd foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd foo }	demo f	^T;	demo foo;|9|
+S	_c() { compadd foo }	demo f	^T|	demo foo||9|
+S	_c() { compadd foo }	demo f	^T&	demo foo&|9|
+S	_c() { compadd foo }	demo f	^T^M	demo foo|8|
+S	_c() { compadd foo }	demo f	^T^B	demo foo|7|
+S	_c() { compadd foo }	demo f	^T^A	demo foo|0|
+S	_c() { compadd foo }	demo f	^T^E	demo foo|8|
+S	_c() { compadd foo }	demo f	^T^W	demo |5|
+S	_c() { compadd foo }	demo f	^T^?	demo foo|8|
+S	_c() { compadd -S one -S two -q -- foo }	demo f	^T	demo fooone|11|
+S	_c() { compadd -S one -S two -q -- foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd -P a -P b -- foo }	demo 	^T	demo afoo |10|
+S	_c() { compadd -f -r x -- base }	demo b	^Tx	demo basex|10|
+S	_c() { compadd -f -r x -- base }	demo b	^Ty	demo base/y|11|
+S	_c() { compadd -f -r x -- base }	demo b	^T/	demo base//|11|
+S	_c() { compadd -f -- base }	demo b	^Tx	demo base/x|11|
+S	_c() { compadd -f -- base }	demo b	^T/	demo base/|10|
+S	_c() { compadd -f -- base }	demo b	^T 	demo base |10|
+S	_c() { compadd -f -- base }	demo b	^T^M	demo base|9|
+S	ZLE_REMOVE_SUFFIX_CHARS=x; _c() { compadd -S / -q -- foo }	demo f	^Tx	demo foox|9|
+S	ZLE_REMOVE_SUFFIX_CHARS=x; _c() { compadd -S / -q -- foo }	demo f	^T 	demo foo/ |10|
+S	ZLE_REMOVE_SUFFIX_CHARS=''; _c() { compadd foo }	demo f	^T 	demo foo  |10|
+S	ZLE_REMOVE_SUFFIX_CHARS=''; _c() { compadd foo }	demo f	^T;	demo foo ;|10|
+S	ZLE_SPACE_SUFFIX_CHARS='&|'; _c() { compadd foo }	demo f	^T|	demo foo ||10|
+S	ZLE_SPACE_SUFFIX_CHARS='&|'; _c() { compadd foo }	demo f	^T&	demo foo &|10|
+S	ZLE_SPACE_SUFFIX_CHARS='&|'; _c() { compadd foo }	demo f	^T;	demo foo;|9|
+S	ZLE_SPACE_SUFFIX_CHARS='&|'; _c() { compadd foo }	demo f	^T 	demo foo |9|
+S	ZLE_SPACE_SUFFIX_CHARS='x'; _c() { compadd -S / -q -- foo }	demo f	^Tx	demo foo x|10|
+S	unsetopt autoremoveslash; _c() { compadd -f -- base }	demo b	^T/	demo base//|11|
+S	unsetopt autoremoveslash; _c() { compadd -f -- base }	demo b	^T 	demo base/ |11|
+S	_c() { compadd -S / -q -- fooa foob }	demo f	^Nx	demo fooa/x|11|
+S	_c() { compadd -S / -q -- fooa foob }	demo f	^N 	demo fooa |10|
+S	_c() { compadd -S / -q -- fooa foob }	demo f	^N^N 	demo foob |10|
+S	_c() { compadd -S / -q -- fooa foob }	demo f	^N^M	demo fooa|9|
+S	_c() { compadd -S / -q -- fooa foob }	demo f	^T^T^T 	demo fooa |10|
+S	_c() { compadd -S / -q -- foo }	demo f	^T\e2 	demo foo  |10|
+S	_c() { compadd -S / -q -- foo }	demo f	^T\e2x	demo foo/xx|11|
+S	setopt overstrike; _c() { compadd -S / -R drop -- foo }	demo f	 bar^A\ef\ef^B^Tx	demo fooxbar|9|[1 x demo foo/ bar 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey M magic-space	demo f	^TM	demo foo |9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey M magic-space	demo f	^TM	demo foo |9|[1 M demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X undefined-key	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X undefined-key	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X redisplay	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X redisplay	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X clear-screen	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X clear-screen	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X quoted-insert	demo f	^TX^F	demo foo|9|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X quoted-insert	demo f	^TX^F	demo foo/|10|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X vi-cmd-mode	demo f	^TX^F	demo foo|7|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X vi-cmd-mode	demo f	^TX^F	demo foo|7|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X push-line	demo f	^TX^F	|0|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X push-line	demo f	^TX^F	|0|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X exchange-point-and-mark	demo f	^TX^F	demo foo|0|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X exchange-point-and-mark	demo f	^TX^F	demo foo|0|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X kill-region	demo f	^TX^F	|0|
+S	_c() { compadd -S / -q -- foo } ; bindkey X kill-region	demo f	^TX^F	|0|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X copy-region-as-kill	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X copy-region-as-kill	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X transpose-chars	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X transpose-chars	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X yank	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X yank	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X undo	demo f	^TX^F	demo f|6|
+S	_c() { compadd -S / -q -- foo } ; bindkey X undo	demo f	^TX^F	demo f|6|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X redo	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X redo	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X capitalize-word	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X capitalize-word	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X end-of-line	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X end-of-line	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X vi-forward-char	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X vi-forward-char	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X list-choices	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X list-choices	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X what-cursor-position	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X what-cursor-position	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X set-mark-command	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X set-mark-command	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X overwrite-mode	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X overwrite-mode	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X delete-char	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X delete-char	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X delete-char-or-list	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X delete-char-or-list	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X kill-word	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X kill-word	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X backward-kill-line	demo f	^TX^F	|0|
+S	_c() { compadd -S / -q -- foo } ; bindkey X backward-kill-line	demo f	^TX^F	|0|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X copy-prev-word	demo f	^TX^F	demo foo/foo/|13|
+S	_c() { compadd -S / -q -- foo } ; bindkey X copy-prev-word	demo f	^TX^F	demo foo/foo/|13|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X quote-line	demo f	^TX^F	'demo foo'|10|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X quote-line	demo f	^TX^F	'demo foo'|10|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X expand-history	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X expand-history	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X digit-argument	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X digit-argument	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X beep	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X beep	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X vi-add-eol	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X vi-add-eol	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X visual-mode	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X visual-mode	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X split-undo	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X split-undo	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X select-a-word	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X select-a-word	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X bracketed-paste-magic	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X bracketed-paste-magic	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X gosmacs-transpose-chars	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X gosmacs-transpose-chars	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X history-beginning-search-backward	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X history-beginning-search-backward	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X down-line-or-history	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X down-line-or-history	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X accept-and-hold	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X accept-and-hold	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X self-insert-unmeta	demo f	^TX^F	demo fooX|9|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X self-insert-unmeta	demo f	^TX^F	demo foo/X|10|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X auto-suffix-remove	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X auto-suffix-remove	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X auto-suffix-retain	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X auto-suffix-retain	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X spell-word	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X spell-word	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X expand-word	demo f	^TX^F	demo foo|8|[1 X demo foo/ 9]
+S	_c() { compadd -S / -q -- foo } ; bindkey X expand-word	demo f	^TX^F	demo foo|8|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X reset-prompt	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X reset-prompt	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X which-command	demo f	^TX^F	which-command demo|18|
+S	_c() { compadd -S / -q -- foo } ; bindkey X which-command	demo f	^TX^F	which-command demo|18|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X vi-kill-eol	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X vi-kill-eol	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X vi-put-after	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X vi-put-after	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X kill-buffer	demo f	^TX^F	|0|
+S	_c() { compadd -S / -q -- foo } ; bindkey X kill-buffer	demo f	^TX^F	|0|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X neg-argument	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X neg-argument	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- foo } ; bindkey X universal-argument	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -q -- foo } ; bindkey X universal-argument	demo f	^TX^F	demo foo/|9|
+S	_c() { compadd -S / -R drop -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX	demo fooa base/|15|[1 X demo fooa/ 10]
+S	_c() { compadd -S / -R drop -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXx	demo fooa base/x|16|[1 X demo fooa/ 10]
+S	_c() { compadd -S / -R drop -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX 	demo fooa base |15|[1 X demo fooa/ 10]
+S	_c() { compadd -S / -R keep -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX	demo fooa/ foob/|16|[1 X demo fooa/ 10]
+S	_c() { compadd -S / -R keep -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXX	demo fooa/ foob/ fooa/|22|[1 X demo fooa/ 10][1 X demo fooa/ foob/ 16]
+S	_c() { compadd -S / -R keep -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXx	demo fooa/ foob/x|17|[1 X demo fooa/ 10][1 x demo fooa/ foob/ 16]
+S	_c() { compadd -S / -R keep -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX 	demo fooa/ foob/ |17|[1 X demo fooa/ 10][1   demo fooa/ foob/ 16]
+S	_c() { compadd -S / -q -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX	demo fooa foob/|15|
+S	_c() { compadd -S / -q -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXX	demo fooa foob fooa/|20|
+S	_c() { compadd -S / -q -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXx	demo fooa foob/x|16|
+S	_c() { compadd -S / -q -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX 	demo fooa foob |15|
+S	_c() { compadd -S / -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX	demo fooa/ foob/|16|
+S	_c() { compadd -S / -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXX	demo fooa/ foob/ fooa/|22|
+S	_c() { compadd -S / -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXx	demo fooa/ foob/x|17|
+S	_c() { compadd -S / -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX 	demo fooa/ foob/ |17|
+S	_c() { compadd -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX	demo fooa foob|14|
+S	_c() { compadd -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXX	demo fooa foob fooa|19|
+S	_c() { compadd -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NXx	demo fooa foobx|15|
+S	_c() { compadd -- fooa foob } ; bindkey X accept-and-menu-complete	demo f	^NX 	demo fooa foob |15|
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T\e[200~xy\e[201~	demo fooxy|10|[1 ^[[200~ demo foo/ 9]
+S	_c() { compadd -S / -R drop -- foo }	demo f	^T\e[200~ y\e[201~	demo foo y|10|[1 ^[[200~ demo foo/ 9]
+S	_c() { compadd -S / -q -- foo }	demo f	^T\e[200~xy\e[201~	demo foo/xy|11|
+S	_c() { compadd -S / -q -- foo }	demo f	^T\e[200~ y\e[201~	demo foo y|10|
+S	_c() { compadd -S / -R keep -- foo; compadd -S = -q -- fxo }	demo f	^N^Nx	demo fxo=x|10|[1 x demo fxo= 9]
+S	_c() { compadd -S / -R keep -- foo; compadd -S = -q -- fxo }	demo f	^N^N 	demo fxo= |10|[1   demo fxo= 9]
+S	_c() { compadd -S / -R keep -- foo; compadd -S = -q -- fxo }	demo f	^N^N^N 	demo foo/ |10|[1   demo foo/ 9]
+S	_c() { compadd -S / -R keep -- foo; compadd -S = -q -- fxo }	demo f	^N^Nx^N	demo fxo=x|10|[1 x demo fxo= 9]
+S	_c() { if [[ $PREFIX = f* ]]; then compadd -S " " -R keep -- foo; else compadd -- bar; fi }	demo f	^T^Tx	demo foo bar x|14|[1 x demo foo bar  13]
+S	_c() { if [[ $PREFIX = f* ]]; then compadd -S " " -R keep -- foo; else compadd -- bar; fi }	demo f	^T^T 	demo foo bar  |14|[1   demo foo bar  13]
+S	_c() { if [[ $PREFIX = f* ]]; then compadd -S " " -R keep -- foo; else compadd -- bar; fi }	demo f	^T^_^Tx	demo foo x|10|[1 x demo foo  9]
+S	_c() { compadd -S / -R late -- foo }; autoload -U late; mkdir -p fn; print -r -- 'keep $1; LBUFFER=${LBUFFER%/}' >fn/late; fpath=($PWD/fn)	demo f	^Tx	demo foox|9|[1 x demo foo/ 9]
+S	_c() { compadd -S ' ' -- foo }	demo f	^T	demo foo |9|
+S	_c() { compadd -S ' ' -- foo }	demo f	^Tx	demo foo x|10|
+S	_c() { compadd -S ' ' -q -- foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd -S ' ' -- foo }	demo "f	^T	demo "foo |10|
+S	_c() { compadd -S '" ' -- foo }	demo "f	^T	demo "foo" |11|
+S	_c() { compadd -S '$x' -- foo }	demo f	^T	demo foo$x|10|
+S	_c() { compadd -S ' &' -- 'fo o' }	demo f	^T	demo fo\ o &|12|
+S	_c() { compadd -s ' &' -- 'foo' }	demo f	^T	demo foo\ \& |13|
+S	_c() { compadd -S ' ' -- foo fob }	demo f	^T	demo fo|7|
+S	_c() { compadd -S ' ' -- foo fob }	demo f	^N	demo fob |9|
+S	_c() { compadd -S ' ' -- foo fob }	demo f	^N^N	demo foo |9|
+S	_c() { compadd -P '(' -- foo }	demo f	^T	demo (foo |10|
+S	_c() { compadd -P '(' -- foo }	demo 	^T	demo (foo |10|
+S	_c() { compadd -P '(' -S ')' -- 'fo o' }	demo 	^T	demo (fo\ o)|12|
+S	_c() { compadd -P '(' -- foo fob }	demo 	^T	demo (fo|8|
+S	_c() { compadd -P '(' -- foo fob }	demo 	^N^N	demo (foo|9|
+S	_c() { compadd -p '(' -- foo }	demo 	^T	demo \(foo |11|
+S	_c() { compadd -p 'a b' -P '&' -- foo }	demo 	^T	demo &a\ bfoo |14|
+S	_c() { compadd -i '(' -I ')' -- foo }	demo 	^T	demo (foo) |11|
+S	_c() { compadd -Q -S ' ' -- 'a b' }	demo 	^T	demo a b |9|
+S	_c() { compadd -S '; ' -- foo }	demo f bar	^A\ef\ef^B^T	demo foo;  bar|10|
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f	a	^T	foo |4|[a:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f	a	^T^T	foo foo |8|[a:1:command:1:f:f][a:1:command:2::foo ]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f	a	^L	f|1|[a:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f	a	^N	foo |4|[a:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=(x f)	a	^T	x foo |6|[a:1:command:2:f:x f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=(x f)	'a[2]'	^T	foo |4|[a[2]:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=(x f)	'a[-1]'	^T	foo |4|[a[-1]:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=(x f); i=2	'a[i]'	^T	foo |4|[a[i]:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=(x f); i=2	'a[i]'	^T^M	foo|3|[a[i]:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; typeset -A h=(k f)	h	^T	k foo |6|[h:1:command:2:f:k f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; typeset -A h=(k f)	'h[k]'	^T	foo |4|[h[k]:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; typeset -A h=(k f)	'h[k]'	^T^M	foo|3|[h[k]:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; 	-c new	^T	foo |4|[new:1:command:1::]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; 	-ac new	f^T	foo |4|[new:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; 	-Ac new	k f^T	k foo |6|[new:1:command:2:f:k f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; typeset -A h=(k f)	'h[new]'	f^T	foo |4|[h[new]:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a='one two f'	-p 'x ' a	^T	one two foo |12|[a:1:command:3:f:one two f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a='f'	-h a	^T	foo |4|[a:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a='x=f'	a	^T	x=foo |6|[a:1:value:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f b=f; w() { vared b; note st=$? }; zle -N w; bindkey X w	a	X	f|1|[st=1]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f b=f; w() { vared b; note st=$? }; zle -N w; bindkey X w	a	X^T	foo |4|[st=1][a:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f b=f; w() { vared b; note st=$? }; zle -N w; bindkey X w	a	^TX^T	foo foo |8|[a:1:command:1:f:f][st=1][a:1:command:2::foo ]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f b=f; ini() { note ini; zle comp }; zle -N ini	-i ini a		foo |4|[ini][a:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f b=f; ini() { vared b 2>/dev/null; note st=$?; zle comp }; zle -N ini	-i ini a		foo |4|[st=1][a:1:command:1:f:f]
+V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=(x y f)	a	^T^M	x y foo|7|[a:1:command:3:f:x y f]
+V	_c() { compstate[vared]=zz; note $compstate[vared]; compadd foo }; a=f	a	^T^T	foo foo |8|[zz][zz]
+V	_c() { local v; _d() { note $compstate[vared] }; _d; compadd -S / -R keep -- foo }; a=f	a	^Tx	foo/x|5|[a][1 x foo/ 4]
+V	_c() { compadd -S / -R fun -- foo }; fun() { note $1 "$compstate[vared]"; LBUFFER=${LBUFFER%/} }; a=f	a	^Tx	foox|4|[1 ]
+V	_c() { compadd -S / -R fun -- foo }; fun() { note $1 "$compstate[vared]"; LBUFFER=${LBUFFER%/} }; a=f	a	^T^M	foo|3|[1 ]
+S	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }	demo f	^T	demo foo |9|[:1:command:2:f:demo f]
+S	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }	f	^T	foo |4|[:1:command:1:f:f]
+S	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }	x=f	^T	x=foo |6|[:1:value:1:f:f]
+S	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; w() { a=f; vared a 2>/dev/null; note $?; zle comp }; zle -N w; bindkey X w	demo f	X	demo foo |9|[1][:1:command:2:f:demo f]
+G	_c() { compadd -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -J x -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -V x -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J "" -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -V "" -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J default -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -V default -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -o match -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -o nosort -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -o numeric -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -o reverse -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -o numeric,reverse -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -o reverse -J x -- b a10 c a9 a }	demo 	^P	c b a9 a10 a||demo c b a9 a10 a |18|
+G	_c() { compadd -o numeric -J x -- b a10 c a9 a }	demo 	^P	a a9 a10 b c||demo a a9 a10 b c |18|
+G	_c() { compadd -o nosort -J x -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -o match -J x -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -J x -o -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -V x -o match -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -V x -o reverse -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -V x -J y -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J y -V x -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -1 -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -2 -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -1 -V x -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -2 -V x -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J x -o nosort -o reverse -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J x -o rev -- b a10 c a9 a }	demo 	^P	c b a9 a10 a||demo c b a9 a10 a |18|
+G	_c() { compadd -J x -o re -- b a10 c a9 a }	demo 	^P	-- a a10 a9 b c re||demo -- a a10 a9 b c re |24|
+G	_c() { compadd -J x -o num -- b a10 c a9 a }	demo 	^P	a a9 a10 b c||demo a a9 a10 b c |18|
+G	_c() { compadd -J x -o nu -- b a10 c a9 a }	demo 	^P	-- a a10 a9 b c nu||demo -- a a10 a9 b c nu |24|
+G	_c() { compadd -J x -o no -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J x -o nos -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J x -o n -- b a10 c a9 a }	demo 	^P	-- a a10 a9 b c n||demo -- a a10 a9 b c n |23|
+G	_c() { compadd -J x -o r -- b a10 c a9 a }	demo 	^P	-- a a10 a9 b c r||demo -- a a10 a9 b c r |23|
+G	_c() { compadd -J x -o mat,rev -- b a10 c a9 a }	demo 	^P	c b a9 a10 a||demo c b a9 a10 a |18|
+G	_c() { compadd -J x -o bogus -- b a10 c a9 a }	demo 	^P	-- a a10 a9 b bogus c||demo -- a a10 a9 b bogus c |27|
+G	_c() { compadd -o -J x -- b a10 c a9 a }	demo 	^P	a a10 a9 b c||demo a a10 a9 b c |18|
+G	_c() { compadd -J x -onosort -- b a10 c a9 a }	demo 	^P	b a10 c a9 a||demo b a10 c a9 a |18|
+G	_c() { compadd -J x -oreverse,numeric -- b a10 c a9 a }	demo 	^P	c b a10 a9 a||demo c b a10 a9 a |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -- b a10 c a9 a }	demo 	^P	v w x y z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -- b a10 c a9 a }	demo 	^P	v / w / x / y / z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -J x -- b a10 c a9 a }	demo 	^P	v w x y z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -J x -- b a10 c a9 a }	demo 	^P	v / w / x / y / z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -V x -- b a10 c a9 a }	demo 	^P	z y x w v||demo b a10 c a9 a |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -V x -- b a10 c a9 a }	demo 	^P	z / y / x / w / v||demo b a10 c a9 a |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -o match -- b a10 c a9 a }	demo 	^P	v w x y z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -o match -- b a10 c a9 a }	demo 	^P	v / w / x / y / z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -o match -J x -- b a10 c a9 a }	demo 	^P	v y w z x||demo a a10 a9 b c |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -o match -J x -- b a10 c a9 a }	demo 	^P	v / y / w / z / x||demo a a10 a9 b c |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -o nosort -- b a10 c a9 a }	demo 	^P	v w x y z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -o nosort -- b a10 c a9 a }	demo 	^P	v / w / x / y / z||demo a a9 c a10 b |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -J x -o reverse -- b a10 c a9 a }	demo 	^P	z y x w v||demo b a10 c a9 a |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -J x -o reverse -- b a10 c a9 a }	demo 	^P	z / y / x / w / v||demo b a10 c a9 a |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -J x -o match,reverse -- b a10 c a9 a }	demo 	^P	x z w y v||demo c b a9 a10 a |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -J x -o match,reverse -- b a10 c a9 a }	demo 	^P	x / z / w / y / v||demo c b a9 a10 a |18|
+G	_c() { local -a d=(z y x w v); compadd -d d -V default -- b a10 c a9 a }	demo 	^P	z y x w v||demo b a10 c a9 a |18|
+G	_c() { local -a d=(z y x w v); compadd -l -d d -V default -- b a10 c a9 a }	demo 	^P	z / y / x / w / v||demo b a10 c a9 a |18|
+G	_c() { compadd -- b b a b }	demo 	^P	a b||demo a b |9|
+G	_c() { compadd -J x -- b b a b }	demo 	^P	a b||demo a b |9|
+G	_c() { compadd -V x -- b b a b }	demo 	^P	b a||demo b a |9|
+G	_c() { compadd -1 -V x -- b b a b b }	demo 	^P	b a b||demo b a b |11|
+G	_c() { compadd -2 -V x -- b b a b b }	demo 	^P	b b a b b||demo b b a b b |15|
+G	_c() { compadd -2 -J x -- b b a b b }	demo 	^P	a b b b b||demo a b b b b |15|
+G	_c() { compadd -1 -J x -- b a b }	demo 	^P	a b||demo a b |9|
+G	_c() { compadd -1 -- b b a b }	demo 	^P	a b||demo a b |9|
+G	_c() { compadd -2 -- b b a b }	demo 	^P	a b||demo a b |9|
+G	_c() { compadd -- d b; compadd -- c a }	demo 	^P	a b c d||demo a b c d |13|
+G	_c() { compadd -- d b; compadd -J x -- c a }	demo 	^P	b d / a c||demo b d a c |13|
+G	_c() { compadd -J x -- d b; compadd -- c a }	demo 	^P	a c / b d||demo a c b d |13|
+G	_c() { compadd -V x -- d b; compadd -- c a }	demo 	^P	a c / d b||demo a c d b |13|
+G	_c() { compadd -- d b; compadd -V x -- c a }	demo 	^P	b d / c a||demo b d c a |13|
+G	_c() { compadd -V x -- d b; compadd -V y -- c a }	demo 	^P	d b / c a||demo d b c a |13|
+G	_c() { compadd -V x -- d b; compadd -V x -- c a }	demo 	^P	d b c a||demo d b c a |13|
+G	_c() { compadd -J x -- d b; compadd -V x -- c a }	demo 	^P	b d / c a||demo b d c a |13|
+G	_c() { compadd -V x -- d b; compadd -J x -- c a }	demo 	^P	d b / a c||demo d b a c |13|
+G	_c() { compadd -J default -- d b; compadd -- c a }	demo 	^P	a b c d||demo a b c d |13|
+G	_c() { compadd -- d b; compadd -J default -- c a }	demo 	^P	a b c d||demo a b c d |13|
+G	_c() { compadd -V default -- d b; compadd -- c a }	demo 	^P	a c / d b||demo a c d b |13|
+G	_c() { compadd -o nosort -- d b; compadd -- c a }	demo 	^P	a b c d||demo a b c d |13|
+G	_c() { compadd -- d b; compadd -o nosort -- c a }	demo 	^P	a b c d||demo a b c d |13|
+G	_c() { compadd -o nosort -- d b; compadd -o reverse -- c a }	demo 	^P	a b c d||demo a b c d |13|
+G	_c() { compadd -o match -- d b; compadd -- c a }	demo 	^P	a b c d||demo a b c d |13|
+G	_c() { compadd -J x -o reverse -- d b; compadd -J x -- c a }	demo 	^P	d b / a c||demo d b a c |13|
+G	_c() { compadd -J x -- d b; compadd -J x -o reverse -- c a }	demo 	^P	b d / c a||demo b d c a |13|
+G	_c() { compadd -J x -o nosort -- d b; compadd -V x -- c a }	demo 	^P	d b c a||demo d b c a |13|
+G	_c() { compadd -1 -V x -- d b; compadd -V x -- c a }	demo 	^P	d b / c a||demo d b c a |13|
+G	_c() { compadd -J "" -- d b; compadd -- c a }	demo 	^P	a c / b d||demo a c b d |13|
+G	_c() { compadd -J "" -- d b; compadd -V "" -- c a }	demo 	^P	b d / c a||demo b d c a |13|
+G	_c() { compadd -V "" -- d b; compadd -- c a }	demo 	^P	a c / d b||demo a c d b |13|
+G	_c() { compadd -- d b; compadd -J x -- z y; compadd -- c a }	demo 	^P	a b c d / y z||demo a b c d y z |17|
+G	_c() { compadd -V x -- d b; compadd -- z y; compadd -V x -- c a }	demo 	^P	y z / d b c a||demo y z d b c a |17|
+G	_c() { compadd -- d b; compadd -V x -- z y; compadd -- c a; compadd -V x -- q p }	demo 	^P	a b c d / z y q p||demo a b c d z y q p |21|
+G	_c() { compadd -J y -- d b; compadd -J x -- z y; compadd -- c a }	demo 	^P	a c / b d / y z||demo a c b d y z |17|
+G	_c() { compadd -- b a; compadd -- a b }	demo 	^P	a b||demo a b |9|
+G	_c() { compadd -- b a; compadd -J x -- a b }	demo 	^P	a b / a b||demo a b a b |13|
+G	_c() { compadd -V x -- b a; compadd -V x -- a b c }	demo 	^P	b a c||demo b a c |11|
+G	_c() { compadd -- b a; compadd -S x -- a b }	demo 	^P	a b||demo a ax b bx|14|
+G	_c() { compadd -X head -- b a; compadd -- d c }	demo 	^P	head / a b c d||demo a b c d |13|
+G	_c() { compadd -X head -- b a; compadd -X two -J x -- d c }	demo 	^P	head / a b / two / c d||demo a b c d |13|
+G	_c() { compadd -x msg; compadd -- b a }	demo 	^P	msg / a b||demo a b |9|
+G	_c() { compadd -X one -V x -- b a; compadd -X one -V x -- d c }	demo 	^P	one / b a d c||demo b a d c |13|
+G	_c() { compadd -n -- b a; compadd -- d c }	demo 	^P	c d||demo a b c d |13|
+G	_c() { compadd -- a; compadd -J x -- a }	demo 	^P	a / a||demo a a |9|
+G	_c() { compadd -- a; compadd -J x -- a b }	demo 	^P	a / a b||demo a a b |11|
+G	_c() { setopt numericglobsort; compadd -- a10 a9 b }	demo 	^P	a9 a10 b||demo a9 a10 b |14|
+G	_c() { compadd -1 -2 -V x -- b b a b }	demo 	^P	b a b||demo b a b |11|
+G	_c() { compadd -2 -1 -V x -- b b a b }	demo 	^P	b b a b||demo b b a b |13|
+G	_c() { compadd -Q -o -J x -- b a }	demo 	^P	a b||demo a b |9|
+G	_c() { compadd -V x -o -- b a }	demo 	^P	a b||demo a b |9|
+G	_c() { local -a d=(x y x); compadd -d d -V x -- a b a }	demo 	^P	x y||demo a b |9|
+G	_c() { local -a d=(x x); compadd -d d -V x -- a b }	demo 	^P	x x||demo a b |9|
+G	_c() { local -a labels=(kit kit addon); compadd -l -X '100%% ready' -omatch,num -d labels -- pkg11 pkg2 pkg10 }	demo 	^P	100% ready / addon / kit / kit||demo pkg10 pkg11 pkg2 |22|
+G	_c() { local -a labels=(kit kit addon); compadd -l -X '100%% ready' -J x -omatch,num -d labels -- pkg11 pkg2 pkg10 }	demo 	^P	100% ready / kit / addon / kit||demo pkg2 pkg10 pkg11 |22|
+G	_c() { compadd -P x -- b a; compadd -- d c }	demo 	^P	a b c d||demo xa xb c d |15|
+G	_c() { compadd -- B a C b }	demo 	^P	B C a b||demo B C a b |13|
+G	_c() { compadd -- _b .a c -d }	demo 	^P	-d .a _b c||demo -d .a _b c |16|
+G	_c() { compadd -- "a b" a-c "a'd" }	demo 	^P	a\ b a\'d a-c||demo a\ b a\'d a-c |19|
+G	_c() { setopt localoptions numericglobsort; compadd -- a10 a9 b }	demo 	^P	a10 a9 b||demo a10 a9 b |14|
+G	_c() { compadd -Q -- "\b" a c }	demo 	^P	a \b c||demo a \b c |12|
+G	_c() { compadd -U -- b a c }	demo 	^P	a b c||demo a b c |11|
+G	_c() { compadd -f -- plain base }	demo 	^P	base/ plain||demo base plain |16|
+G	_c() { compadd -a n; : }	demo 	^P	||demo |5|
+G	_c() { local -a n=(z y); compadd -a n; compadd -- x }	demo 	^P	x y z||demo x y z |11|
+G	_c() { local -A h=(z 1 y 2); compadd -k h }	demo 	^P	y z||demo y z |9|
+G	_c() { compadd -S ' &' -- b 'a c' }	demo 	^P	a\ c b||demo a\ c & b &|15|

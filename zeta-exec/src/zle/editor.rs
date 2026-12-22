@@ -190,6 +190,11 @@ pub(crate) struct Editor {
     pub(super) regions: Vec<Vec<u8>>,
     pub(super) menu: Option<super::completion::Menu>,
     pub(super) auto_suffix: Option<super::completion::Suffix>,
+    /// compadd -R: called at the next key that may remove the suffix. As in
+    /// zsh it outlives a suffix that an edit has settled.
+    pub(super) suffix_function: Option<std::sync::Arc<[u8]>>,
+    /// The parameter vared edits.
+    pub(super) vared_name: Vec<u8>,
     /// The line as the last completion left it.
     pub(super) completed: Option<Vec<char>>,
     pub(super) matches: Option<super::listing::Matches>,
@@ -318,6 +323,8 @@ impl Editor {
             regions: vec![],
             menu: None,
             auto_suffix: None,
+            suffix_function: None,
+            vared_name: vec![],
             completed: None,
             matches: None,
             listing: String::new(),
@@ -473,6 +480,9 @@ impl Editor {
                 .map_or(0, |line| if line { 2 } else { 1 })
                 .to_string(),
             "ZLE_RECURSIVE" => self.recursion.to_string(),
+            "SUFFIX_ACTIVE" => self.suffix_length().to_string(),
+            "SUFFIX_START" => l.cursor.saturating_sub(self.suffix_length()).to_string(),
+            "SUFFIX_END" => l.cursor.to_string(),
             "CUTBUFFER" => self
                 .memory
                 .ring
@@ -503,6 +513,9 @@ impl Editor {
                 | "NUMERIC"
                 | "REGION_ACTIVE"
                 | "ZLE_RECURSIVE"
+                | "SUFFIX_ACTIVE"
+                | "SUFFIX_START"
+                | "SUFFIX_END"
                 | "UNDO_CHANGE_NO"
         );
         Some(Parameter {
@@ -519,6 +532,9 @@ impl Editor {
                     | "PREBUFFER"
                     | "KEYMAP"
                     | "ZLE_RECURSIVE"
+                    | "SUFFIX_ACTIVE"
+                    | "SUFFIX_START"
+                    | "SUFFIX_END"
                     | "UNDO_CHANGE_NO"
             ),
             number: if num {
@@ -561,6 +577,10 @@ impl Editor {
         let s = String::from_utf8_lossy(&bytes);
         let n = s.parse::<i32>().unwrap_or(0);
         let p = n.max(0) as usize;
+        if matches!(name, "BUFFER" | "LBUFFER" | "RBUFFER" | "CURSOR") {
+            self.auto_suffix = None;
+            self.menu = None;
+        }
         let l = &mut self.line;
         match name {
             "BUFFER" => {
@@ -590,6 +610,9 @@ impl Editor {
             _ => unreachable!(),
         }
         Some(Ok(()))
+    }
+    fn suffix_length(&self) -> usize {
+        self.auto_suffix.as_ref().map_or(0, |s| s.length)
     }
     fn count(&self) -> usize {
         self.numeric.unwrap_or(1).unsigned_abs().min(1_000_000) as usize
@@ -674,7 +697,7 @@ impl Editor {
         }
     }
     fn begin_insert(&mut self) {
-        self.map = "viins".into();
+        self.map = "main".into();
         self.insert_start = self.line.cursor;
         if self.vi_group.is_none() {
             self.vi_group = Some(self.line.clone());

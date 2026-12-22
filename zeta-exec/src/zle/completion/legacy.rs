@@ -481,7 +481,8 @@ fn candidate(word: String) -> Candidate {
         target_kind: "no",
         hidden: false,
         line: false,
-        removable_suffix: 0,
+        ending: super::Ending::default(),
+        raw: super::Raw::default(),
         keep_quote: false,
         word,
     }
@@ -974,7 +975,7 @@ impl Shell<'_> {
                     entry.keep_quote = ctx.quote.is_some();
                     entry.add_space = ctx.quote.is_none() && after.is_empty() && entry.add_space;
                     if !after.is_empty() {
-                        entry.removable_suffix = 0;
+                        entry.ending = super::Ending::default();
                     }
                 }
             }
@@ -1131,9 +1132,8 @@ impl Shell<'_> {
                 if !after.is_empty() {
                     entry.add_space = false;
                     entry.auto_slash = false;
-                    if rule.has('q') {
-                        entry.removable_suffix = after.chars().count();
-                    }
+                    entry.ending.explicit = Some(after.chars().count());
+                    entry.ending.remove = rule.has('q');
                 }
                 entry
             })
