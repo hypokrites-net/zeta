@@ -6,6 +6,11 @@ use std::collections::{BTreeSet, VecDeque};
 
 #[derive(Clone, Default)]
 pub(super) struct State {
+    pub(super) previous: Option<super::completion::Previous>,
+    /// -C is resolved after all groups have received their last match.
+    pub(super) all_match: Option<Option<String>>,
+    pub(super) has_dummies: bool,
+    pub(super) parameters: BTreeSet<String>,
     tags: BTreeMap<usize, Tags>,
     last: usize,
     groups: Vec<Vec<u8>>,
@@ -258,6 +263,7 @@ impl Shell<'_> {
                         .copied(),
                     _ => None,
                 });
+                let prefixed = args.first().is_some_and(|a| a == b"-p");
                 for p in args.iter().skip_while(|v| v.as_slice() == b"-p") {
                     let v = self.get(text(p)?).unwrap_or_default();
                     let quote = |v: &[u8]| {
@@ -275,7 +281,11 @@ impl Shell<'_> {
                             }
                             out
                         } else {
-                            super::listing::quote_filename(v)
+                            let mut quoted = super::listing::quote_filename(v);
+                            if prefixed && v.starts_with(b"=") {
+                                quoted.remove(0);
+                            }
+                            quoted
                         }
                     };
                     let data = match v {
@@ -792,6 +802,37 @@ impl Shell<'_> {
     }
     fn compfiles(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         match args {
+            [op, names, ignore, style, prefix] if op == b"-i" => {
+                let mut ignored = self.get(text(ignore)?).unwrap_or_default().fields();
+                let style = text(style)?;
+                let cwd = self.cwd.canonicalize().ok();
+                for name in self.get(text(names)?).unwrap_or_default().fields() {
+                    let path = self.cwd.join(word::native(&name)?);
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Ok(actual) = path.canonicalize() else {
+                        continue;
+                    };
+                    let pwd = style.contains("pwd") && cwd.as_ref() == Some(&actual);
+                    let parent = style.contains("parent")
+                        && name.starts_with(prefix)
+                        && name.iter().enumerate().rev().any(|(i, &b)| {
+                            b == b'/'
+                                && i > prefix.len()
+                                && word::native(&name[..i])
+                                    .ok()
+                                    .and_then(|p| self.cwd.join(p).canonicalize().ok())
+                                    .as_ref()
+                                    == Some(&actual)
+                        });
+                    if pwd || parent {
+                        ignored.push(super::listing::quote_filename(&name));
+                    }
+                }
+                self.assign(text(ignore)?, Data::Array(ignored), false, fds)?;
+                Ok(0)
+            }
             [op, p, prefix] if op == b"-r" => {
                 let mut names = self.get(text(p)?).unwrap_or_default().fields();
                 if let Some(i) = prefix.iter().position(|&b| b == b'/')

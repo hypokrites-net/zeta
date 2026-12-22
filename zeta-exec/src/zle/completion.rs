@@ -320,59 +320,186 @@ impl super::Editor {
         }
     }
 }
-#[derive(Default)]
-struct Matchers {
-    // The first matching rule determines which spelling is inserted.
-    pairs: Vec<(char, char, bool)>,
-    anchors: Vec<Anchor>,
-    skip_left: bool,
-    skip_right: bool,
-    edges: Vec<Edge>,
-    empty_matches: Vec<(char, bool)>,
-    leading: Vec<(pattern::Pattern, bool)>,
-    initial_runs: Vec<(pattern::Pattern, bool)>,
-}
-struct Edge {
-    end: bool,
-    keep: bool,
-    rule: EdgeRule,
-}
-enum EdgeRule {
-    Patterns(pattern::Pattern, pattern::Pattern),
-    Correspondence(Vec<(char, char)>),
-}
-struct Anchor {
-    boundary: pattern::Pattern,
-    left: Option<pattern::Pattern>,
-    multiple: bool,
-}
-fn accepts(p: &pattern::Pattern, c: char) -> bool {
-    p.matches(c.encode_utf8(&mut [0; 4]).as_bytes())
+#[derive(Clone, Default)]
+pub(super) struct Previous {
+    line: Vec<char>,
+    cursor: usize,
+    shown: bool,
+    inserted: Option<usize>,
+    matches: Matches,
 }
 
-fn letters(raw: &str) -> Option<Vec<char>> {
-    let mut chars = raw.chars().peekable();
-    let mut out = Vec::new();
-    while let Some(c) = chars.next() {
-        if chars.peek() == Some(&'-') {
-            chars.next();
-            let last = chars.next()?;
-            if last < c || last as u32 - c as u32 > 1024 {
-                return None;
+#[derive(Default)]
+struct Matchers {
+    rules: Vec<Rule>,
+    anchors: Vec<Anchor>,
+    skip_left: bool,
+    stopped: bool,
+}
+
+struct Anchor {
+    boundary: Atom,
+    left: Option<Atom>,
+    multiple: bool,
+}
+
+#[derive(Clone)]
+enum Atom {
+    Literal(char),
+    Any,
+    Set(pattern::Pattern),
+    Correspondence(Vec<Member>),
+}
+
+// Ranges occupy one ordinal per character, named classes one ordinal total.
+// Keep the ranges compressed even for non-ASCII endpoints.
+#[derive(Clone)]
+enum Member {
+    Range(char, char),
+    Named(String, pattern::Pattern),
+}
+
+fn ordinal(members: &[Member], c: char) -> Option<(usize, &str)> {
+    let mut index = 0;
+    for member in members {
+        match member {
+            Member::Range(a, b) => {
+                if (*a..=*b).contains(&c) {
+                    return Some((index + c as usize - *a as usize, ""));
+                }
+                index += (1 + *b as usize).saturating_sub(*a as usize);
             }
-            out.extend(c..=last);
-        } else {
-            out.push(c);
+            Member::Named(name, pattern) => {
+                if pattern.matches(c.encode_utf8(&mut [0; 4]).as_bytes()) {
+                    return Some((index, name));
+                }
+                index += 1;
+            }
         }
     }
-    Some(out)
+    None
+}
+
+fn accepts(atom: &Atom, c: char) -> bool {
+    match atom {
+        Atom::Any => true,
+        Atom::Literal(v) => *v == c,
+        Atom::Set(p) => p.matches(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        Atom::Correspondence(items) => ordinal(items, c).is_some(),
+    }
+}
+
+fn corresponds(a: &Atom, b: &Atom, x: char, y: char) -> bool {
+    if let (Atom::Correspondence(left), Atom::Correspondence(right)) = (a, b) {
+        let (Some((i, l)), Some((j, r))) = (ordinal(left, x), ordinal(right, y)) else {
+            return false;
+        };
+        i == j
+            && (!matches!((l, r), ("upper" | "lower", "upper" | "lower"))
+                || if l == r {
+                    x == y
+                } else {
+                    x.to_lowercase().eq(y.to_lowercase())
+                })
+    } else {
+        accepts(a, x) && accepts(b, y)
+    }
+}
+
+struct Rule {
+    kind: char,
+    keep: bool,
+    left: Vec<Atom>,
+    right: Vec<Atom>,
+    line: Vec<Atom>,
+    word: Vec<Atom>,
+    stars: usize,
+}
+
+fn fits(atoms: &[Atom], s: &[char]) -> bool {
+    atoms.len() <= s.len() && atoms.iter().zip(s).all(|(a, &c)| accepts(a, c))
+}
+
+fn sequence(shell: &Shell<'_>, src: &mut &str, delimiters: &str) -> Result<Vec<Atom>> {
+    let mut atoms = vec![];
+    let unterminated = || Fault::error("unterminated character class");
+    while let Some(c) = src.chars().next() {
+        if delimiters.contains(c) || c.is_ascii_whitespace() {
+            break;
+        }
+        let start = *src;
+        *src = &src[c.len_utf8()..];
+        atoms.push(match c {
+            '?' => Atom::Any,
+            '\\' => {
+                let ch = src
+                    .chars()
+                    .next()
+                    .ok_or_else(|| Fault::error("missing quoted character"))?;
+                *src = &src[ch.len_utf8()..];
+                Atom::Literal(ch)
+            }
+            '[' | '{' => {
+                let close = if c == '[' { ']' } else { '}' };
+                let mut members = vec![];
+                let mut first = true;
+                loop {
+                    if (!first || c == '{') && src.starts_with(close) {
+                        *src = &src[1..];
+                        break;
+                    }
+                    first = false;
+                    if let Some(named) = src.strip_prefix("[:")
+                        && let Some((name, tail)) = named.split_once(":]")
+                    {
+                        if c == '{' {
+                            members.push(Member::Named(
+                                name.into(),
+                                shell.compile_pattern(format!("[[:{name}:]]").as_bytes())?,
+                            ));
+                        }
+                        *src = tail;
+                        continue;
+                    }
+                    let mut a = src.chars().next().ok_or_else(unterminated)?;
+                    *src = &src[a.len_utf8()..];
+                    if a == '\\' {
+                        a = src.chars().next().ok_or_else(unterminated)?;
+                        *src = &src[a.len_utf8()..];
+                    }
+                    if c == '{' {
+                        let mut b = a;
+                        if let Some(last) = src.strip_prefix('-').and_then(|s| s.chars().next())
+                            && last != close
+                        {
+                            b = last;
+                            *src = &src[1 + b.len_utf8()..];
+                        }
+                        members.push(Member::Range(a, b));
+                    }
+                }
+                if c == '{' {
+                    Atom::Correspondence(members)
+                } else {
+                    Atom::Set(shell.compile_pattern(&start.as_bytes()[..start.len() - src.len()])?)
+                }
+            }
+            _ => Atom::Literal(c),
+        });
+    }
+    Ok(atoms)
 }
 
 impl Matchers {
     // Keep matcher boundaries so common text after an ambiguous stretch can
     // still be inserted. Each boundary carries the character typed there.
     fn alignment(&self, prefix: &str, word: &str) -> Option<Alignment> {
-        if self.anchors.is_empty() && !self.pairs.iter().any(|p| !p.2) {
+        if self.anchors.is_empty()
+            && !self
+                .rules
+                .iter()
+                .any(|r| r.kind == 'm' && !r.keep && r.line.len() == 1 && r.word.len() == 1)
+        {
             return None;
         }
         let path = self.match_path(prefix, word)?;
@@ -386,13 +513,27 @@ impl Matchers {
                 .anchors
                 .iter()
                 .any(|a| a.left.is_none() && accepts(&a.boundary, c));
-            conditional_gap |= i > start
+            // A coanchor can also be the final point of agreement, when
+            // no independent separator is available to close the gap.
+            let anchor = anchor
+                || self.anchors.iter().all(|a| a.left.is_some())
+                    && self.anchors.iter().any(|a| accepts(&a.boundary, c));
+            conditional_gap |= !anchor
+                && i > start
                 && self
                     .anchors
                     .iter()
                     .any(|a| a.left.is_some() && accepts(&a.boundary, c));
             parts.last_mut()?.1.push_str(&word[start..i]);
-            if anchor || self.pairs.iter().any(|&(l, _, keep)| l == c && !keep) {
+            if anchor
+                || self.rules.iter().any(|r| {
+                    r.kind == 'm'
+                        && !r.keep
+                        && r.line.len() == 1
+                        && r.word.len() == 1
+                        && accepts(&r.line[0], c)
+                })
+            {
                 if conditional_gap {
                     // Inside a word segment the coanchor permits a gap, but
                     // the user has supplied both ends of it. Keep that spelling
@@ -411,6 +552,45 @@ impl Matchers {
         }
         if conditional_gap {
             return None;
+        }
+        // With one-way substitutions, only the typed character can be
+        // preferred. The remaining text must agree across all candidates.
+        if let Some(c) = parts.last()?.0
+            && self.rules.iter().any(|r| {
+                r.kind == 'm'
+                    && !r.keep
+                    && r.line.len() == 1
+                    && r.word.len() == 1
+                    && accepts(&r.line[0], c)
+                    && !accepts(&r.word[0], c)
+            })
+        {
+            parts.push((None, String::new()));
+        }
+        // Literal replacements can supply the spelling for untyped
+        // characters as well, e.g. p=P when joining Apple and APPLE.
+        let literal_start = start;
+        for w in word[start..].chars() {
+            let Some(preferred) = self.rules.iter().find_map(|r| {
+                if r.kind == 'm'
+                    && !r.keep
+                    && let ([Atom::Literal(x)], [Atom::Literal(y)]) = (&r.line[..], &r.word[..])
+                    && (w == *x || w == *y)
+                {
+                    Some(*x)
+                } else {
+                    None
+                }
+            }) else {
+                break;
+            };
+            parts.push((Some(preferred), w.to_string()));
+            start += w.len_utf8();
+        }
+        if start > literal_start {
+            // Agreement on the spelling of a substituted character cannot
+            // choose between the two different tails following it.
+            parts.push((None, String::new()));
         }
         parts.last_mut()?.1.push_str(&word[start..]);
         let leading_anchors = parts[0]
@@ -500,121 +680,75 @@ impl Matchers {
         path.reverse();
         Some(path)
     }
-    fn add(&mut self, shell: &Shell<'_>, spec: &str) -> Result<()> {
-        let invalid = || Fault::error(format!("unsupported match specification: {spec}"));
-        let Some((kind, patterns)) = spec.split_once(':') else {
-            return Err(invalid());
-        };
-        if !matches!(
-            kind,
-            "m" | "M" | "r" | "R" | "l" | "L" | "b" | "B" | "e" | "E"
-        ) {
-            let c = kind.chars().next().unwrap_or(':');
-            return Err(Fault::error(format!(
-                "unknown match specification character `{c}'"
-            )));
-        }
-        if patterns.is_empty() {
-            return Err(Fault::error("missing patterns"));
-        }
-        if patterns
-            .split('=')
-            .any(|p| p.starts_with('{') && !p.ends_with('}'))
-        {
-            return Err(Fault::error("unterminated character class"));
-        }
-        if !patterns.contains('=') {
-            return Err(Fault::error("missing word pattern"));
-        }
-        if let Some(rule) = spec.strip_prefix("m:").or_else(|| spec.strip_prefix("M:")) {
-            let (left, right) = rule.split_once('=').ok_or_else(invalid)?;
-            if right.is_empty() && left.chars().count() == 1 {
-                self.empty_matches
-                    .push((left.chars().next().unwrap(), kind == "M"));
-                return Ok(());
+    fn add(&mut self, shell: &Shell<'_>, mut specs: &str) -> Result<()> {
+        while !self.stopped && !specs.trim_start().is_empty() {
+            specs = specs.trim_start();
+            let code = specs.chars().next().unwrap();
+            let kind = code.to_ascii_lowercase();
+            if !"mlrbex".contains(kind) || code == 'X' {
+                return Err(Fault::error(format!(
+                    "unknown match specification character `{code}'"
+                )));
             }
-            let chars = |s: &str| {
-                let inner = s.strip_prefix('{')?.strip_suffix('}')?;
-                letters(inner)
-            };
-            let (a, b) = if left.starts_with('{') || right.starts_with('{') {
-                (
-                    chars(left).ok_or_else(invalid)?,
-                    chars(right).ok_or_else(invalid)?,
-                )
-            } else {
-                if left.chars().count() != 1 || right.chars().count() != 1 {
-                    return Err(invalid());
-                }
-                (left.chars().collect(), right.chars().collect())
-            };
-            if a.len() != b.len() || a.is_empty() {
-                return Err(invalid());
+            specs = specs[code.len_utf8()..]
+                .strip_prefix(':')
+                .ok_or_else(|| Fault::error("missing colon"))?;
+            if code == 'x' {
+                self.stopped = true;
+                break;
             }
-            self.pairs.extend(
-                a.into_iter()
-                    .zip(b)
-                    .map(|(l, r)| (l, r, spec.starts_with('M'))),
-            );
-        } else if matches!(spec, "b:=*" | "b:=**" | "l:|=**") {
-            self.skip_left = true;
-        } else if matches!(spec, "e:=*" | "e:=**") {
-            self.skip_right = true;
-        } else if matches!(kind, "b" | "B") && patterns.ends_with('=') && patterns.len() > 1 {
-            self.initial_runs.push((
-                shell.compile_pattern(&patterns.as_bytes()[..patterns.len() - 1])?,
-                kind == "B",
-            ));
-        } else if matches!(kind, "b" | "B" | "e" | "E") {
-            let (line, word) = patterns.split_once('=').ok_or_else(invalid)?;
-            self.edges.push(Edge {
-                end: matches!(kind, "e" | "E"),
-                keep: matches!(kind, "B" | "E"),
-                rule: if let (Some(a), Some(b)) = (
-                    line.strip_prefix('{').and_then(|s| s.strip_suffix('}')),
-                    word.strip_prefix('{').and_then(|s| s.strip_suffix('}')),
-                ) {
-                    let a = letters(a).ok_or_else(invalid)?;
-                    let b = letters(b).ok_or_else(invalid)?;
-                    if a.len() != b.len() {
-                        return Err(invalid());
-                    }
-                    EdgeRule::Correspondence(a.into_iter().zip(b).collect())
+            if specs.is_empty() || specs.starts_with(char::is_whitespace) {
+                return Err(Fault::error("missing patterns"));
+            }
+            let (left, line, right) = if matches!(kind, 'l' | 'r') {
+                let first = sequence(shell, &mut specs, "|=")?;
+                specs = specs
+                    .strip_prefix('|')
+                    .ok_or_else(|| Fault::error("missing anchor"))?;
+                let second = sequence(shell, &mut specs, "|=")?;
+                if let Some(tail) = specs.strip_prefix('|') {
+                    specs = tail;
+                    (first, second, sequence(shell, &mut specs, "=")?)
+                } else if kind == 'l' {
+                    (first, second, vec![])
                 } else {
-                    EdgeRule::Patterns(
-                        shell.compile_pattern(line.as_bytes())?,
-                        shell.compile_pattern(word.as_bytes())?,
-                    )
-                },
-            });
-        } else if matches!(kind, "l" | "L") && patterns.starts_with('|') && patterns.ends_with('=')
-        {
-            self.leading.push((
-                shell.compile_pattern(&patterns.as_bytes()[1..patterns.len() - 1])?,
-                kind == "L",
-            ));
-        } else if spec == "l:|=*" {
-            self.skip_left = true;
-        } else if let Some((sides, stars)) =
-            spec.strip_prefix("r:").and_then(|s| s.rsplit_once('='))
-        {
-            let (left, pat) = if let Some((l, r)) = sides.split_once("||") {
-                (Some(shell.compile_pattern(l.as_bytes())?), r)
+                    (vec![], first, second)
+                }
             } else {
-                (None, sides.strip_prefix('|').ok_or_else(invalid)?)
+                (vec![], sequence(shell, &mut specs, "=")?, vec![])
             };
-            if !matches!(stars, "*" | "**") {
-                return Err(invalid());
+            specs = specs
+                .strip_prefix('=')
+                .ok_or_else(|| Fault::error("missing word pattern"))?;
+            let stars = if kind != 'm' && specs.starts_with("**") {
+                2
+            } else {
+                usize::from(kind != 'm' && specs.starts_with('*'))
+            };
+            specs = &specs[stars..];
+            let word = sequence(shell, &mut specs, "")?;
+            if stars > 0 && !word.is_empty() {
+                return Err(Fault::error("invalid wildcard pattern"));
             }
-            if !pat.is_empty() {
-                self.anchors.push(Anchor {
-                    boundary: shell.compile_pattern(pat.as_bytes())?,
-                    left,
-                    multiple: stars == "**",
-                });
+            if stars > 0 && line.is_empty() {
+                if kind == 'r' && right.len() == 1 && left.len() <= 1 {
+                    self.anchors.push(Anchor {
+                        boundary: right[0].clone(),
+                        left: left.first().cloned(),
+                        multiple: stars == 2,
+                    });
+                }
+                self.skip_left |= matches!(kind, 'l' | 'b') && left.is_empty() && right.is_empty();
             }
-        } else {
-            return Err(invalid());
+            self.rules.push(Rule {
+                kind,
+                keep: code.is_uppercase(),
+                left,
+                right,
+                line,
+                word,
+                stars,
+            });
         }
         Ok(())
     }
@@ -623,213 +757,229 @@ impl Matchers {
         if line == word {
             return Some(word);
         }
-        self.pairs
-            .iter()
-            .find(|&&(l, r, _)| l == line && r == word)
-            .map(|&(_, _, keep)| if keep { line } else { word })
+        self.rules.iter().find_map(|r| {
+            if r.kind == 'm'
+                && let ([a], [b]) = (&r.line[..], &r.word[..])
+                && corresponds(a, b, line, word)
+            {
+                Some(if r.keep { line } else { word })
+            } else {
+                None
+            }
+        })
     }
 
     fn complete(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
-        if !self.anchors.is_empty()
-            && self.empty_matches.is_empty()
-            && self.leading.is_empty()
-            && self.edges.is_empty()
-            && self.initial_runs.is_empty()
-        {
-            // When the text to the right already matches the word ending, the
-            // insertion can fill the entire gap between prefix and suffix.
-            if !suffix.is_empty()
-                && let Some(value) = self.complete_body(prefix, suffix, word)
-            {
-                return Some(value);
-            }
-            let line = format!("{prefix}{suffix}");
-            let path = self.match_path(&line, word)?;
-            let mut result = String::new();
-            let mut start = 0;
-            for (c, i) in line.chars().zip(path) {
-                let w = word[i..].chars().next()?;
-                result.push_str(&word[start..i]);
-                result.push(self.spelling(c, w)?);
-                start = i + w.len_utf8();
-            }
-            result.push_str(&word[start..]);
+        if self.rules.is_empty() {
+            return (word.strip_prefix(prefix)?.ends_with(suffix)).then(|| word.into());
+        }
+        let candidate: Vec<_> = word.chars().collect();
+        let (mut result, start) =
+            self.side(&prefix.chars().collect::<Vec<_>>(), &candidate, false)?;
+        let ending = self.side(
+            &suffix.chars().collect::<Vec<_>>(),
+            &candidate[start..],
+            true,
+        );
+        if let Some((tail, n)) = ending {
+            result.extend(&candidate[start..candidate.len() - n]);
+            result.push_str(&tail);
             return Some(result);
         }
-        if let Some(result) = self.complete_body(prefix, suffix, word) {
-            return Some(result);
-        }
-        for edge in &self.edges {
-            let typed = if edge.end { suffix } else { prefix };
-            if typed.is_empty() {
-                continue;
-            }
-            let split = |s: &str, pat: &pattern::Pattern| {
-                let mut cuts = s.char_indices().map(|(i, _)| i).chain([s.len()]);
-                if edge.end {
-                    cuts.rfind(|&i| pat.matches(&s.as_bytes()[i..]))
-                } else {
-                    cuts.find(|&i| pat.matches(&s.as_bytes()[..i]))
-                }
-            };
-            let (Some(i), Some(j)) = (match &edge.rule {
-                EdgeRule::Patterns(a, b) => (split(typed, a), split(word, b)),
-                EdgeRule::Correspondence(pairs) => {
-                    let outer = |s: &str| {
-                        if edge.end {
-                            s.chars().next_back()
-                        } else {
-                            s.chars().next()
-                        }
-                    };
-                    let Some(pair) = outer(typed).zip(outer(word)) else {
-                        continue;
-                    };
-                    if !pairs.contains(&pair) {
-                        continue;
-                    }
-                    let cut = |s: &str, c: char| {
-                        if edge.end {
-                            s.len() - c.len_utf8()
-                        } else {
-                            c.len_utf8()
-                        }
-                    };
-                    (Some(cut(typed, pair.0)), Some(cut(word, pair.1)))
-                }
-            }) else {
-                continue;
-            };
-            if edge.end {
-                if let Some(value) = self.complete_body(prefix, &suffix[..i], &word[..j]) {
-                    return Some(value + if edge.keep { &suffix[i..] } else { &word[j..] });
-                }
-            } else if let Some(value) = self.complete_body(&prefix[i..], suffix, &word[j..]) {
-                let start = if edge.keep { &prefix[..i] } else { &word[..j] };
-                return Some(format!("{start}{value}"));
-            }
-        }
-        if !self.initial_runs.is_empty() {
-            let mut rest = prefix;
-            let mut kept = String::new();
-            while let Some(c) = rest.chars().next() {
-                if let Some((_, keep)) = self.empty_matches.iter().find(|(ch, _)| *ch == c) {
-                    if *keep {
-                        kept.push(c);
-                    }
-                    rest = &rest[c.len_utf8()..];
-                } else if let Some((end, keep)) =
-                    self.initial_runs.iter().find_map(|(pattern, keep)| {
-                        rest.char_indices()
-                            .map(|(n, c)| n + c.len_utf8())
-                            .find(|&end| pattern.matches(&rest.as_bytes()[..end]))
-                            .map(|end| (end, *keep))
-                    })
-                {
-                    if keep {
-                        kept.push_str(&rest[..end]);
-                    }
-                    rest = &rest[end..];
-                } else {
-                    break;
-                }
-                if let Some(value) = self.complete_body(rest, suffix, word) {
-                    return Some(kept + &value);
-                }
-            }
-        }
-        for (pattern, keep) in &self.leading {
-            for (i, c) in prefix.char_indices().rev() {
-                let (start, rest) = prefix.split_at(i + c.len_utf8());
-                if pattern.matches(start.as_bytes())
-                    && let Some(value) = self.complete_body(rest, suffix, word)
-                {
-                    return Some(if *keep {
-                        format!("{start}{value}")
-                    } else {
-                        value
-                    });
-                }
-            }
+        if !self.anchors.is_empty() {
+            let (mut joined, n) = self.side(
+                &prefix.chars().chain(suffix.chars()).collect::<Vec<_>>(),
+                &candidate,
+                false,
+            )?;
+            joined.extend(&candidate[n..]);
+            return Some(joined);
         }
         None
     }
 
-    fn complete_body(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
-        if self.skip_left
-            && self.anchors.is_empty()
-            && self.empty_matches.is_empty()
-            && !prefix.is_empty()
-        {
-            let path = self.match_path(prefix, word)?;
-            let i = *path.first()?;
-            return Some(word[..i].to_owned() + &self.complete_from(prefix, suffix, &word[i..])?);
+    // Walk from the outside toward the cursor. A state records the number
+    // of characters consumed on each side, not byte offsets. Backtracking
+    // across an exact run is necessary for optional prefixes such as "no".
+    fn side(&self, line: &[char], word: &[char], reverse: bool) -> Option<(String, usize)> {
+        #[derive(Clone, Copy)]
+        struct Step {
+            i: usize,
+            j: usize,
+            keep: bool,
+            parent: usize,
         }
-        self.complete_from(prefix, suffix, word)
-    }
-
-    fn complete_from(&self, prefix: &str, suffix: &str, word: &str) -> Option<String> {
-        let mut rest = word;
-        let mut result = String::new();
-        let mut previous = None;
-        for (index, line) in prefix.chars().enumerate() {
-            let mut found = None;
-            for (i, c) in rest.char_indices() {
-                if let Some(spelling) = self.spelling(line, c) {
-                    found = Some((i, c, spelling));
-                    break;
-                }
-                if !(index == 0 && self.skip_left
-                    || self.anchors.iter().any(|a| {
-                        accepts(&a.boundary, line)
-                            && a.left
-                                .as_ref()
-                                .is_none_or(|p| previous.is_some_and(|ch| accepts(p, ch)))
-                            && (a.multiple || !accepts(&a.boundary, c))
-                    }))
-                {
-                    break;
-                }
+        let mut pending = vec![Step {
+            i: 0,
+            j: 0,
+            keep: false,
+            parent: 0,
+        }];
+        let mut visited = std::collections::BTreeSet::new();
+        let mut path = vec![];
+        let mut budget = MATCH_STATES;
+        let span = |len: usize, start: usize, end: usize| {
+            if reverse {
+                len - end..len - start
+            } else {
+                start..end
             }
-            previous = Some(line);
-            if found.is_none()
-                && let Some((_, keep)) = self.empty_matches.iter().find(|(c, _)| *c == line)
-            {
-                if *keep {
-                    result.push(line);
-                }
+        };
+        while let Some(step) = pending.pop() {
+            let Step { i, j, .. } = step;
+            if !visited.insert((i, j)) {
                 continue;
             }
-            let (i, c, spelling) = found?;
-            result.push_str(&rest[..i]);
-            result.push(spelling);
-            rest = &rest[i + c.len_utf8()..];
-        }
-        if self.skip_right && !suffix.is_empty() {
-            let reversed: String = rest.chars().rev().collect();
-            let typed: String = suffix.chars().rev().collect();
-            let path = self.match_path_with_skip(&typed, &reversed, MATCH_STATES, true)?;
-            let mut ending = String::new();
-            let mut start = 0;
-            for (line, i) in typed.chars().zip(path) {
-                let c = reversed[i..].chars().next()?;
-                ending.push_str(&reversed[start..i]);
-                ending.push(self.spelling(line, c)?);
-                start = i + c.len_utf8();
+            let parent = path.len();
+            path.push(step);
+            if i == line.len() {
+                let mut chars = Vec::new();
+                let mut current = step;
+                while current.i != 0 || current.j != 0 {
+                    let prev = path[current.parent];
+                    let part = if current.keep {
+                        &line[span(line.len(), prev.i, current.i)]
+                    } else {
+                        &word[span(word.len(), prev.j, current.j)]
+                    };
+                    if reverse {
+                        chars.extend_from_slice(part)
+                    } else {
+                        chars.extend(part.iter().rev().copied())
+                    }
+                    current = prev;
+                }
+                if !reverse {
+                    chars.reverse();
+                }
+                return Some((chars.into_iter().collect(), j));
             }
-            result.push_str(&rest[..rest.len() - start]);
-            result.extend(ending.chars().rev());
-            return Some(result);
+            // The stack is LIFO. Prefer exact spelling, then earlier specs,
+            // then the shortest gap that permits the rest to match.
+            for r in self.rules.iter().rev() {
+                let end = i + r.line.len();
+                if end > line.len() {
+                    continue;
+                }
+                let range = span(line.len(), i, end);
+                let typed = &line[range.clone()];
+                if !fits(&r.line, typed)
+                    || range.start < r.left.len()
+                    || !fits(&r.left, &line[range.start - r.left.len()..])
+                    || !fits(&r.right, &line[range.end..])
+                {
+                    continue;
+                }
+                let left = matches!(r.kind, 'b' | 'l');
+                let anchor = if left { &r.left } else { &r.right };
+                if r.kind != 'm' && anchor.is_empty() {
+                    if left == reverse {
+                        continue;
+                    }
+                    if matches!(r.kind, 'b' | 'e') {
+                        if (if r.keep { j } else { i }) != 0 {
+                            continue;
+                        }
+                    } else if i != 0 || j != 0 {
+                        continue;
+                    }
+                }
+                let min = if r.stars == 0 {
+                    r.word.len()
+                } else {
+                    usize::from(typed.is_empty())
+                };
+                let mut max = if r.stars == 0 { min } else { word.len() - j };
+                if r.stars == 1 && !anchor.is_empty() {
+                    for n in 0..max {
+                        let at = span(word.len(), j + n, j + n + 1).start;
+                        if fits(anchor, &word[at..]) {
+                            max = n;
+                            break;
+                        }
+                    }
+                }
+                if min > max || j + max > word.len() {
+                    continue;
+                }
+                for n in (min..=max).rev() {
+                    if n == 0 && end == i {
+                        continue;
+                    }
+                    let matched = span(word.len(), j, j + n);
+                    let part = &word[matched.clone()];
+                    if r.stars == 0 && !anchor.is_empty() {
+                        // For fixed-width replacements zsh tests both the anchor and
+                        // the coanchor on the candidate side of the substitution.
+                        let width = r.left.len() + r.right.len();
+                        if left {
+                            if matched.start < width
+                                || !fits(&r.left, &word[matched.start - r.left.len()..])
+                                || !fits(&r.right, &word[matched.start - width..])
+                            {
+                                continue;
+                            }
+                        } else if !fits(&r.right, &word[matched.end..])
+                            || !r.left.is_empty()
+                                && (matched.end < width
+                                    || !fits(&r.left, &word[matched.end - width..]))
+                        {
+                            continue;
+                        }
+                    }
+                    if r.stars == 0
+                        && (!fits(&r.word, part)
+                            || r.line
+                                .iter()
+                                .zip(&r.word)
+                                .zip(typed.iter().zip(part))
+                                .any(|((a, b), (&x, &y))| !corresponds(a, b, x, y)))
+                    {
+                        continue;
+                    }
+                    budget = budget.checked_sub(1)?;
+                    pending.push(Step {
+                        i: end,
+                        j: j + n,
+                        keep: r.keep,
+                        parent,
+                    });
+                }
+            }
+            if j < word.len()
+                && line[span(line.len(), i, i + 1)] == word[span(word.len(), j, j + 1)]
+            {
+                pending.push(Step {
+                    i: i + 1,
+                    j: j + 1,
+                    keep: false,
+                    parent,
+                });
+            }
         }
-        let mut ending = Vec::new();
-        for line in suffix.chars().rev() {
-            let c = rest.chars().next_back()?;
-            ending.push(self.spelling(line, c)?);
-            rest = &rest[..rest.len() - c.len_utf8()];
-        }
-        result.push_str(rest);
-        result.extend(ending.into_iter().rev());
-        Some(result)
+        None
+    }
+}
+
+fn display_only(m: &Candidate) -> bool {
+    m.word.is_empty() && m.explicit_display && !m.add_space && m.quoted
+}
+
+fn display_candidate(display: String, line: bool) -> Candidate {
+    Candidate {
+        alignment: None,
+        word: String::new(),
+        display,
+        quoted: true,
+        ignored_suffix: String::new(),
+        quoted_display: None,
+        explicit_display: true,
+        kind: "no",
+        target_kind: "no",
+        hidden: false,
+        line,
+        add_space: false,
+        auto_slash: false,
     }
 }
 
@@ -851,7 +1001,24 @@ fn common_prefix<'a>(mut words: impl Iterator<Item = &'a str>) -> &'a str {
 
 fn merged_match<'a>(
     candidates: impl Iterator<Item = &'a Candidate> + Clone,
+    suffix: &str,
 ) -> (String, Vec<usize>, usize) {
+    // With COMPLETE_IN_WORD the unchanged right-hand side belongs after
+    // the insertion gap, even when the left-hand common prefix is empty.
+    if !suffix.is_empty()
+        && candidates.clone().nth(1).is_some()
+        && candidates
+            .clone()
+            .all(|m| m.alignment.is_none() && m.word.ends_with(suffix))
+    {
+        let common = common_prefix(candidates.map(|m| m.word.strip_suffix(suffix).unwrap()));
+        let cursor = common.chars().count();
+        return (
+            format!("{common}{suffix}"),
+            vec![cursor, cursor + suffix.chars().count()],
+            cursor,
+        );
+    }
     let common = common_prefix(candidates.clone().map(|c| c.word.as_str()));
     let fallback = || {
         (
@@ -1414,6 +1581,20 @@ impl Shell<'_> {
         let mut limit = self.setting("LISTMAX", "100").parse::<i64>().unwrap_or(100);
         let mut stats = Listing::default();
         let status = self.complete_matches(base, function, fds, &mut stats, &mut limit)?;
+        let editor = self.editor.as_deref_mut().unwrap();
+        if let Some(old) = editor.computil.previous.as_mut() {
+            old.line.clone_from(&editor.line.text);
+            old.cursor = editor.line.cursor;
+            old.shown = !editor.listing.is_empty();
+            if let Some(index) = editor
+                .menu
+                .as_ref()
+                .filter(|m| !m.pending)
+                .map(|m| m.index + 1)
+            {
+                old.inserted = Some(index);
+            }
+        }
         let lines = self
             .setting("LINES", "24")
             .parse::<usize>()
@@ -1609,7 +1790,10 @@ impl Shell<'_> {
         let pattern = ctx.quote.is_none()
             && !raw.contains(['\'', '"'])
             && glob::magic(raw.as_bytes(), state.options.contains("extendedglob"));
-        let glob_menu = glob_complete && pattern;
+        let mut glob_menu = glob_complete && pattern;
+        let mut force_list = false;
+        let mut always_list = false;
+        let mut parameters = std::collections::BTreeSet::new();
         // A word that completion itself wrote is not taken as exact while
         // AUTO_MENU is waiting for the next key.
         let mut exact_wanted = recexact;
@@ -1621,6 +1805,54 @@ impl Shell<'_> {
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
         let (mut matches, rendered) = if let Some(f) = function {
             let mut saved = HashMap::new();
+            let mut parameter = ctx.array.clone();
+            let mut current = ctx.current + 1;
+            let mut context = if ctx.redirect.is_some() {
+                "redirect"
+            } else if ctx.array.is_some() {
+                current = 1;
+                "array_value"
+            } else if ctx.words.first().is_some_and(|s| s == "[[") {
+                "condition"
+            } else {
+                "command"
+            };
+            let line = &self.editor.as_ref().unwrap().line.text;
+            let preceding: String = line[..ctx.range.start].iter().collect();
+            let backtick = preceding.matches('`').count() % 2 == 1;
+            let quote = ctx.quote.or(backtick.then_some('`'));
+            if ctx.quote.is_none() {
+                if let Some((key, part)) = ctx.prefix.split_once('=')
+                    && current == 1
+                    && params::identifier(key)
+                {
+                    parameter = Some(key.to_owned());
+                    context = "value";
+                    ctx.range.start += key.chars().count() + 1;
+                    ctx.prefix = part.to_owned();
+                } else if let Some((key, part)) = ctx.prefix.split_once('[')
+                    && params::identifier(key)
+                    && !part.contains(']')
+                {
+                    parameter = Some(key.to_owned());
+                    context = "subscript";
+                    current = 0;
+                    ctx.range.start += key.chars().count() + 1;
+                    ctx.prefix = part.to_owned();
+                } else if ctx.words.first().is_some_and(|s| s.starts_with("(("))
+                    && let Some((_, math)) = preceding.rsplit_once("((")
+                {
+                    current = 0;
+                    context = "math";
+                    ctx.prefix.insert_str(0, math);
+                    ctx.range.start -= math.chars().count();
+                } else if current == 1
+                    && ctx.suffix.starts_with('=')
+                    && params::identifier(&ctx.prefix)
+                {
+                    context = "assign_parameter";
+                }
+            }
             let var = if ctx.quote != Some('\'') {
                 ctx.prefix
                     .strip_prefix("${")
@@ -1630,6 +1862,14 @@ impl Shell<'_> {
                 None
             };
             let var = var.filter(|(_, n)| n.chars().all(|c| c == '_' || c.is_alphanumeric()));
+            if let Some((marker, _)) = var {
+                context = if marker == "${" {
+                    "brace_parameter"
+                } else {
+                    "parameter"
+                };
+                parameter = None;
+            }
             let (iprefix, prefix) = var.unwrap_or(("", &ctx.prefix));
             // A closing bracket already to the right of the cursor belongs
             // to the surrounding reference, not the text being matched.
@@ -1655,25 +1895,30 @@ impl Shell<'_> {
             if rows_first {
                 list_mode.push("rows");
             }
-            let state = BTreeMap::from([
+            let mut state = BTreeMap::from([
                 (
-                    b"context".to_vec(),
-                    if var.is_some() {
-                        b"parameter".to_vec()
-                    } else if ctx.redirect.is_some() {
-                        b"redirect".to_vec()
-                    } else if ctx.array.is_some() {
-                        b"array_value".to_vec()
-                    } else {
-                        b"command".to_vec()
-                    },
+                    b"all_quotes".to_vec(),
+                    quote.unwrap_or('\\').to_string().into_bytes(),
                 ),
+                (b"restore".to_vec(), b"auto".to_vec()),
+                (b"unambiguous_cursor".to_vec(), b"1".to_vec()),
+                (b"unambiguous_positions".to_vec(), vec![]),
+                (b"insert_positions".to_vec(), vec![]),
+                (b"ignored".to_vec(), b"0".to_vec()),
+                (b"list_lines".to_vec(), b"0".to_vec()),
+                (b"pattern_insert".to_vec(), b"menu".to_vec()),
+                (b"vared".to_vec(), vec![]),
+                (b"context".to_vec(), context.as_bytes().to_vec()),
                 (
                     b"insert".to_vec(),
                     if matches!(base, "list-choices" | "delete-char-or-list") {
                         vec![]
+                    } else if automenu_started {
+                        b"automenu".to_vec()
                     } else if cycling {
                         b"menu".to_vec()
+                    } else if automenu {
+                        b"automenu-unambiguous".to_vec()
                     } else {
                         b"unambiguous".to_vec()
                     },
@@ -1697,22 +1942,58 @@ impl Shell<'_> {
                 ),
                 (
                     b"parameter".to_vec(),
-                    ctx.array.as_deref().unwrap_or("").as_bytes().into(),
+                    parameter.as_deref().unwrap_or("").as_bytes().into(),
                 ),
                 (
                     b"quote".to_vec(),
-                    ctx.quote.into_iter().collect::<String>().into_bytes(),
+                    quote.into_iter().collect::<String>().into_bytes(),
                 ),
             ]);
+            let editor = self.editor.as_deref_mut().unwrap();
+            let previous = editor
+                .computil
+                .previous
+                .take()
+                .filter(|old| old.line == editor.line.text && old.cursor == editor.line.cursor);
+            if let Some(prev) = &previous {
+                state.insert(
+                    b"old_list".to_vec(),
+                    if prev.shown {
+                        b"shown".to_vec()
+                    } else {
+                        b"yes".to_vec()
+                    },
+                );
+                if let Some(index) = prev.inserted {
+                    state.insert(b"old_insert".to_vec(), index.to_string().into_bytes());
+                }
+            }
+            if self.options.contains("alwayslastprompt") {
+                state.insert(b"last_prompt".to_vec(), b"yes".to_vec());
+            }
+            if let Some(q) = quote {
+                state.insert(
+                    b"quoting".to_vec(),
+                    if q == '\'' {
+                        b"single".to_vec()
+                    } else if q == '`' {
+                        b"backtick".to_vec()
+                    } else {
+                        b"double".to_vec()
+                    },
+                );
+            }
+            for key in ["quote", "exact", "redirect", "parameter", "pattern_match"] {
+                if state[key.as_bytes()].is_empty() {
+                    state.remove(key.as_bytes());
+                }
+            }
             for (n, data) in [
                 (
                     "words",
                     Data::Array(ctx.words.iter().map(|w| w.as_bytes().into()).collect()),
                 ),
-                (
-                    "CURRENT",
-                    Data::Scalar((ctx.current + 1).to_string().into_bytes()),
-                ),
+                ("CURRENT", Data::Scalar(current.to_string().into_bytes())),
                 ("PREFIX", Data::Scalar(prefix.as_bytes().into())),
                 ("SUFFIX", Data::Scalar(suffix.as_bytes().into())),
                 ("IPREFIX", Data::Scalar(iprefix.as_bytes().into())),
@@ -1742,9 +2023,33 @@ impl Shell<'_> {
             let persistent = self.permanent_fds.clone();
             let revision = self.fd_revision;
             let result = self.call_function(f, &[], fds);
+            let mut keep_list = false;
+            let mut explanations = false;
+            let mut messages = false;
             if let Some(Data::Association(state)) = self.get("compstate") {
+                keep_list = state
+                    .get(b"old_list".as_slice())
+                    .is_some_and(|v| v == b"keep");
+                glob_menu = pattern
+                    && state
+                        .get(b"pattern_match".as_slice())
+                        .is_some_and(|v| !v.is_empty())
+                    && state
+                        .get(b"pattern_insert".as_slice())
+                        .is_some_and(|v| v == b"menu");
+                insert.clear();
+                list = false;
                 if let Some(mode) = state.get(b"insert".as_slice()) {
                     insert = String::from_utf8_lossy(mode).into_owned();
+                }
+                if keep_list
+                    && insert.ends_with("unambiguous")
+                    && state
+                        .get(b"old_insert".as_slice())
+                        .is_some_and(|v| v == b"keep")
+                    && previous.as_ref().is_some_and(|v| v.inserted.is_some())
+                {
+                    insert.clear();
                 }
                 exact_wanted = state
                     .get(b"exact".as_slice())
@@ -1754,6 +2059,11 @@ impl Shell<'_> {
                     .map(|mode| String::from_utf8_lossy(mode).into_owned())
                     .unwrap_or_default();
                 if let Some(mode) = state.get(b"list".as_slice()) {
+                    let flags = String::from_utf8_lossy(mode);
+                    force_list = flags.contains("force");
+                    always_list = flags.starts_with("list");
+                    explanations = flags.contains("explanations");
+                    messages = flags.contains("messages");
                     list_ambiguous = mode
                         .split(|b| b.is_ascii_whitespace())
                         .any(|part| part == b"ambiguous");
@@ -1769,6 +2079,21 @@ impl Shell<'_> {
             }
             let mut matches = std::mem::replace(&mut self.editor.as_mut().unwrap().matches, outer)
                 .unwrap_or_default();
+            if keep_list && let Some(prev) = previous {
+                matches = prev.matches;
+            }
+            if explanations || messages {
+                for g in &mut matches.groups {
+                    g.explanations
+                        .retain(|(_, n)| if n.is_some() { explanations } else { messages });
+                    for m in &mut g.entries {
+                        m.hidden = true;
+                    }
+                }
+            }
+            parameters = std::mem::take(&mut self.editor.as_mut().unwrap().computil.parameters);
+            let has_dummies = self.editor.as_ref().unwrap().computil.has_dummies;
+            let all_match = self.editor.as_mut().unwrap().computil.all_match.take();
             self.editor.as_mut().unwrap().computil = utils;
             self.permanent_fds = persistent;
             self.fd_revision = revision;
@@ -1778,9 +2103,47 @@ impl Shell<'_> {
                 .then(|| self.get("ZLS_COLORS").or_else(|| self.get("ZLS_COLOURS")))
                 .flatten()
                 .map(|value| String::from_utf8_lossy(&value.scalar()).into_owned());
-            self.with_prompt(false, columns, fds, |prompt| {
-                matches.finish(columns, types, complist, colors.as_deref(), prompt)
-            })
+            let result = self.with_prompt(false, columns, fds, |prompt| {
+                let mut result =
+                    matches.finish(columns, types, complist, colors.as_deref(), prompt);
+                // Empty display slots occupy cells but cannot be selected.
+                if has_dummies {
+                    result.0.retain(|m| !display_only(m));
+                    for entry in &mut result.0 {
+                        entry.add_space = false;
+                    }
+                }
+                if let Some(display) = all_match {
+                    let joined = result
+                        .0
+                        .iter()
+                        .map(|m| ctx.render(&m.word, m.quoted, true))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let line = display.is_none();
+                    let display = display.unwrap_or_else(|| {
+                        joined.chars().take(columns.saturating_sub(1)).collect()
+                    });
+                    let mut candidate = display_candidate(display, line);
+                    candidate.word = joined;
+                    candidate.hidden = explanations || messages;
+                    if let Some(g) = matches.groups.first_mut() {
+                        g.entries.insert(0, candidate.clone());
+                        result.1 = matches
+                            .finish(columns, types, complist, colors.as_deref(), prompt)
+                            .1;
+                    }
+                    result.0.insert(0, candidate);
+                }
+                result
+            });
+            if result.0.len() > 1 {
+                self.editor.as_mut().unwrap().computil.previous = Some(Previous {
+                    matches,
+                    ..Default::default()
+                });
+            }
+            result
         } else {
             let files = if pattern && (glob_complete || base.contains("expand-or-complete")) {
                 let mut source = raw.clone();
@@ -1861,6 +2224,22 @@ impl Shell<'_> {
                 m.word.truncate(m.word.len() - m.ignored_suffix.len());
             }
         }
+        if insert.contains("tab") {
+            let pos = editor.line.cursor;
+            editor.line.splice(pos..pos, &['\t']);
+            editor.line.cursor = pos + 1;
+            return Ok(0);
+        }
+        if insert == "all" && !matches.is_empty() {
+            let mut value = Vec::new();
+            for m in &matches {
+                value.extend(ctx.render(&m.word, m.quoted, true).chars());
+                value.push(' ');
+            }
+            editor.line.splice(ctx.range.clone(), &value);
+            editor.line.cursor = ctx.range.start + value.len();
+            return Ok(0);
+        }
         if matches.is_empty() {
             if list {
                 editor.listing = listing;
@@ -1873,7 +2252,11 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
-        cycling |= insert == "menu" || glob_menu;
+        let (mode, number) = insert.split_once(':').unwrap_or((&insert, &insert));
+        cycling |= matches!(mode, "menu" | "automenu") || glob_menu;
+        if list && (force_list || always_list && matches.len() > 1) {
+            editor.listing = listing.clone();
+        }
         // REC_EXACT: the only match that is the word as typed is accepted,
         // whatever else the word begins.
         let typed = format!("{}{}", ctx.prefix, ctx.suffix);
@@ -1889,11 +2272,19 @@ impl Shell<'_> {
             _ => None,
         };
         let unique = matches.len() == 1 || exact.is_some();
-        let selected = insert
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .filter(|&i| i < matches.len());
+        let selected = number.trim_end().parse::<usize>().ok().map(|n| {
+            if n == 0 {
+                matches.len() - 1
+            } else {
+                (n - 1) % matches.len()
+            }
+        });
+        if number.starts_with('-') && number.parse::<isize>().is_ok() {
+            return Ok(0);
+        }
+        if let Some(prev) = editor.computil.previous.as_mut() {
+            prev.inserted = selected.map(|n| n + 1);
+        }
         let index = if let Some(i) = exact {
             i
         } else if base == "reverse-menu-complete" {
@@ -1904,7 +2295,10 @@ impl Shell<'_> {
         if unique || cycling || selected.is_some() {
             let closed = editor.line.text.get(ctx.range.end) == Some(&'}');
             for m in &mut matches {
-                if !m.add_space || parameter_word(&m.word).is_none() {
+                if !m.add_space
+                    || parameter_word(&m.word).is_none()
+                    || function.is_some() && !parameters.contains(&m.word)
+                {
                     continue;
                 }
                 let close = m.word.starts_with("${") && !m.word.ends_with('}') && !closed;
@@ -1919,7 +2313,10 @@ impl Shell<'_> {
                 }
             }
         }
-        let endings = self.endings(!cycling || matches!(to_end.as_str(), "match" | "always"));
+        let mut endings = self.endings(!cycling || matches!(to_end.as_str(), "match" | "always"));
+        if function.is_some() && !parameters.contains(&matches[index].word) {
+            endings.parameter_keys = false;
+        }
         let editor = self.editor.as_mut().unwrap();
         let menu_values = |matches: &mut Vec<Candidate>| {
             for m in matches.iter_mut() {
@@ -1927,7 +2324,7 @@ impl Shell<'_> {
             }
             std::mem::take(matches)
         };
-        let (common, positions, cursor) = merged_match(matches.iter());
+        let (common, positions, cursor) = merged_match(matches.iter(), &ctx.suffix);
         let split = positions.len() > 1 && !unique && !cycling && selected.is_none();
         if insert.is_empty() && unique {
             if list {
@@ -1939,9 +2336,8 @@ impl Shell<'_> {
             matches[index].word.clone()
         } else {
             if insert.is_empty()
-                || common.chars().count() < ctx.prefix.chars().count()
-                || common.chars().count() == ctx.prefix.chars().count()
-                    && (!split || common == ctx.prefix)
+                || !pattern && common.chars().count() < ctx.prefix.chars().count()
+                || common == ctx.prefix
                 || repeated
             {
                 let defer = bashlist && !show_deferred && !repeated;
@@ -1971,7 +2367,11 @@ impl Shell<'_> {
             }
             common
         };
-        let add_space = unique && matches[index].add_space;
+        let add_space = (if selected.is_some() {
+            insert.ends_with(' ')
+        } else {
+            unique
+        }) && matches[index].add_space;
         let mut value = ctx.render(&word, matches[index].quoted, add_space);
         if add_space {
             value.push(' ');
@@ -1987,6 +2387,9 @@ impl Shell<'_> {
             .then(|| endings.suffix(&matches[index], add_space, end))
             .flatten();
         editor.completed = (!whole).then(|| editor.line.text.clone());
+        if !whole && !split && !always_list && !force_list {
+            editor.computil.previous = None;
+        }
         // LIST_BEEP: the word is still ambiguous and a list is due.
         let settled = unique || !cycling && selected.is_some();
         let progress = !cycling && list_ambiguous && before != editor.line.text;
@@ -2314,6 +2717,7 @@ impl Shell<'_> {
         let mut hidden = false;
         let mut display_line = false;
         let mut filenames = false;
+        let mut parameter_names = false;
         let mut file_prefix = None;
         let mut displays = vec![];
         let mut filters = vec![];
@@ -2332,7 +2736,11 @@ impl Shell<'_> {
         before.insert_str(0, if quoted_context { &qleft[1..] } else { &qleft });
         ignored_suffix.push_str(&qright);
         let mut after = String::new();
-        let mut output = None;
+        let mut outputs = vec![];
+        let mut generated = vec![];
+        let mut dummies = 0usize;
+        let mut all = false;
+        let mut named = false;
         while let Some((arg, tail)) = args.split_first() {
             if !arg.starts_with(b"-") {
                 break;
@@ -2346,14 +2754,16 @@ impl Shell<'_> {
                 match f {
                     b'a' => arrays = true,
                     b'k' => keys = true,
+                    b'C' => all = true,
                     b'U' => matching = false,
                     b'Q' => prequoted = true,
                     b'f' => filenames = true,
                     b'n' => hidden = true,
                     b'l' => display_line = true,
-                    b'e' | b'q' | b'1' | b'2' => {}
+                    b'e' => parameter_names = true,
+                    b'q' | b'1' | b'2' => {}
                     b'o' | b'M' | b'P' | b'S' | b'p' | b's' | b'i' | b'I' | b'J' | b'V' | b'X'
-                    | b'x' | b'd' | b'D' | b'O' | b'A' | b'F' | b'W' | b'r' | b'R' => {
+                    | b'x' | b'd' | b'D' | b'O' | b'A' | b'F' | b'W' | b'r' | b'R' | b'E' => {
                         let value: Vec<u8> = if flags.len() > 0 {
                             flags.by_ref().collect()
                         } else if f == b'o' && args.first().is_none_or(|a| a.starts_with(b"-")) {
@@ -2368,12 +2778,10 @@ impl Shell<'_> {
                         let s = String::from_utf8_lossy(&value);
                         match f {
                             b'M' => {
-                                for spec in s.split_ascii_whitespace() {
-                                    matchers.add(self, spec).map_err(|e| Fault {
-                                        builtin: Some("compadd"),
-                                        ..e
-                                    })?;
-                                }
+                                matchers.add(self, &s).map_err(|e| Fault {
+                                    builtin: Some("compadd"),
+                                    ..e
+                                })?;
                             }
                             b'p' => {
                                 match_prefix.push_str(&s);
@@ -2389,6 +2797,7 @@ impl Shell<'_> {
                                 after.insert_str(0, &s);
                             }
                             b'J' | b'V' => {
+                                named = true;
                                 group.name = s.into_owned();
                                 group.unsorted |= f == b'V';
                             }
@@ -2405,7 +2814,8 @@ impl Shell<'_> {
                                     .any(|v| !v.is_empty() && "match".starts_with(v));
                             }
                             b'd' => displays = self.get(&s).unwrap_or_default().fields(),
-                            b'W' => file_prefix = Some(self.cwd.join(word::native(&value)?)),
+                            b'W' => file_prefix = Some(s.into_owned()),
+                            b'E' => dummies = s.parse::<usize>().unwrap_or(0).min(CANDIDATE_LIMIT),
                             b'D' => filters.push(s.into_owned()),
                             b'F' => {
                                 let patterns = if let Some(list) =
@@ -2421,7 +2831,7 @@ impl Shell<'_> {
                                     ignored_patterns.push(self.compile_pattern(&pattern)?);
                                 }
                             }
-                            b'A' | b'O' => output = Some((f, s.into_owned())),
+                            b'A' | b'O' => outputs.push((f, s.into_owned())),
                             b'x' | b'X' => explanation = Some((s.into_owned(), f == b'x')),
                             _ => {}
                         }
@@ -2434,6 +2844,16 @@ impl Shell<'_> {
                     }
                 }
             }
+        }
+        // Anonymous lists share the default display order. An explicit
+        // match order sorts by the insertion even for repeated labels.
+        if !named && !group.sort_match {
+            group.reverse = false;
+            group.numeric = false;
+            group.sort_match = false;
+            group.unsorted = false;
+        } else if dummies > 0 {
+            group.unsorted = true;
         }
         let mut values = vec![];
         for v in args {
@@ -2449,22 +2869,29 @@ impl Shell<'_> {
                 values.push(v.clone());
             }
         }
+        let Some(Data::Association(state)) = self.get("compstate") else {
+            return Ok(1);
+        };
+        let mut ignored = state
+            .get(b"ignored".as_slice())
+            .and_then(|s| std::str::from_utf8(s).ok()?.parse::<usize>().ok())
+            .unwrap_or_default();
         let pattern = if matching
-            && self.options.contains("globcomplete")
+            && let Some(mode) = state.get(b"pattern_match".as_slice())
+            && !mode.is_empty()
             && glob::magic(
                 format!("{prefix}{suffix}").as_bytes(),
                 self.options.contains("extendedglob"),
-            )
-            && matches!(self.get("compstate"), Some(Data::Association(state))
-                if state.get(b"pattern_match".as_slice()).is_some_and(|value| !value.is_empty()))
-        {
-            Some(self.compile_pattern(format!("{prefix}*{suffix}").as_bytes())?)
+            ) {
+            let gap = if mode == b"*" { "*" } else { "" };
+            Some(self.compile_pattern(format!("{prefix}{gap}{suffix}").as_bytes())?)
         } else {
             None
         };
         let mut indices = vec![];
         for (i, v) in values.iter().enumerate() {
             if matching && ignored_patterns.iter().any(|p| p.matches(v)) {
+                ignored = ignored.saturating_add(1);
                 continue;
             }
             let word = String::from_utf8_lossy(v);
@@ -2500,6 +2927,9 @@ impl Shell<'_> {
                 continue;
             };
             indices.push(i);
+            if !outputs.is_empty() {
+                generated.push(core.as_bytes().to_vec());
+            }
             let source = String::from_utf8_lossy(v);
             let insertion = if prequoted
                 && (!matching || unquote(&source.chars().collect::<Vec<_>>(), false) == core)
@@ -2512,11 +2942,13 @@ impl Shell<'_> {
             let mut kind = "no";
             let mut target = "no";
             let mut auto_slash = false;
+            let mut allow_space = true;
             if filenames {
                 let path = match &file_prefix {
-                    Some(dir) => dir.join(&core),
+                    Some(dir) => self.cwd.join(format!("{dir}{core}")),
                     None => self.cwd.join(format!("{match_prefix}{core}")),
                 };
+                allow_space = path.exists();
                 if !core.ends_with('/') {
                     kind = file_kind(&path);
                     if kind == "ln" {
@@ -2545,7 +2977,7 @@ impl Shell<'_> {
                 alignment,
                 quoted: prequoted,
                 ignored_suffix: ignored_suffix.clone(),
-                add_space: !explicit_suffix && !auto_slash && !quoted_context,
+                add_space: allow_space && !explicit_suffix && !auto_slash && !quoted_context,
                 auto_slash,
                 word,
                 display,
@@ -2558,7 +2990,13 @@ impl Shell<'_> {
             });
         }
         let status = i32::from(indices.is_empty());
-        if !filters.is_empty() || output.is_some() {
+        self.assign(
+            "compstate[ignored]",
+            Data::Scalar(ignored.to_string().into_bytes()),
+            false,
+            fds,
+        )?;
+        if !filters.is_empty() || !outputs.is_empty() {
             for p in filters {
                 let Some(Data::Array(original)) = self.get(&p) else {
                     continue;
@@ -2569,15 +3007,11 @@ impl Shell<'_> {
                     .collect();
                 self.assign(&p, Data::Array(kept), false, fds)?;
             }
-            if let Some((flag, p)) = output {
+            for (flag, p) in outputs {
                 let kept = if flag == b'O' {
                     indices.iter().map(|&i| values[i].clone()).collect()
                 } else {
-                    group
-                        .entries
-                        .into_iter()
-                        .map(|m| m.word.into_bytes())
-                        .collect()
+                    generated.clone()
                 };
                 self.assign(&p, Data::Array(kept), false, fds)?;
             }
@@ -2601,14 +3035,64 @@ impl Shell<'_> {
             let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
             let types = self.options.contains("listtypes");
             let editor = self.editor.as_deref_mut().unwrap();
+            if parameter_names {
+                editor
+                    .computil
+                    .parameters
+                    .extend(group.entries.iter().map(|m| m.word.clone()));
+            }
+            if all && editor.computil.all_match.is_none() {
+                editor.computil.all_match = Some(
+                    displays
+                        .get(values.len())
+                        .map(|s| String::from_utf8_lossy(s).into_owned()),
+                );
+            }
+            if !group.entries.is_empty() {
+                editor.computil.has_dummies |= dummies > 0;
+                for k in 0..dummies {
+                    let display = displays.get(values.len() + k);
+                    if !named && display.is_none() && k > 0 {
+                        break;
+                    }
+                    group.entries.push(display_candidate(
+                        display
+                            .map(|s| String::from_utf8_lossy(s).into_owned())
+                            .unwrap_or_default(),
+                        display_line,
+                    ));
+                }
+            }
             let m = editor.matches.as_mut().unwrap();
             m.add(group);
-            let n = m.words().count();
+            let n = m.words().count() + usize::from(editor.computil.all_match.is_some());
             let lines = m.list_lines(columns, types);
             if n > 0 {
-                let start = Context::new(&editor.line).range.start;
-                let entries = m.groups.iter().flat_map(|g| g.entries.iter());
-                let (mut common, positions, _) = merged_match(entries.clone());
+                let context = Context::new(&editor.line);
+                let start = context.range.start;
+                let entries = m
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.entries.iter())
+                    .filter(|e| !display_only(e));
+                let (mut common, mut positions, mut cursor) =
+                    merged_match(entries.clone(), &suffix);
+                let exact = entries
+                    .clone()
+                    .find(|e| e.word == format!("{prefix}{suffix}"))
+                    .map(|e| e.word.clone());
+                if n == 1
+                    && let Some(entry) = entries.clone().next()
+                {
+                    if entry.auto_slash {
+                        common.pop();
+                    }
+                    if let Some(core) = common.strip_suffix(&after) {
+                        common.truncate(core.len());
+                    }
+                    cursor = common.chars().count();
+                    positions = vec![cursor];
+                }
                 // Text the function set aside belongs to every match alike.
                 let ignored = entries.clone().map(|m| m.ignored_suffix.as_str());
                 let ignored = common_prefix(ignored);
@@ -2616,6 +3100,38 @@ impl Shell<'_> {
                     let words = entries.map(|m| m.word.strip_suffix(ignored).unwrap_or(&m.word));
                     common = common_prefix(words).to_owned() + ignored;
                 }
+                if let Some(quote) = context.quote {
+                    common.insert(0, quote);
+                    cursor += 1;
+                    for i in &mut positions {
+                        *i += 1;
+                    }
+                }
+                if let Some(value) = exact {
+                    self.assign(
+                        "compstate[exact_string]",
+                        Data::Scalar(value.into_bytes()),
+                        false,
+                        fds,
+                    )?;
+                }
+                let relative = positions
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(":");
+                self.assign(
+                    "compstate[unambiguous_positions]",
+                    Data::Scalar(relative.into_bytes()),
+                    false,
+                    fds,
+                )?;
+                self.assign(
+                    "compstate[unambiguous_cursor]",
+                    Data::Scalar((cursor + 1).to_string().into_bytes()),
+                    false,
+                    fds,
+                )?;
                 let pos = positions
                     .iter()
                     .map(|i| (start + i).to_string())
@@ -2651,6 +3167,10 @@ impl Shell<'_> {
         Ok(status)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/matcher_differential.rs"]
+mod matcher_differential;
 
 #[cfg(test)]
 mod y01 {
@@ -2711,6 +3231,44 @@ mod y01 {
             ));
         }
         out
+    }
+
+    #[test]
+    fn completion_can_reuse_the_previous_list_when_entering_automenu() {
+        let states = run(
+            r#"_item() {
+                if [[ -n $compstate[old_list] ]]; then
+                    compstate[old_list]=keep
+                    compadd -- apex
+                else
+                    compadd -- apple apricot
+                fi
+            }"#,
+            "demo ap",
+            &["complete-word", "complete-word"],
+        );
+        assert_eq!(states[0].0, "demo ap");
+        assert_eq!(states[1].0, "demo apple");
+    }
+
+    #[test]
+    fn previous_numeric_insertion_is_visible_to_the_next_widget() {
+        let states = run(
+            r#"_item() {
+                if [[ $compstate[old_insert] == 2 ]]; then
+                    compstate[old_list]=keep
+                    compstate[old_insert]=keep
+                    compstate[insert]=1
+                else
+                    compadd -- apple apricot
+                    compstate[insert]=2
+                fi
+            }"#,
+            "demo ap",
+            &["complete-word", "complete-word"],
+        );
+        assert_eq!(states[0].0, "demo apricot");
+        assert_eq!(states[1].0, "demo apple");
     }
 
     #[test]
