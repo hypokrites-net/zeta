@@ -1681,6 +1681,7 @@ fn perform<T: Terminal>(
     e.last = w;
     Ok(true)
 }
+
 impl Interactive {
     /// Run one interactive shell on the provided terminal; restore cooked modes
     /// before submitting every command so child processes inherit normal input.
@@ -2470,3 +2471,7 @@ fn transformation_sees_capabilities_and_keeps_attributes() {
         ]
     );
 }
+
+#[cfg(test)]
+#[path = "../tests/x06termquery.rs"]
+mod x06termquery;
