@@ -827,6 +827,19 @@ impl Field {
     pub(super) fn assignment_pattern(&self, extended: bool) -> bool {
         self.bytes != b"[" && glob::magic(&self.pattern(true), extended)
     }
+    pub(super) fn rm_star_directory(&self) -> Option<&[u8]> {
+        let prefix = self.bytes.strip_suffix(b"*")?;
+        if self.syntax.last() != Some(&prefix.len()) {
+            return None;
+        }
+        match prefix {
+            b"" | b"/" => Some(prefix),
+            b"\\" | [_, b':', b'/' | b'\\'] if cfg!(windows) => Some(prefix),
+            [dir @ .., b'/'] => Some(dir),
+            [dir @ .., b'\\'] if cfg!(windows) => Some(dir),
+            _ => None,
+        }
+    }
     pub(super) fn filenames(
         self,
         sh: &mut Shell<'_>,

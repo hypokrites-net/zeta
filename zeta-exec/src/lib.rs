@@ -1435,6 +1435,10 @@ impl<'a> Shell<'a> {
         self.report_at(e, fds, line)
     }
     fn report_at(&mut self, e: Fault, fds: &Descriptors, line: usize) -> i32 {
+        // A declined interactive query already supplied its own output.
+        if e.message.is_empty() {
+            return e.code;
+        }
         if e.code == 141 {
             self.jump = Some(Jump::Exit);
             return e.code;
@@ -1901,6 +1905,23 @@ impl<'a> Shell<'a> {
             info.stage_usage.push(last_usage);
             Ok(statuses)
         })
+    }
+
+    fn confirm_rm_star(&self, dir: &[u8], fds: &Descriptors) -> Result<bool> {
+        if !platform::file(fds, 0).is_ok_and(io::IsTerminal::is_terminal) {
+            return Ok(false);
+        }
+        let question = rm_star_question(
+            &self.cwd,
+            std::path::Path::new(word::native(dir)?),
+            self.options.contains_id(opt!("globdots")),
+        );
+        Ok(zle::confirm_removal(
+            &mut zle::Console::default(),
+            &question,
+            self.options.contains_id(opt!("beep")),
+            self.options.contains_id(opt!("rmstarwait")),
+        )?)
     }
 
     fn abort_expansion(&mut self) {
@@ -3426,6 +3447,31 @@ mod e01options_local_options;
 #[path = "tests/c04funcdef.rs"]
 mod c04funcdef;
 
+fn rm_star_question(cwd: &std::path::Path, dir: &std::path::Path, dots: bool) -> String {
+    let path = if dir.as_os_str().is_empty() {
+        cwd.to_owned()
+    } else {
+        cwd.join(dir)
+    };
+    let count = std::fs::read_dir(&path)
+        .into_iter()
+        .flatten()
+        .map_while(std::result::Result::ok)
+        .filter(|entry| dots || !entry.file_name().as_encoded_bytes().starts_with(b"."))
+        .take(101)
+        .count();
+    let files = match count {
+        0 => "all the files".into(),
+        1 => "the only file".into(),
+        101 => "more than 100 files".into(),
+        n => format!("all {n} files"),
+    };
+    // A rooted argument keeps its spelling even on a drive-based filesystem.
+    let bytes = word::directory_bytes(if dir.has_root() { dir } else { &path });
+    let name = String::from_utf8_lossy(&bytes);
+    format!("zsh: sure you want to delete {files} in {name}")
+}
+
 fn report_exit_value(code: i32, stderr: Option<&std::fs::File>) {
     if code != 0
         && let Some(mut stderr) = stderr
@@ -3452,3 +3498,7 @@ fn input_event_end(source: &str, start: usize) -> usize {
 #[cfg(test)]
 #[path = "tests/continueonerror_pathscript_printexitvalue.rs"]
 mod continueonerror_pathscript_printexitvalue;
+
+#[cfg(test)]
+#[path = "tests/e01_prompt_print.rs"]
+mod e01_prompt_print;
