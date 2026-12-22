@@ -1313,11 +1313,16 @@ impl Shell<'_> {
             && self
                 .style_values(&style, "menu", fds)?
                 .is_some_and(|values| values.iter().any(|v| v == b"select"));
-        let editor = self.editor.as_mut().unwrap();
+        let state = &mut *self.state;
+        let editor = state.editor.as_mut().unwrap();
         if base == "delete-char-or-list" && editor.line.cursor < editor.line.text.len() {
-            let i = editor.line.cursor;
-            editor.line.splice(i..i + 1, &[]);
-            return Ok(0);
+            return Ok(i32::from(!editor.builtin(
+                "delete-char",
+                &[],
+                &state.history,
+                "",
+                false,
+            )));
         }
         let mut cycling = base.contains("menu");
         let mut automenu_started = false;
