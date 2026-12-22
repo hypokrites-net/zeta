@@ -359,7 +359,7 @@ impl Function {
                 out.write_all(&expansion::quote_bytes(name))?;
                 out.write_all(b" () {\n")?;
                 out.write_all(indent.as_bytes())?;
-                out.write_all(&self.listing())?;
+                out.write_all(&self.raw_listing())?;
                 out.write_all(b"\n}")?;
                 return Ok(());
             }
@@ -370,7 +370,7 @@ impl Function {
             match &command.form {
                 Form::Function { body, .. } => (body, command.redirections.as_slice()),
                 _ => {
-                    out.write_all(&self.listing())?;
+                    out.write_all(&self.raw_listing())?;
                     return Ok(());
                 }
             }
@@ -411,17 +411,17 @@ impl Function {
         let (tree, function) = match &self.kind {
             FunctionKind::Defined(def) => match def.tree() {
                 Ok(tree) => (tree, true),
-                Err(_) => return self.listing(),
+                Err(_) => return self.raw_listing(),
             },
             FunctionKind::Body { tree, .. } => (tree, false),
-            FunctionKind::Pending { .. } => return self.listing(),
+            FunctionKind::Pending { .. } => return self.raw_listing(),
         };
         let script = tree.borrow_dependent();
         let (body, redirects) = if function {
             let command = &script.list[0].first.commands[0];
             match &command.form {
                 Form::Function { body, .. } => (body, command.redirections.as_slice()),
-                _ => return self.listing(),
+                _ => return self.raw_listing(),
             }
         } else {
             (&script.list, &[][..])
@@ -448,7 +448,11 @@ impl Function {
         word::bytes(&source, tree.borrow_owner().encoding).to_vec()
     }
 
-    pub fn listing(&self) -> Vec<u8> {
+    pub(super) fn listing(&self) -> Vec<u8> {
+        self.body_text()
+    }
+
+    fn raw_listing(&self) -> Vec<u8> {
         match &self.kind {
             FunctionKind::Defined(d) => d.definition.to_vec(),
             FunctionKind::Body { source, .. } => source.to_vec(),
@@ -2113,6 +2117,10 @@ mod speed_tests {
         assert_eq!(sh.get("out").unwrap().scalar(), b"old:new:");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/p5_assignment_functions.rs"]
+mod p5_assignment_functions;
 
 /// utils.c's quotedzputs: a word with a character the locale cannot print
 /// is written as $'...' with nicechar's \M- and \C- escapes.

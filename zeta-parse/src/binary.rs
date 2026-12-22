@@ -1,11 +1,11 @@
-//! Version 2 parse-tree payload. Borrowed strings are (offset, length) pairs in
+//! Version 3 parse-tree payload. Borrowed strings are (offset, length) pairs in
 //! the decoded source, including command/definition spans used for line numbers.
 //! Field order and variant tags below are part of the format.
 use crate::ast::*;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 use zeta_lex::{SourceEncoding, heredoc::HereDoc};
 
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 type Result<T> = std::result::Result<T, Invalid>;
 #[derive(Debug, PartialEq)]
 enum Invalid {
@@ -88,6 +88,29 @@ impl<'a> Wire<'a> for &'a str {
             return Err(Invalid::Data);
         }
         r.source.get(start..end).ok_or(Invalid::Data)
+    }
+}
+impl<'a> Wire<'a> for Cow<'a, str> {
+    fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+        matches!(self, Self::Owned(_)).put(w)?;
+        match self {
+            Self::Borrowed(s) => s.put(w),
+            Self::Owned(s) => {
+                w.number(s.len());
+                w.bytes.extend_from_slice(s.as_bytes());
+                Ok(())
+            }
+        }
+    }
+    fn get(r: &mut Reader<'a, '_>) -> Result<Self> {
+        if !bool::get(r)? {
+            return <&str>::get(r).map(Self::Borrowed);
+        }
+        let len = r.number()?;
+        let (text, rest) = r.bytes.split_at_checked(len).ok_or(Invalid::Data)?;
+        let text = std::str::from_utf8(text).map_err(|_| Invalid::Data)?;
+        r.bytes = rest;
+        Ok(Self::Owned(text.to_owned()))
     }
 }
 // usize fields in the grammar are here-document indices. Subtrees can be
