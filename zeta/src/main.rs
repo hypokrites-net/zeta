@@ -278,12 +278,7 @@ fn run(
             {
                 zeta_exec::InputResult::Continue => continue,
                 zeta_exec::InputResult::Exit => break,
-                zeta_exec::InputResult::Recall(s) | zeta_exec::InputResult::Print(s) => {
-                    let mut err = io::stderr().lock();
-                    err.write_all(&s).map_err(io_error)?;
-                    writeln!(err).map_err(io_error)?;
-                }
-                zeta_exec::InputResult::Complete => {}
+                _ => {}
             }
             buffer.clear();
         }
