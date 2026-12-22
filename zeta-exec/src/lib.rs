@@ -3181,6 +3181,50 @@ impl<'a> Shell<'a> {
         }
     }
 
+    fn abbreviate_directory_stack(&mut self, entries: &mut [Vec<u8>]) {
+        let home = self.get("HOME").map(Data::scalar).unwrap_or_default();
+        for entry in entries {
+            let mut name: &[u8] = b"";
+            let mut prefix_len = 0;
+            if home.len() > 1 && directory_prefix_matches(entry, &home) {
+                prefix_len = home.len();
+            }
+            for (candidate, path) in self.named_dirs.iter() {
+                if matches!(candidate.as_slice(), b"PWD" | b"OLDPWD")
+                    || !(path.starts_with(b"/")
+                        || word::native(path).is_ok_and(|p| std::path::Path::new(p).is_absolute()))
+                {
+                    continue;
+                }
+                let len = path
+                    .iter()
+                    .rposition(|&byte| !directory_separator(byte))
+                    .map_or(0, |i| i + 1);
+                // Prefer the abbreviation that saves the most bytes. HOME
+                // wins ties because it was considered first.
+                if len.saturating_sub(candidate.len()) > prefix_len - name.len()
+                    && directory_prefix_matches(entry, &path[..len])
+                {
+                    name = candidate;
+                    prefix_len = len;
+                }
+            }
+            if prefix_len > 0 {
+                entry.splice(
+                    ..prefix_len,
+                    std::iter::once(b'~').chain(name.iter().copied()),
+                );
+                if cfg!(windows) {
+                    for byte in &mut entry[1 + name.len()..] {
+                        if *byte == b'\\' {
+                            *byte = b'/';
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn dirs(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = Vec::new();
         while let Some((arg, tail)) = args.split_first() {
@@ -3205,7 +3249,7 @@ impl<'a> Shell<'a> {
         let mut entries = vec![word::directory_bytes(&self.cwd)];
         entries.extend(self.dir_stack.iter().cloned());
         if !flags.contains(&b'l') {
-            self.abbreviate_home(&mut entries);
+            self.abbreviate_directory_stack(&mut entries);
         }
         if numbered {
             for (i, entry) in entries.iter_mut().enumerate() {
@@ -3413,6 +3457,25 @@ impl<'a> Shell<'a> {
     }
 }
 
+fn directory_separator(byte: u8) -> bool {
+    byte == b'/' || cfg!(windows) && byte == b'\\'
+}
+
+fn directory_prefix_matches(path: &[u8], prefix: &[u8]) -> bool {
+    let Some((start, rest)) = path.split_at_checked(prefix.len()) else {
+        return false;
+    };
+    if !rest.first().is_none_or(|&byte| directory_separator(byte)) {
+        return false;
+    }
+    let drive = cfg!(windows) && prefix.get(1) == Some(&b':') && prefix[0].is_ascii_alphabetic();
+    start.iter().zip(prefix).enumerate().all(|(i, (&a, &b))| {
+        a == b
+            || directory_separator(a) && directory_separator(b)
+            || drive && i == 0 && a.eq_ignore_ascii_case(&b)
+    })
+}
+
 /// The source a function body's lines count from. parse.c gives a body
 /// without braces no line numbers, so exec.c leaves LINENO at the caller's
 /// line: an empty source puts no body word inside it.
@@ -3497,3 +3560,7 @@ mod continueonerror_pathscript_printexitvalue;
 #[cfg(test)]
 #[path = "tests/e01_prompt_print.rs"]
 mod e01_prompt_print;
+
+#[cfg(test)]
+#[path = "tests/p11_home_tilde.rs"]
+mod p11_home_tilde;
