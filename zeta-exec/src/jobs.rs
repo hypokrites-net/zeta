@@ -9,6 +9,9 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
+#[cfg(test)]
+#[path = "tests/jobs_differential.rs"]
+mod jobs_differential;
 mod pipeline;
 #[cfg(any(windows, target_os = "linux"))]
 mod standby;
@@ -25,6 +28,26 @@ const STANDBY: u8 = 4;
 const ASYNC_STANDBY: u8 = 6;
 const MONITORED_SUBSTITUTION: u8 = 7;
 const MAX_PACKET: u64 = 128 << 20;
+
+// sigqueue carries a value only for an individual process. Use the
+// existing signal client for both native and Liminal delivery.
+fn queued_signal(pid: i32, sig: i32, value: i64) -> io::Result<()> {
+    use liminal_net::{Outcome, Signal, SignalTarget, Signals, signals::SendOptions};
+    if pid <= 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let signal = Signal::from_number(sig).ok_or(io::ErrorKind::InvalidInput)?;
+    let client = Signals::from_env()?;
+    let options = SendOptions {
+        id: None,
+        value: Some(value),
+    };
+    match client.send_with(&SignalTarget::Pid(pid as u32), signal, &options) {
+        Outcome::Delivered(_) => Ok(()),
+        Outcome::NoSuchTarget => Err(io::ErrorKind::NotFound.into()),
+        Outcome::Refused(why) => Err(io::Error::other(why)),
+    }
+}
 
 fn send_packet(mut stream: impl Write, data: &[u8]) -> io::Result<()> {
     if data.len() as u64 > MAX_PACKET {
@@ -1121,8 +1144,8 @@ impl Table {
                 .ok_or_else(|| Fault::error(format!("job not found: {spec}")));
         };
         match name {
-            "" | "%" | "+" => self.current.ok_or_else(no_such),
-            "-" => self.previous.ok_or_else(no_such),
+            "" | "%" | "+" => self.current.ok_or_else(|| Fault::error("no current job")),
+            "-" => self.previous.ok_or_else(|| Fault::error("no previous job")),
             _ if name.starts_with(|c: char| c.is_ascii_digit()) => name
                 .bytes()
                 .take_while(u8::is_ascii_digit)
@@ -1299,7 +1322,7 @@ fn signal_message(sig: i32) -> String {
         "HUP" => "hangup",
         "ILL" => "illegal hardware instruction",
         "INT" => "interrupt",
-        "IO" => "i/o ready",
+        "POLL" => "i/o ready",
         "KILL" => "killed",
         "PIPE" => "broken pipe",
         "PROF" => "profile signal",
@@ -2493,7 +2516,7 @@ impl Shell<'_> {
     }
     pub(super) fn job_builtin(
         &mut self,
-        name: &str,
+        name: &'static str,
         argv: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
@@ -2501,7 +2524,7 @@ impl Shell<'_> {
     }
     fn job_builtin_with<T: TerminalLease>(
         &mut self,
-        name: &str,
+        name: &'static str,
         argv: &[Vec<u8>],
         fds: &Descriptors,
         take: impl Fn(u32) -> io::Result<Option<T>>,
@@ -2515,7 +2538,7 @@ impl Shell<'_> {
     }
     fn run_job_builtin<T: TerminalLease>(
         &mut self,
-        name: &str,
+        name: &'static str,
         argv: &[Vec<u8>],
         fds: &Descriptors,
         take: impl Fn(u32) -> io::Result<Option<T>>,
@@ -2527,7 +2550,7 @@ impl Shell<'_> {
         let args = args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>();
         if matches!(name, "fg" | "bg") && !self.options.contains_id(opt!("monitor")) {
             return Err(Fault {
-                builtin: Some(if name == "fg" { "fg" } else { "bg" }),
+                builtin: Some(name),
                 ..Fault::error("no job control in this shell")
             });
         }
@@ -2540,14 +2563,10 @@ impl Shell<'_> {
         if name == "kill" {
             return self.kill_builtin(&args, fds);
         }
-        if name == "suspend" {
-            platform::send_signal(std::process::id() as i32, 19)?;
-            return Ok(0);
-        }
         let mut flags = String::new();
         let mut args = args.as_slice();
         while let Some((s, rest)) = args.split_first() {
-            if !s.starts_with('-') {
+            if !s.starts_with('-') || (name == "wait" && !matches!(*s, "-n" | "--")) {
                 break;
             }
             args = rest;
@@ -2558,6 +2577,7 @@ impl Shell<'_> {
                 "jobs" => "dlprsZ",
                 "disown" => "ahr",
                 "wait" => "n",
+                "suspend" => "f",
                 _ => "",
             };
             for c in s[1..].chars() {
@@ -2567,9 +2587,22 @@ impl Shell<'_> {
                 flags.push(c);
             }
         }
+        if name == "suspend" {
+            if !args.is_empty() {
+                return Err(Fault {
+                    builtin: Some(name),
+                    ..Fault::error("too many arguments")
+                });
+            }
+            platform::send_signal(std::process::id() as i32, 19)?;
+            return Ok(0);
+        }
         if flags.contains('Z') {
             let [s] = args else {
-                return Err(Fault::error("-Z requires one argument"));
+                return Err(Fault {
+                    builtin: Some("jobs"),
+                    ..Fault::error("-Z requires one argument")
+                });
             };
             platform::set_title(s)?;
             return Ok(0);
@@ -2596,50 +2629,18 @@ impl Shell<'_> {
             }
         }
         self.jobs.set_current();
-        enum Target {
+        // bin_fg consumes operands in order. A disown or wait can change
+        // the meaning of the next jobspec, even when repeated verbatim.
+        enum Target<'a> {
             Live(usize),
-            Finished(FinishedJob),
+            Spec(&'a str),
         }
-        let ids = if !args.is_empty() {
-            let mut ids = vec![];
-            for &s in args {
-                match self.jobs.resolve(s) {
-                    Ok(i) => ids.push(Target::Live(i)),
-                    Err(error) if name == "wait" => {
-                        let pid = s.parse::<u32>().ok();
-                        if (interactive || pid.is_some())
-                            && let Some(job) = self.jobs.recent_job(s)
-                        {
-                            ids.push(Target::Finished(job));
-                            continue;
-                        }
-                        if self.options.contains_id(opt!("posixbuiltins")) {
-                            return Ok(127);
-                        }
-                        let message = match (pid, s) {
-                            (Some(pid), _) => format!("pid {pid} is not a child of this shell"),
-                            (None, "%") => "%%: no such job".into(),
-                            (None, _) => error.message,
-                        };
-                        return Err(Fault {
-                            code: 127,
-                            builtin: Some("wait"),
-                            ..Fault::error(message)
-                        });
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            ids
+        let next = name == "wait" && flags.contains('n');
+        let ids: Vec<_> = if !args.is_empty() {
+            args.iter().map(|s| Target::Spec(s)).collect()
         } else if matches!(name, "jobs" | "wait") || flags.contains(['a', 'r']) {
-            if name == "wait" {
-                if flags.contains('n') {
-                    if let Some(job) = self.jobs.recent.pop_front() {
-                        return Ok(job.status);
-                    }
-                } else {
-                    self.jobs.recent.clear();
-                }
+            if next && let Some(job) = self.jobs.recent.pop_front() {
+                return Ok(job.status);
             }
             self.jobs
                 .entries
@@ -2648,74 +2649,73 @@ impl Shell<'_> {
                 .map(Target::Live)
                 .collect()
         } else {
-            vec![Target::Live(self.jobs.resolve("%+").map_err(|_| {
-                Fault {
-                    builtin: match name {
-                        "disown" => Some("disown"),
-                        "fg" => Some("fg"),
-                        "bg" => Some("bg"),
-                        _ => None,
-                    },
-                    ..Fault::error("no current job")
-                }
+            vec![Target::Live(self.jobs.current.ok_or_else(|| Fault {
+                builtin: Some(name),
+                ..Fault::error("no current job")
             })?)]
         };
-        if name == "wait" && flags.contains('n') {
-            if ids.is_empty() {
-                return Ok(127);
-            }
-            loop {
-                if let Some(sig) = self.pending_signals(fds) {
-                    return Ok(128 + sig);
-                }
-                if self.jump.is_some() {
-                    return Ok(self.last);
-                }
-                let mut remaining = false;
-                for target in &ids {
-                    let id = match target {
-                        Target::Live(id) => *id,
-                        Target::Finished(job) => {
-                            self.jobs.recent.retain(|j| j.pid != job.pid);
-                            return Ok(job.status);
-                        }
-                    };
-                    let Some(job) = self.jobs.entries.get(&id) else {
-                        continue;
-                    };
-                    remaining = true;
-                    if let Some(code) = job.state(false)?.exit_status() {
-                        self.report_jobs(fds, false);
-                        #[cfg(windows)]
-                        self.child_trap(fds);
-                        self.jobs.remove(id);
-                        return Ok(code);
-                    }
-                }
-                if !remaining {
-                    return Ok(127);
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
+        let mut poll = Vec::new();
         let mut result = 0;
         for target in ids {
             let id = match target {
                 Target::Live(id) => id,
-                Target::Finished(job) => {
-                    self.jobs.recent.retain(|j| j.pid != job.pid);
-                    result = job.status;
-                    continue;
-                }
+                Target::Spec(s) => match self.jobs.resolve(s) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let pid = (name == "wait").then(|| s.parse::<u32>().ok()).flatten();
+                        if name == "wait"
+                            && (interactive || pid.is_some())
+                            && let Some(job) = self.jobs.recent_job(s)
+                        {
+                            self.jobs.recent.retain(|j| j.pid != job.pid);
+                            if next {
+                                return Ok(job.status);
+                            }
+                            result = job.status;
+                            continue;
+                        }
+                        result = 127;
+                        if !self.options.contains_id(opt!("posixbuiltins")) {
+                            let message = match (pid, name, s) {
+                                (Some(pid), _, _) => {
+                                    format!("pid {pid} is not a child of this shell")
+                                }
+                                // A05execution pins the fork's wait diagnostics.
+                                (_, "wait", "%") => "%%: no such job".into(),
+                                (_, "wait", "%%" | "%+" | "%-") => format!("{s}: no such job"),
+                                _ => error.message,
+                            };
+                            self.report_at(
+                                Fault {
+                                    builtin: Some(name),
+                                    code: result,
+                                    ..Fault::error(message)
+                                },
+                                fds,
+                                self.line,
+                            );
+                        }
+                        if pid.is_none() || next {
+                            return Ok(result);
+                        }
+                        continue;
+                    }
+                },
             };
+            if next {
+                poll.push(id);
+                continue;
+            }
             let Some(job) = self.jobs.entries.get(&id).cloned() else {
                 continue;
             };
             let state = job.state(false)?;
             match name {
                 "jobs" => {
-                    if (!flags.contains('r') || state == JobState::Running)
-                        && (!flags.contains('s') || matches!(state, JobState::Stopped(_)))
+                    // -r and -s filter the implicit list only. Together they select both states.
+                    if !args.is_empty()
+                        || flags.contains('r') == flags.contains('s')
+                        || flags.contains('s') == matches!(state, JobState::Stopped(_))
                     {
                         // `jobs` ignores LONG_LIST_JOBS (bin_fg sets lng from -l and -p).
                         let view = View {
@@ -2739,8 +2739,10 @@ impl Shell<'_> {
                             };
                             writeln!(platform::file(fds, 1)?, "(pwd : {display})")?;
                         }
-                        if state.exit_status().is_some() {
-                            self.jobs.remove(id);
+                        if let Some(status) = state.exit_status() {
+                            // A child can finish between observe() and this
+                            // listing. Printing it must not consume wait's PID.
+                            self.jobs.retire(id, status);
                         } else {
                             self.jobs.entries.get_mut(&id).unwrap().reported = state;
                         }
@@ -2855,6 +2857,37 @@ impl Shell<'_> {
                 _ => unreachable!(),
             }
         }
+        if next {
+            if poll.is_empty() {
+                return Ok(127);
+            }
+            loop {
+                if let Some(sig) = self.pending_signals(fds) {
+                    return Ok(128 + sig);
+                }
+                if self.jump.is_some() {
+                    return Ok(self.last);
+                }
+                let mut remaining = false;
+                for &id in &poll {
+                    let Some(job) = self.jobs.entries.get(&id) else {
+                        continue;
+                    };
+                    remaining = true;
+                    if let Some(code) = job.state(false)?.exit_status() {
+                        self.report_jobs(fds, false);
+                        #[cfg(windows)]
+                        self.child_trap(fds);
+                        self.jobs.remove(id);
+                        return Ok(code);
+                    }
+                }
+                if !remaining {
+                    return Ok(127);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         Ok(if name == "wait" && args.is_empty() {
             0
         } else {
@@ -2911,46 +2944,101 @@ impl Shell<'_> {
         if let Some(operands) = args.strip_prefix(&["-l"]) {
             let mut out = platform::file(fds, 1)?;
             if operands.is_empty() {
-                writeln!(out, "{}", signals::NAMES[1..].join(" "))?;
+                writeln!(
+                    out,
+                    "{}",
+                    signals::listed_signals()
+                        .map(|(_, s)| s)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )?;
             }
             let mut errors = 0;
             for operand in operands {
                 if let Ok(status) = operand.parse::<i64>() {
                     let number = status & !128;
-                    if let Some(name) = usize::try_from(number)
-                        .ok()
-                        .filter(|&n| n > 0)
-                        .and_then(|n| signals::NAMES.get(n))
-                    {
+                    if let Some(name) = i32::try_from(number).ok().and_then(signals::signal_name) {
                         writeln!(out, "{name}")?;
                     } else {
                         writeln!(out, "{status}")?;
                     }
-                } else if let Ok(number) = signals::number(operand) {
-                    writeln!(out, "{number}")?;
                 } else {
                     let upper = operand.to_ascii_uppercase();
                     let name = upper.strip_prefix("SIG").unwrap_or(&upper);
-                    self.kill_error(format!("unknown signal: SIG{name}"), fds);
-                    errors += 1;
+                    if let Some(number) = signals::number(name) {
+                        writeln!(out, "{number}")?;
+                    } else {
+                        self.kill_error(format!("unknown signal: SIG{name}"), fds);
+                        errors += 1;
+                    }
                 }
             }
             return Ok(errors);
         }
-        let mut sig = 15;
-        if let [flag, rest @ ..] = args
-            && let Some(flag) = flag.strip_prefix('-')
-        {
-            args = rest;
-            if matches!(flag, "s" | "n") {
-                let (s, rest) = args
-                    .split_first()
-                    .ok_or_else(|| Fault::error("signal required"))?;
-                sig = signals::number(s)?;
-                args = rest;
-            } else if flag != "-" {
-                sig = signals::number(flag)?;
+        let mut signal = None;
+        let mut value = None;
+        while let [flag, rest @ ..] = args {
+            let Some(spec) = flag.strip_prefix('-') else {
+                break;
+            };
+            if spec == "q" && value.is_none() {
+                let Some((raw, tail)) = rest.split_first() else {
+                    self.kill_error("-q: argument expected".into(), fds);
+                    return Ok(1);
+                };
+                let Ok(number) = raw.parse::<i64>() else {
+                    self.kill_error(format!("invalid number: {raw}"), fds);
+                    return Ok(1);
+                };
+                value = Some(number);
+                args = tail;
+                continue;
             }
+            if signal.is_some() {
+                break;
+            }
+            args = rest;
+            if spec == "-" {
+                break;
+            }
+            let raw = if matches!(spec, "s" | "n") {
+                let Some((raw, tail)) = args.split_first() else {
+                    self.kill_error(format!("{flag}: argument expected"), fds);
+                    return Ok(1);
+                };
+                args = tail;
+                *raw
+            } else {
+                spec
+            };
+            if spec == "n" || spec.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                let Ok(n) = raw.parse::<i32>() else {
+                    let bad = if spec == "n" { raw } else { *flag };
+                    self.kill_error(format!("invalid signal number: {bad}"), fds);
+                    return Ok(1);
+                };
+                signal = Some(n);
+            } else if raw.is_empty() {
+                self.kill_error("-: signal name expected".into(), fds);
+                return Ok(1);
+            } else {
+                let upper = raw.to_ascii_uppercase();
+                let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+                signal = if name == "0" {
+                    Some(0)
+                } else {
+                    signals::number(name)
+                };
+                if signal.is_none() {
+                    self.kill_error(format!("unknown signal: SIG{name}"), fds);
+                    self.kill_error("type kill -L for a list of signals".into(), fds);
+                    return Ok(1);
+                }
+            }
+        }
+        let sig = signal.unwrap_or(15);
+        if matches!(args.first(), Some(&"-" | &"--")) {
+            args = &args[1..];
         }
         if args.is_empty() {
             self.kill_error("not enough arguments".into(), fds);
@@ -2974,7 +3062,8 @@ impl Shell<'_> {
             } else if let Ok(pid) = target.parse::<i32>() {
                 if pid == self.signal_pid(std::process::id()) as i32
                     && sig > 0
-                    && (self.dispatch_trap(signals::NAMES[sig as usize], fds)
+                    && let Some(&name) = signals::NAMES.get(sig as usize)
+                    && (self.dispatch_trap(name, fds)
                         || sig == 3
                         || sig == 15
                             && pid == std::process::id() as i32
@@ -2995,7 +3084,11 @@ impl Shell<'_> {
                     }
                     continue;
                 }
-                if let Some(job) = self
+                if sig != 0
+                    && let Some(value) = value
+                {
+                    queued_signal(pid, sig, value).map_err(failed)
+                } else if let Some(job) = self
                     .jobs
                     .entries
                     .values()
@@ -3125,6 +3218,7 @@ mod tests {
         }
         fn signal(&self, sig: i32) -> io::Result<()> {
             match sig {
+                0 => (),
                 1 => {
                     self.trace.lock().unwrap().push("hup");
                     self.emit(Signaled(1));
@@ -3773,6 +3867,7 @@ mod tests {
             (20, "suspended"),
             (21, "suspended (tty input)"),
             (22, "suspended (tty output)"),
+            (29, "i/o ready"),
             (200, "unknown signal"),
         ] {
             assert_eq!(signal_message(sig), message);
