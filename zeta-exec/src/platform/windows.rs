@@ -1123,11 +1123,25 @@ impl Child {
         }
         Ok(dest as usize)
     }
-    pub(crate) fn wait(self) -> io::Result<i32> {
-        match self.event(true)? {
-            Some(JobState::Done(code)) => Ok(code),
-            _ => Err(io::Error::other("invalid process wait result")),
-        }
+    pub(crate) fn wait_usage(
+        &self,
+        block: bool,
+    ) -> io::Result<Option<(i32, Option<crate::timing::ProcessUsage>)>> {
+        let Some(code) = self.event(block)?.and_then(JobState::exit_status) else {
+            return Ok(None);
+        };
+        let handle = self.handle.as_raw_handle();
+        let usage = process_times(handle)
+            .ok()
+            .map(|times| crate::timing::ProcessUsage {
+                cpu: times.map(|value| value as f64 / 1e7),
+                counters: peak_working_set(handle)
+                    .ok()
+                    .map(|kib| ('M', kib as i64))
+                    .into_iter()
+                    .collect(),
+            });
+        Ok(Some((code, usage)))
     }
 }
 impl JobBackend for Child {

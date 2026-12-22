@@ -3,7 +3,8 @@ use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DollarContext {
-    Word,
+    Word(usize),
+    Parameter,
     DoubleQuote,
     Arithmetic,
     HereDoc,
@@ -12,9 +13,10 @@ enum DollarContext {
 impl Lexer<'_> {
     /// Advance over one word character, escape, quoted string or substitution.
     pub fn word_part_end(mut self) -> Result<usize> {
+        let start = self.pos;
         match self.bump() {
             Some(c @ ('\'' | '"' | '`')) => self.quote(c, false, 0)?,
-            Some('$') => self.dollar(0, DollarContext::Word)?,
+            Some('$') => self.dollar(0, DollarContext::Word(start))?,
             Some('\\') => {
                 self.bump();
             }
@@ -63,36 +65,65 @@ impl Lexer<'_> {
         }
         Ok(())
     }
-    fn command_sub(&mut self, depth: usize) -> Result<()> {
+    fn expansion_error(&self, mut err: Error, context: DollarContext) -> Error {
+        if err.is_nesting_limit() {
+            return err;
+        }
+        let outer = match context {
+            DollarContext::Word(start) => {
+                Error::near(err.offset, &self.source[start..], self.encoding).message
+            }
+            DollarContext::Parameter => "closing brace expected".into(),
+            DollarContext::DoubleQuote => "unmatched \"".into(),
+            DollarContext::HereDoc => "parse error".into(),
+            DollarContext::Arithmetic => return err,
+        };
+        if err.incomplete {
+            err.message = outer;
+            err.incomplete = matches!(context, DollarContext::Word(_));
+        } else {
+            err.context = Some((err.offset, outer));
+        }
+        err
+    }
+    fn command_sub(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth + 1)?;
         self.pos = (self.substitution)(Lexer {
             depth: self.depth + depth + 1,
             ..*self
-        })?;
+        })
+        .map_err(|e| self.expansion_error(e, context))?;
         Ok(())
     }
     fn dollar(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;
-        if context == DollarContext::Word {
+        let unquoted = matches!(context, DollarContext::Word(_) | DollarContext::Parameter);
+        if unquoted {
             let joined = self.rest().trim_start_matches("\\\n");
             if joined.starts_with('(') {
                 self.pos += self.rest().len() - joined.len();
             }
         }
-        if self.rest().starts_with("((") && self.try_arithmetic(depth + 1)? {
-            return Ok(());
+        if self.rest().starts_with("((") {
+            match self.try_arithmetic(depth + 1) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(mut err) => {
+                    err.incomplete = true;
+                    let mut err = self.expansion_error(err, context);
+                    err.incomplete = false;
+                    return Err(err);
+                }
+            }
         }
         match self.rest().chars().next() {
             Some('(') => {
                 self.pos += 1;
-                if self.rest().is_empty() {
-                    return Err(Error::new(self.pos, "parse error near `$('"));
-                }
-                self.command_sub(depth)?;
+                self.command_sub(depth, context)?;
             }
             Some('{') => {
                 self.pos += 1;
-                if context != DollarContext::Word {
+                if !unquoted {
                     self.quoted_parameter(depth + 1, context)?;
                 } else {
                     let nest_braces = !self.options.ignore_braces
@@ -102,9 +133,23 @@ impl Lexer<'_> {
             }
             Some('[') => {
                 self.pos += 1;
-                self.math(']', depth + 1, None)?;
+                if let Err(mut err) = self.math(']', depth + 1, None) {
+                    if err.is_nesting_limit() {
+                        return Err(err);
+                    }
+                    if let DollarContext::Word(start) = context {
+                        let raw = &self.source[start..err.offset];
+                        return Err(Error::near(
+                            err.offset,
+                            raw.strip_suffix(')').unwrap_or(raw),
+                            self.encoding,
+                        ));
+                    }
+                    err.incomplete = true;
+                    return Err(self.expansion_error(err, context));
+                }
             }
-            Some('\'') if context == DollarContext::Word => {
+            Some('\'') if unquoted => {
                 self.pos += 1;
                 self.quote('\'', true, depth + 1)?;
             }
@@ -126,6 +171,18 @@ impl Lexer<'_> {
                 Ok(true)
             }
             Err(e) if e.is_nesting_limit() => Err(e),
+            // Without the first closing parenthesis there is no complete
+            // subshell to try instead. Keep the arithmetic spelling intact.
+            Err(e)
+                if math.rest().is_empty()
+                    && e.message == "parse error in arithmetic expression" =>
+            {
+                Err(Error::near(
+                    math.pos,
+                    &self.source[self.pos + 2..],
+                    self.encoding,
+                ))
+            }
             _ => {
                 super::math_failed(at, true);
                 Ok(false)
@@ -151,15 +208,23 @@ impl Lexer<'_> {
                 '\\' => {
                     self.bump();
                 }
-                '$' => self.dollar(depth, DollarContext::Arithmetic)?,
+                '$' => self.dollar(depth + parens + brackets, DollarContext::Arithmetic)?,
                 '`' => self.quote(c, false, depth)?,
-                '(' => parens += 1,
-                '[' => brackets += 1,
+                '(' | '[' => {
+                    self.check_depth(depth + parens + brackets + 1)?;
+                    if c == '(' {
+                        parens += 1;
+                    } else {
+                        brackets += 1;
+                    }
+                }
                 ')' if parens > 0 => parens -= 1,
                 ']' if brackets > 0 => brackets -= 1,
                 ')' | ']' => break,
                 ';' if parens == 0 && brackets == 0 => {
-                    if let Some(offsets) = semis.as_mut() {
+                    if let Some(offsets) = semis.as_mut()
+                        && offsets.len() < 2
+                    {
                         offsets.push(self.pos - 1)
                     }
                 }
@@ -205,7 +270,7 @@ impl Lexer<'_> {
                     self.bump();
                 }
                 '\'' | '"' | '`' => self.quote(c, false, depth)?,
-                '$' => self.dollar(depth, DollarContext::Word)?,
+                '$' => self.dollar(depth, DollarContext::Parameter)?,
                 '(' if close == ')' => self.balanced(')', depth + 1, nest_braces)?,
                 '{' if close == '}' && nest_braces => self.balanced('}', depth + 1, nest_braces)?,
                 '[' if close == ']' => self.balanced(']', depth + 1, nest_braces)?,
@@ -223,21 +288,52 @@ impl Lexer<'_> {
 }
 
 impl<'a> Lexer<'a> {
-    /// Split a DINPAR header at the two outer semicolons, skipping quoted
-    /// text and substitutions with the same rules as arithmetic scanning.
     pub fn for_clauses(&self, token: Token<'a>) -> Result<[&'a str; 3]> {
         let mut lexer = *self;
-        lexer.pos = token.start + 2;
-        let start = lexer.pos;
+        lexer.pos = token.start;
+        lexer.for_header()
+    }
+
+    pub fn arithmetic_for(&mut self) -> Result<Option<(Token<'a>, [&'a str; 3])>> {
+        self.skip_blanks();
+        if !self.rest().starts_with("((") {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let clauses = self.for_header()?;
+        Ok(Some((self.token(start, Kind::Arithmetic), clauses)))
+    }
+
+    /// Arithmetic for headers cannot fall back to a subshell. Only the first
+    /// two outer semicolons separate clauses; later ones belong to the step.
+    fn for_header(&mut self) -> Result<[&'a str; 3]> {
+        let start = self.pos + 2;
+        self.pos = start;
         let mut semis = Vec::with_capacity(2);
-        lexer.math(')', 0, Some(&mut semis))?;
-        let [first, second] = semis[..] else {
-            return Err(Error::new(token.end - 2, "parse error near `))'"));
-        };
+        let scan = self.math(')', 1, Some(&mut semis));
+        let closed = scan.is_ok();
+        if let Err(e) = scan
+            && e.is_nesting_limit()
+        {
+            return Err(e);
+        }
+        let end = self.pos - usize::from(closed);
+        if !closed || !self.rest().starts_with(')') || semis.len() < 2 {
+            let mut last = semis.last().map_or(start, |i| i + 1);
+            let mut clause = self.source[last..end].trim_start();
+            if !closed && clause.is_empty() && last > start {
+                last -= 1;
+                let prev = semis.iter().rev().nth(1).map_or(start, |i| i + 1);
+                clause = self.source[prev..last].trim_start();
+            }
+            return Err(Error::near(self.pos, clause, self.encoding));
+        }
+        self.pos += 1;
+        let (first, second) = (semis[0], semis[1]);
         Ok([
-            &lexer.source[start..first],
-            &lexer.source[first + 1..second],
-            &lexer.source[second + 1..token.end - 2],
+            &self.source[start..first],
+            &self.source[first + 1..second],
+            &self.source[second + 1..end],
         ])
     }
     pub(super) fn word(&mut self, context: Context, start: usize) -> Result<Token<'a>> {
@@ -262,7 +358,7 @@ impl<'a> Lexer<'a> {
                     && (self.pos == start || self.source[start..self.pos].ends_with('=')))
             {
                 self.pos += 2;
-                self.command_sub(0)?;
+                self.command_sub(0, DollarContext::Word(start))?;
                 continue;
             }
             if let Some(len) = numeric_glob_len(s.as_bytes()) {
@@ -286,7 +382,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 '\'' | '"' | '`' => self.quote(c, false, 0)?,
-                '$' => self.dollar(0, DollarContext::Word)?,
+                '$' => self.dollar(0, DollarContext::Word(start))?,
                 '(' => parens += 1,
                 ')' => parens -= 1,
                 '{' => braces += 1,

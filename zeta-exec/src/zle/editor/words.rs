@@ -2,6 +2,12 @@
 // Paul Falstad's and Oliver Kiddle's notices apply. See LICENSE.md.
 use super::{Editor, Range};
 
+// ZLE's word classification includes printable non-spacing characters.
+// Vi motions use a separate punctuation class.
+pub(super) fn is_word(c: char, extra: &str) -> bool {
+    c.is_alphanumeric() || extra.contains(c) || unicode_width::UnicodeWidthChar::width(c) == Some(0)
+}
+
 fn shell_words(text: &[char]) -> Vec<Range<usize>> {
     let s: String = text.iter().collect();
     let mut offsets: Vec<_> = s.char_indices().map(|(byte, _)| byte).collect();
@@ -139,56 +145,87 @@ impl Editor {
     }
     pub(super) fn edit_words(&mut self, w: &str, chars: &str) -> bool {
         let p = self.line.cursor;
-        if w == "copy-prev-shell-word" || w == "copy-prev-word" {
-            let text = &self.line.text[..p];
+        let n = self.count();
+        let negative = self.numeric.is_some_and(|n| n < 0);
+        if w != "transpose-words" {
+            if negative || n == 0 {
+                return false;
+            }
             let range = if w == "copy-prev-shell-word" {
-                shell_words(text).pop()
+                let tokens = shell_words(&self.line.text);
+                // The first character of a token still refers to its predecessor.
+                let completed = tokens.partition_point(|r| r.start + 1 < p).max(1);
+                let Some(index) = completed.checked_sub(n) else {
+                    return false;
+                };
+                let Some(token) = tokens.get(index) else {
+                    return true;
+                };
+                token.clone()
             } else {
-                let end = text.iter().rposition(|c| !c.is_whitespace()).map(|i| i + 1);
-                end.map(|end| {
-                    text[..end]
-                        .iter()
-                        .rposition(|c| c.is_whitespace())
-                        .map_or(0, |i| i + 1)..end
-                })
+                let mut span = p..p;
+                for step in 0..n {
+                    if step > 0 && span.start == 0 {
+                        return false;
+                    }
+                    span.end = span.start;
+                    while span.start > 0 && !is_word(self.line.text[span.start - 1], chars) {
+                        span.start -= 1;
+                    }
+                    while span.start > 0 && is_word(self.line.text[span.start - 1], chars) {
+                        span.start -= 1;
+                    }
+                }
+                span
             };
-            let Some(r) = range else { return false };
-            let word: String = text[r].iter().collect();
-            self.insert(&word);
+            let copy = self.line.text[range].to_vec();
+            self.line.splice(p..p, &copy);
             return true;
         }
-        let word = |c: char| c.is_alphanumeric() || chars.contains(c);
         let line = &mut self.line;
-        let bol = line.bol(p);
+        let word = |c| is_word(c, chars);
         let eol = line.eol(p);
-        let mut runs = Vec::new();
-        let mut at = bol;
-        while at < eol {
-            if !word(line.text[at]) {
-                at += 1;
-                continue;
-            }
-            let start = at;
-            while at < eol && word(line.text[at]) {
-                at += 1;
-            }
-            runs.push(start..at);
+        let Some(at) = (p..eol)
+            .find(|&i| word(line.text[i]))
+            .or_else(|| (line.bol(p)..p).rev().find(|&i| word(line.text[i])))
+        else {
+            return false;
+        };
+        let mut right = at..at + 1;
+        while right.start > 0 && word(line.text[right.start - 1]) {
+            right.start -= 1;
         }
-        if runs.len() < 2 {
+        while right.end < eol && word(line.text[right.end]) {
+            right.end += 1;
+        }
+        let mut left = right.clone();
+        if right.start == 0 {
             return false;
         }
-        let i = runs
-            .iter()
-            .position(|r| r.end > p)
-            .unwrap_or(runs.len() - 1)
-            .max(1);
-        let a = &runs[i - 1];
-        let b = &runs[i];
-        let mut swap = line.text[b.clone()].to_vec();
-        swap.extend(&line.text[a.end..b.start]);
-        swap.extend(&line.text[a.clone()]);
-        line.splice(a.start..b.end, &swap);
-        line.cursor = b.end;
+        for _ in 0..n {
+            left.end = left.start;
+            while left.end > 0 && !word(line.text[left.end - 1]) {
+                left.end -= 1;
+            }
+            if left.end == 0 {
+                return false;
+            }
+            left.start = left.end;
+            while left.start > 0 && word(line.text[left.start - 1]) {
+                left.start -= 1;
+            }
+        }
+        if n > 0 {
+            line.text[left.start..right.end].reverse();
+            let middle = left.start + right.len();
+            line.text[left.start..middle].reverse();
+            let tail = right.end - left.len();
+            line.text[middle..tail].reverse();
+            line.text[tail..right.end].reverse();
+        }
+        if !negative {
+            line.cursor = right.end;
+        }
         true
     }
 }

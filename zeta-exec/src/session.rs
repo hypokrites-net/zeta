@@ -4,7 +4,7 @@ mod correction;
 mod tests;
 use super::*;
 use history::{Action, Expansion, History, Settings};
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 
 pub enum InputResult {
     Complete,
@@ -422,6 +422,7 @@ impl Interactive {
         };
         shell.options.insert_id(opt!("interactive"));
         shell.options.insert_id(opt!("hashdirs"));
+        shell.options.insert_id(opt!("shinstdin"));
         if ignore_space {
             shell.options.insert_id(opt!("histignorespace"));
         }
@@ -445,6 +446,9 @@ impl Interactive {
     }
     pub fn editor_enabled(&self) -> bool {
         self.shell.options.contains_id(opt!("zle"))
+    }
+    pub fn cooked_precmd(&mut self) {
+        self.shell.run_hook("precmd", &[], &self.fds);
     }
     pub fn cooked_prompt(&mut self, continuation: bool) -> io::Result<()> {
         self.shell.notify_jobs(&self.fds);
@@ -718,25 +722,122 @@ impl SessionOptions {
         interactive: bool,
         input: CliInput,
     ) -> io::Result<i32> {
-        let mut fds = platform::inherited()?;
         let (src, encoding) = source.source();
         let process_name = (input == CliInput::CommandWithProcessName)
             .then(|| env::args_os().next())
             .flatten();
         let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
-        let mut state = new_runtime(
+        let state = new_runtime(
             argzero.as_deref().unwrap_or(name),
             env::current_dir()?,
             args,
         );
+        let input_parameter = match input {
+            CliInput::Command | CliInput::CommandWithProcessName => {
+                Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding)))
+            }
+            CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
+            CliInput::Stdin => None,
+        };
+        let (mut state, fds) = self.start_cli(state, name, interactive, input_parameter, true)?;
+        state.file_input = input == CliInput::Script;
+        if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
+            state.eval_context = vec!["cmdarg".into()];
+        }
+        Self::finish_cli(script, source, name, interactive, &mut state, fds)
+    }
+
+    /// Load a script operand after startup files have set PATH and options.
+    /// The inspector can finish early for syntax checking or AST output.
+    pub fn execute_file(
+        self,
+        argv0: &OsStr,
+        file: &OsStr,
+        args: &[std::ffi::OsString],
+        interactive: bool,
+        inspect: Option<
+            impl FnOnce(
+                &Script<'_>,
+                &zeta_parse::DecodedSource<'_>,
+                &str,
+            ) -> std::result::Result<i32, (u8, String)>,
+        >,
+    ) -> std::result::Result<i32, (u8, String)> {
+        let io_error = |e: io::Error| (1, e.to_string());
+        let name = file.to_string_lossy();
+        let state = new_runtime(&name, env::current_dir().map_err(io_error)?, args);
+        let (mut state, fds) = self
+            .start_cli(
+                state,
+                &name,
+                interactive,
+                Some(("ZSH_SCRIPT", file.as_encoded_bytes().to_vec())),
+                inspect.is_none(),
+            )
+            .map_err(io_error)?;
+        if matches!(state.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+            return Self::finish_cli(&EMPTY, "", &name, interactive, &mut state, fds)
+                .map_err(io_error);
+        }
+        let missing = || {
+            let executable = word::directory_bytes(Path::new(argv0));
+            let executable = String::from_utf8_lossy(&executable);
+            (127, format!("{executable}: can't open input file: {name}"))
+        };
+        let path = if state.options.contains_id(opt!("pathscript")) {
+            state.variables.get("PATH").map_or_else(
+                || {
+                    state
+                        .environment
+                        .get("PATH")
+                        .map_or_else(Vec::new, |p| p.as_encoded_bytes().to_vec())
+                },
+                |p| p.data.clone().scalar(),
+            )
+        } else {
+            Vec::new()
+        };
+        #[cfg(windows)]
+        let path = {
+            let mut path = path;
+            commands::normalize_path_list(&mut path);
+            path
+        };
+        let search_path = word::native(&path)
+            .ok()
+            .filter(|p| !p.is_empty())
+            .into_iter()
+            .flat_map(env::split_paths);
+        let path = commands::script_path(&state.cwd, file, search_path).ok_or_else(missing)?;
+        let bytes = zeta_parse::read_script(&path).map_err(|_| missing())?;
+        let source = zeta_parse::decode_source(&bytes);
+        let options = state.parser_options();
+        let script = zeta_parse::parse_with(&source, options)
+            .map_err(|e| (1, e.diagnostic(&name, &source, true)))?;
+        if let Some(inspect) = inspect {
+            return inspect(&script, &source, &name);
+        }
+        state.file_input = true;
+        Self::finish_cli(&script, &source, &name, interactive, &mut state, fds).map_err(io_error)
+    }
+
+    fn start_cli(
+        self,
+        mut state: Runtime,
+        name: &str,
+        interactive: bool,
+        input_parameter: Option<(&str, Vec<u8>)>,
+        run_startup: bool,
+    ) -> io::Result<(Runtime, Descriptors)> {
+        let mut fds = platform::inherited()?;
         let mut shell = Shell {
-            script,
-            source: src,
+            script: &EMPTY,
+            source: "",
             script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),
-            encoding,
+            encoding: SourceEncoding::Utf8,
             name,
             state: ShellState::Borrowed(&mut state),
             widget_refresh: None,
@@ -749,16 +850,9 @@ impl SessionOptions {
         shell.worker = Some(env::current_exe()?);
         shell.host = Some(Default::default());
         shell.owns_process = true;
-        if interactive {
+        if interactive && run_startup {
             shell.initialize_signals()?;
         }
-        let input_parameter = match input {
-            CliInput::Command | CliInput::CommandWithProcessName => {
-                Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding)))
-            }
-            CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
-            CliInput::Stdin => None,
-        };
         if let Some((key, value)) = input_parameter {
             let mut p = shell.current(key);
             p.data = Data::Scalar(value);
@@ -766,15 +860,37 @@ impl SessionOptions {
                 .store_param(key, p, &fds)
                 .map_err(|e| io::Error::other(e.message))?;
         }
-        shell.startup_files(&mut fds, Path::new("/etc"))?;
-        if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
-            shell.eval_context = vec!["cmdarg".into()];
+        if run_startup {
+            shell.startup_files(&mut fds, Path::new("/etc"))?;
         }
+        Ok((state, fds))
+    }
 
+    fn finish_cli(
+        script: &Script<'_>,
+        source: &(impl ParseSource + ?Sized),
+        name: &str,
+        interactive: bool,
+        state: &mut Runtime,
+        mut fds: Descriptors,
+    ) -> io::Result<i32> {
         // Noninteractive shells never source logout files.
         if !interactive {
-            return Ok(run(script, source, name, &mut shell.state, fds).last);
+            return Ok(run(script, source, name, state, fds).last);
         }
+        let (src, encoding) = source.source();
+        let mut shell = Shell {
+            script,
+            source: src,
+            script_aliases: None,
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding,
+            name,
+            state: ShellState::Borrowed(state),
+            widget_refresh: None,
+        };
         if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             let revision = shell.fd_revision;
             let result = if shell.has_aliases() {

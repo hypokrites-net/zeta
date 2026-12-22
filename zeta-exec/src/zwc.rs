@@ -9,8 +9,9 @@ use std::{
 
 const MAGIC: &[u8; 4] = &[7, 6, 5, 4];
 const SWAPPED_MAGIC: &[u8; 4] = &[4, 5, 6, 7];
-/// Earlier releases of this shell wrote the version of the last zsh release.
-const LEGACY_VERSION: &str = "5.9";
+/// The versions whose wordcode is the same: the releases from 5.9 to 5.9.3 and
+/// the development version of the fork. New files carry ZSH_VERSION.
+const VERSIONS: [&str; 5] = ["5.9", "5.9.1", "5.9.2", "5.9.3", "5.9.999.3-test"];
 const HEADER: usize = 48;
 /// The header and the word after it, the length of the directory.
 const PREAMBLE: usize = HEADER + 4;
@@ -687,9 +688,8 @@ fn read_directory(file: &mut (impl Read + Seek)) -> Checked<Digest> {
         return Err(Damage::Foreign);
     }
     let known = |found: &[u8]| {
-        [ZSH_VERSION, LEGACY_VERSION]
-            .iter()
-            .any(|version| version.as_bytes() == found)
+        found == ZSH_VERSION.as_bytes()
+            || VERSIONS.iter().any(|version| version.as_bytes() == found)
     };
     if !known(version(&preamble)) {
         let mut found = Vec::new();

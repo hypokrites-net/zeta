@@ -883,6 +883,41 @@ fn the_newer_of_digest_and_function_file_is_used() {
 }
 
 #[test]
+fn files_of_every_version_with_this_wordcode_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = |version: &str| {
+        let mut file = valid("good");
+        for half in [0, file.len() / 2] {
+            let field = &mut file[half + 8..half + super::HEADER];
+            field.fill(0);
+            field[..version.len()].copy_from_slice(version.as_bytes());
+        }
+        std::fs::write(root.join("v.zwc"), file).unwrap();
+        let script = "zcompile -t v; fpath=(v.zwc); autoload fn; fn arg";
+        let (status, out, err) = crate::tests::eval_at(script, root);
+        (status.last, out, err)
+    };
+    for version in ["5.9", "5.9.1", "5.9.2", "5.9.3", "5.9.999.3-test"] {
+        let listing = format!("zwc file (read) for zsh-{version}\nfn\nok:arg\n");
+        assert_eq!(file(version), (0, listing, String::new()));
+    }
+    for version in ["5.8.1", "5.9.4", "5.9.3.1", "5.9.1.2-test", ""] {
+        let (status, out, err) = file(version);
+        assert_eq!((status, out.as_str()), (1, ""), "{version}");
+        let refused = format!("zwc file has wrong version (zsh-{version}): v.zwc\n");
+        assert!(err.contains(&refused), "{err}");
+    }
+    // Our own files carry the version the shell reports.
+    std::fs::write(root.join("fn"), "print mine\n").unwrap();
+    let (_, out, _) = crate::tests::eval_at("zcompile fn; zcompile -t fn", root);
+    assert_eq!(
+        out,
+        format!("zwc file (read) for zsh-{}\nfn\n", crate::ZSH_VERSION)
+    );
+}
+
+#[test]
 fn autoload_w_loads_from_the_named_file() {
     // The fork marks the functions and then looks for them in fpath.
     let dir = tempfile::tempdir().unwrap();

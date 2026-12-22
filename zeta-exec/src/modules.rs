@@ -193,7 +193,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     ("zsh/regex", &["C:regex-match"], true),
     #[cfg(any(windows, target_os = "linux"))]
     ("zsh/rlimits", &["b:ulimit", "b:limit", "b:unlimit"], true),
-    ("zsh/sched", &["b:sched"], true),
+    ("zsh/sched", &["b:sched", "p:zsh_scheduled_events"], true),
     (sleep::NAME, sleep::FEATURES, true),
     (stat::NAME, stat::FEATURES, false),
     (
@@ -213,11 +213,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     ),
     ("zsh/termcap", &["b:echotc", "p:termcap"], true),
     ("zsh/terminfo", &["p:terminfo", "b:echoti"], true),
-    (
-        "zsh/watch",
-        &["b:log", "p:watch", "p:WATCH", "p:WATCHFMT", "p:LOGCHECK"],
-        true,
-    ),
+    ("zsh/watch", &["b:log", "p:watch", "p:WATCH"], true),
     ("zsh/zftp", &["b:zftp"], true),
     ("zsh/zle", &["b:bindkey", "b:vared", "b:zle"], true),
     ("zsh/zleparameter", &["p:widgets", "p:keymaps"], true),
@@ -438,6 +434,20 @@ fn feature(kind: char, name: &str) -> Option<(usize, usize)> {
 
 pub(crate) fn module_id(name: &str) -> Option<usize> {
     CATALOG.binary_search_by_key(&name, |m| m.0).ok()
+}
+
+/// Linked modules and their direct dependencies for the suite driver.
+#[cfg(feature = "pty-driver")]
+pub fn module_catalog() -> impl Iterator<Item = (&'static str, Option<&'static str>, bool)> {
+    CATALOG
+        .iter()
+        .map(|&(name, _, auto)| (name, dependency(name), auto))
+}
+
+/// Read max_colors from a compiled terminal entry using the shell's decoder.
+#[cfg(feature = "pty-driver")]
+pub fn terminfo_colors(data: &[u8]) -> Option<u32> {
+    terminfo::colors(data)
 }
 
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {

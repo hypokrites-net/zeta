@@ -260,8 +260,13 @@ pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
         t.tm_min,
     ))
 }
-#[allow(unsafe_code)]
 pub(crate) fn calendar_time(start: u64, utc: bool) -> Option<libc::tm> {
+    calendar_time_signed(start.try_into().ok()?, utc)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn calendar_time_signed(start: i64, utc: bool) -> Option<libc::tm> {
+    #[allow(clippy::useless_conversion)] // time_t width depends on the target.
     let stamp: libc::time_t = start.try_into().ok()?;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: each reentrant CRT function initializes local on success. The timestamp

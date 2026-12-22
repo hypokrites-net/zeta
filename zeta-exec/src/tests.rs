@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{Read, Seek},
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {
@@ -3878,12 +3878,51 @@ fn command_default_path_and_lookup_options_compose_after_expansion() {
     );
 }
 
+/// Windows denies access when a random name belongs to a directory, and the
+/// tempfile crate only tries again when a name exists. A temporary folder
+/// with thousands of leftover directories makes that happen now and then.
+fn another_name<T>(mut create: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let denied = std::io::ErrorKind::PermissionDenied;
+    let mut result = create();
+    for _ in 0..4 {
+        if !cfg!(windows) || !result.as_ref().is_err_and(|e| e.kind() == denied) {
+            break;
+        }
+        result = create();
+    }
+    result
+}
+
+fn tempfile() -> std::io::Result<std::fs::File> {
+    another_name(tempfile::tempfile)
+}
+
+#[cfg(windows)]
+#[test]
+fn a_directory_with_the_random_name_is_not_an_error() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("taken")).unwrap();
+    let mut names = ["taken", "free"].into_iter();
+    let file = another_name(|| {
+        let name = names.next().unwrap();
+        std::fs::File::create_new(dir.path().join(name))
+    });
+    assert!(file.is_ok(), "{file:?}");
+}
+
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
 pub(super) fn eval_in(source: &str, mut state: Runtime) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
-        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .map(|fd| {
+            let file = tempfile().unwrap_or_else(|e| {
+                let os = e.raw_os_error();
+                let dir = std::env::temp_dir();
+                panic!("temporary file in {}: {e} ({os:?})", dir.display())
+            });
+            (fd, Some(Arc::new(file)))
+        })
         .collect();
     let script = zeta_parse::parse(source).unwrap();
     let status = run(&script, source, "zsh", &mut state, fds.clone());
@@ -8400,15 +8439,15 @@ fn login(user: &str, line: &str, host: &str) -> platform::LoginRecord {
     }
 }
 
-struct Prompt {
+pub(crate) struct Prompt {
     _dir: tempfile::TempDir,
     fds: Descriptors,
     session: Interactive,
-    clock: Arc<clock::ManualClock>,
+    pub(crate) clock: Arc<clock::ManualClock>,
     logins: Option<Arc<platform::FixtureLogins>>,
 }
 
-fn prompt(logins: Option<Arc<platform::FixtureLogins>>) -> Prompt {
+pub(crate) fn prompt(logins: Option<Arc<platform::FixtureLogins>>) -> Prompt {
     let dir = tempdir().unwrap();
     let fds: Descriptors = (0..3)
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
@@ -8430,16 +8469,29 @@ fn prompt(logins: Option<Arc<platform::FixtureLogins>>) -> Prompt {
     }
 }
 
+pub(crate) fn service_transcript(
+    source: &str,
+    logins: Vec<platform::LoginRecord>,
+    usage: timing::Usage,
+) -> (i32, String, String) {
+    let mut shell = prompt(Some(platform::FixtureLogins::ready(logins)));
+    shell.session.shell.options.remove_id(opt!("interactive"));
+    shell.session.shell.eval_context = vec!["cmdarg".into()];
+    shell.clock.set_usage(usage);
+    let status = shell.eval(&format!("TZ=UTC0; TERM=dumb; {source}"));
+    (status, shell.take_out(), shell.take_err())
+}
+
 impl Prompt {
-    fn eval(&mut self, source: &str) -> i32 {
+    pub(crate) fn eval(&mut self, source: &str) -> i32 {
         self.session
             .shell
             .evaluate(source.as_bytes(), "zsh", &self.fds)
             .unwrap()
     }
 
-    fn precmd(&mut self) {
-        self.session.shell.run_hook("precmd", &[], &self.fds);
+    pub(crate) fn precmd(&mut self) {
+        self.session.cooked_precmd();
     }
 
     fn take(&mut self, fd: i32) -> String {
@@ -8452,15 +8504,15 @@ impl Prompt {
         text
     }
 
-    fn take_out(&mut self) -> String {
+    pub(crate) fn take_out(&mut self) -> String {
         self.take(1)
     }
 
-    fn take_err(&mut self) -> String {
+    pub(crate) fn take_err(&mut self) -> String {
         self.take(2)
     }
 
-    fn set_logins(&self, rows: Vec<platform::LoginRecord>) {
+    pub(crate) fn set_logins(&self, rows: Vec<platform::LoginRecord>) {
         self.logins.as_ref().unwrap().set(rows);
     }
 }
@@ -8635,7 +8687,7 @@ fn watch_parameters_default_and_tie() {
     expect(
         "zmodload zsh/watch; unset watch WATCH; print -r -- $LOGCHECK; print -r -- \"$WATCHFMT\"; print -r -- ${+watch} ${+LOGCHECK}; WATCH=alice:bob; print -r -- $watch; watch=(c d); print -r -- $WATCH",
         0,
-        "60\n%n has %a %l from %m\n0 1\nalice bob\nc:d\n",
+        "60\n%n has %a %l from %m.\n0 1\nalice bob\nc:d\n",
     );
 }
 
@@ -8661,24 +8713,24 @@ fn log_formats_login_records_and_patterns() {
     );
     assert_eq!(p.eval("log"), 0);
     assert_eq!(
-        p.take_err(),
+        p.take_out(),
         "\
-alice|logged on|S0|desk|desk.example|%|%q
 bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
 cara|logged on|pts/3|:0|:0|%|%q
+alice|logged on|S0|desk|desk.example|%|%q
 "
     );
     assert_eq!(p.eval("watch=(bob); log"), 0);
-    assert_eq!(p.take_err(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
+    assert_eq!(p.take_out(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
     assert_eq!(p.eval("watch=(@10.1.2.3); log"), 0);
-    assert_eq!(p.take_err(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
+    assert_eq!(p.take_out(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
     assert_eq!(p.eval("watch=(%ttyS0); log"), 0);
-    assert_eq!(p.take_err(), "alice|logged on|S0|desk|desk.example|%|%q\n");
+    assert_eq!(p.take_out(), "alice|logged on|S0|desk|desk.example|%|%q\n");
     assert_eq!(p.eval("watch=('*@desk.example'); log"), 0);
-    assert_eq!(p.take_err(), "alice|logged on|S0|desk|desk.example|%|%q\n");
+    assert_eq!(p.take_out(), "alice|logged on|S0|desk|desk.example|%|%q\n");
     assert_eq!(p.eval("USERNAME=alice; watch=(notme); log"), 0);
     assert_eq!(
-        p.take_err(),
+        p.take_out(),
         "\
 bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
 cara|logged on|pts/3|:0|:0|%|%q
@@ -8686,15 +8738,14 @@ cara|logged on|pts/3|:0|:0|%|%q
     );
     assert_eq!(p.eval("watch=(notme all); log"), 0);
     assert_eq!(
-        p.take_err(),
+        p.take_out(),
         "\
-alice|logged on|S0|desk|desk.example|%|%q
 bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
 cara|logged on|pts/3|:0|:0|%|%q
 "
     );
     assert_eq!(p.eval("watch=(); log"), 0);
-    assert_eq!(p.take_err(), "");
+    assert_eq!(p.take_out(), "");
     assert_eq!(p.eval("log extra"), 1);
     assert!(p.take_err().contains("too many arguments"));
 }
@@ -8706,25 +8757,28 @@ fn log_reports_changes_on_the_logcheck_interval() {
         login("bea", "tty2", "host"),
     ])));
     assert_eq!(
-        p.eval("zmodload zsh/watch; WATCHFMT='%n %a'; watch=(all); LOGCHECK=10"),
+        p.eval("zmodload zsh/watch; WATCHFMT='%n %(a.on.off) %D{%H:%M:%S}'; watch=(all); LOGCHECK=10; TZ=UTC0"),
         0
     );
     p.precmd();
-    assert_eq!(p.take_err(), "ada logged on\nbea logged on\n");
+    assert_eq!(p.take_out(), "");
     p.clock.add_wall(5);
     p.precmd();
-    assert_eq!(p.take_err(), "");
+    assert_eq!(p.take_out(), "");
     p.set_logins(vec![
         login("bea", "tty2", "host"),
         login("cy", "tty3", "host"),
     ]);
     p.clock.add_wall(5);
     p.precmd();
-    assert_eq!(p.take_err(), "cy logged on\nada logged off\n");
-    assert_eq!(p.eval("LOGCHECK=0; log"), 0);
-    assert_eq!(p.take_err(), "bea logged on\ncy logged on\n");
+    assert_eq!(p.take_out(), "");
+    p.clock.add_wall(1);
     p.precmd();
-    assert_eq!(p.take_err(), "");
+    assert_eq!(p.take_out(), "ada off 22:13:31\ncy on 22:13:20\n");
+    assert_eq!(p.eval("LOGCHECK=0; log"), 0);
+    assert_eq!(p.take_out(), "bea on 22:13:20\ncy on 22:13:20\n");
+    p.precmd();
+    assert_eq!(p.take_out(), "");
 }
 
 #[test]
@@ -8742,7 +8796,7 @@ fn log_unsupported_source_is_an_error_and_a_quiet_precmd() {
     );
     forced.set_logins(vec![login("ada", "tty1", "host")]);
     forced.precmd();
-    assert_eq!(forced.take_err(), "ada logged on\n");
+    assert_eq!(forced.take_out(), "");
 
     let mut p = prompt(Some(platform::FixtureLogins::unsupported()));
     assert_eq!(
@@ -8754,9 +8808,9 @@ fn log_unsupported_source_is_an_error_and_a_quiet_precmd() {
     p.set_logins(vec![login("ada", "tty1", "host")]);
     p.precmd();
     assert_eq!(p.take_err(), "");
-    p.clock.add_wall(10);
+    p.clock.add_wall(11);
     p.precmd();
-    assert_eq!(p.take_err(), "ada logged on\n");
+    assert_eq!(p.take_out(), "ada logged on\n");
 }
 
 #[cfg(windows)]
@@ -8790,26 +8844,16 @@ fn sched_runs_a_relative_delay_once_before_the_prompt() {
 fn sched_lists_relative_and_absolute_times() {
     let mut p = prompt(None);
     assert_eq!(p.eval("TZ=UTC; sched +1:30 echo later"), 0);
-    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700005400"), 0);
-    let later = p.take_out();
     assert_eq!(p.eval("sched"), 0);
-    assert_eq!(p.take_out(), format!("1 {} echo later\n", later.trim_end()));
+    assert_eq!(p.take_out(), "  1 Tue Nov 14 23:43:20 echo later\n");
     assert_eq!(
         p.eval("sched -1; sched 21:00:00 echo early; sched 23:00:00 echo late"),
         0
     );
-    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700002800"), 0);
-    let late = p.take_out();
-    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700082000"), 0);
-    let early = p.take_out();
     assert_eq!(p.eval("sched"), 0);
     assert_eq!(
         p.take_out(),
-        format!(
-            "1 {} echo late\n2 {} echo early\n",
-            late.trim_end(),
-            early.trim_end()
-        )
+        "  1 Tue Nov 14 23:00:00 echo late\n  2 Wed Nov 15 21:00:00 echo early\n"
     );
 }
 
@@ -8825,15 +8869,15 @@ fn sched_removes_events_and_reports_bad_times() {
     assert!(listed.contains("echo b"), "{listed}");
     assert!(listed.contains("-o echo flagged"), "{listed}");
     assert!(!listed.contains("echo a"), "{listed}");
-    assert!(listed.starts_with('1'), "{listed}");
+    assert!(listed.starts_with("  1"), "{listed}");
     assert_eq!(p.eval("sched nope echo x"), 1);
-    assert!(p.take_err().contains("invalid time"));
-    assert_eq!(p.eval("sched 24:00 echo x"), 1);
-    assert!(p.take_err().contains("invalid time"));
+    assert!(p.take_err().contains("bad time specifier"));
+    assert_eq!(p.eval("sched 24:00x echo x"), 1);
+    assert!(p.take_err().contains("bad time specifier"));
     assert_eq!(p.eval("sched +10"), 1);
-    assert!(p.take_err().contains("command required"));
+    assert!(p.take_err().contains("not enough arguments"));
     assert_eq!(p.eval("sched -9"), 1);
-    assert!(p.take_err().contains("no such event"));
+    assert!(p.take_err().contains("not that many entries"));
 }
 
 #[test]
@@ -8855,7 +8899,7 @@ fn sched_autoloads_from_the_builtin() {
     assert_eq!(p.take_out(), "");
     assert_eq!(p.eval("zmodload -e zsh/sched"), 0);
     assert_eq!(p.eval("zmodload -lF zsh/sched"), 0);
-    assert_eq!(p.take_out(), "+b:sched\n");
+    assert_eq!(p.take_out(), "+b:sched\n-p:zsh_scheduled_events\n");
 }
 
 #[test]

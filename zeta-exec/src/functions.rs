@@ -1039,6 +1039,13 @@ pub(super) fn function_indent(width: &[u8]) -> Result<String> {
     Ok(" ".repeat(usize::from(width)))
 }
 
+pub(super) fn missing_definition(name: &[u8]) -> Fault {
+    Fault::error(format!(
+        "{}: function definition file not found",
+        String::from_utf8_lossy(name)
+    ))
+}
+
 impl Shell<'_> {
     pub(super) fn define_function(
         &mut self,
@@ -1143,10 +1150,7 @@ impl Shell<'_> {
         if let Some(message) = refused {
             return Err(Fault::error(message));
         }
-        Err(Fault::error(format!(
-            "{}: function definition file not found",
-            path.display()
-        )))
+        Err(missing_definition(name))
     }
 
     pub(super) fn load_function(
@@ -1535,7 +1539,13 @@ impl Shell<'_> {
                 _ => return Err(Fault::error("too many arguments")),
             };
             self.register_autoload(&name, path, &flags, fds)?;
-            let f = self.load_function(&name, fds)?;
+            // zsh's eval_autoload invokes the stub through a one-line eval.
+            let f = self.load_function(&name, fds).map_err(|mut error| {
+                if error.location.is_none() && self.options.contains_id(opt!("evallineno")) {
+                    error.location = Some(("(eval)".into(), 1));
+                }
+                error
+            })?;
             let previous = std::mem::replace(&mut self.no_alias, flags.contains('U'));
             let result = self.run_function(&name, &f, fds);
             self.no_alias = previous;
@@ -2164,3 +2174,7 @@ fn nice_byte(byte: u8, out: &mut Vec<u8>) {
         _ => out.push(c),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/c04_autoload_errors.rs"]
+mod c04_autoload_errors;

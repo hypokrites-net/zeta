@@ -6,27 +6,24 @@ impl<'a> Parser<'a> {
     pub(super) fn if_command(&mut self) -> Result<Form<'a>> {
         let mut branches = vec![];
         let mut otherwise = None;
-        let keyword = self.peek(Command)?;
         self.expect(Command, "if")?;
-        if self.peek(Command)?.kind == Kind::End {
-            // Retain the EOF offset for incremental input.
-            return Err(Error::new(
-                self.peek(Command)?.start,
-                unexpected(keyword).message,
-            ));
-        }
         loop {
             let condition = self.list(&["then"])?;
             let braced = self.peek(Command)?.raw == "{";
             let body = if self.eat(Command, "then")? {
-                self.list(&["elif", "else", "fi"])?
+                self.list(&[
+                    "elif", "else", "fi", ";;", ";&", ";|", "&&", "||", "|", "|&",
+                ])?
             } else if braced {
                 self.braces()?
             } else if self.lex.options.short_loops {
-                branches.push((condition, self.sublist()?.into_iter().collect()));
+                if self.peek(Command)?.kind == Kind::End {
+                    return Err(self.command_error()?);
+                }
+                branches.push((condition, self.short_body()?));
                 break;
             } else {
-                return Err(unexpected(self.peek(Command)?));
+                return Err(self.command_error()?);
             };
             branches.push((condition, body));
             if self.eat(Command, "elif")? {
@@ -41,8 +38,19 @@ impl<'a> Parser<'a> {
                     self.expect(Command, "fi")?;
                     body
                 });
-            } else if !braced {
-                self.expect(Command, "fi")?;
+            } else if !self.eat(Command, "fi")? {
+                let next = self.peek(Command)?;
+                // A separator can end a braced branch. Otherwise the
+                // grammar looks past the misplaced branch terminator and
+                // any separators before reporting the next token.
+                let comment = self.lex.source[self.lex.pos..next.start]
+                    .trim_start()
+                    .starts_with('#');
+                if !braced || !(matches!(next.raw, ";" | "\n") || comment) {
+                    self.pop(Command)?;
+                    self.separators()?;
+                    return Err(self.command_error()?);
+                }
             }
             break;
         }
@@ -66,7 +74,7 @@ impl<'a> Parser<'a> {
         } else if self.lex.options.short_loops || short_repeat {
             self.short_body()
         } else {
-            Err(unexpected(self.peek(Command)?))
+            Err(self.command_error()?)
         }
     }
     pub(super) fn while_loop(&mut self) -> Result<Form<'a>> {
@@ -93,17 +101,22 @@ impl<'a> Parser<'a> {
     }
     pub(super) fn for_loop(&mut self) -> Result<Form<'a>> {
         let keyword = self.pop(Command)?.syntax();
-        if keyword == "for" && self.peek(Command)?.kind == Kind::Arithmetic {
-            let t = self.pop(Command)?;
-            let header = Iteration::Arithmetic(self.lex.for_clauses(t)?);
+        if keyword == "for"
+            && let Some((token, clauses)) = self.lex.arithmetic_for()?
+        {
+            self.last = Some(token);
             return Ok(Form::For {
-                header,
+                header: Iteration::Arithmetic(clauses),
                 body: self.loop_body(false, false)?,
             });
         }
+        let encoding = self.lex.encoding;
+        let valid_name = |s: &str| {
+            (encoding == SourceEncoding::Utf8 || s.is_ascii()) && zeta_lex::base_identifier(s)
+        };
         let first = self.pop(Argument)?;
-        if first.kind != Kind::Word || !zeta_lex::base_identifier(first.raw) {
-            return Err(unexpected(first));
+        if first.kind != Kind::Word || !valid_name(first.raw) {
+            return Err(self.unexpected(first));
         }
         let mut names = vec![first.raw];
         if keyword != "select" {
@@ -112,8 +125,8 @@ impl<'a> Parser<'a> {
                 if t.kind != Kind::Word || t.raw == "in" || zeta_lex::reserved_word(t.syntax()) {
                     break;
                 }
-                if !zeta_lex::base_identifier(t.raw) {
-                    return Err(unexpected(t));
+                if !valid_name(t.raw) {
+                    return Err(self.unexpected(t));
                 }
                 names.push(self.pop(Command)?.raw);
             }
@@ -123,7 +136,7 @@ impl<'a> Parser<'a> {
         let words = if self.eat(Command, "in")? {
             let words = self.words(false)?;
             if !matches!(self.peek(Command)?.raw, "\n" | ";") {
-                return Err(unexpected(self.peek(Command)?));
+                return Err(self.command_error()?);
             }
             Some(words)
         } else if !newline && self.eat(Command, "(")? {
@@ -163,7 +176,9 @@ impl<'a> Parser<'a> {
             while matches!(self.peek(Case)?.raw, "\n" | ";") {
                 self.pop(Case)?;
             }
-            if self.eat(Case, close)? {
+            // At an arm boundary either closing keyword is accepted. Within
+            // an unterminated arm the opener still determines its closer.
+            if self.eat(Case, "esac")? || self.eat(Case, "}")? {
                 break;
             }
             self.eat(Case, "(")?;
@@ -175,7 +190,7 @@ impl<'a> Parser<'a> {
                 } else if t.raw == "|" || (t.raw == ")" && !patterns.is_empty()) {
                     ""
                 } else {
-                    return Err(unexpected(t));
+                    return Err(self.unexpected(t));
                 };
                 let next = self.peek(Case)?;
                 if matches!(next.raw, "|" | ")") {
@@ -189,7 +204,7 @@ impl<'a> Parser<'a> {
                     patterns.push(Cow::Owned(self.wrapped_case_pattern(t)?));
                     break;
                 } else {
-                    return Err(unexpected(next));
+                    return Err(self.unexpected(next));
                 }
             }
             let body = self.list(&[close, ";;", ";&", ";|"])?;
@@ -199,7 +214,7 @@ impl<'a> Parser<'a> {
                 ";&" => CaseAction::FallThrough,
                 ";|" => CaseAction::Retest,
                 s if s == close => CaseAction::Stop,
-                _ => return Err(unexpected(t)),
+                _ => return Err(self.unexpected(t)),
             };
             arms.push(CaseArm {
                 patterns,
@@ -245,7 +260,7 @@ impl<'a> Parser<'a> {
                 }
                 "\\\n" => continue,
                 "(" => depth += 1,
-                ")" if depth == 0 => return Err(unexpected(token)),
+                ")" if depth == 0 => return Err(self.unexpected(token)),
                 ")" => depth -= 1,
                 _ => {}
             }
@@ -261,7 +276,7 @@ impl<'a> Parser<'a> {
             };
         }
         if lex.pos != end || depth != 0 {
-            return Err(unexpected(token));
+            return Err(self.unexpected(token));
         }
         pattern.truncate(trimmed_end);
         Ok(pattern)

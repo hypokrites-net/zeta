@@ -1217,6 +1217,12 @@ impl Pattern {
     pub fn matches(&self, input: &[u8]) -> bool {
         matches!(self.filename_match(input, 0, false), Ok(Some(_)))
     }
+    pub(crate) fn capture_ranges(&self, input: &str) -> Option<Vec<Option<Range<usize>>>> {
+        self.matched(&chars(input.as_bytes()), 0, End::Full, 0, false)
+            .ok()
+            .flatten()
+            .map(|state| state.groups)
+    }
     /// `matches` on input already decoded the way `chars` decodes it.
     pub(crate) fn matches_chars(&self, input: &[Unit]) -> bool {
         matches!(self.matched(input, 0, End::Full, 0, false), Ok(Some(_)))
