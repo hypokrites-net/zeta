@@ -22,15 +22,15 @@ enum WritePolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Record {
+pub(super) struct Record {
     start: u64,
     elapsed: u64,
     command: Vec<u8>,
 }
 #[derive(Clone)]
-pub(super) struct Cursor {
-    count: usize,
-    last: Option<Record>,
+pub(super) enum Cursor {
+    File { count: usize, last: Option<Record> },
+    Search(super::expand::Search),
 }
 
 // Bound both long commands and the per-record overhead of many tiny ones.
@@ -47,7 +47,6 @@ fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<V
     let mut pending = vec![];
     for physical in data.split_inclusive(|&b| b == b'\n') {
         let line = physical.strip_suffix(b"\n").unwrap_or(physical);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         if physical.ends_with(b"\n")
             && let Some(prefix) = line.strip_suffix(b"\\")
         {
@@ -68,11 +67,11 @@ fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<V
                 .ok()?
                 .trim()
                 .split_once(':')?;
-            Some((
-                start.parse::<u64>().ok()?,
-                elapsed.parse::<u64>().ok()?,
-                &s[semi + 1..],
-            ))
+            let start = start.parse::<u64>().ok()?;
+            let time = elapsed.parse::<u64>().ok()?;
+            // Older extended files stored the finish timestamp in this field.
+            let elapsed = time.checked_sub(start).unwrap_or(time);
+            Some((start, elapsed, &s[semi + 1..]))
         });
         let (start, elapsed, text) = header.unwrap_or_else(|| {
             (
@@ -85,7 +84,7 @@ fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<V
                 },
             )
         });
-        if !text.is_empty() && records.len() >= max_records {
+        if records.len() >= max_records {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         let mut command = Vec::with_capacity(text.len());
@@ -97,13 +96,11 @@ fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<V
                 b
             });
         }
-        if !command.is_empty() {
-            records.push(Record {
-                start,
-                elapsed,
-                command,
-            });
-        }
+        records.push(Record {
+            start,
+            elapsed,
+            command,
+        });
         pending.clear();
     }
     Ok(records)
@@ -389,9 +386,15 @@ impl History {
             self.tails
                 .get(path)
                 .and_then(|cursor| {
-                    let last = cursor.last.as_ref()?;
-                    if cursor.count.checked_sub(1).and_then(|i| records.get(i)) == Some(last) {
-                        Some(cursor.count)
+                    let Cursor::File {
+                        count,
+                        last: Some(last),
+                    } = cursor
+                    else {
+                        return None;
+                    };
+                    if count.checked_sub(1).and_then(|i| records.get(i)) == Some(last) {
+                        Some(*count)
                     } else {
                         records.iter().rposition(|r| r == last).map(|i| i + 1)
                     }
@@ -443,7 +446,7 @@ impl History {
     fn remember(&mut self, path: &Path, records: &[Record]) {
         self.tails.insert(
             path.into(),
-            Cursor {
+            Cursor::File {
                 count: records.len(),
                 last: records.last().cloned(),
             },
@@ -480,7 +483,7 @@ impl History {
         mode: WriteMode,
         policy: WritePolicy,
     ) -> io::Result<()> {
-        if self.settings.save == 0 {
+        if self.settings.save == 0 || self.entries.is_empty() {
             return Ok(());
         }
         let append = mode == WriteMode::Append;
@@ -509,7 +512,10 @@ impl History {
             WritePolicy::Session => (append, append),
         };
         let mut prior = records.len();
-        let extended = self.settings.extended || self.settings.share;
+        // Sharing forces timestamps on fast appends only. A compacting
+        // rewrite exports the retained list using EXTENDED_HISTORY.
+        let extended = self.settings.extended
+            || (self.settings.share && !compact && policy == WritePolicy::Event);
         for e in self.entries.iter() {
             if !e.temporary && !(incremental && e.written) {
                 records.push(Record {
@@ -544,7 +550,8 @@ impl History {
             0
         };
         // Exit can compact an already appended file with no unwritten events.
-        let append_only = append && prior == original_prior && keep == 0;
+        let reformat = compact && records[..prior].iter().any(|r| (r.start != 0) != extended);
+        let append_only = append && !reformat && prior == original_prior && keep == 0;
         if append_only && records.len() == prior {
             return Ok(());
         }
@@ -552,7 +559,15 @@ impl History {
         let rewrite = |file: &File| -> io::Result<()> {
             let mut out = io::BufWriter::new(file);
             for (i, r) in records.iter().enumerate().skip(keep) {
-                encode(&mut out, r, if i < prior { r.start != 0 } else { extended })?;
+                encode(
+                    &mut out,
+                    r,
+                    if !compact && i < prior {
+                        r.start != 0
+                    } else {
+                        extended
+                    },
+                )?;
             }
             out.flush()?;
             file.sync_all()
@@ -609,7 +624,8 @@ impl History {
         }
         // Plain records have no timestamp on disk.
         if !extended {
-            for r in &mut records[prior..] {
+            let first = if compact { keep } else { prior };
+            for r in &mut records[first..] {
                 r.start = 0;
                 r.elapsed = 0;
             }
