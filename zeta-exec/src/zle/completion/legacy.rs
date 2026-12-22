@@ -1598,8 +1598,8 @@ fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Opti
                         if let Some(start) = start {
                             let mut end = ctx.words.len();
                             if let Some(until) = &operand.until {
-                                for i in start..end {
-                                    if compare(&ctx.words[i], until)? {
+                                for (i, word) in ctx.words.iter().enumerate().skip(start) {
+                                    if compare(word, until)? {
                                         end = i;
                                         break;
                                     }

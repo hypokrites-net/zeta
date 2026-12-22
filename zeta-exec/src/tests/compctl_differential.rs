@@ -470,3 +470,19 @@ fn pattern_toggle_applies_later_operands_before_the_error_unwinds() {
         )
     );
 }
+
+// 5.9.3 leaves the editor in a subshell, so a widget lists the history there.
+#[test]
+fn fc_in_a_widget_reads_the_history_only_in_a_subshell() {
+    let mut session = session();
+    session.shell.history.record(b"print one", 1);
+    eval(
+        &mut session,
+        "w() { fc -ln 1; direct=$?; (fc -ln 1) && BUFFER=\"direct:$direct\" }; zle -N w; bindkey '^T' w",
+    );
+    let mut terminal = Scripted::default();
+    terminal.keys(b"\x14");
+    assert_eq!(play(&mut session, &mut terminal, false).0, "direct:1");
+    assert_eq!(output(&session, 1), "print one\n");
+    assert!(output(&session, 2).contains("no interactive history within ZLE"));
+}

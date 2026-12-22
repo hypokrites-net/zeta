@@ -2604,6 +2604,7 @@ impl Interactive {
                 self.shell.options.contains("overstrike"),
             );
             editor.prompt_status = self.shell.last;
+            editor.level = self.shell.subshell_level;
             if let Some(at) = stacked {
                 editor.line.cursor = at.min(editor.line.text.len());
             }
@@ -3201,6 +3202,7 @@ impl Shell<'_> {
         );
         editor.ignore_eof = !edit.allow_eof;
         editor.prompt_status = self.last;
+        editor.level = self.subshell_level;
         let raw_prompt =
             |s: Option<&[u8]>| String::from_utf8_lossy(s.unwrap_or_default()).into_owned();
         editor.vared_prompts = Some((raw_prompt(edit.prompt), raw_prompt(edit.rprompt)));

@@ -159,6 +159,8 @@ pub(crate) struct Editor {
     pub(super) first_digit: bool,
     pub(super) prefix: bool,
     pub(super) recursion: usize,
+    /// The subshell level it edits in: a subshell of a widget has no active editor.
+    pub(crate) level: u32,
     pub(super) prompts: Option<(String, String)>,
     pub(super) prompt_status: i32,
     pub(super) vared_prompts: Option<(String, String)>,
@@ -287,6 +289,7 @@ impl Editor {
             first_digit: false,
             prefix: false,
             recursion: 0,
+            level: 0,
             prompts: None,
             prompt_status: 0,
             vared_prompts: None,

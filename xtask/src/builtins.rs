@@ -437,15 +437,15 @@ mod tests {
     #[test]
     fn removing_the_owner_mark_fails() {
         let doc = DOC.replace(
-            "| deferred | `compcall compctl` | **in scope for 1.0**",
-            "| deferred | `compcall compctl` |",
+            "| deferred | `zcompile .zwc` | **in scope for 1.0**",
+            "| deferred | `zcompile .zwc` |",
         );
         assert_ne!(doc, DOC);
         let problems = problems_for(&doc);
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "compctl: expected confirmed 1.0 scope"),
+                .any(|problem| problem == "zcompile: expected confirmed 1.0 scope"),
             "{problems:#?}"
         );
     }

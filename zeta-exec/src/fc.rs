@@ -336,7 +336,12 @@ impl Shell<'_> {
             return Err(Fault::error("too many arguments"));
         }
         let list = flags.has(b'l');
-        if self.editor.is_some() {
+        // Only the shell that edits: `$(fc -l)` in a widget reads the history.
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.level == self.subshell_level)
+        {
             return Err(Fault::error("no interactive history within ZLE"));
         }
         if !list && args.is_empty() && self.history.entries().is_empty() {
