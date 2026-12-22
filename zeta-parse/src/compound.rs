@@ -1,5 +1,6 @@
 // Follows zsh Src/parse.c (par_if, par_for, par_while, par_repeat, par_case); zsh's licence applies, see LICENSE.md.
 use super::*;
+use std::borrow::Cow;
 
 impl<'a> Parser<'a> {
     pub(super) fn if_command(&mut self) -> Result<Form<'a>> {
@@ -169,60 +170,27 @@ impl<'a> Parser<'a> {
             let mut patterns = vec![];
             loop {
                 let t = self.peek(Case)?;
-                if t.raw == ")" && !patterns.is_empty() {
-                    self.pop(Case)?;
-                    break;
-                }
                 let pattern = if t.kind == Kind::Word {
                     self.pop(Case)?.raw
-                } else if t.raw == "(" {
-                    // Parentheses inside a case pattern are pattern syntax. Keep
-                    // the complete group as one pattern, including alternatives.
-                    let mut depth = 0usize;
-                    let start = t.start;
-                    let end = loop {
-                        let part = self.pop(Case)?;
-                        match part.raw {
-                            "(" => depth += 1,
-                            ")" => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break part.end;
-                                }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    };
-                    let group = self.lex.source[start..end].trim();
-                    if let Some(inner) = group.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
-                        && !inner.contains('|')
-                    {
-                        inner.trim()
-                    } else {
-                        group
-                    }
-                } else if t.raw == "|" {
+                } else if t.raw == "|" || (t.raw == ")" && !patterns.is_empty()) {
                     ""
                 } else {
                     return Err(unexpected(t));
                 };
-                if patterns.is_empty()
-                    && pattern.starts_with('(')
-                    && pattern.ends_with(')')
-                    && pattern.len() >= 2
-                    && !matches!(self.peek(Case)?.raw, "|" | ")")
+                let next = self.peek(Case)?;
+                if matches!(next.raw, "|" | ")") {
+                    patterns.push(Cow::Borrowed(pattern));
+                    self.pop(Case)?;
+                    if next.raw == ")" {
+                        break;
+                    }
+                } else if patterns.is_empty() && pattern.starts_with('(') && pattern.ends_with(')')
                 {
-                    // A parenthesized case pattern is one word, including the
-                    // blanks just inside the parentheses: `( * )` is `*`.
-                    patterns.push(pattern[1..pattern.len() - 1].trim());
+                    patterns.push(Cow::Owned(self.wrapped_case_pattern(t)?));
                     break;
+                } else {
+                    return Err(unexpected(next));
                 }
-                patterns.push(pattern);
-                if self.eat(Case, ")")? {
-                    break;
-                }
-                self.expect(Case, "|")?;
             }
             let body = self.list(&[close, ";;", ";&", ";|"])?;
             let t = self.peek(Command)?;
@@ -244,6 +212,59 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Form::Case { subject, arms })
+    }
+
+    fn wrapped_case_pattern(&self, token: Token<'a>) -> Result<String> {
+        // Without SH_GLOB the lexer can read a whole parenthesized arm as one
+        // word. Its outer parentheses and adjacent blanks serve as case syntax.
+        let mut lex = Lexer {
+            pos: token.start + 1,
+            ..self.lex
+        };
+        let end = token.end - 1;
+        let mut pattern = String::with_capacity(end - lex.pos);
+        let mut depth = 0usize;
+        let mut at_start = true;
+        let mut trimmed_end = 0;
+        while lex.pos < end {
+            let start = lex.pos;
+            lex.pos = lex.word_part_end()?;
+            let part = &lex.source[start..lex.pos];
+            match part {
+                "|" if depth == 0 => {
+                    pattern.truncate(trimmed_end);
+                    pattern.push('|');
+                    at_start = true;
+                    trimmed_end = pattern.len();
+                    continue;
+                }
+                " " | "\t" if at_start => continue,
+                " " | "\t" => {
+                    pattern.push_str(part);
+                    continue;
+                }
+                "\\\n" => continue,
+                "(" => depth += 1,
+                ")" if depth == 0 => return Err(unexpected(token)),
+                ")" => depth -= 1,
+                _ => {}
+            }
+            let start = pattern.len();
+            pattern.push_str(part);
+            at_start = false;
+            // A backslash-blank is retained at the start of an alternative,
+            // but at its end zsh removes the blank next to the separator.
+            trimmed_end = if matches!(part, "\\ " | "\\\t") {
+                start
+            } else {
+                pattern.len()
+            };
+        }
+        if lex.pos != end || depth != 0 {
+            return Err(unexpected(token));
+        }
+        pattern.truncate(trimmed_end);
+        Ok(pattern)
     }
 }
 
@@ -403,6 +424,16 @@ mod tests {
             panic!()
         };
         assert!(arms.is_empty());
+    }
+
+    #[test]
+    fn wrapped_case_pattern_round_trips_through_binary_ast() {
+        let source = "f() { case x in ( no | ( x |y) | ' z ' ) : ;; no | (x)) : ;; esac }";
+        let script = parse(source).unwrap();
+        let bytes = binary::encode(source, &script).unwrap();
+        assert_eq!(binary::decode(source, &bytes).unwrap(), script);
+        assert!(script.dump().contains("\"no|( x |y)|' z '\""));
+        assert!(script.dump().contains("\"no\" \"(x)\""));
     }
 
     #[test]
