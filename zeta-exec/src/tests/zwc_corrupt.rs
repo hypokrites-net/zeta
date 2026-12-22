@@ -85,6 +85,8 @@ flippedcut good swap cut=140
 flippedfar good swap 5=ffffff
 flippedbad good swap 128=00000000
 nodir good 48=0d000000
+dirzero good 48=00000000
+dirshort good 48=0c000000
 dirlong good 48=00100000
 dirhuge good 48=ffffffff
 dirwrap good 48=00000040
@@ -94,6 +96,8 @@ patternshuge good 56=00000040
 lenlong good 52=00100000
 lenmax good 52=ffffff7f
 startfar good 48=13000000 76=ffffffff
+hlenzero good 64=00000000
+hlenshort good 64=06000000
 hlenlong good 64=ff000000
 ksh good 68=01000000
 both good 68=03000000
@@ -247,6 +251,22 @@ fpath=(flippedfar.zwc); autoload fn; fn arg :: 1 ::  :: zsh:1: invalid zwc file:
 fpath=(flippedfar); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: flippedfar.zwc\n
 fpath=(s/flippedfar); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: s/flippedfar/fn.zwc\n
 source ./s/flippedfar/fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: ./s/flippedfar/fn.zwc\n
+zcompile -t dirzero :: 1 ::  :: zsh:zcompile:1: invalid zwc file: dirzero.zwc\n
+zcompile -t dirzero fn :: 1 ::  :: zsh:zcompile:1: invalid zwc file: dirzero.zwc\n
+autoload -w dirzero && print marked :: 1 ::  :: zsh:autoload:1: invalid zwc file: dirzero.zwc\n
+fpath=(dirzero.zwc .); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: dirzero.zwc\n
+fpath=(dirzero.zwc); autoload fn; fn arg :: 1 ::  :: zsh:1: invalid zwc file: dirzero.zwc\nzsh:1: fn: function definition file not found\n
+fpath=(dirzero); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: dirzero.zwc\n
+fpath=(s/dirzero); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: s/dirzero/fn.zwc\n
+source ./s/dirzero/fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: ./s/dirzero/fn.zwc\n
+zcompile -t dirshort :: 1 ::  :: zsh:zcompile:1: invalid zwc file: dirshort.zwc\n
+zcompile -t dirshort fn :: 1 ::  :: zsh:zcompile:1: invalid zwc file: dirshort.zwc\n
+autoload -w dirshort && print marked :: 1 ::  :: zsh:autoload:1: invalid zwc file: dirshort.zwc\n
+fpath=(dirshort.zwc .); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: dirshort.zwc\n
+fpath=(dirshort.zwc); autoload fn; fn arg :: 1 ::  :: zsh:1: invalid zwc file: dirshort.zwc\nzsh:1: fn: function definition file not found\n
+fpath=(dirshort); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: dirshort.zwc\n
+fpath=(s/dirshort); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: s/dirshort/fn.zwc\n
+source ./s/dirshort/fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: ./s/dirshort/fn.zwc\n
 zcompile -t dirlong :: 1 ::  :: zsh:zcompile:1: invalid zwc file: dirlong.zwc\n
 zcompile -t dirlong fn :: 1 ::  :: zsh:zcompile:1: invalid zwc file: dirlong.zwc\n
 autoload -w dirlong && print marked :: 1 ::  :: zsh:autoload:1: invalid zwc file: dirlong.zwc\n
@@ -458,8 +478,8 @@ autoload -w good; autoload -w text || print recovered :: 0 :: recovered\n :: zsh
 zcompile -t good fn; zcompile -t wrong fn :: 1 ::  :: zsh:zcompile:1: zwc file has wrong version (zsh-0.0): wrong.zwc\n
 "#;
 
-/// Here the fork reads outside the file or never returns (`nodir`), or takes
-/// other bytes for the code and runs nothing. These are our own outcomes.
+/// Here the fork reads outside the file or never returns, or takes other
+/// bytes for the code and runs nothing. These are our own outcomes.
 const UNDEFINED_IN_ZSH: &str = r#"
 fpath=(flipped.zwc .); autoload fn; fn arg :: 0 :: ok:arg\n ::
 fpath=(flipped.zwc); autoload fn; fn arg :: 0 :: ok:arg\n ::
@@ -487,6 +507,22 @@ fpath=(startfar.zwc); autoload fn; fn arg :: 1 ::  :: zsh:1: startfar.zwc: inval
 fpath=(startfar); autoload fn; fn arg :: 0 :: ok:arg\n ::
 fpath=(s/startfar); autoload fn; fn arg :: 0 :: ok:arg\n ::
 source ./s/startfar/fn arg :: 0 :: ok:arg\n :: zsh:1: ./s/startfar/fn.zwc: invalid description: fn\n
+zcompile -t hlenzero :: 1 ::  :: zsh:zcompile:1: invalid zwc file: hlenzero.zwc\n
+zcompile -t hlenzero fn :: 1 ::  :: zsh:zcompile:1: invalid zwc file: hlenzero.zwc\n
+autoload -w hlenzero && print marked :: 1 ::  :: zsh:autoload:1: invalid zwc file: hlenzero.zwc\n
+fpath=(hlenzero.zwc .); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: hlenzero.zwc\n
+fpath=(hlenzero.zwc); autoload fn; fn arg :: 1 ::  :: zsh:1: invalid zwc file: hlenzero.zwc\nzsh:1: fn: function definition file not found\n
+fpath=(hlenzero); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: hlenzero.zwc\n
+fpath=(s/hlenzero); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: s/hlenzero/fn.zwc\n
+source ./s/hlenzero/fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: ./s/hlenzero/fn.zwc\n
+zcompile -t hlenshort :: 1 ::  :: zsh:zcompile:1: invalid zwc file: hlenshort.zwc\n
+zcompile -t hlenshort fn :: 1 ::  :: zsh:zcompile:1: invalid zwc file: hlenshort.zwc\n
+autoload -w hlenshort && print marked :: 1 ::  :: zsh:autoload:1: invalid zwc file: hlenshort.zwc\n
+fpath=(hlenshort.zwc .); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: hlenshort.zwc\n
+fpath=(hlenshort.zwc); autoload fn; fn arg :: 1 ::  :: zsh:1: invalid zwc file: hlenshort.zwc\nzsh:1: fn: function definition file not found\n
+fpath=(hlenshort); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: hlenshort.zwc\n
+fpath=(s/hlenshort); autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: s/hlenshort/fn.zwc\n
+source ./s/hlenshort/fn arg :: 0 :: ok:arg\n :: zsh:1: invalid zwc file: ./s/hlenshort/fn.zwc\n
 "#;
 
 fn valid(name: &str) -> Vec<u8> {
@@ -748,6 +784,13 @@ fn decoded_text_and_nesting_are_bounded() {
     program.strings.push(0);
     program.code.extend((0..words).map(|_| 0));
     program.code.push(0);
+    let mut decoder = super::Decoder {
+        code: &program.code,
+        strings: &program.strings,
+    };
+    let mut text = Vec::new();
+    assert!(decoder.list(&mut text, 0).is_none());
+    assert!(text.len() <= super::MAX_SOURCE + (2 << 20));
     assert!(program.source().is_none());
     program.strings.drain(..(1 << 20) - 9);
     assert_eq!(program.source().unwrap().len(), 1 + 10 * words as usize);
@@ -859,12 +902,14 @@ fn autoload_w_loads_from_the_named_file() {
 }
 
 #[cfg(unix)]
+#[expect(unsafe_code)]
 #[test]
 fn a_pipe_is_not_waited_for() {
     use std::os::unix::ffi::OsStrExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pipe.zwc");
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: name is a live, NUL-terminated path inside the temporary directory.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let (status, _, err) = crate::tests::eval_at("zcompile -t pipe", dir.path());
     assert_eq!(

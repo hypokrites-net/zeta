@@ -733,12 +733,12 @@ fn descriptions(head: &[u8]) -> Option<Vec<Description>> {
     let mut pos = HEADER;
     // The first word of the first entry doubles as the directory's length.
     while pos < head.len() {
-        // Every entry moves the position on, so the walk ends.
-        let words = number(head, pos + 16)?;
-        if entries.len() == MAX_ENTRIES || words <= DESCRIPTION / 4 {
+        if entries.len() == MAX_ENTRIES {
             return None;
         }
-        let next = pos.checked_add(words.checked_mul(4)?)?;
+        let next = pos.checked_add(number(head, pos + 16)?.checked_mul(4)?)?;
+        // The name has to fit before the next entry, so every entry moves the
+        // position on and the walk ends.
         let names = head.get(pos + DESCRIPTION..next.min(head.len()))?;
         let label = names[..names.iter().position(|&b| b == 0)?].to_vec();
         let flags = number(head, pos + 20)?;
@@ -1259,9 +1259,6 @@ impl Decoder<'_> {
             bytes = tail;
             if byte == 0 {
                 return Some(());
-            }
-            if out.len() >= MAX_SOURCE {
-                return None;
             }
             out.push(match byte {
                 META => {
