@@ -114,6 +114,12 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     ))
 }
 
+pub(super) fn is_disk_file(file: &File) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
+    // SAFETY: the borrowed File keeps the handle valid during the query.
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+}
+
 pub(crate) fn receive_fd(raw: usize) -> io::Result<File> {
     use windows_sys::Win32::Foundation::DUPLICATE_CLOSE_SOURCE;
     let mut dest = ptr::null_mut();

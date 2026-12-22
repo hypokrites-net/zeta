@@ -643,6 +643,16 @@ pub(crate) fn file(fds: &Descriptors, fd: i32) -> io::Result<&File> {
         .ok_or_else(|| io::Error::other(format!("bad file descriptor: {fd}")))
 }
 
+pub(crate) fn is_small_regular_file(file: &File, limit: u64) -> bool {
+    #[cfg(windows)]
+    if !windows::is_disk_file(file) {
+        // A metadata query on a pipe can interfere with a child's reads.
+        return false;
+    }
+    file.metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= limit)
+}
+
 /// Launch an interactive executable using the same PTY backend as zpty.
 #[cfg(feature = "pty-driver")]
 pub fn drive_pty<T>(
