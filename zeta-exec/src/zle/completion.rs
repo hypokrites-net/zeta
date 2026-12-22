@@ -1646,6 +1646,7 @@ impl Shell<'_> {
                     if recexact { b"accept".to_vec() } else { vec![] },
                 ),
                 (b"to_end".to_vec(), to_end.clone().into_bytes()),
+                (b"unambiguous".to_vec(), vec![]),
                 (
                     b"redirect".to_vec(),
                     ctx.redirect.as_deref().unwrap_or("").as_bytes().into(),
@@ -2513,13 +2514,20 @@ impl Shell<'_> {
             let lines = m.list_lines(columns, types);
             if n > 0 {
                 let start = Context::new(&editor.line).range.start;
-                let (_, positions, _) =
+                let (common, positions, _) =
                     merged_match(m.groups.iter().flat_map(|g| g.entries.iter()));
                 let pos = positions
                     .iter()
                     .map(|i| (start + i).to_string())
                     .collect::<Vec<_>>()
                     .join(":");
+                // The _prefix completer compares this with what was typed.
+                self.assign(
+                    "compstate[unambiguous]",
+                    Data::Scalar(common.into_bytes()),
+                    false,
+                    fds,
+                )?;
                 self.assign(
                     "compstate[insert_positions]",
                     Data::Scalar(pos.into_bytes()),

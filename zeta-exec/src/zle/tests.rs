@@ -2002,7 +2002,9 @@ fn anchored_completion_keeps_common_suffix_and_reports_character_positions() {
         &mut s,
         r#"
         _packages() {
+            before=$compstate[unambiguous]
             compadd -M 'r:|[.-]=**' -- libé-2.pkg libé-extra-2.pkg
+            common=$before:$compstate[unambiguous]
             positions=$compstate[insert_positions]
         }
         zle -C packages complete-word _packages
@@ -2013,6 +2015,8 @@ fn anchored_completion_keeps_common_suffix_and_reports_character_positions() {
     t.keys(": libé-2\t".as_bytes());
     assert_eq!(play(&mut s, &mut t, false), (": libé-2.pkg".into(), 6));
     assert_eq!(s.shell.get("positions").unwrap().scalar(), b"6:12");
+    let common = s.shell.get("common").unwrap().scalar();
+    assert_eq!(common, ":libé-2.pkg".as_bytes());
     eval(
         &mut s,
         "setopt completeinword; _packages() { compadd -M 'r:|[.-]=**' -- notes-paper.pdf }",
