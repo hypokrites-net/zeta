@@ -388,7 +388,7 @@ impl Shell<'_> {
                 .map_or_else(|| b"vi".into(), Data::scalar)
         });
         if !flags.has(b's') && editor != b"-" {
-            let mut temp = tempfile::NamedTempFile::new()?;
+            let mut temp = temp::named()?;
             temp.write_all(&code)?;
             writeln!(temp)?;
             temp.flush()?;

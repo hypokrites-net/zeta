@@ -19,8 +19,8 @@ mod undo;
 use crate::{
     Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
 };
+pub(crate) use display::{Abilities, NearColor, Palette, parse_highlight_sgr};
 use display::{Display, Prompt};
-pub(crate) use display::{NearColor, Palette, parse_highlight_sgr};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
 
@@ -37,7 +37,56 @@ use std::{
     io::{self, Write},
     time::Duration,
 };
+pub(crate) use terminal::drawing_size;
 pub use terminal::{Console, Input, Terminal};
+
+pub(super) fn confirm_removal(
+    term: &mut dyn Terminal,
+    question: &str,
+    beep: bool,
+    wait: bool,
+) -> io::Result<bool> {
+    term.bracketed_paste(false);
+    term.enter()?;
+    term.write(display::visible(question).as_bytes())?;
+    let bell = if beep { b"\x07".as_slice() } else { b"" };
+    if wait {
+        term.write(b"? (waiting ten seconds)")?;
+        term.write(bell)?;
+        std::thread::sleep(Duration::from_secs(10));
+        term.write(b"\r\n")?;
+    }
+    term.write(b" [yn]? ")?;
+    term.write(bell)?;
+    // Typeahead must never authorize a deletion.
+    let (buffered, arrived) = term.pending_input();
+    let pending = buffered.saturating_add(arrived());
+    let yes = if pending != 0 {
+        // A Windows console can have key releases and resize records ahead
+        // of the queued text. Give the reader time to skip those records.
+        let mut remaining = pending;
+        while remaining > 0 {
+            match term.read(Some(Duration::from_millis(10)))? {
+                Input::Byte(_) => remaining -= 1,
+                Input::Resize => continue,
+                Input::Eof | Input::Timeout => break,
+            }
+        }
+        false
+    } else {
+        loop {
+            match term.read(None)? {
+                Input::Byte(b'y' | b'Y') => break true,
+                Input::Byte(b'n' | b'N' | b'\r' | b'\n' | 3 | 4) | Input::Eof => break false,
+                Input::Byte(_) => term.write(bell)?,
+                Input::Resize | Input::Timeout => continue,
+            }
+        }
+    };
+    term.write(if yes { b"y\r\n" } else { b"n\r\n" })?;
+    term.restore()?;
+    Ok(yes)
+}
 
 #[cfg(all(test, unix))]
 #[test]
@@ -106,6 +155,9 @@ impl Terminal for Lent<'_> {
     }
     fn size(&self) -> io::Result<(usize, usize)> {
         self.0.size()
+    }
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
+        self.0.reported_size()
     }
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         self.0.read(timeout)
@@ -264,10 +316,77 @@ impl Shell<'_> {
             None => &mut state.buffer_stack,
         }
     }
-    fn editor_dimensions(&mut self, (cols, rows): (usize, usize)) {
-        for (name, size) in [("COLUMNS", cols), ("LINES", rows)] {
-            self.variables.get_or_default(name).data =
-                crate::Data::Scalar(size.to_string().into_bytes());
+    /// Give the terminal's size to COLUMNS and LINES (Src/utils.c,
+    /// adjustwinsize). They keep their integer type, base and export state.
+    /// A value the user assigned stands until the terminal changes size or a
+    /// foreground job ends, and an unset parameter stays unset.
+    pub(crate) fn editor_dimensions(&mut self, size: (usize, usize)) {
+        let changed = self.window.replace(size) != Some(size);
+        if !std::mem::take(&mut self.window_stale) && !changed {
+            return;
+        }
+        let kept = self.window_kept;
+        // adjustwinsize uses the reported dimensions when the terminal knows
+        // its width. Otherwise both parameters keep their current sizes.
+        let reported = if size.0 == 0 { (0, 0) } else { size };
+        let fallback = drawing_size(reported);
+        for (name, size, fallback, kept) in [
+            ("COLUMNS", reported.0, fallback.0, kept[0]),
+            ("LINES", reported.1, fallback.1, kept[1]),
+        ] {
+            let mut p = self.current(name);
+            if p.unset || p.hide_special || p.reference_depth.is_some() {
+                continue;
+            }
+            if (kept || size == 0)
+                && matches!(p.numeric_value, Some(crate::arithmetic::Number::Int(1..)))
+            {
+                continue;
+            }
+            let value = if size == 0 { fallback } else { size } as i64;
+            let text = match p.number {
+                crate::params::Numeric::Integer(base) => {
+                    p.numeric_value = Some(crate::arithmetic::Number::Int(value));
+                    self.integer_text(value, base, true)
+                }
+                _ => value.to_string(),
+            };
+            p.data = crate::Data::Scalar(text.into_bytes());
+            // Digits hold no NUL, the only text an export refuses.
+            let _ = self.store_single(name, p);
+        }
+    }
+    /// Take the terminal's size at startup (Src/init.c, setupvals). A size in
+    /// the environment of a noninteractive shell stays.
+    pub(crate) fn start_window(&mut self, size: Option<(usize, usize)>) {
+        if !self.options.contains("interactive") {
+            self.window_kept = ["COLUMNS", "LINES"].map(|name| {
+                self.environment
+                    .get(name)
+                    .and_then(|v| v.to_str()?.trim_start().parse::<i64>().ok())
+                    .is_some_and(|n| n > 0)
+            });
+        }
+        if let Some(size) = size {
+            self.editor_dimensions(size);
+        }
+    }
+    /// A foreground job ended: the terminal's size applies at once, also over
+    /// a value the user assigned (Src/signals.c and Src/jobs.c call
+    /// adjustwinsize(0) when the shell takes the terminal back). A shell in
+    /// another program leaves it to the next prompt's own terminal.
+    pub(crate) fn refresh_window(&mut self) {
+        self.window_stale = true;
+        if let Some(size) = self.window_source.and_then(|read| read()) {
+            self.editor_dimensions(size);
+        }
+    }
+    /// The same for a job that ran without a process group of its own: every
+    /// job on Windows, and those of a noninteractive shell with MONITOR. The
+    /// stages of a pipeline are one job. A subshell runs without MONITOR.
+    pub(crate) fn ungrouped_job_ended(&mut self) {
+        if self.options.contains("monitor") && !self.in_pipeline {
+            self.refresh_window();
         }
     }
     fn setting(&mut self, name: &str, default: &str) -> String {
@@ -287,7 +406,7 @@ impl Shell<'_> {
         let right = text(if continuation { "RPS2" } else { "RPS1" });
         let left = self.substitute_prompt(left, fds);
         let right = self.substitute_prompt(right, fds);
-        if !self.options.contains("promptpercent") {
+        if !self.options.contains("promptpercent") && !self.options.contains("promptbang") {
             return (left, right);
         }
         self.with_prompt(continuation, columns, fds, |prompt| {
@@ -317,21 +436,27 @@ impl Shell<'_> {
 
     pub(super) fn expand_prompt(&mut self, text: String, fds: &Descriptors) -> String {
         let text = self.substitute_prompt(text, fds);
-        if !self.options.contains("promptpercent") {
+        if !self.options.contains("promptpercent") && !self.options.contains("promptbang") {
             return text;
         }
-        self.expand_prompt_percent(&text, fds)
+        let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+        self.with_prompt(false, columns, fds, |prompt| prompt.expand(&text))
     }
     pub(super) fn expand_prompt_percent(&mut self, text: &str, fds: &Descriptors) -> String {
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-        self.with_prompt(false, columns, fds, |prompt| prompt.expand(text))
+        self.with_prompt(false, columns, fds, |prompt| {
+            // The single (%) parameter flag forces only percent escapes.
+            prompt.bang = false;
+            prompt.literal_percent = false;
+            prompt.expand(text)
+        })
     }
     fn with_prompt<T>(
         &mut self,
         continuation: bool,
         columns: usize,
         fds: &Descriptors,
-        run: impl FnOnce(&Prompt<'_>) -> T,
+        run: impl FnOnce(&mut Prompt<'_>) -> T,
     ) -> T {
         let home = self.setting("HOME", "");
         let login = self.setting("USERNAME", "");
@@ -390,9 +515,13 @@ impl Shell<'_> {
             tty: &tty,
             highlights: highlights.as_deref(),
             nearcolor,
+            autoload_nearcolor: None,
+            terminal: None,
             context: &context,
             line: self.line,
             event: self.history.number,
+            bang: self.options.contains("promptbang"),
+            literal_percent: !self.options.contains("promptpercent"),
             home: &home,
             user: &user,
             host: &host,
@@ -435,7 +564,12 @@ impl Shell<'_> {
             ))
         };
         prompt.dynamic = Some(&lookup);
-        run(&prompt)
+        let near = || shell.borrow_mut().autoload_nearcolor();
+        prompt.autoload_nearcolor = Some(&near);
+        let abilities = std::cell::OnceCell::new();
+        let terminal = || *abilities.get_or_init(|| shell.borrow().terminal_abilities());
+        prompt.terminal = Some(&terminal);
+        run(&mut prompt)
     }
     /// Paint whatever the editor has staged. `zle -R` redraws the line. `zle -I`
     /// only moves past the status row so a later `print` cannot overwrite it.
@@ -1155,7 +1289,7 @@ fn perform<T: Terminal>(
                         decoder.push(&[byte]);
                         break;
                     }
-                    Input::Resize => shell.editor_dimensions(t.size()?),
+                    Input::Resize => shell.editor_dimensions(t.reported_size()?),
                     _ => {
                         return Err(io::Error::other("keybench preparation probe timed out"));
                     }
@@ -1291,7 +1425,7 @@ fn perform<T: Terminal>(
             return Ok(dispatched || signal);
         }
         Key::Resize => {
-            shell.editor_dimensions(t.size()?);
+            shell.editor_dimensions(t.reported_size()?);
             return Ok(true);
         }
         Key::Eof => {
@@ -1560,6 +1694,7 @@ fn perform<T: Terminal>(
     e.last = w;
     Ok(true)
 }
+
 impl Interactive {
     /// Run one interactive shell on the provided terminal; restore cooked modes
     /// before submitting every command so child processes inherit normal input.
@@ -1575,6 +1710,7 @@ impl Interactive {
         self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
             if pre.is_empty() {
+                self.shell.editor_dimensions(term.reported_size()?);
                 self.shell.notify_jobs(&self.fds);
                 let revision = self.shell.fd_revision;
                 self.shell.run_hook("precmd", &[], &self.fds);
@@ -1642,8 +1778,9 @@ impl Interactive {
                 if std::mem::take(&mut query) {
                     terminal::query(term, &mut self.shell, &self.fds, &mut decoder, extensions)?;
                 }
-                let size = term.size()?;
-                self.shell.editor_dimensions(size);
+                let reported = term.reported_size()?;
+                self.shell.editor_dimensions(reported);
+                let size = drawing_size(reported);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
                 integration.begin_prompt(term, !pre.is_empty())?;
                 // On a terminal without clear-to-EOL, blank the initial cell
@@ -2129,8 +2266,7 @@ impl Shell<'_> {
         let run = (|| -> io::Result<()> {
             term.enter()?;
             term.start_input()?;
-            let size = term.size()?;
-            self.editor_dimensions(size);
+            self.editor_dimensions(term.reported_size()?);
             let left = edit
                 .prompt
                 .map(|p| self.expand_prompt(String::from_utf8_lossy(p).into_owned(), fds))
@@ -2348,3 +2484,7 @@ fn transformation_sees_capabilities_and_keeps_attributes() {
         ]
     );
 }
+
+#[cfg(test)]
+#[path = "../tests/x06termquery.rs"]
+mod x06termquery;

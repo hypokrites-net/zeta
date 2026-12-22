@@ -56,7 +56,19 @@ impl Shell<'_> {
                 }
                 _ => {
                     if !arg.iter().all(u8::is_ascii_digit) {
-                        return Err(Fault::error("invalid descriptor or option"));
+                        let value = arg.strip_prefix(b"-").unwrap_or(arg);
+                        let value = if arg.starts_with(b"-") {
+                            &value[value.iter().take_while(|b| b"rwe".contains(b)).count()..]
+                        } else {
+                            value
+                        };
+                        return Err(Fault {
+                            builtin: Some("zselect"),
+                            ..Fault::error(format!(
+                                "expecting file descriptor: {}",
+                                String::from_utf8_lossy(value)
+                            ))
+                        });
                     }
                     let fd = number::<i32>(arg)?;
                     platform::file(fds, fd)?;
@@ -121,7 +133,15 @@ impl Shell<'_> {
                 });
             }
             b"flock" => {}
-            _ => return Err(Fault::error("unknown zsystem subcommand")),
+            cmd => {
+                return Err(Fault {
+                    builtin: Some("zsystem"),
+                    ..Fault::error(format!(
+                        "unknown subcommand: {}",
+                        String::from_utf8_lossy(cmd)
+                    ))
+                });
+            }
         }
         let mut dest = None;
         let mut shared = false;
@@ -177,7 +197,10 @@ impl Shell<'_> {
                         }
                         break;
                     }
-                    _ => return Err(Fault::error("invalid flock option")),
+                    _ => {
+                        let flag = char::from(flag);
+                        return Err(flock_error(format!("unknown option: {flag}")));
+                    }
                 }
             }
         }
@@ -522,6 +545,8 @@ mod tests {
             ("-i -3 file", "invalid interval value: '-3'"),
             ("-i0 file", "invalid interval value: '0'"),
             ("-i 1e14 file", "invalid interval value: '1e14'"),
+            ("-z file", "unknown option: z"),
+            ("-uq file", "unknown option: q"),
             ("-t", "option t requires a numeric timeout"),
             ("-i", "option i requires a numeric retry interval"),
         ] {

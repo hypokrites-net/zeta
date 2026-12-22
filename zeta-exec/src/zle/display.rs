@@ -11,6 +11,35 @@ pub(crate) enum NearColor {
     Colors88,
 }
 
+/// What a terminal can show of a prompt's visual effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Abilities {
+    pub styles: bool,
+    pub colours: bool,
+}
+impl Abilities {
+    pub(crate) const ALL: Self = Self {
+        styles: true,
+        colours: true,
+    };
+}
+
+/// The components of `rrggbb`, or of `rgb` with each digit doubled.
+fn hex_colour(digits: &str) -> Option<(u8, u8, u8)> {
+    if !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    match digits.len() {
+        3 => {
+            let n = |v: u32| ((v & 15) * 17) as u8;
+            Some((n(value >> 8), n(value >> 4), n(value)))
+        }
+        6 => Some(((value >> 16) as u8, (value >> 8) as u8, value as u8)),
+        _ => None,
+    }
+}
+
 impl NearColor {
     pub(crate) fn nearest(self, r: u8, g: u8, b: u8) -> u8 {
         match self {
@@ -145,6 +174,8 @@ pub(super) struct Prompt<'a> {
     pub context: &'a [&'static str],
     pub line: usize,
     pub event: usize,
+    pub bang: bool,
+    pub literal_percent: bool,
     pub home: &'a str,
     pub user: &'a str,
     pub host: &'a str,
@@ -156,6 +187,10 @@ pub(super) struct Prompt<'a> {
     pub zone: Option<(i64, String)>,
     pub highlights: Option<&'a std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
     pub nearcolor: Option<NearColor>,
+    /// Whether the terminal shows styles and colours, asked at the first one.
+    pub terminal: Option<&'a dyn Fn() -> Abilities>,
+    /// Loads zsh/nearcolor for a hex colour, where the terminal needs it.
+    pub autoload_nearcolor: Option<&'a dyn Fn() -> Option<NearColor>>,
     pub ids: Option<(u32, u32)>,
     pub level: usize,
     pub elapsed: i64,
@@ -164,6 +199,13 @@ pub(super) struct Prompt<'a> {
     pub columns: usize,
 }
 impl Prompt<'_> {
+    fn abilities(&self) -> Abilities {
+        self.terminal.map_or(Abilities::ALL, |read| read())
+    }
+    fn near(&self) -> Option<NearColor> {
+        self.nearcolor
+            .or_else(|| self.autoload_nearcolor.and_then(|load| load()))
+    }
     fn directory(&self, active: bool) -> String {
         if active && let Some(path) = self.dynamic.and_then(|lookup| lookup()) {
             return path;
@@ -205,7 +247,15 @@ impl Prompt<'_> {
             if c == '\x1b' {
                 attributes.fill(None);
             }
-            if c != '%' {
+            if c == '!' && self.bang {
+                if it.next_if_eq(&'!').is_some() {
+                    s.push('!');
+                } else {
+                    let _ = write!(s, "{}", self.event);
+                }
+                continue;
+            }
+            if c != '%' || self.literal_percent {
                 s.push(c);
                 continue;
             }
@@ -219,7 +269,9 @@ impl Prompt<'_> {
                         .saturating_add(d as usize),
                 );
             }
-            match it.next() {
+            let escape = it.next();
+            let before = s.len();
+            match escape {
                 Some(c @ ('%' | ')')) => s.push(c),
                 Some('h' | '!') => {
                     let _ = write!(s, "{}", self.event);
@@ -369,8 +421,15 @@ impl Prompt<'_> {
                             .highlights
                             .and_then(|map| map.get(group.as_bytes()))
                             .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                            && let Some(sgr) =
-                                parse_highlight_sgr(style, self.highlights, self.nearcolor)
+                            && let Some(sgr) = parse_highlight_sgr(
+                                style,
+                                self.highlights,
+                                if style.contains('#') {
+                                    self.near()
+                                } else {
+                                    self.nearcolor
+                                },
+                            )
                         {
                             attributes.fill(None);
                             let _ = write!(s, "\x1b[{sgr}m");
@@ -400,16 +459,8 @@ impl Prompt<'_> {
                         } else {
                             let _ = write!(s, "\x1b[{};5;{n}m", palette + 8);
                         }
-                    } else if let Some(hex) = color.strip_prefix('#')
-                        && hex.len() == 6
-                        && let Ok(rgb) = u32::from_str_radix(hex, 16)
-                    {
-                        let (r, g, b) = (
-                            (rgb >> 16) as u8,
-                            ((rgb >> 8) & 255) as u8,
-                            (rgb & 255) as u8,
-                        );
-                        if let Some(near) = self.nearcolor {
+                    } else if let Some((r, g, b)) = color.strip_prefix('#').and_then(hex_colour) {
+                        if let Some(near) = self.near() {
                             let _ = write!(s, "\x1b[{};5;{}m", palette + 8, near.nearest(r, g, b));
                         } else {
                             let _ = write!(s, "\x1b[{};2;{r};{g};{b}m", palette + 8);
@@ -524,6 +575,14 @@ impl Prompt<'_> {
                     s.push(c);
                 }
                 None => s.push('%'),
+            }
+            let shown = match escape {
+                Some('B' | 'b' | 'S' | 's' | 'U' | 'u' | 'E' | 'H') => self.abilities().styles,
+                Some('F' | 'f' | 'K' | 'k') => self.abilities().colours,
+                _ => true,
+            };
+            if !shown {
+                s.truncate(before);
             }
         }
         if let Some(t) = truncation {
@@ -846,17 +905,9 @@ fn append_highlight_codes(
                     {
                         (idx + base).to_string()
                     } else if let Some(hex) = color.strip_prefix('#') {
-                        if hex.len() != 6 {
-                            return false;
-                        }
-                        let Ok(rgb) = u32::from_str_radix(hex, 16) else {
+                        let Some((r, g, b)) = hex_colour(hex) else {
                             return false;
                         };
-                        let (r, g, b) = (
-                            (rgb >> 16) as u8,
-                            ((rgb >> 8) & 255) as u8,
-                            (rgb & 255) as u8,
-                        );
                         if let Some(near) = nearcolor {
                             format!("{ext};5;{}", near.nearest(r, g, b))
                         } else {
@@ -1106,15 +1157,7 @@ impl Palette {
             && hex.starts_with(|c: char| c.is_ascii_hexdigit())
         {
             let digits = hex.bytes().take_while(u8::is_ascii_hexdigit).count();
-            let value = u32::from_str_radix(&hex[..digits.min(8)], 16).ok()?;
-            let rgb = match digits {
-                3 => {
-                    let n = |v: u32| ((v & 15) * 17) as u8;
-                    (n(value >> 8), n(value >> 4), n(value))
-                }
-                6 => ((value >> 16) as u8, (value >> 8) as u8, value as u8),
-                _ => return None,
-            };
+            let rgb = hex_colour(&hex[..digits])?;
             *spec = &hex[digits..];
             match self.nearest(rgb, true) {
                 Some(index) => u64::from(index),

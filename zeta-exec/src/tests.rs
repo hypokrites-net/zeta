@@ -3,7 +3,10 @@ use std::{
     fs,
     io::{Read, Seek},
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
+
+mod empty_command_words;
+mod option_errors;
 
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {
@@ -391,7 +394,7 @@ fn pcre_builtins_preserve_pattern_and_report_offsets() {
     pcre_compile -ms '^a.(b)'
     pcre_match $'x\na\nb' && print $match"#,
         0,
-        "anchored\nAb b 2 3 3 3 2 4\nAb\nb\n",
+        "anchored\nAb b 1 1 2 4\nAb\nb\n",
     );
 }
 
@@ -2092,7 +2095,7 @@ fn closed_standard_output_warns_and_preserves_print_status() {
     let (status, out, err) = eval("(exec >&-\nprint message); print $?");
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
-        (0, "0\n", "zsh:2: write error: bad file descriptor\n")
+        (0, "0\n", "zsh:2: write error: Bad file descriptor\n")
     );
 }
 
@@ -2403,12 +2406,48 @@ fn autoloaded_function_lists_and_applies_output_redirections() {
 }
 
 #[test]
-fn failed_exec_redirection_uses_zsh_error_casing() {
+fn failed_redirections_print_the_system_error_text() {
     let dir = tempdir().unwrap();
-    let (status, out, err) = eval_at("exec >./missing/path", dir.path());
-    assert_eq!(status.last, 1);
-    assert_eq!(out, "");
-    assert_eq!(err, "zsh:1: no such file or directory: ./missing/path\n");
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    std::fs::write(dir.path().join("f"), "x").unwrap();
+    let long = "a".repeat(300);
+    for (source, text) in [
+        (
+            "exec >./missing/path",
+            "No such file or directory: ./missing/path",
+        ),
+        ("print x >missing/a", "No such file or directory: missing/a"),
+        (": <missing", "No such file or directory: missing"),
+        (
+            "exec {fd}>missing/b",
+            "No such file or directory: missing/b",
+        ),
+        ("print x >''", "No such file or directory: "),
+        ("print x >d", "Is a directory: d"),
+        ("print x >>d", "Is a directory: d"),
+        ("print x >f/a", "Not a directory: f/a"),
+        (": <f/a", "Not a directory: f/a"),
+        ("setopt noclobber; print x >d", "File exists: d"),
+        ("setopt noclobber; print x >f", "File exists: f"),
+        ("print x >&9", "9: Bad file descriptor"),
+        (
+            &format!("print x >{long}"),
+            &format!("File name too long: {long}"),
+        ),
+    ] {
+        let (status, out, err) = eval_at(source, dir.path());
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}");
+        assert_eq!(err, format!("zsh:1: {text}\n"), "{source}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_loop_is_named_without_the_error_number() {
+    let dir = tempdir().unwrap();
+    std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+    let (_, _, err) = eval_at("print x >loop", dir.path());
+    assert_eq!(err, "zsh:1: Too many levels of symbolic links: loop\n");
 }
 
 #[cfg(unix)]
@@ -3605,7 +3644,7 @@ print -fC2 later a b
 print -aC2 -f '%s|' w x y z
 print -f%s -C2 one two
 print -Of '%s\n' -C2 c a b
-print -m'[0-9]' one 2 three 4
+print -m '[0-9]' one 2 three 4
 print -vfoo bar
 print $foo
 printf '%2$d%1$d\n' 1 2 3 4
@@ -3842,12 +3881,23 @@ fn command_default_path_and_lookup_options_compose_after_expansion() {
     );
 }
 
+fn tempfile() -> std::io::Result<std::fs::File> {
+    crate::temp::another_name(tempfile::tempfile)
+}
+
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
 pub(super) fn eval_in(source: &str, mut state: Runtime) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
-        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .map(|fd| {
+            let file = tempfile().unwrap_or_else(|e| {
+                let os = e.raw_os_error();
+                let dir = std::env::temp_dir();
+                panic!("temporary file in {}: {e} ({os:?})", dir.display())
+            });
+            (fd, Some(Arc::new(file)))
+        })
         .collect();
     let script = zeta_parse::parse(source).unwrap();
     let status = run(&script, source, "zsh", &mut state, fds.clone());
@@ -5296,6 +5346,23 @@ fn plugin_identity_and_evaluation_frames_follow_the_execution_scope() {
 }
 
 #[test]
+fn conflicting_options_are_reported_as_in_zsh_5_9_3() {
+    for (script, message) in [
+        ("alias -gs x", "alias:1: illegal combination of options"),
+        ("alias -r -g x", "alias:1: illegal combination of options"),
+        (
+            "zcompile -MR x",
+            "zcompile:1: illegal combination of options",
+        ),
+        ("zpty -rw x", "zpty:1: illegal option combination"),
+    ] {
+        let (status, out, err) = eval(script);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{script}");
+        assert_eq!(err, format!("zsh:{message}\n"));
+    }
+}
+
+#[test]
 fn zeta_version_is_the_one_public_build() {
     let (status, out, err) =
         eval("print -r -- $ZSH_NAME $ZETA_VERSION $ZSH_VERSION $ZSH_PATCHLEVEL");
@@ -5308,8 +5375,8 @@ fn zeta_version_is_the_one_public_build() {
     assert_eq!(PUBLIC_BUILD, "0.1.1.0");
     assert_ne!(PUBLIC_BUILD, env!("CARGO_PKG_VERSION"));
     assert_eq!(parity_policy(), ReleaseClass::Development);
-    assert_eq!(ZSH_VERSION, "5.9.999.3-test");
-    assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+    assert_eq!(ZSH_VERSION, "5.9.3");
+    assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
 }
 
 #[test]
@@ -5554,9 +5621,9 @@ fn read_pops_one_editor_buffer_preserving_bytes_and_field_splitting() {
 #[test]
 fn printf_formats_nonfinite_constants_and_signed_zero() {
     expect(
-        "Infinity=4; printf '%.1f %F %g %E %.1f' Infinity nan NaN -inf -0.0",
+        "Infinity=4; printf '%.1f %f %g %E %.1f' Infinity nan NaN -inf -0.0",
         0,
-        "inf NAN nan -INF -0.0",
+        "inf nan nan -inf -0.0",
     );
 }
 
@@ -6584,7 +6651,7 @@ fn posix_classes_can_be_combined_and_negated() {
     }
 }
 
-fn expect(code: &str, want: i32, text: &str) {
+pub(crate) fn expect(code: &str, want: i32, text: &str) {
     let (status, stdout, stderr) = eval(code);
     assert_eq!(
         (status.last, stdout.as_str(), stderr.as_str()),
@@ -6761,7 +6828,7 @@ fn descriptors_are_ordered_scoped_and_shared() {
     expect("print one >a >b; <a <b", 0, "one\none\n");
     let (s, out, err) = eval("print no 4>&- >&4; print $?");
     assert_eq!((s.last, out.as_str()), (0, "1\n"));
-    assert!(err.contains("bad file descriptor"));
+    assert!(err.contains("4: Bad file descriptor"));
 }
 #[test]
 fn heredocs_bind_by_index_and_definition_time() {
@@ -7364,11 +7431,41 @@ fn highlight_unknown_groups_leave_other_attributes_intact() {
     );
 }
 
+/// A terminfo database whose entries give a colour count and nothing else.
+fn terminfo_database(terminals: &[(&str, u16)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, colors) in terminals {
+        let mut names = name.as_bytes().to_vec();
+        names.push(0);
+        let mut entry = Vec::new();
+        for v in [0x11a, names.len() as u16, 0, 14, 0, 0] {
+            entry.extend(v.to_le_bytes());
+        }
+        entry.extend(names);
+        if entry.len() % 2 == 1 {
+            entry.push(0);
+        }
+        for i in 0..14 {
+            entry.extend(if i == 13 { *colors } else { 0xffff }.to_le_bytes());
+        }
+        let sub = dir.path().join(&name[..1]);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(name), entry).unwrap();
+    }
+    dir
+}
+
 #[test]
 fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
-    expect(
-        r#"unset COLORTERM
+    let dir = terminfo_database(&[
+        ("xterm-256color", 256),
+        ("xterm-88color", 88),
+        ("xterm-direct", 32767),
+    ]);
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let script = r#"unset COLORTERM
         TERM=xterm-256color
+        typeset -a .term.extensions=(truecolor)
         print -r -- ${(%):-'%F{#ff0000}r%f %K{#01ab03}g%k'}
         zmodload zsh/nearcolor
         print -r -- ${(%):-'%F{#ff0000}r%f %K{#01ab03}g%k'}
@@ -7383,7 +7480,9 @@ fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
         print -r -- ${(%):-'%F{#ff0000}r%f'}
         TERM=xterm-256color
         zmodload -u zsh/nearcolor
-        print -r -- ${(%):-'%F{#ff0000}r%f'}"#,
+        print -r -- ${(%):-'%F{#ff0000}r%f'}"#;
+    expect(
+        &format!("export TERMINFO='{root}'; {script}"),
         0,
         concat!(
             "\x1b[38;2;255;0;0mr\x1b[39m \x1b[48;2;1;171;3mg\x1b[49m\n",
@@ -7797,7 +7896,8 @@ fn private_hides_function_local_parameters_from_called_functions() {
         callee() {
             print "callee:$x:${+only_priv}:${(t)x}"
             x=from_callee
-            only_priv=global_from_callee
+            local only_priv=local_from_callee
+            print "shadow:$only_priv"
         }
         caller() {
             private x=inner only_priv=secret
@@ -7833,14 +7933,6 @@ fn private_hides_function_local_parameters_from_called_functions() {
         unset_holder
         print "unset_top:$u"
 
-        promo() {
-            local p=promoted
-            private p
-            () { print "promo_callee:${+p}"; }
-            print "promo_owner:$p"
-        }
-        promo
-
         zmodload -u zsh/param/private
         zmodload -e zsh/param/private || print unloaded"#,
         0,
@@ -7850,12 +7942,13 @@ fn private_hides_function_local_parameters_from_called_functions() {
             "private: builtin\n",
             "before:inner:secret:scalar-local\n",
             "callee:outer:0:scalar\n",
+            "shadow:local_from_callee\n",
             "after:inner:secret\n",
             "eval:inner\n",
             "sub:inner\n",
             "nofork:inner\n",
-            "anon:from_callee:1\n",
-            "top:from_callee:global_from_callee\n",
+            "anon:from_callee:0\n",
+            "top:from_callee:\n",
             "enter:3:0\n",
             "enter:2:0\n",
             "enter:1:0\n",
@@ -7867,8 +7960,6 @@ fn private_hides_function_local_parameters_from_called_functions() {
             "unset_callee:outer_u\n",
             "unset_after:0\n",
             "unset_top:outer_u\n",
-            "promo_callee:0\n",
-            "promo_owner:promoted\n",
             "unloaded\n",
         ),
     );
@@ -7882,6 +7973,11 @@ fn private_hides_function_local_parameters_from_called_functions() {
     assert_eq!(status.last, 0);
     assert_eq!(out, "rc:1\n");
     assert!(err.contains("module in use: zsh/param/private"), "{err}");
+    let (status, _, err) = eval(
+        "zmodload zsh/param/private; () { private active=yes; () { zmodload -u zsh/param/private } }",
+    );
+    assert_eq!(status.last, 1);
+    assert!(err.contains("module in use: zsh/param/private"), "{err}");
 
     // Without zsh/param/private loaded, a user function named `private` receives `k=v` words.
     expect(
@@ -7892,7 +7988,155 @@ fn private_hides_function_local_parameters_from_called_functions() {
 }
 
 #[test]
-fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
+fn private_rejects_scope_changes_and_incompatible_values() {
+    for (body, diagnostic) in [
+        (
+            "private label; label=(red blue)",
+            "label: attempt to assign array value to non-array",
+        ),
+        (
+            "private -i count=4; count+=(5 6)",
+            "count: attempt to assign array value to non-array",
+        ),
+        (
+            "private item=red; item=([2]=blue)",
+            "invalid use of [key]=value assignment syntax",
+        ),
+        (
+            "private -A colors; colors=blue",
+            "colors: attempt to set slice of associative array",
+        ),
+        (
+            "local word=initial; private word",
+            "private: can't change scope of existing param: word",
+        ),
+        (
+            "local entry=text; private -A entry",
+            "private: can't change scope of existing param: entry",
+        ),
+        (
+            "private -a items; local items=text",
+            "local: items: inconsistent type for assignment",
+        ),
+        (
+            "private path",
+            "private: can't change scope of existing param: path",
+        ),
+        (
+            "local -P FPATH",
+            "private: can't change scope of existing param: FPATH",
+        ),
+        (
+            "private SECONDS",
+            "private: can't change scope of existing param: SECONDS",
+        ),
+        (
+            "private RANDOM",
+            "private: can't change scope of existing param: RANDOM",
+        ),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "zmodload zsh/param/private; setopt typesettounset; () {{ {body}; print unreachable }}"
+        ));
+        assert_eq!((status.last, out.as_str()), (1, ""), "{body}: {err}");
+        assert!(err.trim_end().ends_with(diagnostic), "{body}: {err}");
+    }
+    expect(
+        "zmodload zsh/param/private; () {
+            private -h SECONDS=paused RANDOM=fixed path=away
+            () { print ${+path} }
+            print $SECONDS $RANDOM $path
+            private -a list; list=alpha; list+=(beta); print $list
+        }",
+        0,
+        "1\npaused fixed away\nalpha beta\n",
+    );
+}
+
+#[test]
+fn hidden_private_only_allows_writes_to_an_existing_outer_binding() {
+    for (decl, write) in [
+        ("private token=one", "token=two"),
+        ("local -Pa token=(abc)", "token+=(xyz)"),
+        ("private -a token", "token=([3]=new)"),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "zmodload zsh/param/private; inner() {{ {{ {write} }} always {{ print ${{token-missing}} }} }}; () {{ {decl}; inner; print unreachable }}"
+        ));
+        assert_eq!(
+            (status.last, out.as_str()),
+            (1, "missing\n"),
+            "{write}: {err}"
+        );
+        assert!(
+            err.contains("token: can't modify read-only parameter"),
+            "{err}"
+        );
+    }
+    expect(
+        "zmodload zsh/param/private; setopt typesettounset; typeset -a events; () { private -a events=(inside); () { events+=(outside) }; print $events }; print $events",
+        0,
+        "inside\noutside\n",
+    );
+}
+
+#[test]
+fn private_export_keeps_the_binding_local() {
+    for declaration in ["private -x value=pear", "local -P value=pear; export value"] {
+        expect(
+            &format!(
+                "zmodload zsh/param/private; value=plum; () {{ {declaration}; print $value; () {{ print $value }}; print $value }}; print $value"
+            ),
+            0,
+            "pear\nplum\npear\nplum\n",
+        );
+    }
+    expect(
+        "zmodload zsh/param/private; () { local -Pax names=(one two); print $names; () { print ${+names} } }",
+        0,
+        "one two\n0\n",
+    );
+}
+
+#[test]
+fn private_exports_survive_function_lookup_but_end_with_their_owner() {
+    let dir = tempdir().unwrap();
+    for (declaration, expected) in [
+        ("private -x sample=jade", Some("jade")),
+        ("private sample=blue; export sample", Some("blue")),
+        ("local -Pax sample=(red white)", None),
+    ] {
+        let fds = (1..=2)
+            .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
+            .collect::<Descriptors>();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.environment.remove("sample");
+        sh.scopes.push(empty_scope());
+        let code = format!("zmodload zsh/param/private; {declaration}");
+        assert_eq!(
+            sh.evaluate(code.as_bytes(), "test", &fds).unwrap(),
+            0,
+            "{declaration}"
+        );
+        let child_value = |sh: &Shell<'_>| {
+            sh.external_environment(None, false)
+                .get("sample")
+                .map(|v| v.to_owned())
+        };
+        assert_eq!(child_value(sh), expected.map(Into::into));
+        let depth = sh.hide_privates();
+        assert!(sh.get("sample").is_none());
+        assert_eq!(child_value(sh), expected.map(Into::into));
+        sh.restore_privates(depth);
+        assert!(sh.get("sample").is_some());
+        sh.leave_parameter_scope();
+        assert_eq!(child_value(sh), None);
+    }
+}
+
+#[test]
+fn private_accepts_typeset_options_and_rejects_global_and_function() {
     expect(
         r#"zmodload zsh/param/private
         check() {
@@ -7934,7 +8178,6 @@ fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
         "zmodload zsh/param/private; () { private -g x=1; }",
         "zmodload zsh/param/private; () { private +g x; }",
         "zmodload zsh/param/private; () { private -f f; }",
-        "zmodload zsh/param/private; () { private -x x=1; }",
         "zmodload zsh/param/private; () { private -r ro=1; ro=2; }",
     ] {
         let (status, _, err) = eval(bad);
@@ -8332,15 +8575,15 @@ fn login(user: &str, line: &str, host: &str) -> platform::LoginRecord {
     }
 }
 
-struct Prompt {
+pub(crate) struct Prompt {
     _dir: tempfile::TempDir,
     fds: Descriptors,
     session: Interactive,
-    clock: Arc<clock::ManualClock>,
+    pub(crate) clock: Arc<clock::ManualClock>,
     logins: Option<Arc<platform::FixtureLogins>>,
 }
 
-fn prompt(logins: Option<Arc<platform::FixtureLogins>>) -> Prompt {
+pub(crate) fn prompt(logins: Option<Arc<platform::FixtureLogins>>) -> Prompt {
     let dir = tempdir().unwrap();
     let fds: Descriptors = (0..3)
         .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
@@ -8362,16 +8605,29 @@ fn prompt(logins: Option<Arc<platform::FixtureLogins>>) -> Prompt {
     }
 }
 
+pub(crate) fn service_transcript(
+    source: &str,
+    logins: Vec<platform::LoginRecord>,
+    usage: timing::Usage,
+) -> (i32, String, String) {
+    let mut shell = prompt(Some(platform::FixtureLogins::ready(logins)));
+    shell.session.shell.options.remove_id(opt!("interactive"));
+    shell.session.shell.eval_context = vec!["cmdarg".into()];
+    shell.clock.set_usage(usage);
+    let status = shell.eval(&format!("TZ=UTC0; TERM=dumb; {source}"));
+    (status, shell.take_out(), shell.take_err())
+}
+
 impl Prompt {
-    fn eval(&mut self, source: &str) -> i32 {
+    pub(crate) fn eval(&mut self, source: &str) -> i32 {
         self.session
             .shell
             .evaluate(source.as_bytes(), "zsh", &self.fds)
             .unwrap()
     }
 
-    fn precmd(&mut self) {
-        self.session.shell.run_hook("precmd", &[], &self.fds);
+    pub(crate) fn precmd(&mut self) {
+        self.session.cooked_precmd();
     }
 
     fn take(&mut self, fd: i32) -> String {
@@ -8384,15 +8640,15 @@ impl Prompt {
         text
     }
 
-    fn take_out(&mut self) -> String {
+    pub(crate) fn take_out(&mut self) -> String {
         self.take(1)
     }
 
-    fn take_err(&mut self) -> String {
+    pub(crate) fn take_err(&mut self) -> String {
         self.take(2)
     }
 
-    fn set_logins(&self, rows: Vec<platform::LoginRecord>) {
+    pub(crate) fn set_logins(&self, rows: Vec<platform::LoginRecord>) {
         self.logins.as_ref().unwrap().set(rows);
     }
 }
@@ -8406,11 +8662,11 @@ num  calls                time                       self            name
 fn zcurses_resize_repaints_and_retains_cells() {
     let (status, out, err) = eval(
         r#"
+        zmodload zsh/curses
         zcurses init >/dev/null
         zcurses resize 2 3 nosave
         zcurses char stdscr X
         zcurses resize 1 2 endwin_nosave
-        zcurses end >/dev/null
         zcurses refresh
         zcurses end >/dev/null
     "#,
@@ -8420,7 +8676,7 @@ fn zcurses_resize_repaints_and_retains_cells() {
     assert_eq!(
         out.matches("\x1b[?1049h\x1b[2J\x1b[1;1H\x1b[0;39;49mX \x1b[0m")
             .count(),
-        2
+        1
     );
 }
 
@@ -8428,12 +8684,13 @@ fn zcurses_resize_repaints_and_retains_cells() {
 fn zcurses_checks_bounds_and_preserves_input() {
     expect(
         r#"
+        TERM=xterm
         zmodload zsh/curses
         zcurses init >/dev/null
         zcurses resize 2 4
-        zcurses addwin outside 2 4 1 1 || print outside
-        zcurses resize 2147483647 2147483647 || print huge
-        zcurses attr stdscr bold bogus || print invalid
+        zcurses addwin outside 2 4 1 1 stdscr 2>&- || print outside
+        zcurses resize 2147483647 2147483647 2>&- || print huge
+        zcurses attr stdscr bold bogus 2>&- || print invalid
         zcurses scroll stdscr on
         zcurses string stdscr 12345678
         zcurses move stdscr 0 0
@@ -8445,44 +8702,43 @@ fn zcurses_checks_bounds_and_preserves_input() {
         zcurses end >/dev/null
         zmodload -u zsh/curses
         zmodload zsh/curses
-        print $#ZCURSES_WINDOWS
+        print $#zcurses_windows
     "#,
         0,
-        "outside\nhuge\ninvalid\n5 default/default\nz\n0\n",
+        "outside\nhuge\ninvalid\n5 default/default bold\nz\n0\n",
     );
-    let (status, _, err) = eval("zmodload zsh/curses; ZCURSES_ATTRS=bad");
+    let (status, _, err) = eval("zmodload zsh/curses; zcurses_attrs=bad");
     assert_ne!(status.last, 0);
-    assert!(err.contains("read-only variable: ZCURSES_ATTRS"), "{err}");
+    assert!(err.contains("read-only variable: zcurses_attrs"), "{err}");
 }
 
 #[test]
 fn zcurses_shared_windows_and_lifetime() {
     expect(
         r#"
+        TERM=xterm
         zmodload zsh/curses
-        print $ZCURSES_ATTRS
-        zcurses refresh || print inactive
+        print $zcurses_attrs
+        zcurses refresh 2>&- || print inactive
         zcurses init >/dev/null
         zcurses addwin panel 4 8 1 2
         zcurses addwin sub 2 3 2 4 panel
-        zcurses delwin panel || print busy
+        zcurses delwin panel 2>&- || print busy
         zcurses move sub 1 1
         zcurses attr sub bold underline red/blue
         zcurses char sub Ω
         zcurses position sub pos
         zcurses move panel 2 3
         zcurses querychar panel
-        zcurses end >/dev/null
-        print $ZCURSES_WINDOWS
+        print $zcurses_windows
         print $pos
         print $reply
-        zcurses init >/dev/null
         zcurses delwin sub && zcurses delwin panel
-        zcurses delwin stdscr || print $zcurses_windows
+        zcurses delwin stdscr 2>&- || print $zcurses_windows
         zcurses end >/dev/null
     "#,
         0,
-        "blink bold dim reverse standout underline\ninactive\nbusy\nstdscr panel sub\n1 1 2 4 2 3\nΩ red/blue bold underline\nstdscr\n",
+        "blink bold dim reverse standout underline\ninactive\nbusy\nstdscr panel sub\n1 2 2 4 2 3\nΩ red/blue bold underline\nstdscr\n",
     );
 }
 
@@ -8490,6 +8746,7 @@ fn zcurses_shared_windows_and_lifetime() {
 fn zcurses_buffered_refresh() {
     expect(
         r#"
+        zmodload zsh/curses
         zcurses init
         zcurses addwin box 1 3 1 2
         zcurses string box ab
@@ -8506,7 +8763,7 @@ fn zcurses_buffered_refresh() {
             "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
             "\x1b[2;5H",
             "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
-            "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?1049l"
+            "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[?1l\x1b>\x1b[0m\x1b[?1049l"
         ),
     );
 }
@@ -8515,6 +8772,8 @@ fn zcurses_buffered_refresh() {
 fn zcurses_scroll_resize_and_background() {
     expect(
         r#"
+ TERM=xterm-256color
+ zmodload zsh/curses
  zcurses init >/dev/null
  zcurses resize 0 0 || print failed
  zcurses addwin a 3 5 1 1
@@ -8530,7 +8789,7 @@ fn zcurses_scroll_resize_and_background() {
  zcurses querychar a
  zcurses resize 3 4
  zcurses position a pos
- zcurses move a 2 0 || print clipped
+ zcurses move a 3 0 || print clipped
  zcurses end >/dev/null
  print $corner
  print $saved
@@ -8538,7 +8797,7 @@ fn zcurses_scroll_resize_and_background() {
  print $pos
  "#,
         0,
-        "clipped\n┌ default/default\na 128/200 dim\n. 128/200 dim\n0 1 1 1 2 3\n",
+        "clipped\nl default/default\na 128/200 dim\n. 128/200 dim\n0 1 1 1 3 4\n",
     )
 }
 
@@ -8546,11 +8805,13 @@ fn zcurses_scroll_resize_and_background() {
 fn zcurses_timed_keys_and_mouse() {
     expect(
         r#"
+ TERM=xterm
+ zmodload zsh/curses
  zcurses init >/dev/null
  zcurses timeout stdscr 0
  zcurses input stdscr >/dev/null || print empty
  zcurses input stdscr <<<Ω >/dev/null
- zcurses input stdscr c k <<<$'\e[A' >/dev/null
+ zcurses input stdscr c k <<<$'\eOA' >/dev/null
  print "$REPLY:$c:$k"
  zcurses mouse delay 0 +motion
  zcurses input stdscr c k m <<<$'\e[<20;8;3M' >/dev/null
@@ -8567,7 +8828,7 @@ fn watch_parameters_default_and_tie() {
     expect(
         "zmodload zsh/watch; unset watch WATCH; print -r -- $LOGCHECK; print -r -- \"$WATCHFMT\"; print -r -- ${+watch} ${+LOGCHECK}; WATCH=alice:bob; print -r -- $watch; watch=(c d); print -r -- $WATCH",
         0,
-        "60\n%n has %a %l from %m\n0 1\nalice bob\nc:d\n",
+        "60\n%n has %a %l from %m.\n0 1\nalice bob\nc:d\n",
     );
 }
 
@@ -8593,24 +8854,24 @@ fn log_formats_login_records_and_patterns() {
     );
     assert_eq!(p.eval("log"), 0);
     assert_eq!(
-        p.take_err(),
+        p.take_out(),
         "\
-alice|logged on|S0|desk|desk.example|%|%q
 bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
 cara|logged on|pts/3|:0|:0|%|%q
+alice|logged on|S0|desk|desk.example|%|%q
 "
     );
     assert_eq!(p.eval("watch=(bob); log"), 0);
-    assert_eq!(p.take_err(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
+    assert_eq!(p.take_out(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
     assert_eq!(p.eval("watch=(@10.1.2.3); log"), 0);
-    assert_eq!(p.take_err(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
+    assert_eq!(p.take_out(), "bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q\n");
     assert_eq!(p.eval("watch=(%ttyS0); log"), 0);
-    assert_eq!(p.take_err(), "alice|logged on|S0|desk|desk.example|%|%q\n");
+    assert_eq!(p.take_out(), "alice|logged on|S0|desk|desk.example|%|%q\n");
     assert_eq!(p.eval("watch=('*@desk.example'); log"), 0);
-    assert_eq!(p.take_err(), "alice|logged on|S0|desk|desk.example|%|%q\n");
+    assert_eq!(p.take_out(), "alice|logged on|S0|desk|desk.example|%|%q\n");
     assert_eq!(p.eval("USERNAME=alice; watch=(notme); log"), 0);
     assert_eq!(
-        p.take_err(),
+        p.take_out(),
         "\
 bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
 cara|logged on|pts/3|:0|:0|%|%q
@@ -8618,15 +8879,14 @@ cara|logged on|pts/3|:0|:0|%|%q
     );
     assert_eq!(p.eval("watch=(notme all); log"), 0);
     assert_eq!(
-        p.take_err(),
+        p.take_out(),
         "\
-alice|logged on|S0|desk|desk.example|%|%q
 bob|logged on|pts/2|10.1.2.3|10.1.2.3|%|%q
 cara|logged on|pts/3|:0|:0|%|%q
 "
     );
     assert_eq!(p.eval("watch=(); log"), 0);
-    assert_eq!(p.take_err(), "");
+    assert_eq!(p.take_out(), "");
     assert_eq!(p.eval("log extra"), 1);
     assert!(p.take_err().contains("too many arguments"));
 }
@@ -8638,25 +8898,28 @@ fn log_reports_changes_on_the_logcheck_interval() {
         login("bea", "tty2", "host"),
     ])));
     assert_eq!(
-        p.eval("zmodload zsh/watch; WATCHFMT='%n %a'; watch=(all); LOGCHECK=10"),
+        p.eval("zmodload zsh/watch; WATCHFMT='%n %(a.on.off) %D{%H:%M:%S}'; watch=(all); LOGCHECK=10; TZ=UTC0"),
         0
     );
     p.precmd();
-    assert_eq!(p.take_err(), "ada logged on\nbea logged on\n");
+    assert_eq!(p.take_out(), "");
     p.clock.add_wall(5);
     p.precmd();
-    assert_eq!(p.take_err(), "");
+    assert_eq!(p.take_out(), "");
     p.set_logins(vec![
         login("bea", "tty2", "host"),
         login("cy", "tty3", "host"),
     ]);
     p.clock.add_wall(5);
     p.precmd();
-    assert_eq!(p.take_err(), "cy logged on\nada logged off\n");
-    assert_eq!(p.eval("LOGCHECK=0; log"), 0);
-    assert_eq!(p.take_err(), "bea logged on\ncy logged on\n");
+    assert_eq!(p.take_out(), "");
+    p.clock.add_wall(1);
     p.precmd();
-    assert_eq!(p.take_err(), "");
+    assert_eq!(p.take_out(), "ada off 22:13:31\ncy on 22:13:20\n");
+    assert_eq!(p.eval("LOGCHECK=0; log"), 0);
+    assert_eq!(p.take_out(), "bea on 22:13:20\ncy on 22:13:20\n");
+    p.precmd();
+    assert_eq!(p.take_out(), "");
 }
 
 #[test]
@@ -8674,7 +8937,7 @@ fn log_unsupported_source_is_an_error_and_a_quiet_precmd() {
     );
     forced.set_logins(vec![login("ada", "tty1", "host")]);
     forced.precmd();
-    assert_eq!(forced.take_err(), "ada logged on\n");
+    assert_eq!(forced.take_out(), "");
 
     let mut p = prompt(Some(platform::FixtureLogins::unsupported()));
     assert_eq!(
@@ -8686,9 +8949,9 @@ fn log_unsupported_source_is_an_error_and_a_quiet_precmd() {
     p.set_logins(vec![login("ada", "tty1", "host")]);
     p.precmd();
     assert_eq!(p.take_err(), "");
-    p.clock.add_wall(10);
+    p.clock.add_wall(11);
     p.precmd();
-    assert_eq!(p.take_err(), "ada logged on\n");
+    assert_eq!(p.take_out(), "ada logged on\n");
 }
 
 #[cfg(windows)]
@@ -8722,26 +8985,16 @@ fn sched_runs_a_relative_delay_once_before_the_prompt() {
 fn sched_lists_relative_and_absolute_times() {
     let mut p = prompt(None);
     assert_eq!(p.eval("TZ=UTC; sched +1:30 echo later"), 0);
-    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700005400"), 0);
-    let later = p.take_out();
     assert_eq!(p.eval("sched"), 0);
-    assert_eq!(p.take_out(), format!("1 {} echo later\n", later.trim_end()));
+    assert_eq!(p.take_out(), "  1 Tue Nov 14 23:43:20 echo later\n");
     assert_eq!(
         p.eval("sched -1; sched 21:00:00 echo early; sched 23:00:00 echo late"),
         0
     );
-    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700002800"), 0);
-    let late = p.take_out();
-    assert_eq!(p.eval("strftime '%a %b %d %H:%M:%S %Y' 1700082000"), 0);
-    let early = p.take_out();
     assert_eq!(p.eval("sched"), 0);
     assert_eq!(
         p.take_out(),
-        format!(
-            "1 {} echo late\n2 {} echo early\n",
-            late.trim_end(),
-            early.trim_end()
-        )
+        "  1 Tue Nov 14 23:00:00 echo late\n  2 Wed Nov 15 21:00:00 echo early\n"
     );
 }
 
@@ -8757,15 +9010,15 @@ fn sched_removes_events_and_reports_bad_times() {
     assert!(listed.contains("echo b"), "{listed}");
     assert!(listed.contains("-o echo flagged"), "{listed}");
     assert!(!listed.contains("echo a"), "{listed}");
-    assert!(listed.starts_with('1'), "{listed}");
+    assert!(listed.starts_with("  1"), "{listed}");
     assert_eq!(p.eval("sched nope echo x"), 1);
-    assert!(p.take_err().contains("invalid time"));
-    assert_eq!(p.eval("sched 24:00 echo x"), 1);
-    assert!(p.take_err().contains("invalid time"));
+    assert!(p.take_err().contains("bad time specifier"));
+    assert_eq!(p.eval("sched 24:00x echo x"), 1);
+    assert!(p.take_err().contains("bad time specifier"));
     assert_eq!(p.eval("sched +10"), 1);
-    assert!(p.take_err().contains("command required"));
+    assert!(p.take_err().contains("not enough arguments"));
     assert_eq!(p.eval("sched -9"), 1);
-    assert!(p.take_err().contains("no such event"));
+    assert!(p.take_err().contains("not that many entries"));
 }
 
 #[test]
@@ -8787,7 +9040,7 @@ fn sched_autoloads_from_the_builtin() {
     assert_eq!(p.take_out(), "");
     assert_eq!(p.eval("zmodload -e zsh/sched"), 0);
     assert_eq!(p.eval("zmodload -lF zsh/sched"), 0);
-    assert_eq!(p.take_out(), "+b:sched\n");
+    assert_eq!(p.take_out(), "+b:sched\n-p:zsh_scheduled_events\n");
 }
 
 #[test]
@@ -9136,7 +9389,7 @@ fn network_ftp_responder() {
     assert_eq!(
         out,
         format!(
-            "127.0.0.1:{port}\nguest\n********\ncwd=/\n127.0.0.1 {port} guest I /\ncwd=/sub\n/sub\nother\nI\nS\nlong a\na\n6 20260405121314\ndata\r\na 6\ndata\r\na 6\ncwd=\n221 221 bye\nclosed\n"
+            "127.0.0.1:{port}\nguest\n\ncwd=/\n127.0.0.1 {port} guest I /\ncwd=/sub\n/sub\nother\nI\nS\nlong a\na\n6 20260405121314\ndata\r\na 6\ndata\r\na 6\ncwd=\n221 221 bye\nclosed\n"
         ),
         "{commands:?}"
     );
@@ -9246,6 +9499,99 @@ fn termcap_parameter_reads_strings_and_colours_from_terminfo() {
         ),
         0,
         "1 256\n^[[m\n\x1b[m",
+    );
+}
+
+#[test]
+fn prompt_styles_need_a_terminal_that_shows_them() {
+    // zz9 stands in no database and belongs to no family.
+    expect(
+        "for TERM in dumb zz9; do print -rP '%B%S%U%F{red}%K{4}x%f%k%u%s%b%E%F{#ff0000}y'; done; \
+         TERM=xterm; print -rP '%B%F{red}x%f%b'",
+        0,
+        "xy\nxy\n\x1b[1m\x1b[31mx\x1b[39m\x1b[22m\n",
+    );
+}
+
+#[test]
+fn echoti_fills_in_parameters() {
+    let (_, out, err) = eval(
+        "zmodload zsh/terminfo; TERM=xterm; echoti cup 3 4; echoti setaf 2; echoti colors 3; \
+         [[ $(echoti setaf 2) == ${(%):-%2F} ]]; print $?; echoti; print $?; \
+         echoti cup 1 2 3 4 5 6 7 8 9 10; print $?",
+    );
+    assert_eq!(out, "\x1b[4;5H\x1b[32m8\n0\n1\n1\n");
+    assert_eq!(
+        err,
+        "zsh:echoti:1: not enough arguments\nzsh:echoti:1: too many arguments\n"
+    );
+}
+
+#[test]
+fn a_hex_colour_loads_nearcolor_unless_the_terminal_has_truecolor() {
+    // A compiled entry, so that every host knows the terminal.
+    let dir = terminfo_database(&[("qq", 256)]);
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    expect(
+        &format!(
+            r#"unset COLORTERM; export TERMINFO='{root}' TERM=qq
+            loaded() {{ print ${{+modules[zsh/nearcolor]}} }}
+            typeset -a .term.extensions=(truecolor)
+            print -r -- ${{(%):-'%F{{#f00}}'}}; loaded
+            .term.extensions=(-truecolor)
+            print -r -- ${{(%):-'%F{{red}}'}}; loaded
+            print -r -- ${{(%):-'%F{{#f00}}%K{{#0f0}}'}}; loaded
+            .term.extensions=(truecolor)
+            print -r -- ${{(%):-'%F{{#f00}}'}}"#
+        ),
+        0,
+        concat!(
+            "\x1b[38;2;255;0;0m\n0\n",
+            "\x1b[31m\n0\n",
+            "\x1b[38;5;196m\x1b[48;5;46m\n1\n",
+            "\x1b[38;2;255;0;0m\n",
+        ),
+    );
+}
+
+#[test]
+fn terminfo_parameter_gives_flags_and_numbers() {
+    // Legacy magic, one flag short of am's neighbours, 14 numbers, no strings.
+    let mut entry = Vec::new();
+    for v in [0x11au16, 3, 2, 14, 0, 0] {
+        entry.extend(v.to_le_bytes());
+    }
+    entry.extend(b"qq\0\0\x01\0");
+    for i in 0..14u16 {
+        entry.extend(if i == 13 { 88u16 } else { 0xffff }.to_le_bytes());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("q")).unwrap();
+    std::fs::write(dir.path().join("q").join("qq"), entry).unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let (_, out, err) = eval(&format!(
+        "zmodload zsh/terminfo; export TERMINFO='{root}' TERM=qq; \
+         print $terminfo[colors] $((terminfo[colors]+1)) $terminfo[am] $terminfo[bw] \
+         $terminfo[lines] ${{+terminfo[it]}} ${{+terminfo[clear]}} ${{terminfo[(I)colo*]}}; \
+         echoti colors; echoti am; echoti it; print $?; \
+         TERM=qr; print ${{+terminfo[colors]}}; echoti colors; print $?"
+    ));
+    assert_eq!(out, "88 89 yes no 24 0 0 colors\n88\nyes\n1\n0\n1\n");
+    assert_eq!(err, "zsh:echoti:1: no such terminfo capability: it\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn terminfo_describes_the_console_without_a_database() {
+    let (_, out, err) = eval(
+        "unset TERMINFO TERMINFO_DIRS TERM; zmodload zsh/terminfo; \
+         print $terminfo[colors] $terminfo[am] ${(V)terminfo[kRIT5]}; \
+         TERM=xterm; print $terminfo[colors]; TERM=dumb; print $#terminfo; \
+         TERM=; print $#terminfo",
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        ("256 yes ^[[1;5C\n8\n0\n0\n", "")
     );
 }
 
@@ -9916,7 +10262,7 @@ fn alias_lookup_global_and_suffix_precedence() {
 #[test]
 fn alias_kinds_remove_and_list_independent_tables() {
     expect(
-        r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias -g txt; alias -s txt; alias txt=regular; unalias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
+        r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias txt; alias -s txt; alias txt=regular; alias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
         0,
         "alias -s txt=print\ntxt=print\n1\ntxt=regular\n1\n",
     );
@@ -10291,7 +10637,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
             1,
             "missing_autoload: no such builtin",
         ),
-        ("zmodload -Z", 1, "bad option: Z"),
+        ("zmodload -Z", 1, "bad option: -Z"),
         ("zmodload -F", 1, "module name required"),
     ] {
         let (status, out, err) = eval(script);

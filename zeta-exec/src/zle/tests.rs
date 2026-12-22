@@ -55,6 +55,9 @@ impl Terminal for Scripted {
         Ok(())
     }
     fn size(&self) -> io::Result<(usize, usize)> {
+        self.reported_size().map(drawing_size)
+    }
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
         Ok(self.size.unwrap_or((40, 8)))
     }
     fn write(&mut self, b: &[u8]) -> io::Result<()> {
@@ -603,6 +606,7 @@ fn file_list_and_menu_survive_a_reporting_widget_redraw() {
         r#"
         PS1='>'
         setopt noalwayslastprompt
+        zmodload zsh/complist
         ZLS_COLORS='lc=[:rc=]:ec=;:fi=file:di=dir'
         _fileset() { compadd -f -J files -X 'File choices' -- note folder }
         zle -C pick complete-word _fileset
@@ -624,7 +628,7 @@ fn file_list_and_menu_survive_a_reporting_widget_redraw() {
     let screen = String::from_utf8(t.output).unwrap();
     assert_eq!(
         screen
-            .matches("File choices\r\n[dir]folder;  [file]note;")
+            .matches("File choices\r\n[dir]folder;[0]/;[0]  ;[file]note;[0]   ;")
             .count(),
         1,
         "{screen:?}"
@@ -632,6 +636,123 @@ fn file_list_and_menu_survive_a_reporting_widget_redraw() {
     assert_eq!(s.shell.get("saved").unwrap().scalar(), b": folder ");
     assert_eq!(s.shell.get("COLUMNS").unwrap().scalar(), b"40");
     assert_eq!(s.shell.get("LINES").unwrap().scalar(), b"8");
+}
+
+#[test]
+fn terminal_dimensions_stay_integers_with_their_attributes() {
+    let mut s = session();
+    let size = |s: &mut Interactive, size| s.shell.editor_dimensions(size);
+    size(&mut s, (80, 24));
+    eval(
+        &mut s,
+        "print $((COLUMNS-5)) $((LINES-1)) ${(t)COLUMNS} ${(t)LINES}; \
+         typeset -x COLUMNS; typeset -i16 LINES",
+    );
+    size(&mut s, (100, 30));
+    eval(
+        &mut s,
+        "print $COLUMNS $LINES $((LINES-1)) ${(t)COLUMNS}; typeset +x COLUMNS; typeset -i10 LINES",
+    );
+    assert_eq!(s.shell.environment.get("COLUMNS"), None);
+    size(&mut s, (90, 31));
+    assert_eq!(s.shell.environment.get("COLUMNS"), None);
+    assert_eq!(
+        output(&s, 1),
+        "75 23 integer-special integer-special\n100 16#1E 29 integer-export-special\n"
+    );
+}
+
+#[test]
+fn an_exported_terminal_dimension_reaches_the_environment() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(&mut s, "export COLUMNS");
+    s.shell.editor_dimensions((100, 24));
+    assert_eq!(s.shell.environment.get("COLUMNS"), Some("100".as_ref()));
+}
+
+#[test]
+fn an_assigned_terminal_dimension_stands_until_a_resize_or_a_foreground_job() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(&mut s, "COLUMNS=30+10; LINES=0; print $COLUMNS $LINES");
+    s.shell.editor_dimensions((80, 24));
+    eval(
+        &mut s,
+        "print $COLUMNS; COLUMNS=-3; print $COLUMNS; COLUMNS=41",
+    );
+    s.shell.editor_dimensions((80, 25));
+    eval(&mut s, "print $COLUMNS $LINES; COLUMNS=42");
+    s.shell.window_stale = true;
+    s.shell.editor_dimensions((80, 25));
+    eval(&mut s, "print $COLUMNS");
+    assert_eq!(output(&s, 1), "40 24\n40\n80\n80 25\n80\n");
+}
+
+#[test]
+fn an_unset_terminal_dimension_stays_unset_and_keeps_its_type() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(&mut s, "export COLUMNS; unset COLUMNS");
+    s.shell.editor_dimensions((100, 24));
+    eval(
+        &mut s,
+        "print ${+COLUMNS} \"$COLUMNS\"; COLUMNS=30; print $COLUMNS ${(t)COLUMNS}",
+    );
+    assert_eq!(output(&s, 1), "0 \n30 integer-export-special\n");
+}
+
+#[test]
+fn a_local_terminal_dimension_is_an_integer_with_the_outer_value() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(
+        &mut s,
+        "f() { local COLUMNS=3+4 LINES; print $COLUMNS $LINES ${(t)LINES}; }; f; print $COLUMNS; \
+         g() { local -h COLUMNS=q; print $COLUMNS ${(t)COLUMNS}; }; g; print $COLUMNS",
+    );
+    assert_eq!(
+        output(&s, 1),
+        "7 24 integer-local-special\n80\nq scalar-local\n80\n"
+    );
+}
+
+#[test]
+fn terminfo_gives_the_size_of_the_terminal() {
+    let mut s = session();
+    s.shell.editor_dimensions((101, 33));
+    eval(
+        &mut s,
+        "zmodload zsh/terminfo; TERM=xterm; print $terminfo[cols] $terminfo[lines]",
+    );
+    assert_eq!(output(&s, 1), "101 33\n");
+}
+
+#[test]
+fn precmd_sees_the_terminal_size_at_the_first_prompt() {
+    let mut s = session();
+    eval(&mut s, "precmd() { print $((COLUMNS-1)) $((LINES-1)) }");
+    let mut t = Scripted::default();
+    t.keys(b"\x04");
+    s.edit(&mut t).unwrap();
+    assert_eq!(output(&s, 1), "39 7\n");
+}
+
+#[test]
+fn an_unsized_editor_preserves_the_shell_dimensions() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "COLUMNS=100 LINES=50; precmd() { print $COLUMNS $LINES }",
+    );
+    let mut t = Scripted {
+        size: Some((0, 0)),
+        ..Default::default()
+    };
+    t.events.push_back(Input::Resize);
+    t.keys(b"print $COLUMNS $LINES; exit\r");
+    s.edit(&mut t).unwrap();
+    assert_eq!(output(&s, 1), "100 50\n100 50\n");
 }
 
 #[test]
@@ -816,7 +937,6 @@ fn file_listing_sorts_literal_names_before_display_quoting() {
         &mut s,
         r#"
         names=(bfoo '|foo' '\foo' '!foo' Afoo '~foo' '#foo')
-        ZLS_COLORS='lc=[:rc=]:ec=;:fi=file'
         offer() {
             local -a quoted=("$names[@]" hidden) omit=(hid\*)
             compquote quoted
@@ -831,13 +951,9 @@ fn file_listing_sorts_literal_names_before_display_quoting() {
     t.keys(b": \t\r\x04");
     s.edit(&mut t).unwrap();
     let screen = String::from_utf8(t.output).unwrap().replace('\r', "");
-    assert_eq!(s.shell.get("rows").unwrap().scalar(), b"7");
-    let rows = [
-        r"\!foo", r"\#foo", "Afoo", r"\\foo", "bfoo", r"\|foo", r"\~foo",
-    ]
-    .map(|s| format!("[file]{s};"))
-    .join("\n");
-    assert!(screen.contains(&rows), "{screen:?}");
+    assert_eq!(s.shell.get("rows").unwrap().scalar(), b"2");
+    let rows = "\\!foo  Afoo   bfoo   \\~foo  \n\\#foo  \\\\foo  \\|foo  ";
+    assert!(screen.contains(rows), "{screen:?}");
 }
 #[test]
 fn plugin_entry_points_use_local_fixtures() {
@@ -1080,7 +1196,7 @@ fn completion_burst(s: &mut Interactive, keys: &str) -> String {
         zstyle ':completion:*' group-name ''
         zstyle ':completion:*:descriptions' format 'DESCRIPTION:{%d}'
         zstyle ':completion:*:messages' format 'MESSAGE:{%d}'
-        zstyle ':completion:*:default' list-colors 'lc=<' 'rc=>' 'ec=;\n' 'no=NO' 'di=DI' 'fi=FI'
+
         report() {
             print -r -- '<tab>'
             zle complete-word
@@ -1139,7 +1255,7 @@ fn completion_burst_y01_files_and_menu() {
             "{: dir2/}{}"
         ]
     );
-    let list = "DESCRIPTION:{file}\n<DI>dir1;\n<DI>dir2;\n<FI>file1;\n<FI>file2;";
+    let list = "DESCRIPTION:{file}\ndir1/  dir2/  file1  file2";
     assert!(
         records.split("<tab>").next().unwrap().contains(list),
         "{records:?}"
@@ -1224,7 +1340,7 @@ fn completion_burst_y05_escaped_colon() {
     let records = completion_burst(&mut s, "tst \t");
     assert_eq!(completion_lines(&records), ["{tst }{}"]);
     assert!(
-        records.contains("DESCRIPTION:{desc}\n<NO>b    -- descb;\n<NO>c:c  -- descc;\n<NO>a;"),
+        records.contains("DESCRIPTION:{desc}\nb    -- descb\nc:c  -- descc\na"),
         "{records:?}"
     );
 }
@@ -1236,7 +1352,7 @@ fn completion_burst_y06_values() {
     eval(&mut s, "_tst() { _values desc a b }; compdef _tst tst");
     let records = completion_burst(&mut s, "tst \t");
     assert_eq!(completion_lines(&records), ["{tst }{}"]);
-    assert!(records.contains("DESCRIPTION:{desc}\n<NO>a;\n<NO>b;"));
+    assert!(records.contains("DESCRIPTION:{desc}\na  b"), "{records:?}");
 }
 
 #[test]

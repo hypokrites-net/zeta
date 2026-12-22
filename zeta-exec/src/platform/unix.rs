@@ -982,6 +982,14 @@ pub(crate) fn identity(name: &str) -> u32 {
         }
     }
 }
+pub(crate) fn set_user_id(uid: u32) -> io::Result<()> {
+    // SAFETY: the caller has exclusive control of the single-threaded process.
+    if unsafe { libc::setuid(uid) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 pub(crate) fn file_access(
     _: &Path,
     meta: &std::fs::Metadata,
@@ -1132,24 +1140,28 @@ pub(crate) fn resource_counters() -> io::Result<[BTreeMap<char, i64>; 2]> {
             return Err(io::Error::last_os_error());
         }
         let r = unsafe { usage.assume_init() };
-        values.extend([
-            ('M', r.ru_maxrss),
-            ('F', r.ru_majflt),
-            ('R', r.ru_minflt),
-            ('W', r.ru_nswap),
-            ('I', r.ru_inblock),
-            ('O', r.ru_oublock),
-            ('r', r.ru_msgrcv),
-            ('s', r.ru_msgsnd),
-            ('k', r.ru_nsignals),
-            ('w', r.ru_nvcsw),
-            ('c', r.ru_nivcsw),
-            ('X', r.ru_ixrss),
-            ('D', r.ru_idrss + r.ru_isrss),
-            ('K', r.ru_ixrss + r.ru_idrss + r.ru_isrss),
-        ]);
+        *values = usage_counters(&r);
     }
     Ok(counters)
+}
+
+fn usage_counters(r: &libc::rusage) -> BTreeMap<char, i64> {
+    BTreeMap::from([
+        ('M', r.ru_maxrss),
+        ('F', r.ru_majflt),
+        ('R', r.ru_minflt),
+        ('W', r.ru_nswap),
+        ('I', r.ru_inblock),
+        ('O', r.ru_oublock),
+        ('r', r.ru_msgrcv),
+        ('s', r.ru_msgsnd),
+        ('k', r.ru_nsignals),
+        ('w', r.ru_nvcsw),
+        ('c', r.ru_nivcsw),
+        ('X', r.ru_ixrss),
+        ('D', r.ru_idrss + r.ru_isrss),
+        ('K', r.ru_ixrss + r.ru_idrss + r.ru_isrss),
+    ])
 }
 
 pub(crate) fn cpu_times() -> io::Result<[f64; 4]> {
@@ -1314,23 +1326,81 @@ impl Drop for BlockedSignals {
         }
     }
 }
-pub(crate) fn start_monitor() -> io::Result<bool> {
+/// Keeps the process group that owned the terminal when the shell took it.
+pub(crate) struct ShellTerminal {
+    tty: File,
+    previous: libc::pid_t,
+    owner: libc::pid_t,
+}
+
+/// Make the shell the foreground process group, as acquire_pgrp does. A job of
+/// another shell waits here (SIGTTOU, SIGTTIN) until that shell foregrounds it.
+/// A shell that merely runs in a background group, say below `timeout`, takes
+/// the terminal without being stopped.
+pub(crate) fn start_monitor(interactive: bool) -> io::Result<Option<ShellTerminal>> {
     let Ok(tty) = File::open("/dev/tty") else {
-        return Ok(false);
+        return Ok(None);
     };
     let fd = tty.as_raw_fd();
-    unsafe {
-        let group = libc::getpgrp();
-        if libc::tcgetpgrp(fd) != group {
-            return Ok(false);
+    let (previous, owner) = unsafe {
+        let owner = libc::getpid();
+        let mut group = libc::getpgrp();
+        let mut last = group;
+        // The terminal can take a moment to follow the launching shell.
+        for _ in 0..100 {
+            let foreground = libc::tcgetpgrp(fd);
+            if foreground < 0 || foreground == group {
+                break;
+            }
+            group = libc::getpgrp();
+            if group == owner {
+                if !interactive {
+                    break;
+                }
+                libc::tcsetpgrp(fd, group);
+            }
+            if group == libc::tcgetpgrp(fd) {
+                break;
+            }
+            // An empty read stops a background job that reads the terminal.
+            libc::read(0, ptr::null_mut(), 0);
+            group = libc::getpgrp();
+            if group == last && !interactive {
+                break;
+            }
+            last = group;
         }
-        let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
-        let pid = libc::getpid();
-        if (group != pid && libc::setpgid(0, 0) < 0) || libc::tcsetpgrp(fd, pid) < 0 {
-            return Err(io::Error::last_os_error());
+        let _mask = BlockedSignals::new(&[libc::SIGTTIN, libc::SIGTTOU, libc::SIGTSTP])?;
+        if group != owner {
+            if libc::setpgid(0, 0) < 0 {
+                return Ok(None);
+            }
+            libc::tcsetpgrp(fd, owner);
+        }
+        (group, owner)
+    };
+    Ok(Some(ShellTerminal {
+        tty,
+        previous,
+        owner,
+    }))
+}
+
+impl Drop for ShellTerminal {
+    fn drop(&mut self) {
+        let fd = self.tty.as_raw_fd();
+        if self.previous == self.owner || unsafe { libc::getpid() } != self.owner {
+            return;
+        }
+        let Ok(_mask) = BlockedSignals::new(&[libc::SIGTTOU]) else {
+            return;
+        };
+        unsafe {
+            if libc::tcgetpgrp(fd) == self.owner {
+                libc::tcsetpgrp(fd, self.previous);
+            }
         }
     }
-    Ok(true)
 }
 #[derive(Default)]
 pub(crate) struct SignalHandlers(BTreeMap<i32, (libc::sigaction, usize)>);
@@ -1338,6 +1408,11 @@ extern "C" fn record(sig: i32) {
     crate::signals::queue(sig);
 }
 impl SignalHandlers {
+    pub(crate) fn has_watches(&self) -> bool {
+        let recorder = record as *const () as usize;
+        self.0.values().any(|&(_, current)| current == recorder)
+    }
+
     pub(crate) fn unwatch(&mut self, sig: i32) {
         if let Some((old, _)) = self.0.remove(&sig) {
             unsafe {
@@ -1536,6 +1611,45 @@ pub(crate) fn restore_terminal_modes(modes: &TerminalModes) -> io::Result<()> {
     Ok(())
 }
 impl Child {
+    pub(crate) fn wait_usage(
+        &self,
+        block: bool,
+    ) -> io::Result<Option<(i32, Option<crate::timing::ProcessUsage>)>> {
+        let mut usage = MaybeUninit::<libc::rusage>::uninit();
+        let mut status = 0;
+        let flags = if block { 0 } else { libc::WNOHANG };
+        loop {
+            // SAFETY: this pid is our child and both output pointers are writable.
+            let result = unsafe { libc::wait4(self.0, &mut status, flags, usage.as_mut_ptr()) };
+            if result == 0 {
+                return Ok(None);
+            }
+            if result > 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        let code = if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            libc::WEXITSTATUS(status)
+        };
+        // SAFETY: wait4 returned a child and initialized its resource usage.
+        let usage = unsafe { usage.assume_init() };
+        let cpu =
+            [usage.ru_utime, usage.ru_stime].map(|t| t.tv_sec as f64 + t.tv_usec as f64 / 1e6);
+        Ok(Some((
+            code,
+            Some(crate::timing::ProcessUsage {
+                cpu,
+                counters: usage_counters(&usage),
+            }),
+        )))
+    }
+
     pub(crate) fn wait(self) -> io::Result<i32> {
         let mut status = 0;
         loop {

@@ -36,6 +36,115 @@ struct Reader {
     console_output: ConsoleOutput,
 }
 
+/// A cooked read from an echo-off ConPTY must return the input line without
+/// letting conhost paint the Enter key as a line of output.
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct SilentLine {
+    units: Vec<u16>,
+    cursor: usize,
+    overwrite: bool,
+    bytes: std::vec::IntoIter<u8>,
+}
+
+#[cfg(windows)]
+impl SilentLine {
+    pub(super) fn for_mode(mode: u32) -> Option<Self> {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+        };
+        (mode & (ENABLE_ECHO_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_PROCESSED_INPUT)
+            == ENABLE_PROCESSED_INPUT)
+            .then(Self::default)
+    }
+
+    pub(super) fn read_byte(&mut self, file: &File) -> io::Result<Option<u8>> {
+        if self.bytes.len() == 0
+            && let Some((key, unit, repeat, modifiers)) = platform::console_key(file)?
+        {
+            self.push_key(key, unit, repeat, modifiers);
+        }
+        Ok(self.bytes.next())
+    }
+
+    fn push_key(&mut self, key: u16, unit: u16, repeat: u16, modifiers: u32) {
+        if self.edit(key, unit, repeat, modifiers) {
+            let mut bytes = String::from_utf16_lossy(&self.units).into_bytes();
+            bytes.extend(b"\r\n");
+            self.units.clear();
+            self.cursor = 0;
+            self.bytes = bytes.into_iter();
+        }
+    }
+
+    fn previous(&self, pos: usize) -> usize {
+        let p = pos.saturating_sub(1);
+        p.saturating_sub(usize::from(
+            pos > 0 && (0xdc00..=0xdfff).contains(&self.units[p]),
+        ))
+    }
+
+    fn next(&self, pos: usize) -> usize {
+        let p = (pos + 1).min(self.units.len());
+        p + usize::from(
+            self.units
+                .get(p)
+                .is_some_and(|unit| (0xdc00..=0xdfff).contains(unit)),
+        )
+    }
+
+    fn edit(&mut self, key: u16, unit: u16, repeat: u16, modifiers: u32) -> bool {
+        use windows_sys::Win32::System::Console::{LEFT_CTRL_PRESSED, RIGHT_CTRL_PRESSED};
+
+        if unit == 13 {
+            return true;
+        }
+        let ctrl = modifiers & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
+        for _ in 0..repeat {
+            let pos = self.cursor;
+            match key {
+                0x1b => {
+                    self.units.clear();
+                    self.cursor = 0;
+                }
+                0x23 => {
+                    if ctrl {
+                        self.units.truncate(pos);
+                    }
+                    self.cursor = self.units.len();
+                }
+                0x24 => {
+                    if ctrl {
+                        self.units.drain(..pos);
+                    }
+                    self.cursor = 0;
+                }
+                0x25 => self.cursor = self.previous(pos),
+                0x27 => self.cursor = self.next(pos),
+                0x2d => self.overwrite = !self.overwrite,
+                0x2e => {
+                    self.units.drain(pos..self.next(pos));
+                }
+                _ => match unit {
+                    8 => {
+                        self.cursor = self.previous(pos);
+                        self.units.drain(self.cursor..pos);
+                    }
+                    0 | 10 => {}
+                    _ => {
+                        if self.overwrite && !(0xdc00..=0xdfff).contains(&unit) {
+                            self.units.drain(pos..self.next(pos));
+                        }
+                        self.units.insert(pos, unit);
+                        self.cursor += 1;
+                    }
+                },
+            }
+        }
+        false
+    }
+}
+
 // ConPTY paints a blank screen before the worker's first output. The
 // initial title and cursor restore can arrive *inside* that output. The
 // startup frame is recognized only at stream offset zero.
@@ -53,13 +162,26 @@ enum StartupPhase {
 #[derive(Default)]
 struct ConsoleOutput {
     phase: StartupPhase,
+    shutdown: Option<Vec<u8>>,
     held: Vec<u8>,
     ready: VecDeque<u8>,
     cursor: ConsoleCursor,
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn replay_console_output(wire: &[u8]) -> Vec<u8> {
+    let mut output = ConsoleOutput::default();
+    for &byte in wire {
+        output.push(byte);
+    }
+    output.eof();
+    output.ready.into()
+}
+
 #[cfg(windows)]
 impl ConsoleOutput {
+    const SHUTDOWN: &[u8] = b"\x1b[?9001l\x1b[?1004l";
+
     fn done(&self) -> bool {
         matches!(self.phase, StartupPhase::Done)
     }
@@ -72,6 +194,23 @@ impl ConsoleOutput {
     }
 
     fn push(&mut self, byte: u8) {
+        // Only a console that enabled both modes at startup owns their
+        // reset at EOF. Replay partial matches and in-band resets verbatim.
+        if let Some(pending) = &self.shutdown
+            && (byte == 0x1b || !pending.is_empty())
+        {
+            let mut held = self.shutdown.take().unwrap();
+            held.push(byte);
+            while !Self::SHUTDOWN.starts_with(&held) {
+                self.paint(held.remove(0));
+            }
+            self.shutdown = Some(held);
+            return;
+        }
+        self.paint(byte);
+    }
+
+    fn paint(&mut self, byte: u8) {
         const SCREEN: &[u8] = b"\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[";
         const TITLE: &[u8] = b"\x1b]0;";
         const HIDE: &[u8] = b"\x1b[?25l";
@@ -95,6 +234,7 @@ impl ConsoleOutput {
                         return;
                     }
                     if byte == b'H' {
+                        self.shutdown = Some(Vec::new());
                         self.cursor.csi(&self.held[SCREEN.len()..]);
                         self.phase = StartupPhase::Title;
                         self.held.clear();
@@ -144,8 +284,19 @@ impl ConsoleOutput {
     }
 
     fn eof(&mut self) {
+        if let Some(held) = self.shutdown.take()
+            && held != Self::SHUTDOWN
+        {
+            for byte in held {
+                self.paint(byte);
+            }
+        }
         self.finish();
         self.ready.extend(self.cursor.escape.drain(..));
+        self.ready.extend(std::iter::repeat_n(
+            b' ',
+            std::mem::take(&mut self.cursor.spaces),
+        ));
     }
 }
 
@@ -156,6 +307,8 @@ struct ConsoleCursor {
     col: usize,
     escape: Vec<u8>,
     gap: Option<(usize, usize)>, // CRLFs and tabs pending the next painted byte
+    spaces: usize,
+    hidden: bool,
     string: Option<u8>,
     string_esc: bool,
     utf8: Vec<u8>,
@@ -175,9 +328,27 @@ impl ConsoleCursor {
             return;
         }
         if let Some((lines, tabs)) = self.gap.take() {
+            // CUP to the left margin followed by spaces and CR erases
+            // cells. It doesn't print the skipped rows. Wait at most one
+            // row to distinguish this from indented text.
+            if self.hidden
+                && lines > 0
+                && tabs == 0
+                && byte == b' '
+                && self.spaces < platform::Pty::COLUMNS
+            {
+                self.gap = Some((lines, tabs));
+                self.spaces += 1;
+                self.text(byte);
+                return;
+            }
+            let spaces = std::mem::take(&mut self.spaces);
             // A move followed by paint can encode whitespace. A cursor
             // restore (followed by a control) remains a terminal sequence.
-            if byte >= b' ' && byte != 0x7f {
+            if spaces > 0 && byte == b'\r' {
+                out.push_back(b'\r');
+                self.escape.clear();
+            } else if spaces > 0 || byte >= b' ' && byte != 0x7f {
                 for _ in 0..lines {
                     out.extend(b"\r\n");
                 }
@@ -186,6 +357,7 @@ impl ConsoleCursor {
             } else {
                 out.extend(self.escape.drain(..));
             }
+            out.extend(std::iter::repeat_n(b' ', spaces));
         }
         if !self.escape.is_empty() {
             let is_csi = self.escape.get(1) == Some(&b'[');
@@ -262,6 +434,9 @@ impl ConsoleCursor {
     }
 
     fn csi(&mut self, sequence: &[u8]) -> Option<(usize, usize)> {
+        if matches!(sequence, b"?25l" | b"?25h") {
+            self.hidden = sequence == b"?25l";
+        }
         let (&command, params) = sequence.split_last()?;
         if !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
             return None;
@@ -433,6 +608,8 @@ impl Session {
         } else {
             Duration::from_millis(25)
         };
+        #[cfg(windows)]
+        let started = std::time::Instant::now();
         while !self.closing.load(Ordering::Acquire) {
             if interruptible && signals::pending() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -445,6 +622,19 @@ impl Session {
                 }
                 return Ok(n);
             }
+            #[cfg(windows)]
+            let timeout = if once
+                && !self.nonblocking
+                && matches!(
+                    reader.console_output.phase,
+                    StartupPhase::Title | StartupPhase::Paint
+                ) {
+                // The startup screen can be ready before the initial paint.
+                // Give that frame one polling interval to finish translating.
+                Duration::from_millis(25).saturating_sub(started.elapsed())
+            } else {
+                timeout
+            };
             if !platform::ready(&self.output, timeout)? {
                 // Reaping triggers ConPTY's final flush.
                 #[cfg(windows)]
@@ -1632,3 +1822,7 @@ mod close_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/v08zpty.rs"]
+pub(crate) mod v08zpty;

@@ -307,6 +307,6 @@ mod tests {
         let script = include_str!("../../tools/install-zsh-functions.sh");
         assert!(script.contains(zeta_exec::ZSH_VERSION));
         assert!(!script.contains(zeta_exec::PUBLIC_BUILD));
-        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.999.3-test");
+        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.3");
     }
 }

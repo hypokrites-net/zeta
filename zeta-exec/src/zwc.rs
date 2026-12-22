@@ -1,21 +1,27 @@
-// zsh 5.9 dump files contain two copies of the same programs, one for
+// zsh dump files contain two copies of the same programs, one for
 // each byte order. Offsets in the directory are in words, lengths in bytes.
 use super::*;
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
 const MAGIC: &[u8; 4] = &[7, 6, 5, 4];
-const VERSION: &[u8] = b"5.9";
+const SWAPPED_MAGIC: &[u8; 4] = &[4, 5, 6, 7];
+/// The versions whose wordcode is the same: the releases from 5.9 to 5.9.3 and
+/// the development version after them. New files carry ZSH_VERSION.
+const VERSIONS: [&str; 5] = ["5.9", "5.9.1", "5.9.2", "5.9.3", "5.9.999.3-test"];
 const HEADER: usize = 48;
+/// The header and the word after it, the length of the directory.
+const PREAMBLE: usize = HEADER + 4;
 const DESCRIPTION: usize = 24;
 const MAPPED: u8 = 1;
 const OTHER: u8 = 2;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_NAME: usize = 4096;
 const MAX_HALF: usize = 0xff_ffff;
+const MAX_SOURCE: usize = zeta_lex::MAX_SOURCE_BYTES as usize;
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Style {
@@ -23,6 +29,16 @@ enum Style {
     Inherit,
     Ksh,
     Zsh,
+}
+
+impl Style {
+    fn ksh(self) -> Option<bool> {
+        match self {
+            Self::Inherit => None,
+            Self::Ksh => Some(true),
+            Self::Zsh => Some(false),
+        }
+    }
 }
 
 struct Entry {
@@ -37,10 +53,70 @@ impl Entry {
     }
 }
 
+/// The directory of a dump file. Programs are read one at a time, when a
+/// function is wanted.
 struct Digest {
     mapped: bool,
-    entries: Vec<Entry>,
+    version: String,
+    /// Where the little-endian copy starts.
+    base: u64,
+    /// Where the other copy starts.
+    other: u64,
+    entries: Vec<Description>,
 }
+
+impl Digest {
+    fn find(&self, name: &[u8]) -> Checked<&Description> {
+        let mut entries = self.entries.iter();
+        entries.find(|e| e.name() == name).ok_or(Damage::Foreign)
+    }
+}
+
+struct Description {
+    label: Vec<u8>,
+    tail: usize,
+    style: Style,
+    start: u64,
+    len: usize,
+    patterns: usize,
+    code_len: usize,
+}
+
+impl Description {
+    fn name(&self) -> &[u8] {
+        &self.label[self.tail..]
+    }
+}
+
+/// Why a dump file cannot be used.
+enum Damage {
+    /// Not a dump file, or cut off. Lookups pass over it without a word.
+    Foreign,
+    /// A dump file whose directory is damaged. zsh always says so.
+    Directory,
+    Version(String),
+    /// The description of this function cannot be right.
+    Description(String),
+}
+
+impl Damage {
+    fn message(&self, label: &str) -> String {
+        match self {
+            Self::Foreign | Self::Directory => format!("invalid zwc file: {label}"),
+            Self::Version(version) => {
+                format!("zwc file has wrong version (zsh-{version}): {label}")
+            }
+            Self::Description(name) => format!("{label}: invalid description: {name}"),
+        }
+    }
+
+    /// What a lookup says before it goes on to the next file.
+    fn notice(&self, label: &str) -> Option<String> {
+        matches!(self, Self::Directory | Self::Description(_)).then(|| self.message(label))
+    }
+}
+
+type Checked<T> = std::result::Result<T, Damage>;
 
 #[derive(Default)]
 struct CompileOpts {
@@ -94,60 +170,82 @@ pub(super) fn directory_digest(dir: &Path) -> Option<PathBuf> {
     Some(dir.parent().unwrap_or(Path::new("")).join(zwc))
 }
 
+/// The text of a function, still to be read or decoded from a dump file.
+pub(super) enum Code {
+    Plain(File),
+    /// The text, and whether to load it in the style of ksh.
+    Compiled(Vec<u8>, Option<bool>),
+}
+
+impl Code {
+    pub(super) fn read(self, path: &Path, ksh: bool) -> Result<(Vec<u8>, bool)> {
+        match self {
+            Self::Plain(file) => Ok((read_file(file, path)?, ksh)),
+            Self::Compiled(source, style) => Ok((source, style.unwrap_or(ksh))),
+        }
+    }
+}
+
 pub(super) enum Hit {
-    File(PathBuf, File),
+    Use(Vec<u8>, Option<bool>),
+    /// The wordcode is intact as far as its description goes, but it is
+    /// damaged inside or uses syntax without a decoder.
     Refuse(String),
     Miss,
 }
 
-/// Use `zwc` for `name` when it is a current digest and not older than `plain`.
-pub(super) fn prefer(
-    zwc: &Path,
-    plain: &Path,
-    name: &[u8],
-    automatic: &std::collections::HashSet<PathBuf>,
-) -> Result<Hit> {
-    if !preferred(zwc, plain) {
-        return Ok(Hit::Miss);
-    }
-    let opened = match fpath::open(zwc, automatic) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Hit::Miss),
-        Err(e) => return Ok(Hit::Refuse(Fault::path(&zwc.to_string_lossy(), e).message)),
-    };
-    match entry_source(opened, zwc, name) {
-        Ok(_) => match fpath::open(zwc, automatic) {
-            Ok(file) => Ok(Hit::File(zwc.to_path_buf(), file)),
-            Err(e) => Ok(Hit::Refuse(Fault::path(&zwc.to_string_lossy(), e).message)),
-        },
-        Err(e) if e.message.contains("function not in compiled file") => Ok(Hit::Miss),
-        Err(e)
-            if plain.is_file()
-                || e.message.starts_with("invalid zwc file")
-                || e.message.starts_with("zwc file has wrong version") =>
-        {
-            Ok(Hit::Miss)
-        }
-        Err(e) => Ok(Hit::Refuse(e.message)),
+/// The dump files for `name` in a directory, in the order zsh tries them:
+/// the directory's own digest, unless the function's file is newer.
+pub(super) fn candidates(single: PathBuf, digest: Option<PathBuf>) -> Vec<PathBuf> {
+    match digest {
+        Some(digest) if preferred(&digest, &single) => vec![digest, single],
+        _ => vec![single],
     }
 }
 
-pub(super) fn entry_source(file: File, path: &Path, name: &[u8]) -> Result<Vec<u8>> {
-    let digest = read_open_digest(file, path)?;
-    let entry = digest
-        .entries
-        .iter()
-        .find(|e| e.name() == name)
-        .ok_or_else(|| {
-            Fault::error(format!("{}: function not in compiled file", path.display()))
-        })?;
-    entry.program.source(name, entry.style).ok_or_else(|| {
-        Fault::error(format!(
-            "{}: invalid or unsupported wordcode: {}",
-            path.display(),
-            String::from_utf8_lossy(name)
-        ))
-    })
+impl Shell<'_> {
+    /// Use `zwc` for `name` when it is a current digest and not older than
+    /// `plain`. A damaged one is reported as `label` and passed over, as in
+    /// zsh.
+    pub(super) fn prefer(
+        &mut self,
+        zwc: &Path,
+        label: &str,
+        plain: &Path,
+        name: &[u8],
+        fds: &Descriptors,
+    ) -> Hit {
+        if !preferred(zwc, plain) {
+            return Hit::Miss;
+        }
+        let mut file = match open(zwc, &self.automatic_fpath) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Hit::Miss,
+            Err(e) => return Hit::Refuse(Fault::path(&zwc.to_string_lossy(), e).message),
+        };
+        let program = read_directory(&mut file).and_then(|digest| {
+            let entry = digest.find(name)?;
+            let program = entry.program(&mut file, digest.base, u32::from_le_bytes)?;
+            Ok((program, entry.style))
+        });
+        let (program, style) = match program {
+            Ok(found) => found,
+            Err(damage) => {
+                if let Some(notice) = damage.notice(label) {
+                    self.report_at(Fault::error(notice), fds, self.line);
+                }
+                return Hit::Miss;
+            }
+        };
+        match program.source() {
+            Some(source) => Hit::Use(source, style.ksh()),
+            None if plain.is_file() => Hit::Miss,
+            None => Hit::Refuse(format!(
+                "{label}: invalid or unsupported wordcode: {}",
+                String::from_utf8_lossy(name)
+            )),
+        }
+    }
 }
 
 impl Shell<'_> {
@@ -159,9 +257,17 @@ impl Shell<'_> {
         if opts.examine {
             return examine(output_arg, inputs, &self.cwd, &self.automatic_fpath, fds);
         }
+        if (opts.defined || opts.autoload_sources) && self.options.contains_id(opt!("kshautoload"))
+        {
+            let warning = Fault {
+                builtin: Some("zcompile"),
+                ..Fault::error("functions will use zsh style autoloading")
+            };
+            self.report_at(warning, fds, self.line);
+        }
         let output = digest_argument(&self.cwd, output_arg)?;
         let entries = if opts.defined || opts.autoload_sources {
-            self.compile_defined(inputs, &opts)?
+            self.compile_defined(inputs, &opts, fds)?
         } else {
             let mut entries = Vec::new();
             let mut size = 0;
@@ -199,40 +305,63 @@ impl Shell<'_> {
         Ok(0)
     }
 
-    pub(super) fn autoload_wordcode(&mut self, args: &[Vec<u8>], flags: &str) -> Result<()> {
-        if args.is_empty() {
-            return Err(Fault::error("no files to autoload"));
-        }
+    pub(super) fn autoload_wordcode(
+        &mut self,
+        args: &[Vec<u8>],
+        flags: &str,
+        preload: bool,
+        builtin: &'static str,
+        fds: &Descriptors,
+    ) -> i32 {
         let ksh = flags.contains('k')
             || !flags.contains('z') && self.options.contains_id(opt!("kshautoload"));
-        let mut found = Vec::new();
+        let sticky = self.sticky.clone();
+        let mut status = 0;
+        // Every file is tried. The status is that of the last one.
         for arg in args {
-            let path = digest_argument(&self.cwd, arg)?;
-            let digest = read_digest(&path, &self.automatic_fpath, arg)?;
+            let digest = digest_argument(&self.cwd, arg)
+                .and_then(|path| Ok((read_digest(&path, &self.automatic_fpath, arg)?, path)));
+            let (digest, path) = match digest {
+                Ok(found) => found,
+                Err(mut error) => {
+                    error.builtin = Some(builtin);
+                    status = self.report_at(error, fds, self.line);
+                    continue;
+                }
+            };
+            status = 0;
             for entry in digest.entries {
-                found.push((path.clone(), entry.name().to_vec(), entry.style));
+                let name = entry.name().to_vec();
+                self.functions.insert(
+                    name.clone(),
+                    functions::Function {
+                        kind: functions::FunctionKind::Pending {
+                            path: Some(path.clone()),
+                            ksh,
+                            // Alias expansion already took place at compile time.
+                            no_alias: true,
+                        },
+                        sticky: sticky.clone(),
+                        trace: Default::default(),
+                    },
+                );
+                if preload && let Err(error) = self.load_function(&name, fds) {
+                    status = self.report_at(error, fds, self.line);
+                    if self.jump.is_some() {
+                        return status;
+                    }
+                }
             }
         }
-        let sticky = self.sticky.clone();
-        for (path, name, style) in found {
-            self.functions.insert(
-                name,
-                functions::Function {
-                    kind: functions::FunctionKind::Pending {
-                        path: Some(path),
-                        ksh: style == Style::Inherit && ksh,
-                        // Alias expansion already took place at compile time.
-                        no_alias: true,
-                    },
-                    sticky: sticky.clone(),
-                    trace: Default::default(),
-                },
-            );
-        }
-        Ok(())
+        status
     }
 
-    fn compile_defined(&mut self, names: &[Vec<u8>], opts: &CompileOpts) -> Result<Vec<Entry>> {
+    fn compile_defined(
+        &mut self,
+        names: &[Vec<u8>],
+        opts: &CompileOpts,
+        fds: &Descriptors,
+    ) -> Result<Vec<Entry>> {
         let selected = if names.is_empty() {
             self.functions.keys().cloned().collect()
         } else if opts.patterns {
@@ -256,7 +385,7 @@ impl Shell<'_> {
             add_entry(
                 &mut entries,
                 &mut size,
-                self.compile_defined_one(&name, opts)?,
+                self.compile_defined_one(&name, opts, fds)?,
             )?;
         }
         Ok(entries)
@@ -278,7 +407,12 @@ impl Shell<'_> {
         Ok(hits)
     }
 
-    fn compile_defined_one(&mut self, name: &[u8], opts: &CompileOpts) -> Result<Entry> {
+    fn compile_defined_one(
+        &mut self,
+        name: &[u8],
+        opts: &CompileOpts,
+        fds: &Descriptors,
+    ) -> Result<Entry> {
         let label = String::from_utf8_lossy(name);
         let function = self
             .functions
@@ -294,26 +428,12 @@ impl Shell<'_> {
                 if !opts.autoload_sources {
                     return Err(Fault::error(format!("function is not loaded: {label}")));
                 }
-                let resolved;
-                let (src, file) = match path {
-                    Some(path) => {
-                        let file = fpath::open(path, &self.automatic_fpath)
-                            .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
-                        (path, file)
-                    }
-                    None => {
-                        let (path, file) = self.function_file(name)?;
-                        resolved = path;
-                        (&resolved, file)
-                    }
-                };
-                let raw = if is_digest(src) {
-                    entry_source(file, src, name)?
-                } else {
-                    read_file(file, src)?
-                };
+                let (src, code) = self
+                    .autoload_file(name, path.as_deref(), false, fds)
+                    .map_err(|_| Fault::error(format!("can't load function: {label}")))?;
+                let (raw, ksh) = code.read(&src, *ksh)?;
                 let style = match opts.style {
-                    Style::Inherit if *ksh => Style::Ksh,
+                    Style::Inherit if ksh => Style::Ksh,
                     Style::Inherit => Style::Zsh,
                     style => style,
                 };
@@ -395,18 +515,18 @@ fn examine(
     let path = digest_argument(cwd, arg)?;
     let digest = read_digest(&path, automatic, arg)?;
     if !names.is_empty() {
-        let present: HashSet<_> = digest.entries.iter().map(Entry::name).collect();
+        let present: HashSet<_> = digest.entries.iter().map(Description::name).collect();
         return Ok(i32::from(
             names.iter().any(|n| !present.contains(n.as_slice())),
         ));
     }
-    let mut out = platform::file(fds, 1)?;
     let mode = if digest.mapped { "mapped" } else { "read" };
-    writeln!(out, "zwc file ({mode}) for zsh-5.9")?;
+    let mut list = format!("zwc file ({mode}) for zsh-{}\n", digest.version).into_bytes();
     for entry in &digest.entries {
-        out.write_all(&entry.label)?;
-        out.write_all(b"\n")?;
+        list.extend(&entry.label);
+        list.push(b'\n');
     }
+    platform::file(fds, 1)?.write_all(&list)?;
     Ok(0)
 }
 
@@ -507,53 +627,197 @@ fn read_file(file: File, path: &Path) -> Result<Vec<u8>> {
 }
 
 fn read_digest(path: &Path, automatic: &HashSet<PathBuf>, arg: &[u8]) -> Result<Digest> {
-    let label = String::from_utf8_lossy(arg);
-    let label = if label.ends_with(".zwc") {
-        label.into_owned()
-    } else {
-        format!("{label}.zwc")
-    };
-    let file = fpath::open(path, automatic)
-        .map_err(|_| Fault::error(format!("can't open zwc file: {label}")))?;
-    read_open_digest(file, Path::new(&label))
+    let mut label = String::from_utf8_lossy(arg).into_owned();
+    if !label.ends_with(".zwc") {
+        label.push_str(".zwc");
+    }
+    let opened = open(path, automatic);
+    // Windows cannot open a directory, zsh fails to read from it.
+    if opened.is_err() && !path.is_dir() {
+        return Err(Fault::error(format!("can't open zwc file: {label}")));
+    }
+    opened
+        .map_err(|_| Damage::Foreign)
+        .and_then(|mut file| read_directory(&mut file))
+        .map_err(|damage| Fault::error(damage.message(&label)))
 }
 
-fn read_open_digest(file: File, path: &Path) -> Result<Digest> {
-    let invalid = || Fault::error(format!("invalid zwc file: {}", path.display()));
-    if !file.metadata()?.is_file() {
-        return Err(invalid());
-    }
-    let bytes = read_file(file, path)?;
-    if bytes.starts_with(MAGIC)
-        && let Some(field) = bytes.get(8..HEADER)
-        && let Some(end) = field.iter().position(|&x| x == 0)
-        && &field[..end] != VERSION
+/// Never wait for a writer when the name belongs to a pipe.
+fn open(path: &Path, automatic: &HashSet<PathBuf>) -> io::Result<File> {
+    #[cfg(unix)]
+    if !path
+        .parent()
+        .is_some_and(|parent| automatic.contains(parent))
     {
-        let version = String::from_utf8_lossy(&field[..end]);
-        return Err(Fault::error(format!(
-            "zwc file has wrong version (zsh-{version}): {}",
-            path.display()
-        )));
+        use std::os::unix::fs::OpenOptionsExt;
+        return File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path);
     }
-    parse(&bytes).ok_or_else(invalid)
+    fpath::open(path, automatic)
+}
+
+/// Read exactly `len` bytes at `at`. The buffer grows with what the file
+/// really holds, not with the length it claims.
+fn read_at(file: &mut (impl Read + Seek), at: u64, len: usize) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(len as u64).read_to_end(&mut bytes).ok()?;
+    (bytes.len() == len).then_some(bytes)
+}
+
+fn number(bytes: &[u8], at: usize) -> Option<usize> {
+    let word = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(word.try_into().ok()?) as usize)
+}
+
+/// The version ends at a NUL byte. zsh looks for it beyond the field too.
+fn version(preamble: &[u8]) -> &[u8] {
+    let field = &preamble[8..];
+    let end = field.iter().position(|&byte| byte == 0);
+    &field[..end.unwrap_or(field.len())]
+}
+
+/// Read the directory of a dump file in this shell's byte order. The first
+/// copy may be the other one, then the header says where ours starts.
+fn read_directory(file: &mut (impl Read + Seek)) -> Checked<Digest> {
+    let mut preamble = read_at(file, 0, PREAMBLE).ok_or(Damage::Foreign)?;
+    let swapped = preamble.starts_with(SWAPPED_MAGIC);
+    if !swapped && !preamble.starts_with(MAGIC) {
+        return Err(Damage::Foreign);
+    }
+    let known = |found: &[u8]| {
+        found == ZSH_VERSION.as_bytes()
+            || VERSIONS.iter().any(|version| version.as_bytes() == found)
+    };
+    if !known(version(&preamble)) {
+        let mut found = Vec::new();
+        for &byte in version(&preamble) {
+            if byte.is_ascii_control() {
+                found.extend(expansion::visible_byte(byte));
+            } else {
+                found.push(byte);
+            }
+        }
+        let found = String::from_utf8_lossy(&found).into_owned();
+        return Err(Damage::Version(found));
+    }
+    // The flags and the 24-bit displacement are bytes in either order.
+    let displacement = u32::from_le_bytes([preamble[5], preamble[6], preamble[7], 0]).into();
+    let (base, other) = if swapped {
+        preamble = read_at(file, displacement, PREAMBLE).ok_or(Damage::Directory)?;
+        if !preamble.starts_with(MAGIC) || !known(version(&preamble)) {
+            return Err(Damage::Directory);
+        }
+        (displacement, 0)
+    } else {
+        (0, displacement)
+    };
+    let len = number(&preamble, HEADER)
+        .and_then(|words| words.checked_mul(4))
+        .filter(|len| (PREAMBLE..=MAX_HALF).contains(len))
+        .ok_or(Damage::Directory)?;
+    let head = read_at(file, base, len).ok_or(Damage::Directory)?;
+    Ok(Digest {
+        mapped: preamble[4] & MAPPED != 0,
+        version: String::from_utf8_lossy(version(&preamble)).into_owned(),
+        base,
+        other,
+        entries: descriptions(&head).ok_or(Damage::Directory)?,
+    })
+}
+
+fn descriptions(head: &[u8]) -> Option<Vec<Description>> {
+    let mut entries = Vec::new();
+    let mut pos = HEADER;
+    // The first word of the first entry doubles as the directory's length.
+    while pos < head.len() {
+        if entries.len() == MAX_ENTRIES {
+            return None;
+        }
+        let next = pos.checked_add(number(head, pos + 16)?.checked_mul(4)?)?;
+        // The name has to fit before the next entry, so every entry moves the
+        // position on and the walk ends.
+        let names = head.get(pos + DESCRIPTION..next.min(head.len()))?;
+        let label = names[..names.iter().position(|&b| b == 0)?].to_vec();
+        let flags = number(head, pos + 20)?;
+        let tail = flags >> 2;
+        if tail > label.len() {
+            return None;
+        }
+        entries.push(Description {
+            label,
+            tail,
+            style: match flags & 3 {
+                0 => Style::Inherit,
+                2 => Style::Zsh,
+                _ => Style::Ksh,
+            },
+            start: number(head, pos)? as u64 * 4,
+            len: number(head, pos + 4)?,
+            patterns: number(head, pos + 8)?,
+            code_len: number(head, pos + 12)?,
+        });
+        pos = next;
+    }
+    Some(entries)
+}
+
+impl Description {
+    /// Read the program from the copy that starts at `base`. zsh checks only
+    /// the number of patterns, and reads out of bounds when the strings do
+    /// not follow the code.
+    fn program(
+        &self,
+        file: &mut (impl Read + Seek),
+        base: u64,
+        word: fn([u8; 4]) -> u32,
+    ) -> Checked<Program> {
+        let implausible = || Damage::Description(String::from_utf8_lossy(self.name()).into_owned());
+        if self.patterns > self.len / 4 {
+            return Err(implausible());
+        }
+        if self.len > MAX_HALF {
+            return Err(Damage::Foreign);
+        }
+        let mut bytes = read_at(file, base + self.start, self.len).ok_or(Damage::Foreign)?;
+        if self.code_len > self.len || !self.code_len.is_multiple_of(4) {
+            return Err(implausible());
+        }
+        let strings = bytes.split_off(self.code_len);
+        let (code, _) = bytes.as_chunks::<4>();
+        Ok(Program {
+            code: code.iter().map(|&bytes| word(bytes)).collect(),
+            strings,
+        })
+    }
 }
 
 /// Sourcing still reads the requested script, so a writable sibling cannot
-/// replace its contents. Check the two copies for damage.
-pub(super) fn damaged_sidecar(plain: &Path) -> bool {
+/// replace its contents. Say what zsh would about a damaged one, and also
+/// when its two copies of the program differ.
+pub(super) fn damaged_sidecar(plain: &Path, label: &str) -> Option<String> {
     let mut name = plain.as_os_str().to_owned();
     name.push(".zwc");
     let path = Path::new(&name);
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) || !preferred(path, plain) {
-        return false;
+        return None;
     }
-    let Ok(file) = File::open(path) else {
-        return false;
+    let mut file = open(path, &HashSet::new()).ok()?;
+    let base = plain.file_name()?.as_encoded_bytes();
+    let compare = |file: &mut File| {
+        let digest = read_directory(file)?;
+        let entry = digest.find(base)?;
+        let ours = entry.program(file, digest.base, u32::from_le_bytes)?;
+        let theirs = entry.program(file, digest.other, u32::from_be_bytes)?;
+        if ours.code != theirs.code || ours.strings != theirs.strings {
+            let name = String::from_utf8_lossy(base).into_owned();
+            return Err(Damage::Description(name));
+        }
+        Ok(())
     };
-    let Ok(bytes) = read_file(file, path) else {
-        return false;
-    };
-    bytes.starts_with(MAGIC) && parse(&bytes).is_none()
+    compare(&mut file).err()?.notice(&format!("{label}.zwc"))
 }
 
 fn preferred(zwc: &Path, plain: &Path) -> bool {
@@ -623,8 +887,8 @@ fn encode(entries: &[Entry], mapped: Option<bool>) -> Result<Vec<u8>> {
         // Flags and the 24-bit displacement are byte fields, never swapped.
         out.push(u8::from(mapped.unwrap_or(len >= 4096)) | if other { OTHER } else { 0 });
         out.extend(&len.to_le_bytes()[..3]);
-        out.extend(VERSION);
-        out.resize(out.len() + HEADER - 8 - VERSION.len(), 0);
+        out.extend(ZSH_VERSION.as_bytes());
+        out.resize(out.len() + HEADER - 8 - ZSH_VERSION.len(), 0);
         let mut offset = head;
         for entry in entries {
             let p = &entry.program;
@@ -651,95 +915,6 @@ fn encode(entries: &[Entry], mapped: Option<bool>) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
-}
-
-fn parse(bytes: &[u8]) -> Option<Digest> {
-    let (&flags, displacement) = bytes.get(4..8)?.split_first()?;
-    let len = u32::from_le_bytes([displacement[0], displacement[1], displacement[2], 0]) as usize;
-    if len * 2 != bytes.len() || len < HEADER + DESCRIPTION || flags & !MAPPED != 0 {
-        return None;
-    }
-    let (native, other) = bytes.split_at(len);
-    if !native.starts_with(MAGIC)
-        || other[..4] != [4, 5, 6, 7]
-        || other[4] != flags | OTHER
-        || native[5..HEADER] != other[5..HEADER]
-        || !native[8..].starts_with(b"5.9\0")
-    {
-        return None;
-    }
-    // Only numeric words are byte-swapped. zsh leaves the padding after
-    // names and strings unspecified, so compare just the data.
-    let number = |at: usize| -> Option<usize> {
-        let word = u32::from_le_bytes(native.get(at..at + 4)?.try_into().ok()?);
-        (other[at..at + 4] == word.to_be_bytes()).then_some(word as usize)
-    };
-    let mut pos = HEADER;
-    let head = number(pos)?.checked_mul(4)?;
-    if head > len {
-        return None;
-    }
-    let mut start = head;
-    let mut entries = Vec::new();
-    while pos < head {
-        if entries.len() == MAX_ENTRIES || number(pos)? != start / 4 {
-            return None;
-        }
-        let size = number(pos + 4)?;
-        let patterns = number(pos + 8)?;
-        let code_len = number(pos + 12)?;
-        let next = pos.checked_add(number(pos + 16)?.checked_mul(4)?)?;
-        let bits = number(pos + 20)?;
-        if next > head
-            || next <= pos + DESCRIPTION
-            || next - pos > DESCRIPTION + MAX_NAME + 4
-            || size > len - start
-            || code_len < 4
-            || code_len > size
-            || code_len % 4 != 0
-            || patterns > code_len / 4
-        {
-            return None;
-        }
-        let names = &native[pos + DESCRIPTION..next];
-        let end = names.iter().position(|&b| b == 0)?;
-        if end > MAX_NAME || names[..=end] != other[pos + DESCRIPTION..=pos + DESCRIPTION + end] {
-            return None;
-        }
-        let label = names[..end].to_vec();
-        let style = match bits & 3 {
-            0 => Style::Inherit,
-            1 => Style::Ksh,
-            2 => Style::Zsh,
-            _ => return None,
-        };
-        let code = (start..start + code_len)
-            .step_by(4)
-            .map(|at| number(at).map(|n| n as u32))
-            .collect::<Option<Vec<_>>>()?;
-        let strings = &native[start + code_len..start + size];
-        if code.last() != Some(&0) || strings != &other[start + code_len..start + size] {
-            return None;
-        }
-        let entry = Entry {
-            label,
-            style,
-            program: Program {
-                code,
-                strings: strings.to_vec(),
-            },
-        };
-        if entry.name().is_empty() || entry.label.len() - entry.name().len() != bits >> 2 {
-            return None;
-        }
-        entries.push(entry);
-        start += size.next_multiple_of(4);
-        pos = next;
-    }
-    (start == len && !entries.is_empty()).then_some(Digest {
-        entries,
-        mapped: flags & MAPPED != 0,
-    })
 }
 
 // Each instruction has a five-bit opcode. Command arguments are references
@@ -880,7 +1055,7 @@ impl Program {
                 }
                 self.code.extend([
                     header | 0x400 | ((words + 2) << 11),
-                    SUBLIST,
+                    0, // line number
                     FUNCTION | (words << 5),
                     1,
                 ]);
@@ -1040,35 +1215,15 @@ fn tokenize(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl Program {
-    fn source(&self, name: &[u8], style: Style) -> Option<Vec<u8>> {
+    fn source(&self) -> Option<Vec<u8>> {
         let mut reader = Decoder {
             code: &self.code,
             strings: &self.strings,
         };
         let mut out = Vec::new();
-        let defines_self = reader.list(&mut out, name, 0)?;
-        if reader.code != [0] {
+        reader.list(&mut out, 0)?;
+        if reader.code != [0] || out.len() > MAX_SOURCE {
             return None;
-        }
-        // The existing function loader recognizes a single definition in
-        // either mode. Wrap explicit styles so fpath and -w agree even if
-        // the caller has a different KSH_AUTOLOAD setting.
-        let single_definition = defines_self && self.code[0] & 0x200 != 0;
-        if style != Style::Inherit && !single_definition && simple_name(name) {
-            let mut wrapped = name.to_vec();
-            wrapped.extend(b"() {\n");
-            wrapped.extend(out);
-            if style == Style::Ksh {
-                if defines_self {
-                    wrapped.push(b'\\');
-                    wrapped.extend(name);
-                    wrapped.extend(b" \"$@\"\n");
-                } else {
-                    wrapped.extend(b"return 1\n");
-                }
-            }
-            wrapped.extend(b"}\n");
-            return Some(wrapped);
         }
         Some(out)
     }
@@ -1087,6 +1242,9 @@ impl Decoder<'_> {
     }
 
     fn word(&mut self, out: &mut Vec<u8>) -> Option<()> {
+        if out.len() > MAX_SOURCE {
+            return None;
+        }
         let reference = self.next()?;
         let inline = (reference >> 3).to_le_bytes();
         let mut bytes = if reference & 2 != 0 {
@@ -1101,9 +1259,6 @@ impl Decoder<'_> {
             bytes = tail;
             if byte == 0 {
                 return Some(());
-            }
-            if out.len() >= zeta_lex::MAX_SOURCE_BYTES as usize {
-                return None;
             }
             out.push(match byte {
                 META => {
@@ -1191,13 +1346,13 @@ impl Decoder<'_> {
                         out.extend(b"el");
                     }
                     out.extend(b"if ");
-                    self.list(out, &[], depth + 1)?;
+                    self.list(out, depth + 1)?;
                     out.extend(b"then\n");
                 }
                 0x71 => out.extend(b"else\n"),
                 _ => return None,
             }
-            self.list(out, &[], depth + 1)?;
+            self.list(out, depth + 1)?;
             if self.code.len() != remaining {
                 return None;
             }
@@ -1229,89 +1384,117 @@ impl Decoder<'_> {
         Some(())
     }
 
-    fn list(&mut self, out: &mut Vec<u8>, name: &[u8], depth: usize) -> Option<bool> {
+    fn statement(&mut self, out: &mut Vec<u8>, depth: usize, simple: bool) -> Option<()> {
+        let op = self.code.first()? & 31;
+        if op == CONDITION {
+            self.test_expression(out)?;
+        } else if op == ARITHMETIC {
+            self.next()?;
+            out.extend(b"(( ");
+            self.word(out)?;
+            out.extend(b" ))");
+        } else if op == FUNCTION {
+            let size = (self.next()? >> 5) as usize;
+            if self.next()? != 1 {
+                return None;
+            }
+            self.word(out)?;
+            out.extend(b"() {\n");
+            let offset = self.next()? as usize;
+            let len = self.next()? as usize;
+            self.next()?;
+            self.next()?;
+            let (code, rest) = self.code.split_at_checked(size.checked_sub(6)?)?;
+            let strings = self.strings.get(offset..offset.checked_add(len)?)?;
+            let mut body = Decoder { code, strings };
+            body.list(out, depth + 1)?;
+            if body.code != [0] {
+                return None;
+            }
+            self.code = rest;
+            out.push(b'}');
+            return Some(());
+        } else if simple || op == ASSIGN {
+            self.command(out)?;
+        } else {
+            loop {
+                let pipe = self.next()?;
+                if pipe & 31 != PIPE {
+                    return None;
+                }
+                let next = if pipe & 0x20 != 0 {
+                    let skip = (self.next()? as usize).checked_sub(1)?;
+                    Some(self.code.len().checked_sub(skip)?)
+                } else {
+                    None
+                };
+                if self.code.first()? & 31 == IF {
+                    self.conditional(out, depth)?;
+                } else {
+                    self.command(out)?;
+                }
+                let Some(next) = next else {
+                    break;
+                };
+                if self.code.len() != next {
+                    return None;
+                }
+                out.extend(b" | ");
+            }
+        }
+        Some(())
+    }
+
+    fn list(&mut self, out: &mut Vec<u8>, depth: usize) -> Option<()> {
         if depth > 64 {
             return None;
         }
-        let mut defines_self = false;
         if self.code.first() == Some(&0) {
-            return Some(false);
+            return Some(());
         }
         loop {
             let list = self.next()?;
-            if list & 31 != LIST || out.len() >= zeta_lex::MAX_SOURCE_BYTES as usize {
+            if list & 31 != LIST || out.len() >= MAX_SOURCE {
                 return None;
             }
-            loop {
-                let sub = self.next()?;
-                if sub & 31 != SUBLIST {
+            // Decode forward, using jump lengths only to check the boundaries
+            // reached by consumption. No offset can rewind the decoder.
+            if list & 0x400 != 0 {
+                let end = self.code.len().checked_sub((list >> 11) as usize)?;
+                self.next()?; // line number
+                self.statement(out, depth, true)?;
+                if self.code.len() != end {
                     return None;
                 }
-                if sub & 0x100 != 0 {
-                    out.extend(b"! ");
-                }
-                let op = self.code.first()? & 31;
-                if op == CONDITION {
-                    self.test_expression(out)?;
-                } else if op == ARITHMETIC {
-                    self.next()?;
-                    out.extend(b"(( ");
-                    self.word(out)?;
-                    out.extend(b" ))");
-                } else if op == FUNCTION {
-                    let size = (self.next()? >> 5) as usize;
-                    if self.next()? != 1 {
+            } else {
+                loop {
+                    let sub = self.next()?;
+                    if sub & 31 != SUBLIST {
                         return None;
                     }
-                    let start = out.len();
-                    self.word(out)?;
-                    defines_self |= &out[start..] == name;
-                    out.extend(b"() {\n");
-                    let offset = self.next()? as usize;
-                    let len = self.next()? as usize;
-                    self.next()?;
-                    self.next()?;
-                    let (code, rest) = self.code.split_at_checked(size.checked_sub(6)?)?;
-                    let strings = self.strings.get(offset..offset.checked_add(len)?)?;
-                    let mut body = Decoder { code, strings };
-                    body.list(out, &[], depth + 1)?;
-                    if body.code != [0] {
+                    let end = self.code.len().checked_sub((sub >> 10) as usize)?;
+                    if sub & 0x100 != 0 {
+                        out.extend(b"! ");
+                    }
+                    let simple = sub & 0x200 != 0;
+                    if simple {
+                        self.next()?; // line number
+                    }
+                    self.statement(out, depth, simple)?;
+                    if self.code.len() != end {
                         return None;
                     }
-                    self.code = rest;
-                    out.push(b'}');
-                } else if op == ASSIGN {
-                    self.command(out)?;
-                } else {
-                    loop {
-                        let pipe = self.next()?;
-                        if pipe & 31 != PIPE {
-                            return None;
-                        }
-                        if pipe & 0x20 != 0 {
-                            self.next()?;
-                        }
-                        if self.code.first()? & 31 == IF {
-                            self.conditional(out, depth)?;
-                        } else {
-                            self.command(out)?;
-                        }
-                        if pipe & 0x20 == 0 {
-                            break;
-                        }
-                        out.extend(b" | ");
+                    match sub & 0x60 {
+                        0 => break,
+                        0x20 => out.extend(b" && "),
+                        0x40 => out.extend(b" || "),
+                        _ => return None,
                     }
-                }
-                match sub & 0x60 {
-                    0 => break,
-                    0x20 => out.extend(b" && "),
-                    0x40 => out.extend(b" || "),
-                    _ => return None,
                 }
             }
             out.push(b'\n');
             if list & 0x200 != 0 {
-                return Some(defines_self);
+                return Some(());
             }
         }
     }
@@ -1413,9 +1596,20 @@ mod tests {
         let (status, _, err) = crate::tests::eval_at("zcompile -M native", root);
         assert_eq!(status.last, 0, "{err}");
         bytes[79] = 0;
+        let version = super::ZSH_VERSION.as_bytes();
+        for half in [0, 136] {
+            bytes[half + 8..][..version.len()].copy_from_slice(version);
+        }
         assert_eq!(std::fs::read(file).unwrap(), bytes);
-        for end in 0..bytes.len() {
-            assert!(super::parse(&bytes[..end]).is_none());
+        for end in 0..bytes.len() / 2 {
+            let mut cut = std::io::Cursor::new(&bytes[..end]);
+            if let Ok(digest) = super::read_directory(&mut cut) {
+                let [entry] = digest.entries.as_slice() else {
+                    panic!("one function was compiled");
+                };
+                let program = entry.program(&mut cut, digest.base, u32::from_le_bytes);
+                assert!(program.is_err() || end >= 80 + entry.len, "{end}");
+            }
         }
     }
 
@@ -1448,10 +1642,10 @@ mod tests {
             ("lazy", Style::Zsh, "deferred"),
         ] {
             let name = name.as_bytes();
-            let entry = sh.compile_defined_one(name, &opts).unwrap();
+            let entry = sh.compile_defined_one(name, &opts, &fds).unwrap();
             assert_eq!(entry.name(), name);
             assert!(entry.style == style);
-            let source = entry.program.source(name, entry.style).unwrap();
+            let source = entry.program.source().unwrap();
             assert!(String::from_utf8_lossy(&source).contains(expected));
             assert!(std::sync::Arc::ptr_eq(&before[name], &sh.functions[name]));
         }
@@ -1471,7 +1665,7 @@ mod tests {
         );
         assert_eq!(
             (status.last, out.as_str(), err.as_str()),
-            (0, "zwc file (read) for zsh-5.9\nalpha\nbeta\n", "")
+            (0, "zwc file (read) for zsh-5.9.3\nalpha\nbeta\n", "")
         );
         let (status, out, err) =
             crate::tests::eval_at("fpath=(./pack.zwc); autoload alpha beta; alpha; beta", root);
@@ -1543,7 +1737,7 @@ mod tests {
             (status.last, out.as_str(), err.as_str()),
             (
                 0,
-                "zwc file (read) for zsh-5.9\ninit\nself\nsetup\nhello test\nhello again\nself\n",
+                "zwc file (read) for zsh-5.9.3\ninit\nself\nsetup\nhello test\nhello again\nself\n",
                 ""
             )
         );
@@ -1559,7 +1753,7 @@ mod tests {
             (status.last, out.as_str(), err.as_str()),
             (
                 0,
-                "zwc file (mapped) for zsh-5.9\nfn\nzwc file (read) for zsh-5.9\nfn\n",
+                "zwc file (mapped) for zsh-5.9.3\nfn\nzwc file (read) for zsh-5.9.3\nfn\n",
                 ""
             )
         );
@@ -1689,12 +1883,12 @@ mod tests {
         assert_eq!(
             out,
             concat!(
-                "zwc file (read) for zsh-5.9\nhello\n",
-                "zwc file (read) for zsh-5.9\npack/one\npack/two\n",
-                "zwc file (mapped) for zsh-5.9\nhello\n",
-                "zwc file (read) for zsh-5.9\nhello\n",
-                "zwc file (read) for zsh-5.9\nalpha\n",
-                "zwc file (read) for zsh-5.9\ngamma\n"
+                "zwc file (read) for zsh-5.9.3\nhello\n",
+                "zwc file (read) for zsh-5.9.3\npack/one\npack/two\n",
+                "zwc file (mapped) for zsh-5.9.3\nhello\n",
+                "zwc file (read) for zsh-5.9.3\nhello\n",
+                "zwc file (read) for zsh-5.9.3\nalpha\n",
+                "zwc file (read) for zsh-5.9.3\ngamma\n"
             ),
             "{err}"
         );
@@ -1715,7 +1909,7 @@ mod tests {
         let (status, out, err) = crate::tests::eval_at("zcompile -t version.zwc", root);
         assert_eq!(status.last, 1, "{out}{err}");
         assert!(
-            err.contains("zwc file has wrong version (zsh-5.8): version.zwc"),
+            err.contains("zwc file has wrong version (zsh-5.8.3): version.zwc"),
             "{err}"
         );
         assert!(out.is_empty(), "{out}");
@@ -1727,7 +1921,7 @@ mod tests {
         let (status, out, err) = crate::tests::eval_at("zcompile -t hello.zwc", root);
         assert_eq!(
             (status.last, out.as_str(), err.as_str()),
-            (0, "zwc file (read) for zsh-5.9\nhello\n", "")
+            (0, "zwc file (read) for zsh-5.9.3\nhello\n", "")
         );
     }
 
@@ -1864,3 +2058,7 @@ mod tests {
         assert!(err.contains("function definition file not found"), "{err}");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/zwc_corrupt.rs"]
+mod zwc_corrupt;

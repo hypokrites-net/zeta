@@ -8,6 +8,26 @@ use std::{
 
 type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
 
+/// Find the file named on the shell command line. Script input only needs
+/// to be readable and PATH entries are tried with the literal file name.
+pub(super) fn script_path(
+    cwd: &Path,
+    name: &OsStr,
+    search_path: impl Iterator<Item = PathBuf>,
+) -> Option<PathBuf> {
+    let direct = cwd.join(name);
+    let exists = |path: &Path| path.metadata().is_ok_and(|meta| !meta.is_dir());
+    if exists(&direct) {
+        return Some(direct);
+    }
+    if Path::new(name).file_name() != Some(name) {
+        return None;
+    }
+    search_path
+        .map(|dir| cwd.join(dir).join(name))
+        .find(|path| exists(path))
+}
+
 #[cfg(windows)]
 pub(super) fn normalize_path_list(path: &mut [u8]) {
     // Convert zsh's colon separators for Windows path list consumers.
@@ -994,7 +1014,7 @@ mod tests {
     fn reporting_function_and_literal_option() {
         let dir = tempfile::tempdir().unwrap();
         let (status, out, err) = crate::tests::eval_at(
-            "path=(); greet() { print hello; }; whence -c greet; which -v greet; hash -- -v=literal; whence -- -v",
+            "path=(); greet() { print hello; }; whence -c greet; whence -v greet; hash -- -v=literal; whence -- -v",
             dir.path(),
         );
         assert_eq!(status.last, 0);

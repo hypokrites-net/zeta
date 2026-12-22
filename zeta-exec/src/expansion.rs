@@ -273,10 +273,14 @@ fn temp_prefix_file(cwd: &Path, prefix: Option<&[u8]>) -> Result<tempfile::Named
         Some(i) => (&bytes[..=i], &bytes[i + 1..]),
         None => (&b"."[..], bytes),
     };
-    Ok(tempfile::Builder::new()
-        .prefix(word::native(name)?)
-        .rand_bytes(6)
-        .tempfile_in(cwd.join(word::native(dir)?))?)
+    let name = word::native(name)?;
+    let dir = cwd.join(word::native(dir)?);
+    Ok(temp::create(&dir, || {
+        tempfile::Builder::new()
+            .prefix(&name)
+            .rand_bytes(6)
+            .tempfile_in(&dir)
+    })?)
 }
 
 #[test]
@@ -660,6 +664,7 @@ impl Field {
                     &self.bytes[start..at],
                     extended,
                     start == 0,
+                    "",
                 ));
             }
             if at < self.bytes.len() {
@@ -826,6 +831,19 @@ impl Field {
     }
     pub(super) fn assignment_pattern(&self, extended: bool) -> bool {
         self.bytes != b"[" && glob::magic(&self.pattern(true), extended)
+    }
+    pub(super) fn rm_star_directory(&self) -> Option<&[u8]> {
+        let prefix = self.bytes.strip_suffix(b"*")?;
+        if self.syntax.last() != Some(&prefix.len()) {
+            return None;
+        }
+        match prefix {
+            b"" | b"/" => Some(prefix),
+            b"\\" | [_, b':', b'/' | b'\\'] if cfg!(windows) => Some(prefix),
+            [dir @ .., b'/'] => Some(dir),
+            [dir @ .., b'\\'] if cfg!(windows) => Some(dir),
+            _ => None,
+        }
     }
     pub(super) fn filenames(
         self,
@@ -1167,21 +1185,23 @@ pub(super) fn display_quoted(word: &[u8], extended: bool, rc_quotes: bool) -> Ve
     out
 }
 
-fn quote_parameter(word: &[u8], extended: bool) -> Vec<u8> {
+pub(super) fn quote_parameter(word: &[u8], extended: bool, extra: &str) -> Vec<u8> {
     if word.is_empty() {
         return b"''".to_vec();
     }
-    quote_parameter_run(word, extended, true)
+    quote_parameter_run(word, extended, true, extra)
 }
 
-fn quote_parameter_run(word: &[u8], extended: bool, initial: bool) -> Vec<u8> {
+fn quote_parameter_run(word: &[u8], extended: bool, initial: bool, extra: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for chunk in word.utf8_chunks() {
         for c in chunk.valid().chars() {
             if c.is_control() {
                 out.extend(dollar_quote(c.encode_utf8(&mut [0; 4]).as_bytes(), false));
             } else {
-                if c.is_ascii() && needs_backslash(c as u8, initial && out.is_empty(), extended) {
+                if extra.contains(c)
+                    || c.is_ascii() && needs_backslash(c as u8, initial && out.is_empty(), extended)
+                {
                     out.push(b'\\');
                 }
                 out.extend(c.encode_utf8(&mut [0; 4]).bytes());
@@ -1291,7 +1311,13 @@ impl Shell<'_> {
             )
             .is_some()
         {
-            let names = self.expand_words(&[word], fds)?;
+            // A failed glob (including NOMATCH) stops expansion even when
+            // the condition's exit status would otherwise be ignored.
+            let names = self.expand_words(&[word], fds).inspect_err(|error| {
+                if !error.fatal && self.jump.is_none() {
+                    self.abort_expansion();
+                }
+            })?;
             return Ok(names.join(self.join_separator().as_slice()));
         }
         self.scalar(word, fds)
@@ -1376,7 +1402,7 @@ impl Shell<'_> {
             if self.output_spools.0.len() >= 64 {
                 return Err(Fault::error("too many output substitutions"));
             }
-            let (reader, path) = tempfile::NamedTempFile::new()?.into_parts();
+            let (reader, path) = temp::named()?.into_parts();
             let mut input = fds.clone();
             input.insert(0, Some(Arc::new(reader)));
             let mut child = self.subshell(false);
@@ -1403,7 +1429,7 @@ impl Shell<'_> {
                 let prefix = self.get("TMPPREFIX").map(Data::scalar);
                 temp_prefix_file(&self.cwd, prefix.as_deref())?
             } else {
-                tempfile::NamedTempFile::new()?
+                temp::named()?
             }
             .into_parts();
             let mut output = fds.clone();
@@ -2695,6 +2721,7 @@ impl Shell<'_> {
                 | "widgets"
                 | "options"
                 | "mapfile"
+                | "terminfo"
                 | ".zle.hlgroups"
                 | ".zle.sgr"
                 | ".zle.esc"
@@ -2771,6 +2798,7 @@ impl Shell<'_> {
                             self.mapfile_read(&key)
                         }
                     }
+                    "terminfo" => self.terminal_entry().get(&key).cloned(),
                     ".zle.hlgroups" => self.hlgroups.get(&key).cloned(),
                     ".zle.sgr" => self.hlgroup_sgr(&key),
                     ".zle.esc" => self.hlgroup_esc(&key),
@@ -2865,6 +2893,8 @@ impl Shell<'_> {
                 } else {
                     value.map(params::Value::into_data)
                 }
+            } else if flags.contains('P') {
+                self.indirect_parameter_name(name)
             } else {
                 self.parameter_table(name, direct_keys)
             }
@@ -3113,7 +3143,7 @@ impl Shell<'_> {
             let right = self.get(rhs);
             if self.options.contains_id(opt!("nounset")) && (!set || right.is_none()) {
                 let missing = if !set { name } else { rhs };
-                return Err(Fault::error(format!("{missing}: parameter not set")));
+                return Err(self.missing_parameter(missing));
             }
             // Quotes join the left operand before zipping unless (@) was
             // supplied. The resulting pairs are still separate words.
@@ -3290,7 +3320,7 @@ impl Shell<'_> {
                 },
             )?;
             if !set && self.options.contains_id(opt!("nounset")) {
-                return Err(Fault::error(format!("{name}: parameter not set")));
+                return Err(self.missing_parameter(name));
             }
             let pat = compile_match(self, &pat)?;
             // zsh tries an empty match before scanning forward for the
@@ -3437,7 +3467,7 @@ impl Shell<'_> {
         } else if !rest.is_empty() {
             return Err(Fault::error("bad substitution"));
         } else if !set && self.options.contains_id(opt!("nounset")) {
-            return Err(Fault::error(format!("{name}: parameter not set")));
+            return Err(self.missing_parameter(name));
         }
         let multibyte = self.options.contains_id(opt!("multibyte"));
         if flags.contains('#') {
@@ -3514,6 +3544,12 @@ impl Shell<'_> {
             if !set && !self.variables.get(name).is_some_and(|p| p.declared) {
                 return Ok(Data::Scalar(Vec::new()));
             }
+            if self.curses_parameter(name) {
+                let param = self.current(name);
+                return Ok(Data::Scalar(
+                    self.binding_type(name, Some(&param), false).into_bytes(),
+                ));
+            }
             if self.table_parameter(name).is_some()
                 || !self.variables.contains_key(name)
                     && self.modules.available('p', name)
@@ -3524,7 +3560,8 @@ impl Shell<'_> {
                 ));
             }
             let param = self.current(name);
-            let kind = match data {
+            let special = params::readonly_special(name) && !param.hide_special;
+            let kind = match if special { &param.data } else { &data } {
                 Data::Association(_) => "association",
                 Data::Array(_) => "array",
                 _ => match param.number {
@@ -3550,17 +3587,29 @@ impl Shell<'_> {
             if let Some(upper) = param.case {
                 text.push_str(if upper { "-upper" } else { "-lower" });
             }
-            if param.tied_to.is_some() {
+            if special || param.readonly {
+                text.push_str("-readonly");
+            }
+            if param.hide_special && params::readonly_special(name) {
+                text.push_str("-hide");
+            }
+            if param.tied_to.is_some()
+                || special && matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context")
+            {
                 text.push_str("-tied");
             }
             if param.exported {
                 text.push_str("-export");
             }
-            if param.database.is_some() {
-                text.push_str("-special");
-            }
             if param.unique {
                 text.push_str("-unique");
+            }
+            if special
+                || param.database.is_some()
+                || params::terminal_dimension(name) && !param.hide_special
+                || self.is_path_tie(name)
+            {
+                text.push_str("-special");
             }
             return Ok(Data::Scalar(text.into_bytes()));
         }
@@ -3814,7 +3863,7 @@ impl Shell<'_> {
                 single.push(b'\'');
                 *field = single;
             } else if flags.contains('q') {
-                *field = quote_parameter(field, self.options.contains_id(opt!("extendedglob")));
+                *field = quote_parameter(field, self.options.contains_id(opt!("extendedglob")), "");
             }
         }
         if flags.contains('z') {
@@ -4271,3 +4320,7 @@ mod d03procsubst;
 #[cfg(test)]
 #[path = "tests/e01_sh_expansion.rs"]
 mod e01_sh_expansion;
+
+#[cfg(test)]
+#[path = "tests/d02_glob_in_conditions.rs"]
+mod d02_glob_in_conditions;

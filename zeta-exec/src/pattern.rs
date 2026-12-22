@@ -837,9 +837,13 @@ impl Node {
                 }
                 out
             }
+            // A transposition must stay within one contiguous literal run.
+            // Groups share the edit count, but cannot inherit or return half a swap.
+            Self::Group(..) if s.pending => vec![],
             Self::Group(inner, group) => {
                 let start = s.pos;
                 let mut states = inner.advance(input, s, work)?;
+                states.retain(|end| !end.pending);
                 if let Some(group) = group {
                     for end in &mut states {
                         end.groups[*group] = Some(start..end.pos);
@@ -1217,6 +1221,12 @@ impl Pattern {
     pub fn matches(&self, input: &[u8]) -> bool {
         matches!(self.filename_match(input, 0, false), Ok(Some(_)))
     }
+    pub(crate) fn capture_ranges(&self, input: &str) -> Option<Vec<Option<Range<usize>>>> {
+        self.matched(&chars(input.as_bytes()), 0, End::Full, 0, false)
+            .ok()
+            .flatten()
+            .map(|state| state.groups)
+    }
     /// `matches` on input already decoded the way `chars` decodes it.
     pub(crate) fn matches_chars(&self, input: &[Unit]) -> bool {
         matches!(self.matched(input, 0, End::Full, 0, false), Ok(Some(_)))
@@ -1313,6 +1323,92 @@ impl Shell<'_> {
             }
         }
         Ok(Some(state.pos))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pattern(source: &str) -> Pattern {
+        Pattern::compile(source.as_bytes(), true, Flags::default()).unwrap()
+    }
+
+    #[test]
+    fn case_flags_restore_the_enclosing_mode() {
+        let pat = pattern("((#i)a((#l)bC)((#I)d)e)f");
+        assert!(pat.matches(b"ABCdEf"));
+        for word in [b"ABcdEf", b"ABCDEf", b"ABCdEF"] {
+            assert!(!pat.matches(word));
+        }
+    }
+
+    #[test]
+    fn approximate_counts_share_a_budget_across_groups() {
+        let pat = pattern("(#a2)(ab|cd)ef");
+        assert!(pat.matches(b"bafe"));
+        assert!(pat.matches(b"aebf"));
+        assert!(!pat.matches(b"aebX"));
+        assert!(!pattern("(#a1)(ab|cd)ef").matches(b"aebf"));
+    }
+
+    #[test]
+    fn approximate_swap_cannot_enter_a_group() {
+        assert!(!pattern("(#a1)ab(ef|gh)").matches(b"aebf"));
+        assert!(pattern("(#a2)ab(ef|gh)").matches(b"aebf"));
+    }
+
+    #[test]
+    fn anchors_bound_a_path_component() {
+        let pat = pattern("*((#s)|/)test((#e)|/)*");
+        for word in ["test", "test/a", "a/test", "a/test/b"] {
+            assert!(pat.matches(word.as_bytes()));
+        }
+        for word in ["atest", "testb", "a/atest/b"] {
+            assert!(!pat.matches(word.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn ksh_groups_match_once_then_zero_or_more() {
+        let pat = Pattern::compile(
+            b"@(a|b)*(cd|e)",
+            false,
+            Flags {
+                ksh: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(pat.matches(b"a"));
+        assert!(pat.matches(b"bcdecd"));
+        assert!(!pat.matches(b"cd"));
+        assert!(!pat.matches(b"ab"));
+    }
+
+    #[test]
+    fn backreferences_record_character_offsets_and_last_iteration() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session =
+            crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        let pat = pattern("(#bm)?([ab])#(x)#");
+        assert!(sh.match_pattern(&pat, "éab".as_bytes(), &fds).unwrap());
+        assert!(!sh.match_pattern(&pat, b"", &fds).unwrap());
+        for (name, first, second) in [
+            ("match", "b", ""),
+            ("mbegin", "3", "-1"),
+            ("mend", "3", "-1"),
+        ] {
+            let Data::Array(values) = sh.get(name).unwrap() else {
+                panic!("{name}")
+            };
+            assert_eq!(values.as_slice(), [first.as_bytes(), second.as_bytes()]);
+        }
+        for (name, value) in [("MATCH", "éab"), ("MBEGIN", "1"), ("MEND", "3")] {
+            assert_eq!(sh.get(name).unwrap().scalar(), value.as_bytes());
+        }
     }
 }
 

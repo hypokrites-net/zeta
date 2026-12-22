@@ -98,17 +98,23 @@ pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
 pub(crate) use os::{check_access, file_access, id_name, identity, identity_name};
 #[cfg(unix)]
 pub(crate) use unix::{
-    exit_continuation, fork_continuation, fork_substitution, release_worker_descriptors,
-    single_threaded, start_monitor, substitution_fd,
+    ShellTerminal, exit_continuation, fork_continuation, fork_substitution,
+    release_worker_descriptors, set_user_id, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
-pub(crate) use windows::{ancestor_access, handle_access};
+pub(crate) struct ShellTerminal;
+#[cfg(windows)]
+pub(crate) fn start_monitor(_interactive: bool) -> io::Result<Option<ShellTerminal>> {
+    Ok(current_terminal_modes().map(|_| ShellTerminal))
+}
+#[cfg(windows)]
+pub(crate) use windows::{ancestor_access, check_handle_access, handle_access, handle_owned};
 #[cfg(windows)]
 pub(crate) use windows::{
     check_history_replacement, create_private_history, private_history, same_history_file,
 };
 #[cfg(windows)]
-pub(crate) use windows::{cooked_input, pty_stdio, receive_fd, system_directory};
+pub(crate) use windows::{console_key, cooked_input, pty_stdio, receive_fd, system_directory};
 #[cfg(windows)]
 pub(crate) use windows::{
     create_cache_dir, create_cache_file, private_acl, private_cache_directory,
@@ -260,8 +266,13 @@ pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
         t.tm_min,
     ))
 }
-#[allow(unsafe_code)]
 pub(crate) fn calendar_time(start: u64, utc: bool) -> Option<libc::tm> {
+    calendar_time_signed(start.try_into().ok()?, utc)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn calendar_time_signed(start: i64, utc: bool) -> Option<libc::tm> {
+    #[allow(clippy::useless_conversion)] // time_t width depends on the target.
     let stamp: libc::time_t = start.try_into().ok()?;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: each reentrant CRT function initializes local on success. The timestamp
@@ -1149,7 +1160,9 @@ fn locate_open_directory(file: &std::fs::File) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-use windows::locate_open_directory;
+pub(crate) use windows::open_file_path;
+#[cfg(windows)]
+use windows::open_file_path as locate_open_directory;
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn locate_open_directory(_file: &std::fs::File) -> io::Result<PathBuf> {

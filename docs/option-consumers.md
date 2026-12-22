@@ -35,17 +35,23 @@ T1592 activated `warnnestedvar`: a function that sets a parameter from an
 enclosing scope warns as zsh check_warn_pm does (not for specials,
 subscripted elements or typeset).
 
-These 50 names remain state only. Scripts can inspect their values, but
+T1613r extended `continueonerror` to resume at the next input event after an
+expansion error in a script or on standard input. `pathscript` searches PATH
+for a bare script operand after checking the current directory.
+`printexitvalue` reports failures from standard input, including foreground
+external commands on Windows.
+
+These 46 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
 alwaystoend appendcreate autonamedirs autoparamkeys autoparamslash
 autoremoveslash autoresume bgnice casepaths combiningchars
-completealiases completeinword continueonerror cshjunkiehistory dvorak
+completealiases completeinword cshjunkiehistory dvorak
 emacs flowcontrol globcomplete histallowclobber histbeep histfcntllock
-histlexwords ignoreeof incappendhistorytime listambiguous listbeep
+ignoreeof listambiguous listbeep
 listpacked listrowsfirst listtypes magicequalsubst mailwarning
-menucomplete pathdirs pathscript printeightbit privileged promptbang
+menucomplete pathdirs printeightbit privileged promptbang
 promptcr promptsp recexact rmstarsilent rmstarwait shfileexpansion
 shoptionletters singlecommand singlelinezle sunkeyboardhack
 transientrprompt trapsasync vi

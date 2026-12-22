@@ -65,10 +65,68 @@ fn shell_command() -> Command {
     })
 }
 
+/// A driver that waits for its pseudoterminal must not hold up the run.
+fn succeeds_in_time(mut child: std::process::Child) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "zpty driver exited with {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("zpty driver timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_command_string_takes_the_size_of_its_terminal_at_the_start_and_after_a_job() {
+    let child = shell_command()
+        .args([
+            "-fc",
+            r#"
+            zmodload zsh/zpty || exit 10
+            code='print -r -- "start=$COLUMNS"; COLUMNS=40; print -r -- "set=$COLUMNS"'
+            code+='; "$1" -fc :; print -r -- "after=$COLUMNS."'
+            # Only job control takes the terminal back after a job.
+            for mode size in -fmc 80 -fc 40; do
+                zpty p ${(q)1} $mode ${(qq)code} sh ${(q)1} || exit 11
+                zpty -rm p REPLY "*after=*." || exit 12
+                [[ $REPLY == *start=80*set=40*after=$size.* ]] || {
+                    print -ru2 -- "$mode: ${(V)REPLY}"
+                    exit 13
+                }
+                zpty -d p
+            done
+            # A script on standard input, then no stream on the terminal.
+            code='print -r -- "start=$COLUMNS."'
+            for run in "print -r -- ${(qq)code} | ${(q)1} -f" \
+                "${(q)1} -fc ${(qq)code} </dev/null 2>/dev/null | { read -r line; print -r -- \$line }"
+            do
+                zpty p $run || exit 14
+                zpty -rm p REPLY "*start=*." || exit 15
+                [[ $REPLY == *start=80.* ]] || {
+                    print -ru2 -- "$run: ${(V)REPLY}"
+                    exit 16
+                }
+                zpty -d p
+            done
+        "#,
+            "driver",
+            SHELL,
+        ])
+        .spawn()
+        .unwrap();
+    succeeds_in_time(child);
+}
+
 #[test]
 fn zpty_drives_a_child_and_drains_its_reply_through_a_pipe() {
-    use std::time::{Duration, Instant};
-    let mut child = shell_command()
+    let child = shell_command()
         .args([
             "-fc",
             r#"
@@ -92,19 +150,7 @@ fn zpty_drives_a_child_and_drains_its_reply_through_a_pipe() {
         ])
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "zpty driver exited with {status}");
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait().unwrap();
-            panic!("zpty driver timed out");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    succeeds_in_time(child);
 }
 
 #[test]
@@ -176,6 +222,20 @@ fn script_parse_only_and_execution_use_the_same_source() {
     assert!(!tmp.path().join("marker").exists());
     check(run(&[]), 7, b"");
     assert_eq!(fs::read(tmp.path().join("marker")).unwrap(), b"ran\n");
+}
+
+#[test]
+fn nested_compound_commands_fit_the_main_stack() {
+    let code = r#"f() {
+        if (( $1 )); then
+            { while true; do eval "f $(( $1 - 1 ))"; return; done } always { : }
+        else
+            print bottom
+        fi
+    }
+    f 60"#;
+    let out = shell_command().args(["-f", "-c", code]).output().unwrap();
+    check(out, 0, b"bottom\n");
 }
 
 #[test]

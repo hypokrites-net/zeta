@@ -145,12 +145,17 @@ fn installed(share: &Path) -> Vec<PathBuf> {
     // Some distributions omit the version component or flatten all functions.
     // Packaged trees hold both autoloadable functions and Completion.
     let mut candidates = vec![vec![share.join("functions"), share.join("Completion")]];
-    for version in children(share).into_iter().rev().filter(|dir| {
+    let mut versions = children(share);
+    versions.reverse();
+    versions.retain(|dir| {
         trusted_dir(dir)
             && dir
                 .file_name()
                 .is_some_and(|n| n.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
-    }) {
+    });
+    // An upgrade can leave the library of another version beside ours.
+    versions.sort_by_key(|dir| !dir.ends_with(crate::ZSH_VERSION));
+    for version in versions {
         candidates.push(vec![version.join("functions"), version.join("Completion")]);
     }
     for roots in candidates {
@@ -278,30 +283,46 @@ impl super::Shell<'_> {
         name: &[u8],
         path: Option<&Path>,
         fallback: bool,
-    ) -> super::Result<(PathBuf, File)> {
+        fds: &super::Descriptors,
+    ) -> super::Result<(PathBuf, super::zwc::Code)> {
         if let Some(path) = path {
             // -w and resolved compiled functions already point at the digest.
             // Otherwise try the same dumps as an fpath lookup before -d fallback.
             use super::zwc;
-            if !zwc::is_digest(path) {
+            use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+            let dumps = if zwc::is_digest(path) {
+                vec![path.to_owned()]
+            } else {
                 let mut single = path.as_os_str().to_owned();
                 single.push(".zwc");
                 let directory = path.parent().and_then(zwc::directory_digest);
-                for dump in std::iter::once(PathBuf::from(single)).chain(directory) {
-                    match zwc::prefer(&dump, path, name, &self.automatic_fpath)? {
-                        zwc::Hit::File(path, file) => return Ok((path, file)),
-                        zwc::Hit::Refuse(message) => return Err(super::Fault::error(message)),
-                        zwc::Hit::Miss => {}
+                zwc::candidates(PathBuf::from(single), directory)
+            };
+            for dump in dumps {
+                match self.prefer(&dump, &dump.to_string_lossy(), path, name, fds) {
+                    zwc::Hit::Use(source, ksh) => {
+                        return Ok((dump, zwc::Code::Compiled(source, ksh)));
                     }
+                    zwc::Hit::Refuse(message) => return Err(super::Fault::error(message)),
+                    zwc::Hit::Miss => {}
                 }
             }
+            if zwc::is_digest(path) {
+                return self.function_file(name, fds);
+            }
             match open(path, &self.automatic_fpath) {
-                Ok(file) => return Ok((path.to_owned(), file)),
-                Err(e) if fallback && e.kind() == io::ErrorKind::NotFound => {}
+                Ok(file) => return Ok((path.to_owned(), zwc::Code::Plain(file))),
+                // getfpfunc skips inaccessible candidates. Errors reading an
+                // opened file are handled separately by resolve_function.
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => {
+                    if !fallback {
+                        return Err(super::functions::missing_definition(name));
+                    }
+                }
                 Err(e) => return Err(super::Fault::path(&path.to_string_lossy(), e)),
             }
         }
-        self.function_file(name)
+        self.function_file(name, fds)
     }
 }
 
@@ -561,6 +582,21 @@ mod tests {
             let dir = tmp.path().join(right);
             crate::platform::fixture_directory_acl(&dir, &format!("(A;;{right};;;AU)"));
             assert!(!directory_trust(&dir, true), "{right}");
+        }
+    }
+    #[test]
+    fn the_library_of_this_version_comes_before_a_higher_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        #[cfg(windows)]
+        crate::platform::fixture_directory(&share, "FR");
+        #[cfg(unix)]
+        fs::create_dir(&share).unwrap();
+        for version in ["5.9", "5.9.999.3-test", crate::ZSH_VERSION] {
+            let library = share.join(version).join("functions");
+            fs::create_dir_all(&library).unwrap();
+            fs::write(library.join("is-at-least"), []).unwrap();
+            assert_eq!(installed(&share), [library]);
         }
     }
     #[test]
