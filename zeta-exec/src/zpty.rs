@@ -1632,3 +1632,7 @@ mod close_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/v08zpty.rs"]
+pub(crate) mod v08zpty;
