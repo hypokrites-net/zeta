@@ -368,6 +368,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     if !source.contains(comparison) {
                         return Err(io::Error::other("missing ztst stdout comparison"));
                     }
+                    let source = skip_blocking(&source, suite)?;
                     fs::write(&script, source.replace(comparison, concat!(
                     "\"$ZETA_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
                     "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout.norm; then"
@@ -424,18 +425,22 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 let output = match runner::suite_output(&mut cmd, start, limit)? {
                     Ok(output) => output,
                     Err(partial) => {
-                        println!("{suite} ({label}) {}", tally(&partial, declared));
+                        println!("{suite} ({label}) {}", Tally::of(&partial, declared));
                         return Ok(Outcome::TimedOut(start.elapsed()));
                     }
                 };
-                println!("{suite} ({label}) {}", tally(&output.stdout, declared));
+                let tally = Tally::of(&output.stdout, declared);
+                println!("{suite} ({label}) {tally}");
                 let mut result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
-                if cfg!(windows) && label == "zeta" && result == Outcome::Failed {
+                if cfg!(windows)
+                    && label == "zeta"
+                    && matches!(result, Outcome::Passed | Outcome::Failed)
+                {
                     let (na, rest) = not_applicable(suite, &output.stdout);
                     for (case, reason) in &na {
                         println!("{suite}: n/a (windows): {case}: {reason}");
                     }
-                    if !na.is_empty() && rest == 0 {
+                    if !na.is_empty() && rest == 0 && tally.complete_with(na.len()) {
                         result = Outcome::NotApplicable(na.len());
                     }
                 }
@@ -547,16 +552,46 @@ const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The failed cases of one ztst run that are not applicable on Windows, and
-/// how many other cases failed.
+/// Of those, the cases that wait for output which never comes on Windows.
+/// They would hold the suite until its time limit, so ztst skips them.
+const BLOCKING_ON_WINDOWS: &[(&str, &str)] = &[(
+    "W02jobs",
+    "fg %- with function superjob does not pick internal job as previous",
+)];
+const SKIPPED_NA: &str = "not applicable on Windows";
+
+/// The driver without the cases of this suite that would block it.
+fn skip_blocking(source: &str, suite: &str) -> io::Result<String> {
+    let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
+    let mut out = source.to_owned();
+    for (_, case) in BLOCKING_ON_WINDOWS.iter().filter(|(s, _)| *s == suite) {
+        if source.matches(run).count() != 1 {
+            return Err(io::Error::other("unrecognized ztst case start"));
+        }
+        out = source.replace(
+            run,
+            &format!(
+                "      if [[ $ZTST_message = \"{case}\" ]]; then\n\
+                 \tZTST_skip=\"{SKIPPED_NA}: $ZTST_message\"\n      else\n{run}      fi\n"
+            ),
+        );
+    }
+    Ok(out)
+}
+
+/// The failed or skipped cases of one ztst run that are not applicable on
+/// Windows, and how many other cases failed.
 fn not_applicable(suite: &str, stdout: &[u8]) -> (Vec<(String, &'static str)>, usize) {
     let output = String::from_utf8_lossy(stdout);
     let mut na = vec![];
     let mut rest = 0;
-    for case in output
-        .lines()
-        .filter_map(|l| l.strip_prefix("Was testing: "))
-    {
+    for case in output.lines().filter_map(|l| {
+        l.strip_prefix("Was testing: ").or_else(|| {
+            l.strip_prefix("Test case skipped: ")?
+                .strip_prefix(SKIPPED_NA)?
+                .strip_prefix(": ")
+        })
+    }) {
         match NOT_APPLICABLE_ON_WINDOWS
             .iter()
             .find(|(s, c, _)| *s == suite && *c == case)
@@ -593,6 +628,29 @@ fn not_applicable_cases_are_reported_apart_and_never_hide_a_failure() {
         not_applicable("W02jobs", b"Was testing: jobs -d\n").1,
         1,
         "only that case"
+    );
+    // A case that blocks is skipped by the driver and still reported as n/a.
+    let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
+    for (suite, case) in BLOCKING_ON_WINDOWS {
+        let driver = skip_blocking(run, suite).unwrap();
+        assert!(driver.contains(&format!("if [[ $ZTST_message = \"{case}\" ]]; then")));
+        assert!(driver.contains(&format!("else\n{run}      fi\n")));
+        let skipped = format!("Test case skipped: {SKIPPED_NA}: {case}\n");
+        let (na, rest) = not_applicable(suite, skipped.as_bytes());
+        assert_eq!((na.len(), rest), (1, 0));
+        assert_eq!(na[0].0, *case);
+        // One n/a case beside a pass is a complete run, one that died is not.
+        let done = format!("Running test: a\nTest successful.\nRunning test: b\n{skipped}");
+        assert!(Tally::of(done.as_bytes(), 2).complete_with(1));
+        assert!(!Tally::of(done.as_bytes(), 3).complete_with(1));
+        let died = format!("Running test: a\nRunning test: b\n{skipped}");
+        assert!(!Tally::of(died.as_bytes(), 2).complete_with(1));
+        assert!(skip_blocking("", suite).is_err());
+    }
+    assert_eq!(skip_blocking(run, "W03jobparameters").unwrap(), run);
+    assert_eq!(
+        not_applicable("W02jobs", b"Test case skipped: no zpty\n").0,
+        vec![]
     );
     let mut lines = vec![];
     let ok = run_suites(
@@ -843,27 +901,70 @@ fn declared_cases(source: &[u8]) -> usize {
 
 /// How many of the declared cases matched, from what the driver printed. Also
 /// for a suite that was cut off: a case without a result counts as failed.
-fn tally(stdout: &[u8], declared: usize) -> String {
-    let output = String::from_utf8_lossy(stdout);
-    let (mut matched, mut xpassed, mut skipped, mut failed) = (0, 0, 0, 0);
-    for block in output.split("Running test: ").skip(1) {
-        let has = |text: &str| block.lines().any(|line| line.trim_end().ends_with(text));
-        if has("Test successful.") || has("Test failed, as expected.") {
-            matched += 1;
-        } else if has(": test XPassed.") {
-            xpassed += 1;
-        } else if block.contains("\nTest case skipped: ") {
-            skipped += 1;
-        } else {
-            failed += 1;
+#[derive(Default, Debug)]
+struct Tally {
+    declared: usize,
+    matched: usize,
+    failed: usize,
+    xpassed: usize,
+    skipped: usize,
+    /// Skipped by the driver as not applicable.
+    na: usize,
+}
+
+impl Tally {
+    fn of(stdout: &[u8], declared: usize) -> Self {
+        let output = String::from_utf8_lossy(stdout);
+        let mut tally = Self {
+            declared,
+            ..Self::default()
+        };
+        for block in output.split("Running test: ").skip(1) {
+            let has = |text: &str| block.lines().any(|line| line.trim_end().ends_with(text));
+            *if has("Test successful.") || has("Test failed, as expected.") {
+                &mut tally.matched
+            } else if has(": test XPassed.") {
+                &mut tally.xpassed
+            } else if block.contains(&format!("\nTest case skipped: {SKIPPED_NA}: ")) {
+                &mut tally.na
+            } else if block.contains("\nTest case skipped: ") {
+                &mut tally.skipped
+            } else {
+                &mut tally.failed
+            } += 1;
+        }
+        tally
+    }
+
+    fn unstarted(&self) -> usize {
+        let started = self.matched + self.failed + self.xpassed + self.skipped + self.na;
+        self.declared.saturating_sub(started)
+    }
+
+    /// Whether every case but these not applicable ones matched. A driver
+    /// that died leaves cases without a verdict, which must not pass as n/a.
+    fn complete_with(&self, na: usize) -> bool {
+        self.matched + self.skipped + na == self.declared
+    }
+}
+
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}/{} cases matched, {} failed, {} xpassed, {} skipped, {} not started",
+            self.matched,
+            self.declared,
+            self.failed,
+            self.xpassed,
+            self.skipped,
+            self.unstarted()
+        )?;
+        match self.na {
+            0 => Ok(()),
+            n => write!(f, ", {n} not applicable"),
         }
     }
-    let started = matched + xpassed + skipped + failed;
-    format!(
-        "{matched}/{declared} cases matched, {failed} failed, {xpassed} xpassed, \
-         {skipped} skipped, {} not started",
-        declared.saturating_sub(started)
-    )
 }
 
 /// The cases ztst reports as `<suite>: test <result>.`
@@ -909,12 +1010,14 @@ fn every_suite_reports_its_case_count_even_when_cut_off() {
         "Running test: four\nTest case skipped: no reason\nRunning test: five\ns.ztst: test XPassed.\n"
     );
     assert_eq!(
-        tally(whole.as_bytes(), 5),
+        Tally::of(whole.as_bytes(), 5).to_string(),
         "2/5 cases matched, 1 failed, 1 xpassed, 1 skipped, 0 not started"
     );
+
     let cut = &whole[..whole.find("Test s.ztst failed").unwrap()];
+
     assert_eq!(
-        tally(cut.as_bytes(), 5),
+        Tally::of(cut.as_bytes(), 5).to_string(),
         "2/5 cases matched, 1 failed, 0 xpassed, 0 skipped, 2 not started"
     );
 }
