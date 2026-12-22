@@ -41,18 +41,47 @@ for a bare script operand after checking the current directory.
 `printexitvalue` reports failures from standard input, including foreground
 external commands on Windows.
 
-These 46 names remain state only. Scripts can inspect their values, but
+T1760 checked the 51 names that [GAPS](1.0-GAPS.md) called state only against
+the code and zsh 5.9.3. Fifteen were already read: `appendcreate`,
+`continueonerror`, `histlexwords`, `incappendhistorytime`, `listambiguous`,
+`listpacked`, `listrowsfirst`, `listtypes`, `magicequalsubst`, `pathscript`,
+`promptbang`, `rmstarsilent`, `rmstarwait`, `shfileexpansion` and
+`warnnestedvar`. Thirty more now act, and so does `aliasfuncdef`:
+
+| Options | Read in |
+|---|---|
+| `promptcr` `promptsp` `ignoreeof` `transientrprompt` `flowcontrol` | `zle/mod.rs`, `session.rs`, `zle/terminal/unix.rs` |
+| `alwaystoend` `autoparamkeys` `autoparamslash` `autoremoveslash` `completealiases` `completeinword` `listbeep` `menucomplete` `recexact` | `zle/completion.rs` |
+| `emacs` `vi` `privileged` `shoptionletters` `singlecommand` | `builtins.rs`, `session.rs`, `params.rs` |
+| `cshjunkiehistory` `histallowclobber` `histbeep` `histfcntllock` | `history/`, `zle/editor/history.rs` |
+| `autoresume` `bgnice` `trapsasync` | `lib.rs`, `jobs.rs`, `signals.rs` |
+| `aliasfuncdef` `casepaths` `dvorak` `printeightbit` `sunkeyboardhack` | `alias_scan.rs`, `glob.rs`, `session/correction.rs`, `expansion.rs`, `session.rs` |
+
+Without `aliasfuncdef` zsh 5.9.3 prints a second line, ``parse error near `()'``, after
+``defining function based on alias``. zsh's current sources and test suite dropped
+that line, and zeta prints the first one only.
+
+The tests are `zeta/tests/option_effects.rs` (run it with `ZETA_ORACLE_ZSH`
+set to a zsh to check the expected text) and `zeta-exec/src/zle/tests/options.rs`.
+Three of these have no effect on Windows, whose system lacks the means:
+`flowcontrol` (the console gives ^S to the editor), `histfcntllock` (the lock
+file is always used) and `trapsasync` outside subshells (no signals from
+other programs reach a waiting shell). `privileged` there only skips the
+user's startup files. With an empty prompt on piped input, `promptsp` writes
+no mark because zeta shows no prompt there either.
+
+These 6 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
-alwaystoend appendcreate autonamedirs autoparamkeys autoparamslash
-autoremoveslash autoresume bgnice casepaths combiningchars
-completealiases completeinword cshjunkiehistory dvorak
-emacs flowcontrol globcomplete histallowclobber histbeep histfcntllock
-ignoreeof listambiguous listbeep
-listpacked listrowsfirst listtypes magicequalsubst mailwarning
-menucomplete pathdirs printeightbit privileged promptbang
-promptcr promptsp recexact rmstarsilent rmstarwait shfileexpansion
-shoptionletters singlecommand singlelinezle sunkeyboardhack
-transientrprompt trapsasync vi
+autonamedirs combiningchars globcomplete mailwarning pathdirs singlelinezle
 ```
+
+| Name | zsh 5.9.3 | Why it is left |
+|---|---|---|
+| `autonamedirs` | A parameter set to an absolute path names that directory at once | T1645 |
+| `pathdirs` | A command with a slash is also looked up below the `path` directories | T1645 |
+| `mailwarning` | Reports mail that was read since the last check | Zeta checks no mail (`MAIL`, `MAILPATH`, `MAILCHECK`) |
+| `globcomplete` | Completes a pattern to its matches through a menu | Zeta's completion does not match patterns |
+| `combiningchars` | Off, a combining character is shown as `<0301>` | Zeta always combines; the display has no such form |
+| `singlelinezle` | Edits on one line that scrolls sideways | Needs a second layout in `zle/display.rs` |

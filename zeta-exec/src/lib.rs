@@ -2967,7 +2967,13 @@ impl<'a> Shell<'a> {
             self.disabled.patterns = patterns;
         }
         if self.options.contains_id(opt!("localoptions")) {
+            let privileged = self.options.contains_id(opt!("privileged"));
             self.options = opts;
+            if privileged {
+                self.options.insert_id(opt!("privileged"));
+            } else {
+                self.options.remove_id(opt!("privileged"));
+            }
             self.emulation = emulation;
         } else {
             for id in [
@@ -3101,6 +3107,23 @@ impl<'a> Shell<'a> {
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
             return Ok(Stage::Finished(0));
         };
+        // AUTO_RESUME: one plain word that starts a job's text continues it.
+        if args.is_empty()
+            && precommand.is_none()
+            && exec.is_none()
+            && self.options.contains_id(opt!("autoresume"))
+            && !self.in_pipeline
+            && context.is_some_and(|command| {
+                // A quoted or expanded word starts the command anew.
+                command.redirections.is_empty()
+                    && !command
+                        .source
+                        .contains(['\\', '\'', '"', '$', '`', '*', '?', '[', '~'])
+            })
+            && self.jobs.named(name)
+        {
+            return self.job_builtin("fg", words, fds).map(Stage::Finished);
+        }
         if let Some(options) = exec
             && self.options.contains_id(opt!("posixbuiltins"))
         {

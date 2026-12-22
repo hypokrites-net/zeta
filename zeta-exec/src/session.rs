@@ -83,7 +83,9 @@ impl Shell<'_> {
     pub(super) fn startup_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
         // The system zshenv is unconditional, even under -f or -d.
         self.source_rc(fds, etc.join("zshenv"))?;
-        self.rc_file(fds, etc, "zshenv", false)?;
+        if !self.options.contains_id(opt!("privileged")) {
+            self.rc_file(fds, etc, "zshenv", false)?;
+        }
         for (option, file) in [
             ("login", "zprofile"),
             ("interactive", "zshrc"),
@@ -91,7 +93,10 @@ impl Shell<'_> {
         ] {
             if self.options.contains(option) {
                 self.rc_file(fds, etc, file, true)?;
-                self.rc_file(fds, etc, file, false)?;
+                // The user's files must not steer a privileged shell.
+                if !self.options.contains_id(opt!("privileged")) {
+                    self.rc_file(fds, etc, file, false)?;
+                }
             }
         }
         Ok(())
@@ -379,11 +384,13 @@ impl Interactive {
             return Ok(InputResult::Exit);
         }
         self.shell.update_descriptors(revision, &mut self.fds);
-        Ok(if self.exited() {
-            InputResult::Exit
-        } else {
-            InputResult::Complete
-        })
+        Ok(
+            if self.exited() || self.shell.options.contains_id(opt!("singlecommand")) {
+                InputResult::Exit
+            } else {
+                InputResult::Complete
+            },
+        )
     }
     pub fn start(ignore_space: bool, rcs: bool) -> io::Result<Self> {
         Self::start_with(ignore_space, rcs, Default::default())
@@ -408,8 +415,12 @@ impl Interactive {
             .or_else(|| s.shell.get("EDITOR"))
             .map(Data::scalar)
             .unwrap_or_default();
-        if mode.windows(2).any(|v| v == b"vi") {
-            s.shell.keymaps.vi();
+        // The EMACS and VI options on the command line come before EDITOR.
+        if !s.shell.options.contains_id(opt!("emacs"))
+            && !s.shell.options.contains_id(opt!("vi"))
+            && mode.windows(2).any(|v| v == b"vi")
+        {
+            s.shell.keymaps.select(true);
         }
         if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             s.shell.options.insert_id(opt!("zle"));
@@ -470,6 +481,40 @@ impl Interactive {
     }
     pub fn editor_enabled(&self) -> bool {
         self.shell.options.contains_id(opt!("zle"))
+    }
+    /// SUN_KEYBOARD_HACK: drop a backquote just before the end of a typed
+    /// line when the line has an odd number of them (Src/input.c, inputline).
+    pub fn keyboard_hack(&self, line: &mut Vec<u8>) {
+        if !self.shell.options.contains_id(opt!("sunkeyboardhack")) {
+            return;
+        }
+        let newline = line.ends_with(b"\n");
+        let end = line.len() - usize::from(newline);
+        if line[..end].ends_with(b"`") && line.iter().filter(|&&b| b == b'`').count() % 2 == 1 {
+            line.remove(end - 1);
+        }
+    }
+    /// PROMPT_SP for a prompt that no editor draws.
+    pub fn cooked_partial_line(&mut self) -> io::Result<()> {
+        if let Some(mark) = self.shell.partial_line_mark(&self.fds) {
+            platform::file(&self.fds, 2)?.write_all(mark.as_bytes())?;
+        }
+        Ok(())
+    }
+    /// IGNORE_EOF: answer an end of file with a message, up to the tenth in
+    /// a row. False when the shell shall end.
+    pub fn refuse_eof(&mut self, refusals: &mut u32) -> io::Result<bool> {
+        if !self.shell.options.contains_id(opt!("ignoreeof"))
+            || !self.shell.options.contains_id(opt!("interactive"))
+        {
+            return Ok(false);
+        }
+        *refusals += 1;
+        if *refusals >= crate::zle::EOF_REFUSALS {
+            return Ok(false);
+        }
+        writeln!(platform::file(&self.fds, 2)?, "{}", self.shell.exit_hint())?;
+        Ok(true)
     }
     pub fn cooked_precmd(&mut self) {
         self.shell.run_hook("precmd", &[], &self.fds);
@@ -615,6 +660,11 @@ impl Interactive {
         if script.list.is_empty() {
             return Ok(InputResult::Complete);
         }
+        let line = if sh.options.contains_id(opt!("histallowclobber")) {
+            std::borrow::Cow::Owned(history::allow_clobber(&line))
+        } else {
+            std::borrow::Cow::Borrowed(&line)
+        };
         let start = history::now();
         let event = match sh.history.accept(&line, start) {
             Ok(n) => n,
@@ -629,7 +679,7 @@ impl Interactive {
         };
         if action == Action::Print {
             sh.append_timed_history(&self.fds);
-            return Ok(InputResult::Print(line.clone()));
+            return Ok(InputResult::Print(line.into_owned()));
         }
         if changed {
             display(Some(&line))?;
@@ -642,7 +692,7 @@ impl Interactive {
         let revision = sh.fd_revision;
         sh.run_hook(
             "preexec",
-            &[line.clone(), line.clone(), line.clone()],
+            &[line.to_vec(), line.to_vec(), line.to_vec()],
             &self.fds,
         );
         sh.update_descriptors(revision, &mut self.fds);
@@ -673,7 +723,12 @@ impl Interactive {
         }
         sh.append_timed_history(&self.fds);
         sh.jump = None;
-        Ok(InputResult::Complete)
+        // SINGLE_COMMAND: the shell ends after the first command it reads.
+        Ok(if sh.options.contains_id(opt!("singlecommand")) {
+            InputResult::Exit
+        } else {
+            InputResult::Complete
+        })
     }
     pub fn close(mut self) -> io::Result<i32> {
         self.shell.exit_files(&mut self.fds, Path::new("/etc"))?;
@@ -741,6 +796,9 @@ impl SessionOptions {
         monitor_default: bool,
     ) -> io::Result<()> {
         shell.no_cache = self.no_cache;
+        if platform::privileged() {
+            shell.options.insert_id(opt!("privileged"));
+        }
         self.startup.apply(shell, fds)?;
         if monitor_default {
             shell.options.insert_id(opt!("monitor"));
@@ -755,6 +813,13 @@ impl SessionOptions {
                 .map_err(|e| io::Error::other(e.message))?;
         }
         for (name, enabled) in &self.options {
+            // Only the command line may turn this one on.
+            if builtins::option_key(name) == ("singlecommand", false) {
+                if *enabled {
+                    shell.options.insert_id(opt!("singlecommand"));
+                }
+                continue;
+            }
             // MONITOR is a request until CLI startup checks for a controlling tty.
             shell
                 .option_with_tty(name, *enabled, || true)

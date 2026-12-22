@@ -155,6 +155,22 @@ impl Console {
             ))
         }
     }
+    /// Run `f` while the console interprets escape sequences.
+    pub(super) fn with_sequences(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut mode = 0;
+        // SAFETY: mode is writable; the handle is the console's own.
+        let known = unsafe { GetConsoleMode(self.output_handle(), &mut mode) } != 0;
+        let wanted = mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if !known || mode == wanted {
+            return f(self);
+        }
+        unsafe { check(SetConsoleMode(self.output_handle(), wanted))? };
+        let result = f(self);
+        result.and(unsafe { check(SetConsoleMode(self.output_handle(), mode)) })
+    }
     pub(super) fn cooked(&mut self) -> io::Result<()> {
         if let Some((im, om, code_page)) = self.saved {
             let input = unsafe { check(SetConsoleMode(handle(STD_INPUT_HANDLE), im)) };

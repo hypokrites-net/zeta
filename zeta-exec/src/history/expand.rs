@@ -453,6 +453,9 @@ impl History {
                     .matched
                     .map(|(number, _)| number)
                     .or(refs.default)
+            } else if self.junkie {
+                // CSH_JUNKIE_HISTORY: always the previous event.
+                local().next().map(|e| e.number)
             } else {
                 refs.default
             }

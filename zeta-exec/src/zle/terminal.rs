@@ -15,6 +15,9 @@ pub trait Terminal {
         false
     }
     fn bracketed_paste(&mut self, _enabled: bool) {}
+    /// Whether ^S and ^Q keep stopping and starting the output while a line
+    /// is edited, where the terminal was set up that way.
+    fn flow_control(&mut self, _enabled: bool) {}
     /// A transferable writer allows a widget to paint directly, including from
     /// a nested evaluation stack. Thread-affine host terminals use the relay.
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
@@ -33,6 +36,10 @@ pub trait Terminal {
         Ok(())
     }
     fn restore(&mut self) -> io::Result<()>;
+    /// Write before the editor takes the terminal over.
+    fn write_cooked(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write(bytes)
+    }
     fn size(&self) -> io::Result<(usize, usize)>;
     /// Size reported by the terminal. A zero axis has no reported size.
     fn reported_size(&self) -> io::Result<(usize, usize)> {
@@ -57,6 +64,14 @@ impl Terminal for Console {
     }
     fn bracketed_paste(&mut self, enabled: bool) {
         self.disable_paste = !enabled;
+    }
+    #[cfg(unix)]
+    fn flow_control(&mut self, enabled: bool) {
+        self.flow_control = enabled;
+    }
+    #[cfg(windows)]
+    fn write_cooked(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.with_sequences(|console| console.write(bytes))
     }
     fn pending_input(&self) -> (usize, fn() -> usize) {
         #[cfg(windows)]

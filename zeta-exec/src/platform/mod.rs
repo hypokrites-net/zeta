@@ -96,6 +96,9 @@ pub(crate) enum ReadEvent {
 pub(crate) use logins::FixtureLogins;
 pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
 pub(crate) use os::{check_access, file_access, id_name, identity, identity_name};
+pub(crate) use os::{drop_privileges, privileged};
+#[cfg(target_os = "linux")]
+pub(crate) use unix::lock_whole_file;
 #[cfg(unix)]
 pub(crate) use unix::{
     ShellTerminal, exit_continuation, fork_continuation, fork_substitution,
@@ -397,6 +400,8 @@ pub(crate) struct Environment {
     #[cfg(windows)]
     pub(crate) launch_slot: Option<Arc<std::sync::OnceLock<Child>>>,
     pub clear_for_exec: bool,
+    /// BG_NICE: run the program five steps nicer, below normal on Windows.
+    pub lower_priority: bool,
     pub use_default_path: bool,
     pub preferred_command: Option<PathBuf>,
     #[cfg(unix)]
@@ -449,6 +454,7 @@ impl Environment {
             #[cfg(windows)]
             launch_slot: None,
             clear_for_exec: false,
+            lower_priority: false,
             use_default_path: false,
             preferred_command: None,
             #[cfg(unix)]

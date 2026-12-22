@@ -131,7 +131,9 @@ struct HistoryLock {
     path: PathBuf,
     file: Option<File>,
     marker: PathBuf,
-    marker_file: File,
+    marker_file: Option<File>,
+    /// HIST_FCNTL_LOCK: the descriptor that holds the system's lock.
+    _system: Option<File>,
     _guard: File,
 }
 
@@ -183,12 +185,14 @@ fn open_regular(path: &Path, write: bool, create: bool) -> io::Result<File> {
 
 impl HistoryLock {
     fn owns_marker(&self) -> bool {
-        open_regular(&self.marker, false, false)
-            .and_then(|f| same_history_file(&self.marker_file, &f))
-            .unwrap_or(false)
+        self.marker_file.as_ref().is_some_and(|held| {
+            open_regular(&self.marker, false, false)
+                .and_then(|f| same_history_file(held, &f))
+                .unwrap_or(false)
+        })
     }
     fn validate(&self) -> io::Result<()> {
-        if self.owns_marker() {
+        if self.marker_file.is_none() || self.owns_marker() {
             match (self.file.as_ref(), open_regular(&self.path, false, false)) {
                 (Some(old), Ok(new)) if same_history_file(old, &new)? => return Ok(()),
                 (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -263,11 +267,36 @@ fn stale_marker(marker: &Path) -> bool {
         .is_some_and(|age| age > STALE_LOCK)
 }
 
+#[cfg(test)]
 fn lock(path: &Path, append: bool) -> io::Result<HistoryLock> {
     lock_until(path, append, Instant::now() + Duration::from_secs(12))
 }
-
+#[cfg(test)]
 fn lock_until(path: &Path, append: bool, deadline: Instant) -> io::Result<HistoryLock> {
+    lock_as(path, append, deadline, false)
+}
+
+/// Take the system's lock on the history file itself (Src/hist.c,
+/// flockhistfile). A missing file counts as locked.
+#[cfg(target_os = "linux")]
+fn system_lock(path: &Path, deadline: Instant) -> io::Result<Option<File>> {
+    let file = match open_regular(path, true, false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    while !crate::platform::lock_whole_file(&file)? {
+        pause(deadline)?;
+    }
+    Ok(Some(file))
+}
+/// Hosts without fcntl locks keep the lock file.
+#[cfg(not(target_os = "linux"))]
+fn system_lock(_: &Path, _: Instant) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
+fn lock_as(path: &Path, append: bool, deadline: Instant, fcntl: bool) -> io::Result<HistoryLock> {
+    let fcntl = fcntl && cfg!(target_os = "linux");
     let path = destination(path)?;
     let mut guard_name = path.as_os_str().to_owned();
     guard_name.push(".zeta-lock");
@@ -276,9 +305,17 @@ fn lock_until(path: &Path, append: bool, deadline: Instant) -> io::Result<Histor
     let mut marker = path.as_os_str().to_owned();
     marker.push(".LOCK");
     let marker = PathBuf::from(marker);
+    let system = if fcntl {
+        system_lock(&path, deadline)?
+    } else {
+        None
+    };
     let marker_file = loop {
+        if fcntl {
+            break None;
+        }
         match File::create_new(&marker) {
-            Ok(file) => break file,
+            Ok(file) => break Some(file),
             // Like zsh's lockhistfile, a marker untouched for more than ten
             // seconds is stale and is removed; a fresher one is waited on.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -298,9 +335,12 @@ fn lock_until(path: &Path, append: bool, deadline: Instant) -> io::Result<Histor
         file: None,
         marker,
         marker_file,
+        _system: system,
         _guard: guard,
     };
-    writeln!(held.marker_file, "{}", std::process::id())?;
+    if let Some(marker) = &mut held.marker_file {
+        writeln!(marker, "{}", std::process::id())?;
+    }
     match open_regular(&held.path, append, false) {
         Ok(file) => {
             acquire(&file, deadline)?;
@@ -465,7 +505,7 @@ impl History {
             Err(e) => return Err(e),
             _ => {}
         }
-        let held = lock(path, false)?;
+        let held = self.lock(path, false)?;
         let records = load(held.file.as_ref())?;
         self.import(&held.path, &records, incremental, false);
         Ok(())
@@ -493,7 +533,7 @@ impl History {
             return Ok(());
         }
         let append = mode == WriteMode::Append;
-        let held = lock(path, append || self.rewrite_in_place)?;
+        let held = self.lock(path, append || self.rewrite_in_place)?;
         let mut records = if append {
             load(held.file.as_ref())?
         } else {
@@ -649,7 +689,7 @@ impl History {
         else {
             return Ok(self.record(command, start));
         };
-        let held = lock(&path, self.settings.save > 0)?;
+        let held = self.lock(&path, self.settings.save > 0)?;
         let mut records = load(held.file.as_ref())?;
         let mut staged = self.clone();
         if staged.settings.share {
@@ -661,6 +701,10 @@ impl History {
         }
         *self = staged;
         Ok(number)
+    }
+    fn lock(&self, path: &Path, append: bool) -> io::Result<HistoryLock> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        lock_as(path, append, deadline, self.fcntl_lock)
     }
     pub(crate) fn append_finished(&mut self) -> io::Result<()> {
         if let Some(path) = self.settings.file.clone()
@@ -1178,6 +1222,40 @@ mod tests {
             }
         });
         h
+    }
+
+    // HIST_FCNTL_LOCK: another program that locks the file as zsh does keeps
+    // the history waiting; without the option it only honours the lock file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fcntl_lock_takes_turns_with_other_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        fs::write(&path, b"").unwrap();
+        let other = open_regular(&path, true, false).unwrap();
+        assert!(crate::platform::lock_whole_file(&other).unwrap());
+        let soon = || Instant::now() + Duration::from_millis(60);
+        assert!(lock_as(&path, true, soon(), true).is_err());
+        let held = lock_as(&path, true, soon(), false).unwrap();
+        assert!(dir.path().join("hist.LOCK").exists());
+        drop(held);
+        drop(other);
+        let mut h = option_history(&path, "histfcntllock", true);
+        let held = h.lock(&path, true).unwrap();
+        assert!(!dir.path().join("hist.LOCK").exists());
+        let other = open_regular(&path, true, false).unwrap();
+        assert!(!crate::platform::lock_whole_file(&other).unwrap());
+        drop(held);
+        assert!(crate::platform::lock_whole_file(&other).unwrap());
+        drop(other);
+        h.settings.incremental = true;
+        h.accept(b"print a", 1).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"print a\n");
+        let held = option_history(&path, "histfcntllock", false)
+            .lock(&path, true)
+            .unwrap();
+        assert!(dir.path().join("hist.LOCK").exists());
+        drop(held);
     }
 
     #[test]

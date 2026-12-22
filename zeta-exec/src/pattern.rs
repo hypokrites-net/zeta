@@ -591,6 +591,23 @@ impl MatchBudget {
         Ok(())
     }
 }
+// As the completion tests search a terminal's output, with its runs of blanks.
+#[cfg(test)]
+#[test]
+fn a_star_in_a_group_visits_each_endpoint_once() {
+    let blanks = " ".repeat(5000);
+    let pattern = b"*(#b)((<->:|) *.c:<->: *[\r\n])*";
+    let pattern = Pattern::compile(pattern, true, Flags::default()).unwrap();
+    assert_eq!(pattern.capture_ranges(&blanks), None);
+    let input = format!("{blanks}\n12: zle.c:7: text\n");
+    let found = pattern.capture_ranges(&input).unwrap();
+    // The first star takes all it can, so the number is left outside.
+    assert_eq!(found, [Some(5004..5019), Some(5004..5004)]);
+    let state = pattern.matched(&chars(input.as_bytes()), 0, End::Full, 0, false);
+    assert!(state.is_ok_and(|state| state.is_some()));
+    let state = pattern.matched(&chars(blanks.as_bytes()), 0, End::Full, 0, false);
+    assert!(state.is_ok_and(|state| state.is_none()));
+}
 #[cfg(test)]
 #[test]
 fn approximate_transitions_emit_each_state_once() {
@@ -763,33 +780,7 @@ impl Node {
                 work.charge(input.len() - s.pos + 1)?;
                 (s.pos..=input.len()).rev().map(|pos| s.at(pos)).collect()
             }
-            Self::Sequence(seq) => {
-                let mut states = vec![s];
-                for item in seq {
-                    if matches!(item, Self::Star) {
-                        // Every star reaches a suffix of the same endpoints. Visit
-                        // each endpoint once and retain the first (greedy) captures.
-                        let mut limits = FastHashMap::default();
-                        let mut next = vec![];
-                        for s in states {
-                            if s.pending || s.protect_dot && s.pos == 0 {
-                                continue;
-                            }
-                            let limit = limits.entry(s.edits).or_insert(input.len() + 1);
-                            work.charge(limit.saturating_sub(s.pos))?;
-                            next.extend((s.pos..*limit).rev().map(|pos| s.at(pos)));
-                            *limit = (*limit).min(s.pos);
-                        }
-                        states = next;
-                    } else {
-                        states = item.advance_all(input, states, work)?;
-                    }
-                    if states.is_empty() {
-                        break;
-                    }
-                }
-                states
-            }
+            Self::Sequence(_) => self.advance_all(input, [s], work)?,
             Self::LiteralChoices { words, longest } => {
                 let mut ends = vec![];
                 if s.pending {
@@ -837,20 +828,7 @@ impl Node {
                 }
                 out
             }
-            // A transposition must stay within one contiguous literal run.
-            // Groups share the edit count, but cannot inherit or return half a swap.
-            Self::Group(..) if s.pending => vec![],
-            Self::Group(inner, group) => {
-                let start = s.pos;
-                let mut states = inner.advance(input, s, work)?;
-                states.retain(|end| !end.pending);
-                if let Some(group) = group {
-                    for end in &mut states {
-                        end.groups[*group] = Some(start..end.pos);
-                    }
-                }
-                states
-            }
+            Self::Group(..) => self.advance_all(input, [s], work)?,
             Self::Repeat(inner, required) => {
                 let mut out = if *required {
                     inner.advance(input, s, work)?
@@ -944,6 +922,58 @@ impl Node {
         states: impl IntoIterator<Item = State>,
         work: &mut MatchBudget,
     ) -> Result<Vec<State>> {
+        // Sequences and groups take all states at once, so that a star in a
+        // group visits an endpoint once and not once for each start.
+        match self {
+            Self::Sequence(seq) => {
+                let mut states: Vec<_> = states.into_iter().collect();
+                for item in seq {
+                    if matches!(item, Self::Star) {
+                        // Every star reaches a suffix of the same endpoints. Visit
+                        // each endpoint once and retain the first (greedy) captures.
+                        let mut limits = FastHashMap::default();
+                        let mut next = vec![];
+                        for s in states {
+                            if s.pending || s.protect_dot && s.pos == 0 {
+                                continue;
+                            }
+                            let limit = limits.entry(s.edits).or_insert(input.len() + 1);
+                            work.charge(limit.saturating_sub(s.pos))?;
+                            next.extend((s.pos..*limit).rev().map(|pos| s.at(pos)));
+                            *limit = (*limit).min(s.pos);
+                        }
+                        states = next;
+                    } else {
+                        states = item.advance_all(input, states, work)?;
+                    }
+                    if states.is_empty() {
+                        break;
+                    }
+                }
+                return Ok(states);
+            }
+            // A transposition must stay within one contiguous literal run.
+            // Groups share the edit count, but cannot inherit or return half a swap.
+            Self::Group(inner, group) => {
+                let mut states: Vec<_> = states.into_iter().filter(|s| !s.pending).collect();
+                if let Some(group) = group {
+                    for start in &mut states {
+                        start.groups[*group] = Some(start.pos..start.pos);
+                    }
+                }
+                let mut states = inner.advance_all(input, states, work)?;
+                states.retain(|end| !end.pending);
+                if let Some(group) = group {
+                    for end in &mut states {
+                        if let Some(range) = &mut end.groups[*group] {
+                            range.end = end.pos;
+                        }
+                    }
+                }
+                return Ok(states);
+            }
+            _ => {}
+        }
         let mut seen = FastHashSet::default();
         let mut next = vec![];
         for state in states {
