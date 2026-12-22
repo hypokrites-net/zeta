@@ -6224,3 +6224,7 @@ mod p7_dev_fd;
 #[cfg(test)]
 #[path = "tests/p6b_listings.rs"]
 mod p6b_listings;
+
+#[cfg(test)]
+#[path = "tests/p4_dot_status.rs"]
+mod p4_dot_status;
