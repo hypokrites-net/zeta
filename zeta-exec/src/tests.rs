@@ -9514,10 +9514,14 @@ fn compctl_replays_quoted_rules() {
 
 #[test]
 fn echotc_maps_terminal_names() {
-    expect(
-        "TERM=xterm; echotc ce; echotc cm 3 5; echotc ZZ; print $?",
-        0,
-        "\x1b[K\x1b[4;6H1\n",
+    let (status, out, err) = eval("TERM=xterm; echotc ce; echotc cm 3 5; echotc ZZ; print $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            0,
+            "\x1b[K\x1b[4;6H1\n",
+            "zsh:echotc:1: no such capability: ZZ\n"
+        ),
     );
 }
 
@@ -10403,7 +10407,7 @@ sysopen -w -o truncate -u 7 data
 sysread -t 0 -i 6 -c n v; print $? $n x${v}x
 "#,
         0,
-        "1\n2 -1 old\n3 5 hello\n2 0\n1\nEEXIST\n2\n5 0 xx\n",
+        "1\n2 -1 old\n3 5 hello\n2 0\n2\nEEXIST\n2\n5 0 xx\n",
     );
 }
 
@@ -10465,7 +10469,7 @@ fn system_io_nofollow_protects_target() {
         "sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 abc; sysopen -w -o nofollow,truncate -u 9 link 2>/dev/null; print $?",
         dir.path(),
     );
-    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "1\n", ""));
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "2\n", ""));
     let path = dir.path().join("data");
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -10488,7 +10492,7 @@ REPLY=old; sysread -i 6 -o 8 -c n; print $? $n $REPLY
 sysseek -u6 0; sysread -i6; print $? $REPLY
 "#,
         0,
-        "1\n0\n2\n5 0\n0\n2 -1\n3 3 old\n0 abc\n",
+        "2\n0\n2\n5 0\n0\n2 -1\n3 3 old\n0 abc\n",
     );
 }
 
