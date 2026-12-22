@@ -36,6 +36,23 @@ struct Reader {
     console_output: ConsoleOutput,
 }
 
+/// Read one physical line without letting the console echo Enter in
+/// no-echo mode. Even a blank repaint can precede the next prompt on a PTY.
+pub fn read_cooked_line(
+    reader: &mut io::BufReader<File>,
+    buffer: &mut Vec<u8>,
+) -> io::Result<usize> {
+    use std::io::BufRead;
+    #[cfg(windows)]
+    if reader.buffer().is_empty()
+        && let Some(mode) = platform::cooked_input(reader.get_ref())
+        && let Some(line) = SilentLine::for_mode(mode)
+    {
+        return line.read_line(buffer, || platform::console_key(reader.get_ref()));
+    }
+    reader.read_until(b'\n', buffer)
+}
+
 /// A cooked read from an echo-off ConPTY must return the input line without
 /// letting conhost paint the Enter key as a line of output.
 #[cfg(windows)]
@@ -49,6 +66,24 @@ pub(super) struct SilentLine {
 
 #[cfg(windows)]
 impl SilentLine {
+    fn read_line(
+        mut self,
+        buffer: &mut Vec<u8>,
+        mut key: impl FnMut() -> io::Result<Option<(u16, u16, u16, u32)>>,
+    ) -> io::Result<usize> {
+        while self.bytes.len() == 0 {
+            if let Some((code, unit, repeat, modifiers)) = key()? {
+                self.push_key(code, unit, repeat, modifiers);
+            }
+        }
+        if self.bytes.as_slice().first() == Some(&26) {
+            return Ok(0);
+        }
+        let n = self.bytes.len();
+        buffer.extend(self.bytes);
+        Ok(n)
+    }
+
     pub(super) fn for_mode(mode: u32) -> Option<Self> {
         use windows_sys::Win32::System::Console::{
             ENABLE_ECHO_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
@@ -143,6 +178,24 @@ impl SilentLine {
         }
         false
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn silent_cooked_lines_leave_typeahead_for_the_editor() {
+    use windows_sys::Win32::System::Console::ENABLE_PROCESSED_INPUT;
+    let mut keys = "one\rtwo\r\u{1b}[A".encode_utf16();
+    let mut input = Vec::new();
+    for count in [5, 10] {
+        let line = SilentLine::for_mode(ENABLE_PROCESSED_INPUT).unwrap();
+        let n = line
+            .read_line(&mut input, || Ok(Some((0, keys.next().unwrap(), 1, 0))))
+            .unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(input.len(), count);
+    }
+    assert_eq!(input, b"one\r\ntwo\r\n");
+    assert_eq!(keys.next(), Some(27));
 }
 
 // ConPTY paints a blank screen before the worker's first output. The
@@ -292,11 +345,14 @@ impl ConsoleOutput {
             }
         }
         self.finish();
-        self.ready.extend(self.cursor.escape.drain(..));
+        if self.cursor.gap.is_some() {
+            self.ready.extend(self.cursor.escape.drain(..));
+        }
         self.ready.extend(std::iter::repeat_n(
             b' ',
             std::mem::take(&mut self.cursor.spaces),
         ));
+        self.ready.extend(self.cursor.escape.drain(..));
     }
 }
 
@@ -318,7 +374,7 @@ struct ConsoleCursor {
 impl ConsoleCursor {
     const TAB_WIDTH: usize = 8;
 
-    fn push(&mut self, byte: u8, out: &mut VecDeque<u8>) {
+    fn push(&mut self, mut byte: u8, out: &mut VecDeque<u8>) {
         if let Some(kind) = self.string {
             if self.string_esc && byte == b'\\' || kind == b']' && byte == 7 {
                 self.string = None;
@@ -326,6 +382,33 @@ impl ConsoleCursor {
             self.string_esc = byte == 0x1b;
             out.push_back(byte);
             return;
+        }
+        // A hidden repaint at the origin uses CUP home in place of CR.
+        // Hold only leading blanks and a possible home sequence. Leave all
+        // other cursor moves (and application escapes) in the stream.
+        if self.hidden && self.row == 0 && self.col == 0 && self.gap.is_none() {
+            if byte == b' ' && self.escape.is_empty() && self.spaces < platform::Pty::COLUMNS {
+                self.spaces += 1;
+                return;
+            }
+            if self.spaces > 0 {
+                match (self.escape.as_slice(), byte) {
+                    (b"", 27) | (b"\x1b", b'[') => {
+                        self.escape.push(byte);
+                        return;
+                    }
+                    (b"\x1b[", b'H') => {
+                        self.escape.clear();
+                        byte = b'\r';
+                    }
+                    _ => {}
+                }
+                if byte == b'\r' && self.escape.is_empty() {
+                    out.push_back(b'\r');
+                }
+                self.col = std::mem::take(&mut self.spaces);
+                out.extend(std::iter::repeat_n(b' ', self.col));
+            }
         }
         if let Some((lines, tabs)) = self.gap.take() {
             // CUP to the left margin followed by spaces and CR erases
@@ -645,10 +728,14 @@ impl Session {
                 continue;
             }
             #[cfg(windows)]
-            let source = if reader.console_output.done() {
-                &mut *buf
+            let mut frame = [0; 4096];
+            // A pattern reader requests one byte at a time. Drain the
+            // console frame in one read and keep the suffix in ready.
+            #[cfg(windows)]
+            let source = if buf.len() < frame.len() {
+                &mut frame[..]
             } else {
-                &mut buf[..1]
+                &mut *buf
             };
             #[cfg(unix)]
             let source = &mut *buf;
@@ -831,7 +918,9 @@ fn final_literal_only_for_patterns_whose_match_ends_on_it() {
     }
 }
 fn pty_eof(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::BrokenPipe || cfg!(unix) && e.raw_os_error() == Some(5)
+    e.kind() == io::ErrorKind::BrokenPipe
+        || closed_windows_pipe(e)
+        || cfg!(unix) && e.raw_os_error() == Some(5)
 }
 impl Drop for Session {
     fn drop(&mut self) {
