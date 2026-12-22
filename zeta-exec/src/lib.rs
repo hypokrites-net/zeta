@@ -3624,6 +3624,16 @@ impl<'a> Shell<'a> {
         let child =
             platform::spawn(native, &argv, &self.cwd, fds, &environment, launch).map_err(|e| {
                 let missing = e.kind() == io::ErrorKind::NotFound;
+                #[cfg(windows)]
+                if let Some(interpreter) = e
+                    .get_ref()
+                    .and_then(|err| err.downcast_ref::<platform::MissingInterpreter>())
+                {
+                    return Fault {
+                        code: 127,
+                        ..Fault::error(interpreter.to_string())
+                    };
+                }
                 let path = native.to_string_lossy();
                 if missing && !(path.contains('/') || cfg!(windows) && path.contains('\\')) {
                     return word::command_not_found(name);

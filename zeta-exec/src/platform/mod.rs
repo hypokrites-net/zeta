@@ -82,7 +82,10 @@ pub(crate) use unix::{primary_group, sync_files};
 #[cfg(all(test, windows))]
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
-pub(crate) use windows::{chmod, mirror_external_chmod, mkdir, owned, replace_open_file};
+pub(crate) use windows::{
+    MissingInterpreter, chmod, mirror_external_chmod, mkdir, owned, posix_program,
+    replace_open_file,
+};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
@@ -352,6 +355,16 @@ pub(crate) struct FileOpen {
 
 impl FileOpen {
     pub fn open(&self, path: &Path, environment: &Environment) -> io::Result<File> {
+        self.open_with_flags(path, environment, 0)
+    }
+
+    pub(crate) fn open_with_flags(
+        &self,
+        path: &Path,
+        environment: &Environment,
+        #[cfg(unix)] flags: i32,
+        #[cfg(windows)] flags: u32,
+    ) -> io::Result<File> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(self.read)
             .write(self.write)
@@ -360,14 +373,22 @@ impl FileOpen {
             .create_new(self.exclusive)
             .truncate(self.truncate);
         #[cfg(unix)]
-        if let Some(mode) = self.mode {
+        {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
+            opts.custom_flags(flags);
+            if let Some(mode) = self.mode {
+                opts.mode(mode);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(flags);
         }
         #[cfg(target_os = "linux")]
         if self.create || self.exclusive {
             return environment.with_creation_mask(|fallback| match fallback {
-                Some(mask) => unix::masked_open(path, self, &mut opts, mask),
+                Some(mask) => unix::masked_open(path, self, &mut opts, mask, flags),
                 None => opts.open(path),
             });
         }
@@ -375,7 +396,7 @@ impl FileOpen {
         if (self.create || self.exclusive)
             && let Some(mask) = environment.creation_mask
         {
-            return windows::masked_open(path, self, mask);
+            return windows::masked_open(path, self, mask, flags);
         }
         let _ = environment;
         opts.open(path)
@@ -896,7 +917,6 @@ pub(crate) fn spawn(
             cwd,
             fds,
             &child_environment,
-            #[cfg(unix)]
             environment,
             launch,
         ) {
@@ -904,6 +924,13 @@ pub(crate) fn spawn(
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
             Err(e) => return Err(e),
         }
+    }
+    #[cfg(windows)]
+    if denied.is_none() && posix_program(name).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            MissingInterpreter(name.to_string_lossy().into_owned()),
+        ));
     }
     Err(denied.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
@@ -943,6 +970,15 @@ fn command_directories(name: &OsStr, cwd: &Path, environment: &Environment) -> V
 }
 
 pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    if let Some(program) = windows::posix_program(name) {
+        return vec![windows::interpreter_candidate(
+            cwd.join(name),
+            program,
+            cwd,
+            environment,
+        )];
+    }
     command_directories(name, cwd, environment)
         .into_iter()
         .flat_map(|dir| os::candidates(dir.join(name), environment))

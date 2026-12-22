@@ -78,6 +78,7 @@ impl Entry {
         })
     }
     /// The string capabilities alone.
+    #[cfg(test)]
     pub fn into_strings(self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let Self {
             mut values,
@@ -639,7 +640,14 @@ pub(super) fn builtin(term: &str) -> Option<Entry> {
         ("rmcup", "\x1b[?1049l"),
         ("smkx", "\x1b[?1h\x1b="),
         ("rmkx", "\x1b[?1l\x1b>"),
-        ("clear", "\x1b[H\x1b[2J"),
+        (
+            "clear",
+            if term == "vt100" {
+                "\x1b[H\x1b[J"
+            } else {
+                "\x1b[H\x1b[2J"
+            },
+        ),
         ("el", "\x1b[K"),
         ("el1", "\x1b[1K"),
         ("ed", "\x1b[J"),
@@ -803,13 +811,6 @@ impl Shell<'_> {
             .ok()
             .and_then(builtin)
             .unwrap_or_default()
-    }
-    /// The string capabilities behind echotc and `$termcap`.
-    pub(super) fn terminal_caps(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        if self.current("TERM").data.scalar() == b"dumb" {
-            return BTreeMap::new();
-        }
-        self.terminal_entry().into_strings()
     }
 }
 

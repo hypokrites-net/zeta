@@ -252,8 +252,11 @@ impl Shell<'_> {
         };
         let ctx = text(ctx)?;
         let name = text(name)?;
-        if matches!(mode, "" | "-e" | "--") {
-            self.compile_pattern(ctx.as_bytes())?;
+        if matches!(mode, "" | "-" | "-e" | "--") {
+            self.compile_pattern(ctx.as_bytes()).map_err(|_| Fault {
+                builtin: Some("zstyle"),
+                ..Fault::error(format!("invalid pattern: {ctx}"))
+            })?;
             let weight = (
                 ctx.split(':').count(),
                 ctx.split(':')
@@ -288,6 +291,17 @@ impl Shell<'_> {
                 .sort_by(|a, b| a.name.cmp(&b.name).then(b.weight.cmp(&a.weight)));
             return Ok(0);
         }
+        let (min, max) = match mode {
+            "-a" | "-b" | "-m" => (1, 1),
+            "-s" => (1, 2),
+            _ => (0, usize::MAX),
+        };
+        if values.len() < min {
+            return Err(argument_error("not enough arguments"));
+        }
+        if values.len() > max {
+            return Err(argument_error("too many arguments"));
+        }
         let found = self.style_values(ctx, name, fds)?;
         let exists = found.is_some();
         let val = found.unwrap_or_default();
@@ -305,7 +319,9 @@ impl Shell<'_> {
             "-t" if !exists => Ok(2),
             "-t" | "-T" => Ok(i32::from(!matches)),
             "-m" if values.len() == 1 => {
-                let pat = self.compile_pattern(&values[0])?;
+                let Ok(pat) = self.compile_pattern(&values[0]) else {
+                    return Ok(1);
+                };
                 Ok(i32::from(!val.iter().any(|v| pat.matches(v))))
             }
             "-b" | "-s" | "-a" if !values.is_empty() => {

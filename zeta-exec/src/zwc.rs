@@ -340,6 +340,8 @@ impl Shell<'_> {
                             ksh,
                             // Alias expansion already took place at compile time.
                             no_alias: true,
+                            explicit_style: true,
+                            fallback: false,
                         },
                         sticky: sticky.clone(),
                         trace: Default::default(),
@@ -424,14 +426,21 @@ impl Shell<'_> {
                 path,
                 ksh,
                 no_alias,
+                explicit_style,
+                fallback,
             } => {
                 if !opts.autoload_sources {
                     return Err(Fault::error(format!("function is not loaded: {label}")));
                 }
                 let (src, code) = self
-                    .autoload_file(name, path.as_deref(), false, fds)
+                    .autoload_file(name, path.as_deref(), *fallback, fds)
                     .map_err(|_| Fault::error(format!("can't load function: {label}")))?;
-                let (raw, ksh) = code.read(&src, *ksh)?;
+                let ksh = if *explicit_style {
+                    *ksh
+                } else {
+                    self.options.contains_id(opt!("kshautoload"))
+                };
+                let (raw, ksh) = code.read(&src, ksh)?;
                 let style = match opts.style {
                     Style::Inherit if ksh => Style::Ksh,
                     Style::Inherit => Style::Zsh,

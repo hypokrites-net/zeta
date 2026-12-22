@@ -6,6 +6,7 @@ mod computil;
 mod cursor;
 mod defaults;
 mod display;
+pub use display::replay_screen;
 mod editor;
 mod input;
 mod keymap;

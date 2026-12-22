@@ -159,6 +159,11 @@ impl Substitution {
         ))
     }
 
+    pub fn with_global(mut self, global: bool) -> Self {
+        self.global |= global;
+        self
+    }
+
     pub fn apply(
         &self,
         shell: &mut Shell<'_>,

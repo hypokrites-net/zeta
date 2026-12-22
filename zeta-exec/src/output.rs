@@ -644,6 +644,10 @@ impl Shell<'_> {
             if fmt.is_some() && values.is_empty() {
                 return Ok(0);
             }
+            // Reverse order still preserves input order among equal sort keys.
+            if reverse {
+                values.reverse();
+            }
             if insensitive && self.options.contains_id(opt!("multibyte")) {
                 values.sort_by_cached_key(|s| {
                     let mut key = Vec::with_capacity(s.len());

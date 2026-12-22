@@ -4,6 +4,23 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) fn host_errno(error: &io::Error) -> i32 {
+    match error.kind() {
+        io::ErrorKind::NotFound => libc::ENOENT,
+        io::ErrorKind::PermissionDenied => libc::EACCES,
+        io::ErrorKind::AlreadyExists => libc::EEXIST,
+        io::ErrorKind::InvalidInput => libc::EINVAL,
+        io::ErrorKind::BrokenPipe => libc::EPIPE,
+        _ => error.raw_os_error().unwrap_or(libc::EIO),
+    }
+}
+
+pub(super) fn errno_diagnostic(code: i32) -> String {
+    let mut text = platform::readiness::error_text(code);
+    text.make_ascii_lowercase();
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 fn flock_error(message: impl std::fmt::Display) -> Fault {
     Fault {
         builtin: Some("zsystem"),
@@ -17,25 +34,6 @@ pub(super) fn named(builtin: &'static str, message: impl Into<String>) -> Fault 
         builtin: Some(builtin),
         ..Fault::error(message)
     }
-}
-
-/// The parameter a builtin was told to set.
-pub(super) fn parameter<'a>(builtin: &'static str, bytes: &'a [u8]) -> Result<&'a str> {
-    std::str::from_utf8(bytes)
-        .ok()
-        .filter(|s| params::identifier(s))
-        .ok_or_else(|| {
-            let name = String::from_utf8_lossy(bytes);
-            named(builtin, format!("not an identifier: {name}"))
-        })
-}
-
-/// A whole number, as zstrtol reads an option argument.
-pub(super) fn whole<T: std::str::FromStr>(builtin: &'static str, bytes: &[u8]) -> Result<T> {
-    let text = String::from_utf8_lossy(bytes);
-    text.trim()
-        .parse()
-        .map_err(|_| named(builtin, format!("integer expected: {text}")))
 }
 
 fn name(bytes: &[u8]) -> Result<&str> {
@@ -62,46 +60,91 @@ impl Shell<'_> {
         let mut assoc = None;
         let mut timeout = None;
         let mut watch = BTreeMap::<i32, BTreeSet<u8>>::new();
-        let mut modes = b"r".as_slice();
+        let mut mode = b'r';
         while !args.is_empty() {
             let arg = operand(&mut args)?;
-            match arg {
-                b"-a" => array = name(operand(&mut args)?)?,
-                b"-A" => assoc = Some(name(operand(&mut args)?)?),
-                b"-t" => {
-                    let ticks = number::<u64>(operand(&mut args)?)?;
-                    timeout = Some(Duration::from_millis(
-                        ticks
-                            .checked_mul(10)
-                            .ok_or_else(|| Fault::error("timeout too large"))?,
-                    ))
-                }
-                [b'-', flags @ ..]
-                    if !flags.is_empty() && flags.iter().all(|b| b"rwe".contains(b)) =>
-                {
-                    modes = flags
-                }
-                _ => {
-                    if !arg.iter().all(u8::is_ascii_digit) {
-                        let value = arg.strip_prefix(b"-").unwrap_or(arg);
-                        let value = if arg.starts_with(b"-") {
-                            &value[value.iter().take_while(|b| b"rwe".contains(b)).count()..]
-                        } else {
-                            value
-                        };
-                        return Err(Fault {
-                            builtin: Some("zselect"),
-                            ..Fault::error(format!(
-                                "expecting file descriptor: {}",
-                                String::from_utf8_lossy(value)
-                            ))
-                        });
+            let fd = if let Some(mut flags) = arg.strip_prefix(b"-") {
+                loop {
+                    match flags {
+                        [] => break None,
+                        [flag @ (b'r' | b'w' | b'e'), tail @ ..] => {
+                            mode = *flag;
+                            flags = tail;
+                        }
+                        [flag @ (b'a' | b'A' | b't'), tail @ ..] => {
+                            let value = if tail.is_empty() {
+                                operand(&mut args).map_err(|_| {
+                                    Fault::error(format!(
+                                        "argument expected after -{}",
+                                        *flag as char
+                                    ))
+                                })?
+                            } else {
+                                tail
+                            };
+                            if *flag == b't' {
+                                let (digits, suffix) = decimal_prefix(value);
+                                if digits.is_empty() {
+                                    return Err(Fault::error("number expected after -t"));
+                                }
+                                if !suffix.is_empty() {
+                                    return Err(Fault::error(format!(
+                                        "garbage after -t argument: {}",
+                                        String::from_utf8_lossy(suffix)
+                                    )));
+                                }
+                                let ticks = number::<u64>(digits)?;
+                                timeout = Some(Duration::new(
+                                    ticks / 100,
+                                    (ticks % 100) as u32 * 10_000_000,
+                                ));
+                            } else {
+                                let target = name(value).map_err(|_| {
+                                    Fault::error(format!(
+                                        "invalid array name: {}",
+                                        String::from_utf8_lossy(value)
+                                    ))
+                                })?;
+                                if *flag == b'a' {
+                                    array = target;
+                                } else {
+                                    assoc = Some(target);
+                                }
+                            }
+                            break None;
+                        }
+                        _ => break Some(flags),
                     }
-                    let fd = number::<i32>(arg)?;
-                    platform::file(fds, fd)?;
-                    watch.entry(fd).or_default().extend(modes);
                 }
+            } else {
+                Some(arg)
+            };
+            if let Some(value) = fd {
+                let (digits, suffix) = decimal_prefix(value);
+                if digits.is_empty() {
+                    return Err(Fault::error(format!(
+                        "expecting file descriptor: {}",
+                        String::from_utf8_lossy(value)
+                    )));
+                }
+                let fd = number::<i64>(digits)?;
+                if fd >= 1024 {
+                    return Err(Fault::error(format!(
+                        "file descriptor out of range [0-1023]: {fd}"
+                    )));
+                }
+                if !suffix.is_empty() {
+                    return Err(Fault::error(format!(
+                        "garbage after file descriptor: {}",
+                        String::from_utf8_lossy(suffix)
+                    )));
+                }
+                watch.entry(fd as i32).or_default().insert(mode);
             }
+        }
+        if watch.keys().any(|&fd| platform::file(fds, fd).is_err()) {
+            self.modules.last_errno = libc::EBADF;
+            return Err(Fault::error("error on select: bad file descriptor"));
         }
         let start = Instant::now();
         loop {
@@ -152,19 +195,20 @@ impl Shell<'_> {
     }
 
     pub(super) fn zsystem(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        match operand(&mut args)? {
+        match operand(&mut args).map_err(|_| Fault::error("not enough arguments"))? {
             b"supports" => {
                 return Ok(match args {
                     [cmd] => i32::from(!matches!(cmd.as_slice(), b"flock" | b"supports")),
                     _ => {
-                        let count = if args.is_empty() {
+                        let quantity = if args.is_empty() {
                             "not enough"
                         } else {
                             "too many"
                         };
-                        let fault = named("zsystem", format!("supports: {count} arguments"));
-                        self.report_at(fault, fds, self.line);
-                        255
+                        return Err(Fault {
+                            code: 255,
+                            ..Fault::error(format!("supports: {quantity} arguments"))
+                        });
                     }
                 });
             }
@@ -241,22 +285,21 @@ impl Shell<'_> {
             }
         }
         let [path] = args else {
-            return Err(flock_error(if args.is_empty() {
-                "not enough arguments"
+            let quantity = if args.is_empty() {
+                "not enough"
             } else {
-                "too many arguments"
-            }));
+                "too many"
+            };
+            return Err(flock_error(format!("{quantity} arguments")));
         };
         if unlock {
-            let fd = self.math(&String::from_utf8_lossy(path))?.integer();
-            let Some(fd) = i32::try_from(fd)
-                .ok()
-                .filter(|fd| self.modules.locks.contains_key(fd))
-            else {
+            let fd = i32::try_from(self.math(&String::from_utf8_lossy(path))?.integer())
+                .map_err(|_| Fault::error("invalid descriptor"))?;
+            if !self.modules.locks.contains_key(&fd) {
                 return Err(flock_error(format!(
                     "file descriptor {fd} not in use for locking"
                 )));
-            };
+            }
             let locked = platform::file(fds, fd)?;
             if !self.modules.locks.keys().any(|&other| {
                 other != fd && platform::file(fds, other).is_ok_and(|f| std::ptr::eq(f, locked))
@@ -271,16 +314,14 @@ impl Shell<'_> {
             .read(true)
             .write(!shared)
             .open(self.cwd.join(word::native(path)?))
-            .map_err(|e| {
-                named(
-                    "zsystem",
-                    format!(
-                        "failed to open {} for {}: {}",
-                        String::from_utf8_lossy(path),
-                        if shared { "reading" } else { "writing" },
-                        system_text(&e)
-                    ),
-                )
+            .map_err(|error| {
+                let action = if shared { "reading" } else { "writing" };
+                let path = String::from_utf8_lossy(path);
+                self.modules.last_errno = host_errno(&error);
+                Fault::error(format!(
+                    "failed to open {path} for {action}: {}",
+                    errno_diagnostic(self.modules.last_errno)
+                ))
             })?;
         // Reacquiring our exclusive lock through another open file description
         // would block on ourselves. Keep the lock alive until the last alias closes.
@@ -412,8 +453,19 @@ impl Shell<'_> {
             if *flag == b'p' {
                 msg = value.to_vec();
             } else {
-                dest = Some(parameter("syserror", value)?);
+                dest = Some(name(value).map_err(|_| {
+                    Fault::error(format!(
+                        "not an identifier: {}",
+                        String::from_utf8_lossy(value)
+                    ))
+                })?);
             }
+        }
+        if args
+            .first()
+            .is_some_and(|arg| matches!(arg.as_slice(), b"-" | b"--"))
+        {
+            args = &args[1..];
         }
         let code = match args {
             [] => self
@@ -421,7 +473,7 @@ impl Shell<'_> {
                 .map(|v| number(&v.scalar()))
                 .transpose()?
                 .unwrap_or(self.modules.last_errno),
-            [arg] if arg.first().is_some_and(u8::is_ascii_alphabetic) => {
+            [arg] if arg.is_empty() || !arg.iter().all(u8::is_ascii_digit) => {
                 let Some(index) = errnos().iter().position(|s| s == arg) else {
                     return Ok(2);
                 };
@@ -430,7 +482,11 @@ impl Shell<'_> {
             [arg] => number(arg)?,
             _ => return Err(Fault::error("too many arguments")),
         };
-        msg.extend(platform::readiness::error_text(code));
+        if code == 0 {
+            msg.extend(b"Success");
+        } else {
+            msg.extend(platform::readiness::error_text(code));
+        }
         if let Some(var) = dest {
             self.assign(var, Data::Scalar(msg), false, fds)?;
         } else {
@@ -439,6 +495,10 @@ impl Shell<'_> {
         }
         Ok(0)
     }
+}
+
+fn decimal_prefix(bytes: &[u8]) -> (&[u8], &[u8]) {
+    bytes.split_at(bytes.iter().take_while(|b| b.is_ascii_digit()).count())
 }
 
 pub(super) fn errnos() -> Vec<Vec<u8>> {

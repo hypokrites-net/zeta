@@ -609,6 +609,7 @@ const FIELD_COUNT: usize = 100_000;
 
 #[derive(Default)]
 struct ParameterSyntax {
+    nested: bool,
     operand: Option<Vec<Field>>,
     glob: Option<bool>,
     keep_empty: bool,
@@ -1984,6 +1985,7 @@ impl Shell<'_> {
                     nested_mode,
                     fds,
                     &mut syntax,
+                    if braced { &tail[n..] } else { "" },
                 )?;
                 if let Some(enabled) = syntax.glob {
                     glob_subst = enabled && quote.is_none();
@@ -2094,7 +2096,7 @@ impl Shell<'_> {
                 word::push(&mut field.bytes, c, self.encoding);
                 continue;
             };
-            if !keep_empty {
+            if !keep_empty && !cross {
                 values.retain(|s| !s.is_empty());
             }
             if cross {
@@ -2374,7 +2376,7 @@ impl Shell<'_> {
             _ => {}
         }
         if let Some(name) = parameter {
-            return self.parameter(name, quoted, mode, fds, &mut ParameterSyntax::default());
+            return self.parameter(name, quoted, mode, fds, &mut ParameterSyntax::default(), "");
         }
         let bytes = if let Some(out) = output {
             drop(redirected);
@@ -2461,6 +2463,7 @@ impl Shell<'_> {
         mode: Mode,
         fds: &Descriptors,
         syntax: &mut ParameterSyntax,
+        after_brace: &str,
     ) -> Result<Data> {
         if self.expand_depth >= 64 {
             return Err(Fault::error("substitution nested too deeply"));
@@ -2485,18 +2488,39 @@ impl Shell<'_> {
         if expr.starts_with('(') {
             let mut it = expr[1..].char_indices();
             loop {
-                let (i, c) = it.next().ok_or_else(|| Fault::error("error in flags"))?;
+                let flag_error = |offset: usize| {
+                    let position = offset + 3;
+                    Fault::error(format!(
+                        "error in flags near position {position} in '${{{expr}}}{after_brace}'"
+                    ))
+                };
+                let (i, c) = it.next().ok_or_else(|| flag_error(expr.len()))?;
+                let offset = i + 1;
                 if c == ')' {
                     expr = &expr[i + 2..];
                     break;
                 }
-                if matches!(c, 's' | 'j' | 'g' | 'Z' | 'l' | 'r' | 'I') {
-                    let (_, delim) = it.next().ok_or_else(|| Fault::error("error in flags"))?;
-                    let sep = flag_arg(&mut it, delim)?;
+                if matches!(c, 's' | 'j' | 'g' | 'Z' | 'l' | 'r' | 'I' | '_') {
+                    let (d, delim) = it.next().ok_or_else(|| flag_error(offset + 1))?;
+                    let sep = flag_arg(&mut it, delim).map_err(|_| flag_error(d + 1))?;
                     if c == 'I' {
-                        let raw = self.scalar(&sep, fds)?;
+                        let raw = if sep.contains('\\') {
+                            word::bytes(&sep, self.encoding)
+                        } else {
+                            self.scalar(&sep, fds)?
+                        };
                         occurrence = self
-                            .math(&String::from_utf8_lossy(&raw))?
+                            .math(&String::from_utf8_lossy(&raw))
+                            .map_err(|mut error| {
+                                if let Some(tail) = error
+                                    .message
+                                    .strip_prefix("bad math expression: invalid character: ")
+                                {
+                                    error.message =
+                                        format!("bad math expression: illegal character: {tail}");
+                                }
+                                error
+                            })?
                             .integer()
                             .unsigned_abs()
                             .max(1);
@@ -2521,14 +2545,10 @@ impl Shell<'_> {
                             if !it.as_str().starts_with(delim) {
                                 return Ok(None);
                             }
-                            it.next();
-                            let raw = flag_arg(&mut it, delim)?;
-                            let mut bytes = word::bytes(&raw, self.encoding);
-                            if flags.contains('p') {
-                                let mut decoded = Vec::new();
-                                output::escapes(&bytes, &mut decoded, false);
-                                bytes = decoded;
-                            }
+                            let (index, _) = it.next().unwrap();
+                            let raw =
+                                flag_arg(&mut it, delim).map_err(|_| flag_error(index + 1))?;
+                            let bytes = self.parameter_flag_string(&raw, flags.contains('p'));
                             Ok(Some(if bytes.is_empty() {
                                 default.clone()
                             } else {
@@ -2550,35 +2570,26 @@ impl Shell<'_> {
                         flags.push(c);
                         continue;
                     }
-                    if c == 'Z' {
-                        if !sep.bytes().all(|f| b"cCn".contains(&f)) {
-                            let position = expr.len() - it.as_str().len() + 1;
-                            return Err(Fault::error(format!(
-                                "error in flags near position {position} in '${{{expr}}}'"
-                            )));
+                    if matches!(c, 'Z' | 'g' | '_') {
+                        let allowed = match c {
+                            'Z' => "cCn",
+                            'g' => "eoc",
+                            _ => "",
+                        };
+                        if let Some((index, _)) =
+                            sep.char_indices().find(|&(_, ch)| !allowed.contains(ch))
+                        {
+                            return Err(flag_error(d + 1 + delim.len_utf8() + index));
                         }
-                        lex_flags = sep;
-                        flags.push('z');
+                        if c == 'Z' {
+                            lex_flags = sep;
+                            flags.push('z');
+                        } else if c == 'g' {
+                            getkeys.get_or_insert_with(Vec::new).extend(sep.bytes());
+                        }
                         continue;
                     }
-                    if c == 'g' {
-                        if !sep.bytes().all(|f| b"eoc".contains(&f)) {
-                            return Err(Fault::error("error in flags"));
-                        }
-                        getkeys = Some(sep.into_bytes());
-                        continue;
-                    }
-                    let sep = if flags.contains('p')
-                        && let Some(name) = sep.strip_prefix('$').filter(|n| params::identifier(n))
-                    {
-                        self.get(name).unwrap_or_default().scalar()
-                    } else if flags.contains('p') {
-                        let mut bytes = vec![];
-                        output::escapes(sep.as_bytes(), &mut bytes, false);
-                        bytes
-                    } else {
-                        sep.into_bytes()
-                    };
+                    let sep = self.parameter_flag_string(&sep, flags.contains('p'));
                     if c == 'j' {
                         join = Some(sep);
                         pattern_join = pattern_args;
@@ -2604,12 +2615,12 @@ impl Shell<'_> {
                 } else if c == '-' && !flags.ends_with('q') {
                     signed_sort = true;
                     flags.push('n');
-                } else if "!Akv@qQXPoit%OnMRSBENzVupaebcmwW#".contains(c)
+                } else if "!Akv@qQXPoit%OnMRSBENzVupaebcDmwW#".contains(c)
                     || matches!(c, '+' | '-') && flags.ends_with('q')
                 {
                     flags.push(c);
                 } else {
-                    return Err(Fault::error(format!("error in flags near {c}")));
+                    return Err(flag_error(offset));
                 }
             }
         }
@@ -2853,15 +2864,28 @@ impl Shell<'_> {
                 && inner.strip_prefix("(P)").is_some_and(|n| {
                     !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 });
+            let mut inner_syntax = ParameterSyntax {
+                nested: true,
+                ..Default::default()
+            };
             let result = self.parameter(
                 inner,
                 !reference && (explicitly_quoted || quoted_nested),
                 Mode::Argument,
                 fds,
-                &mut ParameterSyntax::default(),
+                &mut inner_syntax,
+                &expr[n..],
             );
             self.expand_depth -= 1;
-            Some(result?)
+            let mut result = result?;
+            if !explicitly_quoted
+                && !quoted_nested
+                && !inner_syntax.keep_empty
+                && let Data::Array(values) = &mut result
+            {
+                values.retain(|value| !value.is_empty());
+            }
+            Some(result)
         } else if command {
             let output = self.scalar(name, fds)?;
             // An unquoted substitution supplies words to the enclosing flags,
@@ -2907,12 +2931,20 @@ impl Shell<'_> {
                 } else {
                     value.map(params::Value::into_data)
                 }
-            } else if flags.contains('P') {
+            } else if flags.contains('P') && !syntax.nested {
                 self.indirect_parameter_name(name)
             } else {
                 self.parameter_table(name, direct_keys)
             }
         };
+        let indirect = flags.contains('P');
+        let defer_indirect = indirect && syntax.nested;
+        let nested_name;
+        let indirect_name;
+        if indirect && nested && !defer_indirect {
+            (nested_name, value) = self.indirect_value(value, keys_only, rc_expand, fds)?;
+            target = &nested_name;
+        }
         let mut separate = name == "@" || flags.contains('@');
         // KSH_ARRAYS supplies an implicit index for a parameter lookup.
         // Nested expansions and substitutions already produced their words.
@@ -2981,43 +3013,9 @@ impl Shell<'_> {
         }
         let keep_empty_split = quoted && forced_split && !separate;
         separate |= forced_split;
-        let indirect_name;
-        if flags.contains('P') {
-            if matches!(&value, Some(Data::Array(names)) if names.len() > 1) {
-                return Err(Fault::error("parameter name reference used with array"));
-            }
-            let key = value.unwrap_or_default().scalar();
-            indirect_name = String::from_utf8_lossy(&key).into_owned();
+        if indirect && !nested && !defer_indirect {
+            (indirect_name, value) = self.indirect_value(value, keys_only, rc_expand, fds)?;
             target = &indirect_name;
-            let key = indirect_name.as_str();
-            if let Some((k, index)) = key.split_once('[')
-                && let Some(index) = index.strip_suffix(']')
-            {
-                value = if matches!(k, "mapfile" | ".zle.sgr" | ".zle.esc")
-                    && !index.starts_with('(')
-                    && !matches!(index, "*" | "@")
-                    && !self.variables.contains_key(k)
-                    && self.modules.resolve('p', k)
-                {
-                    let key = self.association_key(index, fds)?;
-                    match k {
-                        "mapfile" => self.mapfile_read(&key),
-                        ".zle.sgr" => self.hlgroup_sgr(&key),
-                        _ => self.hlgroup_esc(&key),
-                    }
-                    .map(Data::Scalar)
-                } else {
-                    self.get(k)
-                        .map(|v| self.subscript(v, index, fds))
-                        .transpose()?
-                        .flatten()
-                };
-            } else {
-                value = self.parameter_table(key, keys_only);
-                if value.is_none() && rc_expand {
-                    value = Some(Data::Array(Vec::new()));
-                }
-            }
         }
         if exists {
             return Ok(Data::Scalar(if value.is_some() {
@@ -3133,7 +3131,45 @@ impl Shell<'_> {
                 }
                 data = data_to_assign;
                 if kind == b'=' {
-                    self.assign(target, data.clone(), false, fds)?;
+                    if flags.matches('A').count() > 1 {
+                        let pairs = data.clone().fields();
+                        if !pairs.len().is_multiple_of(2) {
+                            return Err(Fault::error(
+                                "bad set of key/value pairs for associative array",
+                            ));
+                        }
+                        if !params::identifier(target) {
+                            return Err(Fault::error(format!("not an identifier: {target}")));
+                        }
+                        self.with_reference(target, |shell, target| {
+                            let mut parameter = shell.current(target);
+                            if parameter.readonly || matches!(parameter.data, Data::Association(_))
+                            {
+                                return shell.assign(target, data.clone(), false, fds);
+                            }
+                            shell.check_private_write(target)?;
+                            if parameter.live || parameter.tied_to.is_some() {
+                                return Err(Fault::error(format!(
+                                    "{target}: can't change type of a special parameter"
+                                )));
+                            }
+                            parameter.case = None;
+                            parameter.justification = None;
+                            parameter.number = params::Numeric::None;
+                            parameter.numeric_value = None;
+                            parameter.data = Data::association(
+                                pairs
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                                    .collect(),
+                            );
+                            shell.store_param(target, parameter, fds)
+                        })?;
+                    } else {
+                        self.assign(target, data.clone(), false, fds)?;
+                    }
                     // zsh reads the result back through the parameter after
                     // assignment, including the selected slice of an array.
                     let (base, sub) = target
@@ -3148,6 +3184,7 @@ impl Shell<'_> {
                             stored
                         };
                     }
+                    flags.retain(|flag| flag != 'A');
                 }
             } else if kind == b'+' {
                 data = Data::default();
@@ -3165,17 +3202,19 @@ impl Shell<'_> {
             }
             // Quotes join the left operand before zipping unless (@) was
             // supplied. The resulting pairs are still separate words.
-            let left = if explicitly_quoted && !separate {
+            let left = if !set {
+                Vec::new()
+            } else if explicitly_quoted && !separate {
                 vec![data.scalar()]
             } else {
                 data.fields()
             };
             separate = true;
-            data = Data::Array(zip_fields(
-                left,
-                right.unwrap_or_default().fields(),
-                repeat,
-            )?);
+            data = Data::Array(if set {
+                zip_fields(left, right.unwrap_or_default().fields(), repeat)?
+            } else {
+                Vec::new()
+            });
         } else if let Some(n) = rest.strip_prefix(":|").or_else(|| rest.strip_prefix(":*")) {
             let values = self.get(n).map(Data::fields).unwrap_or_default();
             let fields = if !set {
@@ -3191,27 +3230,6 @@ impl Shell<'_> {
                     .filter(|v| values.contains(v) == rest.starts_with(":*"))
                     .collect(),
             );
-        } else if [":gs", ":fs", ":gS", ":fS", ":&", ":g&", ":f&"]
-            .iter()
-            .any(|p| rest.starts_with(p))
-            || (rest.starts_with(":s") || rest.starts_with(":S")) && rest.len() > 2
-        {
-            let mut modifiers = rest;
-            let array = matches!(data, Data::Array(_));
-            let mut fields = data.fields();
-            while let Some(raw) = modifiers.strip_prefix(':') {
-                let (sub, tail) = modifiers::Substitution::parse(raw)?;
-                sub.apply(self, &mut fields, fds, false)?;
-                modifiers = tail;
-            }
-            if !modifiers.is_empty() {
-                return Err(Fault::error("unrecognized modifier"));
-            }
-            data = if array {
-                Data::Array(fields)
-            } else {
-                Data::Scalar(fields.concat())
-            };
         } else if let Some(raw) = rest.strip_prefix(":/") {
             let (pattern, repl) = self.parameter_pattern(raw, fds, PatternUse::Replacement)?;
             let pattern = compile_match(self, &pattern)?;
@@ -3237,7 +3255,12 @@ impl Shell<'_> {
             let array = matches!(data, Data::Array(_));
             let mut selected = Vec::new();
             for value in data.fields() {
-                if self.match_pattern(&p, &value, fds)? == flags.contains('M') {
+                let matched = self.match_pattern(&p, &value, fds)?;
+                if flags.contains(['B', 'E', 'N']) || !array && flags.contains('R') {
+                    let subject = pattern::Subject::new(&value);
+                    let span = if matched { 0..subject.len() } else { 0..0 };
+                    selected.push(match_fields(&subject, span, &flags));
+                } else if matched == flags.contains('M') {
                     selected.push(value);
                 }
             }
@@ -3455,26 +3478,7 @@ impl Shell<'_> {
                             }
                         }
                     }
-                    let span = matched.unwrap_or(0..0);
-                    let mut parts = Vec::new();
-                    if flags.contains('M') {
-                        parts.push(subject.slice(span.clone()).to_vec());
-                    }
-                    if flags.contains('R') || !flags.contains(['M', 'B', 'E', 'N']) {
-                        parts.push(
-                            [subject.slice(0..span.start), subject.slice(span.end..count)].concat(),
-                        );
-                    }
-                    for (flag, index) in [
-                        ('B', span.start + 1),
-                        ('E', span.end + 1),
-                        ('N', span.len()),
-                    ] {
-                        if flags.contains(flag) {
-                            parts.push(index.to_string().into_bytes());
-                        }
-                    }
-                    *value = parts.join(&b' ');
+                    *value = match_fields(&subject, matched.unwrap_or(0..0), &flags);
                 }
             }
             data = if scalar {
@@ -3485,7 +3489,7 @@ impl Shell<'_> {
         } else if !rest.is_empty() {
             return Err(Fault::error("bad substitution"));
         } else if !set && self.options.contains_id(opt!("nounset")) {
-            return Err(self.missing_parameter(name));
+            return Err(self.missing_parameter(target));
         }
         let multibyte = self.options.contains_id(opt!("multibyte"));
         if flags.contains('#') {
@@ -3663,16 +3667,9 @@ impl Shell<'_> {
             }
             v => v.fields(),
         };
-        if let Some(key_flags) = &getkeys {
-            for field in &mut fields {
-                let mut decoded = Vec::new();
-                output::decode_escapes(
-                    field,
-                    &mut decoded,
-                    output::EscapeMode::Parameter(key_flags),
-                );
-                *field = decoded;
-            }
+        if quoted && !separate && join.is_none() && split.is_none() {
+            fields = vec![fields.join(self.join_separator().as_slice())];
+            array = flags.contains('z');
         }
         if let Some(sep) = join {
             let separators = fields.len().saturating_sub(1);
@@ -3713,7 +3710,7 @@ impl Shell<'_> {
         if let Some(sep) = split {
             separate = true;
             if !flags.contains('@') {
-                fields = vec![fields.join(self.ifs().get(..1).unwrap_or_default())];
+                fields = vec![fields.join(self.join_separator().as_slice())];
             }
             fields = fields
                 .into_iter()
@@ -3743,53 +3740,28 @@ impl Shell<'_> {
             fields = fields
                 .iter()
                 .flat_map(|v| {
-                    split_ranges(v, &ifs, &[], true, multibyte)
-                        .into_iter()
-                        .map(|r| v[r].to_vec())
+                    let mut ranges = split_ranges(v, &ifs, &[], true, multibyte);
+                    if keep_empty_split && !syntax.nested {
+                        let ifs_space = |b: &u8| b" \t\n".contains(b) && ifs.contains(b);
+                        if v.first().is_some_and(ifs_space) {
+                            ranges.insert(0, 0..0);
+                        }
+                        if v.last().is_some_and(ifs_space)
+                            && ranges.last().is_none_or(|r| r.end != v.len())
+                        {
+                            ranges.push(v.len()..v.len());
+                        }
+                    }
+                    ranges.into_iter().map(|r| v[r].to_vec())
                 })
                 .collect();
             if keep_empty_split && fields.is_empty() {
                 fields.push(Vec::new());
             }
         }
-        if flags.contains('e') {
-            let mut expanded = Vec::new();
-            for field in fields {
-                // (e) substitutes references in text. Quotes in that text
-                // are literal, even when the outer expansion can yield an array.
-                let nested_mode = if quoted {
-                    Mode::HereDoc
-                } else {
-                    Mode::EvalArgument
-                };
-                let words = self.fields(&String::from_utf8_lossy(&field), fds, nested_mode)?;
-                array |= words.len() != 1;
-                expanded.extend(words.into_iter().map(|word| word.bytes));
-            }
-            fields = expanded;
-        }
+        let quote_count = flags.matches('q').count();
+        let unquote_count = flags.matches('Q').count();
         for field in &mut fields {
-            if flags.contains('b') {
-                *field = field
-                    .iter()
-                    .flat_map(|&b| {
-                        pattern::QUOTE_META
-                            .contains(&b)
-                            .then_some(b'\\')
-                            .into_iter()
-                            .chain([b])
-                    })
-                    .collect();
-            }
-            if flags.contains('%') {
-                let text = String::from_utf8_lossy(field);
-                *field = if flags.matches('%').count() > 1 {
-                    self.expand_prompt(text.into_owned(), fds)
-                } else {
-                    self.expand_prompt_percent(&text, fds)
-                }
-                .into_bytes();
-            }
             if flags.contains('C') {
                 let mut out = Vec::new();
                 let mut start = true;
@@ -3825,8 +3797,91 @@ impl Shell<'_> {
             if flags.contains('L') {
                 *field = convert_case(field, false);
             }
-            if flags.contains('Q') {
+            if let Some(key_flags) = &getkeys {
+                let mut decoded = Vec::new();
+                output::decode_escapes(
+                    field,
+                    &mut decoded,
+                    output::EscapeMode::Parameter(key_flags),
+                );
+                *field = decoded;
+            }
+            if flags.contains('%') {
+                let text = String::from_utf8_lossy(field);
+                *field = if flags.matches('%').count() > 1 {
+                    self.expand_prompt(text.into_owned(), fds)
+                } else {
+                    self.expand_prompt_percent(&text, fds)
+                }
+                .into_bytes();
+            }
+            if unquote_count > quote_count {
                 *field = unquote(field, flags.contains('X'))?;
+            }
+            if flags.contains('b') {
+                *field = field
+                    .iter()
+                    .flat_map(|&b| {
+                        pattern::QUOTE_META
+                            .contains(&b)
+                            .then_some(b'\\')
+                            .into_iter()
+                            .chain([b])
+                    })
+                    .collect();
+            }
+            if quote_count > unquote_count {
+                if flags.contains("q+") {
+                    *field = display_quoted_bits(
+                        field,
+                        self.options.contains_id(opt!("extendedglob")),
+                        self.options.contains_id(opt!("rcquotes")),
+                        self.options.contains_id(opt!("printeightbit")),
+                    );
+                } else if flags.contains("qqqq") {
+                    *field = dollar_quote(field, false);
+                } else if flags.contains("qqq") {
+                    let mut quoted = vec![b'"'];
+                    for &b in field.iter() {
+                        if b"\\\"\x60$".contains(&b)
+                            || b == b'!' && self.options.contains_id(opt!("banghist"))
+                        {
+                            quoted.push(b'\\');
+                        }
+                        quoted.push(b);
+                    }
+                    quoted.push(b'"');
+                    *field = quoted;
+                } else if flags.contains("q-") {
+                    *field = minimal_quotes(field, self.options.contains_id(opt!("extendedglob")));
+                } else if flags.contains("qq") {
+                    let mut single = vec![b'\''];
+                    for &b in field.iter() {
+                        if b == b'\'' {
+                            single.extend(b"'\\''");
+                        } else {
+                            single.push(b);
+                        }
+                    }
+                    single.push(b'\'');
+                    *field = single;
+                } else if flags.contains('q') {
+                    *field =
+                        quote_parameter(field, self.options.contains_id(opt!("extendedglob")), "");
+                }
+            }
+            if flags.contains('D') {
+                let original = field.clone();
+                self.abbreviate_directory_stack(std::slice::from_mut(field));
+                let extended = self.options.contains_id(opt!("extendedglob"));
+                if *field == original {
+                    *field = quote_parameter(field, extended, "");
+                } else {
+                    let suffix = field.iter().position(|&b| b == b'/').unwrap_or(field.len());
+                    let quoted = quote_parameter_run(&field[suffix..], extended, false, "");
+                    field.truncate(suffix);
+                    field.extend(quoted);
+                }
             }
             if flags.contains('V') {
                 let mut visible = vec![];
@@ -3854,43 +3909,6 @@ impl Shell<'_> {
                 }
                 *field = visible;
             }
-            if flags.contains("q+") {
-                *field = display_quoted_bits(
-                    field,
-                    self.options.contains_id(opt!("extendedglob")),
-                    self.options.contains_id(opt!("rcquotes")),
-                    self.options.contains_id(opt!("printeightbit")),
-                );
-            } else if flags.contains("qqqq") {
-                *field = dollar_quote(field, false);
-            } else if flags.contains("qqq") {
-                let mut quoted = vec![b'"'];
-                for &b in field.iter() {
-                    if b"\\\"\x60$".contains(&b)
-                        || b == b'!' && self.options.contains_id(opt!("banghist"))
-                    {
-                        quoted.push(b'\\');
-                    }
-                    quoted.push(b);
-                }
-                quoted.push(b'"');
-                *field = quoted;
-            } else if flags.contains("q-") {
-                *field = minimal_quotes(field, self.options.contains_id(opt!("extendedglob")));
-            } else if flags.contains("qq") {
-                let mut single = vec![b'\''];
-                for &b in field.iter() {
-                    if b == b'\'' {
-                        single.extend(b"'\\''");
-                    } else {
-                        single.push(b);
-                    }
-                }
-                single.push(b'\'');
-                *field = single;
-            } else if flags.contains('q') {
-                *field = quote_parameter(field, self.options.contains_id(opt!("extendedglob")), "");
-            }
         }
         if flags.contains('z') {
             let mut words = vec![];
@@ -3906,6 +3924,47 @@ impl Shell<'_> {
             }
             fields = words;
             separate = true;
+        }
+        if flags.contains('u') {
+            let mut seen = HashSet::new();
+            fields.retain(|f| seen.insert(f.clone()));
+        }
+        if flags.contains(['o', 'O', 'i', 'n']) {
+            if !flags.contains('a') {
+                let numeric = flags.contains('n');
+                let insensitive = flags.contains('i');
+                match (numeric, insensitive) {
+                    (true, true) => fields.sort_by(|a, b| {
+                        glob::numeric_cmp(
+                            &a.to_ascii_lowercase(),
+                            &b.to_ascii_lowercase(),
+                            signed_sort,
+                        )
+                    }),
+                    (true, false) => fields.sort_by(|a, b| glob::numeric_cmp(a, b, signed_sort)),
+                    (false, true) => fields.sort_by_cached_key(|s| s.to_ascii_lowercase()),
+                    (false, false) => fields.sort(),
+                }
+            }
+            if flags.contains('O') {
+                fields.reverse();
+            }
+        }
+        if flags.contains('e') {
+            let mut expanded = Vec::new();
+            for field in fields {
+                // (e) substitutes references in text. Quotes in that text
+                // are literal, even when the outer expansion can yield an array.
+                let nested_mode = if quoted && !separate {
+                    Mode::HereDoc
+                } else {
+                    Mode::EvalArgument
+                };
+                let words = self.fields(&String::from_utf8_lossy(&field), fds, nested_mode)?;
+                array |= words.len() != 1;
+                expanded.extend(words.into_iter().map(|word| word.bytes));
+            }
+            fields = expanded;
         }
         if left_pad.is_some() || right_pad.is_some() {
             for field in &mut fields {
@@ -3946,31 +4005,94 @@ impl Shell<'_> {
                 }
             }
         }
-        if flags.contains('u') {
-            let mut seen = HashSet::new();
-            fields.retain(|f| seen.insert(f.clone()));
-        }
-        if flags.contains(['o', 'O', 'n']) {
-            if flags.contains('n') {
-                fields.sort_by(|a, b| glob::numeric_cmp(a, b, signed_sort));
-            } else if flags.contains('i') {
-                fields.sort_by_cached_key(|s| s.to_ascii_lowercase());
-            } else if !flags.contains('a') {
-                fields.sort();
-            }
-            if flags.contains('O') {
-                fields.reverse();
-            }
-        }
-        if quoted && !separate {
-            let sep = self.join_separator();
-            return Ok(Data::Scalar(fields.join(sep.as_slice())));
-        }
-        Ok(if array {
+        let data = if flags.contains('A') && !array {
+            Data::Array(vec![fields.concat()])
+        } else if quoted && !separate {
+            Data::Scalar(fields.join(self.join_separator().as_slice()))
+        } else if array {
             Data::Array(fields)
         } else {
             Data::Scalar(fields.concat())
-        })
+        };
+        if defer_indirect {
+            let (name, value) = self.indirect_value(Some(data), keys_only, rc_expand, fds)?;
+            return match value {
+                Some(value) => Ok(value),
+                None if self.options.contains_id(opt!("nounset")) => {
+                    Err(self.missing_parameter(&name))
+                }
+                None => Ok(Data::default()),
+            };
+        }
+        Ok(data)
+    }
+
+    fn indirect_value(
+        &mut self,
+        value: Option<Data>,
+        keys_only: bool,
+        rc_expand: bool,
+        fds: &Descriptors,
+    ) -> Result<(String, Option<Data>)> {
+        if matches!(&value, Some(Data::Array(names)) if names.len() > 1) {
+            return Err(Fault::error("parameter name reference used with array"));
+        }
+        // A name reference is parsed as a parameter token. Text following
+        // that token in a joined nested expansion is outside the reference.
+        let raw = value.unwrap_or_default().scalar();
+        let raw = String::from_utf8_lossy(&raw);
+        let end = raw
+            .find(|c: char| c != '.' && c != '_' && !c.is_alphanumeric())
+            .unwrap_or(raw.len());
+        let end = if raw[..end].contains('.') && params::identifier(&raw[..end]) {
+            end
+        } else {
+            self.name_len(&raw)
+        };
+        let k = &raw[..end];
+        let tail = &raw[end..];
+        let mut name_end = end;
+        let value = if tail.starts_with('[') {
+            let length = balanced(tail, '[', ']')?;
+            name_end += length;
+            let index = &tail[1..length - 1];
+            if matches!(k, "mapfile" | ".zle.sgr" | ".zle.esc")
+                && !index.starts_with('(')
+                && !matches!(index, "*" | "@")
+                && !self.variables.contains_key(k)
+                && self.modules.resolve('p', k)
+            {
+                let key = self.association_key(index, fds)?;
+                match k {
+                    "mapfile" => self.mapfile_read(&key),
+                    ".zle.sgr" => self.hlgroup_sgr(&key),
+                    _ => self.hlgroup_esc(&key),
+                }
+                .map(Data::Scalar)
+            } else {
+                self.get(k)
+                    .map(|v| self.subscript(v, index, fds))
+                    .transpose()?
+                    .flatten()
+            }
+        } else {
+            self.parameter_table(k, keys_only)
+                .or_else(|| rc_expand.then(|| Data::Array(Vec::new())))
+        };
+        Ok((raw[..name_end].to_owned(), value))
+    }
+
+    fn parameter_flag_string(&mut self, raw: &str, escapes: bool) -> Vec<u8> {
+        if escapes && let Some(name) = raw.strip_prefix('$').filter(|n| params::identifier(n)) {
+            return self.get(name).unwrap_or_default().scalar();
+        }
+        let bytes = word::bytes(raw, self.encoding);
+        if !escapes {
+            return bytes;
+        }
+        let mut decoded = Vec::new();
+        output::escapes(&bytes, &mut decoded, false);
+        decoded
     }
 
     fn apply_modifiers(
@@ -3981,35 +4103,54 @@ impl Shell<'_> {
     ) -> Result<()> {
         let mut budget = FIELD_BYTES;
         while let Some(raw) = rest.strip_prefix(':') {
-            let (repeat, raw) = if let Some(tail) = raw.strip_prefix('f') {
-                (usize::MAX, tail)
-            } else if let Some(tail) = raw.strip_prefix('F') {
-                let mut it = tail.char_indices();
-                let (_, open) = it
-                    .next()
-                    .ok_or_else(|| Fault::error("missing repetition count"))?;
-                let expr = flag_arg(&mut it, open)?;
-                let count = self.scalar(&expr, fds)?;
-                let count = self.math(&String::from_utf8_lossy(&count))?.integer();
-                (count.max(0) as usize, it.as_str())
+            let (prefix, raw) = ModifierPrefix::parse(raw)?;
+            let repeat = match prefix.repetition {
+                Repetition::UntilStable => usize::MAX,
+                Repetition::Count(expr) => {
+                    let expanded = self.scalar(expr, fds)?;
+                    self.math(&String::from_utf8_lossy(&expanded))?
+                        .integer()
+                        .unsigned_abs() as usize
+                }
+                Repetition::Once => 1,
+            };
+            let m = raw
+                .as_bytes()
+                .first()
+                .copied()
+                .ok_or_else(|| Fault::error("unrecognized modifier"))?;
+            let (substitution, components, tail) = if matches!(m, b's' | b'S' | b'&') {
+                let (sub, tail) = modifiers::Substitution::parse(raw)?;
+                (Some(sub.with_global(prefix.global)), 0, tail)
+            } else if b"PAachtreluqQ".contains(&m) {
+                let count = if matches!(m, b'h' | b't') {
+                    raw[1..].bytes().take_while(u8::is_ascii_digit).count()
+                } else {
+                    0
+                };
+                let components = if count == 0 {
+                    0
+                } else {
+                    raw[1..1 + count]
+                        .parse::<usize>()
+                        .map_err(|_| Fault::error("invalid component count"))?
+                };
+                (None, components, &raw[1 + count..])
             } else {
-                (1, raw)
+                return Err(Fault::error(format!(
+                    "unrecognized modifier `{}'",
+                    char::from(m)
+                )));
             };
-            let (words, raw) = word_modifier(raw)?;
-            let modifier = raw.split(':').next().unwrap();
-            rest = &raw[modifier.len()..];
-            let Some((&m, suffix)) = modifier.as_bytes().split_first() else {
-                return Err(Fault::error("unrecognized modifier"));
-            };
-            let components = if matches!(m, b'h' | b't') && !suffix.is_empty() {
-                modifier[1..]
-                    .parse::<usize>()
-                    .map_err(|_| Fault::error("invalid component count"))?
-            } else if suffix.is_empty() && b"PAahtreluqQ".contains(&m) {
-                0
-            } else {
-                return Err(Fault::error(format!("unrecognized modifier `{modifier}'")));
-            };
+            rest = tail;
+            if let Some(substitution) = &substitution
+                && (values.is_empty() && repeat > 0 || repeat == 1 && prefix.words.is_none())
+            {
+                // Prepare the substitution once for an array. Even an empty
+                // array updates the expression reused by the next :s// or :&.
+                substitution.apply(self, values, fds, false)?;
+                continue;
+            }
             let mut transform = |v: &mut Vec<u8>| -> Result<()> {
                 #[cfg(windows)]
                 if b"PAahtre".contains(&m) {
@@ -4028,6 +4169,17 @@ impl Shell<'_> {
                         None
                     };
                     match m {
+                        b's' | b'S' | b'&' => substitution.as_ref().unwrap().apply(
+                            self,
+                            std::slice::from_mut(v),
+                            fds,
+                            false,
+                        )?,
+                        b'c' => {
+                            if let Some(command) = self.command_parameter(v) {
+                                *v = command;
+                            }
+                        }
                         b'l' => *v = convert_case(v, false),
                         b'u' => *v = convert_case(v, true),
                         b'q' => *v = quote_bytes(v),
@@ -4041,15 +4193,43 @@ impl Shell<'_> {
                 Ok(())
             };
             for v in &mut *values {
-                if let Some(separator) = &words {
+                if let Some(separator) = &prefix.words {
                     *v = separator.map_words(v, &mut transform)?;
                 } else {
                     transform(v)?;
                 }
             }
         }
+        if !rest.is_empty() {
+            return Err(Fault::error("unrecognized modifier"));
+        }
         Ok(())
     }
+}
+
+fn match_fields(
+    subject: &pattern::Subject<'_>,
+    span: std::ops::Range<usize>,
+    flags: &str,
+) -> Vec<u8> {
+    let count = subject.len();
+    let mut parts = Vec::new();
+    if flags.contains('M') {
+        parts.push(subject.slice(span.clone()).to_vec());
+    }
+    if flags.contains('R') || !flags.contains(['M', 'B', 'E', 'N']) {
+        parts.push([subject.slice(0..span.start), subject.slice(span.end..count)].concat());
+    }
+    for (flag, index) in [
+        ('B', span.start + 1),
+        ('E', span.end + 1),
+        ('N', span.len()),
+    ] {
+        if flags.contains(flag) {
+            parts.push(index.to_string().into_bytes());
+        }
+    }
+    parts.join(&b' ')
 }
 
 fn zip_fields(left: Vec<Vec<u8>>, right: Vec<Vec<u8>>, repeat: bool) -> Result<Vec<Vec<u8>>> {
@@ -4135,34 +4315,71 @@ fn word_modifier(raw: &str) -> Result<(Option<WordSeparator>, &str)> {
     Ok((None, raw))
 }
 
+enum Repetition<'a> {
+    Once,
+    UntilStable,
+    Count(&'a str),
+}
+
+struct ModifierPrefix<'a> {
+    repetition: Repetition<'a>,
+    words: Option<WordSeparator>,
+    global: bool,
+}
+
+impl<'a> ModifierPrefix<'a> {
+    fn parse(mut raw: &'a str) -> Result<(Self, &'a str)> {
+        let mut prefix = Self {
+            repetition: Repetition::Once,
+            words: None,
+            global: false,
+        };
+        loop {
+            if let Some(tail) = raw.strip_prefix('g') {
+                prefix.global = true;
+                raw = tail;
+            } else if let Some(tail) = raw.strip_prefix('f') {
+                prefix.repetition = Repetition::UntilStable;
+                raw = tail;
+            } else if let Some(tail) = raw.strip_prefix('F') {
+                let mut chars = tail.char_indices();
+                let (_, open) = chars
+                    .next()
+                    .ok_or_else(|| Fault::error("missing repetition count"))?;
+                flag_arg(&mut chars, open)?;
+                let tail = chars.as_str();
+                let delimiter = open.len_utf8();
+                prefix.repetition =
+                    Repetition::Count(&raw[1 + delimiter..raw.len() - tail.len() - delimiter]);
+                raw = tail;
+            } else if raw.starts_with(['w', 'W']) {
+                (prefix.words, raw) = word_modifier(raw)?;
+            } else {
+                return Ok((prefix, raw));
+            }
+        }
+    }
+}
+
 fn unbraced_modifiers(tail: &str) -> usize {
     let mut n = 0;
-    let bytes = tail.as_bytes();
-    while bytes.get(n) == Some(&b':') {
-        let raw = &tail[n + 1..];
-        if raw.starts_with(['s', 'S', '&'])
-            || ["gs", "fs", "gS", "fS", "g&", "f&"]
-                .iter()
-                .any(|p| raw.starts_with(p))
-        {
-            if let Ok((_, rest)) = modifiers::Substitution::parse(raw) {
-                n = tail.len() - rest.len();
-            }
-            break;
-        }
-        let Ok((_, suffix)) = word_modifier(raw) else {
+    while let Some(raw) = tail[n..].strip_prefix(':') {
+        let Ok((_, suffix)) = ModifierPrefix::parse(raw) else {
             break;
         };
         let Some(c) = suffix.chars().next() else {
             break;
         };
-        if !matches!(
-            c,
-            'a' | 'A' | 'e' | 'h' | 'l' | 'P' | 'q' | 'Q' | 'r' | 't' | 'u' | '&'
-        ) {
+        if matches!(c, 's' | 'S' | '&') {
+            let Ok((_, rest)) = modifiers::Substitution::parse(suffix) else {
+                break;
+            };
+            n = tail.len() - rest.len();
+        } else if "aAcehlPqQrtu".contains(c) {
+            n += 1 + raw.len() - suffix.len() + c.len_utf8();
+        } else {
             break;
         }
-        n += 1 + raw.len() - suffix.len() + c.len_utf8();
     }
     n
 }
@@ -4350,3 +4567,7 @@ mod e01_sh_expansion;
 #[cfg(test)]
 #[path = "tests/d02_glob_in_conditions.rs"]
 mod d02_glob_in_conditions;
+
+#[cfg(test)]
+#[path = "tests/expansion_differential.rs"]
+mod expansion_differential;

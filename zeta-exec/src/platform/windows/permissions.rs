@@ -752,7 +752,7 @@ fn an_elevated_default_owner_is_ours_and_other_owners_are_not() {
 
 // Keep the descriptor on the create operation. Windows ignores it for existing
 // files.
-pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
+pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32, flags: u32) -> io::Result<File> {
     let sd = creation_descriptor(opts.mode.unwrap_or(0o666) & !mask, false)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -781,7 +781,7 @@ pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32) -> io::Result
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &sa,
             how,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | flags,
             ptr::null_mut(),
         )
     };
