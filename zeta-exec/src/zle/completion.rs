@@ -3,7 +3,9 @@
 // See LICENSE.md.
 use super::display::visible;
 use super::editor::Line;
-use super::listing::{Alignment, Candidate, Group, Matches, file_kind};
+use super::listing::{
+    Alignment, Candidate, Group, Listing, Matches, Pager, file_kind, target_kind,
+};
 use crate::*;
 use std::ops::Range;
 mod commands;
@@ -46,10 +48,14 @@ fn listings_and_menus_show_controls_without_changing_candidates() {
         alignment: None,
         word: name.into(),
         display: name.into(),
+        quoted_display: None,
         quoted: false,
         ignored_suffix: String::new(),
         explicit_display: false,
         kind: "fi",
+        target_kind: "fi",
+        hidden: false,
+        line: false,
         add_space: true,
         auto_slash: false,
     };
@@ -58,8 +64,9 @@ fn listings_and_menus_show_controls_without_changing_candidates() {
         entries: vec![candidate],
         ..Default::default()
     });
-    let (values, listing) = matches.finish("fi=32", &Default::default());
-    assert!(listing.starts_with("\x1b[32ma\\u{1b}\\[2J"));
+    let (values, listing) = matches.finish(80, true, true, Some("fi=32"), &Default::default());
+    let listing = listing.text;
+    assert!(listing.starts_with("\x1b[32ma\\u{1b}[2J"));
     let menu = Menu {
         values,
         index: 0,
@@ -137,15 +144,21 @@ impl Menu {
     }
 }
 impl super::Editor {
-    // True while LISTMAX's question waits for its one-key answer.
+    // The listing owns the next keystroke while its question or pager is up.
     pub(super) fn listmax_asking(&self) -> bool {
-        self.menu.as_ref().is_some_and(|m| m.held.is_some())
+        self.list_pager.is_some() || self.menu.as_ref().is_some_and(|m| m.held.is_some())
     }
 
-    // Answers LISTMAX's question with one key, as zsh does: y, Y, space or
+    // Answers LISTMAX's question with one key, as zsh does: y, Y or
     // tab shows the held listing; any other key (n, Enter, ^C, ...) drops it.
     // The key is never inserted.
     pub(super) fn answer_listmax(&mut self, key: Option<u8>) {
+        if let Some(mut pager) = self.list_pager.take() {
+            if pager.input(self, key) {
+                self.list_pager = Some(pager);
+            }
+            return;
+        }
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
@@ -156,7 +169,7 @@ impl super::Editor {
             self.menu = None;
         }
         self.message.clear();
-        if matches!(key, Some(b'y' | b'Y' | b' ' | b'\t')) {
+        if matches!(key, Some(b'y' | b'Y' | b'\t')) {
             self.listing = held;
         }
     }
@@ -712,20 +725,6 @@ impl Matchers {
     }
 }
 
-// Columns a listing line takes, without its colour sequences.
-fn screen_width(line: &str) -> usize {
-    let mut width = 0;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            chars.by_ref().find(|c| c.is_ascii_alphabetic());
-        } else {
-            width += 1;
-        }
-    }
-    width
-}
-
 fn common_prefix<'a>(mut words: impl Iterator<Item = &'a str>) -> &'a str {
     let Some(mut common) = words.next() else {
         return "";
@@ -1226,31 +1225,53 @@ impl Shell<'_> {
             editor.message.clear();
             return Ok(0);
         }
-        let mut count = 0;
-        let status = self.complete_matches(base, function, fds, &mut count)?;
-        let lines = self.setting("LINES", "24").parse::<usize>().unwrap_or(24);
-        let limit = self.setting("LISTMAX", "100").parse::<i64>().unwrap_or(100);
+        let mut limit = self.setting("LISTMAX", "100").parse::<i64>().unwrap_or(100);
+        let mut stats = Listing::default();
+        let status = self.complete_matches(base, function, fds, &mut stats, &mut limit)?;
+        let lines = self
+            .setting("LINES", "24")
+            .parse::<usize>()
+            .unwrap_or(24)
+            .max(2);
+        let count = stats.count();
+        let rows = stats.rows();
+        let pager = self.keymaps.get("listscroll").cloned().and_then(|local| {
+            let Data::Scalar(prompt) = self.get("LISTPROMPT")? else {
+                return None;
+            };
+            let map = &self.editor.as_ref()?.map;
+            let main = self.keymaps.get(map).cloned().unwrap_or_default();
+            Some((String::from_utf8_lossy(&prompt).into_owned(), local, main))
+        });
         let columns = self
             .setting("COLUMNS", "80")
             .parse::<usize>()
             .unwrap_or(80)
             .max(1);
         let editor = self.editor.as_mut().unwrap();
-        let rows: usize = editor
-            .listing
-            .lines()
-            .map(|l| screen_width(l).div_ceil(columns).max(1))
-            .sum();
-        let ask = if limit > 0 {
-            count > limit as usize
-        } else {
-            rows + 1 >= lines
+        if let Some((prompt, local, main)) = pager {
+            if rows >= lines && !editor.listing.is_empty() {
+                let text = std::mem::take(&mut editor.listing);
+                let mut pager = Pager::new(text, stats, prompt, columns, lines - 1, local, main);
+                if pager.advance(editor, lines - 1) {
+                    editor.list_pager = Some(pager);
+                }
+            }
+            return Ok(status);
+        }
+        let ask = match limit.cmp(&0) {
+            std::cmp::Ordering::Greater => count as u64 >= limit.unsigned_abs(),
+            std::cmp::Ordering::Less => rows as u64 <= limit.unsigned_abs(),
+            std::cmp::Ordering::Equal => rows >= lines,
         };
         if ask && !editor.listing.is_empty() {
             let held = std::mem::take(&mut editor.listing);
             let (text, cursor) = (editor.line.text.clone(), editor.line.cursor);
-            editor.message =
-                format!("zsh: do you wish to see all {count} possibilities ({rows} lines)?");
+            editor.message = if count == 0 {
+                format!("zsh: do you wish to see all {rows} lines? ")
+            } else {
+                format!("zsh: do you wish to see all {count} possibilities ({rows} lines)? ")
+            };
             let menu = editor.menu.get_or_insert_with(|| Menu {
                 deferred_list: false,
                 held: None,
@@ -1275,11 +1296,16 @@ impl Shell<'_> {
         base: &str,
         function: Option<&[u8]>,
         fds: &Descriptors,
-        count: &mut usize,
+        stats: &mut Listing,
+        limit: &mut i64,
     ) -> Result<i32> {
         let automenu = self.options.contains("automenu");
         let autolist = self.options.contains("autolist");
         let bashlist = self.options.contains("bashautolist");
+        let packed = self.options.contains("listpacked");
+        let rows_first = self.options.contains("listrowsfirst");
+        let types = self.options.contains("listtypes");
+        let complist = self.keymaps.get("listscroll").is_some();
         let context = Context::new(&self.editor.as_ref().unwrap().line);
         let command = context.words.first().map_or("", String::as_str);
         let style = format!(":completion::complete:{command}::");
@@ -1287,11 +1313,16 @@ impl Shell<'_> {
             && self
                 .style_values(&style, "menu", fds)?
                 .is_some_and(|values| values.iter().any(|v| v == b"select"));
-        let editor = self.editor.as_mut().unwrap();
+        let state = &mut *self.state;
+        let editor = state.editor.as_mut().unwrap();
         if base == "delete-char-or-list" && editor.line.cursor < editor.line.text.len() {
-            let i = editor.line.cursor;
-            editor.line.splice(i..i + 1, &[]);
-            return Ok(0);
+            return Ok(i32::from(!editor.builtin(
+                "delete-char",
+                &[],
+                &state.history,
+                "",
+                false,
+            )));
         }
         let mut cycling = base.contains("menu");
         let mut automenu_started = false;
@@ -1331,7 +1362,8 @@ impl Shell<'_> {
         let mut ctx = replay.unwrap_or_else(|| Context::new(&editor.line));
         let mut insert = String::from("unambiguous");
         let mut list = autolist;
-        let (mut matches, listing) = if let Some(f) = function {
+        let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+        let (mut matches, rendered) = if let Some(f) = function {
             let mut saved = HashMap::new();
             let var = if ctx.quote != Some('\'') {
                 ctx.prefix
@@ -1351,6 +1383,22 @@ impl Shell<'_> {
             } else {
                 (ctx.suffix.as_str(), "")
             };
+            let mut list_mode = Vec::new();
+            if matches!(base, "list-choices" | "delete-char-or-list") {
+                list_mode.push("list");
+            } else if autolist {
+                list_mode.push(if self.options.contains("listambiguous") {
+                    "ambiguous"
+                } else {
+                    "autolist"
+                });
+            }
+            if packed {
+                list_mode.push("packed");
+            }
+            if rows_first {
+                list_mode.push("rows");
+            }
             let state = BTreeMap::from([
                 (
                     b"context".to_vec(),
@@ -1374,14 +1422,8 @@ impl Shell<'_> {
                         b"unambiguous".to_vec()
                     },
                 ),
-                (
-                    b"list".to_vec(),
-                    if autolist || base == "list-choices" {
-                        b"list".to_vec()
-                    } else {
-                        vec![]
-                    },
-                ),
+                (b"list".to_vec(), list_mode.join(" ").into_bytes()),
+                (b"list_max".to_vec(), limit.to_string().into_bytes()),
                 (b"nmatches".to_vec(), b"0".to_vec()),
                 (
                     b"redirect".to_vec(),
@@ -1439,7 +1481,14 @@ impl Shell<'_> {
                     insert = String::from_utf8_lossy(mode).into_owned();
                 }
                 if let Some(mode) = state.get(b"list".as_slice()) {
-                    list = !mode.is_empty();
+                    list = mode
+                        .split(|b| b.is_ascii_whitespace())
+                        .any(|part| !part.is_empty() && !matches!(part, b"packed" | b"rows"));
+                }
+                if let Some(value) = state.get(b"list_max".as_slice())
+                    && let Ok(value) = String::from_utf8_lossy(value).parse()
+                {
+                    *limit = value;
                 }
             }
             let mut matches = std::mem::replace(&mut self.editor.as_mut().unwrap().matches, outer)
@@ -1449,10 +1498,12 @@ impl Shell<'_> {
             self.fd_revision = revision;
             self.restore(saved);
             result?;
-            let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-            let colors = self.setting("ZLS_COLORS", "");
+            let colors = complist
+                .then(|| self.get("ZLS_COLORS").or_else(|| self.get("ZLS_COLOURS")))
+                .flatten()
+                .map(|value| String::from_utf8_lossy(&value.scalar()).into_owned());
             self.with_prompt(false, columns, fds, |prompt| {
-                matches.finish(&colors, prompt)
+                matches.finish(columns, types, complist, colors.as_deref(), prompt)
             })
         } else {
             let Some(mut matches) = self.legacy_matches(&ctx, true, true, fds)?.1 else {
@@ -1461,13 +1512,11 @@ impl Shell<'_> {
             };
             matches.sort();
             matches.dedup();
-            let listing = matches
-                .iter()
-                .map(|word| visible(word))
-                .collect::<Vec<_>>()
-                .join("  ");
-            (
-                matches
+            let mut groups = Matches::default();
+            groups.add(Group {
+                packed,
+                rows_first,
+                entries: matches
                     .into_iter()
                     .map(|word| Candidate {
                         alignment: None,
@@ -1476,15 +1525,21 @@ impl Shell<'_> {
                         auto_slash: word.ends_with('/'),
                         add_space: !word.ends_with(['/', '\\']),
                         display: word.clone(),
+                        quoted_display: None,
                         explicit_display: false,
                         kind: "no",
+                        target_kind: "no",
+                        hidden: false,
+                        line: false,
                         word,
                     })
                     .collect(),
-                listing,
-            )
+                ..Group::default()
+            });
+            groups.finish(columns, types, false, None, &Default::default())
         };
-        *count = matches.len();
+        *stats = rendered;
+        let listing = std::mem::take(&mut stats.text);
         let editor = self.editor.as_mut().unwrap();
         // _prefix moves the right buffer to ISUFFIX. Keep those original
         // characters in the editor, including during common-prefix insertion.
@@ -1506,10 +1561,10 @@ impl Shell<'_> {
             if list {
                 editor.listing = listing;
             }
-            return Ok(1);
+            return Ok(if editor.listing.is_empty() { 1 } else { 0 });
         }
         if matches!(base, "list-choices" | "delete-char-or-list") {
-            if list || base == "list-choices" {
+            if list {
                 editor.listing = listing;
             }
             return Ok(0);
@@ -1891,6 +1946,8 @@ impl Shell<'_> {
         let mut prequoted = false;
         let mut explanation = None;
         let mut group = Group::default();
+        let mut hidden = false;
+        let mut display_line = false;
         let mut filenames = false;
         let mut file_prefix = None;
         let mut displays = vec![];
@@ -1927,8 +1984,8 @@ impl Shell<'_> {
                     b'U' => matching = false,
                     b'Q' => prequoted = true,
                     b'f' => filenames = true,
-                    b'n' => group.hidden = true,
-                    b'l' => group.lines = true,
+                    b'n' => hidden = true,
+                    b'l' => display_line = true,
                     b'e' | b'q' | b'1' | b'2' => {}
                     b'o' | b'M' | b'P' | b'S' | b'p' | b's' | b'i' | b'I' | b'J' | b'V' | b'X'
                     | b'x' | b'd' | b'D' | b'O' | b'A' | b'F' | b'W' | b'r' | b'R' => {
@@ -2065,13 +2122,19 @@ impl Shell<'_> {
             };
             let mut word = format!("{before}{insertion}{match_suffix}{after}");
             let mut kind = "no";
+            let mut target = "no";
             let mut auto_slash = false;
             if filenames {
                 let path = match &file_prefix {
                     Some(dir) => dir.join(&core),
                     None => self.cwd.join(format!("{match_prefix}{core}")),
                 };
-                kind = file_kind(&path);
+                if !core.ends_with('/') {
+                    kind = file_kind(&path);
+                    if kind == "ln" {
+                        target = target_kind(&path);
+                    }
+                }
                 if !explicit_suffix && path.is_dir() && !word.ends_with('/') {
                     word.push('/');
                     auto_slash = true;
@@ -2080,7 +2143,9 @@ impl Shell<'_> {
             word.push_str(&ignored_suffix);
             let display = displays
                 .get(i)
-                .map_or(core, |s| String::from_utf8_lossy(s).into_owned());
+                .map_or_else(|| core.clone(), |s| String::from_utf8_lossy(s).into_owned());
+            let quoted_display = (prequoted && displays.get(i).is_none() && insertion != display)
+                .then(|| insertion.to_owned());
             let alignment = (before.is_empty()
                 && after.is_empty()
                 && ignored_suffix.is_empty()
@@ -2096,8 +2161,12 @@ impl Shell<'_> {
                 auto_slash,
                 word,
                 display,
+                quoted_display,
                 explicit_display: displays.get(i).is_some(),
                 kind,
+                target_kind: target,
+                hidden,
+                line: display_line && displays.get(i).is_some(),
             });
         }
         let status = i32::from(indices.is_empty());
@@ -2125,14 +2194,29 @@ impl Shell<'_> {
                 self.assign(&p, Data::Array(kept), false, fds)?;
             }
         } else {
-            group.explanation =
-                explanation.and_then(|(s, always)| (always || status == 0).then_some(s));
+            if let Some((s, always)) = explanation
+                && (always || status == 0)
+            {
+                group
+                    .explanations
+                    .push((s, (!always).then_some(indices.len())));
+            }
+            let mode = match self.get("compstate") {
+                Some(Data::Association(state)) => state
+                    .get(b"list".as_slice())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            group.packed = mode.split_ascii_whitespace().any(|word| word == "packed");
+            group.rows_first = mode.split_ascii_whitespace().any(|word| word == "rows");
             let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+            let types = self.options.contains("listtypes");
             let editor = self.editor.as_deref_mut().unwrap();
             let m = editor.matches.as_mut().unwrap();
             m.add(group);
             let n = m.words().count();
-            let lines = m.list_lines(columns);
+            let lines = m.list_lines(columns, types);
             if n > 0 {
                 let start = Context::new(&editor.line).range.start;
                 let (_, positions, _) =
@@ -2376,13 +2460,13 @@ mod y01 {
     #[test]
     fn listmax_question_reads_one_key() {
         let setup = "_item() { compadd -- w{1..30}; }; LISTMAX=20";
-        for key in ["y", "Y", " ", "\t"] {
+        for key in ["y", "Y", "\t"] {
             let out = run(setup, "print w", &["list-choices", &format!("key:{key}")]);
             assert!(out[1].1.contains("w30"), "{key:?}");
             assert!(out[1].2.is_empty());
             assert_eq!(out[1].0, "print w");
         }
-        for key in ["n", "\r", "\x03", "x"] {
+        for key in ["n", " ", "\r", "\x03", "x"] {
             let out = run(
                 setup,
                 "print w",

@@ -273,6 +273,13 @@ impl<'a> Shell<'a> {
         Ok((platform::process_status(code), child.jump))
     }
 }
+/// The file through which the last stage of a pipeline hands its variables back.
+fn state_file() -> io::Result<std::fs::File> {
+    let mut file = temp::unnamed()?;
+    file.write_all(&[1])?;
+    Ok(file)
+}
+
 impl Shell<'_> {
     pub(crate) fn foreground_relay_child(
         &mut self,
@@ -650,9 +657,7 @@ impl Shell<'_> {
             .is_some_and(|cmd| self.copy_back_tail(cmd, true) == Some(true))
             && !self.last_stage_in_subshell(p);
         let file = if capture {
-            let mut file = tempfile::tempfile()?;
-            file.write_all(&[1])?;
-            Some(Arc::new(file))
+            Some(Arc::new(state_file()?))
         } else {
             None
         };
@@ -756,7 +761,7 @@ mod tests {
         drop(fds);
         let mut err = String::new();
         reader.read_to_string(&mut err).unwrap();
-        assert_eq!(err, "zsh:2: 1: bad file descriptor\n");
+        assert_eq!(err, "zsh:2: 1: Bad file descriptor\n");
     }
 
     struct Scripted(u32, Mutex<VecDeque<JobState>>);
@@ -821,6 +826,14 @@ mod tests {
     }
 
     #[test]
+    fn the_state_file_gets_over_a_denied_name() {
+        crate::temp::tests::check_denials(&std::env::temp_dir(), || match state_file() {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        });
+    }
+
+    #[test]
     fn monitored_child_waits_for_the_last_relay_byte() {
         let mut output = tempfile::tempfile().unwrap();
         let mut writer = output.try_clone().unwrap();
@@ -874,3 +887,7 @@ mod tests {
         assert!(diagnostic.contains("multio: short write"));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/d03_pipeline_fds.rs"]
+mod d03_pipeline_fds;

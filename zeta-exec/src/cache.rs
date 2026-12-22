@@ -1,5 +1,5 @@
 //! On-disk envelope for a compiled source. Cache failures are ordinary misses.
-use crate::{Shell, fpath, jobs, platform};
+use crate::{Shell, fpath, jobs, platform, temp};
 use std::{
     env,
     ffi::OsString,
@@ -363,9 +363,11 @@ impl Entry {
             _ => prune(root, Some(available.saturating_sub(PRUNE_HEADROOM)))?,
         };
         write_total(&mut lock, total + size)?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix(TEMP_PREFIX)
-            .make_in(&shard.path, create_private_file)?;
+        let mut tmp = temp::create(self.path.parent().unwrap(), || {
+            tempfile::Builder::new()
+                .prefix(TEMP_PREFIX)
+                .make_in(&shard.path, create_private_file)
+        })?;
         tmp.write_all(MAGIC)?;
         tmp.write_all(&[binary::VERSION])?;
         tmp.write_all(self.key.as_bytes())?;

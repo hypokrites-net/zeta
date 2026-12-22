@@ -588,3 +588,20 @@ fn pressure_reclaims_abandoned_publications_and_counts_recent_ones() {
     assert_eq!(prune(&guard, Some(CAP)).unwrap(), (HEADER + 5 + 6) as u64);
     assert!(fresh.exists());
 }
+
+#[test]
+fn a_denied_temporary_name_does_not_lose_the_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let e = fixture(&root, 7);
+    e.store(b"other").unwrap();
+    let shard = e.path.parent().unwrap();
+    let mut n = 0u8;
+    crate::temp::tests::check_denials(shard, || {
+        n += 1;
+        match e.store(&[n]) {
+            Ok(()) => String::new(),
+            Err(e) => e.to_string(),
+        }
+    });
+}

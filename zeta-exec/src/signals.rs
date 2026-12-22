@@ -224,9 +224,12 @@ impl Shell<'_> {
                     return Ok(host.ignore(n as i32)?);
                 }
             }
-            if matches!(sig, "INT" | "QUIT") && self.traps.get(sig).is_some_and(Vec::is_empty) {
+            let curses = self.curses_handles_signal(sig);
+            if (matches!(sig, "INT" | "QUIT") || curses)
+                && self.traps.get(sig).is_some_and(Vec::is_empty)
+            {
                 host.ignore(n as i32)?;
-            } else if installed {
+            } else if installed || curses {
                 host.watch(n as i32)?;
             } else if sig == "QUIT"
                 || interactive && sig == "TERM"
@@ -529,7 +532,8 @@ impl Shell<'_> {
             }
             if self.run_trap(sig, fds, true) {
                 caught = Some(n as i32);
-            } else if !matches!(sig, "CHLD" | "WINCH" | "CONT" | "URG" | "QUIT")
+            } else if !self.terminate_curses(sig)
+                && !matches!(sig, "CHLD" | "WINCH" | "CONT" | "URG" | "QUIT")
                 && !(self.options.contains_id(opt!("interactive"))
                     && matches!(sig, "TERM" | "TSTP" | "TTIN" | "TTOU"))
             {

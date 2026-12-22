@@ -391,7 +391,7 @@ print -R -- $m[one\"two\"three]
 print -R -- $m[(i)one\"two\"three]
 print -R -- $m[$m[(i)one\"two\"three]]"#,
         0,
-        "plain\nplain\nok\none\\\"two\\\"three\nok\n",
+        "-- plain\n-- plain\n-- ok\n-- one\\\"two\\\"three\n-- ok\n",
     );
 }
 

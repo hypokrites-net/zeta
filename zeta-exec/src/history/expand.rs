@@ -1,6 +1,11 @@
 // Event, word and modifier parsing follows zsh Src/hist.c. See LICENSE.md.
-use super::{History, words};
-use std::path::Path;
+use super::{Entry, History, file::Cursor, words};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Execute,
@@ -69,49 +74,72 @@ impl<'a> Input<'a> {
         }
         value
     }
-    fn index(&mut self, last: usize) -> Option<usize> {
-        if self.eat(b'$') {
+    fn index(
+        &mut self,
+        last: usize,
+        matched: std::result::Result<usize, &str>,
+    ) -> Result<Option<usize>> {
+        Ok(if self.eat(b'%') {
+            Some(matched?)
+        } else if self.eat(b'0') {
+            Some(0)
+        } else if self.eat(b'$') {
             Some(last)
         } else if self.eat(b'^') {
             Some(1)
         } else {
             self.number()
-        }
+        })
     }
 }
+fn word_ranges(entry: &Entry) -> Cow<'_, [Range<usize>]> {
+    if let Some(spans) = &entry.injected_words {
+        return Cow::Borrowed(spans);
+    }
+    if !entry.imported {
+        return Cow::Owned(words(&entry.command));
+    }
+    // History files contain no lexer offsets. By default zsh reconstructs
+    // them at blanks, even inside quoted strings or after a backslash.
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    for word in entry.command.split(u8::is_ascii_whitespace) {
+        if !word.is_empty() {
+            ranges.push(i..i + word.len());
+        }
+        i += word.len() + 1;
+    }
+    Cow::Owned(ranges)
+}
+
 fn selection(
     line: &[u8],
-    injected: Option<&[std::ops::Range<usize>]>,
+    ranges: &[Range<usize>],
     input: &mut Input,
+    matched: std::result::Result<usize, &str>,
 ) -> Result<Vec<u8>> {
-    let scanned;
-    let ranges = match injected {
-        Some(spans) => spans,
-        None => {
-            scanned = words(line);
-            &scanned
-        }
-    };
     let last = ranges.len().saturating_sub(1);
     if input.0.starts_with(b":")
         && input
             .0
             .get(1)
-            .is_some_and(|c| c.is_ascii_digit() || b"^$*-".contains(c))
+            .is_some_and(|c| c.is_ascii_digit() || b"^$*-%".contains(c))
     {
         input.next();
     }
-    let begin = input.index(last);
+    let begin = input.index(last, matched)?;
     let star = input.eat(b'*');
     let end = if star {
         last
     } else if input.eat(b'-') {
-        input.index(last).unwrap_or(last.saturating_sub(1))
+        input
+            .index(last, matched)?
+            .unwrap_or(last.saturating_sub(1))
     } else {
         begin.unwrap_or(last)
     };
     let begin = begin.unwrap_or(usize::from(star));
-    if star && ranges.len() <= 1 || ranges.is_empty() && begin == 0 && end == 0 {
+    if ranges.is_empty() && begin == 0 && end == 0 {
         return Ok(vec![]);
     }
     let bad = || "no such word in event".to_owned();
@@ -215,66 +243,275 @@ fn path_parts(line: Vec<u8>, op: u8, count: usize) -> Result<Vec<u8>> {
         None => Err(failure()),
     }
 }
-impl History {
-    fn event(
-        &self,
-        input: &mut Input,
-        default: &mut Option<usize>,
-        prefix: &[u8],
-    ) -> Result<Vec<u8>> {
-        if input.eat(b'#') {
-            return selection(prefix, None, input);
+fn pattern_substitute(line: &[u8], old: &[u8], new: &[u8], global: bool) -> Result<Vec<u8>> {
+    use crate::pattern::{Flags, Pattern, Subject, chars};
+    let start = old.starts_with(b"#");
+    let old = old.strip_prefix(b"#").unwrap_or(old);
+    let end = old.starts_with(b"%");
+    let old = old.strip_prefix(b"%").unwrap_or(old);
+    let failed = || "substitution failed".to_string();
+    let pattern = Pattern::compile(old, false, Flags::search(true)).map_err(|_| failed())?;
+    let units = chars(line);
+    let subject = Subject::new(line);
+    let mut out = Vec::new();
+    let mut copied = 0;
+    let mut matched = false;
+    let mut i = 0;
+    while i <= units.len() {
+        if let Some(stop) = pattern.prefix_end(&units, i)
+            && (!end || stop == units.len())
+        {
+            matched = true;
+            out.extend(subject.slice(copied..i));
+            out.extend(new);
+            if out.len() as u64 > zeta_parse::MAX_SOURCE_BYTES {
+                return Err(failed());
+            }
+            copied = stop;
+            if !global || start || stop == units.len() {
+                break;
+            }
+            i = stop.max(i + 1);
+        } else if start {
+            break;
+        } else {
+            i += 1;
         }
-        let e = if input.eat(b'!') {
-            self.entries.iter().rev().find(|e| !e.foreign)
+    }
+    if !matched {
+        return Err(failed());
+    }
+    out.extend(subject.slice(copied..units.len()));
+    Ok(out)
+}
+
+#[derive(Default)]
+struct Modifiers {
+    print: bool,
+    sub: Option<Substitution>,
+    force_pattern: bool,
+    subst_pattern: bool,
+}
+impl Modifiers {
+    fn replace(
+        &mut self,
+        input: &mut Input,
+        value: &[u8],
+        delimiter: u8,
+        global: bool,
+        search: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let mut old = input.field(delimiter);
+        let new = input.field(delimiter);
+        if old.is_empty() {
+            old = search
+                .or_else(|| self.sub.as_ref().map(|s| s.0.as_slice()))
+                .ok_or("no previous substitution")?
+                .to_vec();
+        }
+        self.sub = Some((old, new));
+        let suffix = input.0.starts_with(b":G");
+        if suffix {
+            input.0 = &input.0[2..];
+        }
+        self.repeat(value, global || suffix)
+    }
+    fn repeat(&self, value: &[u8], global: bool) -> Result<Vec<u8>> {
+        let sub = self.sub.as_ref().ok_or("no previous substitution")?;
+        if self.force_pattern || self.subst_pattern {
+            pattern_substitute(value, &sub.0, &sub.1, global)
+        } else {
+            substitute(value, sub, global)
+        }
+    }
+    fn apply(
+        &mut self,
+        mut value: Vec<u8>,
+        input: &mut Input,
+        cwd: &Path,
+        search: &mut Search,
+    ) -> Result<Vec<u8>> {
+        // A substring search replaces the left side of a previous substitution
+        // but preserves its replacement text for :&.
+        if let Some((old, _)) = &mut self.sub
+            && let Some(needle) = search.needle.take()
+        {
+            *old = needle.to_vec();
+        }
+        while input.eat(b':') {
+            let global = input.eat(b'g');
+            if global && !matches!(input.peek(), Some(b's' | b'S' | b'&')) {
+                return Err("'s' or '&' modifier expected after 'g'".into());
+            }
+            let op = input.next().ok_or("invalid modifier: \\n")?;
+            match op {
+                b'p' => self.print = true,
+                b'q' | b'x' => value = quote(&value, op == b'x'),
+                b'Q' => value = crate::expansion::unquote(&value, false).map_err(|e| e.message)?,
+                b'u' | b'l' => {
+                    let mut converted = Vec::with_capacity(value.len());
+                    for chunk in value.utf8_chunks() {
+                        let text = if op == b'u' {
+                            chunk.valid().to_uppercase()
+                        } else {
+                            chunk.valid().to_lowercase()
+                        };
+                        converted.extend(text.as_bytes());
+                        converted.extend(chunk.invalid());
+                    }
+                    value = converted;
+                }
+                b'h' | b't' | b'r' | b'e' => {
+                    let count = if matches!(op, b'h' | b't') {
+                        input.number().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    value = path_parts(value, op, count)?;
+                }
+                b'a' | b'A' | b'P' => {
+                    value =
+                        crate::modifiers::absolute_path(cwd, &value, op).map_err(|e| e.message)?;
+                }
+                b'c' => {
+                    let name = crate::word::native(&value).map_err(|e| e.message)?;
+                    let path = crate::platform::find_executable(
+                        name,
+                        cwd,
+                        &crate::platform::Environment::inherited(),
+                    )
+                    .ok_or("modifier failed: c")?;
+                    value = crate::word::directory_bytes(&path);
+                }
+                b's' | b'S' => {
+                    self.force_pattern = op == b'S';
+                    let delimiter = input.next().unwrap_or(b'\n');
+                    value = self.replace(
+                        input,
+                        &value,
+                        delimiter,
+                        global,
+                        search.needle.take().as_deref(),
+                    )?;
+                }
+                b'&' => value = self.repeat(&value, global)?,
+                _ => return Err(format!("invalid modifier: {}", char::from(op))),
+            }
+        }
+        Ok(value)
+    }
+}
+
+// The word selected by % outlives the search text used by :s//.../.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Search {
+    matched: Option<(usize, usize)>,
+    needle: Option<Arc<[u8]>>,
+}
+
+struct References {
+    default: Option<usize>,
+    search: Search,
+}
+
+impl History {
+    fn event(&self, input: &mut Input, refs: &mut References, prefix: &[u8]) -> Result<Vec<u8>> {
+        let current = self.number.saturating_add(1);
+        let local = || self.entries.iter().rev().filter(|e| !e.foreign);
+        let mut explicit = true;
+        let mut searched = None;
+        let number = if input.eat(b'#') {
+            current
+        } else if input.eat(b'!') {
+            local().next().map_or(0, |e| e.number)
         } else if input.eat(b'?') {
+            explicit = false;
             let needle = input.take(|c| c != b'?' && c != b'\n');
             input.eat(b'?');
-            Some(
-                self.entries
-                    .iter()
-                    .rev()
-                    .find(|e| {
-                        !e.foreign
-                            && (needle.is_empty()
-                                || e.command.windows(needle.len()).any(|s| s == needle))
-                    })
-                    .ok_or_else(|| format!("no such event: {}", String::from_utf8_lossy(needle)))?,
-            )
-        } else if input.eat(b'-') {
-            input
-                .number()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|n| self.entries.iter().rev().filter(|e| !e.foreign).nth(n))
-        } else if let Some(n) = input.number() {
-            self.get(n)
-        } else if input.peek().is_some_and(|c| b":^$*".contains(&c)) {
-            default.and_then(|n| self.get(n))
+            let (entry, pos) = local()
+                .find_map(|e| {
+                    let pos = if needle.is_empty() {
+                        0
+                    } else {
+                        e.command.windows(needle.len()).position(|s| s == needle)?
+                    };
+                    Some((e, pos))
+                })
+                .ok_or_else(|| format!("no such event: {}", String::from_utf8_lossy(needle)))?;
+            let ranges = word_ranges(entry);
+            refs.search.matched = ranges
+                .partition_point(|r| r.start <= pos)
+                .checked_sub(1)
+                .map(|i| (entry.number, i));
+            refs.search.needle = Some(needle.into());
+            searched = Some(ranges);
+            entry.number
+        } else if input.peek().is_some_and(|c| b":^$*%".contains(&c)) {
+            explicit = !matches!(input.peek(), Some(b':' | b'%'));
+            if input.0.starts_with(b"%") || input.0.starts_with(b":%") {
+                refs.search
+                    .matched
+                    .map(|(number, _)| number)
+                    .or(refs.default)
+            } else {
+                refs.default
+            }
+            .unwrap_or(0)
         } else {
-            let name = input.take(|c| !c.is_ascii_whitespace() && !b":^$*%;}'\"\x60-".contains(&c));
-            Some(
-                self.entries
-                    .iter()
-                    .rev()
-                    .find(|e| !e.foreign && e.command.starts_with(name))
-                    .ok_or_else(|| format!("event not found: {}", String::from_utf8_lossy(name)))?,
-            )
+            let before = input.0;
+            let relative = input.eat(b'-');
+            let n = input.number();
+            if let Some(n) = n.filter(|&n| n > 0) {
+                if relative {
+                    local().nth(n - 1).map_or(0, |e| e.number)
+                } else {
+                    n
+                }
+            } else {
+                if !relative && n.is_none() {
+                    input.take(|c| !c.is_ascii_whitespace() && !b":^$*%;}'\"\x60-".contains(&c));
+                }
+                let name = &before[..before.len() - input.0.len()];
+                local()
+                    .find(|e| e.command.starts_with(name))
+                    .ok_or_else(|| format!("event not found: {}", String::from_utf8_lossy(name)))?
+                    .number
+            }
+        };
+        refs.default = Some(number);
+        let matched = if explicit {
+            if refs.search.matched.is_some() && input.0.starts_with(b":%") {
+                return Err("ambiguous history reference".into());
+            }
+            Err("Ambiguous history reference")
+        } else {
+            refs.search
+                .matched
+                .map(|(_, i)| i)
+                .ok_or("% with no previous word matched")
+        };
+        if number == current {
+            return selection(prefix, &words(prefix), input, matched);
         }
-        .ok_or("no such event")?;
-        *default = Some(e.number);
-        selection(&e.command, e.injected_words.as_deref(), input)
+        let entry = self
+            .get(number)
+            .ok_or_else(|| format!("no such event: {number}"))?;
+        let ranges = searched.unwrap_or_else(|| word_ranges(entry));
+        selection(&entry.command, &ranges, input, matched)
     }
     /// Expand a complete interactive input event without adding it to the list.
     pub fn expand(&mut self, line: &[u8], verify: bool, cwd: &Path) -> Result<Expansion> {
         self.expand_input(line, verify, cwd, false)
+            .map_err(|message| message.unwrap_or_else(|| "no previous substitution".into()))
     }
+    /// A failed quick substitution can have no diagnostic.
     pub(crate) fn expand_input(
         &mut self,
         line: &[u8],
         verify: bool,
         cwd: &Path,
         comments: bool,
-    ) -> Result<Expansion> {
+    ) -> std::result::Result<Expansion, Option<String>> {
         let mut literal =
             if line.windows(2).any(|s| s == b"<<") || comments && line.contains(&b'#') {
                 zeta_parse::history_tokens(&zeta_parse::decode_source(line), comments).literal
@@ -286,21 +523,48 @@ impl History {
         let mut input = Input(line);
         let mut out = input.take(|b| b == b' ').to_vec();
         let mut changed = false;
-        let mut print = false;
-        let mut default = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| !e.foreign)
-            .map(|e| e.number);
-        let mut sub = self.substitution.clone();
+        // File cursors are keyed by canonical paths. The empty path identifies
+        // the in-memory list, so fc -p and cloned histories keep independent
+        // search positions even when they share a HISTFILE.
+        let previous = match self.tails.get(Path::new("")) {
+            Some(Cursor::Search(search)) => search,
+            _ => &Search::default(),
+        };
+        let mut refs = References {
+            default: self
+                .entries
+                .iter()
+                .rev()
+                .find(|e| !e.foreign)
+                .map(|e| e.number),
+            search: previous.clone(),
+        };
+        let mut modifiers = Modifiers {
+            sub: self.substitution.clone(),
+            force_pattern: self.substitution_pattern,
+            subst_pattern: self.settings.subst_pattern,
+            print: false,
+        };
         if input.eat(b'^') {
-            let e = default
+            let e = refs
+                .default
                 .and_then(|n| self.get(n))
-                .ok_or("no previous event")?;
-            let replacement = (input.field(b'^'), input.field(b'^'));
-            out.extend(substitute(&e.command, &replacement, false)?);
-            sub = Some(replacement);
+                .ok_or_else(|| "no such event: 0".to_owned())?;
+            if input.peek().is_none_or(|b| b == b'^')
+                && refs.search.needle.is_none()
+                && modifiers.sub.is_none()
+            {
+                return Err(None);
+            }
+            modifiers.force_pattern = false;
+            let value = modifiers.replace(
+                &mut input,
+                &e.command,
+                b'^',
+                false,
+                refs.search.needle.take().as_deref(),
+            )?;
+            out.extend(modifiers.apply(value, &mut input, cwd, &mut refs.search)?);
             changed = true;
         }
         let mut quote_mode = 0;
@@ -354,6 +618,11 @@ impl History {
                 out.push(b);
                 continue;
             }
+            if b == b'!' && quote_mode != b'\'' && input.eat(b'"') {
+                // !" disables history expansion for the remainder of this input.
+                out.extend_from_slice(input.0);
+                break;
+            }
             if b != b'!'
                 || quote_mode == b'\''
                 || input
@@ -364,72 +633,26 @@ impl History {
                 continue;
             }
             let braces = input.eat(b'{');
-            let mut value = self.event(&mut input, &mut default, &out)?;
-            while input.eat(b':') {
-                let global = input.eat(b'g');
-                let op = input.next().ok_or("missing history modifier")?;
-                if global && !matches!(op, b's' | b'&') {
-                    return Err("expected s or & after g".into());
-                }
-                match op {
-                    b'p' => print = true,
-                    b'q' | b'x' => value = quote(&value, op == b'x'),
-                    b'h' | b't' | b'r' | b'e' => {
-                        let count = if matches!(op, b'h' | b't') {
-                            input.number().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        value = path_parts(value, op, count)?;
-                    }
-                    b'P' => {
-                        let name = crate::word::native(&value).map_err(|e| e.message)?;
-                        let path = if value.starts_with(b"/") {
-                            Path::new(name).to_owned()
-                        } else {
-                            cwd.join(name)
-                        };
-                        let path = crate::platform::physical_directory(&path).unwrap_or(path);
-                        value = path.as_os_str().as_encoded_bytes().to_vec();
-                        #[cfg(windows)]
-                        for b in &mut value {
-                            if *b == b'\\' {
-                                *b = b'/';
-                            }
-                        }
-                    }
-                    b's' | b'&' => {
-                        if op == b's' {
-                            let delim = input.next().ok_or("missing substitution delimiter")?;
-                            let mut old = input.field(delim);
-                            let new = input.field(delim);
-                            if old.is_empty() {
-                                old = sub.as_ref().ok_or("no previous substitution")?.0.clone();
-                            }
-                            sub = Some((old, new));
-                        }
-                        value = substitute(
-                            &value,
-                            sub.as_ref().ok_or("no previous substitution")?,
-                            global,
-                        )?;
-                    }
-                    _ => return Err(format!("invalid modifier: {}", char::from(op))),
-                }
-            }
+            let value = self.event(&mut input, &mut refs, &out)?;
+            let value = modifiers.apply(value, &mut input, cwd, &mut refs.search)?;
             if braces && !input.eat(b'}') {
-                return Err("'}' expected".into());
+                return Err(Some("'}' expected".into()));
             }
             out.extend(value);
             changed = true;
         }
-        self.substitution = sub;
+        if &refs.search != previous {
+            self.tails
+                .insert(PathBuf::new(), Cursor::Search(refs.search));
+        }
+        self.substitution = modifiers.sub;
+        self.substitution_pattern = modifiers.force_pattern;
         Ok(Expansion {
             line: out,
             changed,
             action: if changed && verify {
                 Action::Recall
-            } else if print {
+            } else if modifiers.print {
                 Action::Print
             } else {
                 Action::Execute
@@ -479,3 +702,7 @@ mod tests {
         assert!(h.expand(b"!!:999", false, Path::new(".")).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/history_differential.rs"]
+mod history_differential;

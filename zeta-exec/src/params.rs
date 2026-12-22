@@ -154,12 +154,6 @@ impl Variables {
         self.get(name)?;
         Some(Arc::make_mut(Node::value_mut(self.0.as_mut()?, name)))
     }
-    pub(super) fn get_or_default(&mut self, name: &str) -> &mut Parameter {
-        if !self.contains_key(name) {
-            self.insert(name.into(), Parameter::default());
-        }
-        Arc::make_mut(Node::value_mut(self.0.as_mut().unwrap(), name))
-    }
 
     /// Skip an entire identical subtree when producing a standby delta.
     #[cfg(any(windows, target_os = "linux"))]
@@ -311,6 +305,11 @@ pub(super) fn startup_specials(
     specials
 }
 
+/// The integers that follow the terminal's size.
+pub(super) fn terminal_dimension(name: &str) -> bool {
+    matches!(name, "COLUMNS" | "LINES")
+}
+
 pub(super) fn imported_integer(bytes: &[u8]) -> i64 {
     let start = bytes
         .iter()
@@ -359,12 +358,8 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
 
 // zsh's special parameters (params.c): assigning one never warns WARN_NESTED_VAR.
 const SPECIAL_PARAMETERS: &[&str] = &[
-    "ARGC",
     "argv",
-    "status",
     "pipestatus",
-    "LINENO",
-    "PPID",
     "PWD",
     "OLDPWD",
     "RANDOM",
@@ -422,8 +417,6 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "TRY_BLOCK_ERROR",
     "TRY_BLOCK_INTERRUPT",
     "ERRNO",
-    "TTYIDLE",
-    "ZSH_SUBSHELL",
     "SHLVL",
     "signals",
     "COLUMNS",
@@ -435,8 +428,6 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "OPTIND",
     "OPTARG",
     "ZSH_EXEPATH",
-    "ZSH_EVAL_CONTEXT",
-    "zsh_eval_context",
     "funcstack",
     "funcfiletrace",
     "funcsourcetrace",
@@ -444,6 +435,47 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "EPOCHSECONDS",
     "EPOCHREALTIME",
 ];
+
+// The fork's PM_READONLY_SPECIAL parameters, including the punctuation
+// aliases. A local declared with -h has ordinary parameter semantics.
+pub(super) fn readonly_special(name: &str) -> bool {
+    matches!(
+        name,
+        "!" | "#"
+            | "$"
+            | "*"
+            | "-"
+            | "?"
+            | "@"
+            | "ARGC"
+            | "HISTCMD"
+            | "LINENO"
+            | "PPID"
+            | "status"
+            | "TTYIDLE"
+            | "ZSH_SUBSHELL"
+            | "ZSH_EVAL_CONTEXT"
+            | "zsh_eval_context"
+    )
+}
+
+// Use the terminal's last access time when one of the shell's standard
+// descriptors is a tty. The fork reports -1 without a terminal.
+fn tty_idle() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::{io::IsTerminal, os::fd::AsFd};
+        let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
+        let tty = [input.as_fd(), output.as_fd(), error.as_fd()]
+            .into_iter()
+            .filter_map(|fd| fd.try_clone_to_owned().ok().map(std::fs::File::from))
+            .find(IsTerminal::is_terminal)?;
+        let accessed = tty.metadata().ok()?.accessed().ok()?;
+        Some(accessed.elapsed().ok()?.as_secs())
+    }
+    #[cfg(not(unix))]
+    None
+}
 
 pub(super) const DEFAULT_FLOAT_PRECISION: usize = 10;
 
@@ -541,6 +573,7 @@ pub(crate) struct Saved {
 
 #[derive(Clone)]
 enum Special {
+    HiddenPath,
     Seconds(std::time::Instant, f64),
     Random(u32),
     OldPwd(Option<PathBuf>),
@@ -883,38 +916,50 @@ impl Shell<'_> {
     }
 
     pub(super) fn get_value(&mut self, name: &str) -> Option<Value> {
+        self.get_parameter_value(name, true)
+    }
+
+    pub(super) fn indirect_parameter_name(&mut self, name: &str) -> Option<Data> {
+        self.get_parameter_value(name, false).map(Value::into_data)
+    }
+
+    fn get_parameter_value(&mut self, name: &str, format: bool) -> Option<Value> {
         if self
             .variables
             .get(name)
             .is_some_and(|p| p.reference_depth.is_some())
         {
             return self
-                .with_reference(name, |s, n| Ok(s.get_direct(n)))
+                .with_reference(name, |s, n| Ok(s.get_direct_value(n, format)))
                 .ok()
                 .flatten();
         }
-        self.get_direct(name)
+        self.get_direct_value(name, format)
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Value> {
+        self.get_direct_value(name, true)
+    }
+
+    fn get_direct_value(&mut self, name: &str, format: bool) -> Option<Value> {
         let computed = |data| Some(Value::Computed(data));
         if let Some(db) = self.variables.get(name).and_then(|p| p.database.as_ref()) {
             return db.read().ok().map(Value::Computed);
         }
-        // Reading the watch defaults autoloads zsh/watch and installs the real parameters.
-        if matches!(name, "LOGCHECK" | "WATCHFMT") && !self.variables.contains_key(name) {
-            self.modules.resolve('p', name);
-            self.install_watch_defaults();
-        }
         if !prompt_names(name).is_empty() {
             let p = self.current(name);
-            return (!p.unset).then(|| Value::Computed(p.expanded_value()));
+            return (!p.unset)
+                .then(|| Value::Computed(if format { p.expanded_value() } else { p.data }));
         }
         if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
         if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
-            return computed(p.expanded_value());
+            return computed(if format {
+                p.expanded_value()
+            } else {
+                p.data.clone()
+            });
         }
         if let Some(editor) = &self.editor {
             if let Some(p) = editor.parameter(name) {
@@ -930,41 +975,27 @@ impl Shell<'_> {
         if path_scalar(name).is_some() {
             return computed(self.current(name).data);
         }
-        if !self.variables.contains_key(name)
+        if name == "zsh_scheduled_events"
+            && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
+        {
+            return computed(self.scheduled_events());
+        }
+        if !self.variables.contains_key(name)
+            && (name.starts_with("ZFTP_") && self.modules.loaded.contains_key("zsh/zftp")
+                || self.modules.resolve('p', name))
             && let Some(value) = self.module_parameter(name)
         {
             return computed(value);
         }
         let scalar = match name {
-            "?" | "status" => self.last.to_string(),
-            "#" | "ARGC" => self.positional.len().to_string(),
-            "@" | "*" | "argv" => return computed(Data::Array(self.positional.as_ref().clone())),
+            n if readonly_special(n) => return computed(self.readonly_value(n)),
+            "argv" => return computed(Data::Array(self.positional.as_ref().clone())),
             "0" if self.options.contains_id(opt!("posixargzero")) => {
                 return computed(Data::Scalar(self.invocation_name.clone()));
             }
             "0" => return computed(Data::Scalar(self.argzero.clone())),
-            "$" => self.signal_pid(self.shell_pid).to_string(),
             "EUID" | "UID" | "GID" | "EGID" => platform::identity(name).to_string(),
-            "!" => self.last_pid.to_string(),
-            "-" => {
-                let mut flags = String::from("569F");
-                if self.options.contains_id(opt!("ignorebraces")) {
-                    flags.push('I');
-                }
-                flags.push('X');
-                for (id, f) in [
-                    (opt!("allexport"), 'a'),
-                    (opt!("norcs"), 'f'),
-                    (opt!("nounset"), 'u'),
-                    (opt!("shwordsplit"), 'y'),
-                ] {
-                    if self.options.contains_id(id) {
-                        flags.push(f);
-                    }
-                }
-                flags
-            }
             "_" => return computed(Data::Scalar(self.previous_arg.clone())),
             "pipestatus" => {
                 return computed(Data::Array(
@@ -974,20 +1005,12 @@ impl Shell<'_> {
                         .collect(),
                 ));
             }
-            "HISTCMD" => self
-                .active_event
-                .unwrap_or(self.history.number + 1)
-                .to_string(),
             "HISTSIZE" | "SAVEHIST"
                 if !self.variables.contains_key(name) && self.environment.get(name).is_none() =>
             {
                 (if name == "HISTSIZE" { 30 } else { 0 }).to_string()
             }
             "OPTIND" if !self.variables.contains_key(name) => "1".into(),
-            "ZSH_SUBSHELL" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context" => {
-                return computed(self.current(name).data);
-            }
-            "LINENO" => self.line.to_string(),
             "KEYTIMEOUT" | "WORDCHARS"
                 if self.options.contains_id(opt!("interactive"))
                     && !self.variables.contains_key(name)
@@ -1030,7 +1053,7 @@ impl Shell<'_> {
                     .variables
                     .shared(name)
                     .map(|p| {
-                        if p.case.is_some() || p.justification.is_some() {
+                        if format && (p.case.is_some() || p.justification.is_some()) {
                             Value::Computed(p.expanded_value())
                         } else {
                             Value::Stored(p.clone())
@@ -1046,7 +1069,76 @@ impl Shell<'_> {
         computed(Data::Scalar(scalar.into_bytes()))
     }
 
+    // The private module skips caller-private bindings during function
+    // lookup. Expose the previous binding, preserving writes to it on return.
+    pub(super) fn hide_privates(&mut self) -> usize {
+        let depth = self.hidden_privates.len();
+        for i in (0..self.scopes.len()).rev() {
+            let names: Vec<String> = self.scopes[i]
+                .iter()
+                .filter(|&(_, v)| v.private)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in names {
+                let current = self.snapshot(&name);
+                let outer = self.scopes[i].remove(&name).unwrap();
+                self.restore_one(&name, outer);
+                self.hidden_privates.push((i, name, current));
+            }
+        }
+        depth
+    }
+
+    pub(super) fn restore_privates(&mut self, depth: usize) {
+        while self.hidden_privates.len() > depth {
+            let (i, name, current) = self.hidden_privates.pop().unwrap();
+            let mut outer = self.snapshot(&name);
+            outer.private = true;
+            self.scopes[i].insert(name.clone(), outer);
+            self.restore_one(&name, current);
+        }
+    }
+
+    pub(super) fn export_hidden_privates(&self, environment: &mut platform::Environment) {
+        for (i, name, saved) in &self.hidden_privates {
+            if let Some(value) = &saved.environment
+                && saved.parameter.as_ref().is_some_and(|p| p.exported)
+                && !self.scopes.iter().skip(i + 1).any(|s| s.contains_key(name))
+            {
+                environment.set(name, value);
+            }
+        }
+    }
+
+    pub(super) fn check_private_write(&mut self, name: &str) -> Result<()> {
+        // A private with no predecessor is invisible in callees, but its
+        // name is reserved. A callee may still declare its own local.
+        if self.hidden_privates.iter().any(|(_, n, _)| n == name)
+            && !self.variables.contains_key(name)
+            && !self.scopes.iter().any(|s| s.contains_key(name))
+            && self.get(name).is_none()
+        {
+            self.abort_expansion();
+            return Err(Fault::error(format!(
+                "{name}: can't modify read-only parameter"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self, name: &str) -> Saved {
+        // A -h binding is independent of the special's scalar partner.
+        // Save the actual local when hiding it for a function call.
+        if path_scalar(name).is_some()
+            && let Some(p) = self.variables.shared(name).filter(|p| p.hide_special)
+        {
+            return Saved {
+                parameter: Some(p.clone()),
+                environment: self.environment.get(name).map(OsString::from),
+                special: Some(Special::HiddenPath),
+                private: false,
+            };
+        }
         let storage = path_scalar(name).unwrap_or(name);
         // A path array and its scalar share one value: once either half is
         // saved in this scope, the other half saves the same outer value.
@@ -1091,14 +1183,13 @@ impl Shell<'_> {
         }
     }
     fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, entry: Saved) {
-        // A hidden local path array lives under its own name; the saved
-        // value belongs to the scalar.
-        if path_scalar(&name).is_some() {
+        let storage = if let Some(storage) = path_scalar(&name)
+            && !matches!(entry.special, Some(Special::HiddenPath))
+        {
             self.variables.remove(&name);
-        }
-        let storage = match path_scalar(&name) {
-            Some(storage) => std::borrow::Cow::Borrowed(storage),
-            None => name,
+            std::borrow::Cow::Borrowed(storage)
+        } else {
+            name
         };
         match entry.special {
             Some(Special::Seconds(start, offset)) => {
@@ -1108,7 +1199,7 @@ impl Shell<'_> {
             Some(Special::Random(seed)) => self.random = seed,
             Some(Special::OldPwd(path)) => self.old_cwd = path,
             Some(Special::Argv(args)) => self.positional = args,
-            None => {}
+            Some(Special::HiddenPath) | None => {}
         }
         if let Some(v) = entry.environment {
             self.environment.set(&storage, &v);
@@ -1257,9 +1348,26 @@ impl Shell<'_> {
     /// the current scope, so a local hiding the partner lists its own value
     /// (B02typeset, an F:BUG the suite expects). Without a visible binding the
     /// partner at the declaring scope is shown.
-    pub(super) fn listed_tied_peer(&self, name: &str, p: &Parameter) -> Option<&Parameter> {
+    pub(super) fn listed_tied_peer(
+        &self,
+        name: &str,
+        p: &Parameter,
+    ) -> Option<std::borrow::Cow<'_, Parameter>> {
         let (peer, _) = p.tied_to.as_ref()?;
-        self.variables.get(peer).or_else(|| self.tied_peer(name, p))
+        self.variables
+            .get(peer)
+            .or_else(|| self.tied_peer(name, p))
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| {
+                self.is_path_tie(name)
+                    .then(|| std::borrow::Cow::Owned(self.current(peer)))
+            })
+    }
+
+    pub(super) fn is_path_tie(&self, name: &str) -> bool {
+        self.startup_path_ties
+            && (path_scalar(name).is_some() || matches!(name, "PATH" | "FPATH" | "MANPATH"))
+            && !self.variables.get(name).is_some_and(|p| p.hide_special)
     }
 
     pub(super) fn unset_tied_peer(&mut self, name: &str, p: &Parameter) {
@@ -1293,6 +1401,15 @@ impl Shell<'_> {
         param.unset = false;
         if param.live && !param.hide_special && self.modules.resolve('p', name) {
             return self.store_table(name, param, fds);
+        }
+        if name == "MANPATH"
+            && !param.hide_special
+            && param.unique
+            && let Data::Scalar(value) = &mut param.data
+        {
+            let mut fields: Vec<_> = value.split(|b| *b == b':').map(Vec::from).collect();
+            Data::retain_unique(&mut fields);
+            *value = fields.join(&b':');
         }
         if matches!(name, "PATH" | "FPATH")
             && param.unique
@@ -1330,6 +1447,7 @@ impl Shell<'_> {
             let components = param.data.fields();
             if storage == "MANPATH" {
                 let mut upper = self.current(storage);
+                upper.unique = param.unique;
                 upper.data = Data::Scalar(components.join(&b':'));
                 return self.store_param(storage, upper, fds);
             }
@@ -1439,6 +1557,54 @@ impl Shell<'_> {
             }
         }
     }
+
+    fn readonly_value(&self, name: &str) -> Data {
+        let text = match name {
+            "?" | "status" => self.last.to_string(),
+            "#" | "ARGC" => self.positional.len().to_string(),
+            "@" | "*" => return Data::Array(self.positional.as_ref().clone()),
+            "$" => self.signal_pid(self.shell_pid).to_string(),
+            "!" => self.last_pid.to_string(),
+            "-" => {
+                let mut flags = String::from("569F");
+                if self.options.contains_id(opt!("ignorebraces")) {
+                    flags.push('I');
+                }
+                flags.push('X');
+                for (id, f) in [
+                    (opt!("allexport"), 'a'),
+                    (opt!("norcs"), 'f'),
+                    (opt!("nounset"), 'u'),
+                    (opt!("shwordsplit"), 'y'),
+                ] {
+                    if self.options.contains_id(id) {
+                        flags.push(f);
+                    }
+                }
+                flags
+            }
+            "HISTCMD" => self
+                .active_event
+                .unwrap_or(self.history.number + 1)
+                .to_string(),
+            "LINENO" => self.line.to_string(),
+            "PPID" => self.parent_pid.to_string(),
+            "TTYIDLE" => tty_idle().map_or_else(|| "-1".into(), |seconds| seconds.to_string()),
+            "ZSH_SUBSHELL" => self.subshell_level.to_string(),
+            "ZSH_EVAL_CONTEXT" => self.eval_context.join(":"),
+            "zsh_eval_context" => {
+                return Data::Array(
+                    self.eval_context
+                        .iter()
+                        .map(|s| s.as_bytes().into())
+                        .collect(),
+                );
+            }
+            _ => unreachable!(),
+        };
+        Data::Scalar(text.into_bytes())
+    }
+
     pub fn current(&self, name: &str) -> Parameter {
         let prompts = prompt_names(name);
         if let Some(&storage) = prompts.first() {
@@ -1510,52 +1676,83 @@ impl Shell<'_> {
                     ..Default::default()
                 };
             }
-            ".zle.sgr" | ".zle.esc" | "ZCURSES_WINDOWS" | "ZCURSES_ATTRS" | "zcurses_windows"
+            ".zle.sgr"
+            | ".zle.esc"
+            | "ZCURSES_COLORS"
+            | "ZCURSES_COLOR_PAIRS"
+            | "zcurses_windows"
             | "zcurses_attrs"
+            | "zcurses_colors"
+            | "zcurses_keycodes"
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
             {
                 return Parameter {
                     data: self
                         .module_parameter(name)
                         .unwrap_or_else(|| Data::association(BTreeMap::new())),
+                    number: if matches!(name, "ZCURSES_COLORS" | "ZCURSES_COLOR_PAIRS") {
+                        Numeric::Integer(10)
+                    } else {
+                        Numeric::None
+                    },
+                    readonly: true,
+                    ..Default::default()
+                };
+            }
+            "zsh_scheduled_events"
+                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
+            {
+                return Parameter {
+                    data: self.scheduled_events(),
                     readonly: true,
                     ..Default::default()
                 };
             }
             n if n.starts_with("ZFTP_")
                 && !matches!(n, "ZFTP_TMOUT" | "ZFTP_VERBOSE" | "ZFTP_PREFS")
-                && self.modules.available('p', n)
-                && !self.variables.contains_key(n) =>
+                && self.modules.loaded.contains_key("zsh/zftp")
+                && !self.variables.contains_key(n)
+                && let Some(data) = self.module_parameter(n) =>
             {
-                let data = self.module_parameter(n);
                 return Parameter {
                     readonly: true,
-                    unset: data.is_none(),
-                    data: data.unwrap_or_else(|| Data::Scalar(Vec::new())),
+                    number: if matches!(n, "ZFTP_PORT" | "ZFTP_COUNT" | "ZFTP_SIZE") {
+                        Numeric::Integer(10)
+                    } else {
+                        Numeric::None
+                    },
+                    data,
                     ..Default::default()
                 };
             }
-            "ZSH_SUBSHELL" => Some(Data::Scalar(self.subshell_level.to_string().into_bytes())),
-            "ZSH_EVAL_CONTEXT" => Some(Data::Scalar(self.eval_context.join(":").into_bytes())),
-            "zsh_eval_context" => Some(Data::Array(
-                self.eval_context
-                    .iter()
-                    .map(|s| s.as_bytes().into())
-                    .collect(),
-            )),
             _ => None,
         };
         if let Some(data) = dynamic {
             return Parameter {
                 data,
                 readonly: true,
-                number: if name == "ZSH_SUBSHELL" {
-                    Numeric::Integer(10)
-                } else {
-                    Numeric::None
-                },
                 ..Default::default()
             };
+        }
+        if readonly_special(name) {
+            let mut p = self.variables.get(name).cloned().unwrap_or_default();
+            p.data = self.readonly_value(name);
+            p.readonly = true;
+            if matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context") {
+                let peer = if name == "ZSH_EVAL_CONTEXT" {
+                    "zsh_eval_context"
+                } else {
+                    "ZSH_EVAL_CONTEXT"
+                };
+                p.tied_to = Some((peer.to_owned(), b':'));
+            }
+            if !matches!(
+                name,
+                "-" | "@" | "*" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context"
+            ) {
+                p.number = Numeric::Integer(10);
+            }
+            return p;
         }
         if name == "argv" {
             return Parameter {
@@ -1578,6 +1775,10 @@ impl Shell<'_> {
         }
         if let Some(storage) = path_scalar(name) {
             let mut p = self.current(storage);
+            if self.is_path_tie(name) {
+                p.exported = false;
+                p.tied_to = Some((storage.to_owned(), b':'));
+            }
             let value = p.data.scalar();
             #[cfg(windows)]
             let value = {
@@ -1601,14 +1802,25 @@ impl Shell<'_> {
             });
             return p;
         }
-        self.variables.get(name).cloned().unwrap_or_else(|| {
+        let mut p = self.variables.get(name).cloned().unwrap_or_else(|| {
             let env = self.environment.get(name);
             Parameter {
                 data: Data::Scalar(env.map_or_else(Vec::new, |s| s.as_encoded_bytes().to_vec())),
                 exported: env.is_some(),
                 ..Default::default()
             }
-        })
+        });
+        if self.is_path_tie(name)
+            && let Some(peer) = special_tie_partner(name)
+        {
+            p.tied_to = Some((peer.to_owned(), b':'));
+        } else if name == "UID" {
+            let uid = platform::identity(name);
+            p.data = Data::Scalar(uid.to_string().into_bytes());
+            p.number = Numeric::Integer(10);
+            p.numeric_value = Some(arithmetic::Number::Int(i64::from(uid)));
+        }
+        p
     }
 
     pub fn assign(
@@ -1625,8 +1837,8 @@ impl Shell<'_> {
         self.assign_as(target, data, append, fds, Some(kind))
     }
 
-    // `kind` names the assignment for WARN_NESTED_VAR (zsh check_warn_pm);
-    // None when the caller has already checked.
+    // None skips scope warnings for temporary prefixes and arithmetic
+    // assignments that have already checked the original binding.
     pub(super) fn assign_as(
         &mut self,
         target: &str,
@@ -1677,7 +1889,7 @@ impl Shell<'_> {
                 s.assign_direct(&format!("{n}{}", &target[base.len()..]), data, append, fds)
             });
         }
-        let created = self.creates_global(base);
+        let created = kind.is_some() && self.creates_global(base);
         if let Some(kind) = kind
             && !created
             && base == target
@@ -1700,6 +1912,7 @@ impl Shell<'_> {
         if !self.options.contains_id(opt!("warnnestedvar"))
             || self.declaring
             || self.scopes.is_empty()
+            || readonly_special(name)
             || SPECIAL_PARAMETERS.contains(&name)
             || self.get(name).is_none()
             || self
@@ -1737,8 +1950,10 @@ impl Shell<'_> {
 
     // WARN_CREATE_GLOBAL: setting `name` now would create it inside a function.
     pub(super) fn creates_global(&mut self, name: &str) -> bool {
+        // An unset local keeps its scope slot until the function returns.
         self.options.contains_id(opt!("warncreateglobal"))
             && self.calls > self.fork_calls
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
             && self.get(name).is_none()
     }
 
@@ -1934,16 +2149,21 @@ impl Shell<'_> {
             return Ok(());
         }
         if !identifier(name) {
+            if readonly_special(name) {
+                self.abort_expansion();
+            }
             return Err(Fault::error(format!("not an identifier: {target}")));
         }
         if matches!(
             name,
             ".zle.sgr"
                 | ".zle.esc"
-                | "ZCURSES_WINDOWS"
-                | "ZCURSES_ATTRS"
+                | "ZCURSES_COLORS"
+                | "ZCURSES_COLOR_PAIRS"
                 | "zcurses_windows"
                 | "zcurses_attrs"
+                | "zcurses_colors"
+                | "zcurses_keycodes"
         ) && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
         {
@@ -2050,16 +2270,8 @@ impl Shell<'_> {
             && matches!(p.data, Data::Association(_))
             && prompt_names(name).is_empty()
             && path_scalar(name).is_none()
-            && !matches!(
-                name,
-                "argv"
-                    | "LINENO"
-                    | "status"
-                    | "ARGC"
-                    | "ZSH_SUBSHELL"
-                    | "ZSH_EVAL_CONTEXT"
-                    | "zsh_eval_context"
-            )
+            && name != "argv"
+            && !readonly_special(name)
             && self
                 .editor
                 .as_ref()
@@ -2093,21 +2305,52 @@ impl Shell<'_> {
             .scopes
             .last()
             .is_some_and(|s| s.get(name).is_some_and(|e| e.private));
+        self.check_private_write(name)?;
+        if is_private
+            && !self.declaring
+            && matches!(param.data, Data::Scalar(_))
+            && matches!(data, Data::Array(_))
+        {
+            self.abort_expansion();
+            return Err(Fault::error(format!(
+                "{name}: attempt to assign array value to non-array"
+            )));
+        }
         param.exported |= self.options.contains_id(opt!("allexport")) && !is_private;
         if param.readonly && param.unset {
+            if self.options.contains_id(opt!("posixbuiltins")) {
+                return Err(Fault::error(format!("read-only variable: {name}")));
+            }
             return Err(Fault::error(format!(
                 "{name}: can't modify read-only parameter"
             )));
         }
-        if param.readonly || matches!(name, "LINENO" | "status" | "ARGC") {
+        if param.readonly {
+            // Arithmetic commands handle the fault themselves (status 2).
+            if readonly_special(name) && self.math_depth == self.math_calls {
+                self.abort_expansion();
+            }
             return Err(Fault::error(format!("read-only variable: {name}")));
+        }
+        // Private bindings retain their declared type on whole-value writes.
+        if is_private
+            && index.is_none()
+            && !append
+            && matches!(param.data, Data::Array(_))
+            && matches!(data, Data::Scalar(_))
+            && !self.options.contains_id(opt!("ksharrays"))
+        {
+            data = Data::Array(data.fields());
         }
         if index.is_none()
             && matches!(param.data, Data::Association(_))
             && matches!(data, Data::Scalar(_))
             && !self.options.contains_id(opt!("ksharrays"))
         {
-            if param.live && !param.hide_special {
+            if is_private || param.live && !param.hide_special {
+                if is_private {
+                    self.abort_expansion();
+                }
                 return Err(Fault::error(format!(
                     "{name}: attempt to set slice of associative array"
                 )));
@@ -2319,7 +2562,20 @@ impl Shell<'_> {
                         self.history.resize();
                     }
                 }
-                "SECONDS" => {
+                // Without a size of its own the terminal's applies.
+                "COLUMNS" | "LINES"
+                    if !param.hide_special
+                        && matches!(param.numeric_value, Some(arithmetic::Number::Int(..=0))) =>
+                {
+                    if let (Numeric::Integer(base), Some((cols, rows))) =
+                        (param.number, self.window)
+                    {
+                        let n = (if name == "COLUMNS" { cols } else { rows }) as i64;
+                        param.numeric_value = Some(arithmetic::Number::Int(n));
+                        data = Data::Scalar(self.integer_text(n, base, true).into_bytes());
+                    }
+                }
+                "SECONDS" if !param.hide_special => {
                     let n = self.math(&String::from_utf8_lossy(&data.clone().scalar()))?;
                     self.seconds_offset = match param.number {
                         Numeric::Fixed(_) | Numeric::Scientific(_) => n.float(),
@@ -2328,11 +2584,20 @@ impl Shell<'_> {
                     self.seconds = std::time::Instant::now();
                     param.numeric_value = None;
                 }
-                "RANDOM" => {
+                "RANDOM" if !param.hide_special => {
                     self.random = self
                         .math(&String::from_utf8_lossy(&data.scalar()))?
                         .integer() as u32;
                     return Ok(());
+                }
+                "UID" if !param.hide_special => {
+                    let uid = param
+                        .numeric_value
+                        .ok_or_else(|| {
+                            Fault::error("UID: attempt to assign array value to non-array")
+                        })?
+                        .integer() as u32;
+                    return self.change_user_id(uid);
                 }
                 "OLDPWD" => {
                     self.old_cwd = Some(PathBuf::from(word::native(&data.clone().scalar())?))
@@ -2349,6 +2614,33 @@ impl Shell<'_> {
             *width = characters(v).len();
         }
         self.store_param(name, param, fds)
+    }
+
+    fn change_user_id(&self, uid: u32) -> Result<()> {
+        if uid == platform::identity("UID") {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let message = {
+            // An embedded shell must leave its host's credentials alone.
+            let code = if uid == libc::uid_t::MAX {
+                libc::EINVAL
+            } else if self.owns_process && platform::single_threaded() {
+                match platform::set_user_id(uid) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => err.raw_os_error().unwrap_or(libc::EPERM),
+                }
+            } else {
+                libc::EPERM
+            };
+            String::from_utf8_lossy(&platform::readiness::error_text(code)).into_owned()
+        };
+        #[cfg(windows)]
+        let message = "Operation not permitted";
+        Err(Fault {
+            keep_command_list: true,
+            ..Fault::error(format!("failed to change user ID: {message}"))
+        })
     }
 
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
@@ -3123,3 +3415,11 @@ fn numeric_indices_read_before_evaluating_the_index() {
         "4 2\n3 second third third\n4 猫b b missing\nfirst second third\n"
     );
 }
+
+#[cfg(test)]
+#[path = "tests/e01_warn_posix.rs"]
+mod e01_warn_posix;
+
+#[cfg(test)]
+#[path = "tests/e03posix.rs"]
+mod e03posix;

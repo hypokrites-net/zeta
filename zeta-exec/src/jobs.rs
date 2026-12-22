@@ -119,6 +119,8 @@ impl WorkerLaunch {
     ) -> Result<platform::Child> {
         let async_substitution = self.mode == ASYNC_SUBSTITUTION;
         let mut file = Vec::new();
+        #[cfg(windows)]
+        let mut pty_ready = None;
         if let Some(result) = pipeline_result {
             let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
             child_fds.insert(fd, Some(result.clone()));
@@ -151,6 +153,11 @@ impl WorkerLaunch {
                 let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
                 child_fds.insert(fd, Some(pty.stop_reader.clone()));
                 file.write_all(&fd.to_le_bytes())?;
+                let (input, output) = platform::pipe()?;
+                let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+                child_fds.insert(fd, Some(Arc::new(output)));
+                file.write_all(&fd.to_le_bytes())?;
+                pty_ready = Some(input);
             }
         }
         self.state.write(&mut file, async_substitution)?;
@@ -158,7 +165,7 @@ impl WorkerLaunch {
         if file.len() as u64 > MAX_PACKET {
             return Err(Fault::error("worker state too large"));
         }
-        spawn_with_packet(file, move |input| {
+        let child = spawn_with_packet(file, move |input| {
             let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
             child_fds.insert(fd, Some(Arc::new(input)));
             let num = fd.to_string();
@@ -184,7 +191,15 @@ impl WorkerLaunch {
             )?)
             // child_fds drops here: the parent's read end closes, so a child
             // that exits unread ends the sender with a broken pipe.
-        })
+        })?;
+        #[cfg(windows)]
+        if let Some(ready) = pty_ready {
+            // zpty returns once its child has set up the terminal. Synchronize
+            // out of band because ConPTY renders console output as screen data.
+            // EOF is also possible if the worker exited during initialization.
+            platform::ready(&ready, std::time::Duration::from_secs(2))?;
+        }
+        Ok(child)
     }
 }
 
@@ -396,13 +411,16 @@ impl WorkerState {
                 literal(&mut src, &definition);
             }
             src.push(b'\n');
-            if func.trace.local || func.trace.nested {
+            if func.trace != functions::Trace::default() {
                 src.extend(b"functions -");
                 if func.trace.local {
                     src.push(b'T');
                 }
                 if func.trace.nested {
                     src.push(b't');
+                }
+                if func.trace.warn_nested {
+                    src.push(b'W');
                 }
                 src.extend(b" -- ");
                 literal(&mut src, name);
@@ -575,7 +593,7 @@ mod worker_associations {
         let fds = Descriptors::new();
         let mut parent = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         parent.shell.evaluate(
-            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -t sticky; fpath=(second first)",
+            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -tW sticky; fpath=(second first)",
             "setup", &fds
         ).unwrap();
         let mut packet = vec![];
@@ -596,6 +614,7 @@ mod worker_associations {
             } if path == &dir.path().join("first").join(name) && *k == ksh && *u == no_alias));
             if name == "sticky" {
                 assert!(f.trace.nested && f.sticky.as_ref().unwrap().overrides["extendedglob"]);
+                assert!(f.trace.warn_nested);
             }
         }
         for name in ["explicit", "resolved"] {
@@ -1335,7 +1354,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         fds = requested;
     }
     #[cfg(windows)]
-    if matches!(mode, 1 | 2) {
+    let pty_ready = if matches!(mode, 1 | 2) {
         let stop = fds
             .remove(&(read_number(&mut bytes)? as i32))
             .flatten()
@@ -1347,7 +1366,14 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
             signals::queue(1);
         });
         platform::pty_stdio(&mut fds, mode == 2)?;
-    }
+        Some(
+            fds.remove(&(read_number(&mut bytes)? as i32))
+                .flatten()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+    } else {
+        None
+    };
     #[cfg(any(windows, target_os = "linux"))]
     let control = if matches!(mode, STANDBY | ASYNC_STANDBY) {
         let mut take_fd = || -> io::Result<_> {
@@ -1394,6 +1420,10 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     #[cfg(any(windows, target_os = "linux"))]
     let cwd = control.as_ref().map_or(cwd, |(_, _, cwd)| cwd.clone());
     let mut state = new_runtime("zsh", cwd, &[]);
+    #[cfg(windows)]
+    {
+        state.zpty_worker = matches!(mode, 1 | 2);
+    }
     state.no_cache = no_cache;
     if !automatic_fpath.is_empty() {
         let paths = word::native(automatic_fpath).map_err(|e| io::Error::other(e.message))?;
@@ -1466,6 +1496,11 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     shell.last = status;
     shell.shell_pid = shell_pid;
     shell.last_pid = last_pid;
+    #[cfg(windows)]
+    if let Some(ready) = pty_ready {
+        // The parent may have stopped waiting on a slow startup.
+        let _ = ready.as_ref().write_all(&[1]);
+    }
     let reparse = worker_expands_aliases(mode);
     Ok(crate::run_with(&script, &source, "zsh", &mut shell.state, fds, reparse).last)
 }
@@ -1590,8 +1625,7 @@ fn write_worker_function(
             if d.plain_worker_definition()
                 && !name.starts_with(b"TRAP")
                 && function.sticky.is_none()
-                && !function.trace.local
-                && !function.trace.nested =>
+                && function.trace == functions::Trace::default() =>
         {
             out.push(u8::from(d.no_alias));
             write_field(out, name)?;
@@ -1610,7 +1644,14 @@ fn write_worker_function(
             out.push(2);
             write_field(out, name)?;
             out.extend(
-                [*no_alias, *ksh, function.trace.local, function.trace.nested].map(u8::from),
+                [
+                    *no_alias,
+                    *ksh,
+                    function.trace.local,
+                    function.trace.nested,
+                    function.trace.warn_nested,
+                ]
+                .map(u8::from),
             );
             write_field(
                 out,
@@ -1678,10 +1719,14 @@ pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) 
                 })
             }
             2 => {
-                let mut flags = [0; 4];
+                let mut flags = [0; 5];
                 input.read_exact(&mut flags)?;
-                let [no_alias, ksh, local, nested] = flags.map(|v| v != 0);
-                trace = functions::Trace { local, nested };
+                let [no_alias, ksh, local, nested, warn_nested] = flags.map(|v| v != 0);
+                trace = functions::Trace {
+                    local,
+                    nested,
+                    warn_nested,
+                };
                 let path = read_field(&mut input)?;
                 let path = if path.is_empty() {
                     None
@@ -2161,20 +2206,39 @@ impl Shell<'_> {
             let _ = platform::restore_terminal_modes(modes);
         }
     }
+
+    #[cfg(unix)]
+    fn foreground_signal_fds<'a>(&self, fds: Option<&'a Descriptors>) -> Option<&'a Descriptors> {
+        fds.filter(|_| {
+            self.host
+                .as_ref()
+                .is_some_and(|host| host.lock().unwrap().has_watches())
+        })
+    }
+
     pub(super) fn foreground_child(
         &mut self,
         child: platform::Child,
         text: &str,
         trap_fds: Option<&Descriptors>,
-    ) -> io::Result<i32> {
+    ) -> io::Result<(i32, Option<timing::ProcessUsage>)> {
         let result = if !self.monitor_foreground() {
+            // A signal host without callbacks has no traps to run while waiting.
+            #[cfg(unix)]
+            let trap_fds = if self.signal_ready() {
+                trap_fds
+            } else {
+                self.foreground_signal_fds(trap_fds)
+            };
             let Some(fds) = trap_fds else {
-                let code = child.wait();
+                let code = child.wait_usage(true).and_then(|outcome| {
+                    outcome.ok_or_else(|| io::Error::other("invalid process wait result"))
+                });
                 self.restore_frozen_tty();
                 return code;
             };
             loop {
-                if let Some(code) = child.event(false)?.and_then(JobState::exit_status) {
+                if let Some(code) = child.wait_usage(false)? {
                     break Ok(code);
                 }
                 if self.signal_ready() {
@@ -2188,6 +2252,7 @@ impl Shell<'_> {
                 JobState::Stopped(sig) | JobState::Signaled(sig) => 128 + sig,
                 JobState::Running => unreachable!(),
             })
+            .map(|code| (code, None))
         };
         self.restore_frozen_tty();
         result
@@ -2335,6 +2400,7 @@ impl Shell<'_> {
         #[cfg(unix)]
         drop(tty);
         self.restore_frozen_tty();
+        self.window_stale = true;
         Ok(value)
     }
     // The terminal width printjob fits a line of processes into.
@@ -2942,6 +3008,20 @@ mod tests {
             session.shell.options.insert(opt);
         }
         session
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_wait_can_block_with_an_idle_signal_host() {
+        let mut session = monitored_session();
+        session.shell.host = Some(Default::default());
+        assert!(session.shell.polls_signals());
+        assert!(
+            session
+                .shell
+                .foreground_signal_fds(Some(&session.fds))
+                .is_none()
+        );
     }
 
     #[test]

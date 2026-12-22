@@ -55,6 +55,8 @@ mod netsig;
 mod params;
 mod pattern;
 mod platform;
+#[cfg(feature = "pty-driver")]
+pub use modules::{module_catalog, terminfo_colors};
 pub use netsig::start as start_signals;
 #[cfg(feature = "pty-driver")]
 pub use platform::suite::SuiteTree;
@@ -64,6 +66,7 @@ mod redirect;
 #[cfg(target_os = "linux")]
 pub use limits::limited_exec;
 mod signals;
+mod temp;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -121,6 +124,8 @@ impl Jump {
 struct PipelineInfo {
     checked_in_body: bool,
     shell_only: bool,
+    foreground_process: bool,
+    stage_usage: Vec<Option<timing::ProcessUsage>>,
 }
 
 enum Stage {
@@ -131,8 +136,10 @@ enum Stage {
 struct Fault {
     code: i32,
     message: String,
+    path_start: Option<usize>,
     location: Option<SourceLocation>,
     fatal: bool,
+    keep_command_list: bool,
     builtin: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, Fault>;
@@ -141,8 +148,10 @@ impl Fault {
         Self {
             code: 1,
             message: message.into(),
+            path_start: None,
             location: None,
             fatal: false,
+            keep_command_list: false,
             builtin: None,
         }
     }
@@ -158,9 +167,18 @@ impl Fault {
             io::ErrorKind::NotFound => "No such file or directory".into(),
             io::ErrorKind::PermissionDenied => "Permission denied".into(),
             io::ErrorKind::NotADirectory => "Not a directory".into(),
-            _ => e.to_string(),
+            _ => {
+                let text = e.to_string();
+                match text.split_once(" (os error ") {
+                    Some((text, _)) => text.into(),
+                    None => text,
+                }
+            }
         };
-        Self::error(format!("{msg}: {path}"))
+        Self {
+            path_start: Some(msg.len() + 2),
+            ..Self::error(format!("{msg}: {path}"))
+        }
     }
 }
 impl From<io::Error> for Fault {
@@ -285,6 +303,8 @@ struct Runtime {
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     hlgroups: SharedMap<Vec<u8>, Vec<u8>>,
     ptys: Shared<BTreeMap<Vec<u8>, Arc<zpty::Session>>>,
+    #[cfg(windows)]
+    zpty_worker: bool,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
     in_pipeline: bool,
@@ -297,6 +317,14 @@ struct Runtime {
     continuation: bool,
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
+    /// The terminal size last given to COLUMNS and LINES.
+    window: Option<(usize, usize)>,
+    /// A foreground job ended since: the next prompt reads the size again,
+    /// over a value the user assigned.
+    window_stale: bool,
+    /// A hex colour loaded zsh/nearcolor, not the user. It then gives way to
+    /// a terminal that turns out to have truecolor.
+    nearcolor_autoloaded: bool,
     host: Option<signals::Host>,
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
@@ -343,6 +371,8 @@ struct Runtime {
     // zle -T tc: the function that rewrites each terminal capability.
     tc_transform: Option<Vec<u8>>,
     editor: Option<Shared<zle::Editor>>,
+    // Some while vared owns the editor. An interrupt also ends its caller's input.
+    vared_interrupted: Option<bool>,
     buffer_stack: Vec<(Vec<u8>, usize)>,
     tty_frozen: bool,
     saved_tty: Option<platform::TerminalModes>,
@@ -362,18 +392,23 @@ struct Runtime {
     no_alias: bool,
     optchar: usize,
     emulation: &'static str,
+    startup_path_ties: bool,
     sticky: Option<Arc<functions::Emulation>>,
     local_trace: bool,
+    local_warn_nested: bool,
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
     variables: params::Variables,
     scopes: Vec<Shared<HashMap<String, Saved>>>,
+    // Caller bindings skipped by parameter lookup, still live for child exports.
+    hidden_privates: Vec<(usize, String, Saved)>,
     scoped_references: HashMap<usize, HashSet<String>>,
     positional: Arc<Vec<Vec<u8>>>,
     argzero: Vec<u8>,
     invocation_name: Vec<u8>,
     shell_pid: u32,
+    parent_pid: usize,
     previous_arg: Vec<u8>,
     line: usize,
     options: builtins::ShellOptions,
@@ -411,6 +446,8 @@ struct Runtime {
     in_eval: bool,
     eval_line: Option<usize>,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
+    stdin_event: bool,
+    file_input: bool,
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
@@ -419,6 +456,7 @@ struct Runtime {
     sched_events: Vec<sched::Event>,
     watch_seen: Vec<platform::LoginRecord>,
     watch_checked: Option<i64>,
+    watch_booted: bool,
     profile: BTreeMap<Vec<u8>, zprof::Entry>,
     profile_stack: Vec<u128>,
     in_before_prompt: bool,
@@ -558,6 +596,7 @@ pub struct StartupOptions {
 impl StartupOptions {
     fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
         if let Some(mode) = self.emulation {
+            shell.startup_path_ties = !matches!(mode, "sh" | "ksh");
             shell
                 .emulate(&[b"-R".to_vec(), mode.as_bytes().to_vec()], fds)
                 .map_err(|e| io::Error::other(e.message))?;
@@ -657,6 +696,7 @@ pub fn execute_cli_input(
     if input == CliInput::Stdin {
         shell.options.insert_id(opt!("shinstdin"));
     }
+    shell.file_input = input == CliInput::Script;
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
     shell.owns_process = owns_process;
@@ -942,6 +982,8 @@ fn runtime_from_environment(
         source_trace_fd: None,
         cond_trace: None,
         ptys: Default::default(),
+        #[cfg(windows)]
+        zpty_worker: false,
         pipeline_result: None,
         coprocess: None,
         in_pipeline: false,
@@ -951,6 +993,9 @@ fn runtime_from_environment(
         continuation: false,
         inherited_jobs: false,
         fd_handlers: Default::default(),
+        window: None,
+        window_stale: false,
+        nearcolor_autoloaded: false,
         host: None,
         #[cfg(windows)]
         signal_target: None,
@@ -990,6 +1035,7 @@ fn runtime_from_environment(
         controls: Default::default(),
         tc_transform: None,
         editor: None,
+        vared_interrupted: None,
         buffer_stack: vec![],
         tty_frozen: false,
         saved_tty: None,
@@ -1010,15 +1056,19 @@ fn runtime_from_environment(
         no_alias: false,
         optchar: 0,
         emulation: "zsh",
+        startup_path_ties: true,
         sticky: None,
         local_trace: false,
+        local_warn_nested: false,
         variables,
         scopes: vec![],
+        hidden_privates: vec![],
         scoped_references: HashMap::new(),
         positional: Arc::new(args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect()),
         argzero: name.as_bytes().to_vec(),
         invocation_name: name.as_bytes().to_vec(),
         shell_pid: std::process::id(),
+        parent_pid: platform::readiness::parent_pid(),
         previous_arg: vec![],
         line: 1,
         options: {
@@ -1061,6 +1111,8 @@ fn runtime_from_environment(
         eval_line: None,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
+        stdin_event: false,
+        file_input: false,
         loops: 0,
         ancestor_loops: false,
         clock: clock::HostClock::host(),
@@ -1068,6 +1120,7 @@ fn runtime_from_environment(
         sched_events: Vec::new(),
         watch_seen: Vec::new(),
         watch_checked: None,
+        watch_booted: false,
         profile: BTreeMap::new(),
         profile_stack: Vec::new(),
         in_before_prompt: false,
@@ -1165,8 +1218,6 @@ impl<'a> Shell<'a> {
         }
         Ok(())
     }
-    // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
-    // reports a builtin's or function's failure on input read from stdin.
     // Math functions and zsh/system systell run commands, and WARN_CREATE_GLOBAL/WARN_NESTED_VAR
     // report arithmetic assignments, on the command's own descriptors.
     fn math_needs_fds(&self) -> bool {
@@ -1175,14 +1226,34 @@ impl<'a> Shell<'a> {
             || self.options.contains_id(opt!("warncreateglobal"))
             || self.options.contains_id(opt!("warnnestedvar"))
     }
-    fn print_exit_value(&self, code: i32, fds: &Descriptors) {
-        if code != 0
-            && self.subshell_level == 0
+    fn reports_exit_values(&self) -> bool {
+        self.subshell_level == 0
             && self.options.contains_id(opt!("printexitvalue"))
             && self.options.contains_id(opt!("shinstdin"))
-            && let Ok(mut err) = platform::file(fds, 2)
+    }
+    fn print_exit_value(&self, code: i32, fds: &Descriptors) {
+        if self.reports_exit_values() {
+            report_exit_value(code, platform::file(fds, 2).ok());
+        }
+    }
+    #[cfg(windows)]
+    fn external_exit_diagnostic(&self, fds: &Descriptors) -> Option<Arc<std::fs::File>> {
+        if !self.in_pipeline && self.reports_exit_values() {
+            fds.get(&2).cloned().flatten()
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    fn report_external_exit(
+        &self,
+        result: &io::Result<(i32, Option<timing::ProcessUsage>)>,
+        stderr: Option<&std::fs::File>,
+    ) {
+        if !self.replaced
+            && let Ok((code, _)) = result
         {
-            let _ = writeln!(err, "zsh: exit {code}");
+            report_exit_value(*code, stderr);
         }
     }
     fn evaluate_file(
@@ -1208,8 +1279,10 @@ impl<'a> Shell<'a> {
             match file.tree {
                 Ok(tree) => self.run_tree(&tree, self.parser_options(), path, fds, Some(1)),
                 Err(e) => {
-                    writeln!(platform::file(fds, 2)?, "{path}:{}: {}", e.line, e.message)?;
-                    Ok(1)
+                    if let Ok(mut err) = platform::file(fds, 2) {
+                        let _ = writeln!(err, "{path}:{}: {}", e.line, e.message);
+                    }
+                    Ok(126)
                 }
             }
         })();
@@ -1276,7 +1349,7 @@ impl<'a> Shell<'a> {
     fn evaluate_script(
         &mut self,
         script: &Script<'_>,
-        source: &impl ParseSource,
+        source: &(impl ParseSource + ?Sized),
         name: &str,
         fds: &Descriptors,
         start_line: Option<usize>,
@@ -1284,6 +1357,16 @@ impl<'a> Shell<'a> {
     ) -> Result<i32> {
         let newlines = source.newline_offsets();
         let (source, encoding) = source.source();
+        // The streaming reader submits each complete event from its
+        // persistent session shell, which has no enclosing script.
+        let stdin_event = matches!(self.state, ShellState::Owned(_))
+            && self.source.is_empty()
+            && self.depth == 0
+            && start_line.is_some()
+            && self.eval_context.last().is_some_and(|s| s == "toplevel")
+            && !self.options.contains_id(opt!("interactive"));
+        let outer_stdin_event = self.stdin_event;
+        self.stdin_event |= stdin_event;
         // Multiline evals (including worker preludes) look up a line for every
         // command. Index the source once, as for compiled functions.
         let offsets;
@@ -1342,6 +1425,10 @@ impl<'a> Shell<'a> {
                 Ok(nested.list(&script.list, fds))
             }
         })();
+        if stdin_event && (nested.jump == Some(Jump::EndInput) || nested.can_resume_input()) {
+            nested.jump = None;
+        }
+        nested.stdin_event = outer_stdin_event;
         nested.prompt_context = context;
         result
     }
@@ -1365,6 +1452,10 @@ impl<'a> Shell<'a> {
         self.report_at(e, fds, line)
     }
     fn report_at(&mut self, e: Fault, fds: &Descriptors, line: usize) -> i32 {
+        // A declined interactive query already supplied its own output.
+        if e.message.is_empty() {
+            return e.code;
+        }
         if e.code == 141 {
             self.jump = Some(Jump::Exit);
             return e.code;
@@ -1502,10 +1593,15 @@ impl<'a> Shell<'a> {
         // Keep the quoting mode fixed within each input event, including
         // multiline compound commands and commands separated by semicolons.
         let top_level = std::ptr::eq(list, &self.script.list);
+        let file_input = top_level
+            && self.depth == 1
+            && self.file_input
+            && self.subshell_level == 0
+            && self.eval_context.as_slice() == ["toplevel"];
         // Lines of script, stdin and sourced-file input are read as the
         // commands on them run; eval strings and -c strings are not.
         let read_input = top_level
-            && self.script_aliases.is_some()
+            && (self.script_aliases.is_some() || file_input)
             && match self.eval_context.last().map(AsRef::as_ref) {
                 Some("file") => true,
                 Some("toplevel") => self.subshell_level == 0,
@@ -1513,6 +1609,7 @@ impl<'a> Shell<'a> {
             };
         let mut previous_end = 0;
         let mut read_end = 0;
+        let mut discard_event = false;
         for item in list {
             if top_level
                 && let Some(start) =
@@ -1523,11 +1620,16 @@ impl<'a> Shell<'a> {
                     self.parse_options.rc_quotes = self.options.contains_id(opt!("rcquotes"));
                 }
                 previous_end = start + item.source.len();
+                if discard_event && start < read_end {
+                    if previous_end >= read_end {
+                        read_end = input_event_end(self.source, previous_end);
+                    }
+                    continue;
+                }
+                discard_event = false;
                 if read_input && start >= read_end {
                     let begin = self.source[..start].rfind('\n').map_or(0, |i| i + 1);
-                    read_end = self.source[previous_end..]
-                        .find('\n')
-                        .map_or(self.source.len(), |i| previous_end + i + 1);
+                    read_end = input_event_end(self.source, previous_end);
                     if self.options.contains_id(opt!("verbose"))
                         && let Ok(mut err) = platform::file(effective, 2)
                     {
@@ -1654,7 +1756,11 @@ impl<'a> Shell<'a> {
                 }
             }
             if self.jump.is_some() {
-                break;
+                if !file_input || !self.can_resume_input() {
+                    break;
+                }
+                self.jump = None;
+                discard_event = true;
             }
         }
         self.last
@@ -1674,6 +1780,29 @@ impl<'a> Shell<'a> {
     }
 
     fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
+        // Every command passes here: look before resolving a parameter.
+        let limited = ["REPORTTIME", "REPORTMEMORY"]
+            .iter()
+            .any(|n| self.variables.contains_key(n) || self.environment.get(n).is_some());
+        let eligible = limited
+            && self.widget_refresh.is_none()
+            && !matches!(pipe.prefix, Some(Prefix::Coproc))
+            && !pipe
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd.form, Form::Time(_)));
+        let report = eligible.then(|| self.start_timing().ok()).flatten();
+        let info = self.eval_pipeline_inner(pipe, fds);
+        if let Some(start) = report
+            && (!info.shell_only || pipe.commands.len() > 1)
+            && let Some(limits) = self.report_limits()
+        {
+            let _ = self.finish_timing(pipe, &info, start, Some(limits), fds);
+        }
+        info
+    }
+
+    fn eval_pipeline_inner(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
         let mut info = PipelineInfo::default();
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
             (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
@@ -1694,7 +1823,7 @@ impl<'a> Shell<'a> {
             }
             _ => {
                 let nested = std::mem::replace(&mut self.in_pipeline, true);
-                let result = self.stages(pipe, fds);
+                let result = self.stages(pipe, fds, &mut info);
                 self.in_pipeline = nested;
                 result
             }
@@ -1732,7 +1861,12 @@ impl<'a> Shell<'a> {
         info
     }
 
-    fn stages(&mut self, pipe: &'a Pipeline<'a>, inherited: &Descriptors) -> Result<Vec<i32>> {
+    fn stages(
+        &mut self,
+        pipe: &'a Pipeline<'a>,
+        inherited: &Descriptors,
+        info: &mut PipelineInfo,
+    ) -> Result<Vec<i32>> {
         thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut input = None;
@@ -1752,12 +1886,16 @@ impl<'a> Shell<'a> {
                     let mut child = self.subshell(true);
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let exit_fds = fds.clone();
-                        let (code, _) =
+                        let (code, mut stage) =
                             child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
                         child.last = code;
                         child.dispatch_trap("EXIT", &exit_fds);
                         child.close_redirections()?;
-                        Ok::<_, io::Error>((platform::process_status(code), child.jump))
+                        Ok::<_, io::Error>((
+                            platform::process_status(code),
+                            child.jump,
+                            stage.stage_usage.pop().flatten(),
+                        ))
                     })?);
                 } else if self.last_stage_in_subshell(pipe) {
                     let (code, jump) = self.subshell_stage(cmd, fds, connected)?;
@@ -1766,20 +1904,41 @@ impl<'a> Shell<'a> {
                     }
                     last = code;
                 } else {
-                    (last, _) = self.command(cmd, fds, connected, false);
+                    (last, *info) = self.command(cmd, fds, connected, false);
+                    info.checked_in_body = false;
                 }
             }
             let mut statuses = Vec::with_capacity(pipe.commands.len());
+            let last_usage = info.stage_usage.pop().flatten();
             for worker in workers {
-                let (code, jump) = worker.join().expect("pipeline stage panicked")?;
+                let (code, jump, usage) = worker.join().expect("pipeline stage panicked")?;
                 if jump == Some(Jump::Unsupported) {
                     self.jump = jump;
                 }
                 statuses.push(code);
+                info.stage_usage.push(usage);
             }
             statuses.push(last);
+            info.stage_usage.push(last_usage);
             Ok(statuses)
         })
+    }
+
+    fn confirm_rm_star(&self, dir: &[u8], fds: &Descriptors) -> Result<bool> {
+        if !platform::file(fds, 0).is_ok_and(io::IsTerminal::is_terminal) {
+            return Ok(false);
+        }
+        let question = rm_star_question(
+            &self.cwd,
+            std::path::Path::new(word::native(dir)?),
+            self.options.contains_id(opt!("globdots")),
+        );
+        Ok(zle::confirm_removal(
+            &mut zle::Console::default(),
+            &question,
+            self.options.contains_id(opt!("beep")),
+            self.options.contains_id(opt!("rmstarwait")),
+        )?)
     }
 
     fn abort_expansion(&mut self) {
@@ -1792,6 +1951,21 @@ impl<'a> Shell<'a> {
         } else {
             Jump::ExpansionExit
         });
+    }
+
+    fn missing_parameter(&mut self, name: &str) -> Fault {
+        if self.jump.is_none() {
+            self.abort_expansion();
+        }
+        Fault::error(format!("{name}: parameter not set"))
+    }
+
+    fn is_stdin_event(&self) -> bool {
+        self.stdin_event && self.eval_context.last().is_some_and(|s| s == "toplevel")
+    }
+
+    fn can_resume_input(&self) -> bool {
+        self.jump == Some(Jump::ExpansionExit) && self.options.contains_id(opt!("continueonerror"))
     }
 
     fn command(
@@ -1833,6 +2007,8 @@ impl<'a> Shell<'a> {
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
         let trap_fds = self.polls_signals().then(|| fds.clone());
+        #[cfg(windows)]
+        let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
         let token = match &cmd.form {
@@ -1852,6 +2028,7 @@ impl<'a> Shell<'a> {
         }
         let mut temporary = HashMap::new();
         let mut temporary_hash = None;
+        let mut unnumbered = false;
         let mut external = false;
         let owner = self.owns_process;
         let math_fds = std::mem::take(&mut self.math_fds);
@@ -1871,7 +2048,8 @@ impl<'a> Shell<'a> {
                         &mut temporary_hash,
                     )
                     .inspect_err(|e| {
-                        if !e.fatal && self.jump.is_none() {
+                        unnumbered = self.is_stdin_event();
+                        if !e.fatal && !e.keep_command_list && self.jump.is_none() {
                             self.abort_expansion();
                         }
                     })?,
@@ -2040,11 +2218,20 @@ impl<'a> Shell<'a> {
                     | Form::While { .. }
                     | Form::Repeat { .. }
             );
-        let stage = result.unwrap_or_else(|e| Stage::Finished(self.report(e, &io.fds, token)));
+        let stage = result.unwrap_or_else(|e| {
+            Stage::Finished(
+                if unnumbered || self.is_stdin_event() && self.can_resume_input() {
+                    self.report_at(e, &io.fds, 0)
+                } else {
+                    self.report(e, &io.fds, token)
+                },
+            )
+        });
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
         io.fds.clear();
-        let status = match stage {
+        let foreground_process = matches!(stage, Stage::Running(_));
+        let (status, usage) = match stage {
             Stage::Running(child) => {
                 if self.monitor_foreground() && io.has_relays() {
                     return (
@@ -2055,17 +2242,22 @@ impl<'a> Shell<'a> {
                             io.into_relays(),
                         )
                         .unwrap_or(1),
-                        PipelineInfo::default(),
+                        PipelineInfo {
+                            foreground_process,
+                            ..PipelineInfo::default()
+                        },
                     );
                 }
-                self.foreground_child(
+                let result = self.foreground_child(
                     child,
                     &functions::job_command_text(cmd, &self.script.documents),
                     trap_fds.as_ref(),
-                )
-                .unwrap_or(1)
+                );
+                #[cfg(windows)]
+                self.report_external_exit(&result, exit_diagnostic.as_deref());
+                result.unwrap_or((1, None))
             }
-            Stage::Finished(code) => code,
+            Stage::Finished(code) => (code, None),
         };
         let finished = io.finish().is_ok();
         // Use dispatch after expansion. A substitution can supply the command
@@ -2073,6 +2265,8 @@ impl<'a> Shell<'a> {
         let info = PipelineInfo {
             checked_in_body: finished && checked_in_body,
             shell_only: !external && !matches!(cmd.form, Form::Subshell(_)),
+            foreground_process,
+            stage_usage: usage.into_iter().map(Some).collect(),
         };
         (if finished { status } else { 1 }, info)
     }
@@ -2214,7 +2408,7 @@ impl<'a> Shell<'a> {
             } => {
                 let trace = functions::Trace {
                     local: *traced,
-                    nested: false,
+                    ..Default::default()
                 };
                 let location = self.file_location(self.source_line(definition).unwrap_or(1));
                 if names.is_empty() {
@@ -2277,7 +2471,7 @@ impl<'a> Shell<'a> {
                         .map_or(trace, |f| f.trace);
                     attrs.local |= trace.local;
                     let mut function = shared.clone();
-                    if attrs.local != trace.local || attrs.nested != trace.nested {
+                    if attrs != trace {
                         Arc::make_mut(&mut function).trace = attrs;
                     }
                     self.define_function(key, function)?;
@@ -2555,21 +2749,30 @@ impl<'a> Shell<'a> {
                 .and_then(|v| v.to_str()?.parse().ok())
         };
         if self.calls >= limit.unwrap_or(500).min(500) {
-            if self.math_calls != 0 {
-                self.last_math = arithmetic::Number::Int(0);
-            } else if self
+            let sourced_or_trapped = self
                 .eval_context
                 .iter()
                 .rev()
                 .find(|context| matches!(context.as_ref(), "file" | "trap" | "eval"))
-                .is_some_and(|context| context.as_ref() != "eval")
-            {
+                .is_some_and(|context| context.as_ref() != "eval");
+            if self.math_calls != 0 {
+                self.last_math = arithmetic::Number::Int(0);
+            } else if sourced_or_trapped {
                 // A sourced file or trap consumes its own execution error.
                 self.jump = Some(Jump::Funcnest);
             } else {
                 self.abort_expansion();
             }
-            return Err(Fault::error("maximum nested function level reached"));
+            let mut fault = Fault::error("maximum nested function level reached");
+            if self.math_calls == 0
+                && !sourced_or_trapped
+                && let Some(name) = name
+            {
+                fault.message.push_str("; increase FUNCNEST?");
+                fault.location =
+                    Some((String::from_utf8_lossy(name).into_owned().into(), self.line));
+            }
+            return Err(fault);
         }
         self.calls += 1;
         let argv = std::mem::replace(&mut self.positional, Arc::new(args.to_vec()));
@@ -2578,20 +2781,7 @@ impl<'a> Shell<'a> {
         } else {
             self.argzero.clone()
         };
-        let mut hidden_privates = Vec::new();
-        for i in (0..self.scopes.len()).rev() {
-            let names: Vec<String> = self.scopes[i]
-                .iter()
-                .filter(|&(_, v)| v.private)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for name in names {
-                let current = self.snapshot(&name);
-                let outer = self.scopes[i].remove(&name).unwrap();
-                self.restore_one(&name, outer);
-                hidden_privates.push((i, name, current));
-            }
-        }
+        let private_depth = self.hide_privates();
         self.scopes.push(empty_scope());
         let opts = self.options;
         let patterns = self.disabled.patterns;
@@ -2604,6 +2794,14 @@ impl<'a> Shell<'a> {
             self.options.insert_id(opt!("xtrace"));
         } else if parent_trace {
             self.options.remove_id(opt!("xtrace"));
+        }
+        // Like -T, functions -W extends into anonymous bodies only.
+        let parent_warn = self.local_warn_nested;
+        self.local_warn_nested = trace.warn_nested || (name.is_none() && parent_warn);
+        if self.local_warn_nested {
+            self.options.insert_id(opt!("warnnestedvar"));
+        } else if parent_warn {
+            self.options.remove_id(opt!("warnnestedvar"));
         }
         let emulation = self.emulation;
         self.push_frame(name.unwrap_or(b"(anon)"), location, true);
@@ -2736,6 +2934,7 @@ impl<'a> Shell<'a> {
             self.jump = None;
         }
         self.local_trace = parent_trace;
+        self.local_warn_nested = parent_warn;
         if self.options.contains_id(opt!("localpatterns")) {
             self.disabled.patterns = patterns;
         }
@@ -2743,7 +2942,12 @@ impl<'a> Shell<'a> {
             self.options = opts;
             self.emulation = emulation;
         } else {
-            for id in [opt!("xtrace"), opt!("printexitvalue"), opt!("localoptions")] {
+            for id in [
+                opt!("xtrace"),
+                opt!("printexitvalue"),
+                opt!("localoptions"),
+                opt!("warnnestedvar"),
+            ] {
                 if opts.contains_id(id) {
                     self.options.insert_id(id);
                 } else {
@@ -2783,12 +2987,7 @@ impl<'a> Shell<'a> {
                 self.functions.insert(b"TRAPEXIT".to_vec(), v);
             }
         }
-        for (i, name, current) in hidden_privates.into_iter().rev() {
-            let mut outer = self.snapshot(&name);
-            outer.private = true;
-            self.scopes[i].insert(name.clone(), outer);
-            self.restore_one(&name, current);
-        }
+        self.restore_privates(private_depth);
         self.defer_exit = outer_defer_exit;
         match self.jump {
             Some(Jump::DeferredExit(code)) if !outer_defer_exit => {
@@ -2866,7 +3065,10 @@ impl<'a> Shell<'a> {
             let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
         }
-        let disabled = self.disabled.builtins.contains(name);
+        // Outside POSIX mode, command queries still describe builtins, but
+        // command execution searches only for external programs.
+        let disabled =
+            self.disabled.builtins.contains(name) || self.command_external_only(precommand);
         if !disabled && precommand.is_none() && name == b"command" && !args.is_empty() {
             return self.simple(args, fds, Some("command"), None, external, context);
         }
@@ -2874,7 +3076,39 @@ impl<'a> Shell<'a> {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);
         }
         if !disabled && let Some(result) = self.builtin(name, args, fds) {
-            return result.map(Stage::Finished);
+            return result.map(Stage::Finished).map_err(|mut error| {
+                if let (Some(start), [operand, ..], Some(builtin)) = (
+                    error.path_start,
+                    args,
+                    match name.as_slice() {
+                        b"." => Some("."),
+                        b"source" => Some("source"),
+                        _ => None,
+                    },
+                ) {
+                    error.builtin = Some(builtin);
+                    // The direct lookup uses the shell's cwd internally.
+                    // Report the path as the caller supplied it.
+                    if let Ok(native) = word::native(operand)
+                        && error.message.get(start..).is_some_and(|path| {
+                            path == word::file_path(&self.cwd, native).to_string_lossy()
+                        })
+                    {
+                        error.message.truncate(start);
+                        error.message.push_str(&native.to_string_lossy());
+                    }
+                    if precommand != Some("command")
+                        && self.options.contains_id(opt!("posixbuiltins"))
+                        && !self.options.contains_id(opt!("interactive"))
+                    {
+                        self.jump = Some(Jump::Exit);
+                    } else {
+                        // Only a fatal POSIX lookup failure exits with status 1.
+                        error.code = 127;
+                    }
+                }
+                error
+            });
         }
         let status = match (!disabled).then_some(name.as_slice()) {
             Some(b":" | b"true") => Ok(0),
@@ -2976,6 +3210,50 @@ impl<'a> Shell<'a> {
         }
     }
 
+    fn abbreviate_directory_stack(&mut self, entries: &mut [Vec<u8>]) {
+        let home = self.get("HOME").map(Data::scalar).unwrap_or_default();
+        for entry in entries {
+            let mut name: &[u8] = b"";
+            let mut prefix_len = 0;
+            if home.len() > 1 && directory_prefix_matches(entry, &home) {
+                prefix_len = home.len();
+            }
+            for (candidate, path) in self.named_dirs.iter() {
+                if matches!(candidate.as_slice(), b"PWD" | b"OLDPWD")
+                    || !(path.starts_with(b"/")
+                        || word::native(path).is_ok_and(|p| std::path::Path::new(p).is_absolute()))
+                {
+                    continue;
+                }
+                let len = path
+                    .iter()
+                    .rposition(|&byte| !directory_separator(byte))
+                    .map_or(0, |i| i + 1);
+                // Prefer the abbreviation that saves the most bytes. HOME
+                // wins ties because it was considered first.
+                if len.saturating_sub(candidate.len()) > prefix_len - name.len()
+                    && directory_prefix_matches(entry, &path[..len])
+                {
+                    name = candidate;
+                    prefix_len = len;
+                }
+            }
+            if prefix_len > 0 {
+                entry.splice(
+                    ..prefix_len,
+                    std::iter::once(b'~').chain(name.iter().copied()),
+                );
+                if cfg!(windows) {
+                    for byte in &mut entry[1 + name.len()..] {
+                        if *byte == b'\\' {
+                            *byte = b'/';
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn dirs(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = Vec::new();
         while let Some((arg, tail)) = args.split_first() {
@@ -3000,7 +3278,7 @@ impl<'a> Shell<'a> {
         let mut entries = vec![word::directory_bytes(&self.cwd)];
         entries.extend(self.dir_stack.iter().cloned());
         if !flags.contains(&b'l') {
-            self.abbreviate_home(&mut entries);
+            self.abbreviate_directory_stack(&mut entries);
         }
         if numbered {
             for (i, entry) in entries.iter_mut().enumerate() {
@@ -3103,6 +3381,7 @@ impl<'a> Shell<'a> {
         explicit: bool,
     ) -> platform::Environment {
         let mut environment = self.child_environment();
+        self.export_hidden_privates(&mut environment);
         let replacing = context.is_some_and(|cmd| {
             if explicit {
                 self.subshell_level == 0
@@ -3207,6 +3486,25 @@ impl<'a> Shell<'a> {
     }
 }
 
+fn directory_separator(byte: u8) -> bool {
+    byte == b'/' || cfg!(windows) && byte == b'\\'
+}
+
+fn directory_prefix_matches(path: &[u8], prefix: &[u8]) -> bool {
+    let Some((start, rest)) = path.split_at_checked(prefix.len()) else {
+        return false;
+    };
+    if !rest.first().is_none_or(|&byte| directory_separator(byte)) {
+        return false;
+    }
+    let drive = cfg!(windows) && prefix.get(1) == Some(&b':') && prefix[0].is_ascii_alphabetic();
+    start.iter().zip(prefix).enumerate().all(|(i, (&a, &b))| {
+        a == b
+            || directory_separator(a) && directory_separator(b)
+            || drive && i == 0 && a.eq_ignore_ascii_case(&b)
+    })
+}
+
 /// The source a function body's lines count from. parse.c gives a body
 /// without braces no line numbers, so exec.c leaves LINENO at the caller's
 /// line: an empty source puts no body word inside it.
@@ -3215,7 +3513,11 @@ fn line_source<'a>(definition: &'a str, body: &List<'_>) -> &'a str {
         (item.source.as_ptr() as usize)
             .checked_sub(definition.as_ptr() as usize)
             .and_then(|offset| definition.get(..offset))
-            .is_none_or(|header| header.split_ascii_whitespace().any(|t| t == "{"))
+            .is_none_or(|header| {
+                header
+                    .split_ascii_whitespace()
+                    .any(|t| t == "{" || t.ends_with("){"))
+            })
     });
     if braced {
         definition
@@ -3227,3 +3529,67 @@ fn line_source<'a>(definition: &'a str, body: &List<'_>) -> &'a str {
 #[cfg(test)]
 #[path = "tests/e01options_local_options.rs"]
 mod e01options_local_options;
+
+#[cfg(test)]
+#[path = "tests/c04funcdef.rs"]
+mod c04funcdef;
+
+fn rm_star_question(cwd: &std::path::Path, dir: &std::path::Path, dots: bool) -> String {
+    let path = if dir.as_os_str().is_empty() {
+        cwd.to_owned()
+    } else {
+        cwd.join(dir)
+    };
+    let count = std::fs::read_dir(&path)
+        .into_iter()
+        .flatten()
+        .map_while(std::result::Result::ok)
+        .filter(|entry| dots || !entry.file_name().as_encoded_bytes().starts_with(b"."))
+        .take(101)
+        .count();
+    let files = match count {
+        0 => "all the files".into(),
+        1 => "the only file".into(),
+        101 => "more than 100 files".into(),
+        n => format!("all {n} files"),
+    };
+    // A rooted argument keeps its spelling even on a drive-based filesystem.
+    let bytes = word::directory_bytes(if dir.has_root() { dir } else { &path });
+    let name = String::from_utf8_lossy(&bytes);
+    format!("zsh: sure you want to delete {files} in {name}")
+}
+
+fn report_exit_value(code: i32, stderr: Option<&std::fs::File>) {
+    if code != 0
+        && let Some(mut stderr) = stderr
+    {
+        let _ = writeln!(stderr, "zsh: exit {code}");
+    }
+}
+
+fn input_event_end(source: &str, start: usize) -> usize {
+    for (offset, _) in source[start..].match_indices('\n') {
+        let end = start + offset;
+        let escapes = source.as_bytes()[..end]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if escapes.is_multiple_of(2) {
+            return end + 1;
+        }
+    }
+    source.len()
+}
+
+#[cfg(test)]
+#[path = "tests/continueonerror_pathscript_printexitvalue.rs"]
+mod continueonerror_pathscript_printexitvalue;
+
+#[cfg(test)]
+#[path = "tests/e01_prompt_print.rs"]
+mod e01_prompt_print;
+
+#[cfg(test)]
+#[path = "tests/p11_home_tilde.rs"]
+mod p11_home_tilde;

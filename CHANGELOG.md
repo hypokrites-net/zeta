@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Zeta reports the zsh release it follows, 5.9.3, in `ZSH_VERSION`, `ZSH_PATCHLEVEL`, `--version` and compiled files. `--version` shows no patch level, as zsh's releases do. The packaged functions are in `share/zeta/5.9.3`, and the library of zeta's own version comes before any other beside it. Conflicting options of `alias`, `zcompile` and `zmodload -A` and unknown options of `zsystem flock` give the text of 5.9.3.
+
+- On Windows a temporary file whose random name belongs to a directory gets another name, up to 16 times. This covers the compile cache, `=(...)`, `<(...)`, `>(...)`, `fc` and the last stage of a pipeline. The error for a folder that cannot be written names the folder and the system's reason.
+
 - Added `zselect` for descriptor readiness, `zsystem flock` and `zsystem supports`, expanded `sysparams`, and added `errnos` and named errors in `syserror`. Added `zsh/example` with its builtin, parameters and conditions.
 
 - Added legacy ZLE completion rules with `compctl`, widget delegation with `compcall`, and `echotc` for termcap names. Added `hashinfo`, `mem` and `patdebug` for inspecting zeta tables and compiled patterns.
@@ -7,6 +11,8 @@
 - Added `zsh/db/gdbm` with `ztie`, `zuntie`, `zgdbmpath` and `zgdbm_tied`. Tied associative arrays use zeta's own file format. Existing gdbm databases are incompatible.
 
 - `zcompile` writes versioned `.zwc` digests (`-U`, `-z`, `-k`, `-R`, `-M`, `-c`, `-m`, `-a`). `zcompile -t` lists their functions and rejects a foreign or stale file. Autoload searches `name.zwc` and `dir.zwc` before a plain file when the digest is not older, and `autoload -w` loads a digest.
+
+- Damaged `.zwc` files give zsh's errors and status, and never stop or exhaust the shell. Digests carry the version `5.9.3`. Files from zsh 5.9 to 5.9.3 and from the fork (`5.9.999.3-test`) load in zeta. A directory's digest comes before `name.zwc` unless it is older. `source` names damage in a sidecar as zsh does and stays silent about one of another version.
 
 - Added `zsh/net/socket`, `zsh/net/tcp` and `zsh/zftp`. `zsocket` and `ztcp` return shell descriptors in `REPLY`. `zftp` supports named sessions, `ZFTP_*` parameters, directory operations and streamed file transfers.
 
