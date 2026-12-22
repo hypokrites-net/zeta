@@ -609,14 +609,14 @@ mod worker_associations {
         for (folder, status) in [("first", 7), ("second", 8)] {
             let path = dir.path().join(folder);
             std::fs::create_dir(&path).unwrap();
-            for name in ["explicit", "resolved", "missing", "sticky"] {
+            for name in ["explicit", "resolved", "missing", "sticky", "fallback"] {
                 std::fs::write(path.join(name), format!("return {status}")).unwrap();
             }
         }
         let fds = Descriptors::new();
         let mut parent = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         parent.shell.evaluate(
-            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -tW sticky; fpath=(second first)",
+            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; autoload -dz first/fallback; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -tW sticky; fpath=(second first)",
             "setup", &fds
         ).unwrap();
         let mut packet = vec![];
@@ -625,16 +625,18 @@ mod worker_associations {
         let sh = &mut worker.shell;
         sh.evaluate(b"fpath=(second first)", "child", &fds).unwrap();
         restore_worker_functions(sh, &packet).unwrap();
-        for (name, ksh, no_alias) in [
-            ("explicit", false, false),
-            ("resolved", false, true),
-            ("missing", true, false),
-            ("sticky", false, true),
+        for (name, ksh, no_alias, explicit, fallback) in [
+            ("explicit", false, false, true, false),
+            ("resolved", false, true, true, false),
+            ("missing", true, false, true, false),
+            ("sticky", false, true, false, false),
+            ("fallback", false, false, true, true),
         ] {
             let f = &sh.functions[name.as_bytes()];
             assert!(matches!(&f.kind, functions::FunctionKind::Pending {
-                path: Some(path), ksh: k, no_alias: u
-            } if path == &dir.path().join("first").join(name) && *k == ksh && *u == no_alias));
+                path: Some(path), ksh: k, no_alias: u, explicit_style: e, fallback: d,
+            } if path == &dir.path().join("first").join(name)
+                && (*k, *u, *e, *d) == (ksh, no_alias, explicit, fallback)));
             if name == "sticky" {
                 assert!(f.trace.nested && f.sticky.as_ref().unwrap().overrides["extendedglob"]);
                 assert!(f.trace.warn_nested);
@@ -648,6 +650,8 @@ mod worker_associations {
             sh.evaluate(b"autoload +X missing", "child", &fds).unwrap(),
             1
         );
+        std::fs::remove_file(dir.path().join("first/fallback")).unwrap();
+        assert_eq!(sh.evaluate(b"fallback", "child", &fds).unwrap(), 8);
     }
 
     #[test]
@@ -1664,6 +1668,8 @@ fn write_worker_function(
             path,
             ksh,
             no_alias,
+            explicit_style,
+            fallback,
         } => {
             // A pending function has no definition to evaluate. Preserve the
             // selected native path even if fpath has changed since registration.
@@ -1676,6 +1682,8 @@ fn write_worker_function(
                     function.trace.local,
                     function.trace.nested,
                     function.trace.warn_nested,
+                    *explicit_style,
+                    *fallback,
                 ]
                 .map(u8::from),
             );
@@ -1745,9 +1753,17 @@ pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) 
                 })
             }
             2 => {
-                let mut flags = [0; 5];
+                let mut flags = [0; 7];
                 input.read_exact(&mut flags)?;
-                let [no_alias, ksh, local, nested, warn_nested] = flags.map(|v| v != 0);
+                let [
+                    no_alias,
+                    ksh,
+                    local,
+                    nested,
+                    warn_nested,
+                    explicit_style,
+                    fallback,
+                ] = flags.map(|v| v != 0);
                 trace = functions::Trace {
                     local,
                     nested,
@@ -1787,6 +1803,8 @@ pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) 
                     path,
                     ksh,
                     no_alias,
+                    explicit_style,
+                    fallback,
                 }
             }
             _ => return Err(io::Error::other("invalid worker function record")),

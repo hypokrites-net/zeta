@@ -82,7 +82,10 @@ pub(crate) use unix::{primary_group, sync_files};
 #[cfg(all(test, windows))]
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
-pub(crate) use windows::{chmod, mirror_external_chmod, mkdir, owned, replace_open_file};
+pub(crate) use windows::{
+    MissingInterpreter, chmod, mirror_external_chmod, mkdir, owned, posix_program,
+    replace_open_file,
+};
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
@@ -896,7 +899,6 @@ pub(crate) fn spawn(
             cwd,
             fds,
             &child_environment,
-            #[cfg(unix)]
             environment,
             launch,
         ) {
@@ -904,6 +906,13 @@ pub(crate) fn spawn(
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
             Err(e) => return Err(e),
         }
+    }
+    #[cfg(windows)]
+    if denied.is_none() && posix_program(name).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            MissingInterpreter(name.to_string_lossy().into_owned()),
+        ));
     }
     Err(denied.unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
@@ -943,6 +952,15 @@ fn command_directories(name: &OsStr, cwd: &Path, environment: &Environment) -> V
 }
 
 pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    if let Some(program) = windows::posix_program(name) {
+        return vec![windows::interpreter_candidate(
+            cwd.join(name),
+            program,
+            cwd,
+            environment,
+        )];
+    }
     command_directories(name, cwd, environment)
         .into_iter()
         .flat_map(|dir| os::candidates(dir.join(name), environment))

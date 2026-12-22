@@ -365,13 +365,13 @@ mod tests {
 
     #[test]
     fn removing_a_classified_name_fails() {
-        let doc = DOC.replace("`print printf`", "`print`");
+        let doc = DOC.replace("autoload unfunction`", "autoload`");
         assert_ne!(doc, DOC);
         let problems = problems_for(&doc);
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "printf: no workflow classification"),
+                .any(|problem| problem == "unfunction: no workflow classification"),
             "{problems:#?}"
         );
     }
@@ -395,9 +395,12 @@ mod tests {
         assert_ne!(dash, named);
         let dash_problems = classification_problems(&gaps, &dash, CHANGELOG);
         assert!(dash_problems.contains(&missing), "{dash_problems:#?}");
-        let bracket = DOC.replace("`test [ let`", "`test let`");
+        // `[` exists since T1772, so its row is made a gap again as well.
+        let gaps = GAPS.replace("| Exists | `test [ let`", "| Partial | `test [ let`");
+        assert_ne!(gaps, GAPS);
+        let bracket = DOC.replace("| core | `nocorrect` |", "| core | `test let nocorrect` |");
         assert_ne!(bracket, DOC);
-        let bracket_problems = problems_for(&bracket);
+        let bracket_problems = classification_problems(&gaps, &bracket, CHANGELOG);
         assert!(
             bracket_problems
                 .iter()

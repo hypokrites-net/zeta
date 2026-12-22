@@ -5,6 +5,10 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[cfg(windows)]
+mod a01_precommands;
+#[path = "tests/builtin_differential.rs"]
+mod builtin_differential;
 mod empty_command_words;
 mod option_errors;
 mod special_types;
@@ -3937,6 +3941,7 @@ fn tempfile() -> std::io::Result<std::fs::File> {
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
+
 pub(super) fn eval_in(source: &str, mut state: Runtime) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
         .map(|fd| {

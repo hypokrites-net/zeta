@@ -210,6 +210,17 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let [command, mode] = args.as_slice()
+        && command == "conpty-screen"
+    {
+        return match terminal::screen_filter(mode == "p") {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = Oracle::from_args(&args).and_then(oracle);
     match result {
         Ok(true) => ExitCode::SUCCESS,
