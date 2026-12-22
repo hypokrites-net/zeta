@@ -832,9 +832,48 @@ impl Shell<'_> {
         map
     }
     pub(crate) fn nearcolor_mode(&self) -> Option<zle::NearColor> {
-        if !self.modules.loaded.contains_key("zsh/nearcolor") {
+        if !self.modules.loaded.contains_key("zsh/nearcolor")
+            || self.nearcolor_autoloaded && self.truecolor_terminal()
+        {
             return None;
         }
+        self.terminal_palette()
+    }
+    /// A hex colour on a terminal of 256 or 88 colours without the truecolor
+    /// extension loads zsh/nearcolor (match_colour in Src/prompt.c).
+    pub(crate) fn autoload_nearcolor(&mut self) -> Option<zle::NearColor> {
+        if self.modules.loaded.contains_key("zsh/nearcolor") {
+            return self.nearcolor_mode();
+        }
+        if self.truecolor_terminal() || self.current("TERM").data.scalar().is_empty() {
+            return None;
+        }
+        let mode = self.terminal_palette()?;
+        let entry = self.terminal_entry();
+        if !matches!(entry.get(b"colors")?.as_slice(), b"256" | b"88")
+            || !self.modules.load("zsh/nearcolor", false)
+        {
+            return None;
+        }
+        self.nearcolor_autoloaded = true;
+        Some(mode)
+    }
+    fn truecolor_terminal(&self) -> bool {
+        let extensions = self.current(".term.extensions");
+        if extensions.unset {
+            return false;
+        }
+        extensions
+            .data
+            .fields()
+            .iter()
+            .find_map(|e| match e.strip_prefix(b"-") {
+                Some(name) => (name == b"truecolor").then_some(false),
+                None => (e == b"truecolor").then_some(true),
+            })
+            .unwrap_or(false)
+    }
+    fn terminal_palette(&self) -> Option<zle::NearColor> {
         let colorterm = self.current("COLORTERM");
         if !colorterm.unset {
             let value = colorterm.data.scalar();
@@ -878,16 +917,9 @@ impl Shell<'_> {
                 value.data.fields()
             }
         };
-        let truecolor = fields(".term.extensions")
-            .iter()
-            .find_map(|e| match e.strip_prefix(b"-") {
-                Some(name) => (name == b"truecolor").then_some(false),
-                None => (e == b"truecolor").then_some(true),
-            })
-            .unwrap_or(false);
         let mut palette = zle::Palette::new(
             self.nearcolor_mode(),
-            truecolor,
+            self.truecolor_terminal(),
             self.terminal_colors(&self.current("TERM").data.scalar()),
         );
         palette.set_codes(&fields("zle_highlight"));

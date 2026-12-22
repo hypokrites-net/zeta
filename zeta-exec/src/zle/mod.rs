@@ -411,6 +411,7 @@ impl Shell<'_> {
             tty: &tty,
             highlights: highlights.as_deref(),
             nearcolor,
+            autoload_nearcolor: None,
             context: &context,
             line: self.line,
             event: self.history.number,
@@ -456,6 +457,8 @@ impl Shell<'_> {
             ))
         };
         prompt.dynamic = Some(&lookup);
+        let near = || shell.borrow_mut().autoload_nearcolor();
+        prompt.autoload_nearcolor = Some(&near);
         run(&prompt)
     }
     /// Paint whatever the editor has staged. `zle -R` redraws the line. `zle -I`

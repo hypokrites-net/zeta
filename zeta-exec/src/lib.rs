@@ -308,6 +308,9 @@ struct Runtime {
     /// A foreground job ended since: the next prompt reads the size again,
     /// over a value the user assigned.
     window_stale: bool,
+    /// A hex colour loaded zsh/nearcolor, not the user. It then gives way to
+    /// a terminal that turns out to have truecolor.
+    nearcolor_autoloaded: bool,
     host: Option<signals::Host>,
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
@@ -964,6 +967,7 @@ fn runtime_from_environment(
         fd_handlers: Default::default(),
         window: None,
         window_stale: false,
+        nearcolor_autoloaded: false,
         host: None,
         #[cfg(windows)]
         signal_target: None,
