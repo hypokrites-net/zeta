@@ -174,6 +174,8 @@ pub(super) struct Prompt<'a> {
     pub context: &'a [&'static str],
     pub line: usize,
     pub event: usize,
+    pub bang: bool,
+    pub literal_percent: bool,
     pub home: &'a str,
     pub user: &'a str,
     pub host: &'a str,
@@ -245,7 +247,15 @@ impl Prompt<'_> {
             if c == '\x1b' {
                 attributes.fill(None);
             }
-            if c != '%' {
+            if c == '!' && self.bang {
+                if it.next_if_eq(&'!').is_some() {
+                    s.push('!');
+                } else {
+                    let _ = write!(s, "{}", self.event);
+                }
+                continue;
+            }
+            if c != '%' || self.literal_percent {
                 s.push(c);
                 continue;
             }
