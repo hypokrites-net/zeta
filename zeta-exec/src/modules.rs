@@ -193,7 +193,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     ("zsh/regex", &["C:regex-match"], true),
     #[cfg(any(windows, target_os = "linux"))]
     ("zsh/rlimits", &["b:ulimit", "b:limit", "b:unlimit"], true),
-    ("zsh/sched", &["b:sched"], true),
+    ("zsh/sched", &["b:sched", "p:zsh_scheduled_events"], true),
     (sleep::NAME, sleep::FEATURES, true),
     (stat::NAME, stat::FEATURES, false),
     (
@@ -213,11 +213,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     ),
     ("zsh/termcap", &["b:echotc", "p:termcap"], true),
     ("zsh/terminfo", &["p:terminfo", "b:echoti"], true),
-    (
-        "zsh/watch",
-        &["b:log", "p:watch", "p:WATCH", "p:WATCHFMT", "p:LOGCHECK"],
-        true,
-    ),
+    ("zsh/watch", &["b:log", "p:watch", "p:WATCH"], true),
     (
         "zsh/zftp",
         &[

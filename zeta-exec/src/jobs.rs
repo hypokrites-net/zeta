@@ -2166,15 +2166,17 @@ impl Shell<'_> {
         child: platform::Child,
         text: &str,
         trap_fds: Option<&Descriptors>,
-    ) -> io::Result<i32> {
+    ) -> io::Result<(i32, Option<timing::ProcessUsage>)> {
         let result = if !self.monitor_foreground() {
             let Some(fds) = trap_fds else {
-                let code = child.wait();
+                let code = child.wait_usage(true).and_then(|outcome| {
+                    outcome.ok_or_else(|| io::Error::other("invalid process wait result"))
+                });
                 self.restore_frozen_tty();
                 return code;
             };
             loop {
-                if let Some(code) = child.event(false)?.and_then(JobState::exit_status) {
+                if let Some(code) = child.wait_usage(false)? {
                     break Ok(code);
                 }
                 if self.signal_ready() {
@@ -2188,6 +2190,7 @@ impl Shell<'_> {
                 JobState::Stopped(sig) | JobState::Signaled(sig) => 128 + sig,
                 JobState::Running => unreachable!(),
             })
+            .map(|code| (code, None))
         };
         self.restore_frozen_tty();
         result

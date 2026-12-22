@@ -1,7 +1,7 @@
 // TIMEFMT follows Src/jobs.c. Copyright (c) 1992-1997 Paul Falstad.
 // See LICENSE.md.
 use super::*;
-use std::{fmt::Write as _, time::Instant};
+use std::fmt::Write as _;
 fn format_time(
     format: &str,
     label: &str,
@@ -18,7 +18,6 @@ fn format_time(
             continue;
         }
         let Some(mut key) = chars.next() else {
-            out.push('%');
             break;
         };
         let modifier = if "*mun".contains(key) && chars.peek().is_some_and(|&c| "UES".contains(c)) {
@@ -32,15 +31,13 @@ fn format_time(
             '%' => out.push('%'),
             'J' => out.push_str(label),
             'P' => {
-                let _ = write!(
-                    out,
-                    "{}%",
-                    if elapsed > 0. {
-                        ((user + system) * 100. / elapsed) as u64
-                    } else {
-                        0
-                    }
-                );
+                let percent = (user + system) * 100. / elapsed;
+                let percent = if (0.0..f64::from(i32::MAX) + 1.0).contains(&percent) {
+                    percent as i32
+                } else {
+                    i32::MIN
+                };
+                let _ = write!(out, "{percent}%");
             }
             'U' | 'E' | 'S' => {
                 let v = match key {
@@ -62,9 +59,9 @@ fn format_time(
                         let sec = v as u64;
                         if sec >= 3600 {
                             let _ =
-                                write!(out, "{}:{:02}:{:06.3}", sec / 3600, sec / 60 % 60, v % 60.);
+                                write!(out, "{}:{:02}:{:05.2}", sec / 3600, sec / 60 % 60, v % 60.);
                         } else if sec >= 60 {
-                            let _ = write!(out, "{}:{:06.3}", sec / 60, v % 60.);
+                            let _ = write!(out, "{}:{:05.2}", sec / 60, v % 60.);
                         } else {
                             let _ = write!(out, "{v:.3}");
                         }
@@ -96,72 +93,201 @@ fn format_time(
     }
     out
 }
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProcessUsage {
+    pub(crate) cpu: [f64; 2],
+    pub(crate) counters: BTreeMap<char, i64>,
+}
+
+impl ProcessUsage {
+    fn from_shell(usage: &Usage, row: usize) -> Self {
+        Self {
+            cpu: [usage.cpu[row * 2], usage.cpu[row * 2 + 1]],
+            counters: usage.counters[row].clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Usage {
+    pub(crate) cpu: [f64; 4],
+    pub(crate) counters: [BTreeMap<char, i64>; 2],
+}
+
+impl Usage {
+    pub(crate) fn read() -> io::Result<Self> {
+        Ok(Self {
+            cpu: platform::cpu_times()?,
+            counters: platform::resource_counters()?,
+        })
+    }
+
+    fn since(mut self, before: Self) -> Self {
+        for (value, base) in self.cpu.iter_mut().zip(before.cpu) {
+            *value = (*value - base).max(0.0);
+        }
+        for (row, base) in self.counters.iter_mut().zip(before.counters) {
+            for (key, value) in row {
+                if *key != 'M' {
+                    *value -= base.get(key).copied().unwrap_or_default();
+                }
+            }
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReportLimits {
+    seconds: i64,
+    kib: i64,
+}
+
+impl ReportLimits {
+    fn matches(self, usage: &ProcessUsage) -> bool {
+        let cpu = usage.cpu[0] + usage.cpu[1];
+        let peak = usage.counters.get(&'M').copied().unwrap_or(0);
+        (self.seconds >= 0 && cpu >= self.seconds as f64) || (self.kib >= 0 && peak > self.kib)
+    }
+}
+
+pub(super) struct Timing {
+    start: u128,
+    usage: Usage,
+}
+
 impl<'a> Shell<'a> {
+    pub(super) fn report_limits(&mut self) -> Option<ReportLimits> {
+        let mut threshold = |name| {
+            if self.get(name).is_some() {
+                self.math(name).map_or(-1, |value| value.integer())
+            } else {
+                -1
+            }
+        };
+        let seconds = threshold("REPORTTIME");
+        let kib = threshold("REPORTMEMORY");
+        (seconds >= 0 || kib >= 0).then_some(ReportLimits { seconds, kib })
+    }
+
+    pub(super) fn start_timing(&self) -> io::Result<Timing> {
+        Ok(Timing {
+            start: self.mono_ns(),
+            usage: self.clock.usage()?,
+        })
+    }
+
+    pub(super) fn finish_timing(
+        &mut self,
+        pipeline: &'a Pipeline<'a>,
+        info: &PipelineInfo,
+        started: Timing,
+        limits: Option<ReportLimits>,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let elapsed = self.mono_ns().saturating_sub(started.start) as f64 / 1e9;
+        let usage = self.clock.usage()?.since(started.usage);
+        let multiple = pipeline.commands.len() > 1;
+        let subshell =
+            matches!(pipeline.commands.as_slice(), [cmd] if matches!(cmd.form, Form::Subshell(_)));
+        let jobs = pipeline
+            .commands
+            .len()
+            .saturating_sub(usize::from(info.shell_only));
+        // Earlier pipeline stages can run inside this process; a native
+        // foreground command is accounted for in the child resource row.
+        let fallback = ProcessUsage::from_shell(&usage, usize::from(!multiple && !subshell));
+        let process = |index| {
+            info.stage_usage
+                .get(index)
+                .and_then(Option::as_ref)
+                .unwrap_or(&fallback)
+        };
+        if let Some(limits) = limits {
+            let replaced = !self.options.contains_id(opt!("interactive"))
+                && self.callstack.is_empty()
+                && self.script.list.last().is_some_and(|item| {
+                    let last = item.rest.last().map_or(&item.first, |(_, last)| last);
+                    std::ptr::eq(last, pipeline)
+                });
+            if jobs == 0
+                || (!multiple && !info.foreground_process && (!subshell || replaced))
+                || !limits.matches(process(0))
+            {
+                return Ok(());
+            }
+        } else if info.shell_only {
+            self.print_shell_time(elapsed, &usage, fds)?;
+        }
+
+        for (index, cmd) in pipeline.commands.iter().take(jobs).enumerate() {
+            let label = if limits.is_some() && subshell {
+                String::new()
+            } else if !multiple && !info.foreground_process && matches!(cmd.form, Form::Simple(_)) {
+                pipeline.source.to_owned()
+            } else {
+                functions::job_command_text(cmd, &self.script.documents)
+            };
+            self.print_time(&label, elapsed, process(index), fds)?;
+        }
+        Ok(())
+    }
+
+    fn print_time(
+        &mut self,
+        name: &str,
+        elapsed: f64,
+        usage: &ProcessUsage,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let fmt = self
+            .get("TIMEFMT")
+            .map(Data::scalar)
+            .unwrap_or_else(|| b"%J  %U user %S system %P cpu %*E total".to_vec());
+        writeln!(
+            platform::file(fds, 2)?,
+            "{}",
+            format_time(
+                &String::from_utf8_lossy(&fmt),
+                name,
+                elapsed,
+                usage.cpu[0],
+                usage.cpu[1],
+                &usage.counters
+            )
+        )?;
+        Ok(())
+    }
+
+    fn print_shell_time(&mut self, elapsed: f64, usage: &Usage, fds: &Descriptors) -> Result<()> {
+        self.print_time("shell", elapsed, &ProcessUsage::from_shell(usage, 0), fds)?;
+        self.print_time(
+            "children",
+            elapsed,
+            &ProcessUsage::from_shell(usage, 1),
+            fds,
+        )
+    }
+
     pub(super) fn timed(
         &mut self,
         pipeline: Option<&'a Pipeline<'a>>,
         fds: &Descriptors,
     ) -> Result<i32> {
-        let start = Instant::now();
-        let initial = if pipeline.is_some() {
-            platform::cpu_times()?
+        if let Some(pipeline) = pipeline {
+            let started = self.start_timing()?;
+            let info = self.eval_pipeline_inner(pipeline, fds);
+            let status = self.last;
+            self.finish_timing(pipeline, &info, started, None, fds)?;
+            Ok(status)
         } else {
-            [0.; 4]
-        };
-        let initial_resources = if pipeline.is_some() {
-            platform::resource_counters()?
-        } else {
-            Default::default()
-        };
-        let shell_only = pipeline.is_none_or(|p| self.eval_pipeline(p, fds).shell_only);
-        let status = pipeline.map_or(0, |_| self.last);
-        let end = platform::cpu_times()?;
-        let cpu: Vec<_> = end
-            .iter()
-            .zip(initial)
-            .map(|(b, a)| (b - a).max(0.))
-            .collect();
-        let elapsed = start.elapsed().as_secs_f64();
-        let fmt = self
-            .get("TIMEFMT")
-            .map(Data::scalar)
-            .unwrap_or_else(|| b"%J  %U user %S system %P cpu %*E total".to_vec());
-        let mut resources = platform::resource_counters()?;
-        for (row, before) in resources.iter_mut().zip(initial_resources) {
-            for (key, value) in row {
-                if *key != 'M' {
-                    *value -= before.get(key).copied().unwrap_or(0);
-                }
-            }
+            let elapsed = self.mono_ns() as f64 / 1e9;
+            self.print_shell_time(elapsed, &self.clock.usage()?, fds)?;
+            Ok(0)
         }
-        let print = |label: &str, user: f64, system: f64, counters: &BTreeMap<char, i64>| {
-            writeln!(
-                platform::file(fds, 2)?,
-                "{}",
-                format_time(
-                    &String::from_utf8_lossy(&fmt),
-                    label,
-                    elapsed,
-                    user,
-                    system,
-                    counters
-                )
-            )
-        };
-        if shell_only {
-            print("shell", cpu[0], cpu[1], &resources[0])?;
-            print("children", cpu[2], cpu[3], &resources[1])?;
-        } else {
-            print(
-                pipeline.unwrap().source,
-                cpu[0] + cpu[2],
-                cpu[1] + cpu[3],
-                &resources[1],
-            )?;
-        }
-        Ok(status)
     }
 }
+
 #[cfg(test)]
 #[test]
 fn timefmt_resource_counts_use_the_timed_cpu_interval() {
@@ -199,7 +325,7 @@ mod tests {
         for (input, expected) in [
             ("", ""),
             ("plain", "plain"),
-            ("%", "%"),
+            ("%", ""),
             ("%q %m %*", "%q %m %*"),
             ("%%%J", "%task"),
         ] {
@@ -219,13 +345,16 @@ mod tests {
         );
         assert_eq!(
             format_time("%*E %P", "", 60.25, 12.0, 3.0, &counters),
-            "1:00.250 24%"
+            "1:00.25 24%"
         );
         assert_eq!(
             format_time("%*E %P", "", 3661.5, 600.0, 300.0, &counters),
-            "1:01:01.500 24%"
+            "1:01:01.50 24%"
         );
-        assert_eq!(format_time("%P", "", 0.0, 2.0, 1.0, &counters), "0%");
+        assert_eq!(
+            format_time("%P", "", 0.0, 2.0, 1.0, &counters),
+            "-2147483648%"
+        );
     }
 
     #[test]
