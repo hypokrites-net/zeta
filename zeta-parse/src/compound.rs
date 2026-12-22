@@ -169,9 +169,40 @@ impl<'a> Parser<'a> {
             let mut patterns = vec![];
             loop {
                 let t = self.peek(Case)?;
+                if t.raw == ")" && !patterns.is_empty() {
+                    self.pop(Case)?;
+                    break;
+                }
                 let pattern = if t.kind == Kind::Word {
                     self.pop(Case)?.raw
-                } else if t.raw == "|" || (t.raw == ")" && !patterns.is_empty()) {
+                } else if t.raw == "(" {
+                    // Parentheses inside a case pattern are pattern syntax. Keep
+                    // the complete group as one pattern, including alternatives.
+                    let mut depth = 0usize;
+                    let start = t.start;
+                    let end = loop {
+                        let part = self.pop(Case)?;
+                        match part.raw {
+                            "(" => depth += 1,
+                            ")" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break part.end;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    };
+                    let group = self.lex.source[start..end].trim();
+                    if let Some(inner) = group.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                        && !inner.contains('|')
+                    {
+                        inner.trim()
+                    } else {
+                        group
+                    }
+                } else if t.raw == "|" {
                     ""
                 } else {
                     return Err(unexpected(t));

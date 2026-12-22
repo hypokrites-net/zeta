@@ -5,6 +5,9 @@ use std::{
 };
 use tempfile::{tempdir, tempfile};
 
+#[path = "tests/p4_case_patterns.rs"]
+mod p4_case_patterns;
+
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {
     let dir = tempdir().unwrap();
