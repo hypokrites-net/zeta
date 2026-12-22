@@ -2161,6 +2161,16 @@ impl Shell<'_> {
             let _ = platform::restore_terminal_modes(modes);
         }
     }
+
+    #[cfg(unix)]
+    fn foreground_signal_fds<'a>(&self, fds: Option<&'a Descriptors>) -> Option<&'a Descriptors> {
+        fds.filter(|_| {
+            self.host
+                .as_ref()
+                .is_some_and(|host| host.lock().unwrap().has_watches())
+        })
+    }
+
     pub(super) fn foreground_child(
         &mut self,
         child: platform::Child,
@@ -2168,6 +2178,13 @@ impl Shell<'_> {
         trap_fds: Option<&Descriptors>,
     ) -> io::Result<i32> {
         let result = if !self.monitor_foreground() {
+            // A signal host without callbacks has no traps to run while waiting.
+            #[cfg(unix)]
+            let trap_fds = if self.signal_ready() {
+                trap_fds
+            } else {
+                self.foreground_signal_fds(trap_fds)
+            };
             let Some(fds) = trap_fds else {
                 let code = child.wait();
                 self.restore_frozen_tty();
@@ -2942,6 +2959,20 @@ mod tests {
             session.shell.options.insert(opt);
         }
         session
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_wait_can_block_with_an_idle_signal_host() {
+        let mut session = monitored_session();
+        session.shell.host = Some(Default::default());
+        assert!(session.shell.polls_signals());
+        assert!(
+            session
+                .shell
+                .foreground_signal_fds(Some(&session.fds))
+                .is_none()
+        );
     }
 
     #[test]

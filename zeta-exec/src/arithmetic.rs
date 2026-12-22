@@ -8,6 +8,12 @@ pub(crate) enum Number {
     Float(f64),
 }
 use Number::{Float, Int};
+
+#[cfg(test)]
+thread_local! {
+    static EXPRESSION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Number {
     pub fn integer(self) -> i64 {
         match self {
@@ -828,7 +834,8 @@ impl Shell<'_> {
     }
 
     fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
-        if text.trim().is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return Ok((Int(0), OutputFormat::default()));
         }
         // Each active user function suspends one parser. Its recursion is
@@ -836,10 +843,22 @@ impl Shell<'_> {
         if self.math_depth - self.math_calls >= 48 {
             return Err(bad("recursive parameter value"));
         }
+        // Numeric assignments often feed decimal text back into arithmetic.
+        // The parser still handles octal, overflow and every compound expression.
+        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+        if !(digits.starts_with('0') && self.options.contains_id(opt!("octalzeroes")))
+            && let Ok(value) = trimmed.parse::<i64>()
+        {
+            let number = Int(value);
+            self.last_math = number;
+            return Ok((number, OutputFormat::default()));
+        }
         self.math_depth += 1;
         let result = (|| {
+            #[cfg(test)]
+            EXPRESSION_PARSES.set(EXPRESSION_PARSES.get() + 1);
             let c = self.options.contains_id(opt!("cprecedences"));
-            if let Some(e) = invalid_character(text.trim_start()) {
+            if let Some(e) = invalid_character(trimmed) {
                 return Err(e);
             }
             let mut p = Parser {
@@ -873,7 +892,21 @@ impl Shell<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::EXPRESSION_PARSES;
     use crate::tests::eval_at;
+
+    #[test]
+    fn integer_loop_skips_expression_parsing_for_decimal_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = EXPRESSION_PARSES.get();
+        let (status, out, err) = eval_at(
+            "integer i=0 s=0; for ((i=1;i<=10;i++)); do ((s+=i)); done; print -r -- $s",
+            dir.path(),
+        );
+        assert_eq!((status.last, out.as_str(), err.as_str()), (0, "55\n", ""));
+        // Initializer, eleven conditions, ten increments and ten loop bodies.
+        assert_eq!(EXPRESSION_PARSES.get() - before, 32);
+    }
 
     #[test]
     fn numeric_radix_literals() {
