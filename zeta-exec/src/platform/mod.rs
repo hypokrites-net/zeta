@@ -102,7 +102,7 @@ pub(crate) use unix::{
     single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
-pub(crate) use windows::{ancestor_access, handle_access};
+pub(crate) use windows::{ancestor_access, check_handle_access, handle_access, handle_owned};
 #[cfg(windows)]
 pub(crate) use windows::{
     check_history_replacement, create_private_history, private_history, same_history_file,
@@ -1154,7 +1154,9 @@ fn locate_open_directory(file: &std::fs::File) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-use windows::locate_open_directory;
+pub(crate) use windows::open_file_path;
+#[cfg(windows)]
+use windows::open_file_path as locate_open_directory;
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn locate_open_directory(_file: &std::fs::File) -> io::Result<PathBuf> {
