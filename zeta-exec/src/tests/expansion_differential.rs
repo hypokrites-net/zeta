@@ -146,6 +146,8 @@ fn compare<'a>(
 
 #[rustfmt::skip]
 const CASES: &[Case] = &[
+    // Added in review: each word of "${(@e)a}" is expanded as an argument of its own.
+    ("a=('$c' z); c=(1 2); print -rl -- \"${(@e)a}\"", 0, "1\n2\nz\n", ""),
 
     // Individual flags
     ("x=(b 10 2 -3 B b '' 'two words'); printf \"<%s>\\n\" ${(a)x}", 0, "<b>\n<10>\n<2>\n<-3>\n<B>\n<b>\n<two words>\n", ""),
