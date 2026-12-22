@@ -613,7 +613,7 @@ mod tests {
                     # setopt menu_complete\n\
                     echo 'setopt menu_complete' \"zmodload zsh/x\"; print '# set -o vi'\n\
                     setopt extended_glob NO_GLOB_COMPLETE frobnicate\n\
-                    unsetopt \"$opt\" ; set -o pathdirs && set +o histignoredups\n\
+                    unsetopt \"$opt\" ; set -o mailwarning && set +o histignoredups\n\
                     zmodload -F zsh/stat b:zstat\n";
         fs::write(&rc, text).unwrap();
         let found = detect(&f.places);
@@ -632,7 +632,7 @@ mod tests {
                     "option NO_GLOB_COMPLETE is kept as state only (no effect)"
                 ),
                 (5, "unknown option frobnicate"),
-                (6, "option pathdirs is kept as state only (no effect)"),
+                (6, "option mailwarning is kept as state only (no effect)"),
             ]
         );
         let mut out = vec![];
