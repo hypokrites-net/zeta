@@ -2295,7 +2295,24 @@ impl<'a> Shell<'a> {
                 {
                     io.relay_append = words.as_ref().is_some_and(|cmd| !cmd.words.is_empty());
                 }
-                io.apply(self, &cmd.redirections).inspect_err(|_| {
+                // A child opens its redirections itself: an error there fails
+                // this command alone.
+                let in_child = match (&cmd.form, &words) {
+                    (Form::Subshell(..), _) => true,
+                    (_, Some(cmd)) => {
+                        cmd.nullcmd
+                            || cmd.exec.is_none()
+                                && !cmd.words.is_empty()
+                                && self.runs_child(&cmd.words, cmd.precommand)
+                    }
+                    _ => false,
+                };
+                let applied = io.apply(self, &cmd.redirections);
+                let applied = applied.map_err(|error| Fault {
+                    ends_list: error.ends_list && !in_child,
+                    ..error
+                });
+                applied.inspect_err(|_| {
                     if self.options.contains_id(opt!("posixbuiltins"))
                         && !self.options.contains_id(opt!("interactive"))
                         && words

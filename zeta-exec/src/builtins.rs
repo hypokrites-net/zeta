@@ -1930,7 +1930,7 @@ impl Shell<'_> {
                     error.keep_command_list &= !words.is_empty();
                     error.keep_command_list |= in_child;
                     error.ends_list &= !in_child;
-                    if exec.is_some() {
+                    if exec.is_some() && !words.is_empty() {
                         self.jump = Some(Jump::Exit);
                     }
                     if special && !self.options.contains_id(opt!("interactive")) {
@@ -1968,7 +1968,7 @@ impl Shell<'_> {
         })
     }
     /// Whether the command name stands for an external command.
-    fn runs_child(&self, words: &[Vec<u8>], precommand: Option<&str>) -> bool {
+    pub(super) fn runs_child(&self, words: &[Vec<u8>], precommand: Option<&str>) -> bool {
         let Some(name) = words
             .first()
             .and_then(|name| std::str::from_utf8(name).ok())
@@ -1982,6 +1982,7 @@ impl Shell<'_> {
             }
             _ => {
                 !self.functions.contains_key(name.as_bytes())
+                    && !DECLARATIONS.contains(&name)
                     && (self.disabled.builtins.contains(name.as_bytes())
                         || !is_core_builtin(name) && !self.modules.available('b', name))
             }

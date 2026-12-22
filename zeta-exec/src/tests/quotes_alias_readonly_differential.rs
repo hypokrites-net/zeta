@@ -41,6 +41,7 @@ fn main() {
         (TYPES, false),
         (ERR_RETURN, false),
         (BAD_PATTERNS, false),
+        (REDIRECTIONS, false),
     ] {
         total += cases.len();
         found.extend(differences(cases, |script| {
@@ -940,6 +941,62 @@ const BAD_PATTERNS: &[Case] = &[
     ("typeset -A h; w='['; [[ ( a = a && ${#h[(I)$w*]}+${#h[(I)$w*]} -gt 1 ) ]]; echo $?", 0, "1\n", ""),
 ];
 
+/// Errors in the text of a redirection and before exec: they end the list,
+/// unless a child would have met them.
+#[rustfmt::skip]
+const REDIRECTIONS: &[Case] = &[
+    ("readonly r=1; eval 'r=2 exec nosuch'; echo after $?", 1, "", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; f() { eval 'r=2 exec nosuch; echo e'; echo f; }; f; echo after $?", 1, "", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; (eval 'r=2 exec nosuch'; echo sub); echo after $?", 0, "after 1\n", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; eval 'r=2 exec'; echo after $?", 0, "after 1\n", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; : <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; read x <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; f() { : <<< ${r::=2}; echo f $?; }; f; echo after $?", 1, "", "f: read-only variable: r\n"),
+    ("readonly r=1; f() { : <<X\n${r::=2}\nX\necho f $?; }; f; echo after $?", 1, "", "f: read-only variable: r\n"),
+    ("readonly r=1; { echo in; } <<< $((r=2)); echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; cat <<< ${r::=2}; echo after $?", 0, "after 1\n", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; cat <<X\n${r::=2}\nX\necho after $?", 0, "after 1\n", "zsh:1: read-only variable: r\n"),
+    ("cat <<< ${(X)y@}; echo after $?", 0, "after 1\n", "zsh:1: bad substitution\n"),
+    (": <<< ${(X)y@}; echo after $?", 1, "", "zsh:1: bad substitution\n"),
+    ("readonly r=1; <<< ${r::=2}; echo after $?", 0, "after 1\n", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; exec 3<<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; f() { echo in; }; f <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; x=1 <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; (echo s) <<< ${r::=2}; echo after $?", 0, "after 1\n", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; : > ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; cat > ${r::=2}; echo after $?", 0, "after 1\n", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; r=2 exec; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; eval 'r=2 exec 3>&1'; echo after $?", 0, "after 1\n", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; while read x; do echo $x; done <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; eval ': <<< ${r::=2}; echo e'; echo after $?", 0, "after 1\n", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; [[ a = a ]] <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    (": > nomatch*; echo after $?", 1, "", "zsh:1: no matches found: nomatch*\n"),
+    ("cat < nomatch*; echo after $?", 0, "after 1\n", "zsh:1: no matches found: nomatch*\n"),
+    ("readonly r=1; exec cat <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; eval 'exec cat <<< ${r::=2}'; echo after $?", 0, "after 1\n", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; eval 'exec 3<<< ${r::=2}'; echo after $?", 0, "after 1\n", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; { echo in; } always { echo al; } <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; typeset x=1 <<< ${r::=2}; echo after $? $x", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; command echo a <<< ${r::=2}; echo after $?", 0, "after 1\n", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; builtin echo a <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; setopt posixbuiltins; : <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    (": >&${(X)y@}; echo after $?", 1, "", "zsh:1: bad substitution\n"),
+    ("readonly r=1; : <<< ${r::=2} || echo or; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; if : <<< ${r::=2}; then echo t; else echo e; fi; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; { : <<< ${r::=2}; echo b; } always { echo al $?; TRY_BLOCK_ERROR=0; }; echo after $?", 0, "al 1\nafter 1\n", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; f() { echo in; } <<< ${r::=2}; f; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; setopt errreturn; f() { eval ': <<< ${r::=2}'; echo inf; }; f; echo after $?", 1, "", "(eval):1: read-only variable: r\n"),
+    ("readonly r=1; x=$(: <<< ${r::=2}; echo sub); echo after $? $x", 0, "after 1\n", "zsh:1: read-only variable: r\n"),
+    ("unsetopt multios; : > ${(X)y@}; echo after $?", 1, "", "zsh:1: bad substitution\n"),
+    ("readonly r=1; : > ${r::=2} || echo or; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; local x <<< ${r::=2}; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    ("readonly r=1; r=2 typeset x; echo after $?", 1, "", "zsh:1: read-only variable: r\n"),
+    (": > nomatch* | :; echo after $?", 0, "after 0\n", "zsh:1: no matches found: nomatch*\n"),
+    ("setopt posixbuiltins; : > nomatch*; echo after $?", 1, "", "zsh:1: no matches found: nomatch*\n"),
+    ("setopt cshnullglob; : > nomatch*; echo after $?", 1, "", "zsh:1: no match\n"),
+    ("setopt nullglob; : > nomatch*; echo after $?", 1, "", "zsh:1: redirection failed (no match): nomatch*\n"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,5 +1079,10 @@ mod tests {
     #[test]
     fn searches_with_a_bad_pattern_are_no_error() {
         check(BAD_PATTERNS, false);
+    }
+
+    #[test]
+    fn errors_in_the_text_of_a_redirection() {
+        check(REDIRECTIONS, false);
     }
 }
