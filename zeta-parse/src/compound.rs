@@ -287,6 +287,17 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn empty_nocorrect_in_then_and_do_bodies_is_rejected() {
+        for (source, near) in [
+            ("if true; then nocorrect; fi", "fi"),
+            ("for i in 1; do nocorrect; done", ";"),
+        ] {
+            let error = parse_with(source, Options::default()).unwrap_err();
+            assert_eq!(error.message, format!("parse error near `{near}'"));
+        }
+    }
+
     fn form(source: &str, options: Options) -> Form<'_> {
         let mut script = parse_with(source, options).unwrap();
         std::mem::take(&mut script.list)

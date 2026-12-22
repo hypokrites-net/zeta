@@ -63,8 +63,9 @@ pub(super) fn expand(
     shell: &Shell<'_>,
     source: &str,
     encoding: SourceEncoding,
+    location: (&str, usize),
 ) -> Result<Option<String>> {
-    scan(shell, source, encoding, None)
+    scan(shell, source, encoding, None, location)
 }
 
 // A speculative scan inside $(...) only commits aliases that change where
@@ -74,6 +75,7 @@ fn scan(
     source: &str,
     encoding: SourceEncoding,
     mut boundary: Option<&mut usize>,
+    location: (&str, usize),
 ) -> Result<Option<String>> {
     let options = shell.parser_options();
     let mut cursor = Cursor {
@@ -101,6 +103,11 @@ fn scan(
     let mut split_math = Vec::new();
     let mut parens = 0usize;
     let mut alias_start = (0, 0);
+    let check_functions = boundary.is_none()
+        && shell.options.contains_id(opt!("exec"))
+        && !shell.options.contains_id(opt!("aliasfuncdef"));
+    let mut alias_spans = Vec::<zeta_parse::AliasSpan>::new();
+    let mut function_header = false;
     let mut probe_bytes = 0usize;
     // Preserve ordinary aliases for execution, even between two replacements
     // that each consume a delimiter from the caller.
@@ -146,7 +153,14 @@ fn scan(
                     return Err(Fault::error("alias expansion too large"));
                 }
                 let mut consumed = 0;
-                let Some(body) = scan(shell, &tail[start..], encoding, Some(&mut consumed))? else {
+                let Some(body) = scan(
+                    shell,
+                    &tail[start..],
+                    encoding,
+                    Some(&mut consumed),
+                    location,
+                )?
+                else {
                     continue;
                 };
                 if tail.len() - consumed + body.len() > MAX_BYTES {
@@ -165,7 +179,10 @@ fn scan(
             // supply grammar tokens the body may not parse until expanded.
             Err(_) if frames.len() == 1 && frames[0].alias.is_none() => {
                 let tail = &frames[0].text[frames[0].pos..];
-                if let Some((start, end, body)) = expand_substitution(shell, tail, encoding)? {
+                let line = location.1 + output.bytes().filter(|&b| b == b'\n').count();
+                if let Some((start, end, body)) =
+                    expand_substitution(shell, tail, encoding, (location.0, line))?
+                {
                     output.push_str(&tail[..start]);
                     output.push_str(&body);
                     frames[0].pos += end;
@@ -260,6 +277,13 @@ fn scan(
             output.push_str(&seen.gap);
             if frames.len() == 1 {
                 alias_start = (frames[0].pos, output.len());
+                if check_functions {
+                    alias_spans.push(zeta_parse::AliasSpan {
+                        start: output.len(),
+                        end: output.len(),
+                        name: String::from_utf8_lossy(&key).into_owned(),
+                    });
+                }
             }
             consume(&mut frames, seen.raw.len());
             if !seen.next_blank {
@@ -286,6 +310,14 @@ fn scan(
         }
         output.push_str(&seen.gap);
         output.push_str(&seen.raw);
+        if check_functions {
+            function_header |= seen.function_header;
+            if frames.iter().any(|frame| frame.alias.is_some())
+                && let Some(span) = alias_spans.last_mut()
+            {
+                span.end = output.len();
+            }
+        }
         consume(&mut frames, seen.raw.len());
         if !(context == Context::Command && options.assignment(&seen.raw).is_some()) {
             cursor.note(&seen);
@@ -299,6 +331,22 @@ fn scan(
     }
     if !changed {
         return Ok(None);
+    }
+    if function_header
+        && !alias_spans.is_empty()
+        && let Some(error) =
+            zeta_parse::alias_function_error(&output, encoding, options, &alias_spans)
+    {
+        let (name, start) = location;
+        let line = start
+            + output[..error.offset]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+        return Err(Fault {
+            location: Some((name.into(), line)),
+            ..Fault::error(error.message)
+        });
     }
     // A failed arithmetic scan falls back to two subshells. Expanding
     // their contents must not turn the opening tokens back into arithmetic.
@@ -317,6 +365,7 @@ fn expand_substitution(
     shell: &Shell<'_>,
     text: &str,
     encoding: SourceEncoding,
+    location: (&str, usize),
 ) -> Result<Option<(usize, usize, String)>> {
     if let Some(start) = substitution_starts(text).next()
         && let Ok(n) = expansion::balanced(&text[start - 1..], '(', ')')
@@ -325,7 +374,15 @@ fn expand_substitution(
         let body = &text[start..end];
         // Do not recurse on malformed or deeply nested substitutions.
         if substitution_starts(body).next().is_none()
-            && let Some(expanded) = expand(shell, body, encoding)?
+            && let Some(expanded) = expand(
+                shell,
+                body,
+                encoding,
+                (
+                    location.0,
+                    location.1 + text[..start].bytes().filter(|&b| b == b'\n').count(),
+                ),
+            )?
         {
             return Ok(Some((start, end, expanded)));
         }
@@ -354,6 +411,7 @@ struct Seen {
     raw: String,
     gap: String,
     next_blank: bool,
+    function_header: bool,
 }
 
 fn look(
@@ -381,6 +439,7 @@ fn look(
         raw: token.raw.to_string(),
         gap: text[..token.start].to_string(),
         next_blank,
+        function_header: token.syntax() == "()",
     })
 }
 

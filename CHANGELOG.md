@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `alias +g`, `+r`, `+s`, `+m` and `alias +` list only the names, and an unknown option of `alias` or `unalias` is named in the error. `alias -L` warns about a name that cannot be written as a definition. A function whose name comes from an alias is refused unless `ALIAS_FUNC_DEF` is set. `nocorrect` with no command after it is a syntax error in `then` and `do` bodies too.
+
 - `COLUMNS` and `LINES` follow the terminal as in zsh: right after a foreground job ends (over a value you assigned), and from the start in `zeta -c` and scripts. A noninteractive shell keeps a size from its environment. `typeset +i COLUMNS` and other changes of their type are refused.
 
 - Zeta reports the zsh release it follows, 5.9.3, in `ZSH_VERSION`, `ZSH_PATCHLEVEL`, `--version` and compiled files. `--version` shows no patch level, as zsh's releases do. The packaged functions are in `share/zeta/5.9.3`, and the library of zeta's own version comes before any other beside it. Conflicting options of `alias`, `zcompile` and `zmodload -A` and unknown options of `zsystem flock` give the text of 5.9.3.
