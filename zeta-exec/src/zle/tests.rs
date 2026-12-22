@@ -2789,7 +2789,7 @@ fn terminal_query_foot_and_fragmented_console_input() {
         s.disable_editor();
         eval(
             &mut s,
-            "export PS1= PS2= COLORTERM= TERM=; .term.extensions=( -bracketed-paste -integration ); setopt zle",
+            "export PS1= PS2= COLORTERM= TERM=; .term.extensions=( -bracketed-paste -integration ); setopt zle nopromptcr",
         );
         assert!(s.editor_enabled());
         let mut t = Scripted {

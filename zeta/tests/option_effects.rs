@@ -54,7 +54,9 @@ fn run(args: &[&str], input: &str) -> String {
 fn compare(option: &str, script: &str, on: &str, off: &str) {
     for (command, expected) in [("setopt", on), ("unsetopt", off)] {
         let script = format!("{command} {option}\n{script}");
-        assert_eq!(run(&["-fc", &script], ""), expected, "{command} {option}");
+        // zsh 5.9.3 adds this line for ALIAS_FUNC_DEF, later versions do not.
+        let output = run(&["-fc", &script], "").replace("(eval):1: parse error near `()'\n", "");
+        assert_eq!(output, expected, "{command} {option}");
     }
 }
 
