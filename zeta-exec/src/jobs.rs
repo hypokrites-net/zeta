@@ -613,6 +613,19 @@ mod worker_associations {
     }
 
     #[test]
+    fn worker_of_a_shell_that_ended_stops_without_a_message() {
+        let mut packet = Vec::new();
+        send_packet(&mut packet, b"\0a command").unwrap();
+        for sent in [0, 2, 4, packet.len() - 1] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&packet[..sent]).unwrap();
+            file.rewind().unwrap();
+            let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
+            assert_eq!(execute_worker_with(9, fds, false).unwrap(), 141, "{sent}");
+        }
+    }
+
+    #[test]
     fn worker_has_the_modules_and_aliases_of_its_parent() {
         let home = tempfile::tempdir().unwrap();
         let mut parent =
@@ -1415,7 +1428,12 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         .remove(&fd)
         .flatten()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let bytes = receive_packet(file.as_ref())?;
+    let bytes = match receive_packet(file.as_ref()) {
+        // The shell ended while it sent the packet: nobody waits for this
+        // worker, and its terminal may already show another program.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(141),
+        packet => packet?,
+    };
     drop(file);
     let (&mode, bytes) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
     let mut bytes = bytes;
