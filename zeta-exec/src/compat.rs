@@ -87,12 +87,7 @@ pub enum OptionSupport {
 }
 
 /// Options zeta keeps as state only; mirrors docs/option-consumers.md.
-const STATE_ONLY: &[&str] = &[
-    "combiningchars",
-    "globcomplete",
-    "mailwarning",
-    "singlelinezle",
-];
+const STATE_ONLY: &[&str] = &[];
 
 /// Whether `zmodload` of `name` (e.g. `zsh/complist`) is in zeta's catalog.
 pub fn module_known(name: &str) -> bool {
@@ -148,7 +143,7 @@ mod tests {
     #[test]
     fn options_and_modules_classify() {
         assert_eq!(option_support("EXTENDED_GLOB"), OptionSupport::Active);
-        assert_eq!(option_support("no_glob_complete"), OptionSupport::StateOnly);
+        assert_eq!(option_support("no_glob_complete"), OptionSupport::Active);
         assert_eq!(option_support("frobnicate"), OptionSupport::Unknown);
         assert!(module_known("zsh/complist"));
         assert!(!module_known("zsh/nosuch"));
@@ -162,8 +157,8 @@ mod tests {
             ("no_dot_glob", OptionSupport::Active),
             ("nomatch", OptionSupport::Active),
             ("notify", OptionSupport::Active),
-            ("mailwarn", OptionSupport::StateOnly),
-            ("NO_MAIL_WARN", OptionSupport::StateOnly),
+            ("mailwarn", OptionSupport::Active),
+            ("NO_MAIL_WARN", OptionSupport::Active),
             ("onecmd", OptionSupport::Active),
             ("no_menu_complete", OptionSupport::Active),
             ("", OptionSupport::Unknown),

@@ -508,7 +508,7 @@ impl Editor {
                 {
                     return false;
                 }
-                let start = p.saturating_sub(n);
+                let start = self.line.backward(p, n, self.combining);
                 self.cut(
                     if w.starts_with("vi-") {
                         start.max(bol)
@@ -534,16 +534,31 @@ impl Editor {
                             self.operate("vi-change", self.region(), self.visual == Some(true));
                             return true;
                         }
-                        self.cut(p..(p + n).min(eol), true, false, false);
+                        self.cut(
+                            p..self.line.forward(p, n, self.combining).min(eol),
+                            true,
+                            false,
+                            false,
+                        );
                     } else if p == len && w == "delete-char-or-list" {
                         return false;
                     } else if negative && w == "delete-char-or-list" {
-                        self.cut(p.saturating_sub(n)..p, false, false, false);
+                        self.cut(
+                            self.line.backward(p, n, self.combining)..p,
+                            false,
+                            false,
+                            false,
+                        );
                     } else if n > len - p {
                         self.line.cursor = len;
                         return false;
                     } else {
-                        self.cut(p..p + n, false, false, false);
+                        self.cut(
+                            p..self.line.forward(p, n, self.combining),
+                            false,
+                            false,
+                            false,
+                        );
                     }
                     if w == "vi-substitute" {
                         self.begin_insert();
@@ -809,7 +824,7 @@ impl Editor {
                 self.map = "vicmd".into();
                 self.overwrite = false;
                 if p > bol {
-                    self.line.cursor -= 1;
+                    self.line.cursor = self.line.backward(p, 1, self.combining);
                 }
                 if let Some(old) = self.vi_group.take() {
                     self.undo.truncate(self.vi_undo_start);
@@ -821,7 +836,7 @@ impl Editor {
             }
             "vi-insert" | "vi-add-next" | "vi-insert-bol" | "vi-add-eol" | "vi-replace" => {
                 self.line.cursor = match w {
-                    "vi-add-next" => (p + 1).min(eol),
+                    "vi-add-next" => self.line.forward(p, 1, self.combining).min(eol),
                     "vi-insert-bol" => self.line.first_nonblank(p),
                     "vi-add-eol" => eol,
                     _ => p,

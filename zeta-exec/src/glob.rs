@@ -253,7 +253,7 @@ fn age_matches(age: &Age, meta: &fs::Metadata, now: i64) -> bool {
     (units.cmp(&age.count) == age.comparison) != age.negate
 }
 
-fn file_epoch(meta: &fs::Metadata, kind: u8) -> Option<i64> {
+pub(super) fn file_epoch(meta: &fs::Metadata, kind: u8) -> Option<i64> {
     match kind {
         b'a' => system_epoch(meta.accessed().ok()?),
         b'm' => system_epoch(meta.modified().ok()?),

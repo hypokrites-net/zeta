@@ -405,6 +405,102 @@ impl Shell<'_> {
         None
     }
 
+    fn check_mail(&mut self, fds: &Descriptors) {
+        let interval = self
+            .get("MAILCHECK")
+            .map_or(0, |v| params::imported_integer(&v.scalar()));
+        let now = self.wall_secs();
+        if interval == 0 || now.saturating_sub(self.mail_checked) <= interval {
+            return;
+        }
+        let since = std::mem::replace(&mut self.mail_checked, now);
+        let mut boxes = match self.get("mailpath") {
+            Some(Data::Array(paths)) => paths,
+            _ => self.get("MAILPATH").map_or_else(Vec::new, |v| {
+                v.scalar().split(|b| *b == b':').map(Vec::from).collect()
+            }),
+        };
+        if boxes.first().is_none_or(Vec::is_empty) {
+            boxes = self.get("MAIL").map(Data::scalar).into_iter().collect();
+        }
+        // Bound directory scans at a prompt, including cycles through links.
+        let mut remaining = 16_384;
+        for entry in boxes {
+            let mut parts = entry.splitn(2, |b| *b == b'?');
+            let name = parts.next().unwrap();
+            if !name.is_empty() {
+                self.mail_notice(name, parts.next(), since, fds, &mut remaining, 0);
+            }
+        }
+    }
+
+    fn mail_notice(
+        &mut self,
+        name: &[u8],
+        message: Option<&[u8]>,
+        since: i64,
+        fds: &Descriptors,
+        remaining: &mut usize,
+        depth: usize,
+    ) {
+        let Ok(path) = word::native(name) else { return };
+        let path = self.cwd.join(path);
+        let Ok(meta) = path.metadata() else {
+            return;
+        };
+        if meta.is_dir()
+            && depth < 32
+            && let Ok(entries) = path.read_dir()
+        {
+            for entry in entries {
+                if *remaining == 0 {
+                    break;
+                }
+                *remaining -= 1;
+                let Ok(entry) = entry else { continue };
+                let child = [name, b"/", entry.file_name().as_encoded_bytes()].concat();
+                self.mail_notice(&child, message, since, fds, remaining, depth + 1);
+            }
+        }
+        if !meta.is_file() || meta.len() == 0 {
+            return;
+        }
+        let (Some(read), Some(written)) =
+            (glob::file_epoch(&meta, b'a'), glob::file_epoch(&meta, b'm'))
+        else {
+            return;
+        };
+        let notice = if read <= written && written >= since {
+            if let Some(message) = message {
+                // During MAILPATH substitution $_ names this mailbox.
+                let previous = std::mem::replace(&mut self.previous_arg, name.to_vec());
+                let saved = self.substitution_status;
+                let result = self.fields(
+                    &String::from_utf8_lossy(message),
+                    fds,
+                    expansion::Mode::Prompt,
+                );
+                self.substitution_status = saved;
+                self.previous_arg = previous;
+                let Ok(fields) = result else { return };
+                fields
+                    .into_iter()
+                    .map(|f| f.bytes)
+                    .collect::<Vec<_>>()
+                    .join(&b' ')
+            } else {
+                b"You have new mail.".to_vec()
+            }
+        } else if read > written && read > since && self.options.contains("mailwarning") {
+            [b"The mail in ".as_slice(), name, b" has been read."].concat()
+        } else {
+            return;
+        };
+        if let Ok(mut out) = platform::file(fds, 2) {
+            let _ = out.write_all(&notice).and_then(|_| out.write_all(b"\n"));
+        }
+    }
+
     pub(super) fn run_hook(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) {
         // sched and watch run from this hook, ahead of the user's precmd functions.
         if name == "precmd" {
@@ -430,6 +526,9 @@ impl Shell<'_> {
                     }
                 }
             }
+        }
+        if self.jump.is_none() && name == "precmd" {
+            self.check_mail(fds);
         }
         if self.jump.is_none() {
             self.last = status;
