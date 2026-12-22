@@ -1560,9 +1560,17 @@ impl Shell<'_> {
         // A redirect-only exec keeps its descriptors but normally restores
         // prefix assignments. A bare exec has assignment-only semantics.
         let mut assign_trace = vec![];
-        let persistent = !prefix.is_empty()
-            && self.options.contains_id(opt!("posixbuiltins"))
-            && self.special_builtin(&words, precommand, exec.is_some());
+        // POSIX_BUILTINS keeps an assignment before a special builtin or a function;
+        // before a function it is exported too.
+        let posix_prefix = !prefix.is_empty() && self.options.contains_id(opt!("posixbuiltins"));
+        let special = posix_prefix && self.special_builtin(&words, precommand, exec.is_some());
+        let function = posix_prefix
+            && !special
+            && !matches!(precommand, Some("command" | "builtin" | "exec"))
+            && words
+                .first()
+                .is_some_and(|name| self.functions.contains_key(name));
+        let persistent = special || function;
         let temporary = !persistent && (!words.is_empty() || exec.is_some() && has_redirects);
         for (name, value, append) in prefix {
             let data = match value {
@@ -1634,12 +1642,12 @@ impl Shell<'_> {
             self.initialize(name, data, append, fds, temporary)
                 .map_err(|mut error| {
                     error.keep_command_list &= !words.is_empty();
-                    if persistent && !self.options.contains_id(opt!("interactive")) {
+                    if special && !self.options.contains_id(opt!("interactive")) {
                         self.jump = Some(Jump::Exit);
                     }
                     error
                 })?;
-            if !declaring && !words.is_empty() && (temporary || exec.is_some())
+            if !declaring && !words.is_empty() && (temporary || function || exec.is_some())
                 || self.options.contains_id(opt!("allexport"))
                     && !self
                         .scopes

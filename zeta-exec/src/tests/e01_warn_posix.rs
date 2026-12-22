@@ -126,15 +126,10 @@ fn posix_prefixes_preserve_attributes_and_respect_command_and_shadowing() {
          typeset -p item
          times() { print $item; readonly item=inside }
          item=temporary times
-         typeset -p item
-         item=last exec
          typeset -p item",
     );
     assert_eq!((status.last, err.as_str()), (0, ""));
-    assert_eq!(
-        out,
-        "export item=kept\ntemporary\nexport item=kept\nexport item=last\n"
-    );
+    assert_eq!(out, "export item=kept\ntemporary\nexport -r item=inside\n");
 }
 
 #[test]
@@ -149,4 +144,30 @@ fn command_queries_include_builtins_but_execution_requires_posix_mode() {
     );
     assert_eq!((status.last, out.as_str()), (127, "print\nenabled\n"));
     assert_eq!(err, "zsh:6: command not found: print\n");
+}
+
+#[test]
+fn posix_prefixes_before_a_function_stay_and_are_exported() {
+    let (status, out, err) = eval(
+        "setopt posixbuiltins
+         f() { : }
+         unsets() { unset gone }
+         export old=1
+         old=2 new=3 f
+         typeset -p old new
+         gone=4 unsets
+         print ${gone-unset}
+         command=5 command :
+         print ${command-unset}
+         new=6 exec
+         typeset -p new
+         unsetopt posixbuiltins
+         new=7 f
+         print $new",
+    );
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        "export old=2\nexport new=3\nunset\nunset\nexport new=6\n6\n"
+    );
 }
