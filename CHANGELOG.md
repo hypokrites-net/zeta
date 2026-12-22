@@ -4,6 +4,7 @@
 - T1774: a hidden parameter keeps `-h` when declared again with the same type and loses it with another one.
 
 - T1781: glob qualifiers and patterns checked against zsh 5.9.3 in 460 cases, 104 differences fixed: size units, ages cut down to whole units (they were rounded up), mode specifications, `T`, `n`, `p`, `=`, `%`, `l`, `d`, sorting by every key, `:u` and `:l`, and the error messages.
+- `cd old new` goes to the current directory with the first `old` replaced by `new`, `chdir` is another name for `cd`, and `cd -` prints nothing in scripts, all as in zsh 5.9.3. `echotc cm` takes the line before the column. On Windows a script without a shebang runs with `sh` whatever `PATH` says, and `zpty` no longer reports empty lines when the console repaints a screen that was just cleared.
 
 - On Windows, `usergroups` lists the groups of the user's token, `$GID` is the primary group's relative ID, a database tied with `ztie` is replaced while others read it, and `>(...)` works in every stage of a pipeline.
 

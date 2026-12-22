@@ -217,6 +217,7 @@ struct ConsoleOutput {
     phase: StartupPhase,
     shutdown: Option<Vec<u8>>,
     held: Vec<u8>,
+    blank: Vec<u8>,
     ready: VecDeque<u8>,
     cursor: ConsoleCursor,
 }
@@ -269,7 +270,7 @@ impl ConsoleOutput {
         const HIDE: &[u8] = b"\x1b[?25l";
         const SHOW: &[u8] = b"\x1b[?25h";
         if self.done() {
-            self.cursor.push(byte, &mut self.ready);
+            self.blank(byte);
             return;
         }
         self.held.push(byte);
@@ -336,6 +337,31 @@ impl ConsoleOutput {
         }
     }
 
+    /// When its frame timer fires right after an application cleared the
+    /// screen, ConPTY paints the empty screen row by row. These line breaks
+    /// are not output of the worker: a clear says the same.
+    fn blank(&mut self, byte: u8) {
+        self.blank.push(byte);
+        while !self.blank.is_empty() && !Self::blank_frame().starts_with(&self.blank) {
+            let byte = self.blank.remove(0);
+            self.cursor.push(byte, &mut self.ready);
+        }
+        if self.blank.len() == Self::blank_frame().len() {
+            self.blank.clear();
+            for &byte in b"\x1b[?25l\x1b[2J\x1b[H" {
+                self.cursor.push(byte, &mut self.ready);
+            }
+        }
+    }
+
+    fn blank_frame() -> &'static [u8] {
+        static FRAME: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            let rows = [b"\x1b[K".as_slice(); platform::Pty::ROWS].join(b"\r\n".as_slice());
+            [b"\x1b[?25l\x1b[H", rows.as_slice(), b"\x1b[H"].concat()
+        });
+        &FRAME
+    }
+
     fn eof(&mut self) {
         if let Some(held) = self.shutdown.take()
             && held != Self::SHUTDOWN
@@ -343,6 +369,9 @@ impl ConsoleOutput {
             for byte in held {
                 self.paint(byte);
             }
+        }
+        for byte in std::mem::take(&mut self.blank) {
+            self.cursor.push(byte, &mut self.ready);
         }
         self.finish();
         if self.cursor.gap.is_some() {
@@ -1562,6 +1591,33 @@ mod driver_tests {
             out,
             "ready\r\n\x1b[?25lBUFFER: \tif\r\n\r\n\tfi\r\nCURSOR: 1\r\n\x1b[?25h"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_painting_a_cleared_screen_is_no_worker_output() {
+        const START: &str =
+            "\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[H\x1b]0;w\x07\x1b[?25h";
+        let replay = |wire: &str| {
+            let out = replay_console_output(format!("{START}{wire}").as_bytes());
+            String::from_utf8(out).unwrap()
+        };
+        // As Windows 11 sent it once in 180 runs of the X02 finish widget.
+        let rows = |n| vec!["\x1b[K"; n].join("\r\n");
+        let end = "\x1b[H\x1b[?25h<PROMPT>";
+        let wire = format!("CURSOR: 2\r\n\x1b[2J\x1b[?25l\x1b[H{}{end}", rows(24));
+        assert_eq!(
+            replay(&wire),
+            format!("CURSOR: 2\r\n\x1b[2J\x1b[?25l\x1b[2J{end}")
+        );
+        // Fewer rows, or text in one of them, stay as they came.
+        for wire in [
+            format!("a\r\n\x1b[?25l\x1b[H{}{end}", rows(23)),
+            format!("a\r\n\x1b[?25l\x1b[H{}\r\nb{end}", rows(23)),
+            format!("a\r\n\x1b[?25l\x1b[H{}", rows(24)),
+        ] {
+            assert_eq!(replay(&wire), wire);
+        }
     }
 
     #[cfg(windows)]

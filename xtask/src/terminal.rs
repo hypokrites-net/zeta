@@ -280,6 +280,13 @@ fn write_modules(work: &Path) -> io::Result<()> {
     fs::write(work.join("config.modules"), config)
 }
 
+// D03 asks config.h whether the build has process substitution. A Windows
+// candidate has no config.h, so the suite skipped itself although zeta has
+// <(...), >(...) and =(...) on every host.
+fn write_config(work: &Path) -> io::Result<()> {
+    fs::write(work.join("config.h"), "#define HAVE_FIFOS 1\n")
+}
+
 fn suite_environment(
     cmd: &mut Command,
     suite: &str,
@@ -300,6 +307,9 @@ fn suite_environment(
     let objroot = if candidate && suite == "V01zmodload" {
         write_modules(work)?;
         cmd.env("ZETA_TEST_MODULE_ROOT", shell_path(work));
+        work
+    } else if candidate && suite == "D03procsubst" {
+        write_config(work)?;
         work
     } else {
         objroot
@@ -338,7 +348,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
         |suite| {
             let start = Instant::now();
             let test = dir.join(format!("{suite}.ztst"));
-            fs::metadata(&test)?;
+            let declared = declared_cases(&fs::read(&test)?);
             let mut ok = true;
             let mut candidate_skipped = false;
             let mut candidate_xpassed = false;
@@ -358,6 +368,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     if !source.contains(comparison) {
                         return Err(io::Error::other("missing ztst stdout comparison"));
                     }
+                    let source = skip_blocking(&source, suite)?;
                     fs::write(&script, source.replace(comparison, concat!(
                     "\"$ZETA_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
                     "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout.norm; then"
@@ -411,16 +422,25 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     .env("ZETA_TEST_WORK", shell_path(work.path()))
                     .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                     .stdin(Stdio::null());
-                let Some(output) = runner::suite_output(&mut cmd, start, limit)? else {
-                    return Ok(Outcome::TimedOut(start.elapsed()));
+                let output = match runner::suite_output(&mut cmd, start, limit)? {
+                    Ok(output) => output,
+                    Err(partial) => {
+                        println!("{suite} ({label}) {}", Tally::of(&partial, declared));
+                        return Ok(Outcome::TimedOut(start.elapsed()));
+                    }
                 };
+                let tally = Tally::of(&output.stdout, declared);
+                println!("{suite} ({label}) {tally}");
                 let mut result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
-                if cfg!(windows) && label == "zeta" && result == Outcome::Failed {
+                if cfg!(windows)
+                    && label == "zeta"
+                    && matches!(result, Outcome::Passed | Outcome::Failed)
+                {
                     let (na, rest) = not_applicable(suite, &output.stdout);
                     for (case, reason) in &na {
                         println!("{suite}: n/a (windows): {case}: {reason}");
                     }
-                    if !na.is_empty() && rest == 0 {
+                    if !na.is_empty() && rest == 0 && tally.complete_with(na.len()) {
                         result = Outcome::NotApplicable(na.len());
                     }
                 }
@@ -532,16 +552,46 @@ const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The failed cases of one ztst run that are not applicable on Windows, and
-/// how many other cases failed.
+/// Of those, the cases that wait for output which never comes on Windows.
+/// They would hold the suite until its time limit, so ztst skips them.
+const BLOCKING_ON_WINDOWS: &[(&str, &str)] = &[(
+    "W02jobs",
+    "fg %- with function superjob does not pick internal job as previous",
+)];
+const SKIPPED_NA: &str = "not applicable on Windows";
+
+/// The driver without the cases of this suite that would block it.
+fn skip_blocking(source: &str, suite: &str) -> io::Result<String> {
+    let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
+    let mut out = source.to_owned();
+    for (_, case) in BLOCKING_ON_WINDOWS.iter().filter(|(s, _)| *s == suite) {
+        if source.matches(run).count() != 1 {
+            return Err(io::Error::other("unrecognized ztst case start"));
+        }
+        out = source.replace(
+            run,
+            &format!(
+                "      if [[ $ZTST_message = \"{case}\" ]]; then\n\
+                 \tZTST_skip=\"{SKIPPED_NA}: $ZTST_message\"\n      else\n{run}      fi\n"
+            ),
+        );
+    }
+    Ok(out)
+}
+
+/// The failed or skipped cases of one ztst run that are not applicable on
+/// Windows, and how many other cases failed.
 fn not_applicable(suite: &str, stdout: &[u8]) -> (Vec<(String, &'static str)>, usize) {
     let output = String::from_utf8_lossy(stdout);
     let mut na = vec![];
     let mut rest = 0;
-    for case in output
-        .lines()
-        .filter_map(|l| l.strip_prefix("Was testing: "))
-    {
+    for case in output.lines().filter_map(|l| {
+        l.strip_prefix("Was testing: ").or_else(|| {
+            l.strip_prefix("Test case skipped: ")?
+                .strip_prefix(SKIPPED_NA)?
+                .strip_prefix(": ")
+        })
+    }) {
         match NOT_APPLICABLE_ON_WINDOWS
             .iter()
             .find(|(s, c, _)| *s == suite && *c == case)
@@ -578,6 +628,29 @@ fn not_applicable_cases_are_reported_apart_and_never_hide_a_failure() {
         not_applicable("W02jobs", b"Was testing: jobs -d\n").1,
         1,
         "only that case"
+    );
+    // A case that blocks is skipped by the driver and still reported as n/a.
+    let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
+    for (suite, case) in BLOCKING_ON_WINDOWS {
+        let driver = skip_blocking(run, suite).unwrap();
+        assert!(driver.contains(&format!("if [[ $ZTST_message = \"{case}\" ]]; then")));
+        assert!(driver.contains(&format!("else\n{run}      fi\n")));
+        let skipped = format!("Test case skipped: {SKIPPED_NA}: {case}\n");
+        let (na, rest) = not_applicable(suite, skipped.as_bytes());
+        assert_eq!((na.len(), rest), (1, 0));
+        assert_eq!(na[0].0, *case);
+        // One n/a case beside a pass is a complete run, one that died is not.
+        let done = format!("Running test: a\nTest successful.\nRunning test: b\n{skipped}");
+        assert!(Tally::of(done.as_bytes(), 2).complete_with(1));
+        assert!(!Tally::of(done.as_bytes(), 3).complete_with(1));
+        let died = format!("Running test: a\nRunning test: b\n{skipped}");
+        assert!(!Tally::of(died.as_bytes(), 2).complete_with(1));
+        assert!(skip_blocking("", suite).is_err());
+    }
+    assert_eq!(skip_blocking(run, "W03jobparameters").unwrap(), run);
+    assert_eq!(
+        not_applicable("W02jobs", b"Test case skipped: no zpty\n").0,
+        vec![]
     );
     let mut lines = vec![];
     let ok = run_suites(
@@ -689,7 +762,7 @@ fn module_suite_uses_private_candidate_metadata_only() {
         ("V01zmodload", true),
         ("V01zmodload", false),
         ("P01privileged", true),
-        ("D03procsubst", true),
+        ("C02cond", true),
     ] {
         let work = tempfile::tempdir().unwrap();
         let mut cmd = Command::new("driver");
@@ -805,6 +878,95 @@ fn timeout_fails_run_and_next_suite_still_runs() {
     );
 }
 
+/// The cases of a suite file: the status lines in its `%test` section.
+fn declared_cases(source: &[u8]) -> usize {
+    let mut active = false;
+    let mut count = 0;
+    for line in source.split(|&b| b == b'\n') {
+        if line.starts_with(b"%") {
+            active = line.trim_ascii_end() == b"%test";
+        }
+        let digits = line.iter().take_while(|b| b.is_ascii_digit()).count();
+        let status = digits.max(usize::from(line.starts_with(b"-")));
+        if active && status > 0 {
+            let flags = line[status..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphabetic());
+            let after = line.get(status + flags.count());
+            count += usize::from(matches!(after, None | Some(b':' | b'\r')));
+        }
+    }
+    count
+}
+
+/// How many of the declared cases matched, from what the driver printed. Also
+/// for a suite that was cut off: a case without a result counts as failed.
+#[derive(Default, Debug)]
+struct Tally {
+    declared: usize,
+    matched: usize,
+    failed: usize,
+    xpassed: usize,
+    skipped: usize,
+    /// Skipped by the driver as not applicable.
+    na: usize,
+}
+
+impl Tally {
+    fn of(stdout: &[u8], declared: usize) -> Self {
+        let output = String::from_utf8_lossy(stdout);
+        let mut tally = Self {
+            declared,
+            ..Self::default()
+        };
+        for block in output.split("Running test: ").skip(1) {
+            let has = |text: &str| block.lines().any(|line| line.trim_end().ends_with(text));
+            *if has("Test successful.") || has("Test failed, as expected.") {
+                &mut tally.matched
+            } else if has(": test XPassed.") {
+                &mut tally.xpassed
+            } else if block.contains(&format!("\nTest case skipped: {SKIPPED_NA}: ")) {
+                &mut tally.na
+            } else if block.contains("\nTest case skipped: ") {
+                &mut tally.skipped
+            } else {
+                &mut tally.failed
+            } += 1;
+        }
+        tally
+    }
+
+    fn unstarted(&self) -> usize {
+        let started = self.matched + self.failed + self.xpassed + self.skipped + self.na;
+        self.declared.saturating_sub(started)
+    }
+
+    /// Whether every case but these not applicable ones matched. A driver
+    /// that died leaves cases without a verdict, which must not pass as n/a.
+    fn complete_with(&self, na: usize) -> bool {
+        self.matched + self.skipped + na == self.declared
+    }
+}
+
+impl std::fmt::Display for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}/{} cases matched, {} failed, {} xpassed, {} skipped, {} not started",
+            self.matched,
+            self.declared,
+            self.failed,
+            self.xpassed,
+            self.skipped,
+            self.unstarted()
+        )?;
+        match self.na {
+            0 => Ok(()),
+            n => write!(f, ", {n} not applicable"),
+        }
+    }
+}
+
 /// The cases ztst reports as `<suite>: test <result>.`
 fn cases(output: &str, test: &str, result: &str) -> usize {
     let line = format!("{test}: test {result}.");
@@ -830,6 +992,59 @@ fn outcome(status: Option<i32>, stdout: &[u8], test: &str) -> Outcome {
             Outcome::XPassed
         }
         _ => Outcome::Failed,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_suite_reports_its_case_count_even_when_cut_off() {
+    let source = concat!(
+        "%prep\n0:not a case\n%test\n  a\n0:one\n>1\n\n  b\n-Df:two\n\n  c\r\n1:three\r\n\n",
+        "  d\n0q\n\n  e\n127:five\n0 no\n#0:no\n>0:no\n%clean\n0:no\n"
+    );
+    assert_eq!(declared_cases(source.as_bytes()), 5);
+    let whole = concat!(
+        "s.ztst: starting.\nRunning test: one\nTest successful.\n",
+        "Running test: two\nTest failed, as expected.\n",
+        "Running test: three\nTest s.ztst failed: bad status\nWas testing: three\ns.ztst: test failed.\n",
+        "Running test: four\nTest case skipped: no reason\nRunning test: five\ns.ztst: test XPassed.\n"
+    );
+    assert_eq!(
+        Tally::of(whole.as_bytes(), 5).to_string(),
+        "2/5 cases matched, 1 failed, 1 xpassed, 1 skipped, 0 not started"
+    );
+
+    let cut = &whole[..whole.find("Test s.ztst failed").unwrap()];
+
+    assert_eq!(
+        Tally::of(cut.as_bytes(), 5).to_string(),
+        "2/5 cases matched, 1 failed, 0 xpassed, 0 skipped, 2 not started"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn process_substitution_suite_is_not_skipped_for_want_of_a_config() {
+    for candidate in [true, false] {
+        let work = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("driver");
+        suite_environment(
+            &mut cmd,
+            "D03procsubst",
+            candidate,
+            work.path(),
+            Path::new("source"),
+            Path::new("build"),
+            OsStr::new(""),
+        )
+        .unwrap();
+        let root = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "ZETA_TEST_OBJROOT")
+            .and_then(|(_, value)| value)
+            .unwrap();
+        let config = fs::read_to_string(Path::new(root).join("config.h")).unwrap_or_default();
+        assert_eq!(config.contains("#define HAVE_FIFOS"), candidate);
     }
 }
 

@@ -828,7 +828,10 @@ fn script_command(path: &Path, cwd: &Path, env: &Environment) -> Option<(PathBuf
         .take(4096)
         .read_to_end(&mut bytes)
         .ok()?;
-    let (name, arg) = match script_header(&bytes)? {
+    let header = script_header(&bytes)?;
+    let implied = matches!(header, ScriptHeader::Shell);
+    let (name, arg) = match header {
+        // zsh runs a script without a shebang with /bin/sh whatever PATH says.
         ScriptHeader::Shell => ("sh", None),
         ScriptHeader::Interpreter(name, arg) => {
             let line = std::str::from_utf8(bytes[2..].split(|b| *b == b'\n').next()?)
@@ -848,7 +851,7 @@ fn script_command(path: &Path, cwd: &Path, env: &Environment) -> Option<(PathBuf
         }
     };
     let interpreter = find_executable(OsStr::new(name), cwd, env).or_else(|| {
-        if name.strip_prefix('/')? != "bin/sh" {
+        if name != "/bin/sh" && !implied {
             return None;
         }
         // An absolute POSIX sh shebang should still work after the shell's
@@ -890,6 +893,22 @@ fn script_retry_resolves_interpreters_and_preserves_one_argument() {
     }
     std::fs::write(&script, b"MZ\0binary").unwrap();
     assert!(script_command(&script, tmp.path(), &env).is_none());
+}
+
+#[test]
+fn script_without_a_shebang_runs_with_sh_whatever_path_says() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut env = Environment::default();
+    env.set("PATHEXT", OsStr::new(".EXE"));
+    env.use_default_path = true;
+    let host = find_executable(OsStr::new("sh.exe"), tmp.path(), &env);
+    env.use_default_path = false;
+    env.set("PATH", tmp.path().as_os_str());
+    let script = tmp.path().join("run");
+    std::fs::write(&script, "echo hello\n").unwrap();
+    exec_mark::set_mark(&script, true).unwrap();
+    let found = script_command(&script, tmp.path(), &env);
+    assert_eq!(found, host.map(|sh| (sh, None)));
 }
 
 pub(super) fn spawn(

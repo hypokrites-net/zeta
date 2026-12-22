@@ -4,6 +4,7 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Command, ExitStatus, Output, Stdio},
+    sync::{Arc, Mutex},
     thread,
 };
 
@@ -139,9 +140,12 @@ mod tests {
         }
         report.clear();
         let stalled = progress.as_slice().chain(Timeout);
-        let error = suite_stream(stalled, &mut report, SUITE_STDOUT_LIMIT).unwrap_err();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let tee = Tee(&mut report, Arc::clone(&seen));
+        let error = suite_stream(stalled, tee, SUITE_STDOUT_LIMIT).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(report, progress);
+        assert_eq!(*seen.lock().unwrap(), progress);
     }
 
     #[test]
@@ -280,19 +284,35 @@ fn suite_stream(
     Ok(bytes)
 }
 
+/// Passes a report on and keeps a copy that outlives a blocked reader.
+struct Tee<W>(W, Arc<Mutex<Vec<u8>>>);
+impl<W: Write> Write for Tee<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(bytes)?;
+        self.1.lock().unwrap().extend_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// The suite's output, or after the time limit what it had printed until then.
 pub(super) fn suite_output(
     command: &mut Command,
     start: std::time::Instant,
     limit: std::time::Duration,
-) -> io::Result<Option<Output>> {
+) -> io::Result<Result<Output, Vec<u8>>> {
     if start.elapsed() >= limit {
-        return Ok(None);
+        return Ok(Err(Vec::new()));
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (tree, mut child) = zeta_exec::SuiteTree::spawn(command)?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let out = thread::spawn(move || suite_stream(stdout, io::stdout(), SUITE_STDOUT_LIMIT));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let report = Tee(io::stdout(), Arc::clone(&seen));
+    let out = thread::spawn(move || suite_stream(stdout, report, SUITE_STDOUT_LIMIT));
     let err = thread::spawn(move || suite_stream(stderr, io::stderr(), SUITE_STDERR_LIMIT));
     if !monitor(
         &mut child,
@@ -307,10 +327,11 @@ pub(super) fn suite_output(
         },
         |child| tree.terminate(child),
     )? {
-        // Never join a blocked reader on timeout.
-        return Ok(None);
+        // Never join a blocked reader on timeout. What it has read so far
+        // still tells which cases passed.
+        return Ok(Err(seen.lock().unwrap().clone()));
     }
-    Ok(Some(Output {
+    Ok(Ok(Output {
         status: child.wait()?,
         stdout: out.join().unwrap()?,
         stderr: err.join().unwrap()?,
