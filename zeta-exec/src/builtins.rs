@@ -3185,11 +3185,9 @@ impl Shell<'_> {
                     {
                         PathBuf::from(word::native(&stack.remove(0))?)
                     }
+                    // Without HOME the directory stays, as for `cd ''`.
                     [] => PathBuf::from(word::native(
-                        &self
-                            .get("HOME")
-                            .ok_or_else(|| Fault::error("HOME not set"))?
-                            .scalar(),
+                        &self.get("HOME").unwrap_or_default().scalar(),
                     )?),
                     [s] if s == b"-" => self
                         .old_cwd
@@ -4494,8 +4492,10 @@ impl Shell<'_> {
                 args = tail;
             }
         }
-        let count = usize::try_from(count)
-            .map_err(|_| Fault::error("argument to shift must be non-negative"))?;
+        let count = usize::try_from(count).map_err(|_| Fault {
+            builtin: Some("shift"),
+            ..Fault::error("argument to shift must be non-negative")
+        })?;
         let mut status = 0;
         let positional = [b"argv".to_vec()];
         for arg in if args.is_empty() { &positional } else { args } {

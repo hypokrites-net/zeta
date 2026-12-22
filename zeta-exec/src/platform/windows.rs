@@ -2257,10 +2257,6 @@ fn list_streams(file: &File) -> io::Result<Vec<String>> {
     }
 }
 
-pub(crate) fn xattr_system_error(_err: &io::Error) -> Option<String> {
-    None
-}
-
 pub(crate) fn xattr_get(path: &Path, name: &str, follow: bool) -> io::Result<Vec<u8>> {
     read_limited(&open_stream(path, name, false, follow)?)
 }

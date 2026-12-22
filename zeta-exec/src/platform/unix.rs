@@ -1957,31 +1957,6 @@ pub(crate) fn xattr_list(_path: &Path, _follow: bool) -> io::Result<Vec<String>>
     Err(unsupported_xattr())
 }
 
-fn system_error_text(err: &io::Error) -> String {
-    let text = err.to_string();
-    text.split_once(" (os error ")
-        .map(|(head, _)| head.to_string())
-        .unwrap_or(text)
-}
-
-/// Errno text zsh prints with `%e` for an xattr failure.
-///
-/// Linux refuses `user.*` on a symlink in the VFS: `lsetxattr` and
-/// `lremovexattr` return EPERM, `lgetxattr` returns ENODATA. Those stay raw
-/// so the builtin can print the system text. Other errnos keep the mapped
-/// zeta wording.
-pub(crate) fn xattr_system_error(err: &io::Error) -> Option<String> {
-    let code = err.raw_os_error()?;
-    if code == libc::EPERM {
-        return Some(system_error_text(err));
-    }
-    #[cfg(target_os = "linux")]
-    if code == libc::ENODATA {
-        return Some(system_error_text(err));
-    }
-    None
-}
-
 #[cfg(target_os = "linux")]
 fn no_attribute(path: &Path, follow: bool, err: io::Error) -> io::Error {
     let symlink =

@@ -410,6 +410,141 @@ const TERMCAP_NAMES: &[(&str, &str)] = &[
     ("ue", "rmul"),
 ];
 
+/// The termcap names of flags: `yes` or `no`.
+const TERMCAP_FLAGS: &[(&str, &str)] = &[
+    ("bw", "bw"),
+    ("am", "am"),
+    ("xb", "xsb"),
+    ("xs", "xhp"),
+    ("xn", "xenl"),
+    ("eo", "eo"),
+    ("gn", "gn"),
+    ("hc", "hc"),
+    ("km", "km"),
+    ("hs", "hs"),
+    ("in", "in"),
+    ("da", "da"),
+    ("db", "db"),
+    ("mi", "mir"),
+    ("ms", "msgr"),
+    ("os", "os"),
+    ("es", "eslok"),
+    ("xt", "xt"),
+    ("hz", "hz"),
+    ("ul", "ul"),
+    ("xo", "xon"),
+    ("nx", "nxon"),
+    ("5i", "mc5i"),
+    ("HC", "chts"),
+    ("NR", "nrrmc"),
+    ("NP", "npc"),
+    ("ND", "ndscr"),
+    ("cc", "ccc"),
+    ("ut", "bce"),
+    ("hl", "hls"),
+    ("YA", "xhpa"),
+    ("YB", "crxm"),
+    ("YC", "daisy"),
+    ("YD", "xvpa"),
+    ("YE", "sam"),
+    ("YF", "cpix"),
+    ("YG", "lpix"),
+    ("bs", "OTbs"),
+    ("ns", "OTns"),
+    ("nc", "OTnc"),
+    ("MT", "OTMT"),
+    ("NL", "OTNL"),
+    ("pt", "OTpt"),
+    ("xr", "OTxr"),
+];
+/// The termcap names of numbers.
+const TERMCAP_NUMBERS: &[(&str, &str)] = &[
+    ("co", "cols"),
+    ("it", "it"),
+    ("li", "lines"),
+    ("lm", "lm"),
+    ("sg", "xmc"),
+    ("pb", "pb"),
+    ("vt", "vt"),
+    ("ws", "wsl"),
+    ("Nl", "nlab"),
+    ("lh", "lh"),
+    ("lw", "lw"),
+    ("ma", "ma"),
+    ("MW", "wnum"),
+    ("Co", "colors"),
+    ("pa", "pairs"),
+    ("NC", "ncv"),
+    ("ug", "OTug"),
+];
+/// More strings echotc sends. `$termcap` does not list them.
+const TERMCAP_CALLS: &[(&str, &str)] = &[
+    ("cm", "cup"),
+    ("cs", "csr"),
+    ("ch", "hpa"),
+    ("cv", "vpa"),
+    ("ic", "ich1"),
+    ("al", "il1"),
+    ("dc", "dch1"),
+    ("dl", "dl1"),
+    ("IC", "ich"),
+    ("AL", "il"),
+    ("DC", "dch"),
+    ("DL", "dl"),
+    ("DO", "cud"),
+    ("RI", "cuf"),
+    ("LE", "cub"),
+    ("UP", "cuu"),
+    ("do", "cud1"),
+    ("sf", "ind"),
+    ("sr", "ri"),
+    ("SF", "indn"),
+    ("SR", "rin"),
+    ("sc", "sc"),
+    ("rc", "rc"),
+    ("mr", "rev"),
+    ("mh", "dim"),
+    ("mk", "invis"),
+    ("as", "smacs"),
+    ("ae", "rmacs"),
+    ("ti", "smcup"),
+    ("te", "rmcup"),
+    ("ks", "smkx"),
+    ("ke", "rmkx"),
+    ("im", "smir"),
+    ("ei", "rmir"),
+    ("i2", "is2"),
+    ("r1", "rs1"),
+    ("r2", "rs2"),
+    ("ct", "tbc"),
+    ("st", "hts"),
+    ("ta", "ht"),
+    ("bt", "cbt"),
+    ("cb", "el1"),
+    ("ec", "ech"),
+    ("AF", "setaf"),
+    ("AB", "setab"),
+    ("op", "op"),
+    ("Sf", "setf"),
+    ("Sb", "setb"),
+    ("sa", "sgr"),
+    ("SA", "smam"),
+    ("RA", "rmam"),
+    ("kb", "kbs"),
+    ("k1", "kf1"),
+    ("k2", "kf2"),
+    ("k3", "kf3"),
+    ("k4", "kf4"),
+    ("k5", "kf5"),
+    ("k6", "kf6"),
+    ("k7", "kf7"),
+    ("k8", "kf8"),
+    ("k9", "kf9"),
+    ("k;", "kf10"),
+    ("kB", "kcbt"),
+    ("vb", "flash"),
+];
+
 const SPECIAL_PARAMETERS: &[&str] = &[
     "PWD",
     "OLDPWD",
@@ -1216,6 +1351,7 @@ impl Shell<'_> {
         }
     }
     fn sysopen(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let fail = |message: String| system::named("sysopen", message);
         let mut opts = platform::FileOpen::default();
         let mut nofollow = false;
         let mut write = false;
@@ -1245,7 +1381,7 @@ impl Shell<'_> {
                             dest = Some(s);
                         } else if f == b'm' {
                             let mode = u32::from_str_radix(s, 8)
-                                .map_err(|_| Fault::error("invalid mode"))?;
+                                .map_err(|_| fail(format!("invalid mode {s}")))?;
                             opts.mode = Some(mode);
                         } else {
                             for key in s.split(',') {
@@ -1263,7 +1399,7 @@ impl Shell<'_> {
                                         opts.exclusive = true;
                                     }
                                     _ => {
-                                        return Err(Fault::error(format!("sysopen option {key}")));
+                                        return Err(fail(format!("unsupported option: {key}")));
                                     }
                                 }
                             }
@@ -1274,43 +1410,56 @@ impl Shell<'_> {
                 }
             }
         }
-        let [path] = args else {
-            return Err(Fault::error("file name required"));
+        let [name] = args else {
+            return Err(fail("not enough arguments".into()));
         };
-        let target = dest.ok_or_else(|| Fault::error("descriptor required"))?;
-        let variable = params::identifier(target);
+        let target = dest.ok_or_else(|| fail("file descriptor not specified".into()))?;
+        // One digit is the descriptor, anything else the parameter for it.
+        let digit = target.len() == 1 && target.as_bytes()[0].is_ascii_digit();
+        let variable = !digit;
+        if variable {
+            system::parameter("sysopen", target.as_bytes())?;
+        }
         let fd = if variable {
             self.unused_descriptor(fds)?
         } else {
-            target
-                .parse::<i32>()
-                .ok()
-                .filter(|fd| (0..=9).contains(fd))
-                .ok_or_else(|| Fault::error("invalid descriptor"))?
+            i32::from(target.as_bytes()[0] - b'0')
         };
         if variable && self.current(target).readonly {
             return Err(Fault::error(format!("read-only variable: {target}")));
         }
-        let path = self.cwd.join(word::native(path)?);
+        let path = self.cwd.join(word::native(name)?);
         opts.read = read || !write;
         opts.write = write;
-        let file = system_open(opts, &path, &self.environment, nofollow).map_err(|e| {
-            let errno = match e.kind() {
-                io::ErrorKind::NotFound => libc::ENOENT,
-                io::ErrorKind::PermissionDenied => libc::EACCES,
-                io::ErrorKind::AlreadyExists => libc::EEXIST,
-                _ => e.raw_os_error().unwrap_or(libc::EIO),
-            };
-            self.modules.last_errno = errno;
-            Fault::path(&path.to_string_lossy(), e)
-        })?;
+        let file = match system_open(opts, &path, &self.environment, nofollow) {
+            Ok(file) => file,
+            Err(e) => {
+                self.modules.last_errno = match e.kind() {
+                    io::ErrorKind::NotFound => libc::ENOENT,
+                    io::ErrorKind::PermissionDenied => libc::EACCES,
+                    io::ErrorKind::AlreadyExists => libc::EEXIST,
+                    _ => e.raw_os_error().unwrap_or(libc::EIO),
+                };
+                let name = String::from_utf8_lossy(name);
+                let text = system_text(&e);
+                return Err(Fault {
+                    code: 2,
+                    ..fail(format!("can't open file {name}: {text}"))
+                });
+            }
+        };
         if variable {
             self.assign(target, scalar(fd), false, fds)?;
         }
         self.persist_descriptor(fd, Some(Arc::new(file)));
         Ok(0)
     }
-    fn sysio(&mut self, name: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    fn sysio(
+        &mut self,
+        name: &'static str,
+        mut args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
         let mut input = 0;
         let mut output = if name == "syswrite" { Some(1) } else { None };
         let mut size = 8192usize;
@@ -1328,28 +1477,27 @@ impl Shell<'_> {
             let val = option_value(tail, &mut args)?;
             let text = std::str::from_utf8(val).map_err(|_| Fault::error("invalid argument"))?;
             match (name, *flag) {
-                ("sysread", b'i') | ("sysseek", b'u') => {
-                    input = text
-                        .parse()
-                        .map_err(|_| Fault::error("invalid descriptor"))?
-                }
-                ("sysread" | "syswrite", b'o') => {
-                    output = Some(
-                        text.parse()
-                            .map_err(|_| Fault::error("invalid descriptor"))?,
-                    )
-                }
-                ("sysread", b's') => {
-                    size = text.parse().map_err(|_| Fault::error("invalid size"))?
-                }
-                ("sysread" | "syswrite", b'c') if params::identifier(text) => count = Some(text),
+                ("sysread", b'i') | ("sysseek", b'u') => input = system::whole(name, val)?,
+                ("sysread" | "syswrite", b'o') => output = Some(system::whole(name, val)?),
+                ("sysread", b's') => size = system::whole(name, val)?,
+                ("sysread" | "syswrite", b'c') => count = Some(system::parameter(name, val)?),
                 ("sysread", b't') => {
                     timeout = Some(
                         std::time::Duration::try_from_secs_f64(self.math(text)?.float())
                             .map_err(|_| Fault::error("invalid timeout"))?,
                     )
                 }
-                ("sysseek", b'w') => whence = val,
+                ("sysseek", b'w') => {
+                    whence = match val {
+                        b"start" | b"0" => b"start",
+                        b"current" | b"1" => b"current",
+                        b"end" | b"2" => b"end",
+                        _ => {
+                            let message = format!("unknown argument to -w: {text}");
+                            return Err(system::named(name, message));
+                        }
+                    }
+                }
                 _ => return Err(Fault::error("invalid option")),
             }
         }
@@ -1367,10 +1515,7 @@ impl Shell<'_> {
                     return Err(Fault::error("read size too large"));
                 }
                 let p = match args.first() {
-                    Some(v) => std::str::from_utf8(v)
-                        .ok()
-                        .filter(|v| params::identifier(v))
-                        .ok_or_else(|| Fault::error("invalid parameter name"))?,
+                    Some(v) => system::parameter(name, v)?,
                     None => "REPLY",
                 };
                 let mut data = vec![0; size];
@@ -1428,8 +1573,7 @@ impl Shell<'_> {
                     }
                     b"start" => SeekFrom::Start(n as u64),
                     b"current" => SeekFrom::Current(n),
-                    b"end" => SeekFrom::End(n),
-                    _ => return Err(Fault::error("invalid seek origin")),
+                    _ => SeekFrom::End(n),
                 };
                 return Ok(
                     match platform::file(fds, input).and_then(|mut f| f.seek(pos)) {
@@ -1456,11 +1600,13 @@ impl Shell<'_> {
         2
     }
     fn strftime(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let fail = |message: String| system::named("strftime", message);
         let mut dest = None;
         let mut reverse = false;
+        let mut quiet = false;
         let mut newline = true;
         while let Some([b'-', flags @ ..]) = args.first().map(Vec::as_slice) {
-            if flags.is_empty() || !matches!(flags[0], b'n' | b'r' | b's' | b'-') {
+            if flags.is_empty() || !matches!(flags[0], b'n' | b'q' | b'r' | b's' | b'-') {
                 break;
             }
             args = &args[1..];
@@ -1471,57 +1617,68 @@ impl Shell<'_> {
                 match flag {
                     b'n' => newline = false,
                     b'r' => reverse = true,
+                    b'q' => quiet = true,
                     b's' => {
                         let p = option_value(&flags[i + 1..], &mut args)?;
-                        dest = Some(
-                            std::str::from_utf8(p)
-                                .map_err(|_| Fault::error("invalid parameter"))?,
-                        );
+                        dest = Some(system::parameter("strftime", p)?);
                         break;
                     }
-                    _ => return Err(Fault::error("invalid strftime option")),
+                    _ => return Err(fail(format!("bad option: -{}", char::from(*flag)))),
                 }
             }
         }
         let [format, stamps @ ..] = args else {
-            return Err(Fault::error("format required"));
+            return Err(fail("not enough arguments".into()));
         };
         if stamps.len() > 2 {
-            return Err(Fault::error("too many arguments"));
+            return Err(fail("too many arguments".into()));
         }
         let zone = self.get("TZ").and_then(|v| fixed_zone(&v.scalar()));
         let s = if reverse {
             let [value] = stamps else {
-                return Err(Fault::error("time string required"));
+                return Err(fail("timestring expected".into()));
             };
-            reverse_time(format, value, zone.as_ref().map(|z| z.0))
-                .ok_or_else(|| Fault::error("format not matched"))?
-                .to_string()
+            let Some(time) = reverse_time(format, value, zone.as_ref().map(|z| z.0)) else {
+                if quiet {
+                    return Ok(1);
+                }
+                return Err(fail("format not matched".into()));
+            };
+            time.to_string()
         } else {
             let parse = |v: &Vec<u8>| {
-                std::str::from_utf8(v)
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .ok_or_else(|| Fault::error("invalid time"))
+                let text = String::from_utf8_lossy(v);
+                let digits = text.strip_prefix('-').unwrap_or(&text);
+                text.parse::<i64>().map_err(|_| {
+                    let known = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+                    fail(if known {
+                        format!("{text}: Numerical result out of range")
+                    } else {
+                        format!("{text}: invalid decimal number")
+                    })
+                })
             };
             let time = now();
             let sec = stamps
                 .first()
                 .map(parse)
                 .transpose()?
-                .unwrap_or(time.as_secs());
+                .unwrap_or(time.as_secs() as i64);
+            let sec = u64::try_from(sec)
+                .map_err(|_| fail(format!("{sec}: unable to convert to time")))?;
             let ns = stamps
                 .get(1)
                 .map(parse)
                 .transpose()?
                 .unwrap_or(if stamps.is_empty() {
-                    u64::from(time.subsec_nanos())
+                    i64::from(time.subsec_nanos())
                 } else {
                     0
                 });
-            if ns >= 1_000_000_000 {
-                return Err(Fault::error("invalid nanoseconds"));
-            }
+            let ns = u64::try_from(ns)
+                .ok()
+                .filter(|&ns| ns < 1_000_000_000)
+                .ok_or_else(|| fail(format!("{ns}: invalid nanosecond value")))?;
             format_time(format, sec, ns, zone.as_ref())?
         };
         if let Some(p) = dest {
@@ -2146,6 +2303,7 @@ fn format_stat_value(info: &StatInfo, idx: usize, fmt: &StatFormat<'_>) -> Resul
 
 impl Shell<'_> {
     fn echotc(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let fail = |message: String| system::named("echotc", message);
         let mut args = args;
         while let Some((opt, rest)) = args.split_first() {
             if !matches!(opt.as_slice(), b"-s" | b"-v" | b"--") {
@@ -2157,53 +2315,58 @@ impl Shell<'_> {
             }
         }
         let Some((cap, params)) = args.split_first() else {
-            return Err(Fault::error("capability name required"));
+            return Err(fail("not enough arguments".into()));
         };
-        let caps = self.terminal_caps();
-        let mut out = platform::file(fds, 1)?;
-        if caps.is_empty() {
+        if self.current("TERM").data.scalar() == b"dumb" {
             return Ok(1);
         }
-        if cap == b"cm" {
-            // Lines before columns, as echoti cup and zsh have it.
-            let [y, x] = params else {
-                return Err(Fault::error("cm requires row and column"));
-            };
-            let coord = |v: &[u8]| {
-                String::from_utf8_lossy(v)
-                    .parse::<u16>()
-                    .map(u32::from)
-                    .map_err(|_| Fault::error("bad coordinate"))
-            };
-            write!(out, "\x1b[{};{}H", coord(y)? + 1, coord(x)? + 1)?;
+        let entry = self.terminal_entry();
+        if entry.values.is_empty() {
+            return Ok(1);
+        }
+        // Each table is asked in turn, as tgetflag, tgetnum and tgetstr are.
+        let find = |table: &[(&str, &'static str)]| {
+            let found = table.iter().find(|(short, _)| short.as_bytes() == cap);
+            found.map(|(_, long)| long.as_bytes())
+        };
+        let mut out = platform::file(fds, 1)?;
+        if let Some(name) = find(TERMCAP_FLAGS) {
+            let set = entry.get(name).is_some_and(|v| v == b"yes");
+            out.write_all(if set { b"yes\n" } else { b"no\n" })?;
             return Ok(0);
         }
-        if !params.is_empty() {
-            return Err(Fault::error("unexpected capability arguments"));
+        if let Some(value) = find(TERMCAP_NUMBERS).and_then(|name| entry.get(name)) {
+            out.write_all(value)?;
+            out.write_all(b"\n")?;
+            return Ok(0);
         }
-        let key = match cap.as_slice() {
-            b"co" | b"li" => {
-                let v = if cap == b"co" {
-                    String::from_utf8_lossy(&self.current("COLUMNS").data.scalar())
-                        .parse()
-                        .unwrap_or(80u32)
-                } else {
-                    String::from_utf8_lossy(&self.current("LINES").data.scalar())
-                        .parse()
-                        .unwrap_or(24u32)
-                };
-                writeln!(out, "{v}")?;
-                return Ok(0);
-            }
-            other => match TERMCAP_NAMES.iter().find(|(tc, _)| tc.as_bytes() == other) {
-                Some((_, info)) => *info,
-                None => return Ok(1),
-            },
+        let Some((name, value)) = find(TERMCAP_NAMES)
+            .or_else(|| find(TERMCAP_CALLS))
+            .and_then(|name| Some((name, entry.output(name)?)))
+        else {
+            return Err(fail(format!(
+                "no such capability: {}",
+                String::from_utf8_lossy(cap)
+            )));
         };
-        let Some(value) = caps.get(key.as_bytes()) else {
-            return Ok(1);
-        };
-        out.write_all(value)?;
+        let wanted = value
+            .windows(3)
+            .filter(|w| w.starts_with(b"%p"))
+            .map(|w| usize::from(w[2].saturating_sub(b'0')))
+            .max()
+            .unwrap_or(0);
+        if params.len() != wanted {
+            return Err(fail(if params.len() < wanted {
+                "not enough arguments".into()
+            } else {
+                "too many arguments".into()
+            }));
+        }
+        out.write_all(&if wanted == 0 {
+            value
+        } else {
+            terminfo::parameterize(&value, &terminfo::parameters(name, params))
+        })?;
         Ok(0)
     }
     fn diagnostic(&self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {

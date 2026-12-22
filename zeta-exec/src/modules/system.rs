@@ -11,6 +11,33 @@ fn flock_error(message: impl std::fmt::Display) -> Fault {
     }
 }
 
+/// An error of a builtin of zsh/system, zsh/datetime or zsh/net.
+pub(super) fn named(builtin: &'static str, message: impl Into<String>) -> Fault {
+    Fault {
+        builtin: Some(builtin),
+        ..Fault::error(message)
+    }
+}
+
+/// The parameter a builtin was told to set.
+pub(super) fn parameter<'a>(builtin: &'static str, bytes: &'a [u8]) -> Result<&'a str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| params::identifier(s))
+        .ok_or_else(|| {
+            let name = String::from_utf8_lossy(bytes);
+            named(builtin, format!("not an identifier: {name}"))
+        })
+}
+
+/// A whole number, as zstrtol reads an option argument.
+pub(super) fn whole<T: std::str::FromStr>(builtin: &'static str, bytes: &[u8]) -> Result<T> {
+    let text = String::from_utf8_lossy(bytes);
+    text.trim()
+        .parse()
+        .map_err(|_| named(builtin, format!("integer expected: {text}")))
+}
+
 fn name(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes)
         .ok()
@@ -129,7 +156,16 @@ impl Shell<'_> {
             b"supports" => {
                 return Ok(match args {
                     [cmd] => i32::from(!matches!(cmd.as_slice(), b"flock" | b"supports")),
-                    _ => 255,
+                    _ => {
+                        let count = if args.is_empty() {
+                            "not enough"
+                        } else {
+                            "too many"
+                        };
+                        let fault = named("zsystem", format!("supports: {count} arguments"));
+                        self.report_at(fault, fds, self.line);
+                        255
+                    }
                 });
             }
             b"flock" => {}
@@ -205,14 +241,22 @@ impl Shell<'_> {
             }
         }
         let [path] = args else {
-            return Err(Fault::error("expected one flock operand"));
+            return Err(flock_error(if args.is_empty() {
+                "not enough arguments"
+            } else {
+                "too many arguments"
+            }));
         };
         if unlock {
-            let fd = i32::try_from(self.math(&String::from_utf8_lossy(path))?.integer())
-                .map_err(|_| Fault::error("invalid descriptor"))?;
-            if !self.modules.locks.contains_key(&fd) {
-                return Err(Fault::error("not a lock descriptor"));
-            }
+            let fd = self.math(&String::from_utf8_lossy(path))?.integer();
+            let Some(fd) = i32::try_from(fd)
+                .ok()
+                .filter(|fd| self.modules.locks.contains_key(fd))
+            else {
+                return Err(flock_error(format!(
+                    "file descriptor {fd} not in use for locking"
+                )));
+            };
             let locked = platform::file(fds, fd)?;
             if !self.modules.locks.keys().any(|&other| {
                 other != fd && platform::file(fds, other).is_ok_and(|f| std::ptr::eq(f, locked))
@@ -226,7 +270,18 @@ impl Shell<'_> {
         let file = OpenOptions::new()
             .read(true)
             .write(!shared)
-            .open(self.cwd.join(word::native(path)?))?;
+            .open(self.cwd.join(word::native(path)?))
+            .map_err(|e| {
+                named(
+                    "zsystem",
+                    format!(
+                        "failed to open {} for {}: {}",
+                        String::from_utf8_lossy(path),
+                        if shared { "reading" } else { "writing" },
+                        system_text(&e)
+                    ),
+                )
+            })?;
         // Reacquiring our exclusive lock through another open file description
         // would block on ourselves. Keep the lock alive until the last alias closes.
         let owner = (std::process::id(), shared);
@@ -357,7 +412,7 @@ impl Shell<'_> {
             if *flag == b'p' {
                 msg = value.to_vec();
             } else {
-                dest = Some(name(value)?);
+                dest = Some(parameter("syserror", value)?);
             }
         }
         let code = match args {

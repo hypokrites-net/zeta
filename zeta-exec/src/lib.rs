@@ -163,23 +163,55 @@ impl Fault {
         }
     }
     fn path(path: &str, e: io::Error) -> Self {
-        let msg = match e.kind() {
-            io::ErrorKind::AlreadyExists => "File exists".into(),
-            io::ErrorKind::NotFound => "No such file or directory".into(),
-            io::ErrorKind::PermissionDenied => "Permission denied".into(),
-            io::ErrorKind::NotADirectory => "Not a directory".into(),
-            _ => {
-                let text = e.to_string();
-                match text.split_once(" (os error ") {
-                    Some((text, _)) => text.into(),
-                    None => text,
-                }
-            }
-        };
+        let msg = system_text(&e);
         Self {
             path_start: Some(msg.len() + 2),
             ..Self::error(format!("{msg}: {path}"))
         }
+    }
+}
+/// The text of a system error as strerror has it, without the number Rust
+/// adds. The common errors read the same on Windows.
+fn system_text(e: &io::Error) -> String {
+    use io::ErrorKind as Kind;
+    // Unix has the words itself: EPERM and EACCES are one kind here.
+    let raw = cfg!(unix) && e.raw_os_error().is_some();
+    let known = match e.kind() {
+        _ if raw => "",
+        Kind::AlreadyExists => "File exists",
+        Kind::NotFound => "No such file or directory",
+        Kind::PermissionDenied => "Permission denied",
+        Kind::NotADirectory => "Not a directory",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.into();
+    }
+    #[cfg(windows)]
+    if e.raw_os_error().is_some() {
+        let known = match e.kind() {
+            Kind::AddrInUse => "Address already in use",
+            Kind::AddrNotAvailable => "Cannot assign requested address",
+            Kind::BrokenPipe => "Broken pipe",
+            Kind::ConnectionRefused => "Connection refused",
+            Kind::ConnectionReset => "Connection reset by peer",
+            Kind::DirectoryNotEmpty => "Directory not empty",
+            Kind::HostUnreachable => "No route to host",
+            Kind::InvalidInput => "Invalid argument",
+            Kind::IsADirectory => "Is a directory",
+            Kind::NetworkUnreachable => "Network is unreachable",
+            Kind::StorageFull => "No space left on device",
+            Kind::TimedOut => "Connection timed out",
+            _ => "",
+        };
+        if !known.is_empty() {
+            return known.into();
+        }
+    }
+    let text = e.to_string();
+    match text.split_once(" (os error ") {
+        Some((text, _)) => text.into(),
+        None => text,
     }
 }
 /// Windows reports both ERROR_NO_DATA (closing) and ERROR_BROKEN_PIPE
@@ -197,7 +229,11 @@ impl From<io::Error> for Fault {
         };
         Self {
             code,
-            ..Self::error(e.to_string())
+            ..Self::error(match e.get_ref() {
+                // An error of zeta's own already says what it means.
+                Some(_) => e.to_string(),
+                None => system_text(&e),
+            })
         }
     }
 }

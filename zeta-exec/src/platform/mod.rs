@@ -61,7 +61,7 @@ pub(crate) mod socket;
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};
 pub(crate) use os::{cpu_times, resource_counters};
-pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set, xattr_system_error};
+pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set};
 #[cfg(all(unix, test))]
 pub(crate) use unix::SIMULATE_FORK;
 #[cfg(unix)]

@@ -13,31 +13,13 @@ fn named(cmd: &'static str, message: impl Into<String>) -> Fault {
 }
 
 fn named_io(cmd: &'static str, file: &str, err: io::Error) -> Fault {
-    // zsh prints `zsetattr: <file>: <strerror>`. A missing attribute on an
-    // ordinary file stays the zeta wording. Linux user.* on a symlink is left
-    // as the raw errno (EPERM on write, ENODATA on read) so the system text
-    // is what the user sees.
-    let message = if err.to_string() == "no such attribute" {
-        format!("no such attribute: {file}")
-    } else if let Some(text) = platform::xattr_system_error(&err) {
-        format!("{file}: {text}")
+    // zsh prints `zsetattr: <file>: <strerror>`.
+    let text = if err.to_string() == "no such attribute" {
+        "No data available".into()
     } else {
-        Fault::path(file, err).message
+        system_text(&err)
     };
-    named(cmd, message)
-}
-
-/// A name with no namespace separator is stored in the user namespace.
-fn storage_name(name: &str) -> String {
-    if name.contains('.') {
-        name.to_string()
-    } else {
-        format!("user.{name}")
-    }
-}
-
-fn display_name(stored: &str) -> &str {
-    stored.strip_prefix("user.").unwrap_or(stored)
+    named(cmd, format!("{file}: {text}"))
 }
 
 fn usage(cmd: &str) -> &'static str {
@@ -80,11 +62,10 @@ fn attribute_key(cmd: &'static str, attr: &[u8]) -> Result<String> {
     if name.is_empty() {
         return Err(named(cmd, "invalid attribute name"));
     }
-    let stored = storage_name(name);
-    if stored.len() > NAME_MAX || stored.as_bytes().contains(&0) {
+    if name.len() > NAME_MAX || name.as_bytes().contains(&0) {
         return Err(named(cmd, "attribute name too long"));
     }
-    Ok(stored)
+    Ok(name.to_owned())
 }
 
 impl Shell<'_> {
@@ -202,12 +183,11 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         let path = self.attr_path(cmd, file)?;
-        let stored = platform::xattr_list(&path, follow)
-            .map_err(|e| named_io(cmd, &String::from_utf8_lossy(file), e))?;
-        let shown: Vec<Vec<u8>> = stored
-            .iter()
-            .map(|name| display_name(name).as_bytes().to_vec())
-            .collect();
+        let stored = platform::xattr_list(&path, follow).map_err(|e| Fault {
+            code: 2,
+            ..named_io(cmd, &String::from_utf8_lossy(file), e)
+        })?;
+        let shown: Vec<Vec<u8>> = stored.into_iter().map(String::into_bytes).collect();
         if let Some(param) = param {
             self.assign_attr(cmd, param, Data::Array(shown), fds)?;
         } else {
@@ -272,43 +252,22 @@ mod tests {
 
     #[test]
     fn names_and_boundaries() {
-        assert_eq!(storage_name("color"), "user.color");
-        assert_eq!(storage_name("other.key"), "other.key");
-        assert_eq!(display_name("user.color"), "color");
-        assert_eq!(display_name("other.key"), "other.key");
-        assert_eq!(attribute_key("zsetattr", b"colour").unwrap(), "user.colour");
-        assert_eq!(attribute_key("zsetattr", "é".as_bytes()).unwrap(), "user.é");
         assert_eq!(
-            attribute_key("zsetattr", "x".repeat(250).as_bytes())
-                .unwrap()
-                .len(),
-            NAME_MAX
+            attribute_key("zsetattr", b"user.colour").unwrap(),
+            "user.colour"
         );
-        for invalid in [Vec::new(), vec![0xff], b"a\0b".to_vec(), vec![b'x'; 251]] {
+        assert_eq!(attribute_key("zsetattr", "é".as_bytes()).unwrap(), "é");
+        assert!(attribute_key("zsetattr", "x".repeat(NAME_MAX).as_bytes()).is_ok());
+        for invalid in [
+            Vec::new(),
+            vec![0xff],
+            b"a\0b".to_vec(),
+            vec![b'x'; NAME_MAX + 1],
+        ] {
             assert!(attribute_key("zsetattr", &invalid).is_err());
         }
         assert!(attribute_key("zgetattr", format!("a.{}", "x".repeat(253)).as_bytes()).is_ok());
         assert!(attribute_key("zgetattr", format!("a.{}", "x".repeat(254)).as_bytes()).is_err());
-    }
-
-    #[test]
-    fn attribute_name_tables() {
-        for (name, stored) in [
-            ("color", "user.color"),
-            ("other.key", "other.key"),
-            ("", "user."),
-        ] {
-            assert_eq!(storage_name(name), stored);
-        }
-        for (stored, shown) in [
-            ("user.color", "color"),
-            ("other.key", "other.key"),
-            ("", ""),
-        ] {
-            assert_eq!(display_name(stored), shown);
-        }
-        assert!(attribute_key("zgetattr", b"").is_err());
-        assert!(attribute_key("zgetattr", b"unknown.key").is_ok());
     }
 
     #[test]

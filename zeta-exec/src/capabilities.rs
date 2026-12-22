@@ -3,29 +3,36 @@ use super::*;
 impl Shell<'_> {
     #[cfg(windows)]
     pub(super) fn capability_builtin(
-        &self,
-        name: &str,
+        &mut self,
+        name: &'static str,
         _: &[Vec<u8>],
         _: &Descriptors,
     ) -> Result<i32> {
-        Err(Fault::error(format!(
-            "{name}: not supported on this platform"
-        )))
+        // zsh's own words when it was built without libcap.
+        Err(Fault {
+            builtin: Some(name),
+            ..Fault::error("not available on this system")
+        })
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn capability_builtin(
-        &self,
-        name: &str,
+        &mut self,
+        name: &'static str,
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
         use codec::Caps;
         use platform::cap as native;
+        let fail = |message: String| Fault {
+            builtin: Some(name),
+            ..Fault::error(message)
+        };
         let parse = |arg: &[u8]| {
-            Caps::parse(
-                std::str::from_utf8(arg).map_err(|_| Fault::error("invalid capability text"))?,
-            )
+            std::str::from_utf8(arg)
+                .ok()
+                .and_then(|text| Caps::parse(text).ok())
+                .ok_or_else(|| fail("invalid capability string".into()))
         };
         let (paths, data) = match (name, args) {
             ("cap", []) => {
@@ -33,14 +40,15 @@ impl Shell<'_> {
                 return Ok(0);
             }
             ("cap", [arg]) => {
-                native::set(parse(arg)?)?;
+                native::set(parse(arg)?)
+                    .map_err(|e| fail(format!("can't change capabilities: {}", system_text(&e))))?;
                 return Ok(0);
             }
             ("getcap", [_, ..]) => (args, None),
             ("setcap", [arg, paths @ ..]) if !paths.is_empty() => {
                 (paths, Some(parse(arg)?.encode()?))
             }
-            _ => return Err(Fault::error(format!("{name}: wrong number of arguments"))),
+            _ => return Err(fail("not enough arguments".into())),
         };
         let mut status = 0;
         for path in paths {
@@ -53,11 +61,9 @@ impl Shell<'_> {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    writeln!(
-                        platform::file(fds, 2)?,
-                        "{name}: {}: {e}",
-                        String::from_utf8_lossy(path)
-                    )?;
+                    let path = String::from_utf8_lossy(path);
+                    let fault = fail(format!("{path}: {}", system_text(&e)));
+                    self.report_at(fault, fds, self.line);
                     status = 1;
                 }
             }

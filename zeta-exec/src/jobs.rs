@@ -3102,7 +3102,22 @@ impl Shell<'_> {
         }
         let mut errors = 0;
         for target in args {
-            let failed = |e| Fault::from(platform::signal_failure(target, e));
+            let failed = |e| {
+                let error = platform::signal_failure(target, e);
+                Fault::error(match error.kind() {
+                    // Windows has no process of that number.
+                    io::ErrorKind::InvalidInput if error.raw_os_error().is_some() => {
+                        format!("kill {target} failed: No such process")
+                    }
+                    io::ErrorKind::InvalidInput => {
+                        format!("kill {target} failed: Invalid argument")
+                    }
+                    _ if error.raw_os_error().is_some() => {
+                        format!("kill {target} failed: {}", system_text(&error))
+                    }
+                    _ => error.to_string(),
+                })
+            };
             let result = if target.starts_with('%') {
                 self.jobs.resolve(target).and_then(|id| {
                     let job = &self.jobs.entries[&id];

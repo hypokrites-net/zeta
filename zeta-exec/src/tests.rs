@@ -7607,20 +7607,19 @@ fn windows_resource_limits() {
         out,
         "1\ncputime         0:02:00\naddressspace    2MB\n7\nunlimited\n"
     );
-    for cmd in [
-        "ulimit -n",
-        "limit filesize 1",
-        "unlimit descriptors",
-        "cap",
-        "getcap x",
-        "setcap = x",
-    ] {
+    for cmd in ["ulimit -n", "limit filesize 1", "unlimit descriptors"] {
         let (status, out, err) = eval(cmd);
         assert_eq!(status.last, 1, "{cmd} {err}");
         assert!(
             out.is_empty() && err.contains("not supported on this platform"),
             "{cmd} {err}"
         );
+    }
+    for cmd in ["cap", "getcap x", "setcap = x"] {
+        let (status, out, err) = eval(&format!("zmodload zsh/cap; {cmd}"));
+        let name = cmd.split(' ').next().unwrap();
+        let want = format!("zsh:{name}:1: not available on this system\n");
+        assert_eq!((status.last, out.as_str(), err), (1, "", want), "{cmd}");
     }
 }
 
@@ -7672,26 +7671,26 @@ fn names(section: &str) -> std::collections::BTreeSet<&str> {
 }
 
 #[test]
-fn attr_round_trip_uses_the_user_namespace_on_tempdir_files() {
+fn attr_round_trip_uses_the_names_as_given_on_tempdir_files() {
     let dir = tempdir().unwrap();
     let (status, out, err) = eval_at(
         r#"zmodload zsh/attr
         zmodload -e zsh/attr && zmodload -Fe zsh/attr +b:zgetattr +b:zsetattr +b:zdelattr +b:zlistattr && print loaded
         print -r -- payload > seed
-        zsetattr seed zeta hello
+        zsetattr seed user.zeta hello
         print -n get:
-        zgetattr seed zeta
-        zgetattr seed zeta got
+        zgetattr seed user.zeta
+        zgetattr seed user.zeta got
         print -r -- "param:<$got>"
-        zsetattr seed zeta $'a\nb'
+        zsetattr seed user.zeta $'a\nb'
         print -n multi:
-        zgetattr seed zeta
+        zgetattr seed user.zeta
         zsetattr seed user.zeta qualified
         print -n qualified:
-        zgetattr seed zeta
-        zsetattr -h seed mark hval
+        zgetattr seed user.zeta
+        zsetattr -h seed user.mark hval
         print -n h:
-        zgetattr -h seed mark
+        zgetattr -h seed user.mark
         print LIST
         zlistattr seed
         print ENDLIST
@@ -7699,13 +7698,13 @@ fn attr_round_trip_uses_the_user_namespace_on_tempdir_files() {
         print PARAM
         print -l -- $listed
         print ENDPARAM
-        zdelattr -h seed mark
+        zdelattr -h seed user.mark
         print AFTER
         zlistattr seed
         print ENDAFTER
-        zdelattr seed zeta
-        zgetattr seed zeta || print missing-zeta
-        zgetattr seed mark || print missing-mark"#,
+        zdelattr seed user.zeta
+        zgetattr seed user.zeta || print missing-zeta
+        zgetattr seed user.mark || print missing-mark"#,
         dir.path(),
     );
     assert_eq!(status.last, 0, "{out}\n{err}");
@@ -7719,17 +7718,13 @@ fn attr_round_trip_uses_the_user_namespace_on_tempdir_files() {
     assert!(out.contains("missing-mark\n"), "{out}");
     let listed = names(between(&out, "LIST\n", "\nENDLIST"));
     let stored = names(between(&out, "PARAM\n", "\nENDPARAM"));
-    assert!(listed.contains("zeta"), "{out}");
-    assert!(listed.contains("mark"), "{out}");
-    assert!(
-        listed.iter().all(|name| !name.starts_with("user.")),
-        "{out}"
-    );
+    assert!(listed.contains("user.zeta"), "{out}");
+    assert!(listed.contains("user.mark"), "{out}");
     assert_eq!(listed, stored, "{out}");
     let after = names(between(&out, "AFTER\n", "\nENDAFTER"));
-    assert!(after.contains("zeta"), "{out}");
-    assert!(!after.contains("mark"), "{out}");
-    assert!(err.contains("no such attribute"), "{err}");
+    assert!(after.contains("user.zeta"), "{out}");
+    assert!(!after.contains("user.mark"), "{out}");
+    assert!(err.contains("No data available"), "{err}");
     assert_eq!(fs::read(dir.path().join("seed")).unwrap(), b"payload\n");
     let mut entries: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
@@ -7747,14 +7742,14 @@ fn attr_round_trip_uses_the_user_namespace_on_tempdir_files() {
             Ok(()) => {
                 let (status, out, err) = eval_at(
                     r#"zmodload zsh/attr
-                    zsetattr link zeta on-target
-                    zsetattr -h link zeta on-link
+                    zsetattr link user.zeta on-target
+                    zsetattr -h link user.zeta on-link
                     print -n follow:
-                    zgetattr link zeta
+                    zgetattr link user.zeta
                     print -n link:
-                    zgetattr -h link zeta
+                    zgetattr -h link user.zeta
                     print -n target:
-                    zgetattr seed zeta"#,
+                    zgetattr seed user.zeta"#,
                     dir.path(),
                 );
                 assert_eq!(status.last, 0, "{out}\n{err}");
@@ -7785,18 +7780,18 @@ fn attr_h_reads_the_symlink_and_follow_reads_the_target() {
     if cfg!(target_os = "linux") {
         let (status, out, err) = eval_at(
             r#"zmodload zsh/attr
-            zsetattr link zeta on-target
-            zsetattr -h link zeta on-link
+            zsetattr link user.zeta on-target
+            zsetattr -h link user.zeta on-link
             print -r -- "hset:$?"
-            zdelattr -h link zeta
+            zdelattr -h link user.zeta
             print -r -- "hdel:$?"
             print -n follow:
-            zgetattr link zeta
+            zgetattr link user.zeta
             print -n link:
-            zgetattr -h link zeta
+            zgetattr -h link user.zeta
             print -r -- "hget:$?"
             print -n target:
-            zgetattr target zeta"#,
+            zgetattr target user.zeta"#,
             dir.path(),
         );
         assert_eq!(status.last, 0, "{out}\n{err}");
@@ -7821,14 +7816,14 @@ fn attr_h_reads_the_symlink_and_follow_reads_the_target() {
     } else {
         let (status, out, err) = eval_at(
             r#"zmodload zsh/attr
-            zsetattr link zeta on-target
-            zsetattr -h link zeta on-link
+            zsetattr link user.zeta on-target
+            zsetattr -h link user.zeta on-link
             print -n follow:
-            zgetattr link zeta
+            zgetattr link user.zeta
             print -n link:
-            zgetattr -h link zeta
+            zgetattr -h link user.zeta
             print -n target:
-            zgetattr target zeta"#,
+            zgetattr target user.zeta"#,
             dir.path(),
         );
         assert_eq!(status.last, 0, "{out}\n{err}");
@@ -7846,7 +7841,7 @@ fn attr_rejects_bad_arguments_without_changing_the_file() {
         ("zgetattr", "zgetattr:1: not enough arguments"),
         ("zsetattr seed only", "zsetattr:1: not enough arguments"),
         (
-            "zgetattr seed zeta got extra",
+            "zgetattr seed user.zeta got extra",
             "zgetattr:1: too many arguments",
         ),
         ("zdelattr", "zdelattr:1: not enough arguments"),
@@ -7855,7 +7850,7 @@ fn attr_rejects_bad_arguments_without_changing_the_file() {
             "zlistattr:1: too many arguments",
         ),
         ("zsetattr -q seed zeta nope", "bad option"),
-        ("zgetattr missing-file zeta", "No such file"),
+        ("zgetattr missing-file user.zeta", "No such file"),
         ("zgetattr seed ''", "invalid attribute name"),
     ] {
         let (status, out, err) = eval_at(&format!("zmodload zsh/attr; {script}"), dir.path());
@@ -7864,9 +7859,9 @@ fn attr_rejects_bad_arguments_without_changing_the_file() {
         assert!(err.contains(needle), "{script}: {err}");
     }
     assert_eq!(fs::read(dir.path().join("seed")).unwrap(), b"payload\n");
-    let (status, _, err) = eval_at("zmodload zsh/attr; zgetattr seed zeta", dir.path());
+    let (status, _, err) = eval_at("zmodload zsh/attr; zgetattr seed user.zeta", dir.path());
     assert_ne!(status.last, 0);
-    assert!(err.contains("no such attribute"), "{err}");
+    assert!(err.contains("No data available"), "{err}");
 }
 
 #[test]
@@ -9538,7 +9533,7 @@ fn compctl_replays_quoted_rules() {
 #[test]
 fn echotc_maps_terminal_names() {
     expect(
-        "TERM=xterm; echotc ce; echotc cm 3 5; echotc ZZ; print $?",
+        "TERM=xterm; echotc ce; echotc cm 3 5; echotc ZZ 2>/dev/null; print $?",
         0,
         "\x1b[K\x1b[4;6H1\n",
     );
@@ -10433,7 +10428,7 @@ sysopen -w -o truncate -u 7 data
 sysread -t 0 -i 6 -c n v; print $? $n x${v}x
 "#,
         0,
-        "1\n2 -1 old\n3 5 hello\n2 0\n1\nEEXIST\n2\n5 0 xx\n",
+        "1\n2 -1 old\n3 5 hello\n2 0\n2\nEEXIST\n2\n5 0 xx\n",
     );
 }
 
@@ -10497,7 +10492,7 @@ fn system_io_nofollow_protects_target() {
         "zmodload zsh/system; sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 abc; sysopen -w -o nofollow,truncate -u 9 link 2>/dev/null; print $?",
         dir.path(),
     );
-    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "1\n", ""));
+    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "2\n", ""));
     let path = dir.path().join("data");
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -10521,7 +10516,7 @@ REPLY=old; sysread -i 6 -o 8 -c n; print $? $n $REPLY
 sysseek -u6 0; sysread -i6; print $? $REPLY
 "#,
         0,
-        "1\n0\n2\n5 0\n0\n2 -1\n3 3 old\n0 abc\n",
+        "2\n0\n2\n5 0\n0\n2 -1\n3 3 old\n0 abc\n",
     );
 }
 
