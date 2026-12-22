@@ -870,12 +870,10 @@ impl Shell<'_> {
         } else {
             Index::Visible
         });
-        if args.is_empty() {
-            if !flags.contains(&b'f') {
-                let entries = self.command_table().as_ref().unwrap().list();
-                for (k, v) in entries {
-                    show(&k, &v)?;
-                }
+        if args.is_empty() && !flags.contains(&b'f') {
+            let entries = self.command_table().as_ref().unwrap().list();
+            for (k, v) in entries {
+                show(&k, &v)?;
             }
         }
         if flags.contains(&b'm') {

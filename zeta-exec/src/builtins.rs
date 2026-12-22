@@ -3947,12 +3947,11 @@ impl Shell<'_> {
         start: usize,
     ) -> Result<std::borrow::Cow<'s, [u8]>> {
         let decoded = zeta_parse::decode_source(source);
-        if self.has_aliases(&decoded) {
-            if let Some(text) =
+        if self.has_aliases(&decoded)
+            && let Some(text) =
                 crate::alias_scan::expand(self, &decoded, decoded.encoding(), (name, start))?
-            {
-                return Ok(word::bytes(&text, decoded.encoding()).into());
-            }
+        {
+            return Ok(word::bytes(&text, decoded.encoding()).into());
         }
         Ok(source.into())
     }
@@ -4220,7 +4219,7 @@ impl Shell<'_> {
                     .collect(),
                 Table::Suffix => self.suffix_aliases.keys().cloned().collect(),
                 Table::Directories => self.named_dirs.keys().cloned().collect(),
-                _ => self.functions.iter().map(|(k, _)| k.to_vec()).collect(),
+                _ => self.functions.keys().map(|k| k.to_vec()).collect(),
             };
             names = keys
                 .into_iter()

@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1788: a builtin of a module exists only once the module is loaded, as in zsh 5.9.3: without `zmodload` names such as `getcap`, `stat`, `clone` and `zselect` run the system's command. Scripts that relied on zeta loading `zsh/stat`, `zsh/system`, `zsh/datetime`, `zsh/zpty` and others by itself need a `zmodload` line. `alias`, `unalias`, `hash`, `umask`, `bindkey`, `zle`, `compctl`, `zmodload`, `echotc`, `vared`, `enable`, `zstat` and the builtins of the system, datetime, net, attr and files modules agree with 5.9.3 in 301 recorded cases, and new shells have the aliases `run-help` and `which-command`. `zlistattr` shows names with their `user.` prefix, and `zsetattr f x v` no longer adds it.
 - T1779: `jobs`, `wait`, `disown`, `kill`, `suspend` and `trap` checked against zsh 5.9.3 in 260 cases, 103 differences fixed: operands taken one by one, `wait` for a finished process after `jobs` or `wait`, `kill -q`, real-time signal names, how `trap` lists and resets, and the error messages.
 - T1774: a hidden parameter keeps `-h` when declared again with the same type and loses it with another one.
 
