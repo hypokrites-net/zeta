@@ -283,6 +283,7 @@ impl super::Shell<'_> {
             // -w and resolved compiled functions already point at the digest.
             // Otherwise try the same dumps as an fpath lookup before -d fallback.
             use super::zwc;
+            use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
             if !zwc::is_digest(path) {
                 let mut single = path.as_os_str().to_owned();
                 single.push(".zwc");
@@ -297,7 +298,13 @@ impl super::Shell<'_> {
             }
             match open(path, &self.automatic_fpath) {
                 Ok(file) => return Ok((path.to_owned(), file)),
-                Err(e) if fallback && e.kind() == io::ErrorKind::NotFound => {}
+                // getfpfunc skips inaccessible candidates. Errors reading an
+                // opened file are handled separately by resolve_function.
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => {
+                    if !fallback {
+                        return Err(super::functions::missing_definition(name));
+                    }
+                }
                 Err(e) => return Err(super::Fault::path(&path.to_string_lossy(), e)),
             }
         }
