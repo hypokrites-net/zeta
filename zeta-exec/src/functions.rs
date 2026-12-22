@@ -205,6 +205,7 @@ impl Emulation {
 #[derive(Clone)]
 pub(super) struct MathFunction {
     pub handler: Vec<u8>,
+    pub explicit_handler: bool,
     pub min: usize,
     pub max: Option<usize>,
     pub string: bool,
@@ -214,8 +215,6 @@ pub(super) struct MathFunction {
 pub(super) struct Functions {
     entries: Arc<BTreeMap<Vec<u8>, Arc<Function>>>,
     trap_count: usize,
-    // Explicit paths normally pin the file. Only -d permits a second search.
-    fallback: Arc<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 impl std::ops::Deref for Functions {
@@ -255,9 +254,6 @@ impl Functions {
         key: Vec<u8>,
         function: impl Into<Arc<Function>>,
     ) -> Option<Arc<Function>> {
-        if self.fallback.contains(&key) {
-            Arc::make_mut(&mut self.fallback).remove(&key);
-        }
         let trap = key.starts_with(b"TRAP");
         let prev = Arc::make_mut(&mut self.entries).insert(key, function.into());
         if trap && prev.is_none() {
@@ -273,9 +269,6 @@ impl Functions {
         if self.contains_key(key) {
             if trap {
                 self.trap_count -= 1;
-            }
-            if self.fallback.contains(key) {
-                Arc::make_mut(&mut self.fallback).remove(key);
             }
             Arc::make_mut(&mut self.entries).remove(key)
         } else {
@@ -297,7 +290,7 @@ impl Functions {
     }
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.entries, &other.entries) && Arc::ptr_eq(&self.fallback, &other.fallback)
+        Arc::ptr_eq(&self.entries, &other.entries)
     }
 }
 
@@ -336,6 +329,8 @@ pub(super) enum FunctionKind {
         path: Option<PathBuf>,
         ksh: bool,
         no_alias: bool,
+        explicit_style: bool,
+        fallback: bool,
     },
     Body {
         location: SourceLocation,
@@ -359,11 +354,35 @@ impl Function {
             FunctionKind::Defined(def) => (def.tree()?, true),
             // zsh prints a loaded file's body from its wordcode (getpermtext).
             FunctionKind::Body { tree, .. } => (tree, false),
-            FunctionKind::Pending { .. } => {
+            FunctionKind::Pending {
+                ksh,
+                no_alias,
+                explicit_style,
+                fallback,
+                ..
+            } => {
                 out.write_all(&expansion::quote_bytes(name))?;
                 out.write_all(b" () {\n")?;
                 out.write_all(indent.as_bytes())?;
+                out.write_all(b"# undefined\n")?;
+                if self.trace.nested || self.trace.local {
+                    out.write_all(indent.as_bytes())?;
+                    out.write_all(b"# traced\n")?;
+                }
+                out.write_all(indent.as_bytes())?;
                 out.write_all(&self.raw_listing())?;
+                for (include, flag) in [
+                    (*no_alias, b'U'),
+                    (self.trace.nested, b't'),
+                    (self.trace.local, b'T'),
+                    (*explicit_style && *ksh, b'k'),
+                    (*explicit_style && !*ksh, b'z'),
+                    (*fallback, b'c'),
+                ] {
+                    if include {
+                        out.write_all(&[flag])?;
+                    }
+                }
                 out.write_all(b"\n}")?;
                 return Ok(());
             }
@@ -1181,17 +1200,19 @@ impl Shell<'_> {
             path,
             ksh,
             no_alias,
+            explicit_style,
+            fallback,
         } = &entry.kind
         else {
             return Ok(entry);
         };
-        let (ksh, no_alias) = (*ksh, *no_alias);
-        let (path, code) = self.autoload_file(
-            name,
-            path.as_deref(),
-            self.functions.fallback.contains(name),
-            fds,
-        )?;
+        let ksh = if *explicit_style {
+            *ksh
+        } else {
+            self.options.contains_id(opt!("kshautoload"))
+        };
+        let no_alias = *no_alias;
+        let (path, code) = self.autoload_file(name, path.as_deref(), *fallback, fds)?;
         let (raw, ksh) = code.read(&path, ksh)?;
         let compiled = self.compile_file(raw, &path.to_string_lossy(), no_alias)?;
         let bytes = compiled.bytes;
@@ -1391,15 +1412,22 @@ impl Shell<'_> {
         mut args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
+        let error = |message| Fault {
+            builtin: Some(command),
+            ..Fault::error(message)
+        };
         let mut flags = String::new();
-        let mut plus = false;
+        let mut disabled = String::new();
+        let mut names_only = false;
         let mut indent = "\t".to_string();
+        let mut indent_set = false;
         while let Some((arg, tail)) = args.split_first() {
             if !arg.starts_with(b"-") && !arg.starts_with(b"+") {
                 break;
             }
             args = tail;
-            if arg == b"--" {
+            if matches!(arg.as_slice(), b"--" | b"-" | b"+") {
+                names_only = arg == b"+";
                 break;
             }
             if command == "functions"
@@ -1407,107 +1435,229 @@ impl Shell<'_> {
             {
                 if width.is_empty() {
                     let Some((value, tail)) = args.split_first() else {
-                        return Err(Fault::error("missing tab width"));
+                        return Err(error("argument expected: -x".into()));
                     };
                     width = value;
                     args = tail;
                 }
-                indent = function_indent(width)?;
+                indent =
+                    function_indent(width).map_err(|_| error("number expected after -x".into()))?;
+                indent_set = true;
                 continue;
             }
-            plus |= arg.starts_with(b"+");
-            flags.push_str(&String::from_utf8_lossy(&arg[1..]));
+            let (active, other) = if arg.starts_with(b"+") {
+                (&mut disabled, &mut flags)
+            } else {
+                (&mut flags, &mut disabled)
+            };
+            for flag in String::from_utf8_lossy(&arg[1..]).chars() {
+                other.retain(|c| c != flag);
+                if !active.contains(flag) {
+                    active.push(flag);
+                }
+            }
         }
-        if command == "functions" && matches!(flags.as_str(), "M" | "Ms" | "sM") {
-            if plus {
+        let patterned = flags.contains('m') || disabled.contains('m');
+        let copy = flags.contains('c') || disabled.contains('c');
+        if disabled.contains('u')
+            || flags.contains('k') && flags.contains('z')
+            || copy && (indent_set || patterned)
+            || flags.contains('X') && patterned
+        {
+            return Err(error("invalid option(s)".into()));
+        }
+        let math_remove = disabled.contains('M');
+        if flags.contains('M') || math_remove {
+            if indent_set
+                || flags
+                    .chars()
+                    .chain(disabled.chars())
+                    .any(|c| !"Mms".contains(c))
+            {
+                return Err(error("invalid option(s)".into()));
+            }
+            if patterned || args.is_empty() || math_remove {
+                let mut selected = Vec::new();
                 let mut status = 0;
-                for arg in args {
-                    status |= i32::from(
-                        self.math_functions
-                            .remove(String::from_utf8_lossy(arg).as_ref())
-                            .is_none(),
+                if args.is_empty() {
+                    selected.extend(self.math_functions.keys().cloned());
+                } else if patterned {
+                    for arg in args {
+                        match self.compile_pattern(arg) {
+                            Ok(pattern) => selected.extend(
+                                self.math_functions
+                                    .keys()
+                                    .filter(|name| pattern.matches(name.as_bytes()))
+                                    .cloned(),
+                            ),
+                            Err(_) => {
+                                status = self.report_at(
+                                    error(format!(
+                                        "bad pattern : {}",
+                                        String::from_utf8_lossy(arg)
+                                    )),
+                                    fds,
+                                    self.line,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    selected.extend(
+                        args.iter()
+                            .map(|arg| String::from_utf8_lossy(arg).into_owned()),
                     );
                 }
+                let mut out = Vec::new();
+                for name in selected {
+                    if math_remove && !args.is_empty() {
+                        self.math_functions.remove(&name);
+                    } else if let Some(f) = self.math_functions.get(&name) {
+                        write!(
+                            out,
+                            "functions -M{} {name}",
+                            if f.string { "s" } else { "" }
+                        )?;
+                        if f.string || f.min != 0 || f.max.is_some() || f.explicit_handler {
+                            write!(out, " {}", f.min)?;
+                        }
+                        if f.explicit_handler || !f.string && f.max.is_some() {
+                            write!(out, " {}", f.max.map_or(-1, |v| v as i64))?;
+                        }
+                        if f.explicit_handler {
+                            out.push(b' ');
+                            out.extend(expansion::quote_bytes(&f.handler));
+                        }
+                        out.push(b'\n');
+                    }
+                }
+                crate::redirect::write_fd(self, fds, 1, &out)?;
                 return Ok(status);
             }
-            let Some((name, bounds)) = args.split_first() else {
-                let mut out = platform::file(fds, 1)?;
-                for (name, f) in self.math_functions.iter() {
-                    writeln!(
-                        out,
-                        "functions -M{} {name} {} {} {}",
-                        if f.string { "s" } else { "" },
-                        f.min,
-                        f.max.map_or(-1, |v| v as i64),
-                        String::from_utf8_lossy(&expansion::quote_bytes(&f.handler))
-                    )?;
-                }
-                return Ok(0);
-            };
-            let count = |v: &[u8]| {
-                std::str::from_utf8(v)
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .ok_or_else(|| Fault::error("invalid argument count"))
-            };
-            let min = bounds.first().map(|v| count(v)).transpose()?.unwrap_or(0);
-            let max = match bounds.get(1) {
-                Some(v) if v == b"-1" => None,
-                Some(v) => Some(count(v)?),
-                None if bounds.is_empty() => None,
-                None => Some(min),
+            let (name, bounds) = args.split_first().unwrap();
+            let count = |part, raw: &[u8]| -> Result<usize> {
+                let value = String::from_utf8_lossy(raw);
+                value
+                    .parse()
+                    .map_err(|_| error(format!("-M: invalid {part} number of arguments: {value}")))
             };
             let math_name = String::from_utf8_lossy(name);
-            if bounds.len() > 3 || max.is_some_and(|n| n < min) || !params::identifier(&math_name) {
-                return Err(Fault::error("invalid math function declaration"));
+            if !params::identifier(&math_name) {
+                return Err(error(format!("-M {math_name}: bad math function name")));
+            }
+            let string = flags.contains('s');
+            if bounds.len() > 3 {
+                return Err(error("-M: too many arguments".into()));
+            }
+            let min = bounds
+                .first()
+                .map(|v| count("min", v))
+                .transpose()?
+                .unwrap_or(usize::from(string));
+            if string && min != 1 {
+                return Err(error("-Ms: must take a single string argument".into()));
+            }
+            let max = match bounds.get(1) {
+                Some(v) if v == b"-1" => None,
+                Some(v) => Some(count("max", v)?),
+                None if bounds.is_empty() && !string => None,
+                None => Some(min),
+            };
+            if max.is_some_and(|n| n < min) {
+                return Err(error(format!(
+                    "-M: invalid max number of arguments: {}",
+                    String::from_utf8_lossy(&bounds[1]),
+                )));
+            }
+            if string && (min != 1 || max != Some(1)) {
+                return Err(error("-Ms: must take a single string argument".into()));
             }
             self.math_functions.insert(
                 math_name.into_owned(),
                 MathFunction {
                     handler: bounds.get(2).unwrap_or(name).clone(),
+                    explicit_handler: bounds.get(2).is_some(),
                     min,
                     max,
-                    string: flags.contains('s'),
+                    string,
                 },
             );
             return Ok(0);
         }
-        if command == "functions" && flags == "c" && !plus {
+        if copy {
             let [source, destination] = args else {
-                return Err(Fault::error("-c: requires two arguments"));
+                return Err(error("-c: requires two arguments".into()));
             };
+            if !self.functions.contains_key(source) {
+                return Err(error(format!(
+                    "no such function: {}",
+                    String::from_utf8_lossy(source)
+                )));
+            }
             let function = self.load_function(source, fds)?;
             self.define_function(destination.clone(), function)?;
             return Ok(0);
         }
-        if command == "functions"
-            && !args.is_empty()
-            && !flags.is_empty()
-            && flags.chars().all(|c| matches!(c, 't' | 'T' | 'W'))
-        {
+        let registering = command == "autoload" || flags.contains(['u', 'U']);
+        let preload = disabled.contains('X');
+        let mut selection = Vec::new();
+        let mut pattern_status = 0;
+        if patterned {
+            for arg in args {
+                let pattern = match self.compile_pattern(arg) {
+                    Ok(pattern) => pattern,
+                    Err(_) => {
+                        pattern_status = self.report_at(
+                            error(format!("bad pattern : {}", String::from_utf8_lossy(arg))),
+                            fds,
+                            self.line,
+                        );
+                        continue;
+                    }
+                };
+                selection.extend(
+                    self.functions
+                        .iter()
+                        .filter(|(name, function)| {
+                            pattern.matches(name)
+                                && (!(preload || registering)
+                                    || matches!(function.kind, FunctionKind::Pending { .. }))
+                        })
+                        .map(|(name, _)| name.clone()),
+                );
+            }
+            selection.sort();
+            selection.dedup();
+        }
+        let args = if patterned {
+            selection.as_slice()
+        } else {
+            args
+        };
+        let tracing = flags.contains(['t', 'T', 'W']) || disabled.contains(['t', 'T', 'W']);
+        if tracing && (!registering || patterned && !preload) && !args.is_empty() {
             let mut missing = false;
             for name in args {
                 if let Some(f) = self.functions.get_mut(name) {
-                    f.trace.set(&flags, !plus);
+                    f.trace.set(&flags, true);
+                    f.trace.set(&disabled, false);
                 } else {
                     missing = true;
                 }
             }
-            return Ok(i32::from(missing));
+            return Ok(pattern_status | i32::from(missing));
         }
-        if flags.chars().any(|c| !"UzkXwrRudtTW".contains(c)) {
-            return Err(Fault::error("invalid function option"));
-        }
-        let registering = command == "autoload" || flags.contains(['u', 'U']);
-        if !registering || args.is_empty() && !flags.contains('X') {
-            let mut names: Vec<_> = if args.is_empty() {
+        if !registering || (patterned || args.is_empty()) && !flags.contains('X') && !preload {
+            let mut names: Vec<_> = if args.is_empty() && !patterned {
                 self.functions.keys().cloned().collect()
             } else {
                 args.to_vec()
             };
             names.sort();
-            let mut status = 0;
+            let mut status = pattern_status;
             let ascii = self.ascii_locale();
+            let mut out = Vec::new();
+            names_only |= disabled.contains(['t', 'T', 'W', 'U', 'k', 'z', 'd']);
             for name in names {
                 let Some(f) = self.functions.get(&name) else {
                     status = 1;
@@ -1517,31 +1667,34 @@ impl Shell<'_> {
                     || flags.contains('t') && !f.trace.nested
                     || flags.contains('T') && !f.trace.local
                     || flags.contains('W') && !f.trace.warn_nested
+                    || disabled.contains('t') && !f.trace.nested
+                    || disabled.contains('T') && !f.trace.local
+                    || disabled.contains('W') && !f.trace.warn_nested
                 {
                     continue;
                 }
-                let mut out = platform::file(fds, 1)?;
-                if plus {
+                if names_only {
                     out.write_all(&name)?;
                 } else {
                     f.print_definition(&name, &indent, ascii, &mut out)?;
                 }
                 out.write_all(b"\n")?;
             }
+            crate::redirect::write_fd(self, fds, 1, &out)?;
             return Ok(status);
         }
-        if flags.contains('X') && !plus {
+        if flags.contains('X') {
             let name = self
                 .callstack
                 .iter()
                 .rev()
                 .find(|frame| frame.function)
                 .map(|frame| frame.name.clone())
-                .ok_or_else(|| Fault::error("autoload -X outside function"))?;
+                .ok_or_else(|| error("bad autoload".into()))?;
             let path = match args {
                 [] => None,
                 [dir] => Some(self.cwd.join(word::native(dir)?).join(word::native(&name)?)),
-                _ => return Err(Fault::error("too many arguments")),
+                _ => return Err(error("-X: too many arguments".into())),
             };
             self.register_autoload(&name, path, &flags, fds)?;
             // zsh's eval_autoload invokes the stub through a one-line eval.
@@ -1556,11 +1709,10 @@ impl Shell<'_> {
             self.no_alias = previous;
             return result;
         }
-        let preload = flags.contains('X') && plus;
         if flags.contains('w') {
             return Ok(self.autoload_wordcode(args, &flags, preload, command, fds));
         }
-        let mut status = 0;
+        let mut status = pattern_status;
         for arg in args {
             let file = std::path::Path::new(word::native(arg)?);
             let name = file
@@ -1594,8 +1746,8 @@ impl Shell<'_> {
         flags: &str,
         fds: &Descriptors,
     ) -> Result<()> {
-        let mut ksh = flags.contains('k')
-            || !flags.contains('z') && self.options.contains_id(opt!("kshautoload"));
+        let mut explicit_style = flags.contains(['k', 'z']);
+        let mut ksh = flags.contains('k');
         let mut no_alias = flags.contains('U');
         let mut fallback = flags.contains('d');
         let mut sticky = self.sticky.clone();
@@ -1606,14 +1758,17 @@ impl Shell<'_> {
                 path: old,
                 ksh: style,
                 no_alias: unaliased,
+                explicit_style: explicit,
+                fallback: old_fallback,
             } = &f.kind
             {
                 if path.is_none() {
                     path = old.clone();
-                    fallback |= self.functions.fallback.contains(name);
+                    fallback |= old_fallback;
                 }
-                if !flags.contains(['z', 'k']) {
+                if !explicit_style {
                     ksh = *style;
+                    explicit_style = *explicit;
                 }
                 no_alias |= unaliased;
                 sticky = f.sticky.clone();
@@ -1631,7 +1786,6 @@ impl Shell<'_> {
             }
         }
         trace.set(flags, true);
-        let remember = fallback && path.is_some();
         self.functions.insert(
             name.to_vec(),
             Function {
@@ -1639,67 +1793,127 @@ impl Shell<'_> {
                     path,
                     ksh,
                     no_alias,
+                    explicit_style,
+                    fallback,
                 },
                 sticky,
                 trace,
             },
         );
-        if remember {
-            Arc::make_mut(&mut self.functions.fallback).insert(name.to_vec());
-        }
         Ok(())
     }
 
     pub(super) fn emulate(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let error = |message| Fault {
+            builtin: Some("emulate"),
+            ..Fault::error(message)
+        };
         let mut local = false;
         let mut reset = false;
+        let mut list = false;
         while let Some((a, tail)) = args.split_first() {
             if !a.starts_with(b"-") {
+                break;
+            }
+            args = tail;
+            if matches!(a.as_slice(), b"-" | b"--") {
                 break;
             }
             for &flag in &a[1..] {
                 match flag {
                     b'L' => local = true,
                     b'R' => reset = true,
-                    _ => return Err(Fault::error("invalid emulate option")),
+                    b'l' => list = true,
+                    _ => return Err(error(format!("bad option: -{}", flag as char))),
                 }
             }
-            args = tail;
         }
         let Some((name, rest)) = args.split_first() else {
             if local || reset {
-                return Err(Fault::error("not enough arguments"));
+                return Err(error("not enough arguments".into()));
             }
-            writeln!(platform::file(fds, 1)?, "{}", self.emulation)?;
+            let report = format!("{}\n", self.emulation);
+            crate::redirect::write_fd(self, fds, 1, report.as_bytes())?;
             return Ok(0);
         };
-        let mode = Emulation::mode(name).ok_or_else(|| Fault::error("invalid emulation"))?;
+        let mode = Emulation::mode(name)
+            .or(compat::invocation_name(word::native(name)?).0)
+            .unwrap_or("zsh");
         let mut overrides = BTreeMap::new();
         let mut rest = rest;
-        while let [flag, opt, tail @ ..] = rest {
-            if !matches!(flag.as_slice(), b"-o" | b"+o") {
+        let mut command = None;
+        if list && !rest.is_empty() {
+            return Err(error("too many arguments for -l".into()));
+        }
+        while let Some((arg, tail)) = rest.split_first() {
+            let [sign @ (b'-' | b'+'), letters @ ..] = arg.as_slice() else {
+                return Err(error(format!(
+                    "unknown argument {}",
+                    String::from_utf8_lossy(arg)
+                )));
+            };
+            rest = tail;
+            if letters == b"-" {
+                if let Some(arg) = rest.first() {
+                    return Err(error(format!(
+                        "unknown argument {}",
+                        String::from_utf8_lossy(arg)
+                    )));
+                }
                 break;
             }
-            let name = String::from_utf8_lossy(opt)
-                .to_ascii_lowercase()
-                .replace('_', "");
-            let (key, invert) = builtins::option_key(&name);
-            if !builtins::OPTION_NAMES.contains(&key) {
-                return Err(Fault {
-                    builtin: Some("emulate"),
-                    ..Fault::error(format!("no such option: {name}"))
-                });
+            for (i, &letter) in letters.iter().enumerate() {
+                if letter == b'c' && *sign == b'-' {
+                    command = Some(
+                        rest.split_off_first()
+                            .ok_or_else(|| error("string expected after -c".into()))?,
+                    );
+                    if let Some(arg) = rest.first() {
+                        return Err(error(format!(
+                            "unknown argument {}",
+                            String::from_utf8_lossy(arg)
+                        )));
+                    }
+                    break;
+                }
+                let option = if letter == b'o' {
+                    let operand = &letters[i + 1..];
+                    let operand = if operand.is_empty() {
+                        rest.split_off_first()
+                            .ok_or_else(|| error("string expected after -o".into()))?
+                    } else {
+                        operand
+                    };
+                    String::from_utf8_lossy(operand)
+                        .to_ascii_lowercase()
+                        .replace('_', "")
+                } else {
+                    builtins::option_letter(letter as char, matches!(mode, "sh" | "ksh"))
+                        .ok_or_else(|| {
+                            error(format!("bad option: {}{}", *sign as char, letter as char))
+                        })?
+                        .to_owned()
+                };
+                let (key, invert) = builtins::option_key(&option);
+                if !builtins::OPTION_NAMES.contains(&key) {
+                    return Err(error(format!("no such option: {option}")));
+                }
+                if matches!(key, "emacs" | "vi") {
+                    self.report_at(
+                        error(format!("can't change option: {option}")),
+                        fds,
+                        self.line,
+                    );
+                } else {
+                    overrides.insert(key.to_owned(), (*sign == b'-') ^ invert);
+                }
+                if letter == b'o' {
+                    break;
+                }
             }
-            overrides.insert(key.to_owned(), (flag == b"-o") ^ invert);
-            rest = tail;
         }
-        let command = match rest {
-            [] => None,
-            [flag, cmd] if flag == b"-c" => Some(cmd),
-            _ => return Err(Fault::error("invalid emulate arguments")),
-        };
         if local && command.is_some() {
-            return Err(Fault::error("incompatible emulate options: -L and -c"));
+            return Err(error("option -L incompatible with -c".into()));
         }
         let saved = command.map(|_| {
             (
@@ -1714,13 +1928,43 @@ impl Shell<'_> {
             reset,
             overrides,
         });
+        let local_options = [
+            opt!("localoptions"),
+            opt!("localpatterns"),
+            opt!("localtraps"),
+        ];
+        if list {
+            let (mut mask, mut values) = Self::emulation_options(&spec);
+            if local {
+                for option in local_options {
+                    mask.insert_id(option);
+                    values.insert_id(option);
+                }
+            }
+            let mut report = String::new();
+            for key in mask.iter() {
+                let (name, invert) = builtins::option_name(key);
+                if values.contains(key) == invert {
+                    report.push_str("no");
+                }
+                report.push_str(name);
+                report.push('\n');
+            }
+            crate::redirect::write_fd(self, fds, 1, report.as_bytes())?;
+            return Ok(0);
+        }
         self.install_emulation(&spec);
+        if self.callstack.last().is_some_and(|frame| {
+            frame.function
+                && self
+                    .functions
+                    .get(&frame.name)
+                    .is_some_and(|f| f.trace.nested)
+        }) {
+            self.options.insert_id(opt!("xtrace"));
+        }
         if local {
-            for option in [
-                opt!("localoptions"),
-                opt!("localpatterns"),
-                opt!("localtraps"),
-            ] {
+            for option in local_options {
                 self.options.insert_id(option);
             }
         }
@@ -1741,6 +1985,20 @@ impl Shell<'_> {
     }
 
     fn install_emulation(&mut self, spec: &Emulation) {
+        let (mask, values) = Self::emulation_options(spec);
+        self.disabled.patterns = 0;
+        self.options.apply(mask, values);
+        for (name, on) in &spec.overrides {
+            if *on {
+                self.options.insert(name);
+            } else {
+                self.options.remove(name);
+            }
+        }
+        self.emulation = spec.mode;
+    }
+
+    fn emulation_options(spec: &Emulation) -> (builtins::ShellOptions, builtins::ShellOptions) {
         let mode = spec.mode;
         // emulate -L is common in widgets. The base mask and values depend
         // only on the emulation and -R. Overrides remain per invocation.
@@ -1753,7 +2011,7 @@ impl Shell<'_> {
             "csh" => 3,
             _ => unreachable!(),
         };
-        let &(mask, values) = MODES[index + 4 * usize::from(spec.reset)].get_or_init(|| {
+        *MODES[index + 4 * usize::from(spec.reset)].get_or_init(|| {
             let (mut mask, mut values) = Masks::default();
             for (i, &key) in builtins::OPTION_NAMES.iter().enumerate() {
                 let reset = if spec.reset {
@@ -1864,17 +2122,7 @@ impl Shell<'_> {
                 }
             }
             (mask, values)
-        });
-        self.disabled.patterns = 0;
-        self.options.apply(mask, values);
-        for (name, on) in &spec.overrides {
-            if *on {
-                self.options.insert(name);
-            } else {
-                self.options.remove(name);
-            }
-        }
-        self.emulation = mode;
+        })
     }
 }
 

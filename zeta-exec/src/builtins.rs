@@ -3407,19 +3407,69 @@ impl Shell<'_> {
                 Ok(0)
             }
             Id::Unfunction => {
+                let mut args = args;
+                let mut patterns = false;
+                while let Some((arg, rest)) = args.split_first() {
+                    let Some(flags) = arg.strip_prefix(b"-") else {
+                        break;
+                    };
+                    args = rest;
+                    if matches!(flags, b"" | b"-") {
+                        break;
+                    }
+                    patterns |= flags.contains(&b'm');
+                }
+                let error = |message| Fault {
+                    builtin: Some(name),
+                    ..Fault::error(message)
+                };
+                if args.is_empty() {
+                    return Err(error("not enough arguments".into()));
+                }
                 let mut status = 0;
-                for name in args
-                    .iter()
-                    .skip_while(|name| *name == b"--" || *name == b"-f")
-                {
-                    if self.functions.remove(name).is_none() {
+                for arg in args {
+                    let matches = if patterns {
+                        let pattern = match self.compile_pattern(arg) {
+                            Ok(pattern) => pattern,
+                            Err(_) => {
+                                status = self.report_at(
+                                    error(format!(
+                                        "bad pattern : {}",
+                                        String::from_utf8_lossy(arg)
+                                    )),
+                                    fds,
+                                    self.line,
+                                );
+                                continue;
+                            }
+                        };
+                        self.functions
+                            .keys()
+                            .filter(|key| pattern.matches(key))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![arg.clone()]
+                    };
+                    if matches.is_empty() {
                         status = 1;
                     }
-                    if let Some(sig) = name
-                        .strip_prefix(b"TRAP")
-                        .and_then(|s| std::str::from_utf8(s).ok())
-                    {
-                        self.sync_trap(sig)?;
+                    for key in matches {
+                        if self.functions.remove(&key).is_none() {
+                            status = self.report_at(
+                                error(format!(
+                                    "no such hash table element: {}",
+                                    String::from_utf8_lossy(&key)
+                                )),
+                                fds,
+                                self.line,
+                            );
+                        } else if let Some(sig) = key
+                            .strip_prefix(b"TRAP")
+                            .and_then(|s| std::str::from_utf8(s).ok())
+                        {
+                            self.sync_trap(sig)?;
+                        }
                     }
                 }
                 Ok(status)
@@ -3503,6 +3553,13 @@ impl Shell<'_> {
                 ..Fault::error("not enough arguments")
             }),
             Id::Let => {
+                let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
+                if args.is_empty() {
+                    return Err(Fault {
+                        builtin: Some(name),
+                        ..Fault::error("not enough arguments")
+                    });
+                }
                 let mut truth = false;
                 for arg in args {
                     truth = self
@@ -3564,8 +3621,12 @@ impl Shell<'_> {
         match name {
             "." | "source" => {
                 self.check_nested_input()?;
+                let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
                 let Some((file, argv)) = args.split_first() else {
-                    return Err(Fault::error("not enough arguments"));
+                    return Err(Fault {
+                        builtin: Some(name),
+                        ..Fault::error("not enough arguments")
+                    });
                 };
                 let native = word::native(file)?;
                 let direct = word::file_path(&self.cwd, native);
@@ -4362,7 +4423,10 @@ impl Shell<'_> {
         let states = cmd == "set" && matches!(args, [o] if o == b"-o" || o == b"+o");
         if args.is_empty() || states {
             if cmd == "set" && !states {
-                return self.declarations("typeset", vec![], fds);
+                return self.set_parameter_listing(false, false, fds);
+            }
+            if platform::file(fds, 1).is_err() {
+                return Ok(0);
             }
             let mut names: Vec<_> = OPTION_NAMES
                 .iter()
@@ -4397,29 +4461,35 @@ impl Shell<'_> {
             return Ok(0);
         }
         let mut options = true;
+        let mut patterns = false;
+        let mut sort = None;
+        let mut array = None;
         while let Some((arg, tail)) = args.split_first() {
             args = tail;
             let s = String::from_utf8_lossy(arg);
             if cmd == "set" {
-                if s == "--" {
-                    self.positional = Arc::new(args.to_vec());
-                    break;
+                if s == "-" && self.emulation != "zsh" {
+                    self.options.remove_id(opt!("verbose"));
+                    self.options.remove_id(opt!("xtrace"));
+                    if args.is_empty() {
+                        return Ok(0);
+                    }
                 }
-                if s == "-A" {
-                    let (n, values) = args
-                        .split_first()
-                        .ok_or_else(|| Fault::error("parameter name required"))?;
-                    self.assign(
-                        &String::from_utf8_lossy(n),
-                        Data::Array(values.to_vec()),
-                        false,
-                        fds,
-                    )?;
-                    break;
+                if s == "+" && args.is_empty() {
+                    self.set_parameter_listing(false, true, fds)?;
+                    self.replace_positionals(Vec::new(), sort);
+                    return Ok(0);
+                }
+                if matches!(s.as_ref(), "--" | "-" | "+") {
+                    return self.set_operands(args.to_vec(), sort, array, fds);
                 }
                 if !(s.starts_with('-') || s.starts_with('+')) {
-                    self.positional = Arc::new([&[arg.clone()][..], args].concat());
-                    break;
+                    return self.set_operands(
+                        [&[arg.clone()][..], args].concat(),
+                        sort,
+                        array,
+                        fds,
+                    );
                 }
             }
             if options && s.starts_with(['-', '+']) {
@@ -4433,9 +4503,40 @@ impl Shell<'_> {
                         options = false;
                         break;
                     }
+                    if cmd == "set" {
+                        match f {
+                            's' => {
+                                sort = Some(enable);
+                                continue;
+                            }
+                            'A' => {
+                                let (name, values) = if !flags.as_str().is_empty() {
+                                    (flags.as_str().as_bytes(), args)
+                                } else if let Some((name, values)) = args.split_first() {
+                                    (name.as_slice(), values)
+                                } else {
+                                    return self.set_parameter_listing(true, !enable, fds);
+                                };
+                                array = Some((String::from_utf8_lossy(name).into_owned(), enable));
+                                if !self.options.contains_id(opt!("ksharrays")) {
+                                    return self.set_operands(values.to_vec(), sort, array, fds);
+                                }
+                                args = values;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    } else if f == 'm' {
+                        patterns = true;
+                        continue;
+                    }
                     if f == 'o' {
                         let name = if flags.as_str().is_empty() {
                             let Some(next) = args.split_off_first() else {
+                                if cmd == "set" {
+                                    let listing = if enable { b"-o" } else { b"+o" };
+                                    return self.set_options(cmd, &[listing.to_vec()], fds);
+                                }
                                 return Err(Fault {
                                     builtin: Some(cmd),
                                     ..Fault::error("string expected after -o")
@@ -4460,12 +4561,73 @@ impl Shell<'_> {
                 }
             } else {
                 options = false;
-                if let Err(error) = self.option(&s, cmd == "setopt") {
+                if patterns {
+                    let normalized = s.to_ascii_lowercase().replace('_', "");
+                    let Ok(pattern) = self.compile_pattern(normalized.as_bytes()) else {
+                        status =
+                            self.option_error(cmd, Fault::error(format!("bad pattern: {s}")), fds)?;
+                        break;
+                    };
+                    for key in OPTION_NAMES {
+                        let (name, _) = option_name(key);
+                        if pattern.matches(name.as_bytes()) {
+                            let _ = self.option(name, cmd == "setopt");
+                        }
+                    }
+                } else if let Err(error) = self.option(&s, cmd == "setopt") {
                     status = self.option_error(cmd, error, fds)?;
                 }
             }
         }
+        if array.is_some() {
+            return self.set_operands(Vec::new(), sort, array, fds);
+        }
         Ok(status)
+    }
+    fn set_parameter_listing(
+        &mut self,
+        arrays_only: bool,
+        names_only: bool,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let Ok(mut out) = platform::file(fds, 1) else {
+            return Ok(0);
+        };
+        for name in self.parameter_names() {
+            let parameter = self.current(name);
+            if arrays_only && !matches!(parameter.data, Data::Array(_)) {
+                continue;
+            }
+            if names_only || parameter.hide_value || parameter.unset {
+                out.write_all(&expansion::quote_bytes(name.as_bytes()))?;
+            } else {
+                out.write_all(&parameter.assignment_text(name, false, true))?;
+            }
+            out.write_all(b"\n")?;
+        }
+        Ok(0)
+    }
+    fn replace_positionals(&mut self, mut args: Vec<Vec<u8>>, sort: Option<bool>) {
+        sort_set_operands(&mut args, sort);
+        self.positional = Arc::new(args);
+    }
+    fn set_operands(
+        &mut self,
+        mut values: Vec<Vec<u8>>,
+        sort: Option<bool>,
+        array: Option<(String, bool)>,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        if let Some((name, replace)) = array {
+            sort_set_operands(&mut values, sort);
+            if !replace && let Some(Data::Array(current)) = self.get(&name) {
+                values.extend(current.into_iter().skip(values.len()));
+            }
+            self.assign(&name, Data::Array(values), false, fds)?;
+        } else {
+            self.replace_positionals(values, sort);
+        }
+        Ok(0)
     }
     fn option_error(
         &mut self,
@@ -4537,9 +4699,14 @@ impl Shell<'_> {
         let normalized = name.to_ascii_lowercase().replace('_', "");
         let (key, invert) = option_key(&normalized);
         enable ^= invert;
-        // Like zsh's dosetopt, require a controlling terminal only when
-        // switching job control on. Reasserting the current state is harmless.
-        if key == "monitor" && enable && !self.options.contains_id(opt!("monitor")) && !has_tty() {
+        // Interactive job control needs a controlling terminal. A script can
+        // change MONITOR even when it has no terminal to hand to foreground jobs.
+        if key == "monitor"
+            && enable
+            && self.options.contains_id(opt!("interactive"))
+            && !self.options.contains_id(opt!("monitor"))
+            && !has_tty()
+        {
             return Err(Fault::error(format!("can't change option: {name}")));
         }
         if matches!(key, "interactive" | "shinstdin" | "singlecommand") {
@@ -4891,20 +5058,51 @@ impl Shell<'_> {
         builtin: Option<&'static str>,
         fds: &Descriptors,
     ) -> Result<bool> {
-        if builtin.is_none() || args.len() <= 2 {
+        if builtin.is_none() {
             return self.test_atom(args, builtin, fds);
+        }
+        let invalid = |builtin, message| Fault {
+            code: 2,
+            builtin,
+            ..Fault::error(message)
+        };
+        match args {
+            [op] if op == b"-t" => {
+                return self.test_atom(&[op.clone(), b"1".to_vec()], builtin, fds);
+            }
+            [op, _] if matches!(op.as_slice(), b"-a" | b"-o") => {
+                return Err(invalid(builtin, "too many arguments".to_owned()));
+            }
+            [op, _] if op == b"(" => {
+                return Err(invalid(builtin, "argument expected".to_owned()));
+            }
+            [lhs, rhs] if !lhs.starts_with(b"-") && condition_binary(rhs) => {
+                return Err(invalid(
+                    None,
+                    format!(
+                        "parse error: condition expected: {}",
+                        String::from_utf8_lossy(lhs)
+                    ),
+                ));
+            }
+            [_, _] => {
+                return self.test_atom(args, builtin, fds).map_err(|mut error| {
+                    if error.message.starts_with("unknown condition: ") {
+                        error.builtin = builtin;
+                    }
+                    error
+                });
+            }
+            [] | [_] => return self.test_atom(args, builtin, fds),
+            _ => {}
         }
         // bin_test: four arguments led by "!" negate the three-argument test.
         if args.len() == 4 && args[0] == b"!" {
             return Ok(!self.test(&args[1..], builtin, fds)?);
         }
-        let invalid = |message| Fault {
-            code: 2,
-            builtin,
-            ..Fault::error(message)
-        };
+        let parse_error = |message: &str| invalid(builtin, message.to_owned());
         if args.len() > 16_384 {
-            return Err(invalid("test expression too large"));
+            return Err(parse_error("test expression too large"));
         }
         // Finish each conjunction before merging it into the disjunction.
         // Each '(' saves one outer pair plus its pending negation.
@@ -4914,25 +5112,9 @@ impl Shell<'_> {
             let mut invert = false;
             let mut value = loop {
                 let Some(first) = args.first() else {
-                    return Err(invalid("argument expected"));
+                    return Err(parse_error("argument expected"));
                 };
-                let binary = args.len() >= 3
-                    && matches!(
-                        args[1].as_slice(),
-                        b"=" | b"=="
-                            | b"!="
-                            | b"<"
-                            | b">"
-                            | b"-eq"
-                            | b"-ne"
-                            | b"-lt"
-                            | b"-le"
-                            | b"-gt"
-                            | b"-ge"
-                            | b"-nt"
-                            | b"-ot"
-                            | b"-ef"
-                    );
+                let binary = args.len() >= 3 && condition_binary(&args[1]);
                 let width = if binary {
                     3
                 } else if first == b"!"
@@ -4945,19 +5127,28 @@ impl Shell<'_> {
                     continue;
                 } else if first == b"(" {
                     if groups.len() == 256 {
-                        return Err(invalid("test expression too deep"));
+                        return Err(parse_error("test expression too deep"));
                     }
                     groups.push((any, all, invert));
                     (any, all, invert) = (false, true, false);
                     args = &args[1..];
                     continue;
                 } else if first == b")" {
-                    return Err(invalid("unexpected closing parenthesis"));
+                    return Err(parse_error("unexpected closing parenthesis"));
                 } else if args.len() >= 2
                     && matches!(first.as_slice(), [b'-', op] if b"abcdefghknoprstuvwxzLONGS".contains(op))
                 {
+                    if matches!(first.as_slice(), b"-a" | b"-o") {
+                        return Err(parse_error("too many arguments"));
+                    }
                     2
                 } else {
+                    if args.len() >= 3 && !matches!(args[1].as_slice(), b"-a" | b"-o" | b")") {
+                        return Err(invalid(
+                            None,
+                            format!("condition expected: {}", String::from_utf8_lossy(&args[1])),
+                        ));
+                    }
                     1
                 };
                 let atom = self.test_atom(&args[..width], builtin, fds)?;
@@ -4970,7 +5161,7 @@ impl Shell<'_> {
                     return if groups.is_empty() {
                         Ok(any || all)
                     } else {
-                        Err(invalid("closing parenthesis expected"))
+                        Err(parse_error("closing parenthesis expected"))
                     };
                 };
                 args = &args[1..];
@@ -4985,9 +5176,9 @@ impl Shell<'_> {
                         value = any || all;
                         (any, all, invert) = groups
                             .pop()
-                            .ok_or_else(|| invalid("unexpected closing parenthesis"))?;
+                            .ok_or_else(|| parse_error("unexpected closing parenthesis"))?;
                     }
-                    _ => return Err(invalid("too many arguments")),
+                    _ => return Err(parse_error("too many arguments")),
                 }
             }
         }
@@ -6132,6 +6323,33 @@ impl Shell<'_> {
             }
         }
         Ok(status)
+    }
+}
+
+fn condition_binary(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"=" | b"=="
+            | b"!="
+            | b"<"
+            | b">"
+            | b"-eq"
+            | b"-ne"
+            | b"-lt"
+            | b"-le"
+            | b"-gt"
+            | b"-ge"
+            | b"-nt"
+            | b"-ot"
+            | b"-ef"
+    )
+}
+
+fn sort_set_operands(values: &mut [Vec<u8>], ascending: Option<bool>) {
+    match ascending {
+        Some(true) => values.sort(),
+        Some(false) => values.sort_by(|a, b| b.cmp(a)),
+        None => {}
     }
 }
 
