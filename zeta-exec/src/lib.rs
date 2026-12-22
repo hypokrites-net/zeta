@@ -394,6 +394,8 @@ struct Runtime {
     active_event: Option<usize>,
     variables: params::Variables,
     scopes: Vec<Shared<HashMap<String, Saved>>>,
+    // Caller bindings skipped by parameter lookup, still live for child exports.
+    hidden_privates: Vec<(usize, String, Saved)>,
     scoped_references: HashMap<usize, HashSet<String>>,
     positional: Arc<Vec<Vec<u8>>>,
     argzero: Vec<u8>,
@@ -1048,6 +1050,7 @@ fn runtime_from_environment(
         local_trace: false,
         variables,
         scopes: vec![],
+        hidden_privates: vec![],
         scoped_references: HashMap::new(),
         positional: Arc::new(args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect()),
         argzero: name.as_bytes().to_vec(),
@@ -2743,20 +2746,7 @@ impl<'a> Shell<'a> {
         } else {
             self.argzero.clone()
         };
-        let mut hidden_privates = Vec::new();
-        for i in (0..self.scopes.len()).rev() {
-            let names: Vec<String> = self.scopes[i]
-                .iter()
-                .filter(|&(_, v)| v.private)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for name in names {
-                let current = self.snapshot(&name);
-                let outer = self.scopes[i].remove(&name).unwrap();
-                self.restore_one(&name, outer);
-                hidden_privates.push((i, name, current));
-            }
-        }
+        let private_depth = self.hide_privates();
         self.scopes.push(empty_scope());
         let opts = self.options;
         let patterns = self.disabled.patterns;
@@ -2948,12 +2938,7 @@ impl<'a> Shell<'a> {
                 self.functions.insert(b"TRAPEXIT".to_vec(), v);
             }
         }
-        for (i, name, current) in hidden_privates.into_iter().rev() {
-            let mut outer = self.snapshot(&name);
-            outer.private = true;
-            self.scopes[i].insert(name.clone(), outer);
-            self.restore_one(&name, current);
-        }
+        self.restore_privates(private_depth);
         self.defer_exit = outer_defer_exit;
         match self.jump {
             Some(Jump::DeferredExit(code)) if !outer_defer_exit => {
@@ -3297,6 +3282,7 @@ impl<'a> Shell<'a> {
         explicit: bool,
     ) -> platform::Environment {
         let mut environment = self.child_environment();
+        self.export_hidden_privates(&mut environment);
         let replacing = context.is_some_and(|cmd| {
             if explicit {
                 self.subshell_level == 0

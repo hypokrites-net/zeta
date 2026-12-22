@@ -431,6 +431,14 @@ const SPECIAL_PARAMETERS: &[&str] = &[
 ];
 
 impl Shell<'_> {
+    pub(crate) fn private_needs_hide(&self, name: &str, p: &Parameter) -> bool {
+        !p.hide_special
+            && (SPECIAL_PARAMETERS.contains(&name)
+                || params::readonly_special(name)
+                || params::special_tie_partner(name).is_some()
+                || !params::prompt_names(name).is_empty())
+    }
+
     pub(crate) fn parameter_names(&self) -> BTreeSet<&str> {
         self.variables
             .keys()
