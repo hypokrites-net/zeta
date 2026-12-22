@@ -1,5 +1,6 @@
 // Follows zsh Src/builtin.c (bin_print, BIN_ECHO) and Src/utils.c
 // (getkeystring). Paul Falstad's zsh notice applies; see LICENSE.md.
+use crate::arithmetic::Number;
 use crate::{Data, Descriptors, Fault, Result, Shell, expansion, platform};
 use std::io::Write;
 
@@ -136,6 +137,7 @@ pub(super) enum EscapeMode<'a> {
     Echo,
     PrintfFormat,
     PercentB,
+    Bindkey,
     Parameter(&'a [u8]),
 }
 
@@ -147,13 +149,14 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
         None
     };
     let octal = flags.map_or(!echo && mode != EscapeMode::PercentB, |f| f.contains(&b'o'));
-    let emacs = flags.map_or(mode == EscapeMode::Print, |f| f.contains(&b'e'));
+    let bindkey = mode == EscapeMode::Bindkey;
+    let emacs = flags.map_or(bindkey || mode == EscapeMode::Print, |f| f.contains(&b'e'));
     let mut chars = arg.iter().copied().peekable();
     let (mut control, mut meta) = (false, false);
     while let Some(c) = chars.next() {
         if c == b'^'
             && !control
-            && flags.is_some_and(|f| f.contains(&b'c'))
+            && (bindkey || flags.is_some_and(|f| f.contains(&b'c')))
             && chars.peek().is_some()
         {
             control = true;
@@ -169,7 +172,7 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
             match c {
                 b'a' => 7,
                 b'b' => 8,
-                b'c' if flags.is_none() => return true,
+                b'c' if flags.is_none() && !bindkey => return true,
                 b'e' => 27,
                 b'E' if emacs || flags.is_some() => 27,
                 b'f' => 12,
@@ -188,6 +191,15 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
                     continue;
                 }
                 b'0'..=b'7' | b'x' | b'u' | b'U' if octal || !matches!(c, b'1'..=b'7') => {
+                    // In %b, the leading zero introduces the numeric escape.
+                    let c = if matches!(mode, EscapeMode::PercentB | EscapeMode::Echo)
+                        && c == b'0'
+                        && chars.next_if_eq(&b'x').is_some()
+                    {
+                        b'x'
+                    } else {
+                        c
+                    };
                     let (radix, max, mut n) = match c {
                         b'x' => (16, 2, 0),
                         b'u' => (16, 4, 0),
@@ -215,7 +227,7 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
                     n as u8
                 }
                 _ => {
-                    if mode != EscapeMode::Print {
+                    if mode != EscapeMode::Print && !bindkey {
                         out.push(b'\\');
                     }
                     c
@@ -232,6 +244,13 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
         meta = false;
     }
     false
+}
+
+fn print_error(message: impl Into<String>) -> Fault {
+    Fault {
+        builtin: Some("print"),
+        ..Fault::error(message.into())
+    }
 }
 
 fn format_position(fmt: &[u8], i: &mut usize, available: usize) -> Result<Option<usize>> {
@@ -277,16 +296,137 @@ fn general_float(f: f64, precision: usize, alternate: bool, upper: bool) -> Stri
     }
 }
 impl Shell<'_> {
+    // A plain unsigned literal can use all 64 bits. Arithmetic literals
+    // instead warn and retain the prefix before the accumulator decreases,
+    // or drop the last digit if the completed value has its sign bit set.
+    fn printf_integer(&mut self, text: &str, unsigned: bool, fds: &Descriptors) -> Option<i64> {
+        let negative = text.starts_with('-');
+        let value = text.strip_prefix(['+', '-']).unwrap_or(text);
+        if !value.as_bytes().first()?.is_ascii_digit() {
+            return None;
+        }
+        let explicit_base = value.split_once('#');
+        let (radix, digits) = if let Some((base, digits)) = explicit_base {
+            let radix = base.parse::<u32>().ok()?;
+            if !(2..=36).contains(&radix) {
+                return None;
+            }
+            (radix, digits)
+        } else if let Some(hex) = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+        {
+            (16, hex)
+        } else if let Some(bin) = value
+            .strip_prefix("0b")
+            .or_else(|| value.strip_prefix("0B"))
+        {
+            (2, bin)
+        } else if value.starts_with('0') && self.options.contains_id(opt!("octalzeroes")) {
+            (8, value)
+        } else {
+            (10, value)
+        };
+        if digits.is_empty() {
+            return None;
+        }
+        let mut n = 0u64;
+        let mut truncated = None;
+        for (index, ch) in digits.char_indices() {
+            if ch == '_' {
+                continue;
+            }
+            let digit = u64::from(ch.to_digit(radix)?);
+            if truncated.is_some() {
+                continue;
+            }
+            let next = n.wrapping_mul(radix.into()).wrapping_add(digit);
+            if next < n {
+                truncated = Some(index);
+            } else {
+                n = next;
+            }
+        }
+        if truncated.is_none()
+            && (negative || !unsigned || explicit_base.is_some())
+            && n > i64::MAX as u64
+        {
+            n /= u64::from(radix);
+            truncated = Some(digits.len() - 1);
+        }
+        if let Some(count) = truncated {
+            self.report_at(
+                Fault::error(format!("number truncated after {count} digits: {digits}")),
+                fds,
+                self.line,
+            );
+        }
+        Some(if negative {
+            (n as i64).wrapping_neg()
+        } else {
+            n as i64
+        })
+    }
+
+    fn printf_number(&mut self, spec: u8, arg: &[u8], fds: &Descriptors) -> Result<Number> {
+        if let [b'\'' | b'"', rest @ ..] = arg {
+            let mut code = i64::from(rest.first().copied().unwrap_or(0));
+            if self.options.contains_id(opt!("multibyte"))
+                && let Some(c) = rest
+                    .utf8_chunks()
+                    .next()
+                    .and_then(|s| s.valid().chars().next())
+            {
+                code = i64::from(u32::from(c));
+            }
+            return Ok(Number::Int(code));
+        }
+        let text = String::from_utf8_lossy(arg);
+        if b"feEgG".contains(&spec) {
+            let literal = text.trim_start();
+            if let Ok(f) = literal.parse() {
+                return Ok(Number::Float(f));
+            }
+            if let Some(hex) = literal
+                .strip_prefix("0x")
+                .or_else(|| literal.strip_prefix("0X"))
+                && let Ok(n) = u64::from_str_radix(hex, 16)
+            {
+                return Ok(Number::Float(n as f64));
+            }
+        } else if let Some(n) = self.printf_integer(&text, b"uoxX".contains(&spec), fds) {
+            return Ok(Number::Int(n));
+        }
+        self.math(&text)
+    }
+
+    fn printf_count(&mut self, arg: &[u8], count: usize, fds: &Descriptors) -> Result<()> {
+        let name = String::from_utf8_lossy(arg);
+        if crate::params::identifier(&name) && self.get(&name).is_none() {
+            let mut param = self.current(&name);
+            param.number = crate::params::Numeric::Integer(10);
+            self.store_param(&name, param, fds)?;
+        }
+        self.assign(
+            &name,
+            Data::Scalar(count.to_string().into_bytes()),
+            false,
+            fds,
+        )
+    }
+
     pub fn print_formatted(
         &mut self,
         name: &str,
         mut args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
-        let mut fd = 1;
-        let mut explicit_fd = false;
+        let mut descriptor = None;
         let mut prompt = false;
-        let mut coprocess = None;
+        let mut pipe = false;
+        let mut echo_options = false;
+        let mut echo_escape = false;
+        let mut split_history = false;
         let mut mode = vec![];
         let mut fmt = None;
         let mut sort = false;
@@ -298,12 +438,20 @@ impl Shell<'_> {
         let mut tab_stops = None;
         let mut across = false;
         let mut abbreviate = false;
-        let mut pattern = None;
+        let mut filter = false;
         let mut destination = None;
         let mut history = false;
         let mut editor_stack = false;
         let mut status = 0;
         if name == "printf" {
+            if let [flag] = args
+                && flag == b"-v"
+            {
+                return Err(Fault {
+                    builtin: Some("printf"),
+                    ..Fault::error("argument expected: -v")
+                });
+            }
             if let [flag, key, rest @ ..] = args
                 && flag == b"-v"
             {
@@ -321,6 +469,14 @@ impl Shell<'_> {
             args = a;
         } else {
             while let Some((arg, tail)) = args.split_first() {
+                // After -R only echo options are consumed, unless -f is active.
+                if echo_options
+                    && !arg
+                        .strip_prefix(b"-")
+                        .is_some_and(|f| f.iter().all(|c| b"ne".contains(c)))
+                {
+                    break;
+                }
                 if arg.starts_with(b"-") && arg.iter().all(|&c| c == b'-') {
                     args = tail;
                     break;
@@ -332,66 +488,28 @@ impl Shell<'_> {
                     break;
                 }
                 args = tail;
+                let echo_word = echo_options;
                 for (i, &flag) in flags.iter().enumerate() {
                     match flag {
-                        b'n' | b'l' | b'r' => mode.push(flag),
-                        b'R' => mode.push(b'r'),
-                        b'p' => coprocess = Some(self.coprocess_fd(true)?),
+                        b'n' | b'l' | b'r' | b'b' => mode.push(flag),
+                        b'R' => echo_options = true,
+                        b'e' if echo_word => echo_escape = true,
+                        b'p' => pipe = true,
+                        b'm' => filter = true,
+                        b'S' => split_history = true,
                         b'N' => nul = true,
                         b'a' => across = true,
-                        b'c' => auto_columns = true,
-                        b'C' | b'x' | b'X' => {
-                            let mut count = &flags[i + 1..];
-                            if count.is_empty() {
-                                let (v, t) = args.split_first().ok_or_else(|| {
-                                    Fault::error(format!("argument expected: -{}", flag as char))
-                                })?;
-                                count = v;
-                                args = t;
-                            }
-                            if flag == b'C' {
-                                columns = Some(count);
-                            } else if flag == b'X' || tab_stops.is_none() {
-                                tab_stops = Some((count, flag == b'X'));
-                            }
-                            break;
-                        }
                         b's' => history = true,
                         b'z' => editor_stack = true,
-                        b'o' => sort = true,
-                        b'O' => {
+                        b'o' | b'O' => {
                             sort = true;
-                            reverse = true;
+                            reverse |= flag == b'O';
                         }
                         b'i' => insensitive = true,
                         b'D' => abbreviate = true,
                         b'P' => prompt = true,
-                        b'u' => {
-                            coprocess = None;
-                            explicit_fd = true;
-                            let remaining = &flags[i + 1..];
-                            let digits = if !remaining.is_empty() {
-                                remaining
-                            } else {
-                                let (v, t) = args
-                                    .split_first()
-                                    .ok_or_else(|| Fault::error("descriptor required"))?;
-                                args = t;
-                                v
-                            };
-                            fd = std::str::from_utf8(digits)
-                                .ok()
-                                .and_then(|v| v.parse().ok())
-                                .ok_or_else(|| Fault {
-                                    builtin: Some("print"),
-                                    ..Fault::error(format!(
-                                        "number expected after -u: {}",
-                                        String::from_utf8_lossy(digits)
-                                    ))
-                                })?;
-                            break;
-                        }
-                        b'f' | b'm' | b'v' => {
+                        b'c' => auto_columns = true,
+                        b'C' | b'x' | b'X' | b'u' | b'f' | b'v' => {
                             // The remainder of a clustered option is the operand.
                             // `print -fC2` formats with "C2"; it does not set columns.
                             let mut operand = &flags[i + 1..];
@@ -406,43 +524,104 @@ impl Shell<'_> {
                             match flag {
                                 b'f' => fmt = Some(operand),
                                 b'v' => destination = Some(operand),
-                                _ => pattern = Some(operand),
+                                b'C' => columns = Some(operand),
+                                b'u' => descriptor = Some(operand),
+                                b'X' => tab_stops = Some((operand, true)),
+                                _ => {
+                                    tab_stops.get_or_insert((operand, false));
+                                }
                             }
                             break;
                         }
                         _ => {
-                            return Err(Fault::unsupported(format!(
-                                "print option -{}",
-                                flag as char
-                            )));
+                            return Err(print_error(format!("bad option: -{}", flag as char)));
                         }
                     }
                 }
-            }
-        }
-        let mut values = args.to_vec();
-        if let Some(p) = pattern {
-            let pattern = self.compile_pattern(p)?;
-            values.retain(|s| pattern.matches(s));
-            if values.is_empty() {
-                return Ok(0);
+                if fmt.is_some() {
+                    echo_options = false;
+                }
             }
         }
         let column_mode = auto_columns || columns.is_some();
-        if column_mode && (history || editor_stack) {
-            return Err(Fault::error("-c or -C not allowed with -s, -S, or -z"));
+        let captures = [history, split_history, editor_stack, destination.is_some()];
+        if captures.iter().filter(|&&on| on).count() > 1 {
+            return Err(print_error("only one of -s, -S, -v, or -z allowed"));
         }
-        if explicit_fd && coprocess.is_none() && platform::file(fds, fd).is_err() {
-            return Err(Fault {
+        if column_mode && (history || split_history || editor_stack) {
+            return Err(print_error("-c or -C not allowed with -s, -S, or -z"));
+        }
+        if (descriptor.is_some() || pipe) && captures.contains(&true) {
+            return Err(print_error("-p or -u not allowed with -s, -S, -v, or -z"));
+        }
+        let columns = columns
+            .map(|count| {
+                let count = String::from_utf8_lossy(count);
+                let n = count
+                    .parse::<i32>()
+                    .map_err(|_| print_error(format!("number expected after -C: {count}")))?;
+                if n <= 0 {
+                    return Err(print_error(format!("invalid number of columns: {count}")));
+                }
+                Ok(n as usize)
+            })
+            .transpose()?;
+        // -m takes the first non-option word, even when more flags follow -m.
+        let mut values = if filter {
+            let (p, args) = args
+                .split_first()
+                .ok_or_else(|| print_error("no pattern specified"))?;
+            let mut values = args.to_vec();
+            let pattern = self.compile_pattern(p).map_err(|e| Fault {
                 builtin: Some("print"),
-                ..Fault::error(format!("bad file number: {fd}"))
-            });
+                ..e
+            })?;
+            values.retain(|s| pattern.matches(s));
+            if fmt.is_some() && values.is_empty() {
+                return Ok(0);
+            }
+            values
+        } else {
+            args.to_vec()
+        };
+        let coprocess = if pipe || descriptor == Some(b"p") {
+            Some(
+                self.coprocess_fd(true)
+                    .map_err(|_| print_error("-p: no coprocess"))?,
+            )
+        } else {
+            None
+        };
+        let mut fd = 1;
+        if let Some(digits) = descriptor
+            && coprocess.is_none()
+        {
+            let digits = String::from_utf8_lossy(digits);
+            fd = digits
+                .parse()
+                .map_err(|_| print_error(format!("number expected after -u: {digits}")))?;
+            if platform::file(fds, fd).is_err() {
+                return Err(print_error(format!("bad file number: {fd}")));
+            }
         }
         let raw = mode.contains(&b'r');
-        if fmt.is_none() && !raw && (sort || prompt || column_mode) {
+        if fmt.is_none() && (echo_escape || !(raw || echo_options)) {
+            // A native Windows HOME can contain escape introducers such as
+            // backslash-U. Protect that prefix before interpreting the rest.
+            #[cfg(windows)]
+            if abbreviate {
+                self.abbreviate_home(&mut values);
+            }
+            let escape_mode = if mode.contains(&b'b') {
+                EscapeMode::Bindkey
+            } else if echo_escape {
+                EscapeMode::Echo
+            } else {
+                EscapeMode::Print
+            };
             for (i, value) in values.iter_mut().enumerate() {
                 let mut decoded = vec![];
-                let stop = escapes(value, &mut decoded, false);
+                let stop = decode_escapes(value, &mut decoded, escape_mode);
                 *value = decoded;
                 if stop {
                     values.truncate(i + 1);
@@ -450,7 +629,6 @@ impl Shell<'_> {
                     break;
                 }
             }
-            mode.push(b'r');
         }
         if prompt {
             for value in &mut values {
@@ -484,22 +662,23 @@ impl Shell<'_> {
                 values.reverse();
             }
         }
-        if history && fmt.is_none() {
-            if !mode.contains(&b'r') {
-                for v in &mut values {
-                    let mut decoded = vec![];
-                    escapes(v, &mut decoded, false);
-                    *v = decoded;
-                }
+        if (history || split_history) && fmt.is_none() {
+            if split_history && values.len() > 1 {
+                return Err(print_error("option -S takes a single argument"));
             }
             self.history_settings()?;
-            let event = self.history.inject_words(&values);
+            let event = if split_history {
+                self.history
+                    .inject(values.first().map_or(&[], Vec::as_slice))
+            } else {
+                self.history.inject_words(&values)
+            };
             if event == self.active_event {
                 self.active_event = None;
             }
             return Ok(0);
         }
-        let mode_no_newline = mode.contains(&b'n');
+
         let mut fields = destination
             .filter(|key| {
                 fmt.is_some()
@@ -511,17 +690,19 @@ impl Shell<'_> {
             .map(|_| Vec::new());
         let bytes = if let Some(fmt) = fmt {
             let mut bytes = vec![];
-            let result = self.printf(fmt, &values, fds, &mut bytes, raw, fields.as_mut());
+            let result = self.printf(fmt, &values, fds, &mut bytes, &mode, fields.as_mut());
             if let Ok(code) = result {
                 status = code;
-            } else if let Err(e) = result {
-                if destination.is_none() {
-                    coprocess
-                        .as_deref()
-                        .map_or_else(|| platform::file(fds, fd), Ok)?
-                        .write_all(&bytes)?;
+            } else if let Err(mut e) = result {
+                if name == "print" && e.builtin == Some("printf") {
+                    e.builtin = Some("print");
                 }
-                return Err(e);
+                // A bad directive discards captured output. On a stream,
+                // diagnose the directive before flushing the prefix.
+                status = self.report_at(e, fds, self.line);
+                if history || editor_stack || destination.is_some() {
+                    return Ok(status);
+                }
             }
             bytes
         } else if column_mode {
@@ -530,15 +711,7 @@ impl Shell<'_> {
                 .iter()
                 .map(|v| if multibyte { column_width(v) } else { v.len() })
                 .collect();
-            let (cols, width) = if let Some(count) = columns {
-                let count = String::from_utf8_lossy(count);
-                let cols = count
-                    .parse::<i32>()
-                    .map_err(|_| Fault::error(format!("number expected after -C: {count}")))?;
-                if cols <= 0 {
-                    return Err(Fault::error(format!("invalid number of columns: {count}")));
-                }
-                let cols = cols as usize;
+            let (cols, width) = if let Some(cols) = columns {
                 let rows = values.len().div_ceil(cols);
                 // Only cells before the final column need padding.
                 let width = widths
@@ -559,6 +732,8 @@ impl Shell<'_> {
             } else {
                 let screen = String::from_utf8_lossy(&self.current("COLUMNS").data.scalar())
                     .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n != 0)
                     .unwrap_or(80);
                 let cell = widths.iter().max().copied().unwrap_or(0) + 2;
                 ((screen.saturating_add(1) / cell).max(1), cell)
@@ -581,69 +756,52 @@ impl Shell<'_> {
                 out.push(if nul { 0 } else { b'\n' });
             }
             out
-        } else if let Some((width, all)) = tab_stops {
-            let width = String::from_utf8_lossy(width);
-            let width = width
-                .parse::<i32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| {
-                    Fault::error(format!("positive integer expected after -x: {width}"))
-                })? as usize;
+        } else if editor_stack {
+            values.join(&b' ')
+        } else {
+            let tabs = tab_stops
+                .map(|(width, all)| {
+                    let width = String::from_utf8_lossy(width);
+                    width
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .map(|n| (n as usize, all))
+                        .ok_or_else(|| {
+                            print_error(format!("positive integer expected after -x: {width}"))
+                        })
+                })
+                .transpose()?;
+            let end = if nul { 0 } else { b'\n' };
+            let lines = mode.contains(&b'l');
+            let separator = if lines {
+                b'\n'
+            } else if nul {
+                0
+            } else {
+                b' '
+            };
             let mut column = 0;
             let mut out = Vec::new();
-            let mut terminated = false;
             for (index, value) in values.iter().enumerate() {
                 if index != 0 {
-                    if mode.contains(&b'l') {
-                        out.push(b'\n');
+                    out.push(separator);
+                    if lines {
                         column = 0;
-                    } else if nul {
-                        out.push(0);
-                    } else {
-                        out.push(b' ');
+                    } else if !nul {
                         column += 1;
                     }
                 }
-                let mut decoded = Vec::new();
-                let bytes = if mode.contains(&b'r') {
-                    value
+                if let Some((width, all)) = tabs {
+                    expand_tabs(value, width, all, &mut column, &mut out)?;
                 } else {
-                    terminated = escapes(value, &mut decoded, false);
-                    &decoded
-                };
-                expand_tabs(bytes, width, all, &mut column, &mut out)?;
-                if terminated {
-                    break;
+                    out.extend(value);
                 }
             }
-            if !mode_no_newline && !terminated {
-                out.push(if nul { 0 } else { b'\n' });
+            if !mode.contains(&b'n') && (destination.is_none() || lines) {
+                out.push(end);
             }
             out
-        } else if nul {
-            let mut out = vec![];
-            for arg in &values {
-                if mode.contains(&b'r') {
-                    out.extend(arg);
-                } else if escapes(arg, &mut out, false) {
-                    break;
-                }
-                out.push(0);
-            }
-            if mode.contains(&b'n') {
-                out.pop();
-            }
-            out
-        } else {
-            let mut argv = vec![];
-            if !mode.is_empty() {
-                mode.insert(0, b'-');
-                argv.push(mode);
-            }
-            argv.push(b"--".into());
-            argv.extend(values);
-            output(false, &argv)?
         };
         if history {
             self.history_settings()?;
@@ -651,23 +809,17 @@ impl Shell<'_> {
             if event == self.active_event {
                 self.active_event = None;
             }
-        } else if editor_stack || destination.is_some() {
-            let mut v = bytes;
-            if fmt.is_none() && !column_mode && !mode_no_newline && v.last() == Some(&b'\n') {
-                v.pop();
-            }
-            if editor_stack {
-                let cursor = String::from_utf8_lossy(&v).chars().count();
-                self.line_stack().push((v, cursor));
-            } else if let Some(key) = destination {
-                let data = if let Some(mut fields) = fields.filter(|f| !f.is_empty()) {
-                    fields.push(v);
-                    Data::Array(fields)
-                } else {
-                    Data::Scalar(v)
-                };
-                self.assign(&String::from_utf8_lossy(key), data, false, fds)?;
-            }
+        } else if editor_stack {
+            let cursor = String::from_utf8_lossy(&bytes).chars().count();
+            self.line_stack().push((bytes, cursor));
+        } else if let Some(key) = destination {
+            let data = if let Some(mut fields) = fields.filter(|f| !f.is_empty()) {
+                fields.push(bytes);
+                Data::Array(fields)
+            } else {
+                Data::Scalar(bytes)
+            };
+            self.assign(&String::from_utf8_lossy(key), data, false, fds)?;
         } else if let Some(mut out) = coprocess.as_deref() {
             out.write_all(&bytes)?;
         } else {
@@ -681,10 +833,18 @@ impl Shell<'_> {
         args: &[Vec<u8>],
         fds: &Descriptors,
         out: &mut Vec<u8>,
-        once: bool,
+        mode: &[u8],
         mut fields: Option<&mut Vec<Vec<u8>>>,
     ) -> Result<i32> {
         let mut status = 0;
+        let bindkey = mode.contains(&b'b');
+        let mut decoded = Vec::new();
+        let fmt = if bindkey {
+            decode_escapes(fmt, &mut decoded, EscapeMode::Bindkey);
+            decoded.as_slice()
+        } else {
+            fmt
+        };
         let mut offset = 0;
         loop {
             let begin = out.len();
@@ -698,19 +858,26 @@ impl Shell<'_> {
                         .iter()
                         .position(|&b| b == b'%')
                         .unwrap_or(fmt.len() - i);
-                    if decode_escapes(&fmt[i..i + n], out, EscapeMode::PrintfFormat) {
+                    if bindkey {
+                        out.extend_from_slice(&fmt[i..i + n]);
+                    } else if decode_escapes(&fmt[i..i + n], out, EscapeMode::PrintfFormat) {
                         return Ok(status);
                     }
                     i += n;
                     continue;
                 }
+                let start = i;
                 i += 1;
                 if fmt.get(i) == Some(&b'%') {
                     out.push(b'%');
                     i += 1;
                     continue;
                 }
-                let position = format_position(fmt, &mut i, remaining.len())?;
+                let position = if fmt.get(i) == Some(&b'0') {
+                    None
+                } else {
+                    format_position(fmt, &mut i, remaining.len())?
+                };
                 let mut flags = vec![];
                 while fmt.get(i).is_some_and(|b| b"-+0 #'".contains(b)) {
                     flags.push(fmt[i]);
@@ -723,9 +890,13 @@ impl Shell<'_> {
                         next = field + 1;
                         used = used.max(field + 1);
                         let value = remaining.get(field).map_or(&[][..], Vec::as_slice);
-                        return self
+                        return Ok(self
                             .math(&String::from_utf8_lossy(value))
-                            .map(|v| v.integer());
+                            .map(|n| n.integer() as i32 as i64)
+                            .unwrap_or_else(|e| {
+                                status = self.report_at(e, fds, self.line);
+                                0
+                            }));
                     }
                     let start = *i;
                     while fmt.get(*i).is_some_and(u8::is_ascii_digit) {
@@ -746,11 +917,13 @@ impl Shell<'_> {
                 if width.unsigned_abs() > 1_000_000 || precision.is_some_and(|p| p > 1_000_000) {
                     return Err(Fault::error("format width or precision too large"));
                 }
-                let spec = *fmt.get(i).filter(|&&c| c != 0).ok_or_else(|| Fault {
-                    builtin: Some("printf"),
-                    ..Fault::error("%: invalid directive")
-                })?;
-                i += 1;
+                if matches!(fmt.get(i), Some(b'l' | b'L' | b'h')) {
+                    i += 1;
+                }
+                let spec = fmt.get(i).copied().unwrap_or(0);
+                if spec != 0 {
+                    i += 1;
+                }
                 let field = position.unwrap_or_else(|| {
                     next += 1;
                     next - 1
@@ -760,40 +933,52 @@ impl Shell<'_> {
                 let mut stop = false;
                 let mut text = match spec {
                     b's' => arg.to_vec(),
-                    b'q' if field < remaining.len() => expansion::quote_bytes(arg),
+                    b'q' if field < remaining.len() => expansion::quote_parameter(
+                        arg,
+                        self.options.contains_id(opt!("extendedglob")),
+                        "#^",
+                    ),
                     b'q' => Vec::new(),
                     b'b' => {
                         let mut out = vec![];
-                        stop = decode_escapes(arg, &mut out, EscapeMode::PercentB);
+                        stop = decode_escapes(
+                            arg,
+                            &mut out,
+                            if bindkey {
+                                EscapeMode::Bindkey
+                            } else {
+                                EscapeMode::PercentB
+                            },
+                        );
                         out
                     }
                     b'c' => vec![arg.first().copied().unwrap_or(0)],
                     b'n' => {
-                        self.assign(
-                            &String::from_utf8_lossy(arg),
-                            Data::Scalar((out.len() - begin).to_string().into_bytes()),
-                            false,
-                            fds,
-                        )?;
+                        if field < remaining.len()
+                            && let Err(e) = self.printf_count(arg, out.len() - begin, fds)
+                        {
+                            // The assignment error stops the enclosing input.
+                            // eval returns the error, while a top-level printf
+                            // retains the status of its conversions.
+                            let code = self.report_at(e, fds, self.line);
+                            if self.in_eval {
+                                status = code;
+                            }
+                            self.abort_expansion();
+                        }
                         continue;
                     }
-                    b'd' | b'i' | b'u' | b'o' | b'X' | b'x' | b'f' | b'F' | b'e' | b'E' | b'g'
-                    | b'G' => {
-                        let n = if arg.first().is_some_and(|&b| matches!(b, b'\'' | b'"')) {
-                            crate::arithmetic::Number::Int(i64::from(*arg.get(1).unwrap_or(&0)))
-                        } else if matches!(spec, b'f' | b'F' | b'e' | b'E' | b'g' | b'G')
-                            && let Ok(constant) =
-                                String::from_utf8_lossy(arg).trim_start().parse::<f64>()
-                        {
-                            crate::arithmetic::Number::Float(constant)
-                        } else {
-                            self.math(&String::from_utf8_lossy(arg))
-                                .unwrap_or_else(|e| {
-                                    status = self.report_at(e, fds, self.line);
-                                    crate::arithmetic::Number::Int(0)
-                                })
+                    b'd' | b'i' | b'u' | b'o' | b'X' | b'x' | b'f' | b'e' | b'E' | b'g' | b'G' => {
+                        let n = self.printf_number(spec, arg, fds).unwrap_or_else(|e| {
+                            status = self.report_at(e, fds, self.line);
+                            Number::Int(0)
+                        });
+                        let d = match n {
+                            Number::Float(f) if !f.is_finite() || f >= -(i64::MIN as f64) => {
+                                i64::MIN
+                            }
+                            _ => n.integer(),
                         };
-                        let d = n.integer();
                         let f = n.float();
                         let p = precision.unwrap_or(6);
                         let mut s = match spec {
@@ -803,14 +988,17 @@ impl Shell<'_> {
                             b'x' => format!("{d:x}"),
                             b'X' => format!("{d:X}"),
                             _ if !f.is_finite() => {
-                                if spec.is_ascii_uppercase() {
-                                    f.to_string().to_ascii_uppercase()
+                                out.extend_from_slice(if f.is_nan() {
+                                    b"nan"
+                                } else if f.is_sign_negative() {
+                                    b"-inf"
                                 } else {
-                                    f.to_string().to_ascii_lowercase()
-                                }
+                                    b"inf"
+                                });
+                                continue;
                             }
                             b'g' | b'G' => general_float(f, p, flags.contains(&b'#'), spec == b'G'),
-                            b'f' | b'F' => format!("{f:.p$}"),
+                            b'f' => format!("{f:.p$}"),
                             _ => {
                                 let s = format!("{f:.p$e}");
                                 if let Some((m, e)) = s.split_once('e') {
@@ -835,15 +1023,18 @@ impl Shell<'_> {
                                 s.insert_str(prefix, &"0".repeat(p.saturating_sub(digits)));
                             }
                         }
-                        if flags.contains(&b'#') && d != 0 {
+                        if flags.contains(&b'#') {
                             match spec {
-                                b'x' => s.insert_str(0, "0x"),
-                                b'X' => s.insert_str(0, "0X"),
-                                b'o' => s.insert(0, '0'),
+                                b'x' if d != 0 => s.insert_str(0, "0x"),
+                                b'X' if d != 0 => s.insert_str(0, "0X"),
+                                b'o' if !s.starts_with('0') => s.insert(0, '0'),
+                                b'f' | b'e' | b'E' | b'g' | b'G' if !s.contains('.') => {
+                                    s.insert(s.find(['e', 'E']).unwrap_or(s.len()), '.');
+                                }
                                 _ => {}
                             }
                         }
-                        if !s.starts_with('-') && b"difFeEgG".contains(&spec) {
+                        if !s.starts_with('-') && b"difeEgG".contains(&spec) {
                             if flags.contains(&b'+') {
                                 s.insert(0, '+');
                             } else if flags.contains(&b' ') {
@@ -855,7 +1046,10 @@ impl Shell<'_> {
                     _ => {
                         return Err(Fault {
                             builtin: Some("printf"),
-                            ..Fault::error(format!("%{}: invalid directive", spec as char))
+                            ..Fault::error(format!(
+                                "{}: invalid directive",
+                                String::from_utf8_lossy(&fmt[start..i])
+                            ))
                         });
                     }
                 };
@@ -888,9 +1082,9 @@ impl Shell<'_> {
                 let padding = (width.unsigned_abs() as usize).saturating_sub(length);
                 if width < 0 || flags.contains(&b'-') {
                     text.resize(text.len() + padding, b' ');
-                } else if precision.is_none()
+                } else if (precision.is_none() || b"feEgG".contains(&spec))
                     && flags.contains(&b'0')
-                    && b"diuoxXfFeEgG".contains(&spec)
+                    && b"diuoxXfeEgG".contains(&spec)
                 {
                     let sign = usize::from(matches!(text.first(), Some(b'-' | b'+' | b' ')));
                     let radix = usize::from(
@@ -909,7 +1103,7 @@ impl Shell<'_> {
                     return Ok(status);
                 }
             }
-            if once || used == 0 || used >= remaining.len() {
+            if mode.contains(&b'r') || used == 0 || used >= remaining.len() {
                 break;
             }
             // Array destinations get one element per pass only when the format repeats.
@@ -1041,3 +1235,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/print_differential.rs"]
+mod print_differential;

@@ -6,8 +6,8 @@ pub(crate) use permissions::{chmod, masked_open, mkdir};
 mod limits;
 pub(crate) use limits::validate_limit;
 pub(crate) use permissions::{
-    ancestor_access, check_access, file_access, handle_access, id_name, identity, identity_name,
-    owned,
+    ancestor_access, check_access, check_handle_access, file_access, handle_access, handle_owned,
+    id_name, identity, identity_name, owned,
 };
 pub(crate) use permissions::{
     check_history_replacement, create_private_history, private_history, same_history_file,
@@ -2220,7 +2220,7 @@ pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
     list_streams(&file)
 }
 
-pub(super) fn locate_open_directory(file: &std::fs::File) -> std::io::Result<PathBuf> {
+pub(crate) fn open_file_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut buffer = vec![0u16; 1024];

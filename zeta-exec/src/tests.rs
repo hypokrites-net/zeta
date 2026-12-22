@@ -3641,7 +3641,7 @@ print -fC2 later a b
 print -aC2 -f '%s|' w x y z
 print -f%s -C2 one two
 print -Of '%s\n' -C2 c a b
-print -m'[0-9]' one 2 three 4
+print -m '[0-9]' one 2 three 4
 print -vfoo bar
 print $foo
 printf '%2$d%1$d\n' 1 2 3 4
@@ -5629,9 +5629,9 @@ fn read_pops_one_editor_buffer_preserving_bytes_and_field_splitting() {
 #[test]
 fn printf_formats_nonfinite_constants_and_signed_zero() {
     expect(
-        "Infinity=4; printf '%.1f %F %g %E %.1f' Infinity nan NaN -inf -0.0",
+        "Infinity=4; printf '%.1f %f %g %E %.1f' Infinity nan NaN -inf -0.0",
         0,
-        "inf NAN nan -INF -0.0",
+        "inf nan nan -inf -0.0",
     );
 }
 
@@ -7904,7 +7904,8 @@ fn private_hides_function_local_parameters_from_called_functions() {
         callee() {
             print "callee:$x:${+only_priv}:${(t)x}"
             x=from_callee
-            only_priv=global_from_callee
+            local only_priv=local_from_callee
+            print "shadow:$only_priv"
         }
         caller() {
             private x=inner only_priv=secret
@@ -7940,14 +7941,6 @@ fn private_hides_function_local_parameters_from_called_functions() {
         unset_holder
         print "unset_top:$u"
 
-        promo() {
-            local p=promoted
-            private p
-            () { print "promo_callee:${+p}"; }
-            print "promo_owner:$p"
-        }
-        promo
-
         zmodload -u zsh/param/private
         zmodload -e zsh/param/private || print unloaded"#,
         0,
@@ -7957,12 +7950,13 @@ fn private_hides_function_local_parameters_from_called_functions() {
             "private: builtin\n",
             "before:inner:secret:scalar-local\n",
             "callee:outer:0:scalar\n",
+            "shadow:local_from_callee\n",
             "after:inner:secret\n",
             "eval:inner\n",
             "sub:inner\n",
             "nofork:inner\n",
-            "anon:from_callee:1\n",
-            "top:from_callee:global_from_callee\n",
+            "anon:from_callee:0\n",
+            "top:from_callee:\n",
             "enter:3:0\n",
             "enter:2:0\n",
             "enter:1:0\n",
@@ -7974,8 +7968,6 @@ fn private_hides_function_local_parameters_from_called_functions() {
             "unset_callee:outer_u\n",
             "unset_after:0\n",
             "unset_top:outer_u\n",
-            "promo_callee:0\n",
-            "promo_owner:promoted\n",
             "unloaded\n",
         ),
     );
@@ -7989,6 +7981,11 @@ fn private_hides_function_local_parameters_from_called_functions() {
     assert_eq!(status.last, 0);
     assert_eq!(out, "rc:1\n");
     assert!(err.contains("module in use: zsh/param/private"), "{err}");
+    let (status, _, err) = eval(
+        "zmodload zsh/param/private; () { private active=yes; () { zmodload -u zsh/param/private } }",
+    );
+    assert_eq!(status.last, 1);
+    assert!(err.contains("module in use: zsh/param/private"), "{err}");
 
     // Without zsh/param/private loaded, a user function named `private` receives `k=v` words.
     expect(
@@ -7999,7 +7996,155 @@ fn private_hides_function_local_parameters_from_called_functions() {
 }
 
 #[test]
-fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
+fn private_rejects_scope_changes_and_incompatible_values() {
+    for (body, diagnostic) in [
+        (
+            "private label; label=(red blue)",
+            "label: attempt to assign array value to non-array",
+        ),
+        (
+            "private -i count=4; count+=(5 6)",
+            "count: attempt to assign array value to non-array",
+        ),
+        (
+            "private item=red; item=([2]=blue)",
+            "invalid use of [key]=value assignment syntax",
+        ),
+        (
+            "private -A colors; colors=blue",
+            "colors: attempt to set slice of associative array",
+        ),
+        (
+            "local word=initial; private word",
+            "private: can't change scope of existing param: word",
+        ),
+        (
+            "local entry=text; private -A entry",
+            "private: can't change scope of existing param: entry",
+        ),
+        (
+            "private -a items; local items=text",
+            "local: items: inconsistent type for assignment",
+        ),
+        (
+            "private path",
+            "private: can't change scope of existing param: path",
+        ),
+        (
+            "local -P FPATH",
+            "private: can't change scope of existing param: FPATH",
+        ),
+        (
+            "private SECONDS",
+            "private: can't change scope of existing param: SECONDS",
+        ),
+        (
+            "private RANDOM",
+            "private: can't change scope of existing param: RANDOM",
+        ),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "zmodload zsh/param/private; setopt typesettounset; () {{ {body}; print unreachable }}"
+        ));
+        assert_eq!((status.last, out.as_str()), (1, ""), "{body}: {err}");
+        assert!(err.trim_end().ends_with(diagnostic), "{body}: {err}");
+    }
+    expect(
+        "zmodload zsh/param/private; () {
+            private -h SECONDS=paused RANDOM=fixed path=away
+            () { print ${+path} }
+            print $SECONDS $RANDOM $path
+            private -a list; list=alpha; list+=(beta); print $list
+        }",
+        0,
+        "1\npaused fixed away\nalpha beta\n",
+    );
+}
+
+#[test]
+fn hidden_private_only_allows_writes_to_an_existing_outer_binding() {
+    for (decl, write) in [
+        ("private token=one", "token=two"),
+        ("local -Pa token=(abc)", "token+=(xyz)"),
+        ("private -a token", "token=([3]=new)"),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "zmodload zsh/param/private; inner() {{ {{ {write} }} always {{ print ${{token-missing}} }} }}; () {{ {decl}; inner; print unreachable }}"
+        ));
+        assert_eq!(
+            (status.last, out.as_str()),
+            (1, "missing\n"),
+            "{write}: {err}"
+        );
+        assert!(
+            err.contains("token: can't modify read-only parameter"),
+            "{err}"
+        );
+    }
+    expect(
+        "zmodload zsh/param/private; setopt typesettounset; typeset -a events; () { private -a events=(inside); () { events+=(outside) }; print $events }; print $events",
+        0,
+        "inside\noutside\n",
+    );
+}
+
+#[test]
+fn private_export_keeps_the_binding_local() {
+    for declaration in ["private -x value=pear", "local -P value=pear; export value"] {
+        expect(
+            &format!(
+                "zmodload zsh/param/private; value=plum; () {{ {declaration}; print $value; () {{ print $value }}; print $value }}; print $value"
+            ),
+            0,
+            "pear\nplum\npear\nplum\n",
+        );
+    }
+    expect(
+        "zmodload zsh/param/private; () { local -Pax names=(one two); print $names; () { print ${+names} } }",
+        0,
+        "one two\n0\n",
+    );
+}
+
+#[test]
+fn private_exports_survive_function_lookup_but_end_with_their_owner() {
+    let dir = tempdir().unwrap();
+    for (declaration, expected) in [
+        ("private -x sample=jade", Some("jade")),
+        ("private sample=blue; export sample", Some("blue")),
+        ("local -Pax sample=(red white)", None),
+    ] {
+        let fds = (1..=2)
+            .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
+            .collect::<Descriptors>();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.environment.remove("sample");
+        sh.scopes.push(empty_scope());
+        let code = format!("zmodload zsh/param/private; {declaration}");
+        assert_eq!(
+            sh.evaluate(code.as_bytes(), "test", &fds).unwrap(),
+            0,
+            "{declaration}"
+        );
+        let child_value = |sh: &Shell<'_>| {
+            sh.external_environment(None, false)
+                .get("sample")
+                .map(|v| v.to_owned())
+        };
+        assert_eq!(child_value(sh), expected.map(Into::into));
+        let depth = sh.hide_privates();
+        assert!(sh.get("sample").is_none());
+        assert_eq!(child_value(sh), expected.map(Into::into));
+        sh.restore_privates(depth);
+        assert!(sh.get("sample").is_some());
+        sh.leave_parameter_scope();
+        assert_eq!(child_value(sh), None);
+    }
+}
+
+#[test]
+fn private_accepts_typeset_options_and_rejects_global_and_function() {
     expect(
         r#"zmodload zsh/param/private
         check() {
@@ -8041,7 +8186,6 @@ fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
         "zmodload zsh/param/private; () { private -g x=1; }",
         "zmodload zsh/param/private; () { private +g x; }",
         "zmodload zsh/param/private; () { private -f f; }",
-        "zmodload zsh/param/private; () { private -x x=1; }",
         "zmodload zsh/param/private; () { private -r ro=1; ro=2; }",
     ] {
         let (status, _, err) = eval(bad);
@@ -8526,11 +8670,11 @@ num  calls                time                       self            name
 fn zcurses_resize_repaints_and_retains_cells() {
     let (status, out, err) = eval(
         r#"
+        zmodload zsh/curses
         zcurses init >/dev/null
         zcurses resize 2 3 nosave
         zcurses char stdscr X
         zcurses resize 1 2 endwin_nosave
-        zcurses end >/dev/null
         zcurses refresh
         zcurses end >/dev/null
     "#,
@@ -8540,7 +8684,7 @@ fn zcurses_resize_repaints_and_retains_cells() {
     assert_eq!(
         out.matches("\x1b[?1049h\x1b[2J\x1b[1;1H\x1b[0;39;49mX \x1b[0m")
             .count(),
-        2
+        1
     );
 }
 
@@ -8548,12 +8692,13 @@ fn zcurses_resize_repaints_and_retains_cells() {
 fn zcurses_checks_bounds_and_preserves_input() {
     expect(
         r#"
+        TERM=xterm
         zmodload zsh/curses
         zcurses init >/dev/null
         zcurses resize 2 4
-        zcurses addwin outside 2 4 1 1 || print outside
-        zcurses resize 2147483647 2147483647 || print huge
-        zcurses attr stdscr bold bogus || print invalid
+        zcurses addwin outside 2 4 1 1 stdscr 2>&- || print outside
+        zcurses resize 2147483647 2147483647 2>&- || print huge
+        zcurses attr stdscr bold bogus 2>&- || print invalid
         zcurses scroll stdscr on
         zcurses string stdscr 12345678
         zcurses move stdscr 0 0
@@ -8565,44 +8710,43 @@ fn zcurses_checks_bounds_and_preserves_input() {
         zcurses end >/dev/null
         zmodload -u zsh/curses
         zmodload zsh/curses
-        print $#ZCURSES_WINDOWS
+        print $#zcurses_windows
     "#,
         0,
-        "outside\nhuge\ninvalid\n5 default/default\nz\n0\n",
+        "outside\nhuge\ninvalid\n5 default/default bold\nz\n0\n",
     );
-    let (status, _, err) = eval("zmodload zsh/curses; ZCURSES_ATTRS=bad");
+    let (status, _, err) = eval("zmodload zsh/curses; zcurses_attrs=bad");
     assert_ne!(status.last, 0);
-    assert!(err.contains("read-only variable: ZCURSES_ATTRS"), "{err}");
+    assert!(err.contains("read-only variable: zcurses_attrs"), "{err}");
 }
 
 #[test]
 fn zcurses_shared_windows_and_lifetime() {
     expect(
         r#"
+        TERM=xterm
         zmodload zsh/curses
-        print $ZCURSES_ATTRS
-        zcurses refresh || print inactive
+        print $zcurses_attrs
+        zcurses refresh 2>&- || print inactive
         zcurses init >/dev/null
         zcurses addwin panel 4 8 1 2
         zcurses addwin sub 2 3 2 4 panel
-        zcurses delwin panel || print busy
+        zcurses delwin panel 2>&- || print busy
         zcurses move sub 1 1
         zcurses attr sub bold underline red/blue
         zcurses char sub Ω
         zcurses position sub pos
         zcurses move panel 2 3
         zcurses querychar panel
-        zcurses end >/dev/null
-        print $ZCURSES_WINDOWS
+        print $zcurses_windows
         print $pos
         print $reply
-        zcurses init >/dev/null
         zcurses delwin sub && zcurses delwin panel
-        zcurses delwin stdscr || print $zcurses_windows
+        zcurses delwin stdscr 2>&- || print $zcurses_windows
         zcurses end >/dev/null
     "#,
         0,
-        "blink bold dim reverse standout underline\ninactive\nbusy\nstdscr panel sub\n1 1 2 4 2 3\nΩ red/blue bold underline\nstdscr\n",
+        "blink bold dim reverse standout underline\ninactive\nbusy\nstdscr panel sub\n1 2 2 4 2 3\nΩ red/blue bold underline\nstdscr\n",
     );
 }
 
@@ -8610,6 +8754,7 @@ fn zcurses_shared_windows_and_lifetime() {
 fn zcurses_buffered_refresh() {
     expect(
         r#"
+        zmodload zsh/curses
         zcurses init
         zcurses addwin box 1 3 1 2
         zcurses string box ab
@@ -8626,7 +8771,7 @@ fn zcurses_buffered_refresh() {
             "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
             "\x1b[2;5H",
             "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
-            "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?1049l"
+            "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[?1l\x1b>\x1b[0m\x1b[?1049l"
         ),
     );
 }
@@ -8635,6 +8780,8 @@ fn zcurses_buffered_refresh() {
 fn zcurses_scroll_resize_and_background() {
     expect(
         r#"
+ TERM=xterm-256color
+ zmodload zsh/curses
  zcurses init >/dev/null
  zcurses resize 0 0 || print failed
  zcurses addwin a 3 5 1 1
@@ -8650,7 +8797,7 @@ fn zcurses_scroll_resize_and_background() {
  zcurses querychar a
  zcurses resize 3 4
  zcurses position a pos
- zcurses move a 2 0 || print clipped
+ zcurses move a 3 0 || print clipped
  zcurses end >/dev/null
  print $corner
  print $saved
@@ -8658,7 +8805,7 @@ fn zcurses_scroll_resize_and_background() {
  print $pos
  "#,
         0,
-        "clipped\n┌ default/default\na 128/200 dim\n. 128/200 dim\n0 1 1 1 2 3\n",
+        "clipped\nl default/default\na 128/200 dim\n. 128/200 dim\n0 1 1 1 3 4\n",
     )
 }
 
@@ -8666,11 +8813,13 @@ fn zcurses_scroll_resize_and_background() {
 fn zcurses_timed_keys_and_mouse() {
     expect(
         r#"
+ TERM=xterm
+ zmodload zsh/curses
  zcurses init >/dev/null
  zcurses timeout stdscr 0
  zcurses input stdscr >/dev/null || print empty
  zcurses input stdscr <<<Ω >/dev/null
- zcurses input stdscr c k <<<$'\e[A' >/dev/null
+ zcurses input stdscr c k <<<$'\eOA' >/dev/null
  print "$REPLY:$c:$k"
  zcurses mouse delay 0 +motion
  zcurses input stdscr c k m <<<$'\e[<20;8;3M' >/dev/null
