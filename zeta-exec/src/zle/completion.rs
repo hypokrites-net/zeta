@@ -10,7 +10,7 @@ use crate::*;
 use std::ops::Range;
 mod commands;
 mod legacy;
-pub(crate) use legacy::Control;
+pub(crate) use legacy::Controls;
 
 // Decline the whole request at the limit. A truncated list can look like a
 // unique match and insert a different filename.

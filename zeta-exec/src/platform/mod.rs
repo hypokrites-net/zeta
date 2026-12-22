@@ -61,7 +61,7 @@ pub(crate) mod socket;
 pub(crate) use os::Pty;
 pub(crate) use os::{Child, pipe, read_event};
 pub(crate) use os::{cpu_times, resource_counters};
-pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set, xattr_system_error};
+pub(crate) use os::{xattr_get, xattr_list, xattr_remove, xattr_set};
 #[cfg(all(unix, test))]
 pub(crate) use unix::SIMULATE_FORK;
 #[cfg(unix)]
@@ -260,7 +260,7 @@ pub(crate) fn get_limit(_: u32) -> io::Result<[u64; 2]> {
 #[cfg(target_os = "linux")]
 pub(crate) use unix::locale_info;
 #[cfg(windows)]
-pub(crate) use windows::{end_programs, protect_programs, validate_limit};
+pub(crate) use windows::{end_programs, hold_launches, protect_programs, validate_limit};
 
 pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
     let t = calendar_time(start, false)?;

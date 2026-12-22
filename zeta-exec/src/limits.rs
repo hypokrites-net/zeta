@@ -610,62 +610,55 @@ impl Shell<'_> {
                 let mask = std::str::from_utf8(arg)
                     .ok()
                     .and_then(|s| u32::from_str_radix(s, 8).ok())
-                    .filter(|&n| n <= 0o777)
-                    .ok_or_else(|| Fault::error("umask: expected an octal mask"))?;
-                self.environment.creation_mask = Some(mask);
+                    .ok_or_else(|| Fault::error("bad umask"))?;
+                self.environment.creation_mask = Some(mask & 0o777);
             }
             [arg] => self.environment.creation_mask = Some(symbolic_mask(current()?, arg)?),
-            _ => return Err(Fault::error("umask: too many arguments")),
+            _ => return Err(Fault::error("too many arguments")),
         }
         Ok(0)
     }
 }
 
-fn symbolic_mask(mask: u32, arg: &[u8]) -> Result<u32> {
-    let invalid = || Fault::error("umask: invalid symbolic mode");
-    let mut mode = !mask & 0o777;
-    for mut clause in arg.split(|&c| c == b',') {
-        let mut who = 0;
-        while let Some((&c, rest)) = clause.split_first() {
-            who |= match c {
-                b'u' => 0o700,
-                b'g' => 0o070,
-                b'o' => 0o007,
-                b'a' => 0o777,
-                _ => break,
-            };
-            clause = rest;
-        }
+/// chmod-like clauses, each with one operator, as zsh's umask reads them.
+fn symbolic_mask(mut mask: u32, arg: &[u8]) -> Result<u32> {
+    let named = |what: &str, c: u8| Fault::error(format!("{what}: {}", char::from(c)));
+    for clause in arg.split(|&c| c == b',') {
+        let class = |c: &u8| match c {
+            b'u' => Some(0o700),
+            b'g' => Some(0o070),
+            b'o' => Some(0o007),
+            b'a' => Some(0o777),
+            _ => None,
+        };
+        let classes = clause.iter().map_while(class);
+        let (mut who, count) = classes.fold((0, 0), |(who, n), bits| (who | bits, n + 1));
         if who == 0 {
             who = 0o777;
         }
-        if clause.is_empty() {
-            return Err(invalid());
+        let Some((&op, permissions)) = clause[count..].split_first() else {
+            return Err(Fault::error("bad umask"));
+        };
+        if !b"+-=".contains(&op) {
+            return Err(named("bad symbolic mode operator", op));
         }
-        while let Some((&op, rest)) = clause.split_first() {
-            clause = rest;
-            let mut bits = 0;
-            while let Some((&c, rest)) = clause.split_first() {
-                bits |= match c {
-                    b'r' => 0o444,
-                    b'w' => 0o222,
-                    b'x' => 0o111,
-                    b'u' => (mode >> 6) * 0o111,
-                    b'g' => ((mode >> 3) & 7) * 0o111,
-                    b'o' => (mode & 7) * 0o111,
-                    _ => break,
-                };
-                clause = rest;
-            }
-            match op {
-                b'=' => mode = (mode & !who) | (bits & who),
-                b'+' => mode |= bits & who,
-                b'-' => mode &= !(bits & who),
-                _ => return Err(invalid()),
-            }
+        let mut bits = 0;
+        for &c in permissions {
+            bits |= match c {
+                b'r' => 0o444,
+                b'w' => 0o222,
+                b'x' => 0o111,
+                _ => return Err(named("bad symbolic mode permission", c)),
+            };
         }
+        bits &= who;
+        mask = match op {
+            b'+' => mask & !bits,
+            b'-' => mask | bits,
+            _ => (mask | who) & !bits,
+        };
     }
-    Ok(!mode & 0o777)
+    Ok(mask & 0o777)
 }
 
 #[cfg(test)]

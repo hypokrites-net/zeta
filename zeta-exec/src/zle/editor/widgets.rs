@@ -709,6 +709,52 @@ impl Editor {
                     self.line.cursor = self.line.first_nonblank(self.line.cursor);
                 }
             }
+            // Past the first or the last line these go on in the history.
+            "beginning-of-line-hist" | "end-of-line-hist" => {
+                let end = w.starts_with("end");
+                for _ in 0..n {
+                    let at = self.line.cursor;
+                    let limit = if end { self.line.text.len() } else { 0 };
+                    if at == limit {
+                        if self.step(h, end).is_none() {
+                            return false;
+                        }
+                        self.line.cursor = if end { self.line.text.len() } else { 0 };
+                    } else if end {
+                        let from = at + usize::from(at == self.line.eol(at));
+                        self.line.cursor = self.line.eol(from);
+                    } else {
+                        let from = at - usize::from(at == self.line.bol(at));
+                        self.line.cursor = self.line.bol(from);
+                    }
+                }
+            }
+            "up-line-or-search" | "down-line-or-search" => {
+                let down = w.starts_with("down");
+                for _ in 0..n {
+                    if self.vertical(down) {
+                        continue;
+                    }
+                    self.line.cursor = p.min(self.line.text.len());
+                    let search = if down {
+                        "history-search-forward"
+                    } else {
+                        "history-search-backward"
+                    };
+                    return self.builtin(search, args, h, words, extended_glob);
+                }
+            }
+            // Take back every undone change, or else undo one.
+            "vi-undo-change" if self.redo.is_empty() => {
+                return self.builtin("undo", args, h, words, extended_glob);
+            }
+            "vi-undo-change" => {
+                while !self.redo.is_empty() {
+                    if !self.builtin("redo", &[], h, words, extended_glob) {
+                        return false;
+                    }
+                }
+            }
             "beginning-of-buffer-or-history" if bol > 0 => self.line.cursor = 0,
             "infer-next-history" | "accept-and-infer-next-history" => {
                 let start = if w.starts_with("accept") {
@@ -873,6 +919,12 @@ impl Editor {
                 self.line.cursor = self.line.first_nonblank(p);
                 self.cut(self.line.cursor..eol, true, false, false);
                 self.begin_insert();
+            }
+            "vi-yank-eol" => {
+                if p == eol {
+                    return false;
+                }
+                self.save_cut(p..eol, false, true);
             }
             "vi-yank-whole-line" => {
                 if n == 0 || negative {

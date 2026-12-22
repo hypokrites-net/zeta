@@ -221,7 +221,7 @@ macro_rules! builtin_ids {
                     _ => None,
                 }
             }
-            fn name(self) -> &'static str {
+            pub(super) fn name(self) -> &'static str {
                 match self {
                     $($(#[$attr])* Self::$id => $name,)*
                     $($(#[$cfg])* Self::$mid => $mname,)*
@@ -399,6 +399,10 @@ builtin_ids! {
     }
 }
 
+/// The aliases every zsh starts with.
+pub(super) const DEFAULT_ALIASES: [(&str, &str); 2] =
+    [("run-help", "man"), ("which-command", "whence")];
+
 // Most builtins use the same leading-option syntax. A colon marks a
 // required value and % an optional number. A leading + permits both signs.
 // Commands with their own grammars (print -R, set, stat, ...) check in their
@@ -478,12 +482,55 @@ fn option_spec(name: &str) -> Option<&'static str> {
     })
 }
 
+// The operands zsh's builtin tables allow, counted after the options. A
+// builtin not listed takes any number, or checks for itself.
+fn operand_limits(name: &str) -> Option<(usize, usize)> {
+    const ANY: usize = usize::MAX;
+    Some(match name {
+        "compcall" | "hashinfo" | "log" | "mem" | "pcre_study" | "pwd" | "rehash" | "suspend"
+        | "sync" | "times" | "ttyctl" | "zf_sync" | "zprof" => (0, 0),
+        "cap" | "syserror" | "sysread" | "umask" => (0, 1),
+        "zsocket" | "ztcp" => (0, 3),
+        "clone" | "pcre_compile" | "pcre_match" | "sysopen" | "sysseek" | "syswrite" | "vared" => {
+            (1, 1)
+        }
+        "zlistattr" => (1, 2),
+        "compset" | "strftime" => (1, 3),
+        "comparguments" | "compfiles" | "compgroups" | "compquote" | "comptags" | "compvalues"
+        | "echotc" | "echoti" | "getcap" | "ln" | "mkdir" | "patdebug" | "rm" | "rmdir"
+        | "sleep" | "unfunction" | "unhash" | "unset" | "zcurses" | "zf_ln" | "zf_mkdir"
+        | "zf_rm" | "zf_rmdir" | "zftp" | "zgdbmpath" | "zsystem" | "ztie" | "zuntie" => (1, ANY),
+        "zgetattr" => (2, 3),
+        "chgrp" | "chmod" | "chown" | "getopts" | "mv" | "setcap" | "zdelattr" | "zf_chgrp"
+        | "zf_chmod" | "zf_chown" | "zf_mv" | "zformat" => (2, ANY),
+        "zsetattr" => (3, 3),
+        "compdescribe" | "zregexparse" => (3, ANY),
+        _ => return None,
+    })
+}
+
+pub(super) fn check_operands(name: &'static str, count: usize) -> Result<()> {
+    let message = match operand_limits(name) {
+        Some((least, _)) if count < least => "not enough arguments",
+        Some((_, most)) if count > most => "too many arguments",
+        _ => return Ok(()),
+    };
+    Err(Fault {
+        builtin: Some(name),
+        ..Fault::error(message)
+    })
+}
+
+/// Check the leading options and count the operands after them.
 pub(super) fn check_options<'a>(
     name: &'static str,
     words: impl Iterator<Item = &'a [u8]>,
-) -> Result<()> {
+) -> Result<usize> {
     let Some(spec) = option_spec(name) else {
-        return Ok(());
+        // A builtin without options of its own still takes one `--`.
+        let mut words = words.peekable();
+        words.next_if(|word| *word == b"--");
+        return Ok(words.count());
     };
     let error = |message| Fault {
         builtin: Some(name),
@@ -492,12 +539,12 @@ pub(super) fn check_options<'a>(
     let mut args = words.peekable();
     while let Some(word) = args.next() {
         let Some((&sign, tail)) = word.split_first() else {
-            break;
+            return Ok(1 + args.count());
         };
         if !(sign == b'-' || sign == b'+' && spec.starts_with('+'))
             || tail.first().is_some_and(u8::is_ascii_digit)
         {
-            break;
+            return Ok(1 + args.count());
         }
         let mut flags = tail.strip_prefix(b"-").unwrap_or(tail);
         if flags.is_empty() {
@@ -530,7 +577,7 @@ pub(super) fn check_options<'a>(
             }
         }
     }
-    Ok(())
+    Ok(args.count())
 }
 
 const _: () = assert!(OPTION_NAMES.len() <= u16::MAX as usize);
@@ -3138,11 +3185,15 @@ impl Shell<'_> {
                     {
                         PathBuf::from(word::native(&stack.remove(0))?)
                     }
+                    [] if self.started_homeless && self.get("HOME").is_none() => {
+                        return Err(Fault {
+                            builtin: Some(if push { "pushd" } else { "cd" }),
+                            ..Fault::error("HOME not set")
+                        });
+                    }
+                    // After `unset HOME` the directory stays, as for `cd ''`.
                     [] => PathBuf::from(word::native(
-                        &self
-                            .get("HOME")
-                            .ok_or_else(|| Fault::error("HOME not set"))?
-                            .scalar(),
+                        &self.get("HOME").unwrap_or_default().scalar(),
                     )?),
                     [s] if s == b"-" => self
                         .old_cwd
@@ -3286,11 +3337,13 @@ impl Shell<'_> {
         ) {
             return None;
         }
-        if args
-            .first()
-            .is_some_and(|a| matches!(a.first(), Some(b'-' | b'+')))
-            && let Err(error) = check_options(id.name(), args.iter().map(Vec::as_slice))
-        {
+        let operands = match args.first() {
+            Some(first) if matches!(first.first(), Some(b'-' | b'+')) => {
+                check_options(id.name(), args.iter().map(Vec::as_slice))
+            }
+            _ => Ok(args.len()),
+        };
+        if let Err(error) = operands.and_then(|count| check_operands(id.name(), count)) {
             return Some(Err(error));
         }
         let (id, args) = if id == Id::Unset && args.first().is_some_and(|a| a == b"-f") {
@@ -3309,7 +3362,10 @@ impl Shell<'_> {
                 }),
 
             #[cfg(any(windows, target_os = "linux"))]
-            Id::Umask => self.umask(args, fds),
+            Id::Umask => self.umask(args, fds).map_err(|e| Fault {
+                builtin: Some("umask"),
+                ..e
+            }),
             Id::Zmodload => self.zmodload(args, fds).map_err(|e| Fault {
                 builtin: Some("zmodload"),
                 ..e
@@ -3318,13 +3374,18 @@ impl Shell<'_> {
                 builtin: Some("zcompile"),
                 ..e
             }),
-            Id::Bindkey => self
-                .keymaps
-                .command(args, platform::file(fds, 1)?)
-                .map_err(|e| Fault {
+            Id::Bindkey => {
+                let mut warnings = Vec::new();
+                let out = platform::file(fds, 1)?;
+                let result = self.keymaps.command(args, out, &mut warnings);
+                for message in warnings {
+                    self.warn_builtin("bindkey", message, fds);
+                }
+                result.map_err(|e| Fault {
                     builtin: Some("bindkey"),
                     ..e
-                }),
+                })
+            }
             Id::Zle => self.run_zle_command(args, fds).map_err(|e| Fault {
                 builtin: Some("zle"),
                 ..e
@@ -3369,8 +3430,12 @@ impl Shell<'_> {
             }),
             Id::Trap => self.trap_builtin(args, fds),
             Id::Enable | Id::Disable => self.toggle(id == Id::Enable, args, fds),
-            Id::Alias | Id::Unalias => self.alias_command(name, args, fds),
-            Id::Hash | Id::Unhash | Id::Rehash => self.directory_hash(name, args, fds),
+            Id::Alias => self.alias_command(args, fds),
+            Id::Unalias | Id::Unhash | Id::Unfunction => self.unhash(id, args, fds),
+            Id::Hash | Id::Rehash => self.hash_command(id, args, fds).map_err(|e| Fault {
+                builtin: Some("hash"),
+                ..e
+            }),
             Id::Getopts => self.getopts(args, fds),
             Id::Continue | Id::Break => {
                 let n = match args {
@@ -3405,74 +3470,6 @@ impl Shell<'_> {
                     Jump::Break(n)
                 });
                 Ok(0)
-            }
-            Id::Unfunction => {
-                let mut args = args;
-                let mut patterns = false;
-                while let Some((arg, rest)) = args.split_first() {
-                    let Some(flags) = arg.strip_prefix(b"-") else {
-                        break;
-                    };
-                    args = rest;
-                    if matches!(flags, b"" | b"-") {
-                        break;
-                    }
-                    patterns |= flags.contains(&b'm');
-                }
-                let error = |message| Fault {
-                    builtin: Some(name),
-                    ..Fault::error(message)
-                };
-                if args.is_empty() {
-                    return Err(error("not enough arguments".into()));
-                }
-                let mut status = 0;
-                for arg in args {
-                    let matches = if patterns {
-                        let pattern = match self.compile_pattern(arg) {
-                            Ok(pattern) => pattern,
-                            Err(_) => {
-                                status = self.report_at(
-                                    error(format!(
-                                        "bad pattern : {}",
-                                        String::from_utf8_lossy(arg)
-                                    )),
-                                    fds,
-                                    self.line,
-                                );
-                                continue;
-                            }
-                        };
-                        self.functions
-                            .keys()
-                            .filter(|key| pattern.matches(key))
-                            .cloned()
-                            .collect::<Vec<_>>()
-                    } else {
-                        vec![arg.clone()]
-                    };
-                    if matches.is_empty() {
-                        status = 1;
-                    }
-                    for key in matches {
-                        if self.functions.remove(&key).is_none() {
-                            status = self.report_at(
-                                error(format!(
-                                    "no such hash table element: {}",
-                                    String::from_utf8_lossy(&key)
-                                )),
-                                fds,
-                                self.line,
-                            );
-                        } else if let Some(sig) = key
-                            .strip_prefix(b"TRAP")
-                            .and_then(|s| std::str::from_utf8(s).ok())
-                        {
-                            self.sync_trap(sig)?;
-                        }
-                    }
-                }
-                Ok(status)
             }
             Id::Pwd => {
                 let (physical, _, _, _) = self.directory_flags(args, false);
@@ -3700,6 +3697,11 @@ impl Shell<'_> {
         default_path: bool,
         command: bool,
     ) -> Result<i32> {
+        let builtin = BuiltinId::lookup(name).map(BuiltinId::name);
+        let fail = |message: &str| Fault {
+            builtin,
+            ..Fault::error(message)
+        };
         let mut verbose = name == "type";
         let mut csh = matches!(name, "which" | "where");
         let mut all = name == "where";
@@ -3708,6 +3710,7 @@ impl Shell<'_> {
         let mut external = false;
         let mut symlinks = None;
         let mut status = 0;
+        let mut named = false;
         let mut indent = "\t".to_string();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -3718,11 +3721,10 @@ impl Shell<'_> {
             }
             if options && let Some(mut width) = arg.strip_prefix(b"-x") {
                 if width.is_empty() {
-                    width = args
-                        .next()
-                        .ok_or_else(|| Fault::error("missing tab width"))?;
+                    width = args.next().ok_or_else(|| fail("argument expected: -x"))?;
                 }
-                indent = functions::function_indent(width)?;
+                indent = functions::function_indent(width)
+                    .map_err(|_| fail("number expected after -x"))?;
                 continue;
             }
             if options && n.starts_with('-') && n != "-" {
@@ -3741,6 +3743,7 @@ impl Shell<'_> {
                 continue;
             }
             options = false;
+            named = true;
             let mut matches = Vec::new();
             if !external
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
@@ -3919,14 +3922,35 @@ impl Shell<'_> {
                 }
             }
         }
-        Ok(status)
+        // Nothing asked for is nothing found.
+        Ok(if named { status } else { 1 })
     }
-    pub(super) fn has_aliases(&self) -> bool {
-        !self.no_alias
-            && self.options.contains_id(opt!("aliases"))
-            && !(self.aliases.is_empty()
-                && self.global_aliases.is_empty()
-                && self.suffix_aliases.is_empty())
+    pub(super) fn default_aliases() -> SharedMap<Vec<u8>, Vec<u8>> {
+        static TABLE: std::sync::LazyLock<SharedMap<Vec<u8>, Vec<u8>>> =
+            std::sync::LazyLock::new(|| {
+                let pairs = DEFAULT_ALIASES.map(|(name, value)| (name.into(), value.into()));
+                Shared::new(BTreeMap::from(pairs))
+            });
+        TABLE.clone()
+    }
+
+    /// Whether this text can hold an alias. A shell whose only aliases are
+    /// the two it started with need not scan text that names neither.
+    pub(super) fn has_aliases(&self, source: &str) -> bool {
+        if self.no_alias || !self.options.contains_id(opt!("aliases")) {
+            return false;
+        }
+        if !self.global_aliases.is_empty() || !self.suffix_aliases.is_empty() {
+            return true;
+        }
+        let known = |name: &[u8]| DEFAULT_ALIASES.iter().any(|(n, _)| n.as_bytes() == name);
+        if self.aliases.len() <= DEFAULT_ALIASES.len() && self.aliases.keys().all(|n| known(n)) {
+            return self
+                .aliases
+                .keys()
+                .any(|name| std::str::from_utf8(name).is_ok_and(|name| source.contains(name)));
+        }
+        true
     }
 
     pub(super) fn alias_input<'s>(&self, source: &'s [u8]) -> Result<std::borrow::Cow<'s, [u8]>> {
@@ -3939,13 +3963,12 @@ impl Shell<'_> {
         name: &str,
         start: usize,
     ) -> Result<std::borrow::Cow<'s, [u8]>> {
-        if self.has_aliases() {
-            let decoded = zeta_parse::decode_source(source);
-            if let Some(text) =
+        let decoded = zeta_parse::decode_source(source);
+        if self.has_aliases(&decoded)
+            && let Some(text) =
                 crate::alias_scan::expand(self, &decoded, decoded.encoding(), (name, start))?
-            {
-                return Ok(word::bytes(&text, decoded.encoding()).into());
-            }
+        {
+            return Ok(word::bytes(&text, decoded.encoding()).into());
         }
         Ok(source.into())
     }
@@ -3975,7 +3998,42 @@ impl Shell<'_> {
         writeln!(out)?;
         Ok(())
     }
-    fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    pub(super) fn warn_builtin(
+        &mut self,
+        builtin: &'static str,
+        message: String,
+        fds: &Descriptors,
+    ) {
+        let fault = Fault {
+            builtin: Some(builtin),
+            ..Fault::error(message)
+        };
+        self.report_at(fault, fds, self.line);
+    }
+
+    /// Compile each operand of a builtin's -m. A bad one is reported and
+    /// skipped, and makes the status 1.
+    pub(super) fn operand_patterns(
+        &mut self,
+        builtin: &'static str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> (Vec<pattern::Pattern>, i32) {
+        let mut patterns = Vec::new();
+        let mut status = 0;
+        for arg in args {
+            if let Ok(pattern) = self.compile_pattern(arg) {
+                patterns.push(pattern);
+            } else {
+                let arg = String::from_utf8_lossy(arg);
+                self.warn_builtin(builtin, format!("bad pattern : {arg}"), fds);
+                status = 1;
+            }
+        }
+        (patterns, status)
+    }
+
+    fn alias_command(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         let mut plus_flags = String::new();
         while let Some((flag, tail)) = args.split_first() {
@@ -3986,17 +4044,7 @@ impl Shell<'_> {
             if flag == b"--" {
                 break;
             }
-            if let Some(&bad) = flag[1..].iter().find(|b| !b"Lmgasr".contains(b)) {
-                return Err(Fault {
-                    builtin: Some(if cmd == "alias" { "alias" } else { "unalias" }),
-                    ..Fault::error(format!(
-                        "bad option: {}{}",
-                        char::from(flag[0]),
-                        char::from(bad)
-                    ))
-                });
-            }
-            if cmd == "alias" && flag == b"+" {
+            if flag == b"+" {
                 plus_flags.push('+');
             }
             for &option in &flag[1..] {
@@ -4022,126 +4070,224 @@ impl Shell<'_> {
         }
         let mut status = 0;
         let mut names = vec![];
-        if args.is_empty() && (cmd == "alias" || flags.contains('a')) {
-            if suffix {
-                names.extend(self.suffix_aliases.keys().cloned());
+        if args.is_empty() || flags.contains('m') {
+            let (patterns, bad) = self.operand_patterns("alias", args, fds);
+            status = bad;
+            let tables: &[_] = if suffix {
+                &[&self.suffix_aliases]
+            } else if global {
+                &[&self.global_aliases]
+            } else if regular {
+                &[&self.aliases]
             } else {
-                if !global {
-                    names.extend(self.aliases.keys().cloned());
-                }
-                if !regular {
-                    names.extend(self.global_aliases.keys().cloned());
-                }
-            }
-            names.sort();
-        }
-        for a in args {
-            if cmd == "alias"
-                && !flags.contains('m')
-                && let Some(i) = a.iter().position(|&b| b == b'=')
-            {
-                let key = &a[..i];
-                let table = if suffix {
-                    "saliases"
-                } else if global {
-                    "galiases"
-                } else {
-                    "aliases"
-                };
-                self.define_alias(table, key, &a[i + 1..]);
-                continue;
-            }
-            if flags.contains('m') {
-                let p = self.compile_pattern(a)?;
+                &[&self.aliases, &self.global_aliases]
+            };
+            let mut select = |pattern: Option<&pattern::Pattern>| {
                 let first = names.len();
-                if suffix {
-                    names.extend(self.suffix_aliases.keys().filter(|k| p.matches(k)).cloned());
-                } else {
-                    if !global {
-                        names.extend(self.aliases.keys().filter(|k| p.matches(k)).cloned());
-                    }
-                    if !regular {
-                        names.extend(self.global_aliases.keys().filter(|k| p.matches(k)).cloned());
-                    }
+                for table in tables {
+                    let keys = table.keys();
+                    names.extend(
+                        keys.filter(|k| pattern.is_none_or(|p| p.matches(k)))
+                            .cloned(),
+                    );
                 }
                 names[first..].sort();
-            } else {
-                names.push(a.clone());
+            };
+            if args.is_empty() {
+                select(None);
+            }
+            for pattern in &patterns {
+                select(Some(pattern));
+            }
+        } else {
+            for a in args {
+                if !listing && let Some(i) = a.iter().position(|&b| b == b'=') {
+                    let table = if suffix {
+                        "saliases"
+                    } else if global {
+                        "galiases"
+                    } else {
+                        "aliases"
+                    };
+                    self.define_alias(table, &a[..i], &a[i + 1..]);
+                } else {
+                    // With -L a definition is only looked up by its name.
+                    let end = a.iter().position(|&b| b == b'=').unwrap_or(a.len());
+                    names.push(a[..end].to_vec());
+                }
             }
         }
         let options = self.options;
         for n in names {
-            let (table, prefix) = if suffix {
-                (&mut self.suffix_aliases, "alias -s ")
-            } else if global || (!regular && self.global_aliases.contains_key(&n)) {
-                (&mut self.global_aliases, "alias -g ")
+            let (table, prefix, asked) = if suffix {
+                (&self.suffix_aliases, "alias -s ", true)
+            } else if self.global_aliases.contains_key(&n) {
+                (&self.global_aliases, "alias -g ", !regular)
             } else {
-                (&mut self.aliases, "alias ")
+                (&self.aliases, "alias ", !global)
             };
-            if cmd == "unalias" {
-                status |= i32::from(table.remove(&n).is_none());
-            } else if let Some(v) = table.get(&n) {
-                if listing && n.contains(&b'=') {
-                    self.report_at(
-                        Fault::error(format!(
-                            "invalid alias '{}' encountered while printing aliases",
-                            String::from_utf8_lossy(&n)
-                        )),
-                        fds,
-                        self.line,
-                    );
-                } else {
-                    let mut out = platform::file(fds, 1)?;
-                    if names_only {
-                        out.write_all(&n)?;
-                        out.write_all(b"\n")?;
-                    } else {
-                        let prefix = if listing { prefix } else { "" };
-                        Self::write_alias(options, &mut out, prefix, &n, v)?;
-                    }
-                }
-            } else {
+            let Some(v) = table.get(&n) else {
                 status = 1;
+                continue;
+            };
+            // Regular and global aliases share a table in zsh, so asking for
+            // one as the other is no error.
+            if !asked {
+                continue;
+            }
+            if listing && n.contains(&b'=') {
+                self.report_at(
+                    Fault::error(format!(
+                        "invalid alias '{}' encountered while printing aliases",
+                        String::from_utf8_lossy(&n)
+                    )),
+                    fds,
+                    self.line,
+                );
+                continue;
+            }
+            let mut out = platform::file(fds, 1)?;
+            if names_only {
+                out.write_all(&n)?;
+                out.write_all(b"\n")?;
+            } else {
+                let prefix = if listing { prefix } else { "" };
+                Self::write_alias(options, &mut out, prefix, &n, v)?;
             }
         }
         Ok(status)
     }
-    fn directory_hash(
-        &mut self,
-        cmd: &str,
-        mut args: &[Vec<u8>],
-        fds: &Descriptors,
-    ) -> Result<i32> {
-        let remove = cmd == "unhash";
+
+    /// Leading flags of a builtin whose options are single letters.
+    fn split_flags(mut args: &[Vec<u8>]) -> (Vec<u8>, &[Vec<u8>]) {
         let mut flags = Vec::new();
         while let Some((flag, rest)) = args.split_first() {
             let Some(option) = flag.strip_prefix(b"-") else {
                 break;
             };
             args = rest;
-            if option == b"-" {
+            if matches!(option, b"" | b"-") {
                 break;
-            }
-            let allowed: &[u8] = if remove { b"dm" } else { b"dfLrmv" };
-            if !option.iter().all(|b| allowed.contains(b)) {
-                return Err(Fault::error("bad hash option"));
             }
             flags.extend_from_slice(option);
         }
-        if !flags.contains(&b'd') {
-            if flags.contains(&b'r') || cmd == "rehash" {
+        (flags, args)
+    }
+
+    /// unhash, unalias and unfunction: zsh's bin_unhash on one of six tables.
+    fn unhash(&mut self, id: BuiltinId, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Table {
+            Aliases,
+            Suffix,
+            Directories,
+            Functions,
+            Commands,
+        }
+        let builtin = id.name();
+        let (flags, args) = Self::split_flags(args);
+        let flag = |c| flags.contains(&c);
+        let table = match id {
+            BuiltinId::Unalias if flag(b's') => Table::Suffix,
+            BuiltinId::Unalias => Table::Aliases,
+            BuiltinId::Unfunction => Table::Functions,
+            _ if flag(b'd') => Table::Directories,
+            _ if flag(b'f') => Table::Functions,
+            _ if flag(b's') => Table::Suffix,
+            _ if flag(b'a') => Table::Aliases,
+            _ => Table::Commands,
+        };
+        let fail = |message| {
+            Err(Fault {
+                builtin: Some(builtin),
+                ..Fault::error(message)
+            })
+        };
+        if id == BuiltinId::Unalias {
+            if flag(b'a') {
                 if !args.is_empty() {
-                    return Err(Fault::error("too many arguments"));
+                    return fail("-a: too many arguments");
                 }
+                if table == Table::Suffix {
+                    self.suffix_aliases.clear();
+                } else {
+                    self.aliases.clear();
+                    self.global_aliases.clear();
+                }
+                return Ok(0);
+            }
+            if args.is_empty() {
+                return fail("not enough arguments");
+            }
+        }
+        if table == Table::Commands {
+            return self.unhash_commands(flag(b'm'), args, fds);
+        }
+        let mut status = 0;
+        let mut names = args.to_vec();
+        if flag(b'm') {
+            let (patterns, bad) = self.operand_patterns(builtin, args, fds);
+            let keys: Vec<_> = match table {
+                Table::Aliases => self
+                    .aliases
+                    .keys()
+                    .chain(self.global_aliases.keys())
+                    .cloned()
+                    .collect(),
+                Table::Suffix => self.suffix_aliases.keys().cloned().collect(),
+                Table::Directories => self.named_dirs.keys().cloned().collect(),
+                _ => self.functions.keys().map(|k| k.to_vec()).collect(),
+            };
+            names = keys
+                .into_iter()
+                .filter(|k| patterns.iter().any(|p| p.matches(k)))
+                .collect();
+            status = i32::from(bad != 0 || names.is_empty());
+        }
+        for name in names {
+            let known = match table {
+                Table::Aliases => {
+                    self.aliases.remove(&name).is_some()
+                        || self.global_aliases.remove(&name).is_some()
+                }
+                Table::Suffix => self.suffix_aliases.remove(&name).is_some(),
+                Table::Directories => self.named_dirs.remove(&name).is_some(),
+                _ => {
+                    let known = self.functions.remove(&name).is_some();
+                    if let Some(sig) = name
+                        .strip_prefix(b"TRAP")
+                        .and_then(|s| std::str::from_utf8(s).ok())
+                    {
+                        self.sync_trap(sig)?;
+                    }
+                    known
+                }
+            };
+            if !known {
+                let name = String::from_utf8_lossy(&name);
+                let message = format!("no such hash table element: {name}");
+                self.warn_builtin(builtin, message, fds);
+                status = 1;
+            }
+        }
+        Ok(status)
+    }
+
+    /// hash and rehash.
+    fn hash_command(&mut self, id: BuiltinId, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let (flags, args) = Self::split_flags(args);
+        let empty = flags.contains(&b'r') || id == BuiltinId::Rehash;
+        if (empty || flags.contains(&b'f')) && !args.is_empty() {
+            return Err(Fault::error("too many arguments"));
+        }
+        if !flags.contains(&b'd') {
+            if empty {
                 self.command_cache = Default::default();
                 return Ok(0);
             }
-            return self.hash_commands(cmd, &flags, args, fds);
+            return self.hash_commands(&flags, args, fds);
         }
-        if flags.contains(&b'r') {
-            if !args.is_empty() {
-                return Err(Fault::error("too many arguments"));
-            }
+        if empty {
             self.named_dirs.clear();
             return Ok(0);
         }
@@ -4158,56 +4304,55 @@ impl Shell<'_> {
             Ok(())
         };
         if args.is_empty() {
-            if remove {
-                return Err(Fault::error("not enough arguments"));
+            // -f fills the table and prints nothing.
+            if !flags.contains(&b'f') {
+                for (name, value) in self.named_dirs.iter() {
+                    show(name, value)?;
+                }
             }
-            for (name, value) in self.named_dirs.iter() {
-                show(name, value)?;
+            return Ok(0);
+        }
+        if flags.contains(&b'm') {
+            let (patterns, status) = self.operand_patterns("hash", args, fds);
+            for pattern in patterns {
+                for (name, value) in self.named_dirs.iter() {
+                    if pattern.matches(name) {
+                        show(name, value)?;
+                    }
+                }
             }
+            return Ok(status);
         }
         let mut status = 0;
         for arg in args {
-            if flags.contains(&b'm') {
-                let pat = self.compile_pattern(arg)?;
-                if remove {
-                    let before = self.named_dirs.len();
-                    self.named_dirs.retain(|k, _| !pat.matches(k));
-                    status |= i32::from(self.named_dirs.len() == before);
-                } else {
-                    for (name, value) in self.named_dirs.iter() {
-                        if pat.matches(name) {
-                            show(name, value)?;
-                        }
-                    }
+            let name = if let Some(at) = arg.iter().position(|&b| b == b'=') {
+                let name = &arg[..at];
+                if name.is_empty()
+                    || !name
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b) || *b >= 128)
+                {
+                    let name = String::from_utf8_lossy(name);
+                    let message = format!("invalid character in directory name: {name}");
+                    self.warn_builtin("hash", message, fds);
+                    status = 1;
+                    continue;
                 }
-            } else if remove {
-                status |= i32::from(self.named_dirs.remove(arg).is_none());
+                self.named_dirs.insert(name.into(), arg[at + 1..].into());
+                name
             } else {
-                let name = if let Some(at) = arg.iter().position(|&b| b == b'=') {
-                    let name = &arg[..at];
-                    if name.is_empty()
-                        || !name
-                            .iter()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b) || *b >= 128)
-                    {
-                        return Err(Fault::error("invalid character in directory name"));
-                    }
-                    self.named_dirs.insert(name.into(), arg[at + 1..].into());
-                    name
-                } else {
-                    arg.as_slice()
-                };
-                let value = self.named_directory(name).ok_or_else(|| {
-                    Fault::error(format!(
-                        "no such directory name: {}",
-                        String::from_utf8_lossy(name)
-                    ))
-                })?;
-                if flags.contains(&b'v') {
-                    show(name, &value)?;
-                }
-                self.named_dirs.entry(name.into()).or_insert(value);
+                arg.as_slice()
+            };
+            let Some(value) = self.named_directory(name) else {
+                let name = String::from_utf8_lossy(name);
+                self.warn_builtin("hash", format!("no such directory name: {name}"), fds);
+                status = 1;
+                continue;
+            };
+            if flags.contains(&b'v') {
+                show(name, &value)?;
             }
+            self.named_dirs.entry(name.into()).or_insert(value);
         }
         Ok(status)
     }
@@ -4370,8 +4515,10 @@ impl Shell<'_> {
                 args = tail;
             }
         }
-        let count = usize::try_from(count)
-            .map_err(|_| Fault::error("argument to shift must be non-negative"))?;
+        let count = usize::try_from(count).map_err(|_| Fault {
+            builtin: Some("shift"),
+            ..Fault::error("argument to shift must be non-negative")
+        })?;
         let mut status = 0;
         let positional = [b"argv".to_vec()];
         for arg in if args.is_empty() { &positional } else { args } {
@@ -4883,12 +5030,11 @@ impl Shell<'_> {
                     self.cond_binary_note(&left, operator, &params::declaration_word(&value));
                     return Ok(b"example".strip_prefix(left.as_slice()) == Some(value.as_slice()));
                 }
-                if *operator == "-pcre-match"
-                    || (*operator == "=~" && self.options.contains_id(opt!("rematchpcre")))
+                if *operator == "-pcre-match" && self.modules.resolve('C', "pcre-match")
+                    || (*operator == "=~"
+                        && self.options.contains_id(opt!("rematchpcre"))
+                        && self.modules.require('C', "pcre-match"))
                 {
-                    if !self.modules.resolve('C', "pcre-match") {
-                        return Err(Fault::error("pcre-match unavailable"));
-                    }
                     let pattern = self.scalar(right, fds)?;
                     self.cond_binary_note(
                         &left,
@@ -4897,10 +5043,8 @@ impl Shell<'_> {
                     );
                     return self.pcre_condition(&left, &pattern, fds);
                 }
-                if (*operator == "=~"
-                    || (*operator == "-regex-match"
-                        && self.modules.loaded.contains_key("zsh/regex")))
-                    && self.modules.resolve('C', "regex-match")
+                if *operator == "=~" && self.modules.require('C', "regex-match")
+                    || *operator == "-regex-match" && self.modules.resolve('C', "regex-match")
                 {
                     let pattern = self.scalar(right, fds)?;
                     self.cond_binary_note(
@@ -6116,6 +6260,12 @@ impl Shell<'_> {
             return Ok(0);
         }
 
+        let command = if enable { "enable" } else { "disable" };
+        let (patterns, mut status) = if flags.contains(&b'm') && kind != b'p' {
+            self.operand_patterns(command, names, fds)
+        } else {
+            (vec![], 0)
+        };
         let ascii = self.ascii_locale();
         let elements = |enable: bool| {
             let mut list = std::collections::BTreeSet::<&[u8]>::new();
@@ -6205,25 +6355,9 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
-        let command = if enable { "enable" } else { "disable" };
-        let mut status = 0;
         let selected;
         if flags.contains(&b'm') && kind != b'p' {
             // Both states count toward success, even for an idempotent toggle.
-            let mut patterns = Vec::new();
-            for arg in names {
-                match self.compile_pattern(arg) {
-                    Ok(pattern) => patterns.push(pattern),
-                    Err(_) => {
-                        writeln!(
-                            platform::file(fds, 2)?,
-                            "{command}: bad pattern : {}",
-                            String::from_utf8_lossy(arg)
-                        )?;
-                        status = 1;
-                    }
-                }
-            }
             let matches = |name: &&[u8]| patterns.iter().any(|p| p.matches(name));
             selected = elements(!enable)
                 .into_iter()
@@ -6320,10 +6454,12 @@ impl Shell<'_> {
             };
             if !found {
                 status = 1;
-                writeln!(
-                    platform::file(fds, 2)?,
-                    "{command}: no such hash table element: {name}"
-                )?;
+                let message = if kind == b'p' {
+                    format!("invalid pattern: {name}")
+                } else {
+                    format!("no such hash table element: {name}")
+                };
+                self.warn_builtin(command, message, fds);
             }
         }
         Ok(status)

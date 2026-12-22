@@ -437,15 +437,15 @@ mod tests {
     #[test]
     fn removing_the_owner_mark_fails() {
         let doc = DOC.replace(
-            "| deferred | `vared` | **in scope for 1.0**",
-            "| deferred | `vared` |",
+            "| deferred | `compcall compctl` | **in scope for 1.0**",
+            "| deferred | `compcall compctl` |",
         );
         assert_ne!(doc, DOC);
         let problems = problems_for(&doc);
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "vared: expected confirmed 1.0 scope"),
+                .any(|problem| problem == "compctl: expected confirmed 1.0 scope"),
             "{problems:#?}"
         );
     }
@@ -453,15 +453,15 @@ mod tests {
     #[test]
     fn a_core_row_marked_deferred_without_the_mark_fails() {
         let doc = DOC.replace(
-            "| core | `zmodload` | finish for 1.0 |",
-            "| deferred | `zmodload` | leave dynamic modules out of 1.0 |",
+            "| core | `bindkey zle` | finish for 1.0 |",
+            "| deferred | `bindkey zle` | leave the editor out of 1.0 |",
         );
         assert_ne!(doc, DOC);
         let problems = problems_for(&doc);
         assert!(
             problems
                 .iter()
-                .any(|problem| problem == "zmodload: expected confirmed 1.0 scope"),
+                .any(|problem| problem == "zle: expected confirmed 1.0 scope"),
             "{problems:#?}"
         );
     }

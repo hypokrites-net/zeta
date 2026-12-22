@@ -28,6 +28,14 @@ fn flock_error(message: impl std::fmt::Display) -> Fault {
     }
 }
 
+/// An error of a builtin of zsh/system, zsh/datetime or zsh/net.
+pub(super) fn named(builtin: &'static str, message: impl Into<String>) -> Fault {
+    Fault {
+        builtin: Some(builtin),
+        ..Fault::error(message)
+    }
+}
+
 fn name(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes)
         .ok()

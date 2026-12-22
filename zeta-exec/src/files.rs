@@ -1,5 +1,5 @@
 //! zsh/files. All operands resolve against the shell's working directory.
-use crate::{Descriptors, Fault, Result, Shell, fpath, platform, word};
+use crate::{Descriptors, Fault, Result, Shell, fpath, platform, system_text, word};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -27,11 +27,9 @@ fn account(name: &[u8], group: bool) -> io::Result<u32> {
         .or_else(|| std::str::from_utf8(name).ok()?.parse().ok())
         .filter(|id| *id != u32::MAX)
         .ok_or_else(|| {
-            invalid(if group {
-                "unknown group"
-            } else {
-                "unknown user"
-            })
+            let kind = if group { "group" } else { "user" };
+            let name = String::from_utf8_lossy(name);
+            invalid(format!("{name}: no such {kind}"))
         })
 }
 
@@ -73,26 +71,31 @@ struct Command<'a> {
 fn take<'a>(args: &mut &'a [Vec<u8>]) -> io::Result<&'a [u8]> {
     let (arg, rest) = args
         .split_first()
-        .ok_or_else(|| invalid("missing operand"))?;
+        .ok_or_else(|| invalid("not enough arguments"))?;
     *args = rest;
     Ok(arg)
 }
 
 impl Shell<'_> {
     pub(super) fn files_builtin(
-        &self,
+        &mut self,
         name: &'static str,
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
-        self.run_files(name.strip_prefix("zf_").unwrap_or(name), args, fds)
-            .map_err(|e| Fault {
-                builtin: Some(name),
-                ..Fault::error(e.to_string())
-            })
+        self.run_files(name, args, fds).map_err(|e| Fault {
+            builtin: Some(name),
+            ..Fault::error(system_text(&e))
+        })
     }
 
-    fn run_files(&self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> io::Result<i32> {
+    fn run_files(
+        &mut self,
+        name: &'static str,
+        mut args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> io::Result<i32> {
+        let cmd = name.strip_prefix("zf_").unwrap_or(name);
         let allowed = match cmd {
             "chmod" => "Rs",
             "chown" | "chgrp" => "hRs",
@@ -167,7 +170,7 @@ impl Shell<'_> {
         }
         let force_rm = cmd == "rm" && op.has('f');
         if args.is_empty() && !force_rm {
-            return Err(invalid("missing operand"));
+            return Err(invalid("not enough arguments"));
         }
         let native = |arg: &[u8]| -> io::Result<PathBuf> {
             if arg.is_empty() || arg.contains(&0) {
@@ -191,7 +194,7 @@ impl Shell<'_> {
                 path.is_dir()
             };
             if !dir && rest.len() > 1 {
-                return Err(invalid("destination is not a directory"));
+                return Err(invalid("last of many arguments must be a directory"));
             }
             Some((path, dir))
         } else {
@@ -218,7 +221,23 @@ impl Shell<'_> {
             if let Err(e) = result
                 && !force_rm
             {
-                writeln!(platform::file(fds, 2)?, "{cmd}: {}: {e}", raw.display())?;
+                let text = system_text(&e);
+                let raw = raw.display();
+                let message = match cmd {
+                    "mkdir" => format!("cannot make directory `{raw}': {text}"),
+                    "rmdir" => format!("cannot remove directory `{raw}': {text}"),
+                    // ln looks at the source before it names the pair.
+                    "ln" if path.symlink_metadata().map_or(true, |m| m.is_dir()) => {
+                        format!("{raw}: {text}")
+                    }
+                    "mv" | "ln" => format!("`{raw}': {text}"),
+                    _ => format!("{raw}: {text}"),
+                };
+                let fault = Fault {
+                    builtin: Some(name),
+                    ..Fault::error(message)
+                };
+                self.report_at(fault, fds, self.line);
                 failed = true;
             }
         }
@@ -533,7 +552,7 @@ mod tests {
     #[test]
     fn builtin_validates_arguments_and_handles_empty_force_remove() {
         let dir = tempfile::tempdir().unwrap();
-        let state =
+        let mut state =
             crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
         let fds = Descriptors::new();
         for (name, words) in [
@@ -567,10 +586,10 @@ mod tests {
     #[test]
     fn builtin_creates_moves_links_and_removes_files() {
         let dir = tempfile::tempdir().unwrap();
-        let state =
+        let mut state =
             crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
         let fds = Descriptors::new();
-        let run =
+        let mut run =
             |name, words: &[&str]| state.shell.files_builtin(name, &args(words), &fds).unwrap();
         assert_eq!(run("zf_mkdir", &["-p", "nested/child"]), 0);
         assert_eq!(run("zf_mkdir", &["-p", "nested/child"]), 0);

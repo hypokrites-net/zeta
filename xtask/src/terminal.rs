@@ -402,15 +402,12 @@ fn write_modules(work: &Path) -> io::Result<()> {
     // List standalone modules first. The prep loop returns the status of
     // its final dependency registration (false for an empty moddeps).
     let mut modules: Vec<_> = zeta_exec::module_catalog().collect();
-    modules.sort_by_key(|&(_, dep, _)| dep.is_some());
-    for (name, dependency, autoload) in modules {
+    modules.sort_by_key(|&(_, deps, _)| !deps.is_empty());
+    for (name, dependencies, autoload) in modules {
         let file = format!("Src/{name}.mdd");
         let path = work.join(&file);
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(
-            path,
-            format!("moddeps={}\n", dependency.unwrap_or_default()),
-        )?;
+        fs::write(path, format!("moddeps=\"{}\"\n", dependencies.join(" ")))?;
         let load = if autoload { "yes" } else { "no" };
         config.push_str(&format!(
             "name={name} modfile={file} link=static auto=yes load={load}\n"
@@ -961,12 +958,13 @@ fn module_suite_uses_private_candidate_metadata_only() {
             let descriptor =
                 fs::read_to_string(Path::new(vars["ZETA_TEST_MODULE_ROOT"]).join(file)).unwrap();
             if name == "zsh/zftp" {
-                assert!(descriptor.contains("moddeps=zsh/net/tcp"));
+                assert!(descriptor.contains("moddeps=\"zsh/net/tcp\""));
             }
             ends_with_dependency = !descriptor
                 .trim()
                 .strip_prefix("moddeps=")
                 .unwrap()
+                .trim_matches('"')
                 .is_empty();
             assert_eq!(fields.next(), Some("link=static"));
             assert_eq!(fields.next(), Some("auto=yes"));

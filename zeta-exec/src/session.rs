@@ -186,7 +186,7 @@ impl Shell<'_> {
         options: zeta_parse::Options,
         line: usize,
     ) -> Result<Option<(String, usize)>> {
-        if !self.has_aliases() {
+        if !self.has_aliases(source) {
             return Ok(None);
         }
 
@@ -1574,7 +1574,7 @@ impl SessionOptions {
         };
         if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             let revision = shell.fd_revision;
-            let result = if shell.has_aliases() {
+            let result = if shell.has_aliases(src) {
                 shell.evaluate(&word::bytes(src, encoding), name, &fds)
             } else {
                 shell.evaluate_script(script, source, name, &fds, Some(1), shell.parser_options())

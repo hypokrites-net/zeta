@@ -404,11 +404,11 @@ fn main() {
             .ok_or_else(|| io::Error::other("invalid worker descriptor"))
             .and_then(zeta_exec::execute_worker);
         match status {
-            Ok(code) => std::process::exit(code),
-            Err(e) if zeta_exec::closed_windows_pipe(&e) => std::process::exit(141),
+            Ok(code) => zeta_exec::exit(code),
+            Err(e) if zeta_exec::closed_windows_pipe(&e) => zeta_exec::exit(141),
             Err(e) => {
                 eprintln!("zeta: {e}");
-                std::process::exit(1);
+                zeta_exec::exit(1);
             }
         }
     }
@@ -419,12 +419,12 @@ fn main() {
         eprintln!("zeta: file_parses={}", zeta_exec::file_parse_count());
     }
     match result {
-        Ok(status) => std::process::exit(status),
+        Ok(status) => zeta_exec::exit(status),
         Err((code, msg)) => {
             if !msg.is_empty() {
                 eprintln!("{msg}");
             }
-            std::process::exit(i32::from(code))
+            zeta_exec::exit(i32::from(code))
         }
     }
 }

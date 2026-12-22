@@ -1,0 +1,2134 @@
+### unalias
+= 1
+2|zsh:unalias:1: not enough arguments
+### unalias nosuch; echo $?
+= 0
+1|1
+2|zsh:unalias:1: no such hash table element: nosuch
+### unalias 'q*'; echo $?
+= 0
+1|1
+2|zsh:unalias:1: no such hash table element: q*
+### unalias -m 'q*'; echo $?
+= 0
+1|1
+### unalias -a; alias; echo $?
+= 0
+1|0
+### unalias -a x; echo $?
+= 0
+1|1
+2|zsh:unalias:1: -a: too many arguments
+### unalias -s x; echo $?
+= 0
+1|1
+2|zsh:unalias:1: no such hash table element: x
+### unalias -m; echo $?
+= 0
+1|1
+2|zsh:unalias:1: not enough arguments
+### alias
+= 0
+1|run-help=man
+1|which-command=whence
+### alias -L
+= 0
+1|alias run-help=man
+1|alias which-command=whence
+### jobs %9; echo $?
+= 0
+1|127
+2|zsh:jobs:1: %9: no such job
+### jobs %+; echo $?
+= 0
+1|127
+2|zsh:jobs:1: no current job
+### jobs %foo; echo $?
+= 0
+1|127
+2|zsh:jobs:1: job not found: foo
+### jobs 9; echo $?
+= 0
+1|127
+2|zsh:jobs:1: job not found: 9
+### kill %9; echo $?
+= 0
+1|1
+2|zsh:kill:1: %9: no such job
+### kill -l
+= 0
+1|HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH POLL PWR SYS RTMIN RTMIN+1 RTMIN+2 RTMIN+3 RTMIN+4 RTMIN+5 RTMIN+6 RTMIN+7 RTMIN+8 RTMIN+9 RTMIN+10 RTMIN+11 RTMIN+12 RTMIN+13 RTMIN+14 RTMIN+15 RTMAX-14 RTMAX-13 RTMAX-12 RTMAX-11 RTMAX-10 RTMAX-9 RTMAX-8 RTMAX-7 RTMAX-6 RTMAX-5 RTMAX-4 RTMAX-3 RTMAX-2 RTMAX-1 RTMAX
+### kill -FOO 1; echo $?
+= 0
+1|1
+2|zsh:kill:1: unknown signal: SIGFOO
+2|zsh:kill:1: type kill -L for a list of signals
+### kill -s FOO 1; echo $?
+= 0
+1|1
+2|zsh:kill:1: unknown signal: SIGFOO
+2|zsh:kill:1: type kill -L for a list of signals
+### kill -s; echo $?
+= 0
+1|1
+2|zsh:kill:1: -s: argument expected
+### kill; echo $?
+= 0
+1|1
+2|zsh:kill:1: not enough arguments
+### kill -99 1;echo $?
+= 0
+1|1
+2|zsh:kill:1: kill 1 failed: invalid argument
+### trap x FOO; echo $?
+= 0
+1|1
+2|zsh:trap:1: undefined signal: FOO
+### trap FOO; echo $?
+= 0
+1|1
+2|zsh:trap:1: signal expected
+### trap - FOO; echo $?
+= 0
+1|1
+2|zsh:trap:1: undefined signal: FOO
+### trap "" FOO; echo $?
+= 0
+1|1
+2|zsh:trap:1: undefined signal: FOO
+### trap x 99; echo $?
+= 0
+1|1
+2|zsh:trap:1: undefined signal: 99
+### umask o=u; echo $?
+= 0
+1|1
+2|zsh:umask:1: bad symbolic mode permission: u
+### umask 9; echo $?
+= 0
+1|1
+2|zsh:umask:1: bad umask
+### umask z; echo $?
+= 0
+1|1
+2|zsh:umask:1: bad symbolic mode operator: z
+### umask u; echo $?
+= 0
+1|1
+2|zsh:umask:1: bad umask
+### umask 022; umask u+; umask -S; echo $?
+= 0
+1|u=rwx,g=rx,o=rx
+1|0
+### umask u=rwz; echo $?
+= 0
+1|1
+2|zsh:umask:1: bad symbolic mode permission: z
+### umask 1777; echo $?; umask
+= 0
+1|0
+1|0777
+### umask 22 33; echo $?
+= 0
+1|1
+2|zsh:umask:1: too many arguments
+### umask a+w; umask
+= 0
+1|000
+### umask 077; umask; umask -S
+= 0
+1|077
+1|u=rwx,g=,o=
+### bindkey -p '^[O'
+= 0
+1|"^[OA" up-line-or-history
+1|"^[OB" down-line-or-history
+1|"^[OC" forward-char
+1|"^[OD" backward-char
+### bindkey -p '^[['
+= 0
+1|"^[[200~" bracketed-paste
+1|"^[[A" up-line-or-history
+1|"^[[B" down-line-or-history
+1|"^[[C" forward-char
+1|"^[[D" backward-char
+### bindkey -Lp '^[O'
+= 0
+1|bindkey "^[OA" up-line-or-history
+1|bindkey "^[OB" down-line-or-history
+1|bindkey "^[OC" forward-char
+1|bindkey "^[OD" backward-char
+### bindkey -p; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: option -p requires a prefix string
+### bindkey '^A'
+= 0
+1|"^A" beginning-of-line
+### bindkey -L '^A'
+= 0
+1|bindkey "^A" beginning-of-line
+### bindkey -M nosuch; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: no such keymap `nosuch'
+### bindkey -l
+= 0
+1|.safe
+1|command
+1|emacs
+1|isearch
+1|main
+1|vicmd
+1|viins
+1|viopp
+1|visual
+### bindkey -lL
+= 0
+1|bindkey -N command
+1|bindkey -N emacs
+1|bindkey -N isearch
+1|bindkey -A emacs main
+1|bindkey -N vicmd
+1|bindkey -N viins
+1|bindkey -N viopp
+1|bindkey -N visual
+### bindkey -lL main vicmd
+= 0
+1|bindkey -A emacs main
+1|bindkey -N vicmd
+### bindkey -l nosuch; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: no such keymap: `nosuch'
+### bindkey -s '^T' 'ab\n'; bindkey -L '^T'; bindkey '^T'
+= 0
+1|bindkey -s "^T" "ab^J"
+1|"^T" "ab^J"
+### bindkey -r '^A'; bindkey '^A'; bindkey -L '^A'
+= 0
+1|"^A" undefined-key
+1|bindkey "^A" undefined-key
+### bindkey -N foo; bindkey -L -M foo; bindkey -M foo; echo $?
+= 0
+1|0
+### bindkey -D nosuch; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: no such keymap `nosuch'
+### bindkey -D emacs; bindkey -l
+= 0
+1|.safe
+1|command
+1|isearch
+1|main
+1|vicmd
+1|viins
+1|viopp
+1|visual
+### bindkey -A nosuch x; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: no such keymap `nosuch'
+### bindkey -Q; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: bad option: -Q
+### bindkey -e -v; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: incompatible keymap selection options
+### bindkey a b c; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: even number of arguments required
+### bindkey -R a self-insert; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: malformed key range `a'
+### bindkey -rp '^['; bindkey -L | tail -3
+= 0
+1|bindkey -R " "-"~" self-insert
+1|bindkey "^?" backward-delete-char
+1|bindkey -R "\M-^@"-"\M-^?" self-insert
+### bindkey -N main; echo $?
+= 0
+1|0
+### bindkey '\e[1~' beginning-of-line; bindkey -L '\e[1~'; bindkey '\e[1~'
+= 0
+1|bindkey "^[[1~" beginning-of-line
+1|"^[[1~" beginning-of-line
+### bindkey 'é' self-insert; bindkey -L 'é'
+= 0
+1|bindkey "\M-C\M-)" self-insert
+### bindkey '"' foo; bindkey -L '"'; bindkey '\\' foo; bindkey -L '\\'; bindkey '$' foo; bindkey -L '$'; bindkey '^`' foo; bindkey -L '^`'
+= 0
+1|bindkey "\"" foo
+1|bindkey "\\\\" foo
+1|bindkey "\$" foo
+1|bindkey "^@" foo
+### bindkey -L -M command
+= 0
+1|bindkey -M command "^G" send-break
+1|bindkey -M command "^J" accept-line
+1|bindkey -M command "^M" accept-line
+### alias foo=bar; unalias foo nosuch; echo $?
+= 0
+1|1
+2|zsh:unalias:1: no such hash table element: nosuch
+### alias 'a b=c'; alias
+= 0
+1|'a b'=c
+1|run-help=man
+1|which-command=whence
+### alias nosuch; echo $?
+= 0
+1|1
+### alias -g G=x; alias -g; alias -L; unalias G; echo $?
+= 0
+1|G=x
+1|alias -g G=x
+1|alias run-help=man
+1|alias which-command=whence
+1|0
+### alias -s t=x; alias -s; alias -Ls; unalias -s t; echo $?
+= 0
+1|t=x
+1|alias -s t=x
+1|0
+### alias -m 'run*'
+= 0
+1|run-help=man
+### alias -m '['; echo $?
+= 0
+1|1
+2|zsh:alias:1: bad pattern : [
+### alias -gs x=y; echo $?
+= 0
+1|1
+2|zsh:alias:1: illegal combination of options
+### alias =x; echo $?
+= 1
+2|zsh:1: x not found
+### alias +g; alias +m; alias +L
+= 0
+1|run-help
+1|which-command
+1|alias run-help=man
+1|alias which-command=whence
+### alias +g run-help
+= 0
+### unhash nosuch; echo $?
+= 0
+1|1
+2|zsh:unhash:1: no such hash table element: nosuch
+### unhash -d nosuch; echo $?
+= 0
+1|1
+2|zsh:unhash:1: no such hash table element: nosuch
+### unhash -f nosuch; echo $?
+= 0
+1|1
+2|zsh:unhash:1: no such hash table element: nosuch
+### unhash; echo $?
+= 0
+1|1
+2|zsh:unhash:1: not enough arguments
+### unhash -m; echo $?
+= 0
+1|1
+2|zsh:unhash:1: not enough arguments
+### hash nosuch; echo $?
+= 0
+1|1
+2|zsh:hash:1: no such command: nosuch
+### hash nosuch=/bin/x; hash nosuch; hash -v nosuch; hash -L nosuch
+= 0
+1|nosuch=/bin/x
+### hash -m '['; echo $?
+= 0
+1|1
+2|zsh:hash:1: bad pattern : [
+### hash -r x; echo $?
+= 0
+1|1
+2|zsh:hash:1: too many arguments
+### hash -f x; echo $?
+= 0
+1|1
+2|zsh:hash:1: too many arguments
+### hash -rf; echo $?
+= 0
+1|0
+### hash -df; echo $?
+= 0
+1|0
+### rehash x; echo $?
+= 0
+1|1
+2|zsh:rehash:1: too many arguments
+### rehash -q; echo $?
+= 0
+1|1
+2|zsh:rehash:1: bad option: -q
+### unfunction nosuch; echo $?
+= 0
+1|1
+2|zsh:unfunction:1: no such hash table element: nosuch
+### unfunction; echo $?
+= 0
+1|1
+2|zsh:unfunction:1: not enough arguments
+### zle -l nosuch; echo $?
+= 0
+1|1
+### zle -l; echo $?
+= 0
+1|0
+### zle -la accept-line; echo $?
+= 0
+1|0
+### zle -l accept-line; echo $?
+= 0
+1|1
+### zle -N foo; zle -l; zle -lL; zle -l foo; echo $?; zle -L; zle -la foo .foo; echo $?
+= 0
+1|foo
+1|zle -N foo
+1|0
+1|1
+### zle -N foo bar; zle -l; zle -lL
+= 0
+1|foo (bar)
+1|zle -N foo bar
+### zle -C foo complete-word bar; zle -l; zle -lL
+= 0
+1|foo -C complete-word bar
+1|zle -C foo complete-word bar
+### zle -C foo nosuch bar; echo $?
+= 0
+1|1
+2|zsh:zle:1: invalid widget `nosuch'
+### zle -C foo; echo $?
+= 0
+1|1
+2|zsh:zle:1: not enough arguments for -C
+### zle -C foo .accept-line bar; echo $?
+= 0
+1|1
+2|zsh:zle:1: invalid widget `.accept-line'
+### zle -N .foo; echo $?
+= 0
+1|0
+### zle -N; echo $?
+= 0
+1|1
+2|zsh:zle:1: not enough arguments for -N
+### zle -N a b c; echo $?
+= 0
+1|1
+2|zsh:zle:1: too many arguments for -N
+### zle -D nosuch; echo $?
+= 0
+1|1
+2|zsh:zle:1: no such widget `nosuch'
+### zle -D .accept-line; echo $?
+= 0
+1|1
+2|zsh:zle:1: widget name `.accept-line' is protected
+### zle -A nosuch foo; echo $?
+= 0
+1|1
+2|zsh:zle:1: no such widget `nosuch'
+### zle -A accept-line .foo; echo $?
+= 0
+1|0
+### zle -A accept-line; echo $?
+= 0
+1|1
+2|zsh:zle:1: not enough arguments for -A
+### zle -R; echo $?
+= 0
+1|1
+### zle -R foo; echo $?
+= 0
+1|1
+### zle -M foo; echo $?
+= 0
+1|1
+2|zsh:zle:1: can only be called from widget function
+### zle -U foo; echo $?
+= 0
+1|1
+2|zsh:zle:1: can only be called from widget function
+### zle -K vicmd; echo $?
+= 0
+1|1
+2|zsh:zle:1: can only be called from widget function
+### zle -I; echo $?
+= 0
+1|1
+### zle -T; echo $?
+= 0
+1|1
+2|zsh:zle:1: too few arguments for option -T
+### zle -Tc foo; echo $?
+= 0
+1|1
+2|zsh:zle:1: too few arguments for option -T
+### zle -T tc foo; zle -T; zle -Tr tc; echo $?
+= 0
+1|0
+2|zsh:zle:1: too few arguments for option -T
+### zle -F; echo $?
+= 0
+1|0
+### zle -F 0 foo; zle -F; zle -FL; echo $?
+= 0
+1|zle -F 0 foo
+1|zle -F 0 foo
+1|0
+### zle -F x foo; echo $?
+= 0
+1|1
+2|zsh:zle:1: Bad file descriptor number for -F: x
+### zle -F 0; echo $?
+= 0
+1|1
+2|zsh:zle:1: No handler installed for fd 0
+### zle -f x; echo $?
+= 0
+1|1
+2|zsh:zle:1: can only set flags from a widget
+### zle; echo $?
+= 0
+1|1
+### zle accept-line; echo $?
+= 0
+1|1
+2|zsh:zle:1: widgets can only be called when ZLE is active
+### zle nosuch; echo $?
+= 0
+1|1
+2|zsh:zle:1: widgets can only be called when ZLE is active
+### zle -Q; echo $?
+= 0
+1|1
+2|zsh:zle:1: bad option: -Q
+### zle -l -N; echo $?
+= 0
+1|1
+2|zsh:zle:1: incompatible operation selection options
+### zle -N -D x; echo $?
+= 0
+1|1
+2|zsh:zle:1: incompatible operation selection options
+### zle -r; echo $?
+= 0
+1|1
+### compctl -x 'p[1]' -d; echo $?
+= 0
+1|1
+2|zsh:compctl:1: missing command names
+### compctl -x 'p[1]' -d -- foo; compctl -L foo; compctl foo; echo $?
+= 0
+1|compctl -x 'p[1,1]' -d -- foo
+1|0
+### compctl -Mz; echo $?
+= 0
+1|1
+2|zsh:compctl:1: unknown match specification character `z'
+### compctl -M 'm:{a-z}={A-Z}'; echo $?; compctl -L
+= 0
+1|1
+1|compctl -C -c -tn
+1|compctl -D -f -tn
+1|compctl -T
+1|compctl -M 'm:{a-z}={A-Z}'
+### compctl -L; echo $?
+= 0
+1|compctl -C -c -tn
+1|compctl -D -f -tn
+1|compctl -T
+1|0
+### compctl; echo $?
+= 0
+1|COMMAND -c -tn
+1|DEFAULT -f -tn
+1|FIRST
+1|0
+### compctl -k '(a b)' foo; compctl foo; compctl -L foo; compctl -L
+= 0
+1|compctl foo
+1|compctl foo
+1|compctl -C -c -tn
+1|compctl -D -f -tn
+1|compctl -T
+### compctl nosuch; echo $?
+= 0
+1|0
+### compctl -L nosuch; echo $?
+= 0
+1|1
+2|zsh:compctl:1: no compctl defined for nosuch
+### compctl + foo; echo $?
+= 0
+1|0
+### compctl + ; echo $?
+= 0
+1|COMMAND -c -tn
+1|DEFAULT -f -tn
+1|FIRST
+1|0
+### compctl -q; echo $?
+= 0
+1|0
+### compctl -D -f; compctl -L
+= 0
+1|compctl -C -c -tn
+1|compctl -D -f
+1|compctl -T
+### compctl -C -c; compctl -T -f; compctl -L
+= 0
+1|compctl -C -c
+1|compctl -D -f -tn
+1|compctl -T -f
+### compctl -f -D foo; echo $?
+= 0
+1|0
+2|zsh:compctl:1: extraneous commands ignored
+### compctl -g '*.c' + -f cc; compctl cc; compctl -L cc
+= 0
+1|compctl cc
+### compctl -K func -S x -P y -q foo; compctl -L foo
+= 0
+1|compctl -q -K func -P y -S x foo
+### compctl -s '$(ls)' -X 'expl' foo; compctl -L foo
+= 0
+1|compctl -X expl -s '$(ls)' foo
+### compctl -k; echo $?
+= 0
+1|1
+2|zsh:compctl:1: variable name expected after -k
+### compctl -x 'z[1]' -f -- foo; echo $?
+= 0
+1|1
+2|zsh:compctl:1: unknown condition code: z
+### compctl -x 'p[1]' foo; echo $?
+= 0
+1|1
+2|zsh:compctl:1: missing command names
+### compctl -f foo; compctl + foo; compctl foo; echo $?
+= 0
+1|0
+### compctl -Tx 'p[1]' -f; echo $?; compctl -L
+= 0
+1|0
+1|compctl -C -c -tn
+1|compctl -D -f -tn
+1|compctl -T -x 'p[1,1]' -f --
+### compctl -abcdefg; echo $?
+= 0
+1|1
+2|zsh:compctl:1: glob pattern expected after -g
+### compctl -F -B -N -O -A -I -j -r -z -n -v -E -Z -R -G -u -o -p -e -w foo; compctl -L foo
+= 0
+1|compctl -aovAIFpEjrzBuNOZnw foo
+### compctl -/ cd; compctl -L cd; compctl cd
+= 0
+1|compctl -/ cd
+### compctl -t + -f foo; echo $?
+= 0
+1|0
+### compctl -t; echo $?
+= 0
+1|1
+2|zsh:compctl:1: retry specification expected after -t
+### compctl -H 0 '' foo; compctl -L foo; echo $?
+= 0
+1|compctl -H 0 '' foo
+1|0
+### compctl -J g -V h foo; compctl -L foo
+= 0
+1|compctl -V h foo
+### compctl -y f -Y 'x' -Q -U foo; compctl -L foo
+= 0
+1|compctl -UQ -Y x -y f foo
+### compctl -l '' foo; compctl -L foo
+= 0
+1|compctl -l '' foo
+### compctl -h 'x' foo; compctl -L foo
+= 0
+1|compctl -h x foo
+### compcall; echo $?
+= 0
+1|1
+2|zsh:compcall:1: can only be called from completion function
+### compadd x; echo $?
+= 0
+1|1
+2|zsh:compadd:1: can only be called from completion function
+### compset -p 1; echo $?
+= 0
+1|1
+2|zsh:compset:1: can only be called from completion function
+### compdescribe -i; echo $?
+= 0
+1|1
+2|zsh:compdescribe:1: not enough arguments
+### comparguments -i; echo $?
+= 0
+1|1
+2|zsh:comparguments:1: can only be called from completion function
+### compvalues -i; echo $?
+= 0
+1|1
+2|zsh:compvalues:1: can only be called from completion function
+### compquote x; echo $?
+= 0
+1|1
+2|zsh:compquote:1: can only be called from completion function
+### comptags -i; echo $?
+= 0
+1|1
+2|zsh:comptags:1: can only be called from completion function
+### comptry x; echo $?
+= 0
+1|1
+2|zsh:comptry:1: can only be called from completion function
+### compfiles -i; echo $?
+= 0
+1|1
+2|zsh:compfiles:1: can only be called from completion function
+### compgroups x; echo $?
+= 0
+1|1
+2|zsh:compgroups:1: can only be called from completion function
+### zmodload -d; echo $?
+= 0
+1|zsh/compctl: zsh/complete zsh/zle
+1|zsh/complete: zsh/zle
+1|zsh/complist: zsh/complete zsh/zle
+1|zsh/computil: zsh/complete zsh/zle
+1|zsh/zftp: zsh/net/tcp
+1|zsh/zleparameter: zsh/zle
+1|0
+### zmodload -dL; echo $?
+= 0
+1|zmodload -d zsh/compctl zsh/complete zsh/zle
+1|zmodload -d zsh/complete zsh/zle
+1|zmodload -d zsh/complist zsh/complete zsh/zle
+1|zmodload -d zsh/computil zsh/complete zsh/zle
+1|zmodload -d zsh/zftp zsh/net/tcp
+1|zmodload -d zsh/zleparameter zsh/zle
+1|0
+### zmodload -d zsh/complist; echo $?
+= 0
+1|zsh/complist: zsh/complete zsh/zle
+1|0
+### zmodload -d zsh/nosuch; echo $?
+= 0
+1|0
+### zmodload -d a b c; zmodload -d a; zmodload -dL a; zmodload -du a b; zmodload -d a; zmodload -du a; zmodload -d a; echo $?
+= 0
+1|a: b c
+1|zmodload -d a b c
+1|a: c
+1|0
+### zmodload -P x; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -P is only allowed with -F
+### zmodload -ae m; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -e cannot be combined with other options
+### zmodload -e zsh/main; echo $?
+= 0
+1|0
+### zmodload -e nosuch; echo $?
+= 0
+1|1
+### zmodload -e; echo $?
+= 0
+1|zsh/main
+1|0
+### zmodload -b; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -b, -c, -f, and -p must be combined with -a or -u
+### zmodload -F; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -F requires a module name
+### zmodload -Fb x; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -b, -c, -f, and -p must be combined with -a or -u
+### zmodload -u; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: what do you want to unload?
+### zmodload -u nosuch; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: no such module nosuch
+### zmodload -s nosuch; echo $?
+= 0
+1|1
+### zmodload -ui nosuch; echo $?
+= 0
+1|0
+### zmodload zsh/complist; zmodload; zmodload -u zsh/zle; echo $?
+= 0
+1|zsh/complete
+1|zsh/complist
+1|zsh/main
+1|zsh/zle
+1|1
+2|zsh:zmodload:1: module zsh/zle is in use by another module and cannot be unloaded
+### zmodload -I; echo $?
+= 0
+1|zsh/main
+1|0
+### zmodload -A; echo $?
+= 0
+1|0
+### zmodload -R; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: no module alias to remove
+### zmodload -AF; echo $?
+= 0
+1|0
+### zmodload -Z; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: bad option: -Z
+### zmodload -l zsh/main; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -l is only allowed with -F
+### zmodload -L zsh/main; echo $?
+= 0
+1|0
+### zmodload -FL; echo $?
+= 0
+1|0
+### zmodload -Fl; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -F requires a module name
+### zmodload -Fl zsh/main; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: module `zsh/main' does not support features
+### zmodload -Fl zsh/zle; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: module `zsh/zle' is not yet loaded
+### zmodload -FlP x zsh/zutil; zstyle -L; zmodload -FlP x zsh/zutil; echo $x
+= 0
+1|-b:zformat -b:zparseopts -b:zregexparse +b:zstyle
+2|zsh:zmodload:1: module `zsh/zutil' is not yet loaded
+### zmodload -ab; echo $?
+= 0
+1|bindkey (zsh/zle)
+1|compadd (zsh/complete)
+1|comparguments (zsh/computil)
+1|compcall (zsh/compctl)
+1|compctl (zsh/compctl)
+1|compdescribe (zsh/computil)
+1|compfiles (zsh/computil)
+1|compgroups (zsh/computil)
+1|compquote (zsh/computil)
+1|compset (zsh/complete)
+1|comptags (zsh/computil)
+1|comptry (zsh/computil)
+1|compvalues (zsh/computil)
+1|echotc (zsh/termcap)
+1|echoti (zsh/terminfo)
+1|limit (zsh/rlimits)
+1|log (zsh/watch)
+1|private (zsh/param/private)
+1|sched (zsh/sched)
+1|ulimit (zsh/rlimits)
+1|unlimit (zsh/rlimits)
+1|vared (zsh/zle)
+1|zformat (zsh/zutil)
+1|zle (zsh/zle)
+1|zparseopts (zsh/zutil)
+1|zregexparse (zsh/zutil)
+1|zstyle (zsh/zutil)
+1|0
+### zmodload -ap; echo $?
+= 0
+1|WATCH (zsh/watch)
+1|aliases (zsh/parameter)
+1|builtins (zsh/parameter)
+1|commands (zsh/parameter)
+1|dirstack (zsh/parameter)
+1|dis_aliases (zsh/parameter)
+1|dis_builtins (zsh/parameter)
+1|dis_functions (zsh/parameter)
+1|dis_functions_source (zsh/parameter)
+1|dis_galiases (zsh/parameter)
+1|dis_patchars (zsh/parameter)
+1|dis_reswords (zsh/parameter)
+1|dis_saliases (zsh/parameter)
+1|funcfiletrace (zsh/parameter)
+1|funcsourcetrace (zsh/parameter)
+1|funcstack (zsh/parameter)
+1|functions (zsh/parameter)
+1|functions_source (zsh/parameter)
+1|functrace (zsh/parameter)
+1|galiases (zsh/parameter)
+1|history (zsh/parameter)
+1|historywords (zsh/parameter)
+1|jobdirs (zsh/parameter)
+1|jobstates (zsh/parameter)
+1|jobtexts (zsh/parameter)
+1|keymaps (zsh/zleparameter)
+1|modules (zsh/parameter)
+1|nameddirs (zsh/parameter)
+1|options (zsh/parameter)
+1|parameters (zsh/parameter)
+1|patchars (zsh/parameter)
+1|reswords (zsh/parameter)
+1|saliases (zsh/parameter)
+1|termcap (zsh/termcap)
+1|terminfo (zsh/terminfo)
+1|userdirs (zsh/parameter)
+1|usergroups (zsh/parameter)
+1|watch (zsh/watch)
+1|widgets (zsh/zleparameter)
+1|zsh_scheduled_events (zsh/sched)
+1|0
+### zmodload -af; echo $?
+= 0
+1|0
+### zmodload -LaF; echo $?
+= 0
+1|zmodload -Fa zsh/compctl b:compcall b:compctl
+1|zmodload -Fa zsh/complete b:compadd b:compset c:after c:between c:prefix c:suffix
+1|zmodload -Fa zsh/computil b:comparguments b:compdescribe b:compfiles b:compgroups b:compquote b:comptags b:comptry b:compvalues
+1|zmodload -Fa zsh/param/private b:private
+1|zmodload -Fa zsh/parameter p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack p:functions p:functions_source p:functrace p:galiases p:history p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs p:options p:parameters p:patchars p:reswords p:saliases p:userdirs p:usergroups
+1|zmodload -Fa zsh/rlimits b:limit b:ulimit b:unlimit
+1|zmodload -Fa zsh/sched b:sched p:zsh_scheduled_events
+1|zmodload -Fa zsh/termcap b:echotc p:termcap
+1|zmodload -Fa zsh/terminfo b:echoti p:terminfo
+1|zmodload -Fa zsh/watch b:log p:WATCH p:watch
+1|zmodload -Fa zsh/zle b:bindkey b:vared b:zle
+1|zmodload -Fa zsh/zleparameter p:keymaps p:widgets
+1|zmodload -Fa zsh/zutil b:zformat b:zparseopts b:zregexparse b:zstyle
+1|0
+### zmodload -L; echo $?
+= 0
+1|zmodload zsh/main
+1|0
+### zmodload -dA; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: illegal flags combined with -A or -R
+### zmodload -ud; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: what do you want to unload?
+### zmodload -da x; echo $?
+= 0
+1|1
+2|zsh:zmodload:1: -d cannot be combined with -a
+### bindkey
+= 0
+1|"^@" set-mark-command
+1|"^A" beginning-of-line
+1|"^B" backward-char
+1|"^D" delete-char-or-list
+1|"^E" end-of-line
+1|"^F" forward-char
+1|"^G" send-break
+1|"^H" backward-delete-char
+1|"^I" expand-or-complete
+1|"^J" accept-line
+1|"^K" kill-line
+1|"^L" clear-screen
+1|"^M" accept-line
+1|"^N" down-line-or-history
+1|"^O" accept-line-and-down-history
+1|"^P" up-line-or-history
+1|"^Q" push-line
+1|"^R" history-incremental-search-backward
+1|"^S" history-incremental-search-forward
+1|"^T" transpose-chars
+1|"^U" kill-whole-line
+1|"^V" quoted-insert
+1|"^W" backward-kill-word
+1|"^X^B" vi-match-bracket
+1|"^X^F" vi-find-next-char
+1|"^X^J" vi-join
+1|"^X^K" kill-buffer
+1|"^X^N" infer-next-history
+1|"^X^O" overwrite-mode
+1|"^X^U" undo
+1|"^X^V" vi-cmd-mode
+1|"^X^X" exchange-point-and-mark
+1|"^X*" expand-word
+1|"^X=" what-cursor-position
+1|"^XG" list-expand
+1|"^Xg" list-expand
+1|"^Xr" history-incremental-search-backward
+1|"^Xs" history-incremental-search-forward
+1|"^Xu" undo
+1|"^Y" yank
+1|"^[^D" list-choices
+1|"^[^G" send-break
+1|"^[^H" backward-kill-word
+1|"^[^I" self-insert-unmeta
+1|"^[^J" self-insert-unmeta
+1|"^[^L" clear-screen
+1|"^[^M" self-insert-unmeta
+1|"^[^_" copy-prev-word
+1|"^[ " expand-history
+1|"^[!" expand-history
+1|"^[\"" quote-region
+1|"^[\$" spell-word
+1|"^['" quote-line
+1|"^[-" neg-argument
+1|"^[." insert-last-word
+1|"^[0" digit-argument
+1|"^[1" digit-argument
+1|"^[2" digit-argument
+1|"^[3" digit-argument
+1|"^[4" digit-argument
+1|"^[5" digit-argument
+1|"^[6" digit-argument
+1|"^[7" digit-argument
+1|"^[8" digit-argument
+1|"^[9" digit-argument
+1|"^[<" beginning-of-buffer-or-history
+1|"^[>" end-of-buffer-or-history
+1|"^[?" which-command
+1|"^[A" accept-and-hold
+1|"^[B" backward-word
+1|"^[C" capitalize-word
+1|"^[D" kill-word
+1|"^[F" forward-word
+1|"^[G" get-line
+1|"^[H" run-help
+1|"^[L" down-case-word
+1|"^[N" history-search-forward
+1|"^[OA" up-line-or-history
+1|"^[OB" down-line-or-history
+1|"^[OC" forward-char
+1|"^[OD" backward-char
+1|"^[P" history-search-backward
+1|"^[Q" push-line
+1|"^[S" spell-word
+1|"^[T" transpose-words
+1|"^[U" up-case-word
+1|"^[W" copy-region-as-kill
+1|"^[[200~" bracketed-paste
+1|"^[[A" up-line-or-history
+1|"^[[B" down-line-or-history
+1|"^[[C" forward-char
+1|"^[[D" backward-char
+1|"^[_" insert-last-word
+1|"^[a" accept-and-hold
+1|"^[b" backward-word
+1|"^[c" capitalize-word
+1|"^[d" kill-word
+1|"^[f" forward-word
+1|"^[g" get-line
+1|"^[h" run-help
+1|"^[l" down-case-word
+1|"^[n" history-search-forward
+1|"^[p" history-search-backward
+1|"^[q" push-line
+1|"^[s" spell-word
+1|"^[t" transpose-words
+1|"^[u" up-case-word
+1|"^[w" copy-region-as-kill
+1|"^[x" execute-named-cmd
+1|"^[y" yank-pop
+1|"^[z" execute-last-named-cmd
+1|"^[|" vi-goto-column
+1|"^[^?" backward-kill-word
+1|"^_" undo
+1|" "-"~" self-insert
+1|"^?" backward-delete-char
+1|"\M-^@"-"\M-^?" self-insert
+### bindkey -L
+= 0
+1|bindkey "^@" set-mark-command
+1|bindkey "^A" beginning-of-line
+1|bindkey "^B" backward-char
+1|bindkey "^D" delete-char-or-list
+1|bindkey "^E" end-of-line
+1|bindkey "^F" forward-char
+1|bindkey "^G" send-break
+1|bindkey "^H" backward-delete-char
+1|bindkey "^I" expand-or-complete
+1|bindkey "^J" accept-line
+1|bindkey "^K" kill-line
+1|bindkey "^L" clear-screen
+1|bindkey "^M" accept-line
+1|bindkey "^N" down-line-or-history
+1|bindkey "^O" accept-line-and-down-history
+1|bindkey "^P" up-line-or-history
+1|bindkey "^Q" push-line
+1|bindkey "^R" history-incremental-search-backward
+1|bindkey "^S" history-incremental-search-forward
+1|bindkey "^T" transpose-chars
+1|bindkey "^U" kill-whole-line
+1|bindkey "^V" quoted-insert
+1|bindkey "^W" backward-kill-word
+1|bindkey "^X^B" vi-match-bracket
+1|bindkey "^X^F" vi-find-next-char
+1|bindkey "^X^J" vi-join
+1|bindkey "^X^K" kill-buffer
+1|bindkey "^X^N" infer-next-history
+1|bindkey "^X^O" overwrite-mode
+1|bindkey "^X^U" undo
+1|bindkey "^X^V" vi-cmd-mode
+1|bindkey "^X^X" exchange-point-and-mark
+1|bindkey "^X*" expand-word
+1|bindkey "^X=" what-cursor-position
+1|bindkey "^XG" list-expand
+1|bindkey "^Xg" list-expand
+1|bindkey "^Xr" history-incremental-search-backward
+1|bindkey "^Xs" history-incremental-search-forward
+1|bindkey "^Xu" undo
+1|bindkey "^Y" yank
+1|bindkey "^[^D" list-choices
+1|bindkey "^[^G" send-break
+1|bindkey "^[^H" backward-kill-word
+1|bindkey "^[^I" self-insert-unmeta
+1|bindkey "^[^J" self-insert-unmeta
+1|bindkey "^[^L" clear-screen
+1|bindkey "^[^M" self-insert-unmeta
+1|bindkey "^[^_" copy-prev-word
+1|bindkey "^[ " expand-history
+1|bindkey "^[!" expand-history
+1|bindkey "^[\"" quote-region
+1|bindkey "^[\$" spell-word
+1|bindkey "^['" quote-line
+1|bindkey "^[-" neg-argument
+1|bindkey "^[." insert-last-word
+1|bindkey "^[0" digit-argument
+1|bindkey "^[1" digit-argument
+1|bindkey "^[2" digit-argument
+1|bindkey "^[3" digit-argument
+1|bindkey "^[4" digit-argument
+1|bindkey "^[5" digit-argument
+1|bindkey "^[6" digit-argument
+1|bindkey "^[7" digit-argument
+1|bindkey "^[8" digit-argument
+1|bindkey "^[9" digit-argument
+1|bindkey "^[<" beginning-of-buffer-or-history
+1|bindkey "^[>" end-of-buffer-or-history
+1|bindkey "^[?" which-command
+1|bindkey "^[A" accept-and-hold
+1|bindkey "^[B" backward-word
+1|bindkey "^[C" capitalize-word
+1|bindkey "^[D" kill-word
+1|bindkey "^[F" forward-word
+1|bindkey "^[G" get-line
+1|bindkey "^[H" run-help
+1|bindkey "^[L" down-case-word
+1|bindkey "^[N" history-search-forward
+1|bindkey "^[OA" up-line-or-history
+1|bindkey "^[OB" down-line-or-history
+1|bindkey "^[OC" forward-char
+1|bindkey "^[OD" backward-char
+1|bindkey "^[P" history-search-backward
+1|bindkey "^[Q" push-line
+1|bindkey "^[S" spell-word
+1|bindkey "^[T" transpose-words
+1|bindkey "^[U" up-case-word
+1|bindkey "^[W" copy-region-as-kill
+1|bindkey "^[[200~" bracketed-paste
+1|bindkey "^[[A" up-line-or-history
+1|bindkey "^[[B" down-line-or-history
+1|bindkey "^[[C" forward-char
+1|bindkey "^[[D" backward-char
+1|bindkey "^[_" insert-last-word
+1|bindkey "^[a" accept-and-hold
+1|bindkey "^[b" backward-word
+1|bindkey "^[c" capitalize-word
+1|bindkey "^[d" kill-word
+1|bindkey "^[f" forward-word
+1|bindkey "^[g" get-line
+1|bindkey "^[h" run-help
+1|bindkey "^[l" down-case-word
+1|bindkey "^[n" history-search-forward
+1|bindkey "^[p" history-search-backward
+1|bindkey "^[q" push-line
+1|bindkey "^[s" spell-word
+1|bindkey "^[t" transpose-words
+1|bindkey "^[u" up-case-word
+1|bindkey "^[w" copy-region-as-kill
+1|bindkey "^[x" execute-named-cmd
+1|bindkey "^[y" yank-pop
+1|bindkey "^[z" execute-last-named-cmd
+1|bindkey "^[|" vi-goto-column
+1|bindkey "^[^?" backward-kill-word
+1|bindkey "^_" undo
+1|bindkey -R " "-"~" self-insert
+1|bindkey "^?" backward-delete-char
+1|bindkey -R "\M-^@"-"\M-^?" self-insert
+### bindkey -v; bindkey
+= 0
+1|"^A"-"^C" self-insert
+1|"^D" list-choices
+1|"^E"-"^F" self-insert
+1|"^G" list-expand
+1|"^H" vi-backward-delete-char
+1|"^I" expand-or-complete
+1|"^J" accept-line
+1|"^K" self-insert
+1|"^L" clear-screen
+1|"^M" accept-line
+1|"^N"-"^P" self-insert
+1|"^Q" vi-quoted-insert
+1|"^R" redisplay
+1|"^S"-"^T" self-insert
+1|"^U" vi-kill-line
+1|"^V" vi-quoted-insert
+1|"^W" vi-backward-kill-word
+1|"^Y"-"^Z" self-insert
+1|"^[" vi-cmd-mode
+1|"^[OA" up-line-or-history
+1|"^[OB" down-line-or-history
+1|"^[OC" vi-forward-char
+1|"^[OD" vi-backward-char
+1|"^[[200~" bracketed-paste
+1|"^[[A" up-line-or-history
+1|"^[[B" down-line-or-history
+1|"^[[C" vi-forward-char
+1|"^[[D" vi-backward-char
+1|"^\\\\"-"~" self-insert
+1|"^?" vi-backward-delete-char
+1|"\M-^@"-"\M-^?" self-insert
+### bindkey -L -M viins
+= 0
+1|bindkey -R -M viins "^A"-"^C" self-insert
+1|bindkey -M viins "^D" list-choices
+1|bindkey -R -M viins "^E"-"^F" self-insert
+1|bindkey -M viins "^G" list-expand
+1|bindkey -M viins "^H" vi-backward-delete-char
+1|bindkey -M viins "^I" expand-or-complete
+1|bindkey -M viins "^J" accept-line
+1|bindkey -M viins "^K" self-insert
+1|bindkey -M viins "^L" clear-screen
+1|bindkey -M viins "^M" accept-line
+1|bindkey -R -M viins "^N"-"^P" self-insert
+1|bindkey -M viins "^Q" vi-quoted-insert
+1|bindkey -M viins "^R" redisplay
+1|bindkey -R -M viins "^S"-"^T" self-insert
+1|bindkey -M viins "^U" vi-kill-line
+1|bindkey -M viins "^V" vi-quoted-insert
+1|bindkey -M viins "^W" vi-backward-kill-word
+1|bindkey -R -M viins "^Y"-"^Z" self-insert
+1|bindkey -M viins "^[" vi-cmd-mode
+1|bindkey -M viins "^[OA" up-line-or-history
+1|bindkey -M viins "^[OB" down-line-or-history
+1|bindkey -M viins "^[OC" vi-forward-char
+1|bindkey -M viins "^[OD" vi-backward-char
+1|bindkey -M viins "^[[200~" bracketed-paste
+1|bindkey -M viins "^[[A" up-line-or-history
+1|bindkey -M viins "^[[B" down-line-or-history
+1|bindkey -M viins "^[[C" vi-forward-char
+1|bindkey -M viins "^[[D" vi-backward-char
+1|bindkey -R -M viins "^\\\\"-"~" self-insert
+1|bindkey -M viins "^?" vi-backward-delete-char
+1|bindkey -R -M viins "\M-^@"-"\M-^?" self-insert
+### bindkey -M viopp
+= 0
+1|"^[" vi-cmd-mode
+1|"^[OA" up-line
+1|"^[OB" down-line
+1|"^[[A" up-line
+1|"^[[B" down-line
+1|"aW" select-a-blank-word
+1|"aa" select-a-shell-word
+1|"aw" select-a-word
+1|"iW" select-in-blank-word
+1|"ia" select-in-shell-word
+1|"iw" select-in-word
+1|"j" down-line
+1|"k" up-line
+### bindkey -M visual
+= 0
+1|"^[" deactivate-region
+1|"^[OA" up-line
+1|"^[OB" down-line
+1|"^[[A" up-line
+1|"^[[B" down-line
+1|"U" vi-up-case
+1|"aW" select-a-blank-word
+1|"aa" select-a-shell-word
+1|"aw" select-a-word
+1|"iW" select-in-blank-word
+1|"ia" select-in-shell-word
+1|"iw" select-in-word
+1|"j" down-line
+1|"k" up-line
+1|"o" exchange-point-and-mark
+1|"p" put-replace-selection
+1|"u" vi-down-case
+1|"x" vi-delete
+1|"~" vi-oper-swap-case
+### bindkey -M isearch
+= 0
+### bindkey -M .safe
+= 0
+1|"^@"-"^I" .self-insert
+1|"^J" .accept-line
+1|"^K"-"^L" .self-insert
+1|"^M" .accept-line
+1|"^N"-"\M-^?" .self-insert
+### bindkey -L -M .safe
+= 0
+1|bindkey -R -M .safe "^@"-"^I" .self-insert
+1|bindkey -M .safe "^J" .accept-line
+1|bindkey -R -M .safe "^K"-"^L" .self-insert
+1|bindkey -M .safe "^M" .accept-line
+1|bindkey -R -M .safe "^N"-"\M-^?" .self-insert
+### bindkey -D .safe; echo $?; bindkey -N .safe; bindkey -A emacs .safe; bindkey -M .safe a b; bindkey -M .safe -r a
+= 1
+1|1
+2|zsh:bindkey:1: keymap name `.safe' is protected
+2|zsh:bindkey:1: keymap name `.safe' is protected
+2|zsh:bindkey:1: keymap name `.safe' is protected
+2|zsh:bindkey:1: keymap `.safe' is protected
+2|zsh:bindkey:1: keymap `.safe' is protected
+### bindkey -M; echo $?
+= 0
+1|1
+2|zsh:bindkey:1: argument expected: -M
+### bindkey -N; bindkey -A x; bindkey -N a b c; bindkey -d x; bindkey -r; bindkey -s a; bindkey -D; bindkey -l -r
+= 1
+2|zsh:bindkey:1: not enough arguments for -N
+2|zsh:bindkey:1: not enough arguments for -A
+2|zsh:bindkey:1: too many arguments for -N
+2|zsh:bindkey:1: too many arguments for -d
+2|zsh:bindkey:1: not enough arguments for -r
+2|zsh:bindkey:1: not enough arguments for -s
+2|zsh:bindkey:1: not enough arguments for -D
+2|zsh:bindkey:1: incompatible operation selection options
+### bindkey -M foo -N x; bindkey -e -l; bindkey -am
+= 0
+2|zsh:bindkey:1: keymap cannot be selected with -N
+2|zsh:bindkey:1: keymap cannot be selected with -l
+2|zsh:bindkey:1: warning: `bindkey -m' disables multibyte support
+### bindkey '' a; echo $?; bindkey -r ''; echo $?
+= 0
+1|1
+1|1
+2|zsh:bindkey:1: cannot bind to an empty key sequence
+2|zsh:bindkey:1: cannot bind to an empty key sequence
+### bindkey -s a 'x$"`\\^'; bindkey -L a; bindkey -s b ''; bindkey -L b; bindkey b
+= 0
+1|bindkey -s "a" "x\$\"\`\\\\\^"
+1|bindkey -s "b" ""
+1|"b" ""
+### bindkey -- -x foo; bindkey -L -- -x; bindkey -- -x
+= 0
+1|bindkey -- "-x" foo
+1|"-x" foo
+### bindkey -M vicmd -s ab 'é'; bindkey -aL ab
+= 0
+1|bindkey -s -a "ab" "\M-C\M-)"
+### bindkey a 'x y'; bindkey -L a; bindkey a "it's"; bindkey -L a; bindkey a; bindkey a ''; bindkey -L a
+= 0
+1|bindkey "a" 'x y'
+1|bindkey "a" 'it'\''s'
+1|"a" it's
+1|bindkey "a" ''
+### bindkey -N 'a b'; bindkey -lL 'a b'; bindkey -A 'a b' c; bindkey -lL c; bindkey -M 'a b' x y; bindkey -L -M 'a b'
+= 0
+1|bindkey -N 'a b'
+1|bindkey -A 'a b' c
+1|bindkey -M 'a b' "x" y
+### bindkey -A emacs foo; bindkey -lL; bindkey -D emacs; bindkey -lL
+= 0
+1|bindkey -N command
+1|bindkey -N emacs
+1|bindkey -A emacs foo
+1|bindkey -N isearch
+1|bindkey -A emacs main
+1|bindkey -N vicmd
+1|bindkey -N viins
+1|bindkey -N viopp
+1|bindkey -N visual
+1|bindkey -N command
+1|bindkey -N foo
+1|bindkey -N isearch
+1|bindkey -A foo main
+1|bindkey -N vicmd
+1|bindkey -N viins
+1|bindkey -N viopp
+1|bindkey -N visual
+### bindkey -N new emacs; bindkey -M new -r '^A'; bindkey -L '^A'; bindkey -A new main; bindkey '^A'
+= 0
+1|bindkey "^A" beginning-of-line
+1|"^A" undefined-key
+### bindkey -R '\M-a-\M-c' foo; bindkey -L | tail -4
+= 0
+1|bindkey "^?" backward-delete-char
+1|bindkey -R "\M-^@"-"\M-\`" self-insert
+1|bindkey -R "\M-a"-"\M-c" foo
+1|bindkey -R "\M-d"-"\M-^?" self-insert
+### bindkey -Rr a-c; bindkey | tail -6
+= 0
+1|"^[^?" backward-kill-word
+1|"^_" undo
+1|" "-"\`" self-insert
+1|"d"-"~" self-insert
+1|"^?" backward-delete-char
+1|"\M-^@"-"\M-^?" self-insert
+### bindkey '^X^Fz' foo; bindkey '^X^F'; bindkey '^X^Fz'; bindkey '^X'
+= 0
+1|"^X^F" vi-find-next-char
+1|"^X^Fz" foo
+1|"^X" undefined-key
+### bindkey -d; bindkey -lL
+= 0
+1|bindkey -N command
+1|bindkey -N emacs
+1|bindkey -N isearch
+1|bindkey -A emacs main
+1|bindkey -N vicmd
+1|bindkey -N viins
+1|bindkey -N viopp
+1|bindkey -N visual
+### bindkey -L nosuchkeys; bindkey zzz
+= 0
+1|bindkey "nosuchkeys" undefined-key
+1|"zzz" undefined-key
+### bindkey '^[' foo; bindkey -L '^['; bindkey -r '^['; bindkey '^['; bindkey '^[[A'
+= 0
+1|bindkey "^[" foo
+1|"^[" undefined-key
+1|"^[[A" up-line-or-history
+### bindkey -M main -N x; bindkey -aL -M emacs
+= 1
+2|zsh:bindkey:1: keymap cannot be selected with -N
+2|zsh:bindkey:1: incompatible keymap selection options
+### bindkey -N main; bindkey -lL main; bindkey -l
+= 0
+1|bindkey -N main
+1|.safe
+1|command
+1|emacs
+1|isearch
+1|main
+1|vicmd
+1|viins
+1|viopp
+1|visual
+### zmodload zsh/complist; bindkey -l; bindkey -M menuselect; bindkey -M listscroll; bindkey -lL
+= 0
+1|.safe
+1|command
+1|emacs
+1|isearch
+1|listscroll
+1|main
+1|menuselect
+1|vicmd
+1|viins
+1|viopp
+1|visual
+1|"^I" complete-word
+1|"^J" accept-line
+1|"^M" accept-line
+1|"^[OA" up-line-or-history
+1|"^[OB" down-line-or-history
+1|"^[OC" forward-char
+1|"^[OD" backward-char
+1|"^[[A" up-line-or-history
+1|"^[[B" down-line-or-history
+1|"^[[C" forward-char
+1|"^[[D" backward-char
+1|"^I" complete-word
+1|"^J" accept-line
+1|"^M" accept-line
+1|"^[OB" down-line-or-history
+1|"^[[B" down-line-or-history
+1|" " complete-word
+1|bindkey -N command
+1|bindkey -N emacs
+1|bindkey -N isearch
+1|bindkey -N listscroll
+1|bindkey -A emacs main
+1|bindkey -N menuselect
+1|bindkey -N vicmd
+1|bindkey -N viins
+1|bindkey -N viopp
+1|bindkey -N visual
+### zle -C foo .complete-word bar; zle -C g complete-word bar; zle -lL
+= 0
+1|zle -C foo .complete-word bar
+1|zle -C g complete-word bar
+### zle -C -- -foo complete-word bar; zle -l; zle -lL
+= 0
+1|-foo -C complete-word bar
+1|zle -C -- -foo complete-word bar
+### zle -N foo; zle -A foo bar; zle -l; zle -D foo; zle -l; zle -la bar; echo $?
+= 0
+1|bar (foo)
+1|foo
+1|bar (foo)
+1|0
+### zle -N accept-line x; zle -lL; zle -A .accept-line accept-line; zle -l; echo $widgets[accept-line]
+= 0
+1|zle -N accept-line x
+1|builtin
+### zle -A accept-line foo; echo $widgets[foo]; zle -D accept-line; echo x$widgets[accept-line]x; zle -A foo accept-line; echo $widgets[accept-line]
+= 0
+1|builtin
+1|xx
+1|builtin
+### zle -D foo bar; echo $?
+= 0
+1|1
+2|zsh:zle:1: no such widget `foo'
+2|zsh:zle:1: no such widget `bar'
+### zle -N foo; zle -D foo nosuch; echo $?; zle -l
+= 0
+1|1
+2|zsh:zle:1: no such widget `nosuch'
+### zle -N; zle -N a b c; zle -C a b; zle -C a b c d; zle -D; zle -A a; zle -A a b c; zle -M; zle -M a b; zle -U; zle -U a b; zle -K; zle -K a b; zle -I a; zle -f; zle -F 1 b c; zle -T a b c
+= 1
+2|zsh:zle:1: not enough arguments for -N
+2|zsh:zle:1: too many arguments for -N
+2|zsh:zle:1: not enough arguments for -C
+2|zsh:zle:1: too many arguments for -C
+2|zsh:zle:1: not enough arguments for -D
+2|zsh:zle:1: not enough arguments for -A
+2|zsh:zle:1: too many arguments for -A
+2|zsh:zle:1: not enough arguments for -M
+2|zsh:zle:1: too many arguments for -M
+2|zsh:zle:1: not enough arguments for -U
+2|zsh:zle:1: too many arguments for -U
+2|zsh:zle:1: not enough arguments for -K
+2|zsh:zle:1: too many arguments for -K
+2|zsh:zle:1: too many arguments for -I
+2|zsh:zle:1: not enough arguments for -f
+2|zsh:zle:1: too many arguments for -F
+2|zsh:zle:1: too many arguments for -T
+### zle -F 0 foo; zle -FL; zle -Fw 0 bar; zle -F; zle -FL 1; echo $?; zle -FL 0 1; zle -F -L; zle -F 0; zle -F; echo $?
+= 0
+1|zle -F 0 foo
+1|zle -F -w 0 bar
+1|1
+1|zle -F -w 0 bar
+1|0
+2|zsh:zle:1: too many arguments for -FL
+### zle -F -1 a; zle -F 77 foo; echo $?; zle -F
+= 0
+1|0
+1|zle -F 77 foo
+2|zsh:zle:1: Bad file descriptor number for -F: -1
+### zle -T tc foo; zle -LT; zle -TL tc; zle -TL a b; zle -TL xx; zle -Tr xx yy; zle -Tr; zle -Tr tc; zle -TL; zle -T xx foo; echo $?
+= 0
+1|zle -T tc foo
+1|zle -T tc foo
+1|1
+2|zsh:zle:1: too many arguments for option -T
+2|zsh:zle:1: -T: no such transformation 'xx'
+2|zsh:zle:1: too many arguments for option -T
+2|zsh:zle:1: too few arguments for option -T
+2|zsh:zle:1: -T: no such transformation 'xx'
+### zle -Tr xx; echo $?
+= 0
+1|0
+### zle -l foo -L; zle -L; echo $?; zle -a; echo $?; zle -L foo; echo $?
+= 0
+1|1
+1|1
+1|1
+2|zsh:zle:1: widgets can only be called when ZLE is active
+### zle -N 'a b' 'c d'; zle -lL; zle -l; zle -lL 'a b'; zle -l 'a b'; echo $?
+= 0
+1|zle -N 'a b' 'c d'
+1|a b (c d)
+1|zle -N 'a b' 'c d'
+1|0
+### zle -G; echo $?
+= 0
+1|1
+### zle -c; echo $?
+= 0
+1|1
+### zle -RI; echo $?
+= 0
+1|1
+2|zsh:zle:1: incompatible operation selection options
+### zle -N undefined-key foo; zle -l
+= 0
+1|undefined-key (foo)
+### echo $#widgets $widgets[.accept-line] $widgets[accept-line]
+= 0
+1|386 builtin builtin
+### zle -la .accept-line; echo $?; zle -la nosuch; echo $?
+= 0
+1|0
+1|1
+### zle -N .accept-line; zle -A foo .accept-line; zle -A beep .accept-line; zle -C .accept-line complete-word x; zle -N .x; zle -l; echo $?
+= 0
+1|.x
+1|0
+2|zsh:zle:1: widget name `.accept-line' is protected
+2|zsh:zle:1: no such widget `foo'
+2|zsh:zle:1: widget name `.accept-line' is protected
+2|zsh:zle:1: widget name `.accept-line' is protected
+### strftime; echo $?
+= 0
+1|127
+2|zsh:1: command not found: strftime
+### zmodload zsh/datetime; strftime; echo $?; strftime %Y x; echo $?; strftime -r %Y zz; echo $?; strftime -s 1a %Y 0; echo $?; strftime %Y 99999999999999999999; echo $?; strftime -z; echo $?; strftime -rq %Y zz; echo $?; strftime %Y 1 2 3 4; echo $?; strftime %Y 0 -1; echo $?; strftime %Y 0 x; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:strftime:1: not enough arguments
+2|zsh:strftime:1: x: invalid decimal number
+2|zsh:strftime:1: format not matched
+2|zsh:strftime:1: not an identifier: 1a
+2|zsh:strftime:1: 99999999999999999999: numerical result out of range
+2|zsh:strftime:1: bad option: -z
+2|zsh:strftime:1: too many arguments
+2|zsh:strftime:1: -1: invalid nanosecond value
+2|zsh:strftime:1: x: invalid decimal number
+### zmodload zsh/system; sysopen; echo $?; sysopen nosuch; echo $?; sysopen -r nosuch; echo $?; sysopen -u 5 nosuch; echo $?; sysopen -r -u 5 nosuch; echo $?
+= 0
+1|1
+1|1
+1|1
+1|2
+1|2
+2|zsh:sysopen:1: not enough arguments
+2|zsh:sysopen:1: file descriptor not specified
+2|zsh:sysopen:1: file descriptor not specified
+2|zsh:sysopen:1: can't open file nosuch: no such file or directory
+2|zsh:sysopen:1: can't open file nosuch: no such file or directory
+### zmodload zsh/system; sysread -i 77; echo $?; sysread -c 1a; echo $?; sysread -s x; echo $?; sysread -i x; echo $?; sysread -t x </dev/null; echo $?; sysread </dev/null; echo $?; sysread 1a </dev/null; echo $?
+= 0
+1|2
+1|1
+1|1
+1|1
+1|5
+1|5
+1|1
+2|zsh:sysread:1: not an identifier: 1a
+2|zsh:sysread:1: integer expected: x
+2|zsh:sysread:1: integer expected: x
+2|zsh:sysread:1: not an identifier: 1a
+### zmodload zsh/system; syswrite; echo $?; syswrite -o 77 x; echo $?; syswrite -o x y; echo $?; syswrite -c 1a y; echo $?
+= 0
+1|1
+1|2
+1|1
+1|1
+2|zsh:syswrite:1: not enough arguments
+2|zsh:syswrite:1: integer expected: x
+2|zsh:syswrite:1: not an identifier: 1a
+### zmodload zsh/system; sysseek; echo $?; sysseek -u 77 1; echo $?; sysseek -u x 1; echo $?; sysseek -w foo 1; echo $?; sysseek x; echo $?
+= 0
+1|1
+1|2
+1|1
+1|1
+1|0
+2|zsh:sysseek:1: not enough arguments
+2|zsh:sysseek:1: integer expected: x
+2|zsh:sysseek:1: unknown argument to -w: foo
+### zmodload zsh/system; syserror 2; echo $?; syserror ENOENT; echo $?; syserror foo; echo $?; syserror -e x -p 'a: ' 13; echo $x; syserror -e 1a 2; echo $?; syserror 9999; echo $?
+@unix
+= 0
+1|0
+1|0
+1|2
+1|a: Permission denied
+1|1
+1|0
+2|No such file or directory
+2|No such file or directory
+2|zsh:syserror:1: not an identifier: 1a
+2|Unknown error 9999
+### zmodload zsh/system; zsystem; echo $?; zsystem foo; echo $?; zsystem flock; echo $?; zsystem flock nosuch; echo $?; zsystem flock -t x f; echo $?; zsystem flock -u 77; echo $?; zsystem flock -u x; echo $?; zsystem flock -z f; echo $?; zsystem flock a b; echo $?; zsystem supports; echo $?; zsystem supports flock; echo $?; zsystem supports nosuch; echo $?; zsystem supports a b; echo $?; zsystem flock -f 1a f; echo $?; zsystem flock -t; echo $?; zsystem flock -i x f; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|255
+1|0
+1|1
+1|255
+1|1
+1|1
+1|1
+2|zsh:zsystem:1: not enough arguments
+2|zsh:zsystem:1: unknown subcommand: foo
+2|zsh:zsystem:1: flock: not enough arguments
+2|zsh:zsystem:1: failed to open nosuch for writing: no such file or directory
+2|zsh:zsystem:1: failed to open f for writing: no such file or directory
+2|zsh:zsystem:1: flock: file descriptor 77 not in use for locking
+2|zsh:zsystem:1: flock: file descriptor 0 not in use for locking
+2|zsh:zsystem:1: flock: unknown option: z
+2|zsh:zsystem:1: flock: too many arguments
+2|zsh:zsystem:1: supports: not enough arguments
+2|zsh:zsystem:1: supports: too many arguments
+2|zsh:zsystem:1: flock: option f requires a variable name
+2|zsh:zsystem:1: flock: option t requires a numeric timeout
+2|zsh:zsystem:1: flock: invalid interval value: 'x'
+### zmodload zsh/sched; sched x; echo $?; sched -1; echo $?; sched -z; echo $?; sched +1; echo $?; sched 25:00 x; echo $?; sched - ; echo $?; sched -9; echo $?; sched; echo $?; sched +x y; echo $?; sched -o 1 2; echo $?; sched 1 ; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|0
+1|1
+1|1
+1|  1 Wed Dec 23  1:00:00 x
+1|0
+1|1
+1|0
+1|1
+2|zsh:sched:1: not enough arguments
+2|zsh:sched:1: not that many entries
+2|zsh:sched:1: bad option: -z
+2|zsh:sched:1: not enough arguments
+2|zsh:sched:1: option expected
+2|zsh:sched:1: not that many entries
+2|zsh:sched:1: bad time specifier
+2|zsh:sched:1: not enough arguments
+### print a > f; zcompile nosuch; echo $?; zcompile; echo $?; zcompile -t nosuch; echo $?; zcompile -z; echo $?; zcompile -c; echo $?; zcompile -c nosuch nosuchf; echo $?; zcompile -U f; echo $?; zcompile -t f; echo $?; zcompile -kz f; echo $?; zcompile -t; echo $?; zcompile -t f.zwc x; echo $?; zcompile -a -t f; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|0
+1|zwc file (read) for zsh-5.9.3
+1|f
+1|0
+1|1
+1|1
+1|1
+1|zwc file (read) for zsh-5.9.3
+1|f
+1|0
+2|zsh:zcompile:1: can't open file: nosuch
+2|zsh:zcompile:1: too few arguments
+2|zsh:zcompile:1: can't open zwc file: nosuch.zwc
+2|zsh:zcompile:1: too few arguments
+2|zsh:zcompile:1: too few arguments
+2|zsh:zcompile:1: unknown function: nosuchf
+2|zsh:zcompile:1: illegal combination of options
+2|zsh:zcompile:1: too few arguments
+### getopts; echo $?; getopts a; echo $?; getopts a 1x; echo $?; set -- -b; getopts a x; echo $? $x $OPTARG; OPTIND=1; getopts :a x; echo $? $x $OPTARG; set -- -a; OPTIND=1; getopts a: x; echo $? $x; OPTIND=1; getopts :a: x; echo $? $x $OPTARG
+= 0
+1|1
+1|1
+1|1
+1|0 ?
+1|1 ?
+1|0 ?
+1|1 ?
+2|zsh:getopts:1: not enough arguments
+2|zsh:getopts:1: not enough arguments
+2|zsh:1: bad option: -b
+2|zsh:1: argument expected after -a option
+### exit 1 2; echo $?
+= 0
+1|1
+2|zsh:exit:1: too many arguments
+### bye 1 2; echo $?; bye x y; echo $?
+= 0
+1|1
+1|1
+2|zsh:bye:1: too many arguments
+2|zsh:bye:1: too many arguments
+### rehash x; echo $?; rehash -z; echo $?; whence; echo $?; whence nosuch; echo $?; whence -z; echo $?; which; echo $?; type nosuch; echo $?; where nosuch; echo $?; command; echo $?; command -v; echo $?; command -v nosuch; echo $?; whence -x; echo $?; whence -x y z; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|nosuch not found
+1|1
+1|nosuch not found
+1|1
+1|0
+1|1
+1|1
+1|1
+1|1
+2|zsh:rehash:1: too many arguments
+2|zsh:rehash:1: bad option: -z
+2|zsh:whence:1: bad option: -z
+2|zsh:whence:1: argument expected: -x
+2|zsh:whence:1: number expected after -x
+### times x; echo $?; ttyctl -z; echo $?; ttyctl; echo $?; ttyctl x; echo $?; eval; echo $?; true x; echo $?; false -z; echo $?; pwd x; echo $?; pwd -z; echo $?; noglob; echo $?; log; echo $?; vared; echo $?; vared nosuch; echo $?; vared a b; echo $?; vared -z; echo $?; vared -p; echo $?
+= 0
+1|1
+1|1
+1|tty is not frozen
+1|0
+1|1
+1|0
+1|0
+1|1
+1|1
+1|1
+1|0
+1|0
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:times:1: too many arguments
+2|zsh:ttyctl:1: bad option: -z
+2|zsh:ttyctl:1: too many arguments
+2|zsh:pwd:1: too many arguments
+2|zsh:pwd:1: bad option: -z
+2|zsh:vared:1: not enough arguments
+2|zsh:vared:1: no such variable: nosuch
+2|zsh:vared:1: too many arguments
+2|zsh:vared:1: bad option: -z
+2|zsh:vared:1: argument expected: -p
+### hash -d a; echo $?; hash -d a=b c; echo $?; hash nosuch; echo $?; hash -z; echo $?; hash =x; echo $?; hash a=/b; hash -L a; hash -d x-y=/z; echo $?
+= 1
+1|1
+1|1
+1|1
+1|1
+2|zsh:hash:1: no such directory name: a
+2|zsh:hash:1: no such directory name: c
+2|zsh:hash:1: no such command: nosuch
+2|zsh:hash:1: bad option: -z
+2|zsh:1: x not found
+### zmodload zsh/stat; stat nosuch; echo $?; zstat nosuch; echo $?; zstat; echo $?; zstat +foo .; echo $?; zstat -A; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:stat:1: nosuch: no such file or directory
+2|zsh:zstat:1: nosuch: no such file or directory
+2|zsh:zstat:1: no files given
+2|zsh:zstat:1: foo: no such stat element
+2|zsh:zstat:1: missing parameter name
+### zmodload zsh/stat; zstat -z; echo $?; zstat -f 77; echo $?; zstat -f x; echo $?; zstat -F; echo $?; zstat +m .; echo $?; zstat -A a -H b .; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:zstat:1: bad option: -z
+2|zsh:zstat:1: 77: bad file descriptor
+2|zsh:zstat:1: bad file descriptor
+2|zsh:zstat:1: missing time format
+2|zsh:zstat:1: m: ambiguous stat element
+2|zsh:zstat:1: both array and hash requested
+### zmodload zsh/zutil; zstyle -z; echo $?; zstyle -s; echo $?; zstyle -s a; echo $?; zstyle -g; echo $?; zstyle a; echo $?; zstyle a b; echo $?; zstyle -t; echo $?; zstyle -m a b; echo $?; zstyle -a a b; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|0
+1|1
+1|1
+1|1
+2|zsh:zstyle:1: invalid option: -z
+2|zsh:zstyle:1: not enough arguments
+2|zsh:zstyle:1: not enough arguments
+2|zsh:zstyle:1: not enough arguments
+2|zsh:zstyle:1: not enough arguments
+2|zsh:zstyle:1: not enough arguments
+2|zsh:zstyle:1: not enough arguments
+2|zsh:zstyle:1: not enough arguments
+### rehash x; echo $?; rehash -z; echo $?; whence; echo $?; whence nosuch; echo $?; whence -z; echo $?; which; echo $?; type nosuch; echo $?; where nosuch; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|nosuch not found
+1|1
+1|nosuch not found
+1|1
+2|zsh:rehash:1: too many arguments
+2|zsh:rehash:1: bad option: -z
+2|zsh:whence:1: bad option: -z
+### command; echo $?; command -v; echo $?; command -v nosuch; echo $?; whence -x; echo $?; whence -x y z; echo $?
+= 0
+1|0
+1|1
+1|1
+1|1
+1|1
+2|zsh:whence:1: argument expected: -x
+2|zsh:whence:1: number expected after -x
+### enable nosuch; echo $?; disable nosuch; echo $?; enable -f nosuch; echo $?; disable -a nosuch; echo $?; enable -z; echo $?; disable -r nosuch; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:enable:1: no such hash table element: nosuch
+2|zsh:disable:1: no such hash table element: nosuch
+2|zsh:enable:1: no such hash table element: nosuch
+2|zsh:disable:1: no such hash table element: nosuch
+2|zsh:enable:1: bad option: -z
+2|zsh:disable:1: no such hash table element: nosuch
+### disable -p '*'; echo $?; enable -m '['; echo $?; enable -s x; echo $?
+= 0
+1|0
+1|1
+1|1
+2|zsh:enable:1: bad pattern : [
+2|zsh:enable:1: no such hash table element: x
+### printf; echo $?; printf %d x; echo $?
+= 0
+1|1
+1|00
+2|zsh:printf:1: not enough arguments
+### printf %z; echo $?
+= 0
+1|1
+2|zsh:printf:1: %z: invalid directive
+### printf '%*d\n' x 1; echo $?; printf -z; echo $?
+= 0
+1|1
+1|0
+1|-z0
+### TERM=xterm; echotc am; echo $?; echotc nosuch; echo $?; echotc; echo $?; echotc cm; echo $?; echotc cm 1 2 3; echo $?; echotc xn; echo $?; echotc bs; echo $?; echotc hz; echo $?; echotc it; echo $?
+= 0
+1|yes
+1|0
+1|1
+1|1
+1|1
+1|1
+1|yes
+1|0
+1|yes
+1|0
+1|no
+1|0
+1|8
+1|0
+2|zsh:echotc:1: no such capability: nosuch
+2|zsh:echotc:1: not enough arguments
+2|zsh:echotc:1: not enough arguments
+2|zsh:echotc:1: too many arguments
+### TERM=xterm; echoti am; echo $?; echoti nosuch; echo $?; echoti; echo $?; echoti bce; echo $?; echoti hz; echo $?; echoti it; echo $?
+= 0
+1|yes
+1|0
+1|1
+1|1
+1|yes
+1|0
+1|no
+1|0
+1|8
+1|0
+2|zsh:echoti:1: no such terminfo capability: nosuch
+2|zsh:echoti:1: not enough arguments
+### unset HOME; cd; echo $?; cd ''; echo $?; cd /nosuch; echo $?; cd a b c; echo $?; cd -z; echo $?
+= 0
+1|0
+1|0
+1|1
+1|1
+1|1
+2|zsh:cd:1: no such file or directory: /nosuch
+2|zsh:cd:1: too many arguments
+2|zsh:cd:1: no such file or directory: -z
+### HOME=; cd; echo $?; HOME=/nosuch; cd; echo $?
+= 0
+1|0
+1|1
+2|zsh:cd:1: no such file or directory: /nosuch
+### zmodload zsh/attr; : > f; zgetattr f nosuch; echo $?; zgetattr nosuch user.x; echo $?; zlistattr nosuch; echo $?; zsetattr f user.x hi; zsetattr f user.y ho; zlistattr f; zgetattr f user.x; zdelattr f user.z; echo $?; zdelattr f user.x user.y; echo $?; zlistattr f; echo $?
+@unix
+= 0
+1|1
+1|1
+1|2
+1|user.x
+1|user.y
+1|hi
+1|1
+1|0
+1|0
+2|zsh:zgetattr:1: f: operation not supported
+2|zsh:zgetattr:1: nosuch: no such file or directory
+2|zsh:zlistattr:1: nosuch: no such file or directory
+2|zsh:zdelattr:1: f: no data available
+### zmodload zsh/system; : > g; sysopen -w -o creat,excl -u fd g; echo $?; sysopen -r -o foo -u fd g; echo $?; sysopen -r -u 1a g; echo $?; sysopen -w -m 9 -u fd g; echo $?; sysopen -r -u fd g; echo $?
+= 0
+1|2
+1|1
+1|1
+1|1
+1|0
+2|zsh:sysopen:1: can't open file g: file exists
+2|zsh:sysopen:1: unsupported option: foo
+2|zsh:sysopen:1: not an identifier: 1a
+2|zsh:sysopen:1: invalid mode 9
+### zmodload zsh/net/socket; : > g; zsocket; echo $?; zsocket nosuch; echo $?; zsocket -l; echo $?; zsocket -a; echo $?; zsocket -a 77; echo $?; zsocket -d x nosuch; echo $?; zsocket -a x; echo $?; zsocket -l g; echo $?; zsocket g; echo $?; zsocket -l nodir/x; echo $?
+@unix
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:zsocket:1: zsocket requires an argument
+2|zsh:zsocket:1: connection failed: no such file or directory
+2|zsh:zsocket:1: -l requires an argument
+2|zsh:zsocket:1: -a requires an argument
+2|zsh:zsocket:1: could not accept connection: bad file descriptor
+2|zsh:zsocket:1: x is an invalid argument to -d
+2|zsh:zsocket:1: invalid numerical argument
+2|zsh:zsocket:1: could not bind to g: address already in use
+2|zsh:zsocket:1: connection failed: connection refused
+2|zsh:zsocket:1: could not bind to nodir/x: no such file or directory
+### zmodload zsh/net/tcp; ztcp; echo $?; ztcp -c 77; echo $?; ztcp -c x; echo $?; ztcp -l; echo $?; ztcp -a; echo $?; ztcp -a 77; echo $?; ztcp -a x; echo $?; ztcp -L; echo $?; ztcp -c; echo $?; ztcp -d x 127.0.0.1 1; echo $?
+= 0
+1|0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|0
+1|0
+1|1
+2|zsh:ztcp:1: fd 77 not found in tcp table
+2|zsh:ztcp:1: x is an invalid argument to -c
+2|zsh:ztcp:1: -l requires an argument
+2|zsh:ztcp:1: -a requires an argument
+2|zsh:ztcp:1: fd 77 is not registered as a tcp connection
+2|zsh:ztcp:1: invalid numerical argument
+2|zsh:ztcp:1: x is an invalid argument to -d
+### zmodload -F zsh/files b:zf_mkdir b:zf_rmdir b:zf_rm b:zf_ln b:zf_mv b:zf_chmod; zf_mkdir a; zf_mkdir a; echo $?; zf_mkdir x/y; echo $?; zf_mkdir -m 9 b; echo $?; zf_rmdir nosuch; echo $?; zf_rm nosuch; echo $?; zf_ln nosuch b; echo $?; zf_ln a b; echo $?; zf_mv nosuch b; echo $?; zf_mv a b c; echo $?; zf_chmod 9 a; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:zf_mkdir:1: cannot make directory `a': file exists
+2|zsh:zf_mkdir:1: cannot make directory `x/y': no such file or directory
+2|zsh:zf_mkdir:1: invalid mode `9'
+2|zsh:zf_rmdir:1: cannot remove directory `nosuch': no such file or directory
+2|zsh:zf_rm:1: nosuch: no such file or directory
+2|zsh:zf_ln:1: nosuch: no such file or directory
+2|zsh:zf_ln:1: a: is a directory
+2|zsh:zf_mv:1: `nosuch': no such file or directory
+2|zsh:zf_mv:1: last of many arguments must be a directory
+2|zsh:zf_chmod:1: invalid mode `9'
+### kill -n 99 1; echo $?; kill -99 1; echo $?; kill; echo $?; kill -l 999; echo $?; kill -s foo 1; echo $?
+= 0
+1|1
+1|1
+1|1
+1|999
+1|0
+1|1
+2|zsh:kill:1: kill 1 failed: invalid argument
+2|zsh:kill:1: kill 1 failed: invalid argument
+2|zsh:kill:1: not enough arguments
+2|zsh:kill:1: unknown signal: SIGFOO
+2|zsh:kill:1: type kill -L for a list of signals
+### shift 5; echo $?; shift x; echo $?; shift -1; echo $?; shift -p 1; echo $?; shift 1 nosuch; echo $?; a=(1 2); shift a; echo $a $?
+= 0
+1|1
+1|0
+1|1
+1|1
+1|0
+1|2 0
+2|zsh:shift:1: shift count must be <= $#
+2|zsh:shift:1: argument to shift must be non-negative
+2|zsh:shift:1: shift count must be <= $#
+### enable -m '['; echo $?; disable -p '*'; echo $?; enable -s x; echo $?
+= 0
+1|1
+1|0
+1|1
+2|zsh:enable:1: bad pattern : [
+2|zsh:enable:1: no such hash table element: x
+### pushd +5; echo $?; popd; echo $?; popd +3; echo $?; dirs -z; echo $?; pushd /nosuch; echo $?; dirs -c; echo $?; pushd a b c; echo $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+1|0
+1|1
+2|zsh:pushd:1: no such entry in dir stack
+2|zsh:popd:1: directory stack empty
+2|zsh:popd:1: no such entry in dir stack
+2|zsh:dirs:1: bad option: -z
+2|zsh:pushd:1: no such file or directory: /nosuch
+2|zsh:pushd:1: too many arguments
+### zmodload zsh/system >&-; echo $?; zmodload -e zsh/system; echo $?; zmodload >&-; echo $?; zmodload -F zsh/datetime b:strftime >&-; echo $?; TZ=UTC strftime %Y 0; zmodload -FL zsh/datetime >&-; echo $?; zmodload -A x=zsh/stat >&-; echo $?; zmodload -A >&-; echo $?
+= 0
+1|0
+1|0
+1|0
+1|0
+1|1970
+1|0
+1|0
+1|0

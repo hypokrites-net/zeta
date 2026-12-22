@@ -163,25 +163,64 @@ impl Fault {
         }
     }
     fn path(path: &str, e: io::Error) -> Self {
-        let msg = match e.kind() {
-            io::ErrorKind::AlreadyExists => "File exists".into(),
-            io::ErrorKind::NotFound => "No such file or directory".into(),
-            io::ErrorKind::PermissionDenied => "Permission denied".into(),
-            io::ErrorKind::NotADirectory => "Not a directory".into(),
-            _ => {
-                let text = e.to_string();
-                match text.split_once(" (os error ") {
-                    Some((text, _)) => text.into(),
-                    None => text,
-                }
-            }
-        };
+        let msg = system_text(&e);
         Self {
             path_start: Some(msg.len() + 2),
             ..Self::error(format!("{msg}: {path}"))
         }
     }
 }
+/// The text of a system error as strerror has it, without the number Rust
+/// adds. The common errors read the same on Windows.
+fn system_text(e: &io::Error) -> String {
+    use io::ErrorKind as Kind;
+    // Unix has the words itself: EPERM and EACCES are one kind here.
+    let raw = cfg!(unix) && e.raw_os_error().is_some();
+    let known = match e.kind() {
+        _ if raw => "",
+        Kind::AlreadyExists => "File exists",
+        Kind::NotFound => "No such file or directory",
+        Kind::PermissionDenied => "Permission denied",
+        Kind::NotADirectory => "Not a directory",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return known.into();
+    }
+    #[cfg(windows)]
+    if e.raw_os_error().is_some() {
+        let known = match e.kind() {
+            Kind::AddrInUse => "Address already in use",
+            Kind::AddrNotAvailable => "Cannot assign requested address",
+            Kind::BrokenPipe => "Broken pipe",
+            Kind::ConnectionRefused => "Connection refused",
+            Kind::ConnectionReset => "Connection reset by peer",
+            Kind::DirectoryNotEmpty => "Directory not empty",
+            Kind::HostUnreachable => "No route to host",
+            Kind::InvalidInput => "Invalid argument",
+            Kind::IsADirectory => "Is a directory",
+            Kind::NetworkUnreachable => "Network is unreachable",
+            Kind::StorageFull => "No space left on device",
+            Kind::TimedOut => "Connection timed out",
+            _ => "",
+        };
+        if !known.is_empty() {
+            return known.into();
+        }
+    }
+    let text = e.to_string();
+    match text.split_once(" (os error ") {
+        Some((text, _)) => text.into(),
+        None => text,
+    }
+}
+/// End the process, but not in the middle of a launch on another thread.
+pub fn exit(status: i32) -> ! {
+    #[cfg(windows)]
+    let _launch_guard = platform::hold_launches();
+    std::process::exit(status)
+}
+
 /// Windows reports both ERROR_NO_DATA (closing) and ERROR_BROKEN_PIPE
 /// (closed) when the other end of a pipe goes away.
 pub fn closed_windows_pipe(e: &io::Error) -> bool {
@@ -197,7 +236,11 @@ impl From<io::Error> for Fault {
         };
         Self {
             code,
-            ..Self::error(e.to_string())
+            ..Self::error(match e.get_ref() {
+                // An error of zeta's own already says what it means.
+                Some(_) => e.to_string(),
+                None => system_text(&e),
+            })
         }
     }
 }
@@ -380,7 +423,10 @@ struct Runtime {
     keymaps: zle::Keymaps,
     widgets: Shared<BTreeMap<String, Vec<u8>>>,
     completion_widgets: Shared<BTreeMap<String, (String, Vec<u8>)>>,
-    controls: Shared<BTreeMap<String, Arc<zle::Control>>>,
+    // Names zle -A gave to builtin widgets, and builtin names zle -D or a
+    // user's widget took away (None).
+    widget_links: Shared<BTreeMap<String, Option<String>>>,
+    controls: Shared<zle::Controls>,
     // zle -T tc: the function that rewrites each terminal capability.
     tc_transform: Option<Vec<u8>>,
     editor: Option<Shared<zle::Editor>>,
@@ -395,6 +441,9 @@ struct Runtime {
     old_cwd: Option<PathBuf>,
     // pushd's saved directories, nearest first, without the current one.
     dir_stack: Shared<Vec<Vec<u8>>>,
+    /// The shell was started without HOME, so `cd` alone is an error. After
+    /// `unset HOME` it stays where it is.
+    started_homeless: bool,
     disabled: builtins::Disabled,
     functions: functions::Functions,
     callstack: Shared<Vec<CallFrame>>,
@@ -772,7 +821,7 @@ pub(crate) fn run_with(
     };
     if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
-        if !reparse_aliases || !shell.has_aliases() {
+        if !reparse_aliases || !shell.has_aliases(source) {
             shell.list(&script.list, &fds);
         } else {
             // Startup files and worker state can define aliases after
@@ -863,6 +912,7 @@ fn runtime_from_environment(
     {
         environment.set("HOME", home.to_string_lossy().replace('\\', "/").as_ref());
     }
+    let started_homeless = environment.get("HOME").is_none();
     #[cfg(windows)]
     if let Some(user) = environment.get("USERNAME").map(std::ffi::OsStr::to_owned) {
         for key in ["USER", "LOGNAME"] {
@@ -1050,6 +1100,7 @@ fn runtime_from_environment(
         keymaps: zle::Keymaps::default(),
         widgets: Default::default(),
         completion_widgets: Default::default(),
+        widget_links: Default::default(),
         controls: Default::default(),
         tc_transform: None,
         editor: None,
@@ -1064,10 +1115,11 @@ fn runtime_from_environment(
         cwd_anchor: None,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
         dir_stack: Default::default(),
+        started_homeless,
         disabled: Default::default(),
         functions: Default::default(),
         callstack: Default::default(),
-        aliases: Default::default(),
+        aliases: Shell::default_aliases(),
         global_aliases: Default::default(),
         suffix_aliases: Default::default(),
         active_aliases: HashSet::new(),
@@ -3268,7 +3320,12 @@ impl<'a> Shell<'a> {
         let code = match args {
             [] => self.last,
             [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
-            _ => return Err(Fault::error(format!("{name}: too many arguments"))),
+            _ => {
+                return Err(Fault {
+                    builtin: builtins::BuiltinId::lookup(name).map(|id| id.name()),
+                    ..Fault::error("too many arguments")
+                });
+            }
         };
         self.jump = Some(if is_exit {
             self.explicit_exit_status = Some(code);

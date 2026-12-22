@@ -93,6 +93,7 @@ struct WorkerState {
     suffix_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     dir_stack: Shared<Vec<Vec<u8>>>,
+    modules: modules::Snapshot,
 }
 struct WorkerLaunch {
     state: WorkerState,
@@ -325,6 +326,7 @@ impl WorkerState {
             suffix_aliases: sh.suffix_aliases.clone(),
             named_dirs: sh.named_dirs.clone(),
             dir_stack: sh.dir_stack.clone(),
+            modules: sh.modules.snapshot(),
         }
     }
     fn source(
@@ -456,6 +458,12 @@ impl WorkerState {
             literal(&mut src, value);
         }
         src.push(b'\n');
+        if builtins::DEFAULT_ALIASES
+            .iter()
+            .any(|(name, _)| !self.aliases.contains_key(name.as_bytes()))
+        {
+            src.extend(b"unalias -a\n");
+        }
         for (prefix, table) in [
             ("alias ", &self.aliases),
             ("alias -g ", &self.global_aliases),
@@ -501,6 +509,7 @@ impl WorkerState {
             &history,
             &definitions,
             &associations,
+            &self.modules.encode(),
             &prelude,
         ] {
             let length =
@@ -600,6 +609,61 @@ mod worker_associations {
             let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
             assert_eq!(execute_worker_with(9, fds, false).unwrap(), 17);
             assert_eq!(home.path().join("zeta").exists(), !disabled);
+        }
+    }
+
+    #[test]
+    fn worker_of_a_shell_that_ended_stops_without_a_message() {
+        let mut packet = Vec::new();
+        send_packet(&mut packet, b"\0a command").unwrap();
+        for sent in [0, 2, 4, packet.len() - 1] {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&packet[..sent]).unwrap();
+            file.rewind().unwrap();
+            let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
+            assert_eq!(execute_worker_with(9, fds, false).unwrap(), 141, "{sent}");
+        }
+    }
+
+    #[test]
+    fn worker_has_the_modules_and_aliases_of_its_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let mut parent =
+            Interactive::with_io(home.path().into(), Descriptors::new(), false).unwrap();
+        for (setup, job, status) in [
+            ("", "zselect -t 0", 127),
+            ("zmodload zsh/zselect", "zselect -t 0", 1),
+            ("zmodload -u zsh/zselect", "zselect -t 0", 127),
+            (
+                "zmodload -F zsh/datetime p:EPOCHSECONDS",
+                "(( EPOCHSECONDS ))",
+                0,
+            ),
+            ("", "strftime %Y", 127),
+            ("", "alias run-help >out", 0),
+            ("unalias run-help", "alias run-help >out", 1),
+        ] {
+            let sh = &mut parent.shell;
+            let output = Arc::new(tempfile::tempfile().unwrap());
+            let fds = Descriptors::from([(1, Some(output.clone())), (2, Some(output))]);
+            assert_eq!(sh.evaluate(setup.as_bytes(), "setup", &fds).unwrap(), 0);
+            let mut packet = vec![0];
+            WorkerState::capture(sh, false)
+                .write(&mut packet, false)
+                .unwrap();
+            packet.extend_from_slice(b"PATH=; cd ");
+            literal(&mut packet, &word::directory_bytes(home.path()));
+            packet.extend_from_slice(b"; ");
+            packet.extend_from_slice(job.as_bytes());
+            let mut file = tempfile::tempfile().unwrap();
+            send_packet(&mut file, &packet).unwrap();
+            file.rewind().unwrap();
+            let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
+            assert_eq!(
+                execute_worker_with(9, fds, false).unwrap(),
+                status,
+                "{setup}; {job}"
+            );
         }
     }
 
@@ -1368,7 +1432,12 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         .remove(&fd)
         .flatten()
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let bytes = receive_packet(file.as_ref())?;
+    let bytes = match receive_packet(file.as_ref()) {
+        // The shell ended while it sent the packet: nobody waits for this
+        // worker, and its terminal may already show another program.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(141),
+        packet => packet?,
+    };
     drop(file);
     let (&mode, bytes) = bytes.split_first().ok_or(io::ErrorKind::UnexpectedEof)?;
     let mut bytes = bytes;
@@ -1443,6 +1512,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let history = read_field(&mut bytes)?;
     let definitions = read_field(&mut bytes)?;
     let associations = read_field(&mut bytes)?;
+    let modules =
+        modules::Snapshot::decode(read_field(&mut bytes)?).ok_or(io::ErrorKind::InvalidData)?;
     let prelude = read_field(&mut bytes)?;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
@@ -1480,6 +1551,9 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     }
     {
         key_span!(Worker);
+        // The prelude declares the parent's parameters, so no autoload of the
+        // same name may be waiting that the parent had used up.
+        shell.modules.restore(modules);
         restore_worker_associations(&mut shell, associations)?;
         shell
             .evaluate(prelude, "zsh", &fds)
@@ -3064,7 +3138,22 @@ impl Shell<'_> {
         }
         let mut errors = 0;
         for target in args {
-            let failed = |e| Fault::from(platform::signal_failure(target, e));
+            let failed = |e| {
+                let error = platform::signal_failure(target, e);
+                Fault::error(match error.kind() {
+                    // Windows has no process of that number.
+                    io::ErrorKind::InvalidInput if error.raw_os_error().is_some() => {
+                        format!("kill {target} failed: No such process")
+                    }
+                    io::ErrorKind::InvalidInput => {
+                        format!("kill {target} failed: Invalid argument")
+                    }
+                    _ if error.raw_os_error().is_some() => {
+                        format!("kill {target} failed: {}", system_text(&error))
+                    }
+                    _ => error.to_string(),
+                })
+            };
             let result = if target.starts_with('%') {
                 self.jobs.resolve(target).and_then(|id| {
                     let job = &self.jobs.entries[&id];

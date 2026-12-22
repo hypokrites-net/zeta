@@ -447,7 +447,7 @@ fn interactive_reserved_alias_is_expanded_before_parse() {
 #[test]
 fn repeated_exclusive_lock_keeps_other_descriptors_locked() {
     expect(
-        ": >data; zsystem flock -f a -t 0 data && zsystem flock -f b -i 0.0000001 -t 0 data || exit 1; zsystem flock -u $a; zsystem flock -r -t 0 data; print $?; zsystem flock -u $b; zsystem flock -r -t 0 data",
+        "zmodload zsh/system; : >data; zsystem flock -f a -t 0 data && zsystem flock -f b -i 0.0000001 -t 0 data || exit 1; zsystem flock -u $a; zsystem flock -r -t 0 data; print $?; zsystem flock -u $b; zsystem flock -r -t 0 data",
         0,
         "2\n",
     );

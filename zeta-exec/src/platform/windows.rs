@@ -852,6 +852,30 @@ pub(crate) fn privileged() -> bool {
 pub(crate) fn drop_privileges() -> io::Result<()> {
     Ok(())
 }
+/// Wait for a launch in progress and start no other while the guard lives.
+/// A process is created suspended: an exit before it is resumed would leave it
+/// so for ever, and with it the console it is attached to.
+pub(crate) fn hold_launches() -> impl Drop {
+    PROGRAMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn an_exit_waits_for_a_launch_in_progress() {
+    let launching = PROGRAMS.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let exit = std::thread::spawn(move || {
+        let _guard = hold_launches();
+        tx.send(()).unwrap();
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(100))
+            .is_err()
+    );
+    drop(launching);
+    rx.recv().unwrap();
+    exit.join().unwrap();
+}
+
 // Hold the launch lock through process exit so another stage cannot start
 // between the last termination and ExitProcess.
 pub(crate) fn end_programs(owner: Option<u32>, sig: i32) -> impl Drop {
@@ -2364,10 +2388,6 @@ fn list_streams(file: &File) -> io::Result<Vec<String>> {
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), byte_len) };
         return parse_streams(bytes);
     }
-}
-
-pub(crate) fn xattr_system_error(_err: &io::Error) -> Option<String> {
-    None
 }
 
 pub(crate) fn xattr_get(path: &Path, name: &str, follow: bool) -> io::Result<Vec<u8>> {

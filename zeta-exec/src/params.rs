@@ -1263,7 +1263,7 @@ impl Shell<'_> {
                 self.named_dirs.insert(key.into(), value.into());
             }
             "commands" => {
-                self.hash_commands("hash", b"", &[[key, b"=", value].concat()], fds)?;
+                self.hash_commands(b"", &[[key, b"=", value].concat()], fds)?;
             }
             "functions" => self.define_from_text(key, value, fds)?,
             "dis_functions" => {
@@ -1298,7 +1298,7 @@ impl Shell<'_> {
             }
             "commands" => {
                 if self.explicit_hash(key).is_some() || self.command_parameter(key).is_some() {
-                    self.hash_commands("unhash", b"", &[key.into()], fds)?;
+                    self.unhash_commands(false, &[key.into()], fds)?;
                 }
             }
             "functions" => {

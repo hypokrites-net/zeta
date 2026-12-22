@@ -70,11 +70,8 @@ fn tcp_fd(s: &str, flag: char) -> Result<i32> {
         n => Ok(n),
     }
 }
-fn descriptor(s: &str) -> Result<i32> {
-    s.parse()
-        .ok()
-        .filter(|n| *n >= 0)
-        .ok_or_else(|| Fault::error("invalid descriptor"))
+fn socket_error(message: impl Into<String>) -> Fault {
+    system::named("zsocket", message)
 }
 impl Shell<'_> {
     pub(crate) fn forget_socket(&mut self, fd: i32) {
@@ -108,7 +105,14 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         let tcp = name == "ztcp";
-        let bad = || Fault::error(format!("{name}: invalid arguments"));
+        let fail = |message: String| {
+            if tcp {
+                tcp_error(message)
+            } else {
+                socket_error(message)
+            }
+        };
+        let bad = || fail("invalid arguments".into());
         let words = args
             .iter()
             .map(|v| std::str::from_utf8(v).map_err(|_| bad()))
@@ -136,22 +140,14 @@ impl Shell<'_> {
             };
             for (i, c) in opts.char_indices() {
                 if !(if tcp { "abcdfilLrstv" } else { "adltv" }).contains(c) {
-                    return Err(if tcp {
-                        tcp_error(format!("bad option: -{c}"))
-                    } else {
-                        bad()
-                    });
+                    return Err(fail(format!("bad option: -{c}")));
                 }
                 flags.push(c);
                 if matches!(c, 'd' | 'b' | 'i') {
                     let mut value = &opts[i + 1..];
                     if value.is_empty() {
                         let Some((v, t)) = rest.split_first() else {
-                            return Err(if tcp {
-                                tcp_error(format!("argument expected: -{c}"))
-                            } else {
-                                bad()
-                            });
+                            return Err(fail(format!("argument expected: -{c}")));
                         };
                         value = v;
                         rest = t;
@@ -170,12 +166,23 @@ impl Shell<'_> {
             return Err(tcp_error("too many arguments"));
         }
         let dest = dest
-            .map(|s| if tcp { tcp_fd(s, 'd') } else { descriptor(s) })
+            .map(|s| match decimal(s) {
+                0 => Err(fail(format!("{s} is an invalid argument to -d"))),
+                n => Ok(n),
+            })
             .transpose()?;
         if !tcp {
-            if has('a') && has('l') || has('t') && !has('a') {
-                return Err(bad());
+            if rest.is_empty() {
+                return Err(fail(
+                    match (has('l'), has('a')) {
+                        (true, _) => "-l requires an argument",
+                        (_, true) => "-a requires an argument",
+                        _ => "zsocket requires an argument",
+                    }
+                    .into(),
+                ));
             }
+            rest = &rest[..1];
         } else {
             for flag in ['r', 'b', 'i'] {
                 if has(flag) && !has('l') {
@@ -210,7 +217,9 @@ impl Shell<'_> {
                             {
                                 *k = 'S';
                             }
-                            result.err().map(|e| format!("shutdown failed: {e}"))
+                            result
+                                .err()
+                                .map(|e| format!("shutdown failed: {}", system_text(&e)))
                         }
                     };
                     if let Some(message) = warning {
@@ -264,10 +273,9 @@ impl Shell<'_> {
         let fd = dest.unwrap_or(self.unused_descriptor(fds)?);
         let (file, entry) = match rest {
             [source] if has('a') && !has('l') => {
-                let n = if tcp {
-                    tcp_fd(source, 'a')?
-                } else {
-                    descriptor(source)?
+                let n = match decimal(source) {
+                    0 => return Err(fail("invalid numerical argument".into())),
+                    n => n,
                 };
                 match (tcp, self.modules.sockets.get(&n)) {
                     (true, Some(Entry::Tcp('L', ..))) | (false, Some(Entry::Local)) => (),
@@ -279,11 +287,20 @@ impl Shell<'_> {
                             "fd {source} is not registered as a tcp connection"
                         )));
                     }
-                    _ => return Err(bad()),
+                    _ if platform::file(fds, n).is_err() => {
+                        let text = "could not accept connection: Bad file descriptor";
+                        return Err(fail(text.into()));
+                    }
+                    _ => {
+                        let text = "could not accept connection: Socket operation on non-socket";
+                        return Err(fail(text.into()));
+                    }
                 }
                 let file = match socket::accept(platform::file(fds, n)?, has('t')) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(1),
-                    r => r?,
+                    r => r.map_err(|e| {
+                        fail(format!("could not accept connection: {}", system_text(&e)))
+                    })?,
                 };
                 let entry = if tcp {
                     let (l, p) = socket::addresses(&file)?;
@@ -293,7 +310,18 @@ impl Shell<'_> {
                 };
                 (file, entry)
             }
-            [path] if !tcp => (socket::local(&self.cwd.join(path), has('l'))?, Entry::Local),
+            [path] if !tcp => {
+                let listen = has('l');
+                let file = socket::local(&self.cwd.join(path), listen).map_err(|e| {
+                    let text = system_text(&e);
+                    fail(if listen {
+                        format!("could not bind to {path}: {text}")
+                    } else {
+                        format!("connection failed: {text}")
+                    })
+                })?;
+                (file, Entry::Local)
+            }
             [p] if has('l') => {
                 let port = port(p).unwrap_or_else(|_| decimal(p) as u16);
                 if port == 0 {
@@ -313,15 +341,22 @@ impl Shell<'_> {
                     .parse::<std::net::Ipv4Addr>()
                     .map_err(|_| tcp_error(format!("bad address: {address}")))?;
                 let listener = socket::listen_tcp(ip, port, has('r'), interface)
-                    .map_err(|e| tcp_error(e.to_string()))?;
+                    .map_err(|e| tcp_error(system_text(&e)))?;
                 let local = listener.local_addr()?;
                 (
                     socket::file(listener),
                     Entry::Tcp('L', local, ([0; 4], 0).into()),
                 )
             }
-            [host] | [host, _] if !has('a') && !has('l') && tcp => {
-                let stream = socket::tcp(host, port(rest.get(1).unwrap_or(&"23"))?, false)?;
+            [host, ..] if !has('a') && !has('l') && tcp => {
+                use std::net::ToSocketAddrs;
+                let service = rest.get(1).unwrap_or(&"23");
+                let port = port(service).unwrap_or_else(|_| decimal(service) as u16);
+                if (*host, port).to_socket_addrs().is_err() {
+                    return Err(tcp_error(format!("host resolution failure: {host}")));
+                }
+                let stream = socket::tcp(host, port, false)
+                    .map_err(|e| tcp_error(format!("connection failed: {}", system_text(&e))))?;
                 let entry = Entry::Tcp('O', stream.local_addr()?, stream.peer_addr()?);
                 (socket::file(stream), entry)
             }

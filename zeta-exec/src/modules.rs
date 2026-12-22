@@ -1,29 +1,32 @@
 // zmodload follows the feature and dependency model of Src/module.c.
 // Copyright (c) 1996-1997 Zoltan Hidvegi. See LICENSE.md.
 use super::*;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 // Sorted by module name for binary search and zmodload listings. The last
-// field selects implicit autoloads. Keep feature order for zmodload -lF.
+// field is whether zsh registers the features for autoloading, as its
+// `zmodload -ab` and the like list them in a new shell. The features of every
+// other module exist only once zmodload has loaded it. Keep feature order for
+// zmodload -lF.
 pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
     (
         "zsh/attr",
         &["b:zgetattr", "b:zsetattr", "b:zdelattr", "b:zlistattr"],
-        true,
+        false,
     ),
     #[cfg(any(windows, target_os = "linux"))]
-    ("zsh/cap", &["b:cap", "b:getcap", "b:setcap"], true),
-    ("zsh/clone", &["b:clone"], true),
-    ("zsh/compctl", &["b:compctl", "b:compcall"], true),
+    ("zsh/cap", &["b:cap", "b:getcap", "b:setcap"], false),
+    ("zsh/clone", &["b:clone"], false),
+    ("zsh/compctl", &["b:compcall", "b:compctl"], true),
     (
         "zsh/complete",
         &[
             "b:compadd",
             "b:compset",
+            "c:after",
+            "c:between",
             "c:prefix",
             "c:suffix",
-            "c:between",
-            "c:after",
         ],
         true,
     ),
@@ -31,14 +34,14 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
     (
         "zsh/computil",
         &[
-            "b:compdescribe",
             "b:comparguments",
-            "b:compvalues",
+            "b:compdescribe",
+            "b:compfiles",
+            "b:compgroups",
             "b:compquote",
             "b:comptags",
             "b:comptry",
-            "b:compfiles",
-            "b:compgroups",
+            "b:compvalues",
         ],
         true,
     ),
@@ -63,15 +66,15 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
             "p:EPOCHREALTIME",
             "p:epochtime",
         ],
-        true,
+        false,
     ),
     (
         "zsh/db/gdbm",
         &["b:ztie", "b:zuntie", "b:zgdbmpath", "p:zgdbm_tied"],
-        true,
+        false,
     ),
-    ("zsh/debug", &["b:hashinfo", "b:mem", "b:patdebug"], true),
-    ("zsh/deltochar", &[], true),
+    ("zsh/debug", &["b:hashinfo", "b:mem", "b:patdebug"], false),
+    ("zsh/deltochar", &[], false),
     (
         "zsh/example",
         &[
@@ -84,16 +87,12 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
             "p:exint",
             "p:exstr",
         ],
-        true,
+        false,
     ),
     (files::NAME, files::FEATURES, false),
-    (
-        "zsh/hlgroup",
-        &["p:.zle.hlgroups", "p:.zle.esc", "p:.zle.sgr"],
-        true,
-    ),
-    ("zsh/langinfo", &["p:langinfo"], true),
-    ("zsh/main", &[], true),
+    ("zsh/hlgroup", &["p:.zle.esc", "p:.zle.sgr"], false),
+    ("zsh/langinfo", &["p:langinfo"], false),
+    ("zsh/main", &[], false),
     ("zsh/mapfile", &["p:mapfile"], false),
     (
         "zsh/mathfunc",
@@ -137,9 +136,9 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
         ],
         false,
     ),
-    ("zsh/nearcolor", &[], true),
-    ("zsh/net/socket", &["b:zsocket"], true),
-    ("zsh/net/tcp", &["b:ztcp"], true),
+    ("zsh/nearcolor", &[], false),
+    ("zsh/net/socket", &["b:zsocket"], false),
+    ("zsh/net/tcp", &["b:ztcp"], false),
     ("zsh/param/private", &["b:private"], true),
     (
         "zsh/parameter",
@@ -188,13 +187,13 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
             "b:pcre_study",
             "C:pcre-match",
         ],
-        true,
+        false,
     ),
-    ("zsh/regex", &["C:regex-match"], true),
+    ("zsh/regex", &["C:regex-match"], false),
     #[cfg(any(windows, target_os = "linux"))]
-    ("zsh/rlimits", &["b:ulimit", "b:limit", "b:unlimit"], true),
+    ("zsh/rlimits", &["b:limit", "b:ulimit", "b:unlimit"], true),
     ("zsh/sched", &["b:sched", "p:zsh_scheduled_events"], true),
-    (sleep::NAME, sleep::FEATURES, true),
+    (sleep::NAME, sleep::FEATURES, false),
     (stat::NAME, stat::FEATURES, false),
     (
         "zsh/system",
@@ -209,20 +208,20 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
             "p:errnos",
             "p:sysparams",
         ],
-        true,
+        false,
     ),
     ("zsh/termcap", &["b:echotc", "p:termcap"], true),
-    ("zsh/terminfo", &["p:terminfo", "b:echoti"], true),
-    ("zsh/watch", &["b:log", "p:watch", "p:WATCH"], true),
-    ("zsh/zftp", &["b:zftp"], true),
+    ("zsh/terminfo", &["b:echoti", "p:terminfo"], true),
+    ("zsh/watch", &["b:log", "p:WATCH", "p:watch"], true),
+    ("zsh/zftp", &["b:zftp"], false),
     ("zsh/zle", &["b:bindkey", "b:vared", "b:zle"], true),
-    ("zsh/zleparameter", &["p:widgets", "p:keymaps"], true),
-    ("zsh/zprof", &["b:zprof"], true),
-    ("zsh/zpty", &["b:zpty"], true),
-    ("zsh/zselect", &["b:zselect"], true),
+    ("zsh/zleparameter", &["p:keymaps", "p:widgets"], true),
+    ("zsh/zprof", &["b:zprof"], false),
+    ("zsh/zpty", &["b:zpty"], false),
+    ("zsh/zselect", &["b:zselect"], false),
     (
         "zsh/zutil",
-        &["b:zformat", "b:zstyle", "b:zregexparse", "b:zparseopts"],
+        &["b:zformat", "b:zparseopts", "b:zregexparse", "b:zstyle"],
         true,
     ),
 ];
@@ -237,7 +236,7 @@ const FEATURE_COUNT: usize = {
     count
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct FeatureSet([u64; FEATURE_COUNT.div_ceil(64)]);
 
 impl FeatureSet {
@@ -261,8 +260,6 @@ struct Index {
     by_name: [(&'static str, usize, usize); FEATURE_COUNT],
     offsets: [usize; CATALOG.len() + 1],
     defaults: FeatureSet,
-    // Defaults zsh does not register: see REGISTERED.
-    hidden: FeatureSet,
 }
 
 const fn before(a: &str, b: &str) -> bool {
@@ -277,57 +274,12 @@ const fn before(a: &str, b: &str) -> bool {
     a.len() < b.len()
 }
 
-// Features of an implicitly autoloaded module that get no stub of their
-// own. The zsh builds this follows list no systell math function under
-// `zmodload -af`, so it is there only once zsh/system is loaded.
-// Nor does an unloaded zsh/example claim the plain names sum and length.
-const NOT_IMPLICIT: &[&str] = &["f:systell", "f:sum", "f:length"];
-
-// Modules whose features zsh itself registers for autoloading. The first use
-// enables that feature alone, and the others stay registered. The implicit
-// features of every other module are zeta's own convenience: listings do not
-// show them, the first use loads the whole module, and they are gone once the
-// module is loaded.
-const REGISTERED: &[&str] = &[
-    "zsh/compctl",
-    "zsh/complete",
-    "zsh/complist",
-    "zsh/computil",
-    "zsh/hlgroup",
-    "zsh/param/private",
-    "zsh/parameter",
-    "zsh/rlimits",
-    "zsh/sched",
-    "zsh/termcap",
-    "zsh/terminfo",
-    "zsh/watch",
-    "zsh/zle",
-    "zsh/zleparameter",
-    "zsh/zutil",
-];
-
-const fn listed(name: &str, list: &[&str]) -> bool {
-    let mut i = 0;
-    while i < list.len() {
-        if same(name, list[i]) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-const fn same(a: &str, b: &str) -> bool {
-    !before(a, b) && !before(b, a)
-}
-
 static INDEX: Index = {
     assert!(CATALOG.len() <= 64);
     let mut index = Index {
         by_name: [("", 0, 0); FEATURE_COUNT],
         offsets: [0; CATALOG.len() + 1],
         defaults: FeatureSet::EMPTY,
-        hidden: FeatureSet::EMPTY,
     };
     let mut module = 0;
     let mut id = 0;
@@ -346,9 +298,7 @@ static INDEX: Index = {
             }
             assert!(pos == 0 || before(index.by_name[pos - 1].0, spec));
             index.by_name[pos] = (spec, module, id);
-            let implicit = auto && !listed(spec, NOT_IMPLICIT);
-            index.defaults.set(id, implicit);
-            index.hidden.set(id, implicit && !listed(name, REGISTERED));
+            index.defaults.set(id, auto);
             i += 1;
             id += 1;
         }
@@ -438,10 +388,10 @@ pub(crate) fn module_id(name: &str) -> Option<usize> {
 
 /// Linked modules and their direct dependencies for the suite driver.
 #[cfg(feature = "pty-driver")]
-pub fn module_catalog() -> impl Iterator<Item = (&'static str, Option<&'static str>, bool)> {
+pub fn module_catalog() -> impl Iterator<Item = (&'static str, &'static [&'static str], bool)> {
     CATALOG
         .iter()
-        .map(|&(name, _, auto)| (name, dependency(name), auto))
+        .map(|&(name, _, auto)| (name, dependencies(name), auto))
 }
 
 /// Read max_colors from a compiled terminal entry using the shell's decoder.
@@ -454,7 +404,7 @@ fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
     Some(CATALOG[module_id(name)?].1.iter().copied())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Loaded(u64);
 
 impl Loaded {
@@ -472,14 +422,29 @@ impl Loaded {
     }
 }
 
-fn dependency(name: &str) -> Option<&'static str> {
-    match name {
-        "zsh/zftp" => Some("zsh/net/tcp"),
-        "zsh/computil" | "zsh/complist" => Some("zsh/complete"),
-        "zsh/complete" | "zsh/zleparameter" | "zsh/deltochar" => Some("zsh/zle"),
-        _ => None,
+const fn dependencies(name: &str) -> &'static [&'static str] {
+    match name.as_bytes() {
+        b"zsh/zftp" => &["zsh/net/tcp"],
+        b"zsh/compctl" | b"zsh/complist" | b"zsh/computil" => &["zsh/complete", "zsh/zle"],
+        b"zsh/complete" | b"zsh/zleparameter" | b"zsh/deltochar" => &["zsh/zle"],
+        _ => &[],
     }
 }
+
+/// The dependencies zsh knows before a module is loaded. `zmodload -d` lists
+/// and changes them.
+static DEPENDENCIES: LazyLock<Arc<BTreeMap<String, BTreeSet<String>>>> = LazyLock::new(|| {
+    let known = CATALOG
+        .iter()
+        // zsh learns this one from the module file.
+        .filter(|entry| entry.0 != "zsh/deltochar" && !dependencies(entry.0).is_empty())
+        .map(|entry| {
+            let list = dependencies(entry.0).iter().map(|d| d.to_string());
+            (entry.0.to_owned(), list.collect())
+        });
+    Arc::new(known.collect())
+});
+
 /// An autoload whose module zeta lacks, or whose module lacks the feature.
 /// Loading the module, or failing to, shows which.
 #[derive(Clone)]
@@ -533,8 +498,6 @@ pub(super) struct Modules {
     stubs: FeatureSet,
     // The first use enables every feature (zmodload -ab, not -aF).
     whole: FeatureSet,
-    // INDEX.hidden, less what the user registered.
-    hidden: FeatureSet,
     // zsh/parameter specials that `unset` hid until the next assignment, and
     // those `typeset -r` and `typeset -U` marked.
     unset: FeatureSet,
@@ -546,6 +509,39 @@ pub(super) struct Modules {
     extra: Option<Arc<BTreeMap<String, Stub>>>,
     pending: Option<Box<Pending>>,
 }
+
+/// What a shell in another process needs to have the same modules: a builtin
+/// the parent loaded, or an autoload it dropped, is the same in `(...) &`.
+#[derive(Clone, PartialEq)]
+pub(super) struct Snapshot {
+    loaded: Loaded,
+    sets: [FeatureSet; 7],
+}
+
+impl Snapshot {
+    /// Parent and worker run the same executable, so the ids agree.
+    pub(super) fn encode(&self) -> Vec<u8> {
+        std::iter::once(self.loaded.0)
+            .chain(self.sets.iter().flat_map(|set| set.0))
+            .flat_map(u64::to_le_bytes)
+            .collect()
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut words = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b));
+        let loaded = Loaded(words.next()?);
+        let mut sets = [FeatureSet::EMPTY; 7];
+        for word in sets.iter_mut().flat_map(|set| &mut set.0) {
+            *word = words.next()?;
+        }
+        Some(Self { loaded, sets })
+    }
+}
+
 impl Default for Modules {
     fn default() -> Self {
         Self {
@@ -555,11 +551,10 @@ impl Default for Modules {
             unset: FeatureSet::EMPTY,
             frozen: FeatureSet::EMPTY,
             unique: FeatureSet::EMPTY,
-            dependencies: Arc::default(),
+            dependencies: DEPENDENCIES.clone(),
             autoload: INDEX.defaults,
             stubs: INDEX.defaults,
-            whole: INDEX.hidden,
-            hidden: INDEX.hidden,
+            whole: FeatureSet::EMPTY,
             aliases: Arc::default(),
             extra: None,
             pending: None,
@@ -574,52 +569,73 @@ impl Default for Modules {
     }
 }
 impl Modules {
+    pub(super) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            loaded: self.loaded,
+            sets: [
+                self.enabled,
+                self.autoload,
+                self.stubs,
+                self.whole,
+                self.unset,
+                self.frozen,
+                self.unique,
+            ],
+        }
+    }
+
+    pub(super) fn restore(&mut self, snapshot: Snapshot) {
+        self.loaded = snapshot.loaded;
+        [
+            self.enabled,
+            self.autoload,
+            self.stubs,
+            self.whole,
+            self.unset,
+            self.frozen,
+            self.unique,
+        ] = snapshot.sets;
+    }
+
     fn load(&mut self, name: &str, all: bool) -> bool {
         let Some(module) = module_id(name) else {
             return false;
         };
         // Resolve the graph before changing any loaded features.
-        if !self.dependencies.is_empty() {
-            let mut pending = vec![(name, false)];
-            let mut visiting = BTreeSet::new();
-            let mut ordered = Vec::new();
-            let mut done = BTreeSet::new();
-            while let Some((m, exit)) = pending.pop() {
-                if exit {
-                    visiting.remove(m);
-                    done.insert(m);
-                    ordered.push(module_id(m).unwrap());
-                } else if !done.contains(m) {
-                    if self::features(m).is_none() || !visiting.insert(m) {
-                        return false;
-                    }
-                    pending.push((m, true));
-                    pending.extend(
-                        dependency(m)
-                            .into_iter()
-                            .chain(
-                                self.dependencies
-                                    .get(m)
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|d| self.canonical(d)),
-                            )
-                            .map(|d| (d, false)),
-                    );
+        let mut pending = vec![(name, false)];
+        let mut visiting = BTreeSet::new();
+        let mut ordered = Vec::new();
+        let mut done = BTreeSet::new();
+        while let Some((m, exit)) = pending.pop() {
+            if exit {
+                visiting.remove(m);
+                done.insert(m);
+                ordered.push(module_id(m).unwrap());
+            } else if !done.contains(m) {
+                if self::features(m).is_none() || !visiting.insert(m) {
+                    return false;
                 }
+                pending.push((m, true));
+                pending.extend(self.needs(m).map(|d| (d, false)));
             }
-            for m in ordered {
-                if m != module && !self.loaded.has(m) {
-                    self.activate(m, true);
-                }
+        }
+        for m in ordered {
+            if m != module && !self.loaded.has(m) {
+                self.activate(m, true);
             }
-        } else if let Some(dep) = dependency(name)
-            && !self.loaded.contains_key(dep)
-        {
-            self.load(dep, true);
         }
         self.activate(module, all);
         true
+    }
+
+    fn needs<'n>(&'n self, name: &str) -> impl Iterator<Item = &'n str> {
+        let own = if name == "zsh/deltochar" {
+            dependencies(name)
+        } else {
+            &[]
+        };
+        let known = self.dependencies.get(name).into_iter().flatten();
+        own.iter().copied().chain(known.map(|d| self.canonical(d)))
     }
 
     fn activate(&mut self, module: usize, all: bool) {
@@ -627,11 +643,6 @@ impl Modules {
         if !self.loaded.has(module) {
             self.cancel_autoloads(module);
             self.loaded.0 |= 1 << module;
-            for id in ids.clone() {
-                if self.hidden.has(id) {
-                    self.stubs.set(id, false);
-                }
-            }
         }
         if all {
             for id in ids {
@@ -720,6 +731,11 @@ impl Modules {
     // Whether the feature is enabled, whether a use would load it, and
     // whether that registration is one of the user's extra ones.
     fn lookup(&self, kind: char, name: &str, known: Option<(usize, usize)>) -> (bool, bool, bool) {
+        // The user's own table of highlight groups needs no module. zsh/hlgroup
+        // reads it.
+        if known.is_none() && kind == 'p' && name == ".zle.hlgroups" {
+            return (true, false, false);
+        }
         let (enabled, stub) = known.map_or((false, false), |(_, id)| {
             (
                 self.enabled.has(id) && !self.unset.has(id),
@@ -741,6 +757,18 @@ impl Modules {
 
     pub fn resolve(&mut self, kind: char, name: &str) -> bool {
         self.resolve_feature(kind, name, feature(kind, name))
+    }
+
+    /// Load a feature's module for the shell itself, as zsh's ensurefeature
+    /// does for `=~`. The other features of the module stay disabled.
+    pub(super) fn require(&mut self, kind: char, name: &str) -> bool {
+        let Some((module, id)) = feature(kind, name) else {
+            return false;
+        };
+        if !self.enabled.has(id) && self.load(CATALOG[module].0, false) {
+            self.enable(id);
+        }
+        self.enabled.has(id)
     }
 
     pub(super) fn resolve_feature(
@@ -796,12 +824,11 @@ impl Modules {
     }
 
     pub fn builtin_state(&self, name: &str) -> Option<&'static str> {
-        let known = feature('b', name);
-        let (enabled, stub, extra) = self.lookup('b', name, known);
+        let (enabled, stub, _) = self.lookup('b', name, feature('b', name));
         if enabled {
             return Some("defined");
         }
-        (extra || stub && known.is_some_and(|(_, id)| !self.hidden.has(id))).then_some("undefined")
+        stub.then_some("undefined")
     }
 
     pub fn builtin_names(&self) -> impl Iterator<Item = &str> {
@@ -823,7 +850,7 @@ impl Modules {
         let mut stubs: BTreeMap<_, _> = INDEX
             .by_name
             .iter()
-            .filter(|&&(_, _, id)| self.stubs.has(id) && !self.hidden.has(id))
+            .filter(|&&(_, _, id)| self.stubs.has(id))
             .map(|&(spec, module, _)| (spec, CATALOG[module].0))
             .collect();
         if let Some(extra) = &self.extra {
@@ -840,7 +867,7 @@ impl Modules {
     fn autoloads(&self) -> BTreeMap<&str, BTreeSet<&str>> {
         let mut modules: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for &(spec, module, id) in &INDEX.by_name {
-            if self.autoload.has(id) && !self.hidden.has(id) {
+            if self.autoload.has(id) {
                 modules.entry(CATALOG[module].0).or_default().insert(spec);
             }
         }
@@ -891,7 +918,6 @@ impl Modules {
             self.autoload.set(id, true);
             self.stubs.set(id, stub && !self.enabled.has(id));
             self.whole.set(id, whole);
-            self.hidden.set(id, false);
         } else if stub {
             let module = module.to_owned();
             Arc::make_mut(self.extra.get_or_insert_with(Arc::default))
@@ -1023,6 +1049,15 @@ mod system;
 mod terminfo;
 pub(super) use services::{fixed_zone, format_time};
 
+/// Where zmodload lists. With its output closed it lists nothing, and still
+/// loads the modules named.
+fn listing(fds: &Descriptors) -> Box<dyn std::io::Write + '_> {
+    match platform::file(fds, 1) {
+        Ok(file) => Box::new(file),
+        Err(_) => Box::new(std::io::sink()),
+    }
+}
+
 fn write_feature_listing(
     out: &mut impl std::io::Write,
     module: &str,
@@ -1033,6 +1068,11 @@ fn write_feature_listing(
         write!(out, " {feature}")?;
     }
     writeln!(out)
+}
+
+/// As a zsh without dynamic loading says it.
+fn load_failure(module: &str) -> Fault {
+    Fault::error(format!("failed to load module: {module}"))
 }
 
 impl Shell<'_> {
@@ -1081,7 +1121,7 @@ impl Shell<'_> {
             }
         }
         let opt = |c| opts.contains(c);
-        let mut out = platform::file(fds, 1)?;
+        let mut out = listing(fds);
         let feature_kind = opts.contains(['b', 'c', 'f', 'p']);
         if feature_kind && !opts.contains(['a', 'u']) {
             return Err(Fault::error(
@@ -1100,6 +1140,20 @@ impl Shell<'_> {
             if !opt('e') {
                 return self.module_aliases(rest, opt('R'), opt('L'), fds);
             }
+        }
+        if opt('d') && opt('a') {
+            return Err(Fault::error("-d cannot be combined with -a"));
+        }
+        if opt('u') && rest.is_empty() {
+            return Err(Fault::error("what do you want to unload?"));
+        }
+        if opt('e') && (opts.contains(['I', 'L', 'd', 'i', 'u']) || opt('a') && !opt('F')) {
+            return Err(Fault::error("-e cannot be combined with other options"));
+        }
+        if let Some(only) = ['l', 'P'].into_iter().find(|&c| opt(c))
+            && !opt('F')
+        {
+            return Err(Fault::error(format!("-{only} is only allowed with -F")));
         }
         if opt('d') {
             let table = Arc::make_mut(&mut self.modules.dependencies);
@@ -1139,6 +1193,9 @@ impl Shell<'_> {
             return self.feature_autoloads(rest, &opts, dest, fds);
         }
         if opt('a') || opts.contains(['b', 'c', 'p', 'f']) {
+            if "bcpf".chars().filter(|&c| opt(c)).count() > 1 {
+                return Err(Fault::error("use only one of -b, -c, or -p"));
+            }
             let kind = opts.chars().find(|c| "bcpf".contains(*c)).unwrap_or('b');
             if rest.is_empty() {
                 for (feature, module) in self.modules.registrations() {
@@ -1203,23 +1260,67 @@ impl Shell<'_> {
                 return Ok(0);
             }
             let Some((&module, wanted)) = rest.split_first() else {
-                return Err(Fault::error("module name required"));
+                return Err(Fault::error("-F requires a module name"));
             };
+            let named = module;
             let module = self.modules.canonical(module).to_owned();
             let module = module.as_str();
-            let Some(catalog) = features(module) else {
-                if opt('e') || opt('s') {
+            let listing = opt('e') || opt('l') || opt('L');
+            if listing && !self.modules.loaded.contains_key(module) {
+                if opt('e') {
                     return Ok(1);
                 }
-                return Err(Fault::error(format!("failed to load module: {module}")));
+                return Err(Fault::error(format!("module `{named}' is not yet loaded")));
+            }
+            if !listing && dest.is_some() {
+                return Err(Fault::error("-P can only be used with -l or -L"));
+            }
+            let Some(catalog) = features(module) else {
+                if opt('s') {
+                    return Ok(1);
+                }
+                self.report_at(load_failure(named), fds, self.line);
+                return Ok(1);
             };
-            if opt('e') || opt('l') || opt('L') {
-                if !self.modules.loaded.contains_key(module) {
-                    if opt('e') || opt('s') {
-                        return Ok(1);
+            // zsh/main is no module file, so zsh cannot ask it for features.
+            if listing && module == "zsh/main" {
+                if opt('e') {
+                    return Ok(1);
+                }
+                return Err(Fault::error(format!(
+                    "module `{module}' does not support features"
+                )));
+            }
+            let matched;
+            let wanted = if opt('m') {
+                let mut found = Vec::new();
+                for &word in wanted {
+                    let pattern = word.trim_start_matches(['+', '-']);
+                    let sign = &word[..word.len() - pattern.len()];
+                    let pattern = self.compile_pattern(pattern.as_bytes())?;
+                    let before = found.len();
+                    found.extend(
+                        catalog
+                            .clone()
+                            .filter(|f| pattern.matches(f.as_bytes()))
+                            .map(|f| format!("{sign}{f}")),
+                    );
+                    if found.len() == before {
+                        if opt('e') {
+                            return Ok(1);
+                        }
+                        return Err(Fault::error(format!(
+                            "module `{named}' has no feature matching: `{word}'"
+                        )));
                     }
-                    return Err(Fault::error(format!("failed to load module: {module}")));
-                };
+                }
+                matched = found;
+                matched.iter().map(String::as_str).collect()
+            } else {
+                wanted.to_vec()
+            };
+            let wanted = wanted.as_slice();
+            if listing {
                 if opt('e') {
                     return Ok(i32::from(!wanted.iter().all(|w| {
                         let feature = w.trim_start_matches(['+', '-']);
@@ -1319,34 +1420,39 @@ impl Shell<'_> {
             if opt('e') {
                 status |= i32::from(!self.modules.loaded.contains_key(module));
             } else if opt('u') {
-                if module == "zsh/main"
-                    || module == "zsh/param/private"
-                        && (!self.hidden_privates.is_empty()
-                            || self
-                                .scopes
-                                .iter()
-                                .any(|scope| scope.values().any(|saved| saved.private)))
-                    || self.modules.loaded.keys().any(|n| {
-                        dependency(n) == Some(module)
-                            || self
-                                .modules
-                                .dependencies
-                                .get(n)
-                                .is_some_and(|deps| deps.contains(module))
-                    })
+                // The shell itself stays, whatever is asked.
+                if module == "zsh/main" {
+                    continue;
+                }
+                if module == "zsh/param/private"
+                    && (!self.hidden_privates.is_empty()
+                        || self
+                            .scopes
+                            .iter()
+                            .any(|scope| scope.values().any(|saved| saved.private)))
+                    || self
+                        .modules
+                        .loaded
+                        .keys()
+                        .any(|n| self.modules.needs(n).any(|needed| needed == module))
                 {
-                    return Err(Fault::error(format!("module in use: {module}")));
+                    self.zmodload_warning(
+                        format!(
+                            "module {module} is in use by another module and cannot be unloaded"
+                        ),
+                        fds,
+                    );
+                    status = 1;
+                    continue;
                 }
                 let removed = self.modules.unload(module);
                 // zsh knows a module it has autoloads or dependencies for.
                 let known = self.modules.autoloads().contains_key(module)
                     || self.modules.dependencies.contains_key(module);
                 if !removed && !known && !opt('i') {
-                    if opt('s') {
-                        status = 1;
-                        continue;
-                    }
-                    return Err(Fault::error(format!("no such module: {named}")));
+                    self.zmodload_warning(format!("no such module {named}"), fds);
+                    status = 1;
+                    continue;
                 }
                 if removed {
                     if module == "zsh/curses" {
@@ -1398,7 +1504,8 @@ impl Shell<'_> {
                         self.note_module_loaded(module);
                     }
                 } else if !opt('s') {
-                    return Err(Fault::error(format!("failed to load module: {module}")));
+                    self.report_at(load_failure(module), fds, self.line);
+                    status = 1;
                 } else {
                     status = 1;
                 }
@@ -1425,7 +1532,7 @@ impl Shell<'_> {
                 Err(Fault::error(format!("invalid module name `{name}'")))
             }
         }
-        let mut out = platform::file(fds, 1)?;
+        let mut out = listing(fds);
         let mut print = |name: &str, target: &str| {
             if commands {
                 writeln!(out, "zmodload -A {name}={target}")
@@ -1491,7 +1598,7 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<i32> {
         let opt = |c| opts.contains(c);
-        let mut out = platform::file(fds, 1)?;
+        let mut out = listing(fds);
         let Some((&module, features)) = args.split_first() else {
             if !opt('L') {
                 return Err(Fault::error("-F requires a module name"));
@@ -1753,11 +1860,11 @@ mod tests {
             concat!(
                 "zmodload zsh/datetime\nzmodload zsh/main\nzmodload zsh/terminfo\n",
                 "zmodload -F zsh/datetime p:epochtime\n",
-                "zmodload -F zsh/terminfo p:terminfo b:echoti\n",
+                "zmodload -F zsh/terminfo b:echoti p:terminfo\n",
                 "zmodload -F zsh/datetime p:epochtime\n",
                 "zmodload -F zsh/terminfo\n",
                 "zmodload -F zsh/datetime -b:strftime -p:EPOCHSECONDS -p:EPOCHREALTIME +p:epochtime\n",
-                "zmodload -F zsh/terminfo -p:terminfo -b:echoti\n",
+                "zmodload -F zsh/terminfo -b:echoti -p:terminfo\n",
                 "zmodload zsh/main\nzmodload zsh/terminfo\n",
             )
         );
@@ -2283,7 +2390,7 @@ mod tests {
     fn alias_specials_read_and_write_the_alias_tables() {
         assert_eq!(
             listing(
-                "alias n=1; alias -g g='| x'; alias -s s=2
+                "unalias -a; alias n=1; alias -g g='| x'; alias -s s=2
                  print -r -- ${(kv)aliases} / ${(kv)galiases} / ${(kv)saliases} / $+galiases[n] $+aliases[g]
                  disable -a n g; disable -s s
                  print -r -- ${(kv)dis_aliases} / ${(kv)dis_galiases} / ${(kv)dis_saliases} / $#aliases $#galiases $#saliases"
@@ -2305,7 +2412,7 @@ mod tests {
         for (name, flag) in [("aliases", ""), ("galiases", "-g "), ("saliases", "-s ")] {
             assert_eq!(
                 listing(&format!(
-                    "alias {flag}a=1 b=2; {name}[c]=3; {name}[c]+=4; unset '{name}[a]' '{name}[z]'
+                    "unalias -a; alias {flag}a=1 b=2; {name}[c]=3; {name}[c]+=4; unset '{name}[a]' '{name}[z]'
                      print ${{(okv){name}}}; {name}=(); print ${{(okv){name}}}
                      {name}+=(d 5); print ${{(okv){name}}}; {name}=([e]=6 [f]=7); print ${{(okv){name}}}
                      {name}=(g 8); alias -L {}",
@@ -2575,7 +2682,6 @@ mod tests {
                 let name = &spec[2..];
                 let expected = Some((module, INDEX.offsets[module] + offset));
                 assert_eq!(feature(kind, name), expected, "{spec}");
-                let implicit = implicit && !NOT_IMPLICIT.contains(&spec);
                 assert_eq!(modules.available(kind, name), implicit, "{spec}");
                 if kind == 'b' {
                     let id = builtins::BuiltinId::lookup(name).unwrap();
@@ -2635,7 +2741,7 @@ mod tests {
     #[test]
     fn load_without_all_enables_none_and_keeps_registered_stubs() {
         // zmodload -F zsh/zutil b:zformat; zstyle a b c: zsh's own autoloads
-        // survive a partial load. zselect is zeta's convenience and does not.
+        // survive a partial load. zsh registers none for zselect.
         let cases = [
             ("zsh/zle", 'b', "bindkey", true),
             ("zsh/zselect", 'b', "zselect", false),
@@ -2656,11 +2762,96 @@ mod tests {
         }
     }
 
+    /// `zmodload -ab`, `-ac`, `-ap` and `-af` of zsh 5.9.3 in a new shell.
+    #[test]
+    fn a_new_shell_registers_the_autoloads_of_zsh_5_9_3() {
+        let expected = [
+            ("zsh/compctl", "b:compcall b:compctl"),
+            (
+                "zsh/complete",
+                "b:compadd b:compset c:after c:between c:prefix c:suffix",
+            ),
+            (
+                "zsh/computil",
+                "b:comparguments b:compdescribe b:compfiles b:compgroups b:compquote \
+                 b:comptags b:comptry b:compvalues",
+            ),
+            ("zsh/param/private", "b:private"),
+            (
+                "zsh/parameter",
+                "p:aliases p:builtins p:commands p:dirstack p:dis_aliases p:dis_builtins \
+                 p:dis_functions p:dis_functions_source p:dis_galiases p:dis_patchars \
+                 p:dis_reswords p:dis_saliases p:funcfiletrace p:funcsourcetrace p:funcstack \
+                 p:functions p:functions_source p:functrace p:galiases p:history \
+                 p:historywords p:jobdirs p:jobstates p:jobtexts p:modules p:nameddirs \
+                 p:options p:parameters p:patchars p:reswords p:saliases p:userdirs \
+                 p:usergroups",
+            ),
+            ("zsh/rlimits", "b:limit b:ulimit b:unlimit"),
+            ("zsh/sched", "b:sched p:zsh_scheduled_events"),
+            ("zsh/termcap", "b:echotc p:termcap"),
+            ("zsh/terminfo", "b:echoti p:terminfo"),
+            ("zsh/watch", "b:log p:WATCH p:watch"),
+            ("zsh/zle", "b:bindkey b:vared b:zle"),
+            ("zsh/zleparameter", "p:keymaps p:widgets"),
+            ("zsh/zutil", "b:zformat b:zparseopts b:zregexparse b:zstyle"),
+        ];
+        let expected: String = expected
+            .iter()
+            .map(|(module, features)| format!("zmodload -Fa {module} {features}\n"))
+            .collect();
+        assert_eq!(listing("PATH=; zmodload -LaF"), expected);
+    }
+
+    /// A name such as getcap belongs to the system until zmodload runs.
+    #[test]
+    fn unregistered_module_features_wait_for_zmodload() {
+        for (module, name) in [
+            #[cfg(any(windows, target_os = "linux"))]
+            ("zsh/cap", "getcap"),
+            ("zsh/clone", "clone"),
+            ("zsh/datetime", "strftime"),
+            ("zsh/debug", "mem"),
+            ("zsh/net/tcp", "ztcp"),
+            ("zsh/sleep", "sleep"),
+            ("zsh/zpty", "zpty"),
+            ("zsh/zselect", "zselect"),
+        ] {
+            assert_eq!(
+                listing(&format!(
+                    "PATH=; whence -w {name}; print ${{+builtins[{name}]}}
+                     zmodload -e {module} || zmodload {module}; whence -w {name}
+                     zmodload -u {module}; whence -w {name}; :"
+                )),
+                format!("{name}: none\n0\n{name}: builtin\n{name}: none\n"),
+            );
+        }
+        check(
+            "PATH=; zselect -t 0; print $?",
+            0,
+            "127\n",
+            &["command not found: zselect"],
+        );
+        check(
+            "print -r -- \"$EPOCHSECONDS$langinfo\" ${+EPOCHSECONDS} ${+sysparams} ${+errnos}",
+            0,
+            " 0 0 0\n",
+            &[],
+        );
+        // =~ loads what it needs, that condition alone.
+        check(
+            "[[ ab =~ b ]]; print $?; zmodload -FL; [[ a -pcre-match a ]]; print no",
+            2,
+            "0\nzmodload -F zsh/regex C:regex-match\n",
+            &["unknown condition: -pcre-match"],
+        );
+    }
+
     #[test]
     fn disable_then_unload_restores_autoload() {
         let cases = [
-            ("zsh/zpty", 'b', "zpty"),
-            ("zsh/zselect", 'b', "zselect"),
+            ("zsh/zutil", 'b', "zstyle"),
+            ("zsh/sched", 'b', "sched"),
             ("zsh/zle", 'b', "vared"),
         ];
         for (module, kind, name) in cases {
@@ -2825,7 +3016,7 @@ mod tests {
         assert_eq!(modules.builtin_state("zpty"), Some("defined"));
         assert!(modules.unload("zsh/zpty"));
         assert_eq!(modules.builtin_state("zpty"), None);
-        assert!(modules.available('b', "zpty"));
+        assert!(!modules.available('b', "zpty"));
     }
 
     #[test]

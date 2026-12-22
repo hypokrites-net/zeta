@@ -343,7 +343,10 @@ impl Shell<'_> {
                 self.assign(text(&values[0])?, data, false, fds)?;
                 Ok(i32::from(!success))
             }
-            _ => Err(Fault::error("invalid zstyle arguments")),
+            _ => Err(Fault {
+                builtin: Some("zstyle"),
+                ..Fault::error("not enough arguments")
+            }),
         }
     }
 

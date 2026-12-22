@@ -616,6 +616,141 @@ const TERMCAP_NAMES: &[(&str, &str)] = &[
     ("ue", "rmul"),
 ];
 
+/// The termcap names of flags: `yes` or `no`.
+const TERMCAP_FLAGS: &[(&str, &str)] = &[
+    ("bw", "bw"),
+    ("am", "am"),
+    ("xb", "xsb"),
+    ("xs", "xhp"),
+    ("xn", "xenl"),
+    ("eo", "eo"),
+    ("gn", "gn"),
+    ("hc", "hc"),
+    ("km", "km"),
+    ("hs", "hs"),
+    ("in", "in"),
+    ("da", "da"),
+    ("db", "db"),
+    ("mi", "mir"),
+    ("ms", "msgr"),
+    ("os", "os"),
+    ("es", "eslok"),
+    ("xt", "xt"),
+    ("hz", "hz"),
+    ("ul", "ul"),
+    ("xo", "xon"),
+    ("nx", "nxon"),
+    ("5i", "mc5i"),
+    ("HC", "chts"),
+    ("NR", "nrrmc"),
+    ("NP", "npc"),
+    ("ND", "ndscr"),
+    ("cc", "ccc"),
+    ("ut", "bce"),
+    ("hl", "hls"),
+    ("YA", "xhpa"),
+    ("YB", "crxm"),
+    ("YC", "daisy"),
+    ("YD", "xvpa"),
+    ("YE", "sam"),
+    ("YF", "cpix"),
+    ("YG", "lpix"),
+    ("bs", "OTbs"),
+    ("ns", "OTns"),
+    ("nc", "OTnc"),
+    ("MT", "OTMT"),
+    ("NL", "OTNL"),
+    ("pt", "OTpt"),
+    ("xr", "OTxr"),
+];
+/// The termcap names of numbers.
+const TERMCAP_NUMBERS: &[(&str, &str)] = &[
+    ("co", "cols"),
+    ("it", "it"),
+    ("li", "lines"),
+    ("lm", "lm"),
+    ("sg", "xmc"),
+    ("pb", "pb"),
+    ("vt", "vt"),
+    ("ws", "wsl"),
+    ("Nl", "nlab"),
+    ("lh", "lh"),
+    ("lw", "lw"),
+    ("ma", "ma"),
+    ("MW", "wnum"),
+    ("Co", "colors"),
+    ("pa", "pairs"),
+    ("NC", "ncv"),
+    ("ug", "OTug"),
+];
+/// More strings echotc sends. `$termcap` does not list them.
+const TERMCAP_CALLS: &[(&str, &str)] = &[
+    ("cm", "cup"),
+    ("cs", "csr"),
+    ("ch", "hpa"),
+    ("cv", "vpa"),
+    ("ic", "ich1"),
+    ("al", "il1"),
+    ("dc", "dch1"),
+    ("dl", "dl1"),
+    ("IC", "ich"),
+    ("AL", "il"),
+    ("DC", "dch"),
+    ("DL", "dl"),
+    ("DO", "cud"),
+    ("RI", "cuf"),
+    ("LE", "cub"),
+    ("UP", "cuu"),
+    ("do", "cud1"),
+    ("sf", "ind"),
+    ("sr", "ri"),
+    ("SF", "indn"),
+    ("SR", "rin"),
+    ("sc", "sc"),
+    ("rc", "rc"),
+    ("mr", "rev"),
+    ("mh", "dim"),
+    ("mk", "invis"),
+    ("as", "smacs"),
+    ("ae", "rmacs"),
+    ("ti", "smcup"),
+    ("te", "rmcup"),
+    ("ks", "smkx"),
+    ("ke", "rmkx"),
+    ("im", "smir"),
+    ("ei", "rmir"),
+    ("i2", "is2"),
+    ("r1", "rs1"),
+    ("r2", "rs2"),
+    ("ct", "tbc"),
+    ("st", "hts"),
+    ("ta", "ht"),
+    ("bt", "cbt"),
+    ("cb", "el1"),
+    ("ec", "ech"),
+    ("AF", "setaf"),
+    ("AB", "setab"),
+    ("op", "op"),
+    ("Sf", "setf"),
+    ("Sb", "setb"),
+    ("sa", "sgr"),
+    ("SA", "smam"),
+    ("RA", "rmam"),
+    ("kb", "kbs"),
+    ("k1", "kf1"),
+    ("k2", "kf2"),
+    ("k3", "kf3"),
+    ("k4", "kf4"),
+    ("k5", "kf5"),
+    ("k6", "kf6"),
+    ("k7", "kf7"),
+    ("k8", "kf8"),
+    ("k9", "kf9"),
+    ("k;", "kf10"),
+    ("kB", "kcbt"),
+    ("vb", "flash"),
+];
+
 const SPECIAL_PARAMETERS: &[&str] = &[
     "PWD",
     "OLDPWD",
@@ -875,14 +1010,11 @@ impl Shell<'_> {
             }
             "modules" => assoc(self.modules.loaded.keys().map(|n| (n, "loaded"))),
             "widgets" => {
-                let mut map: BTreeMap<_, _> = zle::builtin_widgets()
-                    .map(|n| (n.as_bytes().to_vec(), b"builtin".to_vec()))
+                let mut map: BTreeMap<_, _> = self
+                    .widget_names()
+                    .into_iter()
+                    .map(|n| (n.into_bytes(), b"builtin".to_vec()))
                     .collect();
-                if self.modules.loaded.contains_key("zsh/deltochar") {
-                    for n in zle::DELTOCHAR_WIDGETS {
-                        map.insert(n.as_bytes().to_vec(), b"builtin".to_vec());
-                    }
-                }
                 for (n, f) in self.widgets.iter() {
                     map.insert(n.as_bytes().into(), [b"user:".as_slice(), f].concat());
                 }
@@ -1535,7 +1667,12 @@ impl Shell<'_> {
         self.persist_descriptor(fd, Some(Arc::new(file)));
         Ok(0)
     }
-    fn sysio(&mut self, name: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    fn sysio(
+        &mut self,
+        name: &'static str,
+        mut args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
         let mut input = 0;
         let mut output = if name == "syswrite" { Some(1) } else { None };
         let mut size = 8192usize;
@@ -1562,7 +1699,17 @@ impl Shell<'_> {
                     timeout = (milliseconds >= 0.0)
                         .then(|| std::time::Duration::from_millis(milliseconds as u64));
                 }
-                ("sysseek", b'w') => whence = val,
+                ("sysseek", b'w') => {
+                    whence = match val {
+                        b"start" | b"0" => b"start",
+                        b"current" | b"1" => b"current",
+                        b"end" | b"2" => b"end",
+                        _ => {
+                            let message = format!("unknown argument to -w: {text}");
+                            return Err(system::named(name, message));
+                        }
+                    }
+                }
                 _ => return Err(Fault::error("invalid option")),
             }
         }
@@ -1645,13 +1792,7 @@ impl Shell<'_> {
                     }
                     b"start" => SeekFrom::Start(n as u64),
                     b"current" => SeekFrom::Current(n),
-                    b"end" => SeekFrom::End(n),
-                    _ => {
-                        return Err(Fault::error(format!(
-                            "unknown argument to -w: {}",
-                            String::from_utf8_lossy(whence)
-                        )));
-                    }
+                    _ => SeekFrom::End(n),
                 };
                 return Ok(
                     match platform::file(fds, input).and_then(|mut f| f.seek(pos)) {
@@ -1678,6 +1819,7 @@ impl Shell<'_> {
         2
     }
     fn strftime(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let fail = |message: String| system::named("strftime", message);
         let mut dest = None;
         let mut reverse = false;
         let mut quiet = false;
@@ -1700,7 +1842,7 @@ impl Shell<'_> {
                         dest = Some(p);
                         break;
                     }
-                    _ => return Err(Fault::error("invalid strftime option")),
+                    _ => return Err(fail(format!("bad option: -{}", char::from(*flag)))),
                 }
             }
         }
@@ -1907,7 +2049,14 @@ impl Shell<'_> {
                             idx += 1;
                             next
                         } else {
-                            return Err(fail(format!("missing argument for -{}", char::from(f))));
+                            return Err(fail(
+                                match f {
+                                    b'F' => "missing time format",
+                                    b'f' => "missing file descriptor",
+                                    _ => "missing parameter name",
+                                }
+                                .into(),
+                            ));
                         };
                         match f {
                             b'A' => {
@@ -1923,11 +2072,12 @@ impl Shell<'_> {
                             b'F' => time_format = Some(val),
                             b'f' => {
                                 let s = std::str::from_utf8(val)
-                                    .map_err(|_| fail("invalid file descriptor".into()))?;
-                                let n =
-                                    s.parse::<i32>().ok().filter(|&n| n >= 0).ok_or_else(|| {
-                                        fail(format!("invalid file descriptor: {s}"))
-                                    })?;
+                                    .map_err(|_| fail("bad file descriptor".into()))?;
+                                let n = s
+                                    .parse::<i32>()
+                                    .ok()
+                                    .filter(|&n| n >= 0)
+                                    .ok_or_else(|| fail("bad file descriptor".into()))?;
                                 fd_arg = Some(n);
                             }
                             _ => unreachable!(),
@@ -1956,14 +2106,14 @@ impl Shell<'_> {
         }
 
         if array_dest.is_some() && hash_dest.is_some() {
-            return Err(fail("cannot specify both -A and -H".into()));
+            return Err(fail("both array and hash requested".into()));
         }
         let files = &args[idx..];
         if fd_arg.is_some() && !files.is_empty() {
             return Err(fail("cannot specify files with -f".into()));
         }
         if fd_arg.is_none() && files.is_empty() {
-            return Err(fail("not enough arguments".into()));
+            return Err(fail("no files given".into()));
         }
         if hash_dest.is_some() && files.len() > 1 {
             return Err(fail("only one file may be given with -H".into()));
@@ -2018,7 +2168,11 @@ impl Shell<'_> {
                         Err(e) => {
                             let err = Fault {
                                 builtin,
-                                ..Fault::path(&String::from_utf8_lossy(label), e)
+                                ..Fault::error(format!(
+                                    "{}: {}",
+                                    String::from_utf8_lossy(label),
+                                    system_text(&e)
+                                ))
                             };
                             status = self.report_at(err, fds, self.line);
                             continue;
@@ -2029,15 +2183,20 @@ impl Shell<'_> {
                     let fd = fd_arg.unwrap();
                     let file = match platform::file(fds, fd) {
                         Ok(f) => f,
-                        Err(e) => {
-                            status = self.report_at(fail(e.to_string()), fds, self.line);
+                        Err(_) => {
+                            let text = format!("{fd}: Bad file descriptor");
+                            status = self.report_at(fail(text), fds, self.line);
                             continue;
                         }
                     };
                     match file.metadata() {
                         Ok(meta) => stat_from_metadata(None, &meta, true),
                         Err(e) => {
-                            status = self.report_at(fail(format!("{fd}: {e}")), fds, self.line);
+                            status = self.report_at(
+                                fail(format!("{fd}: {}", system_text(&e))),
+                                fds,
+                                self.line,
+                            );
                             continue;
                         }
                     }
@@ -2146,7 +2305,7 @@ struct StatFormat<'a> {
 
 fn resolve_stat_element(name: &str) -> std::result::Result<usize, String> {
     if name.is_empty() {
-        return Err("no such element: ".into());
+        return Err(": no such stat element".into());
     }
     if let Some(i) = STAT_ELEMENTS.iter().position(|&e| e == name) {
         return Ok(i);
@@ -2157,8 +2316,8 @@ fn resolve_stat_element(name: &str) -> std::result::Result<usize, String> {
         .filter(|(_, e)| e.starts_with(name));
     match (matches.next(), matches.next()) {
         (Some((i, _)), None) => Ok(i),
-        (Some(_), Some(_)) => Err(format!("ambiguous element: {name}")),
-        (None, _) => Err(format!("no such element: {name}")),
+        (Some(_), Some(_)) => Err(format!("{name}: ambiguous stat element")),
+        (None, _) => Err(format!("{name}: no such stat element")),
     }
 }
 
@@ -2389,45 +2548,63 @@ fn format_stat_value(info: &StatInfo, idx: usize, fmt: &StatFormat<'_>) -> Resul
 
 impl Shell<'_> {
     fn echotc(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let args = skip_option_end(args);
-        check_arity(args, 1, usize::MAX)?;
-        let (cap, params) = args.split_first().unwrap();
+        let fail = |message: String| system::named("echotc", message);
+        let Some((cap, params)) = skip_option_end(args).split_first() else {
+            return Err(fail("not enough arguments".into()));
+        };
+        if self.current("TERM").data.scalar() == b"dumb" {
+            return Ok(1);
+        }
         let entry = self.terminal_entry();
         if entry.values.is_empty() {
             return Ok(1);
         }
-        let missing = || {
-            Fault::error(format!(
+        // Each table is asked in turn, as tgetflag, tgetnum and tgetstr are.
+        let find = |table: &[(&str, &'static str)]| {
+            let found = table.iter().find(|(short, _)| short.as_bytes() == cap);
+            found.map(|(_, long)| long.as_bytes())
+        };
+        let mut out = platform::file(fds, 1)?;
+        if let Some(name) = find(TERMCAP_FLAGS) {
+            let set = entry.get(name).is_some_and(|v| v == b"yes");
+            out.write_all(if set { b"yes\n" } else { b"no\n" })?;
+            return Ok(0);
+        }
+        if let Some(value) = find(TERMCAP_NUMBERS).and_then(|name| entry.get(name)) {
+            out.write_all(value)?;
+            out.write_all(b"\n")?;
+            return Ok(0);
+        }
+        let Some((name, value)) = find(TERMCAP_NAMES)
+            .or_else(|| find(TERMCAP_CALLS))
+            .and_then(|name| Some((name, entry.output(name)?)))
+        else {
+            return Err(fail(format!(
                 "no such capability: {}",
                 String::from_utf8_lossy(cap)
-            ))
+            )));
         };
-        let (_, key) = TERMCAP_NAMES
-            .iter()
-            .find(|(tc, _)| tc.as_bytes() == cap)
-            .ok_or_else(missing)?;
-        let key = key.as_bytes();
-        let value = entry.output(key).ok_or_else(missing)?;
-        let value = if entry.is_string(key) {
-            // The termcap interface counts numeric conversions, including those
-            // in alternate branches of a terminfo string.
-            let mut bytes = value.iter();
-            let mut count = 0;
-            while let Some(byte) = bytes.next() {
-                if *byte == b'%' && matches!(bytes.next(), Some(b'd' | b'2' | b'3' | b'.' | b'+')) {
-                    count += 1;
-                }
+        // The termcap interface counts numeric conversions, those in the other
+        // branches of a terminfo string included.
+        let mut bytes = value.iter();
+        let mut wanted = 0;
+        while let Some(byte) = bytes.next() {
+            if *byte == b'%' && matches!(bytes.next(), Some(b'd' | b'2' | b'3' | b'.' | b'+')) {
+                wanted += 1;
             }
-            check_arity(params, count, count)?;
-            if count == 0 {
-                value
+        }
+        if params.len() != wanted {
+            return Err(fail(if params.len() < wanted {
+                "not enough arguments".into()
             } else {
-                terminfo::parameterize(&value, &terminfo::parameters(key, params))
-            }
-        } else {
+                "too many arguments".into()
+            }));
+        }
+        out.write_all(&if wanted == 0 {
             value
-        };
-        platform::file(fds, 1)?.write_all(&value)?;
+        } else {
+            terminfo::parameterize(&value, &terminfo::parameters(name, params))
+        })?;
         Ok(0)
     }
     fn diagnostic(&self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
