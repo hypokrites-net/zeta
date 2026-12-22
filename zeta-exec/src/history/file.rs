@@ -17,7 +17,7 @@ pub enum WriteMode {
 enum WritePolicy {
     Export,      // Plain fc -W / -A
     Incremental, // fc -WI / -AI
-    Event,       // INC_APPEND_HISTORY / SHARE_HISTORY
+    Event,       // INC_APPEND_HISTORY, INC_APPEND_HISTORY_TIME or SHARE_HISTORY
     Session,     // Shell exit or history stack pop
 }
 
@@ -432,7 +432,9 @@ impl History {
                 number: self.number,
                 start: if r.start == 0 { now() } else { r.start },
                 elapsed: r.elapsed,
-                injected_words: None,
+                // Fast imports from a sharing peer always split at blanks.
+                injected_words: (self.settings.lex_words && !foreign)
+                    .then(|| super::words(&r.command)),
                 command: r.command.clone(),
                 imported: true,
                 foreign,
@@ -655,6 +657,14 @@ impl History {
         }
         *self = staged;
         Ok(number)
+    }
+    pub(crate) fn append_finished(&mut self) -> io::Result<()> {
+        if let Some(path) = self.settings.file.clone()
+            && self.entries.iter().any(|e| !e.written && !e.temporary)
+        {
+            self.write_history(&path, WriteMode::Append, WritePolicy::Event)?;
+        }
+        Ok(())
     }
     pub fn save(&mut self) -> io::Result<()> {
         if let Some(path) = self.settings.file.clone() {

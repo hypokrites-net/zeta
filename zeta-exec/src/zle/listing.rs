@@ -257,6 +257,11 @@ impl<'a> Grid<'a> {
 
 impl Group {
     fn compare(&self, a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+        // Display strings sort before plain matches, one-per-line ones first.
+        let rank = |m: &Candidate| (!m.explicit_display, !m.line);
+        if !self.sort_match && rank(a) != rank(b) {
+            return rank(a).cmp(&rank(b));
+        }
         let (a, b) = if self.sort_match {
             (&a.word, &b.word)
         } else {
@@ -981,6 +986,42 @@ fn numeric_order(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
         }
     }
     a.len().cmp(&b.len())
+}
+
+#[cfg(test)]
+#[test]
+fn display_strings_sort_before_plain_matches() {
+    let entry = |word: &str, explicit_display, line| Candidate {
+        alignment: None,
+        word: word.into(),
+        quoted: false,
+        ignored_suffix: String::new(),
+        display: word.into(),
+        quoted_display: None,
+        explicit_display,
+        kind: "no",
+        target_kind: "no",
+        hidden: false,
+        line,
+        add_space: true,
+        auto_slash: false,
+    };
+    let words = |sort_match| -> String {
+        let mut matches = Matches::default();
+        matches.add(Group {
+            sort_match,
+            entries: vec![
+                entry("a", false, false),
+                entry("b", true, false),
+                entry("c", true, true),
+            ],
+            ..Default::default()
+        });
+        matches.sort();
+        matches.words().collect()
+    };
+    assert_eq!(words(false), "cba");
+    assert_eq!(words(true), "abc");
 }
 
 #[cfg(test)]

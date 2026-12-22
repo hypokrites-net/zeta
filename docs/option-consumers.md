@@ -41,7 +41,7 @@ for a bare script operand after checking the current directory.
 `printexitvalue` reports failures from standard input, including foreground
 external commands on Windows.
 
-These 48 names remain state only. Scripts can inspect their values, but
+These 46 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
@@ -49,7 +49,7 @@ alwaystoend appendcreate autonamedirs autoparamkeys autoparamslash
 autoremoveslash autoresume bgnice casepaths combiningchars
 completealiases completeinword cshjunkiehistory dvorak
 emacs flowcontrol globcomplete histallowclobber histbeep histfcntllock
-histlexwords ignoreeof incappendhistorytime listambiguous listbeep
+ignoreeof listambiguous listbeep
 listpacked listrowsfirst listtypes magicequalsubst mailwarning
 menucomplete pathdirs printeightbit privileged promptbang
 promptcr promptsp recexact rmstarsilent rmstarwait shfileexpansion

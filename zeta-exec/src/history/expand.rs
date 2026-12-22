@@ -289,7 +289,8 @@ fn pattern_substitute(line: &[u8], old: &[u8], new: &[u8], global: bool) -> Resu
 struct Modifiers {
     print: bool,
     sub: Option<Substitution>,
-    pattern: bool,
+    force_pattern: bool,
+    subst_pattern: bool,
 }
 impl Modifiers {
     fn replace(
@@ -317,7 +318,7 @@ impl Modifiers {
     }
     fn repeat(&self, value: &[u8], global: bool) -> Result<Vec<u8>> {
         let sub = self.sub.as_ref().ok_or("no previous substitution")?;
-        if self.pattern {
+        if self.force_pattern || self.subst_pattern {
             pattern_substitute(value, &sub.0, &sub.1, global)
         } else {
             substitute(value, sub, global)
@@ -383,7 +384,7 @@ impl Modifiers {
                     value = crate::word::directory_bytes(&path);
                 }
                 b's' | b'S' => {
-                    self.pattern = op == b'S';
+                    self.force_pattern = op == b'S';
                     let delimiter = input.next().unwrap_or(b'\n');
                     value = self.replace(
                         input,
@@ -501,14 +502,16 @@ impl History {
     /// Expand a complete interactive input event without adding it to the list.
     pub fn expand(&mut self, line: &[u8], verify: bool, cwd: &Path) -> Result<Expansion> {
         self.expand_input(line, verify, cwd, false)
+            .map_err(|message| message.unwrap_or_else(|| "no previous substitution".into()))
     }
+    /// A failed quick substitution can have no diagnostic.
     pub(crate) fn expand_input(
         &mut self,
         line: &[u8],
         verify: bool,
         cwd: &Path,
         comments: bool,
-    ) -> Result<Expansion> {
+    ) -> std::result::Result<Expansion, Option<String>> {
         let mut literal =
             if line.windows(2).any(|s| s == b"<<") || comments && line.contains(&b'#') {
                 zeta_parse::history_tokens(&zeta_parse::decode_source(line), comments).literal
@@ -538,15 +541,22 @@ impl History {
         };
         let mut modifiers = Modifiers {
             sub: self.substitution.clone(),
-            pattern: self.substitution_pattern,
+            force_pattern: self.substitution_pattern,
+            subst_pattern: self.settings.subst_pattern,
             print: false,
         };
         if input.eat(b'^') {
             let e = refs
                 .default
                 .and_then(|n| self.get(n))
-                .ok_or("no such event: 0")?;
-            modifiers.pattern = false;
+                .ok_or_else(|| "no such event: 0".to_owned())?;
+            if input.peek().is_none_or(|b| b == b'^')
+                && refs.search.needle.is_none()
+                && modifiers.sub.is_none()
+            {
+                return Err(None);
+            }
+            modifiers.force_pattern = false;
             let value = modifiers.replace(
                 &mut input,
                 &e.command,
@@ -626,7 +636,7 @@ impl History {
             let value = self.event(&mut input, &mut refs, &out)?;
             let value = modifiers.apply(value, &mut input, cwd, &mut refs.search)?;
             if braces && !input.eat(b'}') {
-                return Err("'}' expected".into());
+                return Err(Some("'}' expected".into()));
             }
             out.extend(value);
             changed = true;
@@ -636,7 +646,7 @@ impl History {
                 .insert(PathBuf::new(), Cursor::Search(refs.search));
         }
         self.substitution = modifiers.sub;
-        self.substitution_pattern = modifiers.pattern;
+        self.substitution_pattern = modifiers.force_pattern;
         Ok(Expansion {
             line: out,
             changed,

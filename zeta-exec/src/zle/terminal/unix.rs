@@ -26,12 +26,20 @@ impl Console {
     }
 
     pub(super) fn raw(&mut self) -> io::Result<()> {
+        self.set_input_mode(false)
+    }
+
+    pub(crate) fn cbreak(&mut self) -> io::Result<()> {
+        self.set_input_mode(true)
+    }
+
+    fn set_input_mode(&mut self, cbreak: bool) -> io::Result<()> {
         use std::io::IsTerminal;
         if !io::stderr().is_terminal() && self.output.is_none() {
             self.output = Some(std::fs::OpenOptions::new().write(true).open("/dev/tty")?);
         }
         self.size = self.dimensions()?;
-        self.saved = Some(editor_modes(0)?);
+        self.saved = Some(input_modes(0, cbreak)?);
         Ok(())
     }
     pub(super) fn write_screen(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -122,7 +130,7 @@ impl Console {
     }
 }
 
-fn editor_modes(fd: libc::c_int) -> io::Result<libc::termios> {
+fn input_modes(fd: libc::c_int, cbreak: bool) -> io::Result<libc::termios> {
     let mut modes = MaybeUninit::uninit();
     // tcgetattr initializes the termios on success. Widgets still print
     // through ordinary shell descriptors while the editor owns the tty.
@@ -139,8 +147,14 @@ fn editor_modes(fd: libc::c_int) -> io::Result<libc::termios> {
             }
         };
         let mut raw = original;
-        libc::cfmakeraw(&mut raw);
-        raw.c_oflag = original.c_oflag | libc::ONLCR;
+        if cbreak {
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+        } else {
+            libc::cfmakeraw(&mut raw);
+            raw.c_oflag = original.c_oflag | libc::ONLCR;
+        }
         check(libc::tcsetattr(fd, libc::TCSANOW, &raw))?;
         Ok(original)
     }
@@ -168,7 +182,7 @@ fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
         .unwrap();
         (File::from_raw_fd(master), File::from_raw_fd(slave))
     };
-    let original = editor_modes(slave.as_raw_fd()).unwrap();
+    let original = input_modes(slave.as_raw_fd(), false).unwrap();
     assert_ne!(original.c_oflag & libc::OPOST, 0);
     slave.write_all(b"left\nright\n").unwrap();
     let mut console = Console {
@@ -222,6 +236,10 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     user.c_iflag |= libc::IXON;
     user.c_cc[libc::VSUSP] = 0x1a;
     unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &user)).unwrap() };
+    let saved = input_modes(fd, true).unwrap();
+    assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
+    assert_eq!(modes(fd).c_lflag & (libc::ICANON | libc::ECHO), 0);
+    unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &saved)).unwrap() };
     crate::platform::defer_terminal_modes(fd, &user).unwrap();
     assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
     assert_eq!(modes(fd).c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
