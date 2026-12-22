@@ -111,6 +111,31 @@ fn conpty_typeahead_can_end_just_before_the_host_attributes() {
 }
 
 #[test]
+fn input_after_a_submitted_line_ends_the_exchange() {
+    // What follows the line belongs to the command or to a later widget.
+    for (typed, rest) in [
+        (b"\nab".as_slice(), b"b".as_slice()),
+        (b"\n\x1b]10;rgb:A/B/C\x07", b"10;rgb:A/B/C\x07"),
+        (b"\n\x1bP1+r524742=38\x1b\\", b"1+r524742=38\x1b\\"),
+    ] {
+        let mut s = session();
+        let mut term = Replay::default();
+        term.0
+            .extend(LOCAL_DA.iter().chain(typed).copied().map(Input::Byte));
+        let mut decoder = Decoder::default();
+        terminal::query(&mut term, &mut s.shell, &s.fds, &mut decoder, vec![]).unwrap();
+        let left: Vec<u8> = std::iter::from_fn(|| match term.read(None).unwrap() {
+            Input::Byte(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(left, rest);
+        assert_eq!(decoder.take_queue(), &typed[..typed.len() - rest.len()]);
+        assert_eq!(s.shell.setting(".term.fg", ""), "");
+    }
+}
+
+#[test]
 fn conpty_blank_repaint_does_not_print_lines() {
     use crate::zpty::replay_console_output;
     let query = b"\x1b[>0q\x1b[?25l\x1b[4;1H  \r\x1b[?25h";
