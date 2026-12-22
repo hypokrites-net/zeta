@@ -94,7 +94,7 @@ fn a_command_string_takes_the_size_of_its_terminal_at_the_start_and_after_a_job(
             code+='; "$1" -fc :; print -r -- "after=$COLUMNS."'
             # Only job control takes the terminal back after a job.
             for mode size in -fmc 80 -fc 40; do
-                zpty p "$1" $mode ${(qq)code} sh ${(q)1} || exit 11
+                zpty p ${(q)1} $mode ${(qq)code} sh ${(q)1} || exit 11
                 zpty -rm p REPLY "*after=*." || exit 12
                 [[ $REPLY == *start=80*set=40*after=$size.* ]] || {
                     print -ru2 -- "$mode: ${(V)REPLY}"
