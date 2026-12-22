@@ -3119,7 +3119,7 @@ impl Shell<'_> {
             let right = self.get(rhs);
             if self.options.contains_id(opt!("nounset")) && (!set || right.is_none()) {
                 let missing = if !set { name } else { rhs };
-                return Err(Fault::error(format!("{missing}: parameter not set")));
+                return Err(self.missing_parameter(missing));
             }
             // Quotes join the left operand before zipping unless (@) was
             // supplied. The resulting pairs are still separate words.
@@ -3296,7 +3296,7 @@ impl Shell<'_> {
                 },
             )?;
             if !set && self.options.contains_id(opt!("nounset")) {
-                return Err(Fault::error(format!("{name}: parameter not set")));
+                return Err(self.missing_parameter(name));
             }
             let pat = compile_match(self, &pat)?;
             // zsh tries an empty match before scanning forward for the
@@ -3443,7 +3443,7 @@ impl Shell<'_> {
         } else if !rest.is_empty() {
             return Err(Fault::error("bad substitution"));
         } else if !set && self.options.contains_id(opt!("nounset")) {
-            return Err(Fault::error(format!("{name}: parameter not set")));
+            return Err(self.missing_parameter(name));
         }
         let multibyte = self.options.contains_id(opt!("multibyte"));
         if flags.contains('#') {

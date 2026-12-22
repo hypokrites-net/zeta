@@ -418,6 +418,7 @@ struct Runtime {
     eval_line: Option<usize>,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
     stdin_event: bool,
+    file_input: bool,
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
@@ -664,6 +665,7 @@ pub fn execute_cli_input(
     if input == CliInput::Stdin {
         shell.options.insert_id(opt!("shinstdin"));
     }
+    shell.file_input = input == CliInput::Script;
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
     shell.owns_process = owns_process;
@@ -1070,6 +1072,7 @@ fn runtime_from_environment(
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
         stdin_event: false,
+        file_input: false,
         loops: 0,
         ancestor_loops: false,
         clock: clock::HostClock::host(),
@@ -1174,8 +1177,6 @@ impl<'a> Shell<'a> {
         }
         Ok(())
     }
-    // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
-    // reports a builtin's or function's failure on input read from stdin.
     // Math functions and zsh/system systell run commands, and WARN_CREATE_GLOBAL/WARN_NESTED_VAR
     // report arithmetic assignments, on the command's own descriptors.
     fn math_needs_fds(&self) -> bool {
@@ -1184,15 +1185,32 @@ impl<'a> Shell<'a> {
             || self.options.contains_id(opt!("warncreateglobal"))
             || self.options.contains_id(opt!("warnnestedvar"))
     }
-    fn print_exit_value(&self, code: i32, fds: &Descriptors) {
-        if code != 0
-            && self.subshell_level == 0
+    fn reports_exit_values(&self) -> bool {
+        self.subshell_level == 0
             && self.options.contains_id(opt!("printexitvalue"))
             && self.options.contains_id(opt!("shinstdin"))
-            && let Ok(mut err) = platform::file(fds, 2)
-        {
-            let _ = writeln!(err, "zsh: exit {code}");
+    }
+    fn print_exit_value(&self, code: i32, fds: &Descriptors) {
+        if self.reports_exit_values() {
+            report_exit_value(code, platform::file(fds, 2).ok());
         }
+    }
+    #[cfg(windows)]
+    fn external_exit_diagnostic(&self, fds: &Descriptors) -> Option<Arc<std::fs::File>> {
+        if !self.in_pipeline && self.reports_exit_values() {
+            fds.get(&2).cloned().flatten()
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    fn report_external_exit(&self, result: io::Result<i32>, stderr: Option<&std::fs::File>) -> i32 {
+        if !self.replaced
+            && let Ok(code) = result
+        {
+            report_exit_value(code, stderr);
+        }
+        result.unwrap_or(1)
     }
     fn evaluate_file(
         &mut self,
@@ -1285,7 +1303,7 @@ impl<'a> Shell<'a> {
     fn evaluate_script(
         &mut self,
         script: &Script<'_>,
-        source: &impl ParseSource,
+        source: &(impl ParseSource + ?Sized),
         name: &str,
         fds: &Descriptors,
         start_line: Option<usize>,
@@ -1361,7 +1379,7 @@ impl<'a> Shell<'a> {
                 Ok(nested.list(&script.list, fds))
             }
         })();
-        if stdin_event && nested.jump == Some(Jump::EndInput) {
+        if stdin_event && (nested.jump == Some(Jump::EndInput) || nested.can_resume_input()) {
             nested.jump = None;
         }
         nested.stdin_event = outer_stdin_event;
@@ -1525,10 +1543,15 @@ impl<'a> Shell<'a> {
         // Keep the quoting mode fixed within each input event, including
         // multiline compound commands and commands separated by semicolons.
         let top_level = std::ptr::eq(list, &self.script.list);
+        let file_input = top_level
+            && self.depth == 1
+            && self.file_input
+            && self.subshell_level == 0
+            && self.eval_context.as_slice() == ["toplevel"];
         // Lines of script, stdin and sourced-file input are read as the
         // commands on them run; eval strings and -c strings are not.
         let read_input = top_level
-            && self.script_aliases.is_some()
+            && (self.script_aliases.is_some() || file_input)
             && match self.eval_context.last().map(AsRef::as_ref) {
                 Some("file") => true,
                 Some("toplevel") => self.subshell_level == 0,
@@ -1536,6 +1559,7 @@ impl<'a> Shell<'a> {
             };
         let mut previous_end = 0;
         let mut read_end = 0;
+        let mut discard_event = false;
         for item in list {
             if top_level
                 && let Some(start) =
@@ -1546,11 +1570,16 @@ impl<'a> Shell<'a> {
                     self.parse_options.rc_quotes = self.options.contains_id(opt!("rcquotes"));
                 }
                 previous_end = start + item.source.len();
+                if discard_event && start < read_end {
+                    if previous_end >= read_end {
+                        read_end = input_event_end(self.source, previous_end);
+                    }
+                    continue;
+                }
+                discard_event = false;
                 if read_input && start >= read_end {
                     let begin = self.source[..start].rfind('\n').map_or(0, |i| i + 1);
-                    read_end = self.source[previous_end..]
-                        .find('\n')
-                        .map_or(self.source.len(), |i| previous_end + i + 1);
+                    read_end = input_event_end(self.source, previous_end);
                     if self.options.contains_id(opt!("verbose"))
                         && let Ok(mut err) = platform::file(effective, 2)
                     {
@@ -1677,7 +1706,11 @@ impl<'a> Shell<'a> {
                 }
             }
             if self.jump.is_some() {
-                break;
+                if !file_input || !self.can_resume_input() {
+                    break;
+                }
+                self.jump = None;
+                discard_event = true;
             }
         }
         self.last
@@ -1817,8 +1850,19 @@ impl<'a> Shell<'a> {
         });
     }
 
+    fn missing_parameter(&mut self, name: &str) -> Fault {
+        if self.jump.is_none() {
+            self.abort_expansion();
+        }
+        Fault::error(format!("{name}: parameter not set"))
+    }
+
     fn is_stdin_event(&self) -> bool {
         self.stdin_event && self.eval_context.last().is_some_and(|s| s == "toplevel")
+    }
+
+    fn can_resume_input(&self) -> bool {
+        self.jump == Some(Jump::ExpansionExit) && self.options.contains_id(opt!("continueonerror"))
     }
 
     fn command(
@@ -1860,6 +1904,8 @@ impl<'a> Shell<'a> {
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
         let trap_fds = self.polls_signals().then(|| fds.clone());
+        #[cfg(windows)]
+        let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
         let token = match &cmd.form {
@@ -1899,18 +1945,9 @@ impl<'a> Shell<'a> {
                         &mut temporary_hash,
                     )
                     .inspect_err(|e| {
+                        unnumbered = self.is_stdin_event();
                         if !e.fatal && self.jump.is_none() {
-                            unnumbered = self.is_stdin_event();
                             self.abort_expansion();
-                            // Discard the rest of this stdin event. The reader
-                            // can resume at the next complete event.
-                            if self.jump == Some(Jump::ExpansionExit)
-                                && unnumbered
-                                && self.options.contains_id(opt!("continueonerror"))
-                                && !self.options.contains_id(opt!("posixbuiltins"))
-                            {
-                                self.jump = Some(Jump::EndInput);
-                            }
                         }
                     })?,
                 ),
@@ -2079,11 +2116,13 @@ impl<'a> Shell<'a> {
                     | Form::Repeat { .. }
             );
         let stage = result.unwrap_or_else(|e| {
-            Stage::Finished(if unnumbered {
-                self.report_at(e, &io.fds, 0)
-            } else {
-                self.report(e, &io.fds, token)
-            })
+            Stage::Finished(
+                if unnumbered || self.is_stdin_event() && self.can_resume_input() {
+                    self.report_at(e, &io.fds, 0)
+                } else {
+                    self.report(e, &io.fds, token)
+                },
+            )
         });
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
@@ -2102,12 +2141,16 @@ impl<'a> Shell<'a> {
                         PipelineInfo::default(),
                     );
                 }
-                self.foreground_child(
+                let result = self.foreground_child(
                     child,
                     &functions::job_command_text(cmd, &self.script.documents),
                     trap_fds.as_ref(),
-                )
-                .unwrap_or(1)
+                );
+                #[cfg(windows)]
+                let status = self.report_external_exit(result, exit_diagnostic.as_deref());
+                #[cfg(not(windows))]
+                let status = result.unwrap_or(1);
+                status
             }
             Stage::Finished(code) => code,
         };
@@ -3313,3 +3356,30 @@ mod e01options_local_options;
 #[cfg(test)]
 #[path = "tests/c04funcdef.rs"]
 mod c04funcdef;
+
+fn report_exit_value(code: i32, stderr: Option<&std::fs::File>) {
+    if code != 0
+        && let Some(mut stderr) = stderr
+    {
+        let _ = writeln!(stderr, "zsh: exit {code}");
+    }
+}
+
+fn input_event_end(source: &str, start: usize) -> usize {
+    for (offset, _) in source[start..].match_indices('\n') {
+        let end = start + offset;
+        let escapes = source.as_bytes()[..end]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if escapes.is_multiple_of(2) {
+            return end + 1;
+        }
+    }
+    source.len()
+}
+
+#[cfg(test)]
+#[path = "tests/continueonerror_pathscript_printexitvalue.rs"]
+mod continueonerror_pathscript_printexitvalue;

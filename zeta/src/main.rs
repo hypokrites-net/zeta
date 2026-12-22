@@ -220,6 +220,24 @@ fn run(
         )
     };
     let io_error = |e: io::Error| (1, e.to_string());
+    let mut inspect = |ast: &zeta_parse::ast::Script<'_>, name: &str| {
+        if check {
+            zeta_exec::check_noexec(ast).map_err(|e| (1, format!("{name}: {e}")))?;
+        }
+        if dump {
+            writeln!(stdout, "{}", ast.dump()).map_err(io_error)?;
+        }
+        Ok(())
+    };
+    if !command && let [file, rest @ ..] = args {
+        return startup.execute_file(
+            argv0,
+            file,
+            rest,
+            interactive,
+            (check || dump).then_some(inspect),
+        );
+    }
     if !command && args.is_empty() && !(check || dump) {
         script_input |= !interactive && !io::stdin().is_terminal();
         let mut session = if script_input {
@@ -302,12 +320,7 @@ fn run(
             ("zsh".into(), bytes, &[][..])
         }
         (true, []) => return Err(usage()),
-        (false, [file, rest @ ..]) => {
-            let name = file.to_string_lossy();
-            let bytes = zeta_parse::read_script(std::path::Path::new(file))
-                .map_err(|_| (127, format!("zeta: can't open input file: {name}")))?;
-            (name, bytes, rest)
-        }
+        (false, [_, ..]) => unreachable!("script operands were handled above"),
     };
     let source = decode_source(&bytes);
     let ast = parse(&source).map_err(|err| {
@@ -319,21 +332,14 @@ fn run(
         };
         (1, format!("{prefix}: {}", err.message))
     })?;
-    if check {
-        zeta_exec::check_noexec(&ast).map_err(|e| (1, format!("{name}: {e}")))?;
-    }
-    if dump {
-        writeln!(stdout, "{}", ast.dump()).map_err(io_error)?
-    }
     if check || dump {
+        inspect(&ast, &name)?;
         Ok(0)
     } else {
-        let input = if command && args.len() == 1 {
+        let input = if args.len() == 1 {
             zeta_exec::CliInput::CommandWithProcessName
-        } else if command {
-            zeta_exec::CliInput::Command
         } else {
-            zeta_exec::CliInput::Script
+            zeta_exec::CliInput::Command
         };
         startup
             .execute(&ast, &source, &name, positional, interactive, input)
