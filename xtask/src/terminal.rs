@@ -280,6 +280,13 @@ fn write_modules(work: &Path) -> io::Result<()> {
     fs::write(work.join("config.modules"), config)
 }
 
+// D03 asks config.h whether the build has process substitution. A Windows
+// candidate has no config.h, so the suite skipped itself although zeta has
+// <(...), >(...) and =(...) on every host.
+fn write_config(work: &Path) -> io::Result<()> {
+    fs::write(work.join("config.h"), "#define HAVE_FIFOS 1\n")
+}
+
 fn suite_environment(
     cmd: &mut Command,
     suite: &str,
@@ -300,6 +307,9 @@ fn suite_environment(
     let objroot = if candidate && suite == "V01zmodload" {
         write_modules(work)?;
         cmd.env("ZETA_TEST_MODULE_ROOT", shell_path(work));
+        work
+    } else if candidate && suite == "D03procsubst" {
+        write_config(work)?;
         work
     } else {
         objroot
@@ -338,7 +348,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
         |suite| {
             let start = Instant::now();
             let test = dir.join(format!("{suite}.ztst"));
-            fs::metadata(&test)?;
+            let declared = declared_cases(&fs::read(&test)?);
             let mut ok = true;
             let mut candidate_skipped = false;
             let mut candidate_xpassed = false;
@@ -411,9 +421,14 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     .env("ZETA_TEST_WORK", shell_path(work.path()))
                     .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                     .stdin(Stdio::null());
-                let Some(output) = runner::suite_output(&mut cmd, start, limit)? else {
-                    return Ok(Outcome::TimedOut(start.elapsed()));
+                let output = match runner::suite_output(&mut cmd, start, limit)? {
+                    Ok(output) => output,
+                    Err(partial) => {
+                        println!("{suite} ({label}) {}", tally(&partial, declared));
+                        return Ok(Outcome::TimedOut(start.elapsed()));
+                    }
                 };
+                println!("{suite} ({label}) {}", tally(&output.stdout, declared));
                 let mut result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
                 if cfg!(windows) && label == "zeta" && result == Outcome::Failed {
                     let (na, rest) = not_applicable(suite, &output.stdout);
@@ -689,7 +704,7 @@ fn module_suite_uses_private_candidate_metadata_only() {
         ("V01zmodload", true),
         ("V01zmodload", false),
         ("P01privileged", true),
-        ("D03procsubst", true),
+        ("C02cond", true),
     ] {
         let work = tempfile::tempdir().unwrap();
         let mut cmd = Command::new("driver");
@@ -805,6 +820,52 @@ fn timeout_fails_run_and_next_suite_still_runs() {
     );
 }
 
+/// The cases of a suite file: the status lines in its `%test` section.
+fn declared_cases(source: &[u8]) -> usize {
+    let mut active = false;
+    let mut count = 0;
+    for line in source.split(|&b| b == b'\n') {
+        if line.starts_with(b"%") {
+            active = line.trim_ascii_end() == b"%test";
+        }
+        let digits = line.iter().take_while(|b| b.is_ascii_digit()).count();
+        let status = digits.max(usize::from(line.starts_with(b"-")));
+        if active && status > 0 {
+            let flags = line[status..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphabetic());
+            let after = line.get(status + flags.count());
+            count += usize::from(matches!(after, None | Some(b':' | b'\r')));
+        }
+    }
+    count
+}
+
+/// How many of the declared cases matched, from what the driver printed. Also
+/// for a suite that was cut off: a case without a result counts as failed.
+fn tally(stdout: &[u8], declared: usize) -> String {
+    let output = String::from_utf8_lossy(stdout);
+    let (mut matched, mut xpassed, mut skipped, mut failed) = (0, 0, 0, 0);
+    for block in output.split("Running test: ").skip(1) {
+        let has = |text: &str| block.lines().any(|line| line.trim_end().ends_with(text));
+        if has("Test successful.") || has("Test failed, as expected.") {
+            matched += 1;
+        } else if has(": test XPassed.") {
+            xpassed += 1;
+        } else if block.contains("\nTest case skipped: ") {
+            skipped += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    let started = matched + xpassed + skipped + failed;
+    format!(
+        "{matched}/{declared} cases matched, {failed} failed, {xpassed} xpassed, \
+         {skipped} skipped, {} not started",
+        declared.saturating_sub(started)
+    )
+}
+
 /// The cases ztst reports as `<suite>: test <result>.`
 fn cases(output: &str, test: &str, result: &str) -> usize {
     let line = format!("{test}: test {result}.");
@@ -830,6 +891,57 @@ fn outcome(status: Option<i32>, stdout: &[u8], test: &str) -> Outcome {
             Outcome::XPassed
         }
         _ => Outcome::Failed,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_suite_reports_its_case_count_even_when_cut_off() {
+    let source = concat!(
+        "%prep\n0:not a case\n%test\n  a\n0:one\n>1\n\n  b\n-Df:two\n\n  c\r\n1:three\r\n\n",
+        "  d\n0q\n\n  e\n127:five\n0 no\n#0:no\n>0:no\n%clean\n0:no\n"
+    );
+    assert_eq!(declared_cases(source.as_bytes()), 5);
+    let whole = concat!(
+        "s.ztst: starting.\nRunning test: one\nTest successful.\n",
+        "Running test: two\nTest failed, as expected.\n",
+        "Running test: three\nTest s.ztst failed: bad status\nWas testing: three\ns.ztst: test failed.\n",
+        "Running test: four\nTest case skipped: no reason\nRunning test: five\ns.ztst: test XPassed.\n"
+    );
+    assert_eq!(
+        tally(whole.as_bytes(), 5),
+        "2/5 cases matched, 1 failed, 1 xpassed, 1 skipped, 0 not started"
+    );
+    let cut = &whole[..whole.find("Test s.ztst failed").unwrap()];
+    assert_eq!(
+        tally(cut.as_bytes(), 5),
+        "2/5 cases matched, 1 failed, 0 xpassed, 0 skipped, 2 not started"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn process_substitution_suite_is_not_skipped_for_want_of_a_config() {
+    for candidate in [true, false] {
+        let work = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("driver");
+        suite_environment(
+            &mut cmd,
+            "D03procsubst",
+            candidate,
+            work.path(),
+            Path::new("source"),
+            Path::new("build"),
+            OsStr::new(""),
+        )
+        .unwrap();
+        let root = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "ZETA_TEST_OBJROOT")
+            .and_then(|(_, value)| value)
+            .unwrap();
+        let config = fs::read_to_string(Path::new(root).join("config.h")).unwrap_or_default();
+        assert_eq!(config.contains("#define HAVE_FIFOS"), candidate);
     }
 }
 
