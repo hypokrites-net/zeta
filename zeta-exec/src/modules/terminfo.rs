@@ -661,6 +661,8 @@ pub(super) fn builtin(term: &str) -> Option<Entry> {
         ("cub", "\x1b[%p1%dD"),
         ("cbt", "\x1b[Z"),
         ("kcbt", "\x1b[Z"),
+        ("kbs", "\x7f"),
+        ("kmous", "\x1b[<"),
         ("kcuu1", "\x1bOA"),
         ("kcud1", "\x1bOB"),
         ("kcuf1", "\x1bOC"),

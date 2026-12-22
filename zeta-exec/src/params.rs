@@ -1562,14 +1562,25 @@ impl Shell<'_> {
                     ..Default::default()
                 };
             }
-            ".zle.sgr" | ".zle.esc" | "ZCURSES_WINDOWS" | "ZCURSES_ATTRS" | "zcurses_windows"
+            ".zle.sgr"
+            | ".zle.esc"
+            | "ZCURSES_COLORS"
+            | "ZCURSES_COLOR_PAIRS"
+            | "zcurses_windows"
             | "zcurses_attrs"
+            | "zcurses_colors"
+            | "zcurses_keycodes"
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
             {
                 return Parameter {
                     data: self
                         .module_parameter(name)
                         .unwrap_or_else(|| Data::association(BTreeMap::new())),
+                    number: if matches!(name, "ZCURSES_COLORS" | "ZCURSES_COLOR_PAIRS") {
+                        Numeric::Integer(10)
+                    } else {
+                        Numeric::None
+                    },
                     readonly: true,
                     ..Default::default()
                 };
@@ -2001,10 +2012,12 @@ impl Shell<'_> {
             name,
             ".zle.sgr"
                 | ".zle.esc"
-                | "ZCURSES_WINDOWS"
-                | "ZCURSES_ATTRS"
+                | "ZCURSES_COLORS"
+                | "ZCURSES_COLOR_PAIRS"
                 | "zcurses_windows"
                 | "zcurses_attrs"
+                | "zcurses_colors"
+                | "zcurses_keycodes"
         ) && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
         {

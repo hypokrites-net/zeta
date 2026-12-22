@@ -3522,6 +3522,12 @@ impl Shell<'_> {
             if !set && !self.variables.get(name).is_some_and(|p| p.declared) {
                 return Ok(Data::Scalar(Vec::new()));
             }
+            if self.curses_parameter(name) {
+                let param = self.current(name);
+                return Ok(Data::Scalar(
+                    self.binding_type(name, Some(&param), false).into_bytes(),
+                ));
+            }
             if self.table_parameter(name).is_some()
                 || !self.variables.contains_key(name)
                     && self.modules.available('p', name)
