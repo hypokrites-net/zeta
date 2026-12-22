@@ -238,18 +238,19 @@ impl super::Editor {
     /// Take back what completion added to the word when widget `w` or the
     /// key it inserts ends the word there.
     pub(super) fn remove_suffix(&mut self, w: &str, user: bool) {
-        let ends = matches!(
-            w,
-            "accept-line"
-                | "backward-word"
-                | "forward-word"
-                | "backward-char"
-                | "forward-char"
-                | "beginning-of-line"
-                | "end-of-line"
-                | "backward-kill-word"
-                | "kill-word"
-        );
+        let ends = (super::finishes_completion(w) && w != "auto-suffix-retain")
+            || matches!(
+                w,
+                "accept-line"
+                    | "backward-word"
+                    | "forward-word"
+                    | "backward-char"
+                    | "forward-char"
+                    | "beginning-of-line"
+                    | "end-of-line"
+                    | "backward-kill-word"
+                    | "kill-word"
+            );
         if user && !ends && w != "self-insert" {
             return;
         }
@@ -299,6 +300,32 @@ impl super::Editor {
         if matches!(key, Some(b'y' | b'Y' | b'\t')) {
             self.listing = held;
         }
+    }
+
+    pub(super) fn accept_menu(&mut self) -> bool {
+        let Some(menu) = self.menu.as_mut().filter(|m| {
+            !m.pending
+                && !m.values.is_empty()
+                && m.line == self.line.text
+                && m.cursor == self.line.cursor
+        }) else {
+            return false;
+        };
+        let at = menu.range.end;
+        self.line.cursor = at;
+        self.line.splice(at..at, &[' ']);
+        menu.range = at + 1..at + 1;
+        let count = menu.values.len() as i64;
+        let steps = self.numeric.unwrap_or(1);
+        menu.index = (menu.index as i64 + i64::from(steps) - 1).rem_euclid(count) as usize;
+        menu.advance(&mut self.line, true);
+        self.numeric = self.numeric.map(|_| 0);
+        self.visual = None;
+        self.auto_suffix = menu.suffix(self.line.cursor);
+        if menu.selecting() {
+            self.message = menu.listing();
+        }
+        true
     }
 
     pub(super) fn menu_key(&mut self, widget: &str) -> bool {
@@ -1573,6 +1600,46 @@ impl Shell<'_> {
             }
         }
         Some(files)
+    }
+
+    pub(super) fn edit_word(&mut self, widget: &str, fds: &Descriptors) -> Result<i32> {
+        let editor = self.editor.as_mut().unwrap();
+        editor.visual = None;
+        let ctx = Context::new(&editor.line);
+        let raw = &ctx.words[ctx.current];
+        if raw.is_empty() {
+            return Ok(1);
+        }
+        let replacement = if widget == "spell-word" {
+            editor.line.cursor = ctx.range.end;
+            let Some(word) = self.spelling_candidate(raw, ctx.command_position(None)) else {
+                return Ok(1);
+            };
+            word
+        } else {
+            let Ok(values) = self.expand_words(&[raw], fds) else {
+                return Ok(1);
+            };
+            if values.is_empty() || values.len() == 1 && values[0] == raw.as_bytes() {
+                return Ok(1);
+            }
+            if widget == "list-expand" {
+                self.show_widget_list(&values);
+                return Ok(0);
+            }
+            let mut text = values
+                .iter()
+                .map(|s| String::from_utf8_lossy(&super::listing::quote_filename(s)).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if values.len() > 1 {
+                text.push(' ');
+            }
+            text
+        };
+        let line = &mut self.editor.as_mut().unwrap().line;
+        line.splice(ctx.range, &replacement.chars().collect::<Vec<_>>());
+        Ok(0)
     }
 
     pub(super) fn complete(

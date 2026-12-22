@@ -28,15 +28,20 @@ impl Editor {
                 && self.keys.last().is_some_and(u8::is_ascii_digit)
         {
             let key = self.keys.last().copied().unwrap_or(b'0');
-            if !key.is_ascii_digit() {
+            let Some(digit) = char::from(key).to_digit(self.radix) else {
                 return false;
-            }
-            let digit = i32::from(key - b'0');
-            let old = self.numeric.unwrap_or(0);
+            };
+            let digit = digit as i32;
+            self.prefix = true;
+            let old = if std::mem::take(&mut self.first_digit) {
+                0
+            } else {
+                self.numeric.unwrap_or(0)
+            };
             self.numeric = Some(if self.last == "neg-argument" {
                 -digit
             } else {
-                old.saturating_mul(10)
+                old.saturating_mul(self.radix as i32)
                     .saturating_add(if old < 0 { -digit } else { digit })
             });
             return true;
@@ -238,8 +243,17 @@ impl Editor {
                 }
                 self.result = Outcome::Accept;
             }
-            "send-break" => self.result = Outcome::Interrupt,
-            "beep" if self.dispatch != Dispatch::Key => self.bell_requested = true,
+            "send-break" => {
+                self.result = Outcome::Interrupt;
+                self.bell_requested = self.recursion > 0;
+            }
+            "beep" => self.bell_requested = true,
+            "vi-repeat-change" => {
+                let Some(keys) = self.repeat_change() else {
+                    return false;
+                };
+                self.pushed_keys.push(keys);
+            }
             "push-line" | "push-line-or-edit" | "push-input" => {
                 if negative {
                     return false;
@@ -782,7 +796,11 @@ impl Editor {
             }
             "end-of-buffer-or-history" if eol < len => self.line.cursor = len,
             "beginning-of-history" | "beginning-of-buffer-or-history" => {
-                if let Some(e) = h.entries().first() {
+                if let Some(e) = h
+                    .entries()
+                    .iter()
+                    .find(|e| !self.memory.local_history || !e.foreign)
+                {
                     self.visit(h, e.number);
                 }
             }
@@ -1052,11 +1070,45 @@ impl Editor {
             "accept-search" => self.search = None,
             "execute-last-named-cmd" if self.last_named.is_empty() => {}
             "execute-named-cmd" => self.named = Some(String::new()),
-            "neg-argument" => self.numeric = Some(-1),
-            "universal-argument" => {
-                self.numeric = Some(self.numeric.unwrap_or(1).saturating_mul(4))
+            "neg-argument" => {
+                self.numeric = Some(-1);
+                self.prefix = true;
             }
-            _ => return false,
+            "argument-base" => {
+                let base = if let Some(arg) = args.first() {
+                    let arg = String::from_utf8_lossy(arg);
+                    if let Some(hex) = arg.strip_prefix("0x").or_else(|| arg.strip_prefix("0X")) {
+                        i32::from_str_radix(hex, 16).ok()
+                    } else if arg.starts_with('0') {
+                        i32::from_str_radix(&arg, 8).ok()
+                    } else {
+                        arg.parse().ok()
+                    }
+                } else {
+                    self.numeric
+                };
+                let Some(base @ 2..=36) = base else {
+                    return false;
+                };
+                self.radix = base as u32;
+                self.first_digit = true;
+                self.numeric = self.numeric.map(|_| 1);
+                self.register = None;
+                self.prefix = true;
+            }
+            "set-local-history" => {
+                self.memory.local_history =
+                    self.numeric.map_or(!self.memory.local_history, |n| n != 0);
+            }
+            "undefined-key" => return false,
+            // A motion may be valid but blocked at the edge of the line.
+            "vi-match-bracket" | "vi-backward-char" | "vi-forward-char" | "vi-end-of-line" => {
+                return false;
+            }
+            _ => {
+                self.message = format!("No such widget `{w}'");
+                return false;
+            }
         }
         true
     }

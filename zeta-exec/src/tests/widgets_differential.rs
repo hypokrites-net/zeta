@@ -573,3 +573,613 @@ fn partial_lines_and_word_boundaries() {
         assert_eq!(probe(&mut session, w, "emacs", text, p, n), want, "{w}");
     }
 }
+
+// zsh 5.9.3, bindkey -e, Q bound to a function that calls the widget
+// and saves "$?|$CURSOR|$BUFFER". Feed the following keys through the
+// normal decoder, including any reads made *inside* the function.
+mod listed {
+    use super::*;
+    use crate::zle::{Decoder, Display, Input, Redisplay, Terminal, perform};
+    use std::{io, sync::Arc, time::Duration};
+
+    struct Keys<'a> {
+        bytes: std::slice::Iter<'a, u8>,
+        out: Vec<u8>,
+    }
+
+    impl Terminal for Keys<'_> {
+        fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
+            Some(self)
+        }
+        fn enter(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn restore(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> io::Result<(usize, usize)> {
+            Ok((80, 24))
+        }
+        fn read(&mut self, _: Option<Duration>) -> io::Result<Input> {
+            Ok(self.bytes.next().copied().map_or(Input::Eof, Input::Byte))
+        }
+        fn write(&mut self, b: &[u8]) -> io::Result<()> {
+            self.out.extend_from_slice(b);
+            Ok(())
+        }
+    }
+
+    fn drive(init: &str, line: &str, cursor: usize, bytes: &[u8]) -> (Editor, String, String) {
+        drive_in(session(), init, line, cursor, bytes)
+    }
+
+    fn drive_in(
+        mut s: crate::Interactive,
+        init: &str,
+        line: &str,
+        cursor: usize,
+        bytes: &[u8],
+    ) -> (Editor, String, String) {
+        s.shell.editor_dimensions((80, 24));
+        for fd in 0..3 {
+            s.fds
+                .insert(fd, Some(Arc::new(tempfile::tempfile().unwrap())));
+        }
+        let sh = &mut s.shell;
+        let setup = format!("bindkey -e; bindkey '^G' send-break; {init}");
+        assert_eq!(
+            sh.evaluate(setup.as_bytes(), "test", &s.fds).unwrap(),
+            0,
+            "{init}"
+        );
+        let mut e = Editor::new(
+            line,
+            "",
+            sh.history.number + 1,
+            Memory::default(),
+            false,
+            false,
+        );
+        e.line.cursor = cursor;
+        sh.editor = Some(crate::Shared::new(e));
+        let mut t = Keys {
+            bytes: bytes.iter(),
+            out: vec![],
+        };
+        let mut decoder = Decoder::default();
+        let mut display = Display::default();
+        for _ in 0..200 {
+            let options = sh.options;
+            let palette = sh.region_palette();
+            let e = sh.editor.as_mut().unwrap();
+            Redisplay::take(e, options, None, palette)
+                .paint(&mut t, &mut display, "", "")
+                .unwrap();
+            if e.result != Outcome::Editing {
+                let saved = sh.get("saved").map(|v| v.scalar()).unwrap_or_default();
+                return (
+                    (*sh.editor.take().unwrap()).clone(),
+                    String::from_utf8_lossy(&t.out).into_owned(),
+                    String::from_utf8(saved).unwrap(),
+                );
+            }
+            perform(sh, &s.fds, &mut t, &mut decoder, None, |t, f| {
+                f.paint(t, &mut display, "", "")
+            })
+            .unwrap();
+        }
+        panic!("editor did not finish: {init}")
+    }
+
+    #[test]
+    fn every_listed_name_reaches_dispatch() {
+        let mut s = session();
+        let sh = &mut s.shell;
+        sh.editor = Some(crate::Shared::new(Editor::new(
+            "",
+            "",
+            1,
+            Memory::default(),
+            false,
+            false,
+        )));
+        sh.invoke_builtin("unknown-widget", &[], &s.fds).unwrap();
+        assert!(
+            sh.editor
+                .as_ref()
+                .unwrap()
+                .message
+                .starts_with("No such widget")
+        );
+        let names = sh.widget_names();
+        assert_eq!(names.len(), 386);
+        let mut missing = Vec::new();
+        for name in names {
+            let mut e = Editor::new("(word) next", "", 1, Memory::default(), false, false);
+            e.keys = b"Q".to_vec();
+            e.line.cursor = 0;
+            e.pushed_keys.push(b"a\r".to_vec());
+            sh.editor = Some(crate::Shared::new(e));
+            // Being at a boundary or lacking history can legitimately fail.
+            // Only reaching the unknown-widget path indicates a missing handler.
+            let _ = sh.invoke(&name, &[], &s.fds).unwrap();
+            if sh
+                .editor
+                .as_ref()
+                .unwrap()
+                .message
+                .starts_with("No such widget")
+            {
+                missing.push(name);
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn nested_accept_and_break() {
+        for (keys, expected) in [(&b"Qfoo\r"[..], "0|6|abcfoo"), (b"Qfoo\x07", "1|6|abcfoo")] {
+            let (_, _, saved) = drive(
+                r#"probe() { zle recursive-edit; saved="$?|$CURSOR|$BUFFER"; }; zle -N probe; bindkey Q probe"#,
+                "abc",
+                3,
+                keys,
+            );
+            assert_eq!(saved, expected);
+        }
+    }
+
+    fn call(body: &str, line: &str, cursor: usize, keys: &[u8]) -> (Editor, String, String) {
+        drive(
+            &format!(
+                r#"probe() {{ {body}; saved="$?|$CURSOR|$BUFFER"; }}; zle -N probe; bindkey Q probe"#
+            ),
+            line,
+            cursor,
+            keys,
+        )
+    }
+
+    #[test]
+    fn process_command_and_restore_input() {
+        for (text, at, cmd) in [
+            ("", 0, ""),
+            ("x=22", 1, ""),
+            ("echo abc", 0, "echo"),
+            ("echo abc", 3, "echo"),
+            ("echo abc", 8, "echo"),
+            ("echo a; ls", 3, "echo"),
+            ("echo a; ls", 9, "ls"),
+            ("x=1 ls a", 8, "ls"),
+            ("echp", 2, "echp"),
+            ("echo a | ", 9, "echo"),
+            ("echo a | ls", 6, "echo"),
+            ("echo a | ls", 7, "ls"),
+            ("echo a | ls", 8, "ls"),
+            ("  echo hi", 1, "echo"),
+            ("ls&&echo hi", 1, "ls"),
+            ("noglob ls", 1, "noglob"),
+            ("'echo' x", 1, r"\'echo\'"),
+            (r"foo\ bar arg", 1, r"foo\\\ bar"),
+        ] {
+            for widget in ["run-help", "which-command"] {
+                let (e, _, saved) = call(
+                    &format!("NUMERIC=-2; REGION_ACTIVE=1; CUTBUFFER=prev; zle {widget}"),
+                    text,
+                    at,
+                    b"Q",
+                );
+                if cmd.is_empty() {
+                    assert_eq!(saved, format!("1|{at}|{text}"));
+                    assert!(e.memory.stack.is_empty());
+                } else {
+                    let expanded = format!("{widget} {cmd}");
+                    assert_eq!(
+                        saved,
+                        format!("0|{}|{expanded}", expanded.len()),
+                        "{text} {at}"
+                    );
+                    assert_eq!(e.memory.stack, [(text.as_bytes().to_vec(), at)]);
+                    assert!(e.result == Outcome::Accept);
+                    assert!(e.visual.is_none());
+                    assert_eq!(e.memory.ring[0].0.iter().collect::<String>(), "prev");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spelling_expansion_and_undo() {
+        for (widget, line, at, expected) in [
+            ("spell-word", "", 0, "1|0|"),
+            ("spell-word", "ecoh", 2, "0|4|echo"),
+            ("spell-word", "echp abc", 2, "0|4|echo abc"),
+            ("spell-word", "pritn", 5, "0|5|print"),
+            ("spell-word", "echo abc", 0, "1|4|echo abc"),
+            ("spell-word", "zzzzzzzz", 8, "1|8|zzzzzzzz"),
+            ("expand-cmd-path", "", 0, "1|0|"),
+            ("expand-cmd-path", "zzzzzzzz", 4, "1|4|zzzzzzzz"),
+            ("expand-word", "$foo", 2, "0|5|hello"),
+            ("expand-word", "echo $foo", 9, "0|10|echo hello"),
+            ("expand-word", "echo {a,b}", 10, "0|9|echo a b "),
+            ("expand-word", "abc", 2, "1|2|abc"),
+            ("list-expand", "$foo", 2, "0|2|$foo"),
+            ("list-expand", "abc", 2, "1|2|abc"),
+        ] {
+            let (_, out, saved) = call(&format!("foo=hello; zle {widget}"), line, at, b"Q");
+            assert_eq!(saved, expected, "{widget} {line}");
+            if widget == "list-expand" && line == "$foo" {
+                assert!(out.contains("hello"), "{out:?}");
+            }
+        }
+        let (e, _, saved) = call("zle spell-word", "ecoh", 2, b"Q\x1f");
+        assert_eq!(saved, "0|4|echo");
+        assert_eq!((e.text(), e.cursor()), ("ecoh".into(), 2));
+    }
+
+    #[test]
+    fn spelling_uses_aliases_parameters_and_path_components() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tools")).unwrap();
+        std::fs::write(dir.path().join("tools/hello"), []).unwrap();
+        std::fs::write(dir.path().join("world"), []).unwrap();
+        for (text, expected) in [
+            ("cat tools/hellp", "0|15|cat tools/hello"),
+            ("cat toolz/hello", "0|15|cat tools/hello"),
+            ("cat tools/hello", "1|15|cat tools/hello"),
+            ("cat wolrd", "0|9|cat world"),
+            ("wolrd", "0|5|world"),
+            ("foobaz", "0|6|foobas"),
+            ("echo $ZETA_PORBE", "0|16|echo $ZETA_PROBE"),
+            ("echo $ZETA_PROBE", "1|16|echo $ZETA_PROBE"),
+        ] {
+            let s = crate::Interactive::with_io(
+                dir.path().to_owned(),
+                crate::Descriptors::new(),
+                false,
+            )
+            .unwrap();
+            let setup = r#"alias foobas=echo; ZETA_PROBE=test; probe() { zle spell-word; saved="$?|$CURSOR|$BUFFER"; }; zle -N probe; bindkey Q probe"#;
+            let (_, _, saved) = drive_in(s, setup, text, text.len(), b"Q");
+            assert_eq!(saved, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn descriptions_and_caps_lock() {
+        for (w, keys, shown) in [
+            ("describe-key-briefly", &b"Qa"[..], r#""a" is self-insert"#),
+            (
+                "describe-key-briefly",
+                b"Q\x01",
+                r#""^A" is beginning-of-line"#,
+            ),
+            (
+                "describe-key-briefly",
+                b"Q\x1bx",
+                r#""^[x" is execute-named-cmd"#,
+            ),
+            (
+                "where-is",
+                b"Qaccept-line\r",
+                r#"accept-line is on "^J" "^M""#,
+            ),
+            (
+                "where-is",
+                b"Qargument-base\r",
+                "argument-base is not bound to any key",
+            ),
+            (
+                "where-is",
+                b"Qself-insert\r",
+                r##"self-insert is on " " "!" "\"" "#" et al"##,
+            ),
+            ("where-is", b"Q\x07", "Where is: _"),
+            (
+                "vi-caps-lock-panic",
+                b"QABCz",
+                "press a lowercase key to continue",
+            ),
+            (
+                "vi-caps-lock-panic",
+                b"Q123a",
+                "press a lowercase key to continue",
+            ),
+        ] {
+            let (e, out, saved) = call(&format!("zle {w}"), "abc", 3, keys);
+            assert_eq!(
+                saved,
+                if keys == b"Q\x07" {
+                    "1|3|abc"
+                } else {
+                    "0|3|abc"
+                },
+                "{w}"
+            );
+            assert_eq!(e.text(), "abc");
+            assert!(out.contains(shown), "{w}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn list_lifetime_and_refresh() {
+        for (body, expected, shown) in [
+            ("zle -R hello", "0|3|abc", "hello"),
+            ("zle -R hello one two", "0|3|abc", "one  two"),
+            ("zle -R '' one two", "0|3|abc", "one  two"),
+            ("zle end-of-list", "1|3|abc", "abc"),
+            ("zle -R hello; zle end-of-list", "1|3|abc", "hello"),
+            ("zle -R hello one two; zle end-of-list", "0|3|abc", "hello"),
+            (
+                "zle -R '' one two; zle end-of-list; zle end-of-list",
+                "1|3|abc",
+                "one  two",
+            ),
+            (
+                "zle -R '' one two; zle -Rc; zle end-of-list",
+                "1|3|abc",
+                "one  two",
+            ),
+        ] {
+            let (_, out, saved) = call(body, "abc", 3, b"Q");
+            assert_eq!(saved, expected, "{body}");
+            assert!(out.contains(shown), "{body}: {out:?}");
+        }
+        let (_, out, saved) = call(
+            "setopt promptsubst; p=changed; PS1='$p>'; RPROMPT=right; zle reset-prompt; zle -R",
+            "abc",
+            3,
+            b"Q",
+        );
+        assert_eq!(saved, "0|3|abc");
+        assert!(
+            out.contains("changed>abc") && out.contains("right"),
+            "{out:?}"
+        );
+        let (_, out, _) = call(
+            "RPROMPT=first; zle reset-prompt; zle -R; RPROMPT=; zle reset-prompt",
+            "abc",
+            3,
+            b"Q",
+        );
+        assert!(
+            out.split_once("first").unwrap().1.contains("\x1b[J"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn local_and_imported_history() {
+        for (cmd, expected) in [
+            ("zle set-local-history", "one"),
+            ("zle set-local-history -n 0", "two"),
+            ("zle set-local-history -n 3", "one"),
+            ("zle set-local-history -n -1", "one"),
+            ("zle set-local-history; zle set-local-history", "two"),
+        ] {
+            let mut s = session();
+            let d = tempfile::tempdir().unwrap();
+            let h = &mut s.shell.history;
+            h.settings.file = Some(d.path().join("history"));
+            h.settings.share = true;
+            h.settings.save = 10;
+            let mut peer = h.clone();
+            h.accept(b"one", 1).unwrap();
+            peer.accept(b"two", 2).unwrap();
+            h.accept(b"three", 3).unwrap();
+            assert!(h.entries()[1].foreign);
+            let setup = format!(
+                r#"probe() {{ {cmd}; zle up-history -n 2; saved="$?|$CURSOR|$BUFFER"; }}; zle -N probe; bindkey Q probe"#
+            );
+            let (_, _, saved) = drive_in(s, &setup, "", 0, b"Q");
+            assert_eq!(saved, format!("0|3|{expected}"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn expand_external_command_at_different_positions() {
+        // The executable is only looked up. Normalize the host-specific path
+        // prefix in the 5.9.3 output and leave the original argument untouched.
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("tool.exe");
+        std::fs::write(&path, []).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for cursor in [0, 1, 6, 7, 8, 12] {
+            let s =
+                crate::Interactive::with_io(d.path().to_owned(), crate::Descriptors::new(), false)
+                    .unwrap();
+            let setup = r#"hash tool.exe=tool.exe; probe() { zle expand-cmd-path; saved="$?|$CURSOR|$BUFFER"; }; zle -N probe; bindkey Q probe"#;
+            let (_, _, saved) = drive_in(s, setup, "tool.exe arg", cursor, b"Q");
+            let expanded = format!("{} arg", path.display());
+            let at = if cursor < 7 {
+                cursor
+            } else {
+                expanded.chars().count()
+            };
+            assert_eq!(saved, format!("0|{at}|{expanded}"), "{cursor}");
+        }
+    }
+
+    #[test]
+    fn prefix_bases_and_modifiers() {
+        for (cmd, code) in [
+            ("argument-base", 1),
+            ("argument-base 1", 1),
+            ("argument-base 2", 0),
+            ("argument-base 36", 0),
+            ("argument-base 37", 1),
+            ("argument-base -n 8", 0),
+            ("argument-base -n -2", 1),
+            ("argument-base 0x10", 0),
+        ] {
+            let (_, _, saved) = call(&format!("zle {cmd}"), "abc", 3, b"Q");
+            assert_eq!(saved, format!("{code}|3|abc"), "{cmd}");
+        }
+        for (keys, n) in [
+            (&b"\x1b2Q\x1b1\x1b0x"[..], 2),
+            (b"\x1b8Q\x1b1\x1b0x", 8),
+            (b"\x1b1\x1b6QAx", 10),
+            (b"\x1b1\x1b6QUfx", 15),
+            (b"\x1b2QU101x", 5),
+        ] {
+            let (e, _, _) = drive(
+                "bindkey Q argument-base; bindkey A digit-argument; bindkey U universal-argument",
+                "",
+                0,
+                keys,
+            );
+            assert_eq!(e.text(), "x".repeat(n), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn called_widgets_preserve_modifiers_and_kill_ring() {
+        for (body, expected) in [
+            ("zle argument-base", "0|1|1|old"),
+            ("zle argument-base 37", "1|8|1|old"),
+            ("zle set-local-history -n 0", "0|8|1|old"),
+            ("zle reset-prompt", "0|8|1|old"),
+            ("zle auto-suffix-remove", "0|8|1|old"),
+            ("zle auto-suffix-retain", "0|8|1|old"),
+            ("zle spell-word", "0|8|0|old"),
+            ("zle end-of-list", "1|8|1|old"),
+            ("zle accept-and-menu-complete", "1|8|1|old"),
+            ("zle run-help", "0|8|0|old"),
+            ("zle which-command", "0|8|0|old"),
+        ] {
+            let setup = format!(
+                r#"probe() {{ NUMERIC=8; REGION_ACTIVE=1; CUTBUFFER=old; {body}; saved="$?|$NUMERIC|$REGION_ACTIVE|$CUTBUFFER"; }}; zle -N probe; bindkey Q probe"#
+            );
+            let (_, _, saved) = drive(&setup, "ecoh", 4, b"Q");
+            assert_eq!(saved, expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn key_dispatch_keeps_menu_and_suffix_for_wrappers() {
+        for (name, expected) in [
+            ("auto-suffix-remove", "echo aa"),
+            ("auto-suffix-retain", "echo aa "),
+        ] {
+            let setup = format!(
+                "compctl -k '(aa)' echo; bindkey T complete-word; wrap() {{ zle {name}; }}; zle -N wrap; bindkey Q wrap"
+            );
+            let (e, _, _) = drive(&setup, "echo a", 6, b"TQ");
+            assert_eq!(e.text(), expected);
+            assert!(e.auto_suffix.is_none());
+        }
+        let setup = "compctl -k '(aa ab ac)' echo; bindkey T menu-complete; bindkey Q accept-and-menu-complete";
+        let (e, _, _) = drive(setup, "echo a", 6, b"TQQQ");
+        assert_eq!(e.text(), "echo aa ab ac aa");
+        let (e, _, _) = drive(setup, "echo a", 6, b"TQ");
+        assert_eq!(e.text(), "echo aa ab");
+        let (e, _, _) = drive(setup, "echo a", 6, b"TQ\x1f");
+        assert_eq!(e.text(), "echo aa");
+        let (e, _, _) = drive(
+            "wrap() { NUMERIC=8; zle argument-base; }; zle -N wrap; bindkey Q wrap",
+            "",
+            0,
+            b"Q\x1b1\x1b0x",
+        );
+        assert_eq!(e.text(), "xxxxxxxx");
+    }
+
+    #[test]
+    fn recursive_edit_handles_macros_and_resumes_the_function() {
+        for (keys, expected) in [(&b"Qabc\rZ"[..], "0|abc"), (b"Qabc\x07Z", "1|abc")] {
+            let (e, _, saved) = drive(
+                r#"wrap() { zle recursive-edit; saved="$?|$BUFFER"; LBUFFER+=x; }; zle -N wrap; bindkey Q wrap"#,
+                "",
+                0,
+                keys,
+            );
+            assert_eq!(saved, expected);
+            assert_eq!(e.text(), "abcxZ");
+        }
+        let (e, _, saved) = call(r#"zle -U $'abc\r'; zle recursive-edit"#, "", 0, b"Qz");
+        assert_eq!(saved, "0|3|abc");
+        assert_eq!(e.text(), "abcz");
+    }
+
+    #[test]
+    fn completion_suffix_and_menu() {
+        for (cmd, expected) in [
+            ("zle auto-suffix-remove", "0|6|echo a"),
+            ("zle auto-suffix-retain", "0|6|echo a"),
+            (
+                "compctl -k '(aa)' echo; zle complete-word; zle auto-suffix-remove",
+                "0|7|echo aa",
+            ),
+            (
+                "compctl -k '(aa)' echo; zle complete-word; zle auto-suffix-retain",
+                "0|8|echo aa ",
+            ),
+            ("zle accept-and-menu-complete", "1|6|echo a"),
+            (
+                "zle menu-complete; zle accept-and-menu-complete",
+                "0|10|echo aa ab",
+            ),
+            (
+                "zle menu-complete; zle accept-and-menu-complete -n 2",
+                "0|10|echo aa ac",
+            ),
+            (
+                "zle menu-complete; zle accept-and-menu-complete -n -1",
+                "0|10|echo aa ac",
+            ),
+            (
+                "zle menu-complete; zle accept-and-menu-complete -n 0",
+                "0|10|echo aa aa",
+            ),
+        ] {
+            let (_, _, saved) = call(
+                &format!("compctl -k '(aa ab ac)' echo; {cmd}"),
+                "echo a",
+                6,
+                b"Q",
+            );
+            assert_eq!(saved, expected, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn replace_builtin_and_call_protected_name() {
+        for (name, keys) in [
+            ("argument-base", &b"Q"[..]),
+            ("run-help", b"Q"),
+            ("which-command", b"Q"),
+            ("reset-prompt", b"Q"),
+            ("describe-key-briefly", b"Qa"),
+            ("where-is", b"Qaccept-line\r"),
+            ("vi-caps-lock-panic", b"QAz"),
+            ("recursive-edit", b"Qx\r"),
+            ("spell-word", b"Q"),
+            ("expand-cmd-path", b"Q"),
+            ("end-of-list", b"Q"),
+            ("set-local-history", b"Q"),
+            ("auto-suffix-remove", b"Q"),
+            ("auto-suffix-retain", b"Q"),
+            ("accept-and-menu-complete", b"Q"),
+        ] {
+            let setup = format!(
+                r#"wrap() {{ zle .{name}; saved="$WIDGET|$?|$BUFFER"; }}; zle -N {name} wrap; bindkey Q {name}"#
+            );
+            let (_, _, saved) = drive(&setup, "ecoh", 4, keys);
+            let expected = match name {
+                "run-help" | "which-command" => format!("0|.{name} ecoh"),
+                "spell-word" => "0|echo".into(),
+                "recursive-edit" => "0|ecohx".into(),
+                "argument-base"
+                | "expand-cmd-path"
+                | "end-of-list"
+                | "accept-and-menu-complete" => "1|ecoh".into(),
+                _ => "0|ecoh".into(),
+            };
+            assert_eq!(saved, format!("{name}|{expected}"));
+        }
+    }
+}

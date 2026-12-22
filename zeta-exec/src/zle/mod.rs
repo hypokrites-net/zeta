@@ -116,13 +116,80 @@ pub(super) enum Refresh<'a> {
     /// The relay, and whether the editor lent its input.
     Relay(std::sync::mpsc::Sender<WidgetRequest>, bool),
 }
+impl Refresh<'_> {
+    fn read(&self, read: WidgetRead, pushed: Vec<u8>) -> io::Result<WidgetGot> {
+        match self {
+            Refresh::Direct(_, Some(reader)) => reader(read, pushed),
+            Refresh::Relay(output, true) => {
+                let (tx, reply) = std::sync::mpsc::sync_channel(0);
+                output
+                    .send(WidgetRequest::Read(read, pushed, tx))
+                    .map_err(|_| io::Error::other("editor input closed"))?;
+                reply
+                    .recv()
+                    .map_err(|_| io::Error::other("editor input closed"))?
+            }
+            _ => Ok(WidgetGot::Raw(Input::Eof)),
+        }
+    }
+}
+
+// Lend the current terminal to another invocation of the ordinary key loop.
+// Reads still drain the outer decoder first, including macro lookahead.
+struct Nested<'a>(Option<Refresh<'a>>);
+impl Terminal for Nested<'_> {
+    fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
+        Some(self)
+    }
+    fn enter(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        if let Some(output) = &self.0
+            && let WidgetGot::Size(size) = output.read(WidgetRead::Size, vec![])?
+        {
+            return Ok(size);
+        }
+        Ok((80, 24))
+    }
+    fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
+        if let Some(output) = &self.0
+            && let WidgetGot::Raw(input) = output.read(WidgetRead::Raw(timeout), vec![])?
+        {
+            return Ok(input);
+        }
+        Ok(Input::Eof)
+    }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if let Some(output) = self.0.clone() {
+            Shell::send_refresh(
+                output,
+                Redisplay {
+                    raw: Some(bytes.to_vec()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| io::Error::other("editor output closed"))?;
+        }
+        Ok(())
+    }
+}
 pub(super) enum WidgetRead {
     Key(std::sync::Arc<keymap::Map>),
     Paste,
+    Size,
+    Raw(Option<Duration>),
+    Character,
 }
 pub(super) enum WidgetGot {
     Key(input::Key),
     Paste(String),
+    Size((usize, usize)),
+    Raw(Input),
+    Character(Vec<u8>),
 }
 pub(super) enum WidgetRequest {
     Paint(Box<WidgetRefresh>),
@@ -141,6 +208,12 @@ fn serve_read(
 ) -> io::Result<WidgetGot> {
     decoder.push(pushed);
     Ok(match read {
+        WidgetRead::Size => WidgetGot::Size(t.reported_size()?),
+        WidgetRead::Raw(timeout) => WidgetGot::Raw(decoder.raw(t, timeout)?),
+        WidgetRead::Character => match decoder.raw(t, None)? {
+            Input::Byte(b) => WidgetGot::Character(decoder.character(t, b, wait)?),
+            other => WidgetGot::Raw(other),
+        },
         WidgetRead::Key(map) => WidgetGot::Key(decoder.key(t, &map, None, wait, None)?),
         WidgetRead::Paste => WidgetGot::Paste(decoder.paste(t, b"")?),
     })
@@ -189,9 +262,12 @@ pub(super) struct WidgetRefresh {
 
 // Consume pending screen changes once, whether the paint was requested by a
 // widget or by the editor loop.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Redisplay {
     context: Option<String>,
+    prompts: Option<(String, String)>,
+    raw: Option<Vec<u8>>,
+    end_list: bool,
     redraw: bool,
     clear_screen: bool,
     trash: bool,
@@ -218,9 +294,9 @@ impl Redisplay {
         e.deferred_paint = false;
         let mut listing = std::mem::take(&mut e.listing);
         if options.contains("alwayslastprompt") && !listing.is_empty() {
-            e.message = std::mem::take(&mut listing);
+            e.shown_list = std::mem::take(&mut listing);
         }
-        let status = if let Some(s) = &e.search {
+        let mut status = if let Some(s) = &e.search {
             format!(
                 "{}{}-i-search: {}",
                 if s.failed { "failing " } else { "" },
@@ -232,10 +308,22 @@ impl Redisplay {
         } else {
             e.message.clone()
         };
+        let end_list = std::mem::take(&mut e.end_list);
+        if end_list {
+            e.shown_list.clear();
+        } else if !e.shown_list.is_empty() {
+            if !status.is_empty() {
+                status.push('\n');
+            }
+            status.push_str(&e.shown_list);
+        }
         let mut buffer = e.line.text.clone();
         buffer.extend(e.postdisplay.chars());
         Self {
             context: None,
+            prompts: e.prompts.clone(),
+            raw: None,
+            end_list,
             redraw: std::mem::take(&mut e.redraw),
             clear_screen: std::mem::take(&mut e.clear_screen),
             trash: std::mem::take(&mut e.trash),
@@ -260,11 +348,28 @@ impl Redisplay {
         right: &str,
     ) -> io::Result<()> {
         key_span!(Paint);
+        if let Some(raw) = &self.raw {
+            return term.write(raw);
+        }
+        let (left, right) = self
+            .prompts
+            .as_ref()
+            .map_or((left, right), |(l, r)| (l.as_str(), r.as_str()));
+        if self.end_list {
+            display.finish(term)?;
+            *display = Display::default();
+        }
         if self.trash {
             return display.suspend(term);
         }
         if self.redraw {
             display.reset_attributes(term)?;
+            // Re-expansion may have shortened either prompt. Clear from
+            // the old origin before discarding the screen model.
+            if self.prompts.is_some() && !self.clear_screen {
+                display.rewind(term)?;
+                term.write(b"\x1b[J")?;
+            }
             term.write(if self.clear_screen {
                 b"\x1b[2J\x1b[H"
             } else {
@@ -1182,7 +1287,24 @@ impl Shell<'_> {
                 }
                 Ok(i32::from(!known))
             }
-            b'R' => self.paint_pending_redisplay().map(|()| 0),
+            b'R' => {
+                if args.len() > 1 {
+                    self.show_widget_list(&args[1..]);
+                }
+                let e = self.editor.as_mut().unwrap();
+                if has(b'c') && args.len() <= 1 {
+                    e.shown_list.clear();
+                    e.listing.clear();
+                }
+                let saved = args
+                    .first()
+                    .map(|arg| std::mem::replace(&mut e.message, text(arg)));
+                let result = self.paint_pending_redisplay();
+                if let Some(saved) = saved {
+                    self.editor.as_mut().unwrap().message = saved;
+                }
+                result.map(|()| 0)
+            }
             // Invalidate the display before the widget prints. The refresh
             // shows the line as it is now; the following redraw makes the next
             // paint start from a blank model instead of patching over output
@@ -1225,6 +1347,7 @@ impl Shell<'_> {
     /// `zle widget [options] [args]`.
     fn call_widget(&mut self, name: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut nolast = false;
+        let mut numeric = None;
         while let Some((flag, tail)) = args.split_first() {
             match flag.as_slice() {
                 b"--" => {
@@ -1242,14 +1365,33 @@ impl Shell<'_> {
                     }
                     _ => return Err(Fault::error("'nolast' expected after -f")),
                 },
-                b"-N" | b"-w" | b"-Nw" => args = tail,
+                b"-N" | b"-Nw" => {
+                    numeric = Some(None);
+                    args = tail;
+                }
+                b"-n" => {
+                    let Some((n, rest)) = tail.split_first() else {
+                        return Err(Fault::error("number expected after -n"));
+                    };
+                    numeric = Some(Some(String::from_utf8_lossy(n).parse().unwrap_or(0)));
+                    args = rest;
+                }
+                b"-w" => args = tail,
                 _ => break,
             }
         }
+        let saved =
+            numeric.map(|n| std::mem::replace(&mut self.editor.as_mut().unwrap().numeric, n));
         let result = self.invoke(name, args, fds);
+        if let Some(n) = saved {
+            self.editor.as_mut().unwrap().numeric = n;
+        }
         // A called widget becomes $LASTWIDGET unless -f nolast
         // (execzlefunc's lbindk).
-        if !nolast && let Some(editor) = self.editor.as_mut() {
+        if !nolast
+            && name.trim_start_matches('.') != "reset-prompt"
+            && let Some(editor) = self.editor.as_mut()
+        {
             editor.last = name.into();
         }
         result
@@ -1400,26 +1542,17 @@ impl Shell<'_> {
             decoder.push(&keys);
         }
         let pushed = decoder.take_queue();
-        match self.widget_refresh.clone() {
-            Some(Refresh::Direct(_, Some(reader))) => Ok(reader(read, pushed)?),
-            Some(Refresh::Relay(output, true)) => {
-                let (tx, reply) = std::sync::mpsc::sync_channel(0);
-                output
-                    .send(WidgetRequest::Read(read, pushed, tx))
-                    .map_err(|_| Fault::error("editor input closed"))?;
-                Ok(reply
-                    .recv()
-                    .map_err(|_| Fault::error("editor input closed"))??)
-            }
-            _ => {
-                let got = serve_read(&mut decoder, &mut input::Exhausted, None, read, &pushed)?;
-                let rest = decoder.take_queue();
-                if !rest.is_empty() {
-                    self.editor.as_mut().unwrap().pushed_keys.push(rest);
-                }
-                Ok(got)
-            }
+        if let Some(output @ (Refresh::Direct(_, Some(_)) | Refresh::Relay(_, true))) =
+            self.widget_refresh.clone()
+        {
+            return Ok(output.read(read, pushed)?);
         }
+        let got = serve_read(&mut decoder, &mut input::Exhausted, None, read, &pushed)?;
+        let rest = decoder.take_queue();
+        if !rest.is_empty() {
+            self.editor.as_mut().unwrap().pushed_keys.push(rest);
+        }
+        Ok(got)
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         key_span!(Widget);
@@ -1441,8 +1574,374 @@ impl Shell<'_> {
         result
     }
 
+    fn show_widget_list(&mut self, values: &[Vec<u8>]) {
+        let columns = self.setting("COLUMNS", "80").parse::<usize>().unwrap_or(80);
+        let words: Vec<_> = values
+            .iter()
+            .map(|v| display::visible(&String::from_utf8_lossy(v)).into_owned())
+            .collect();
+        let width = words.iter().map(|s| display::width(s)).max().unwrap_or(0) + 2;
+        let rows = words.len().div_ceil((columns / width).max(1));
+        let mut out = String::new();
+        for row in 0..rows {
+            if row > 0 {
+                out.push('\n');
+            }
+            for i in (row..words.len()).step_by(rows) {
+                out.push_str(&words[i]);
+                if i + rows < words.len() {
+                    out.push_str(&" ".repeat(width - display::width(&words[i])));
+                }
+            }
+        }
+        self.editor.as_mut().unwrap().shown_list = out;
+    }
+
+    // The outer function resumes with its original key sequence. Edits
+    // on either side of the inner loop must not duplicate its undo entries.
+    fn recursive_edit(&mut self, fds: &Descriptors) -> Result<i32> {
+        let output = self.widget_refresh.clone();
+        let mut term = Nested(output.clone());
+        let mut decoder = Decoder::default();
+        let wait = self
+            .setting("KEYTIMEOUT", "40")
+            .parse::<u32>()
+            .unwrap_or(40);
+        let wait = (wait > 0).then(|| Duration::from_millis(u64::from(wait) * 10));
+        let e = self.editor.as_mut().unwrap();
+        if e.recursion >= 8 {
+            return Ok(1);
+        }
+        e.recursion += 1;
+        let keys = std::mem::take(&mut e.keys);
+        if let Some(old) = e.base.take() {
+            e.remember(old);
+        }
+        let interrupted = self.vared_interrupted;
+        let result = (|| -> Result<()> {
+            loop {
+                if decoder.queued() == 0 && self.widgets.contains_key("zle-line-pre-redraw") {
+                    self.invoke("zle-line-pre-redraw", &[], fds)?;
+                }
+                self.paint_pending_redisplay()?;
+                perform(self, fds, &mut term, &mut decoder, wait, |_, frame| {
+                    if let Some(output) = output.clone() {
+                        Self::send_refresh(output, frame.clone())
+                            .map_err(|_| io::Error::other("editor output closed"))?;
+                    }
+                    Ok(())
+                })?;
+                if self.editor.as_ref().unwrap().result != Outcome::Editing
+                    || self.jump == Some(Jump::Exit)
+                {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        self.vared_interrupted = interrupted;
+        let e = self.editor.as_mut().unwrap();
+        e.recursion -= 1;
+        e.keys = keys;
+        e.base = Some(e.line.clone());
+        if decoder.queued() > 0 {
+            e.pushed_keys.push(decoder.take_queue());
+        }
+        let status = i32::from(e.result == Outcome::Interrupt);
+        e.result = Outcome::Editing;
+        result.map(|()| status)
+    }
+
+    fn universal_argument(&mut self, args: &[Vec<u8>]) -> Result<i32> {
+        if let Some(value) = args.first() {
+            self.editor.as_mut().unwrap().numeric =
+                Some(String::from_utf8_lossy(value).parse().unwrap_or(0));
+            return Ok(0);
+        }
+        let e = self.editor.as_ref().unwrap();
+        let radix = e.radix;
+        let default = e.numeric.unwrap_or(1).saturating_mul(4);
+        let mut value = 0i32;
+        let mut seen = false;
+        let mut negative = false;
+        while let WidgetGot::Raw(Input::Byte(b)) = self.widget_read(WidgetRead::Raw(None))? {
+            if b == b'-' && !seen {
+                negative = true;
+            } else if let Some(n) = char::from(b).to_digit(radix) {
+                value = value.saturating_mul(radix as i32).saturating_add(n as i32);
+            } else {
+                self.editor.as_mut().unwrap().pushed_keys.push(vec![b]);
+                break;
+            }
+            seen = true;
+        }
+        let e = self.editor.as_mut().unwrap();
+        e.first_digit = false;
+        e.numeric = Some(if !seen {
+            default
+        } else if negative {
+            -value.max(1)
+        } else {
+            value.max(1)
+        });
+        e.prefix = true;
+        Ok(0)
+    }
+
+    fn describe_key(&mut self, where_is: bool) -> Result<i32> {
+        let e = self.editor.as_ref().unwrap();
+        let mut map = self
+            .keymaps
+            .shared(&e.map)
+            .or_else(|| self.keymaps.shared(".safe"))
+            .unwrap();
+        if !where_is
+            && e.map == "vicmd"
+            && e.visual.is_some()
+            && let Some(local) = self.keymaps.get("visual")
+        {
+            std::sync::Arc::make_mut(&mut map).extend(local.clone());
+        }
+        let message = if where_is {
+            let mut name = String::new();
+            let mut command = self.keymaps.shared("main").unwrap_or_else(|| map.clone());
+            if let Some(local) = self.keymaps.get("command") {
+                std::sync::Arc::make_mut(&mut command).extend(local.clone());
+            }
+            loop {
+                self.editor.as_mut().unwrap().message = format!("Where is: {name}_");
+                self.paint_pending_redisplay()?;
+                self.editor.as_mut().unwrap().message.clear();
+                let WidgetGot::Key(Key::Bound(keys, binding)) =
+                    self.widget_read(WidgetRead::Key(command.clone()))?
+                else {
+                    return Ok(1);
+                };
+                match binding {
+                    Binding::Widget(w) if w == "accept-line" && self.widget_exists(&name) => break,
+                    Binding::Widget(w) if w == "send-break" => return Ok(1),
+                    Binding::Widget(w) if w == "backward-delete-char" => {
+                        name.pop();
+                    }
+                    Binding::Widget(w) if w == "self-insert" && name.len() < 1024 => {
+                        name.push_str(&String::from_utf8_lossy(&keys))
+                    }
+                    Binding::Widget(w)
+                        if matches!(w.as_str(), "complete-word" | "expand-or-complete") =>
+                    {
+                        let mut matches = self
+                            .widget_names()
+                            .into_iter()
+                            .filter(|w| w.starts_with(&name));
+                        if let Some(one) = matches.next()
+                            && matches.next().is_none()
+                        {
+                            name = one;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut bindings = map
+                .iter()
+                .filter(|(_, v)| matches!(v, Binding::Widget(w) if w == &name))
+                .map(|(k, _)| keymap::quote(k));
+            let keys = bindings.by_ref().take(4).collect::<Vec<_>>();
+            if keys.is_empty() {
+                format!("{name} is not bound to any key")
+            } else {
+                format!(
+                    "{name} is on {}{}",
+                    keys.join(" "),
+                    if bindings.next().is_some() {
+                        " et al"
+                    } else {
+                        ""
+                    }
+                )
+            }
+        } else {
+            self.editor.as_mut().unwrap().message = "Describe key briefly: _".into();
+            self.paint_pending_redisplay()?;
+            self.editor.as_mut().unwrap().message.clear();
+            let WidgetGot::Key(Key::Bound(keys, binding)) =
+                self.widget_read(WidgetRead::Key(map))?
+            else {
+                return Ok(1);
+            };
+            let what = match binding {
+                Binding::Widget(w) => w,
+                Binding::String(s) => keymap::quote(&s),
+            };
+            format!("{} is {what}", keymap::quote(&keys))
+        };
+        self.editor.as_mut().unwrap().message = message;
+        Ok(0)
+    }
+
+    fn command_widget(&mut self, w: &str) -> i32 {
+        use zeta_lex::{Context, Kind, SourceEncoding};
+        let e = self.editor.as_ref().unwrap();
+        let text = e.text();
+        let cursor = text
+            .char_indices()
+            .nth(e.cursor())
+            .map_or(text.len(), |(b, _)| b);
+        // Stop at the separator following the cursor. Keep the previous
+        // command if the next simple command is still empty.
+        let mut command = None;
+        let mut first = true;
+        let mut redirect = false;
+        let mut pos = 0;
+        while pos < text.len() {
+            let context = if first && !redirect {
+                Context::Command
+            } else {
+                Context::Argument
+            };
+            let Ok(tok) = zeta_parse::next_token(
+                &text[pos..],
+                context,
+                self.parse_options,
+                SourceEncoding::Utf8,
+            ) else {
+                break;
+            };
+            if tok.end == 0 {
+                break;
+            }
+            match tok.kind {
+                Kind::End => break,
+                Kind::Operator | Kind::Newline => {
+                    if pos + tok.start > cursor {
+                        break;
+                    }
+                    first = true;
+                    redirect = false;
+                }
+                Kind::Redirection => redirect = true,
+                Kind::Word if redirect => redirect = false,
+                Kind::Word if first && zeta_lex::assignment(tok.raw).is_none() => {
+                    command = Some((pos + tok.start, tok.raw));
+                    first = false;
+                }
+                _ => {}
+            }
+            pos += tok.end;
+        }
+        let Some((byte, word)) = command else {
+            return 1;
+        };
+        if w == "expand-cmd-path" {
+            let Some(path) = self.find_command(word.as_ref(), false) else {
+                return 1;
+            };
+            let e = self.editor.as_mut().unwrap();
+            let start = text[..byte].chars().count();
+            let end = start + word.chars().count();
+            let replacement: Vec<_> = path.to_string_lossy().chars().collect();
+            let old = e.cursor();
+            e.line.splice(start..end, &replacement);
+            // 5.9.3 uses the last character of the command as the cursor
+            // threshold and adds both word lengths, clamping at end of line.
+            e.line.cursor = if old + 1 < end {
+                old
+            } else {
+                (old + replacement.len() + end - start).min(e.line.text.len())
+            };
+            e.visual = None;
+        } else {
+            let quoted = listing::quote_filename(word.as_bytes());
+            let e = self.editor.as_mut().unwrap();
+            let at = e.cursor();
+            e.memory.stack.push((text.into_bytes(), at));
+            e.line.text = format!("{} {}", e.widget, String::from_utf8_lossy(&quoted))
+                .chars()
+                .collect();
+            e.line.cursor = e.line.text.len();
+            e.line.mark = 0;
+            e.visual = None;
+            e.result = Outcome::Accept;
+        }
+        0
+    }
+
     fn invoke_builtin(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        if completion::widget(w) {
+        if finishes_completion(w) {
+            let e = self.editor.as_mut().unwrap();
+            e.remove_suffix(w, false);
+            e.menu = None;
+            if matches!(w, "auto-suffix-remove" | "auto-suffix-retain") {
+                return Ok(0);
+            }
+        }
+        if w == "end-of-list" {
+            let e = self.editor.as_mut().unwrap();
+            if e.shown_list.is_empty() && e.listing.is_empty() {
+                return Ok(1);
+            }
+            e.end_list = true;
+            e.shown_list.clear();
+            self.paint_pending_redisplay()?;
+            Ok(0)
+        } else if w == "recursive-edit" {
+            self.recursive_edit(fds)
+        } else if w == "universal-argument" {
+            self.universal_argument(args)
+        } else if matches!(w, "where-is" | "describe-key-briefly") {
+            self.describe_key(w == "where-is")
+        } else if w == "vi-caps-lock-panic" {
+            if let Some(output) = self.widget_refresh.clone() {
+                let raw = self
+                    .get("ZBEEP")
+                    .map(|v| keymap::parse_key(&v.scalar()))
+                    .or_else(|| self.options.contains("beep").then(|| vec![7]));
+                if raw.is_some() {
+                    Self::send_refresh(
+                        output,
+                        Redisplay {
+                            raw,
+                            ..Default::default()
+                        },
+                    )?;
+                }
+            }
+            self.editor.as_mut().unwrap().message = "press a lowercase key to continue".into();
+            self.paint_pending_redisplay()?;
+            self.editor.as_mut().unwrap().message.clear();
+            while let WidgetGot::Character(bytes) = self.widget_read(WidgetRead::Character)? {
+                if String::from_utf8_lossy(&bytes).starts_with(char::is_lowercase) {
+                    break;
+                }
+            }
+            Ok(0)
+        } else if w == "reset-prompt" {
+            let e = self.editor.as_ref().unwrap();
+            let continuation = !e.prebuffer.is_empty();
+            let vared = e.vared_prompts.clone();
+            let status = e.prompt_status;
+            let saved = std::mem::replace(&mut self.last, status);
+            let prompts = if let Some((left, right)) = vared {
+                (
+                    self.expand_prompt(left, fds),
+                    self.expand_prompt(right, fds),
+                )
+            } else {
+                let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+                self.prompts(continuation, columns, fds)
+            };
+            self.last = saved;
+            let e = self.editor.as_mut().unwrap();
+            e.prompts = Some(prompts);
+            e.redraw = true;
+            Ok(0)
+        } else if matches!(w, "run-help" | "which-command" | "expand-cmd-path") {
+            Ok(self.command_widget(w))
+        } else if matches!(w, "spell-word" | "expand-word" | "list-expand") {
+            self.edit_word(w, fds)
+        } else if w == "accept-and-menu-complete" {
+            Ok(i32::from(!self.editor.as_mut().unwrap().accept_menu()))
+        } else if completion::widget(w) {
             self.complete(w, None, fds)
         } else if w == "read-command" {
             // zsh's read-command: read one key sequence, put its widget in
@@ -1537,6 +2036,22 @@ fn effective_ids() -> Option<(u32, u32)> {
     {
         None
     }
+}
+
+// These widgets end menu completion even when invoked inside a shell
+// function. Handle their suffix at builtin dispatch, after resolving -N.
+fn finishes_completion(w: &str) -> bool {
+    matches!(
+        w,
+        "spell-word"
+            | "expand-word"
+            | "list-expand"
+            | "set-local-history"
+            | "expand-cmd-path"
+            | "vi-caps-lock-panic"
+            | "auto-suffix-remove"
+            | "auto-suffix-retain"
+    )
 }
 
 fn perform<T: Terminal>(
@@ -1735,15 +2250,36 @@ fn perform<T: Terminal>(
     {
         w = link.clone().unwrap_or_else(|| "undefined-key".into());
     }
+    let user_widget = shell.widgets.contains_key(&w);
     let e = shell.editor.as_deref_mut().unwrap();
     e.terminal_pending = t.pending_input();
     e.queued = decoder.queued();
     e.keys = keys;
     e.message.clear();
-    if w != e.last && e.menu.as_ref().is_some_and(|menu| !menu.selecting()) {
+    let builtin = w.trim_start_matches('.');
+    let keep_menu = user_widget
+        || matches!(
+            builtin,
+            "accept-and-menu-complete"
+                | "argument-base"
+                | "digit-argument"
+                | "universal-argument"
+                | "neg-argument"
+                | "describe-key-briefly"
+                | "end-of-list"
+                | "where-is"
+                | "recursive-edit"
+                | "reset-prompt"
+                | "run-help"
+                | "which-command"
+        );
+    if builtin != "end-of-list" && !user_widget {
+        e.shown_list.clear();
+    }
+    if !keep_menu && w != e.last && e.menu.as_ref().is_some_and(|menu| !menu.selecting()) {
         e.menu = None;
     }
-    if e.menu_key(&w) {
+    if !keep_menu && e.menu_key(&w) {
         return Ok(true);
     }
     if let Some(mut name) = e.named.take() {
@@ -1869,7 +2405,8 @@ fn perform<T: Terminal>(
             return Ok(true);
         }
     }
-    let repeat_change = w == "vi-repeat-change" && !shell.widgets.contains_key(&w);
+    let repeat_change =
+        w.trim_start_matches('.') == "vi-repeat-change" && !shell.widgets.contains_key(&w);
     // A widget of the user's own answers the end-of-file key itself.
     let user = shell.widgets.contains_key(&w);
     let eof_hint = (shell.options.contains("ignoreeof") && !user).then(|| shell.exit_hint());
@@ -1901,7 +2438,10 @@ fn perform<T: Terminal>(
     }
     let old = e.line.clone();
     e.base = Some(old.clone());
-    e.remove_suffix(&w, user);
+    let builtin = w.trim_start_matches('.');
+    if !keep_menu && !finishes_completion(builtin) {
+        e.remove_suffix(builtin, user);
+    }
     if repeat_change {
         if let Some(keys) = e.repeat_change() {
             decoder.push(&keys);
@@ -1935,7 +2475,15 @@ fn perform<T: Terminal>(
         let result = if shell.widgets.contains_key(&w)
             || shell.completion_widgets.contains_key(&w)
             || completion::widget(w.trim_start_matches('.'))
-        {
+            || matches!(
+                w.trim_start_matches('.'),
+                "recursive-edit"
+                    | "where-is"
+                    | "vi-caps-lock-panic"
+                    | "describe-key-briefly"
+                    | "universal-argument"
+                    | "read-command"
+            ) {
             shell.with_refresh_input(
                 |sh| {
                     // A widget may print or block before requesting a redraw.
@@ -1957,7 +2505,7 @@ fn perform<T: Terminal>(
             shell.jump = None;
         }
         shell.editor.as_mut().unwrap().finish_change(code == 0);
-        if code != 0 {
+        if std::mem::take(&mut shell.editor.as_mut().unwrap().bell_requested) || code != 0 {
             bell(t)?;
         }
     }
@@ -1972,15 +2520,14 @@ fn perform<T: Terminal>(
     if !matches!(w.trim_start_matches('.'), "undo" | "redo" | "vi-cmd-mode") {
         e.remember(old);
     }
-    if !matches!(
-        w.as_str(),
-        "digit-argument" | "neg-argument" | "universal-argument"
-    ) && !(w == "vi-digit-or-beginning-of-line" && e.numeric.is_some())
-        && e.pending.is_none()
-    {
+    if !std::mem::take(&mut e.prefix) && e.pending.is_none() {
         e.numeric = None;
+        e.radix = 10;
+        e.first_digit = false;
     }
-    e.last = w;
+    if w.trim_start_matches('.') != "reset-prompt" || user {
+        e.last = w;
+    }
     Ok(true)
 }
 /// With IGNORE_EOF, the end of file that ends the shell all the same.
@@ -2056,6 +2603,7 @@ impl Interactive {
                 vi,
                 self.shell.options.contains("overstrike"),
             );
+            editor.prompt_status = self.shell.last;
             if let Some(at) = stacked {
                 editor.line.cursor = at.min(editor.line.text.len());
             }
@@ -2652,6 +3200,10 @@ impl Shell<'_> {
             self.options.contains("overstrike"),
         );
         editor.ignore_eof = !edit.allow_eof;
+        editor.prompt_status = self.last;
+        let raw_prompt =
+            |s: Option<&[u8]>| String::from_utf8_lossy(s.unwrap_or_default()).into_owned();
+        editor.vared_prompts = Some((raw_prompt(edit.prompt), raw_prompt(edit.rprompt)));
         self.editor = Some(crate::Shared::new(editor));
         let cursor = std::sync::Mutex::new(cursor::Cursor::new(self));
         let mut decoder = Decoder::default();
