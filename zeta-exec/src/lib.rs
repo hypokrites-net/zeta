@@ -1329,7 +1329,7 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         start: usize,
     ) -> Result<i32> {
-        let bytes = self.alias_input(bytes)?;
+        let bytes = self.alias_input_at(bytes, name, start)?;
         let decoded = zeta_parse::decode_source(&bytes);
         let source = &decoded;
         let options = self.parser_options();

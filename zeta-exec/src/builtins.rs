@@ -3703,9 +3703,20 @@ impl Shell<'_> {
     }
 
     pub(super) fn alias_input<'s>(&self, source: &'s [u8]) -> Result<std::borrow::Cow<'s, [u8]>> {
+        self.alias_input_at(source, self.name, 1)
+    }
+
+    pub(super) fn alias_input_at<'s>(
+        &self,
+        source: &'s [u8],
+        name: &str,
+        start: usize,
+    ) -> Result<std::borrow::Cow<'s, [u8]>> {
         if self.has_aliases() {
             let decoded = zeta_parse::decode_source(source);
-            if let Some(text) = crate::alias_scan::expand(self, &decoded, decoded.encoding())? {
+            if let Some(text) =
+                crate::alias_scan::expand(self, &decoded, decoded.encoding(), (name, start))?
+            {
                 return Ok(word::bytes(&text, decoded.encoding()).into());
             }
         }
@@ -3738,6 +3749,7 @@ impl Shell<'_> {
     }
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
+        let mut plus_flags = String::new();
         while let Some((flag, tail)) = args.split_first() {
             if !flag.starts_with(b"-") && !flag.starts_with(b"+") {
                 break;
@@ -3756,8 +3768,21 @@ impl Shell<'_> {
                     ))
                 });
             }
-            flags.push_str(&String::from_utf8_lossy(&flag[1..]));
+            if cmd == "alias" && flag == b"+" {
+                plus_flags.push('+');
+            }
+            for &option in &flag[1..] {
+                let option = char::from(option);
+                flags.push(option);
+                if flag[0] == b'+' {
+                    plus_flags.push(option);
+                } else {
+                    plus_flags.retain(|c| c != option);
+                }
+            }
         }
+        let listing = flags.contains('L');
+        let names_only = !listing && plus_flags.contains(['+', 'g', 'r', 's', 'm']);
         let suffix = flags.contains('s');
         let global = flags.contains('g');
         let regular = flags.contains('r');
@@ -3800,6 +3825,7 @@ impl Shell<'_> {
             }
             if flags.contains('m') {
                 let p = self.compile_pattern(a)?;
+                let first = names.len();
                 if suffix {
                     names.extend(self.suffix_aliases.keys().filter(|k| p.matches(k)).cloned());
                 } else {
@@ -3810,6 +3836,7 @@ impl Shell<'_> {
                         names.extend(self.global_aliases.keys().filter(|k| p.matches(k)).cloned());
                     }
                 }
+                names[first..].sort();
             } else {
                 names.push(a.clone());
             }
@@ -3826,9 +3853,25 @@ impl Shell<'_> {
             if cmd == "unalias" {
                 status |= i32::from(table.remove(&n).is_none());
             } else if let Some(v) = table.get(&n) {
-                let mut out = platform::file(fds, 1)?;
-                let prefix = if flags.contains('L') { prefix } else { "" };
-                Self::write_alias(options, &mut out, prefix, &n, v)?;
+                if listing && n.contains(&b'=') {
+                    self.report_at(
+                        Fault::error(format!(
+                            "invalid alias '{}' encountered while printing aliases",
+                            String::from_utf8_lossy(&n)
+                        )),
+                        fds,
+                        self.line,
+                    );
+                } else {
+                    let mut out = platform::file(fds, 1)?;
+                    if names_only {
+                        out.write_all(&n)?;
+                        out.write_all(b"\n")?;
+                    } else {
+                        let prefix = if listing { prefix } else { "" };
+                        Self::write_alias(options, &mut out, prefix, &n, v)?;
+                    }
+                }
             } else {
                 status = 1;
             }
