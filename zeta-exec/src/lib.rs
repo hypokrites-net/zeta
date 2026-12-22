@@ -138,6 +138,7 @@ struct Fault {
     path_start: Option<usize>,
     location: Option<SourceLocation>,
     fatal: bool,
+    keep_command_list: bool,
     builtin: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, Fault>;
@@ -149,6 +150,7 @@ impl Fault {
             path_start: None,
             location: None,
             fatal: false,
+            keep_command_list: false,
             builtin: None,
         }
     }
@@ -387,6 +389,7 @@ struct Runtime {
     no_alias: bool,
     optchar: usize,
     emulation: &'static str,
+    startup_path_ties: bool,
     sticky: Option<Arc<functions::Emulation>>,
     local_trace: bool,
     history: history::History,
@@ -589,6 +592,7 @@ pub struct StartupOptions {
 impl StartupOptions {
     fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
         if let Some(mode) = self.emulation {
+            shell.startup_path_ties = !matches!(mode, "sh" | "ksh");
             shell
                 .emulate(&[b"-R".to_vec(), mode.as_bytes().to_vec()], fds)
                 .map_err(|e| io::Error::other(e.message))?;
@@ -1046,6 +1050,7 @@ fn runtime_from_environment(
         no_alias: false,
         optchar: 0,
         emulation: "zsh",
+        startup_path_ties: true,
         sticky: None,
         local_trace: false,
         variables,
@@ -2014,7 +2019,7 @@ impl<'a> Shell<'a> {
                     )
                     .inspect_err(|e| {
                         unnumbered = self.is_stdin_event();
-                        if !e.fatal && self.jump.is_none() {
+                        if !e.fatal && !e.keep_command_list && self.jump.is_none() {
                             self.abort_expansion();
                         }
                     })?,
@@ -3395,7 +3400,11 @@ fn line_source<'a>(definition: &'a str, body: &List<'_>) -> &'a str {
         (item.source.as_ptr() as usize)
             .checked_sub(definition.as_ptr() as usize)
             .and_then(|offset| definition.get(..offset))
-            .is_none_or(|header| header.split_ascii_whitespace().any(|t| t == "{"))
+            .is_none_or(|header| {
+                header
+                    .split_ascii_whitespace()
+                    .any(|t| t == "{" || t.ends_with("){"))
+            })
     });
     if braced {
         definition

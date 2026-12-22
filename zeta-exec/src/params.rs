@@ -916,33 +916,50 @@ impl Shell<'_> {
     }
 
     pub(super) fn get_value(&mut self, name: &str) -> Option<Value> {
+        self.get_parameter_value(name, true)
+    }
+
+    pub(super) fn indirect_parameter_name(&mut self, name: &str) -> Option<Data> {
+        self.get_parameter_value(name, false).map(Value::into_data)
+    }
+
+    fn get_parameter_value(&mut self, name: &str, format: bool) -> Option<Value> {
         if self
             .variables
             .get(name)
             .is_some_and(|p| p.reference_depth.is_some())
         {
             return self
-                .with_reference(name, |s, n| Ok(s.get_direct(n)))
+                .with_reference(name, |s, n| Ok(s.get_direct_value(n, format)))
                 .ok()
                 .flatten();
         }
-        self.get_direct(name)
+        self.get_direct_value(name, format)
     }
 
     fn get_direct(&mut self, name: &str) -> Option<Value> {
+        self.get_direct_value(name, true)
+    }
+
+    fn get_direct_value(&mut self, name: &str, format: bool) -> Option<Value> {
         let computed = |data| Some(Value::Computed(data));
         if let Some(db) = self.variables.get(name).and_then(|p| p.database.as_ref()) {
             return db.read().ok().map(Value::Computed);
         }
         if !prompt_names(name).is_empty() {
             let p = self.current(name);
-            return (!p.unset).then(|| Value::Computed(p.expanded_value()));
+            return (!p.unset)
+                .then(|| Value::Computed(if format { p.expanded_value() } else { p.data }));
         }
         if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
         if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
-            return computed(p.expanded_value());
+            return computed(if format {
+                p.expanded_value()
+            } else {
+                p.data.clone()
+            });
         }
         if let Some(editor) = &self.editor {
             if let Some(p) = editor.parameter(name) {
@@ -1036,7 +1053,7 @@ impl Shell<'_> {
                     .variables
                     .shared(name)
                     .map(|p| {
-                        if p.case.is_some() || p.justification.is_some() {
+                        if format && (p.case.is_some() || p.justification.is_some()) {
                             Value::Computed(p.expanded_value())
                         } else {
                             Value::Stored(p.clone())
@@ -1331,9 +1348,26 @@ impl Shell<'_> {
     /// the current scope, so a local hiding the partner lists its own value
     /// (B02typeset, an F:BUG the suite expects). Without a visible binding the
     /// partner at the declaring scope is shown.
-    pub(super) fn listed_tied_peer(&self, name: &str, p: &Parameter) -> Option<&Parameter> {
+    pub(super) fn listed_tied_peer(
+        &self,
+        name: &str,
+        p: &Parameter,
+    ) -> Option<std::borrow::Cow<'_, Parameter>> {
         let (peer, _) = p.tied_to.as_ref()?;
-        self.variables.get(peer).or_else(|| self.tied_peer(name, p))
+        self.variables
+            .get(peer)
+            .or_else(|| self.tied_peer(name, p))
+            .map(std::borrow::Cow::Borrowed)
+            .or_else(|| {
+                self.is_path_tie(name)
+                    .then(|| std::borrow::Cow::Owned(self.current(peer)))
+            })
+    }
+
+    pub(super) fn is_path_tie(&self, name: &str) -> bool {
+        self.startup_path_ties
+            && (path_scalar(name).is_some() || matches!(name, "PATH" | "FPATH" | "MANPATH"))
+            && !self.variables.get(name).is_some_and(|p| p.hide_special)
     }
 
     pub(super) fn unset_tied_peer(&mut self, name: &str, p: &Parameter) {
@@ -1367,6 +1401,15 @@ impl Shell<'_> {
         param.unset = false;
         if param.live && !param.hide_special && self.modules.resolve('p', name) {
             return self.store_table(name, param, fds);
+        }
+        if name == "MANPATH"
+            && !param.hide_special
+            && param.unique
+            && let Data::Scalar(value) = &mut param.data
+        {
+            let mut fields: Vec<_> = value.split(|b| *b == b':').map(Vec::from).collect();
+            Data::retain_unique(&mut fields);
+            *value = fields.join(&b':');
         }
         if matches!(name, "PATH" | "FPATH")
             && param.unique
@@ -1404,6 +1447,7 @@ impl Shell<'_> {
             let components = param.data.fields();
             if storage == "MANPATH" {
                 let mut upper = self.current(storage);
+                upper.unique = param.unique;
                 upper.data = Data::Scalar(components.join(&b':'));
                 return self.store_param(storage, upper, fds);
             }
@@ -1694,6 +1738,14 @@ impl Shell<'_> {
             let mut p = self.variables.get(name).cloned().unwrap_or_default();
             p.data = self.readonly_value(name);
             p.readonly = true;
+            if matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context") {
+                let peer = if name == "ZSH_EVAL_CONTEXT" {
+                    "zsh_eval_context"
+                } else {
+                    "ZSH_EVAL_CONTEXT"
+                };
+                p.tied_to = Some((peer.to_owned(), b':'));
+            }
             if !matches!(
                 name,
                 "-" | "@" | "*" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context"
@@ -1723,6 +1775,10 @@ impl Shell<'_> {
         }
         if let Some(storage) = path_scalar(name) {
             let mut p = self.current(storage);
+            if self.is_path_tie(name) {
+                p.exported = false;
+                p.tied_to = Some((storage.to_owned(), b':'));
+            }
             let value = p.data.scalar();
             #[cfg(windows)]
             let value = {
@@ -1746,14 +1802,25 @@ impl Shell<'_> {
             });
             return p;
         }
-        self.variables.get(name).cloned().unwrap_or_else(|| {
+        let mut p = self.variables.get(name).cloned().unwrap_or_else(|| {
             let env = self.environment.get(name);
             Parameter {
                 data: Data::Scalar(env.map_or_else(Vec::new, |s| s.as_encoded_bytes().to_vec())),
                 exported: env.is_some(),
                 ..Default::default()
             }
-        })
+        });
+        if self.is_path_tie(name)
+            && let Some(peer) = special_tie_partner(name)
+        {
+            p.tied_to = Some((peer.to_owned(), b':'));
+        } else if name == "UID" {
+            let uid = platform::identity(name);
+            p.data = Data::Scalar(uid.to_string().into_bytes());
+            p.number = Numeric::Integer(10);
+            p.numeric_value = Some(arithmetic::Number::Int(i64::from(uid)));
+        }
+        p
     }
 
     pub fn assign(
@@ -2251,6 +2318,9 @@ impl Shell<'_> {
         }
         param.exported |= self.options.contains_id(opt!("allexport")) && !is_private;
         if param.readonly && param.unset {
+            if self.options.contains_id(opt!("posixbuiltins")) {
+                return Err(Fault::error(format!("read-only variable: {name}")));
+            }
             return Err(Fault::error(format!(
                 "{name}: can't modify read-only parameter"
             )));
@@ -2520,6 +2590,15 @@ impl Shell<'_> {
                         .integer() as u32;
                     return Ok(());
                 }
+                "UID" if !param.hide_special => {
+                    let uid = param
+                        .numeric_value
+                        .ok_or_else(|| {
+                            Fault::error("UID: attempt to assign array value to non-array")
+                        })?
+                        .integer() as u32;
+                    return self.change_user_id(uid);
+                }
                 "OLDPWD" => {
                     self.old_cwd = Some(PathBuf::from(word::native(&data.clone().scalar())?))
                 }
@@ -2535,6 +2614,33 @@ impl Shell<'_> {
             *width = characters(v).len();
         }
         self.store_param(name, param, fds)
+    }
+
+    fn change_user_id(&self, uid: u32) -> Result<()> {
+        if uid == platform::identity("UID") {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let message = {
+            // An embedded shell must leave its host's credentials alone.
+            let code = if uid == libc::uid_t::MAX {
+                libc::EINVAL
+            } else if self.owns_process && platform::single_threaded() {
+                match platform::set_user_id(uid) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => err.raw_os_error().unwrap_or(libc::EPERM),
+                }
+            } else {
+                libc::EPERM
+            };
+            String::from_utf8_lossy(&platform::readiness::error_text(code)).into_owned()
+        };
+        #[cfg(windows)]
+        let message = "Operation not permitted";
+        Err(Fault {
+            keep_command_list: true,
+            ..Fault::error(format!("failed to change user ID: {message}"))
+        })
     }
 
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
