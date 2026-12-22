@@ -248,6 +248,8 @@ impl Parser<'_> {
             return None;
         }
         let mut seq = vec![];
+        let mut literal_end = None;
+        let top_level = depth == 0 && self.at == 0;
         while let Some(next) = self.peek() {
             if (next == '|' && !disabled(self.disabled, '|'))
                 || (next == ')' && (depth > 0 || !disabled(self.disabled, '(')))
@@ -298,6 +300,9 @@ impl Parser<'_> {
                     }
                 }
                 '(' if self.extended && !disabled(self.disabled, '#') && self.eat('#') => {
+                    if top_level && !seq.is_empty() {
+                        literal_end.get_or_insert(seq.len());
+                    }
                     while !self.eat(')') {
                         match self.take()? {
                             // Filename qualifiers have no effect in a string pattern.
@@ -380,6 +385,19 @@ impl Parser<'_> {
                 node = Node::Counted(Box::new(node), min.unwrap_or(0), max);
             }
             seq.push(node);
+        }
+        // zsh 5.9.3 packs only the first literal run into a pure-string
+        // program. A flag group splits runs even when it changes only
+        // capture bookkeeping. Wildcards, alternatives, folding and edits
+        // require the full matcher and therefore retain both runs.
+        if let Some(end) = literal_end
+            && self.peek().is_none()
+            && !flags.scan_literals()
+            && seq
+                .iter()
+                .all(|node| matches!(node,Node::Atom(Atom::Literal(_), f) if !f.scan_literals()))
+        {
+            seq.truncate(end);
         }
         Some(Node::Sequence(seq))
     }

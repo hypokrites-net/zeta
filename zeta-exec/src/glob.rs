@@ -131,18 +131,17 @@ impl Group {
 
 #[derive(Default)]
 struct Qualifiers {
-    access: Vec<(u8, u32, bool)>,
-    types: Vec<(u8, bool)>,
+    filters: Vec<Filter>,
+    numeric: Option<bool>,
+    mark_types: bool,
+    mark_follow: bool,
     null: bool,
     dots: bool,
     order: Vec<(SortKey, bool)>,
     mark_dirs: bool,
     before: Vec<Vec<u8>>,
     after: Vec<Vec<u8>>,
-    follow_links: bool,
     alternatives: Vec<Qualifiers>,
-    sizes: Vec<(std::cmp::Ordering, u64, bool)>,
-    ages: Vec<Age>,
     subscript: Option<String>,
     modifiers: Vec<Modifier>,
     tests: Vec<(Vec<u8>, bool)>,
@@ -150,10 +149,117 @@ struct Qualifiers {
     limit: usize,
 }
 
+#[derive(PartialEq)]
 enum SortKey {
     Name,
-    Modified,
+    Unsorted,
+    Depth,
+    Attribute(u8, bool),
     Command(Vec<u8>),
+}
+
+struct Filter {
+    follow: bool,
+    negate: bool,
+    test: Test,
+}
+
+enum Test {
+    Type(u8),
+    Owner(u8, u32),
+    Mode(Mode),
+    Number {
+        kind: u8,
+        scale: u64,
+        comparison: std::cmp::Ordering,
+        count: u64,
+    },
+}
+
+#[derive(Default)]
+struct Mode {
+    mask: u32,
+    bits: u32,
+}
+
+impl Mode {
+    fn clause(&mut self, clause: &[u8]) -> Result<()> {
+        let classes = clause.iter().take_while(|c| b"ugoa".contains(c)).count();
+        let (who, mut permissions) = clause.split_at(classes);
+        let op = match permissions.split_first() {
+            Some((&op @ (b'+' | b'-' | b'='), rest)) => {
+                permissions = rest;
+                op
+            }
+            _ if who.is_empty() => b'=',
+            _ => return Err(Fault::error("invalid mode qualifier")),
+        };
+        let mut bits = 0;
+        let mut mask = 0;
+        if who.is_empty() {
+            for &digit in permissions {
+                bits <<= 3;
+                mask <<= 3;
+                if digit != b'?' {
+                    if !matches!(digit, b'0'..=b'7') {
+                        return Err(Fault::error("invalid mode qualifier"));
+                    }
+                    bits |= u32::from(digit - b'0');
+                    mask |= 7;
+                }
+            }
+        } else {
+            for (class, shift, special) in [(b'u', 6, 0o4000), (b'g', 3, 0o2000), (b'o', 0, 0o1000)]
+            {
+                if !who.contains(&class) && !who.contains(&b'a') {
+                    continue;
+                }
+                mask |= (7 << shift) | special;
+                for &permission in permissions {
+                    bits |= match permission {
+                        b'r' => 4 << shift,
+                        b'w' => 2 << shift,
+                        b'x' => 1 << shift,
+                        b'0'..=b'7' => u32::from(permission - b'0') << shift,
+                        b's' if class != b'o' => special,
+                        b't' if class == b'o' => special,
+                        b's' | b't' => 0,
+                        _ => return Err(Fault::error("invalid permission")),
+                    };
+                }
+            }
+        }
+        if op != b'=' {
+            mask = bits;
+        }
+        self.mask |= mask;
+        self.bits = (self.bits & !mask) | if op == b'-' { 0 } else { bits };
+        Ok(())
+    }
+
+    fn parse(s: &mut &[u8]) -> Result<Self> {
+        let mut mode = Self::default();
+        if s.first().is_some_and(|c| b"01234567?+-=".contains(c)) {
+            let sign = usize::from(b"+-=".contains(&s[0]));
+            let n = sign
+                + s[sign..]
+                    .iter()
+                    .take_while(|c| b"01234567?".contains(c))
+                    .count();
+            if n == sign {
+                return Err(Fault::error("number expected"));
+            }
+            mode.clause(&s[..n])?;
+            *s = &s[n..];
+        } else {
+            let (spec, n) = qualifier_script(s, &[])?;
+            for clause in spec.split(|c| *c == b',') {
+                mode.clause(clause)?;
+            }
+            *s = &s[n..];
+        }
+        Ok(mode)
+    }
 }
 
 enum Modifier {
@@ -161,96 +267,59 @@ enum Modifier {
     Substitute(super::modifiers::Substitution),
 }
 
-// One m/a/c qualifier. `scale` is the unit length in seconds (a month is 30 days).
-struct Age {
-    kind: u8,
-    scale: i64,
-    comparison: std::cmp::Ordering,
-    count: u64,
-    negate: bool,
+fn number(s: &mut &[u8]) -> Result<u64> {
+    let digits = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    let value = std::str::from_utf8(&s[..digits])
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| Fault::error("number expected"))?;
+    *s = &s[digits..];
+    Ok(value)
 }
 
-// `*(mh-1)` is modification time, in hours, age < 1. The unit sits between the
-// sense letter and the comparison. A bare `m`/`a`/`c` that is not an age stays
-// an unknown attribute so older diagnostics keep their wording.
-fn parse_age(kind: u8, negate: bool, s: &mut &[u8]) -> Result<Option<Age>> {
-    let mut rest = *s;
-    let mut saw_unit = false;
-    let mut unit = b'd';
-    if let Some(candidate) = rest.first().copied()
-        && matches!(candidate, b's' | b'm' | b'h' | b'd' | b'w' | b'M')
-    {
-        let after = &rest[1..];
-        let commits = match after.first() {
-            None | Some(b'+' | b'-') => true,
-            Some(c) => c.is_ascii_digit(),
-        };
-        if commits {
-            saw_unit = true;
-            unit = candidate;
-            rest = after;
-        }
+fn numeric_test(kind: u8, s: &mut &[u8]) -> Result<Test> {
+    let scale = match (kind, s.first()) {
+        (b'L', Some(b'p' | b'P')) => 512,
+        (b'L', Some(b'k' | b'K')) => 1 << 10,
+        (b'L', Some(b'm' | b'M')) => 1 << 20,
+        (b'L', Some(b'g' | b'G')) => 1 << 30,
+        (b'L', Some(b't' | b'T')) => 1 << 40,
+        (b'L' | b'l' | b'd', _) => 0,
+        (_, Some(b's')) => 1,
+        (_, Some(b'm')) => 60,
+        (_, Some(b'h')) => 3600,
+        (_, Some(b'd')) => 86400,
+        (_, Some(b'w')) => 604800,
+        (_, Some(b'M')) => 2592000,
+        _ => 0,
+    };
+    if scale != 0 {
+        *s = &s[1..];
     }
-    let comparison = match rest.first().copied() {
-        Some(b'+') => {
-            rest = &rest[1..];
+    let comparison = match (kind, s.first()) {
+        (b'd', _) => std::cmp::Ordering::Equal,
+        (_, Some(b'+')) => {
+            *s = &s[1..];
             std::cmp::Ordering::Greater
         }
-        Some(b'-') => {
-            rest = &rest[1..];
+        (_, Some(b'-')) => {
+            *s = &s[1..];
             std::cmp::Ordering::Less
         }
         _ => std::cmp::Ordering::Equal,
     };
-    let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 {
-        if saw_unit || comparison != std::cmp::Ordering::Equal {
-            return Err(Fault::error("invalid age qualifier"));
-        }
-        return Ok(None);
-    }
-    let count = std::str::from_utf8(&rest[..digits])
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .ok_or_else(|| Fault::error("invalid age qualifier"))?;
-    *s = &rest[digits..];
-    let scale = match unit {
-        b's' => 1,
-        b'm' => 60,
-        b'h' => 3_600,
-        b'd' => 86_400,
-        b'w' => 604_800,
-        b'M' => 2_592_000,
-        _ => unreachable!("age unit"),
+    let count = number(s)?;
+    let scale = if scale == 0 && matches!(kind, b'm' | b'a' | b'c') {
+        86400
+    } else {
+        scale.max(1)
     };
-    Ok(Some(Age {
+    Ok(Test::Number {
         kind,
         scale,
         comparison,
         count,
-        negate,
-    }))
-}
-
-// Whole units, rounded up. Exactly n units stays n. A stamp at or after `now`
-// has age 0, so one second is already one hour and one day.
-fn rounded_units(now: i64, stamp: i64, scale: i64) -> u64 {
-    let elapsed = now.saturating_sub(stamp);
-    if elapsed <= 0 {
-        return 0;
-    }
-    (elapsed as u64).div_ceil(scale as u64)
-}
-
-fn age_matches(age: &Age, meta: &fs::Metadata, now: i64) -> bool {
-    let Some(stamp) = file_epoch(meta, age.kind) else {
-        return false;
-    };
-    if age.scale <= 0 {
-        return false;
-    }
-    let units = rounded_units(now, stamp, age.scale);
-    (units.cmp(&age.count) == age.comparison) != age.negate
+    })
 }
 
 pub(super) fn file_epoch(meta: &fs::Metadata, kind: u8) -> Option<i64> {
@@ -324,12 +393,15 @@ pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -
             b'|' => open = None,
             b')' if i + 1 == s.len() => {
                 return chain.or(open).filter(|&j| {
-                    bare && s[j + 1] != b'#' || extended && s[j + 1..].starts_with(b"#q")
+                    bare && (!extended || s[j + 1] != b'#')
+                        || extended && s[j + 1..].starts_with(b"#q")
                 });
             }
             b')' => {
                 // Adjacent (#q...) groups form one list of qualifiers.
-                chain = if explicit && s[i + 1..].starts_with(b"(#q") {
+                chain = if explicit
+                    && (s[i + 1..].starts_with(b"(#q") || bare && s[i + 1..].starts_with(b"("))
+                {
                     chain.or(open)
                 } else {
                     None
@@ -398,17 +470,48 @@ impl Qualifiers {
         let mut alternatives = vec![];
         let mut order = Vec::new();
         let mut limit = 0;
+        let mut follow = false;
+        let mut mark_types = false;
+        let mut mark_follow = false;
+        let mut numeric = None;
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
+            let mut filter = |test| {
+                q.filters.push(Filter {
+                    follow,
+                    negate,
+                    test,
+                })
+            };
             match b {
                 b')' if s.starts_with(b"(#q") => s = &s[3..],
+                b')' if s.starts_with(b"(") => s = &s[1..],
                 b',' => {
                     alternatives.push(std::mem::take(&mut q));
                     negate = false;
+                    follow = false;
                 }
-                b'.' | b'/' | b'@' | b'*' | b'F' => q.types.push((b, negate)),
-                b'-' => q.follow_links = !q.follow_links,
-                b'M' => mark_dirs = !negate,
+                b'.' | b'/' | b'@' | b'*' | b'F' | b'=' | b'p' => filter(Test::Type(b)),
+                b'%' => {
+                    let kind = if matches!(s.first(), Some(b'b' | b'c')) {
+                        let k = s[0];
+                        s = &s[1..];
+                        k
+                    } else {
+                        b
+                    };
+                    filter(Test::Type(kind));
+                }
+                b'-' => follow = !follow,
+                b'M' => {
+                    mark_dirs = !negate;
+                    mark_follow = follow;
+                }
+                b'T' => {
+                    mark_types = !negate;
+                    mark_follow = follow;
+                }
+                b'n' => numeric = Some(!negate),
                 b'N' => null = !negate,
                 b'Y' if negate => limit = 0,
                 b'Y' => {
@@ -426,7 +529,7 @@ impl Qualifiers {
                     s = &s[len..];
                 }
                 b'+' => q.tests.push((
-                    qualifier_command(&mut s, "missing glob qualifier command")?,
+                    qualifier_command(&mut s, "missing identifier after `+'")?,
                     negate,
                 )),
                 b'e' | b'P' => {
@@ -445,77 +548,55 @@ impl Qualifiers {
                     s = &s[used..];
                 }
                 b'^' => negate = !negate,
-                b'o' if s.starts_with(b"N") => s = &s[1..],
                 b'u' | b'g' => {
-                    let id = if s.starts_with(b":") {
-                        let end = s[1..]
-                            .iter()
-                            .position(|&c| c == b':')
-                            .ok_or_else(|| Fault::error("unterminated owner qualifier"))?
-                            + 1;
-                        let id = super::platform::identity_name(&s[1..end], b == b'g');
-                        s = &s[end + 1..];
-                        id.unwrap_or(u32::MAX)
+                    let id = if s.first().is_some_and(u8::is_ascii_digit) {
+                        u32::try_from(number(&mut s)?)
+                            .map_err(|_| Fault::error("invalid owner qualifier"))?
                     } else {
-                        let len = s.iter().take_while(|c| c.is_ascii_digit()).count();
-                        let id = std::str::from_utf8(&s[..len])
-                            .ok()
-                            .and_then(|v| v.parse().ok())
-                            .ok_or_else(|| Fault::error("invalid owner qualifier"))?;
-                        s = &s[len..];
-                        id
+                        let (name, n) = qualifier_script(s, &[])?;
+                        s = &s[n..];
+                        super::platform::identity_name(&name, b == b'g').ok_or_else(|| {
+                            if b == b'g' {
+                                return Fault::error("unknown group");
+                            }
+
+                            Fault::error(format!(
+                                "unknown username '{}'",
+                                String::from_utf8_lossy(&name)
+                            ))
+                        })?
                     };
-                    q.access.push((b, id, negate));
+                    filter(Test::Owner(b, id));
                 }
-                b'f' if s.starts_with(b":") => {
-                    let end = s[1..]
-                        .iter()
-                        .position(|&c| c == b':')
-                        .ok_or_else(|| Fault::error("unterminated mode qualifier"))?
-                        + 1;
-                    let mode = &s[1..end];
-                    let sep = mode
-                        .iter()
-                        .position(|&c| c == b'+')
-                        .ok_or_else(|| Fault::error("invalid mode qualifier"))?;
-                    let (class, bits) = (&mode[..sep], &mode[sep + 1..]);
-                    let mut mask = 0;
-                    for c in class {
-                        let shift = match c {
-                            b'u' => 6,
-                            b'g' => 3,
-                            b'o' => 0,
-                            _ => return Err(Fault::error("invalid permission class")),
-                        };
-                        for p in bits {
-                            mask |= match p {
-                                b'r' => 4 << shift,
-                                b'w' => 2 << shift,
-                                b'x' => 1 << shift,
-                                b's' if *c == b'g' => 0o2000,
-                                b's' if *c == b'u' => 0o4000,
-                                _ => return Err(Fault::error("invalid permission")),
-                            };
-                        }
-                    }
-                    q.access.push((b, mask, negate));
-                    s = &s[end + 1..];
-                }
+                b'f' => filter(Test::Mode(Mode::parse(&mut s)?)),
                 b'D' => dots = !negate,
-                b'o' | b'O' if matches!(s.first(), Some(b'n' | b'm' | b'+')) => {
+                b'o' | b'O' => {
                     if order.len() == 12 {
                         return Err(Fault::error("too many glob sort specifiers"));
                     }
-                    let kind = s[0];
-                    s = &s[1..];
+                    let Some((&kind, rest)) = s.split_first() else {
+                        return Err(Fault::error("unknown sort specifier"));
+                    };
+                    s = rest;
                     let key = match kind {
                         b'n' => SortKey::Name,
-                        b'm' => SortKey::Modified,
-                        _ => SortKey::Command(qualifier_command(
+                        b'N' => SortKey::Unsorted,
+                        b'd' => SortKey::Depth,
+                        b'L' | b'l' | b'm' | b'a' | b'c' => SortKey::Attribute(kind, follow),
+                        b'e' => {
+                            let (code, n) = qualifier_script(s, &quoted[spec.len() - s.len()..])?;
+                            s = &s[n..];
+                            SortKey::Command(code)
+                        }
+                        b'+' => SortKey::Command(qualifier_command(
                             &mut s,
-                            "missing glob sort command",
+                            "missing identifier after `+'",
                         )?),
+                        _ => return Err(Fault::error("unknown sort specifier")),
                     };
+                    if !matches!(key, SortKey::Command(_)) && order.iter().any(|(k, _)| *k == key) {
+                        return Err(Fault::error("doubled sort specifier"));
+                    }
                     order.push((key, negate ^ (b == b'O')));
                 }
                 // zsh's single permission bits: owner r w x, group A I E, others R W X.
@@ -535,43 +616,11 @@ impl Qualifiers {
                         b'S' => 0o2000,
                         _ => 0o1000,
                     };
-                    q.access.push((b'f', mask, negate));
+                    filter(Test::Mode(Mode { mask, bits: mask }));
                 }
-                b'U' => q
-                    .access
-                    .push((b'u', super::platform::identity("EUID"), negate)),
-                b'G' => q
-                    .access
-                    .push((b'g', super::platform::identity("EGID"), negate)),
-                b'L' => {
-                    let comparison = match s.first() {
-                        Some(b'+') => std::cmp::Ordering::Greater,
-                        Some(b'-') => std::cmp::Ordering::Less,
-                        _ => std::cmp::Ordering::Equal,
-                    };
-                    if comparison != std::cmp::Ordering::Equal {
-                        s = &s[1..];
-                    }
-                    let len = s.iter().take_while(|c| c.is_ascii_digit()).count();
-                    q.sizes.push((
-                        comparison,
-                        std::str::from_utf8(&s[..len])
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| Fault::error("invalid size qualifier"))?,
-                        negate,
-                    ));
-                    s = &s[len..];
-                }
-                b'a' | b'm' | b'c' => match parse_age(b, negate, &mut s)? {
-                    Some(age) => q.ages.push(age),
-                    None => {
-                        return Err(Fault::error(format!(
-                            "unknown file attribute: {}",
-                            char::from(b)
-                        )));
-                    }
-                },
+                b'U' => filter(Test::Owner(b'u', super::platform::identity("EUID"))),
+                b'G' => filter(Test::Owner(b'g', super::platform::identity("EGID"))),
+                b'L' | b'l' | b'd' | b'm' | b'a' | b'c' => filter(numeric_test(b, &mut s)?),
                 b'[' => {
                     let end = s
                         .iter()
@@ -594,7 +643,7 @@ impl Qualifiers {
                     };
                     q.modifiers.push(Modifier::Substitute(sub));
                 }
-                b':' if s.first().is_some_and(|c| b"threPaA".contains(c)) => {
+                b':' if s.first().is_some_and(|c| b"threPaAul".contains(c)) => {
                     let m = s[0];
                     s = &s[1..];
                     let mut count = 0usize;
@@ -632,6 +681,9 @@ impl Qualifiers {
         q.dots = dots;
         q.null = null;
         q.mark_dirs = mark_dirs;
+        q.mark_types = mark_types;
+        q.mark_follow = mark_follow;
+        q.numeric = numeric;
         q.order = order;
         q.limit = limit;
         Ok(q)
@@ -640,50 +692,52 @@ impl Qualifiers {
         &self,
         path: &Path,
         meta: &fs::Metadata,
-        _shell: &Shell<'_>,
+        shell: &Shell<'_>,
         access: &mut [Option<(u32, u32, u32)>; 2],
         now: i64,
     ) -> Result<bool> {
-        let followed;
-        let meta = if self.follow_links && meta.is_symlink() {
-            let Ok(target) = fs::metadata(path) else {
-                return Ok(false);
+        let mut target = None;
+        for filter in &self.filters {
+            let follow = filter.follow && meta.is_symlink();
+            let meta = if follow {
+                target
+                    .get_or_insert_with(|| fs::metadata(path).ok())
+                    .as_ref()
+                    .unwrap_or(meta)
+            } else {
+                meta
             };
-            followed = target;
-            &followed
-        } else {
-            meta
-        };
-        if !self.access.is_empty() {
-            let slot = &mut access[usize::from(self.follow_links)];
-            let (uid, gid, mode) = match *slot {
-                Some(value) => value,
-                None => {
-                    let value = super::platform::file_access(path, meta, self.follow_links)?;
-                    *slot = Some(value);
-                    value
+            let matched = match &filter.test {
+                Test::Owner(..) | Test::Mode(_) => {
+                    let slot = &mut access[usize::from(follow)];
+                    if slot.is_none() {
+                        *slot = Some(super::platform::file_access(path, meta, follow)?);
+                    }
+                    let (uid, gid, mode) = slot.unwrap();
+                    match &filter.test {
+                        Test::Owner(b'u', id) => uid == *id,
+                        Test::Owner(_, id) => gid == *id,
+                        Test::Mode(m) => mode & m.mask == m.bits,
+                        _ => unreachable!(),
+                    }
                 }
-            };
-            for &(kind, value, negate) in &self.access {
-                if (match kind {
-                    b'u' => uid == value,
-                    b'g' => gid == value,
-                    _ => mode & value == value,
-                }) == negate
-                {
-                    return Ok(false);
+                Test::Number {
+                    kind,
+                    scale,
+                    comparison,
+                    count,
+                } => {
+                    // Sizes round up. Ages truncate signed differences toward zero.
+                    let value = match kind {
+                        b'L' => Some(i128::from(meta.len().div_ceil(*scale))),
+                        b'd' | b'l' => inode_value(meta, *kind).map(i128::from),
+                        _ => file_epoch(meta, *kind).map(|stamp| {
+                            (i128::from(now) - i128::from(stamp)) / i128::from(*scale)
+                        }),
+                    };
+                    value.is_some_and(|value| value.cmp(&i128::from(*count)) == *comparison)
                 }
-            }
-        }
-        if self.ages.iter().any(|age| !age_matches(age, meta, now)) {
-            return Ok(false);
-        }
-        Ok(self
-            .sizes
-            .iter()
-            .all(|&(cmp, n, negate)| (meta.len().cmp(&n) == cmp) != negate)
-            && self.types.iter().all(|&(b, negate)| {
-                (match b {
+                Test::Type(kind) => match kind {
                     b'.' => meta.is_file(),
                     b'/' => meta.is_dir(),
                     b'@' => meta.is_symlink(),
@@ -691,30 +745,93 @@ impl Qualifiers {
                         meta.is_dir()
                             && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
                     }
-                    b'*' => {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            meta.is_file() && meta.permissions().mode() & 0o111 != 0
-                        }
-                        #[cfg(windows)]
-                        {
-                            meta.is_file() && super::platform::executable(path, &_shell.environment)
-                        }
-                    }
-                    _ => false,
-                }) != negate
-            }))
+                    b'%' => matches!(special_type(meta), b'b' | b'c'),
+                    b'*' => executable(path, meta, shell),
+                    _ => special_type(meta) == *kind,
+                },
+            };
+            if matched == filter.negate {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn needs_metadata(&self) -> bool {
-        !self.types.is_empty()
-            || !self.access.is_empty()
-            || !self.ages.is_empty()
-            || !self.sizes.is_empty()
-            || !self.tests.is_empty()
+        !self.filters.is_empty() || !self.tests.is_empty()
     }
 }
+
+fn inode_value(_meta: &fs::Metadata, _kind: u8) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(if _kind == b'd' {
+            _meta.dev()
+        } else {
+            _meta.nlink()
+        })
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+fn executable(_path: &Path, meta: &fs::Metadata, _shell: &Shell<'_>) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        super::platform::executable(_path, &_shell.environment)
+    }
+}
+
+fn special_type(_meta: &fs::Metadata) -> u8 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let ty = _meta.file_type();
+        if ty.is_fifo() {
+            return b'p';
+        }
+        if ty.is_socket() {
+            return b'=';
+        }
+        if ty.is_block_device() {
+            return b'b';
+        }
+        if ty.is_char_device() {
+            return b'c';
+        }
+    }
+    0
+}
+
+fn type_mark(path: &Path, meta: &fs::Metadata, shell: &Shell<'_>) -> u8 {
+    if meta.is_dir() {
+        b'/'
+    } else if meta.is_symlink() {
+        b'@'
+    } else if executable(path, meta, shell) {
+        b'*'
+    } else {
+        match special_type(meta) {
+            b'p' => b'|',
+            b'=' => b'=',
+            b'b' => b'#',
+            b'c' => b'%',
+            _ => b' ',
+        }
+    }
+}
+
 fn modify(
     mut name: Vec<u8>,
     mods: &[Modifier],
@@ -723,6 +840,19 @@ fn modify(
 ) -> Result<Vec<u8>> {
     for modifier in mods {
         match modifier {
+            Modifier::Path(m @ (b'u' | b'l'), _) => {
+                let mut result = Vec::new();
+                for chunk in name.utf8_chunks() {
+                    let text = if *m == b'u' {
+                        chunk.valid().to_uppercase()
+                    } else {
+                        chunk.valid().to_lowercase()
+                    };
+                    result.extend(text.as_bytes());
+                    result.extend(chunk.invalid());
+                }
+                name = result;
+            }
             Modifier::Path(m, count) => path_modifier(&mut name, *m, *count, shell)?,
             Modifier::Substitute(sub) => {
                 sub.apply(shell, std::slice::from_mut(&mut name), fds, true)?;
@@ -880,8 +1010,51 @@ enum ScanError {
 
 struct GlobMatch {
     name: Vec<u8>,
-    modified: Option<SystemTime>,
+    attributes: Vec<i128>,
     keys: Vec<Vec<u8>>,
+}
+
+// od compares depth relative to the last common directory. Ignore a
+// directory mark at the very end of a name.
+fn depth_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let a = a.strip_suffix(b"/").unwrap_or(a);
+    let b = b.strip_suffix(b"/").unwrap_or(b);
+    let common = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    b[common..]
+        .contains(&b'/')
+        .cmp(&a[common..].contains(&b'/'))
+}
+
+fn sort_attribute(meta: &fs::Metadata, kind: u8) -> i128 {
+    match kind {
+        b'L' => i128::from(meta.len()),
+        b'l' => i128::from(inode_value(meta, kind).unwrap_or_default()),
+        _ => {
+            // Newest first. Preserve sub-second differences.
+            let seconds = file_epoch(meta, kind).unwrap_or_default();
+            #[cfg(unix)]
+            let nanos = {
+                use std::os::unix::fs::MetadataExt;
+                match kind {
+                    b'm' => meta.mtime_nsec(),
+                    b'a' => meta.atime_nsec(),
+                    _ => meta.ctime_nsec(),
+                }
+            };
+            #[cfg(windows)]
+            let nanos = {
+                let time = match kind {
+                    b'm' => meta.modified(),
+                    b'a' => meta.accessed(),
+                    _ => meta.created(),
+                };
+                time.ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.subsec_nanos())
+            };
+            -i128::from(seconds) * 1_000_000_000 - i128::from(nanos)
+        }
+    }
 }
 
 impl From<Fault> for ScanError {
@@ -963,7 +1136,11 @@ impl Shell<'_> {
         let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
             let q = Qualifiers::parse(
-                spec.strip_prefix(b"#q").unwrap_or(spec),
+                if ext {
+                    spec.strip_prefix(b"#q").unwrap_or(spec)
+                } else {
+                    spec
+                },
                 dots,
                 null,
                 mark_dirs,
@@ -988,7 +1165,8 @@ impl Shell<'_> {
         };
         // Run shell code once per match, even for a single result. Comparisons
         // must neither re-run the command nor change the returned filenames.
-        for (key, _) in &q.order {
+        let unsorted = matches!(q.order.first(), Some((SortKey::Unsorted, _)));
+        for (key, _) in q.order.iter().take_while(|_| !unsorted) {
             if let SortKey::Command(command) = key {
                 for entry in &mut matches {
                     self.glob_code("globsort", command, &entry.name, fds)?;
@@ -1001,7 +1179,9 @@ impl Shell<'_> {
                 }
             }
         }
-        let numeric = self.options.contains_id(opt!("numericglobsort"));
+        let numeric = q
+            .numeric
+            .unwrap_or_else(|| self.options.contains_id(opt!("numericglobsort")));
         let compare = |a: &[u8], b: &[u8]| {
             if numeric {
                 numeric_cmp(a, b, false)
@@ -1010,13 +1190,25 @@ impl Shell<'_> {
             }
         };
         // Y implies unsorted traversal order unless a sort was requested.
-        if q.limit == 0 || !q.order.is_empty() {
+        if (q.limit == 0 || !q.order.is_empty()) && !unsorted {
+            // zsh sorts in reverse before prepending the results. Equal
+            // keys consequently appear in reverse traversal order.
+            if !q.order.is_empty() {
+                matches.reverse();
+            }
             matches.sort_by(|a, b| {
                 let mut index = 0;
+                let mut attr = 0;
                 for (key, reverse) in &q.order {
                     let order = match key {
                         SortKey::Name => compare(&a.name, &b.name),
-                        SortKey::Modified => b.modified.cmp(&a.modified),
+                        SortKey::Unsorted => std::cmp::Ordering::Equal,
+                        SortKey::Depth => depth_order(&a.name, &b.name),
+                        SortKey::Attribute(..) => {
+                            let order = a.attributes[attr].cmp(&b.attributes[attr]);
+                            attr += 1;
+                            order
+                        }
                         SortKey::Command(_) => {
                             let order = compare(&a.keys[index], &b.keys[index]);
                             index += 1;
@@ -1027,7 +1219,11 @@ impl Shell<'_> {
                         return if *reverse { order.reverse() } else { order };
                     }
                 }
-                compare(&a.name, &b.name)
+                if q.order.is_empty() {
+                    compare(&a.name, &b.name)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
             });
         }
         if matches.is_empty() {
@@ -1274,10 +1470,14 @@ impl Shell<'_> {
             },
             None,
         )?;
-        let by_time = q
+        let attributes: Vec<_> = q
             .order
             .iter()
-            .any(|(key, _)| matches!(key, SortKey::Modified));
+            .filter_map(|(key, _)| match key {
+                SortKey::Attribute(kind, follow) => Some((*kind, *follow)),
+                _ => None,
+            })
+            .collect();
         let groups = if q.alternatives.is_empty() {
             std::slice::from_ref(q)
         } else {
@@ -1286,6 +1486,7 @@ impl Shell<'_> {
         // A directory entry proves that a name matched even if we lack
         // search permission to stat it. Literal components need a lookup.
         let needs_metadata = q.mark_dirs
+            || q.mark_types
             || trailing
             || !matches!(segments.last(), Some(Segment::Wild(_)))
             || groups.iter().any(Qualifiers::needs_metadata);
@@ -1300,7 +1501,7 @@ impl Shell<'_> {
                 #[cfg(unix)]
                 let meta = None;
                 let meta = meta.or_else(|| {
-                    if needs_metadata || by_time {
+                    if needs_metadata || !attributes.is_empty() {
                         fs::symlink_metadata(&here.path).ok()
                     } else {
                         None
@@ -1309,7 +1510,7 @@ impl Shell<'_> {
                 if needs_metadata && meta.is_none() {
                     continue;
                 }
-                let is_dir = (trailing || q.mark_dirs) && here.path.is_dir();
+                let is_dir = trailing && here.path.is_dir();
                 if trailing && !is_dir {
                     continue;
                 }
@@ -1320,8 +1521,26 @@ impl Shell<'_> {
                     here.name.push(b'/');
                 }
                 // MARK_DIRS adds its own slash even after a pattern's trailing slash.
-                if q.mark_dirs && is_dir {
-                    here.name.push(b'/');
+                let target = if meta.as_ref().is_some_and(fs::Metadata::is_symlink)
+                    && (q.mark_follow || attributes.iter().any(|(_, follow)| *follow))
+                {
+                    fs::metadata(&here.path).ok()
+                } else {
+                    None
+                };
+                let stat = |follow: bool| {
+                    if follow {
+                        target.as_ref().or(meta.as_ref())
+                    } else {
+                        meta.as_ref()
+                    }
+                };
+                if let Some(mark) = stat(q.mark_follow) {
+                    if q.mark_types {
+                        here.name.push(type_mark(&here.path, mark, self));
+                    } else if q.mark_dirs && mark.is_dir() {
+                        here.name.push(b'/');
+                    }
                 }
                 for (p, pat) in except.iter().zip(&sections[1..]) {
                     let candidate = if cfg!(windows)
@@ -1363,15 +1582,18 @@ impl Shell<'_> {
                             let name = modify(value, &q.modifiers, self, fds)?;
                             charge(
                                 &mut budget.retained,
-                                name.capacity() + size_of::<GlobMatch>(),
+                                name.capacity()
+                                    + size_of::<GlobMatch>()
+                                    + attributes.len() * size_of::<i128>(),
                             )?;
                             matches.push(GlobMatch {
                                 name,
-                                modified: if by_time {
-                                    meta.as_ref().and_then(|m| m.modified().ok())
-                                } else {
-                                    None
-                                },
+                                attributes: attributes
+                                    .iter()
+                                    .map(|&(kind, follow)| {
+                                        stat(follow).map_or(0, |m| sort_attribute(m, kind))
+                                    })
+                                    .collect(),
                                 keys: Vec::new(),
                             });
                             if q.limit != 0 && matches.len() >= q.limit {
@@ -1422,6 +1644,7 @@ impl Shell<'_> {
             let Some(mut entries) = resume.or_else(|| fs::read_dir(&here.path).ok()) else {
                 continue;
             };
+            let siblings = todo.len();
             for entry in entries.by_ref() {
                 charge(&mut budget.visits, 1)?;
                 let Ok(entry) = entry else { continue };
@@ -1469,6 +1692,9 @@ impl Shell<'_> {
                 }
                 budget.enqueue(&mut todo, child, None)?;
             }
+            // The stack pops from the end. Keep directory order for oN,
+            // and for qualifiers whose code observes the previous call.
+            todo[siblings..].reverse();
         }
         Ok(matches)
     }
@@ -1559,6 +1785,15 @@ fn glob_sort_calls_once_per_match_and_preserves_names() {
         assert_eq!(seen, names.iter().map(String::as_bytes).collect::<Vec<_>>());
         assert_eq!(session.shell.eval_context, outer);
         assert_eq!(session.shell.get("frame").unwrap().scalar(), b"globsort");
+        // Equal keys retain reverse directory order, as zsh prepends
+        // the entries from its reverse sort.
+        if pattern == "*" {
+            names = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.reverse();
+        }
         names.sort_by(|a, b| {
             let order = a[1..].cmp(&b[1..]);
             if descending { order.reverse() } else { order }
@@ -1716,7 +1951,7 @@ fn same_members(left: &[String], right: &[String]) -> bool {
 }
 
 #[test]
-fn glob_age_rounds_whole_units_up_independent_of_sort() {
+fn glob_age_discards_partial_units_independent_of_sort() {
     // now is absolute. File stamps are offsets from it, never the host clock.
     const NOW: i64 = 1_800_000_000;
     let dir = tempfile::tempdir().unwrap();
@@ -1799,52 +2034,65 @@ fn glob_age_rounds_whole_units_up_independent_of_sort() {
         "n_2592001s",
     ];
     assert_glob(&mut session, &fds, "*(N)", &all);
-    assert_glob(&mut session, &fds, "*(omN)", &by_mtime);
+    assert_glob(&mut session, &fds, "*(omonN)", &by_mtime);
     assert_ne!(all.join(" "), by_mtime.join(" "));
 
-    let age0 = ["n_future", "n_now"];
-    // One second rounds up to 1 of every larger unit, so `-1` is only age 0.
-    for pattern in [
-        "*(m0N)", "*(m-1N)", "*(md-1N)", "*(mh-1N)", "*(mm-1N)", "*(ms0N)", "*(ms-1N)", "*(mM-1N)",
-    ] {
-        assert_glob(&mut session, &fds, pattern, &age0);
+    let day0 = [
+        "n_1s", "n_3599s", "n_3600s", "n_3601s", "n_59s", "n_60s", "n_61s", "n_86399s", "n_future",
+        "n_now", "z_modify",
+    ];
+    for pattern in ["*(m0N)", "*(m-1N)", "*(md-1N)"] {
+        assert_glob(&mut session, &fds, pattern, &day0);
     }
-    let hour = [
-        "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "z_modify",
+    let hour0 = [
+        "n_1s", "n_3599s", "n_59s", "n_60s", "n_61s", "n_future", "n_now",
     ];
-    let hour_om = [
-        "n_1s", "n_59s", "n_60s", "n_61s", "n_3599s", "n_3600s", "z_modify",
-    ];
-    let hour_oldest = [
-        "n_3600s", "z_modify", "n_3599s", "n_61s", "n_60s", "n_59s", "n_1s",
-    ];
-    let hour_rev_name = [
-        "z_modify", "n_61s", "n_60s", "n_59s", "n_3600s", "n_3599s", "n_1s",
-    ];
+    assert_glob(&mut session, &fds, "*(mh-1N)", &hour0);
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(mm-1N)",
+        &["n_1s", "n_59s", "n_future", "n_now"],
+    );
+    assert_glob(&mut session, &fds, "*(ms0N)", &["n_now"]);
+    assert_glob(&mut session, &fds, "*(ms-1N)", &["n_future", "n_now"]);
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(mM-1N)",
+        &all.iter()
+            .copied()
+            .filter(|n| !matches!(*n, "n_2592000s" | "n_2592001s"))
+            .collect::<Vec<_>>(),
+    );
+    let hour = ["n_3600s", "n_3601s", "z_modify"];
+    let hour_om = ["n_3600s", "z_modify", "n_3601s"];
+    let hour_oldest = ["n_3601s", "n_3600s", "z_modify"];
+    let hour_rev_name = ["z_modify", "n_3601s", "n_3600s"];
     assert_glob(&mut session, &fds, "*(mh1N)", &hour);
-    assert_glob(&mut session, &fds, "*(mh1omN)", &hour_om);
-    assert_glob(&mut session, &fds, "*(ommh1N)", &hour_om);
-    assert_glob(&mut session, &fds, "*(mh1OmN)", &hour_oldest);
+    assert_glob(&mut session, &fds, "*(mh1omonN)", &hour_om);
+    assert_glob(&mut session, &fds, "*(omonmh1N)", &hour_om);
+    assert_glob(&mut session, &fds, "*(mh1OmonN)", &hour_oldest);
     assert_glob(&mut session, &fds, "*(mh1OnN)", &hour_rev_name);
     assert_glob(&mut session, &fds, "*(mh1.N)", &hour);
     assert_glob(&mut session, &fds, "*(-mh1N)", &hour);
     let plain = glob_names(&mut session, &fds, "*(mh1N)");
-    let timed = glob_names(&mut session, &fds, "*(mh1omN)");
+    let timed = glob_names(&mut session, &fds, "*(mh1omonN)");
     let reversed = glob_names(&mut session, &fds, "*(mh1OnN)");
     assert_ne!(plain, timed);
     assert_ne!(plain, reversed);
     assert_ne!(timed, reversed);
     assert!(same_members(&plain, &timed));
     assert!(same_members(&plain, &reversed));
-    // 3600 stays 1 hour; 3601 is 2. 3599 is still 1.
-    assert_glob(&mut session, &fds, "*(mh2N)", &["n_3601s"]);
+    // 3599 seconds is still zero hours. 3600 and 3601 both count as one.
+    assert_glob(&mut session, &fds, "*(mh2N)", &[]);
     assert_glob(
         &mut session,
         &fds,
         "*(mh-2N)",
         &[
-            "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "n_future", "n_now",
-            "z_modify",
+            "n_1s", "n_3599s", "n_3600s", "n_3601s", "n_59s", "n_60s", "n_61s", "n_future",
+            "n_now", "z_modify",
         ],
     );
     assert_glob(
@@ -1857,7 +2105,6 @@ fn glob_age_rounds_whole_units_up_independent_of_sort() {
             "n_2592001s",
             "n_2d",
             "n_2d1s",
-            "n_3601s",
             "n_604799s",
             "n_604800s",
             "n_604801s",
@@ -1867,31 +2114,29 @@ fn glob_age_rounds_whole_units_up_independent_of_sort() {
             "z_access",
         ],
     );
-    let access_hour = [
-        "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "z_access",
-    ];
-    assert_glob(&mut session, &fds, "*(ah1N)", &access_hour);
-    assert_ne!(hour.join(" "), access_hour.join(" "));
+    assert_glob(
+        &mut session,
+        &fds,
+        "*(ah1N)",
+        &["n_3600s", "n_3601s", "z_access"],
+    );
     assert_glob(
         &mut session,
         &fds,
         "*(ah1,mh1N)",
-        &[
-            "n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s", "z_access", "z_modify",
-        ],
+        &["n_3600s", "n_3601s", "z_access", "z_modify"],
     );
-    assert_glob(
-        &mut session,
-        &fds,
-        "*(ah1mh1N)",
-        &["n_1s", "n_3599s", "n_3600s", "n_59s", "n_60s", "n_61s"],
-    );
-
-    let day = [
-        "n_1s", "n_3599s", "n_3600s", "n_3601s", "n_59s", "n_60s", "n_61s", "n_86399s", "n_86400s",
-        "z_modify",
+    assert_glob(&mut session, &fds, "*(ah1mh1N)", &["n_3600s", "n_3601s"]);
+    let day = ["n_86400s", "n_86401s", "z_access"];
+    let day_two = ["n_2d", "n_2d1s"];
+    let older_than_two = [
+        "n_2591999s",
+        "n_2592000s",
+        "n_2592001s",
+        "n_604799s",
+        "n_604800s",
+        "n_604801s",
     ];
-    let day_two = ["n_2d", "n_86401s", "z_access"];
     let older_than_day = [
         "n_2591999s",
         "n_2592000s",
@@ -1901,102 +2146,57 @@ fn glob_age_rounds_whole_units_up_independent_of_sort() {
         "n_604799s",
         "n_604800s",
         "n_604801s",
-        "n_86401s",
-        "z_access",
     ];
-    let older_than_two = [
-        "n_2591999s",
-        "n_2592000s",
-        "n_2592001s",
-        "n_2d1s",
-        "n_604799s",
-        "n_604800s",
-        "n_604801s",
-    ];
-    assert_glob(&mut session, &fds, "*(m1N)", &day);
-    assert_glob(&mut session, &fds, "*(md1N)", &day);
-    assert_glob(&mut session, &fds, "*(m2N)", &day_two);
-    assert_glob(&mut session, &fds, "*(md2N)", &day_two);
-    assert_glob(&mut session, &fds, "*(m+1N)", &older_than_day);
-    assert_glob(&mut session, &fds, "*(md+1N)", &older_than_day);
+    for pattern in ["*(m1N)", "*(md1N)"] {
+        assert_glob(&mut session, &fds, pattern, &day);
+    }
+    for pattern in ["*(m2N)", "*(md2N)"] {
+        assert_glob(&mut session, &fds, pattern, &day_two);
+    }
+    for pattern in ["*(m+1N)", "*(md+1N)"] {
+        assert_glob(&mut session, &fds, pattern, &older_than_day);
+    }
     assert_glob(&mut session, &fds, "*(md+2N)", &older_than_two);
     assert_glob(&mut session, &fds, "*(m1m2N)", &[]);
     assert_glob(
         &mut session,
         &fds,
         "*(m1,m2N)",
-        &[
-            "n_1s", "n_2d", "n_3599s", "n_3600s", "n_3601s", "n_59s", "n_60s", "n_61s", "n_86399s",
-            "n_86400s", "n_86401s", "z_access", "z_modify",
-        ],
+        &["n_2d", "n_2d1s", "n_86400s", "n_86401s", "z_access"],
     );
-    let positive = glob_names(&mut session, &fds, "*(m+0N)");
-    let positive_secs = glob_names(&mut session, &fds, "*(ms+0N)");
-    assert_eq!(positive, positive_secs, "one second rounds up to one day");
-    assert_eq!(positive.len(), 20, "{}", positive.join(" "));
-    assert!(positive.iter().any(|name| name == "n_1s"));
-    assert!(
-        !positive
-            .iter()
-            .any(|name| name == "n_now" || name == "n_future")
-    );
-
-    assert_glob(&mut session, &fds, "*(mm1N)", &["n_1s", "n_59s", "n_60s"]);
-    assert_glob(&mut session, &fds, "*(mm2N)", &["n_61s"]);
+    assert_eq!(glob_names(&mut session, &fds, "*(m+0N)").len(), 11);
+    assert_eq!(glob_names(&mut session, &fds, "*(ms+0N)").len(), 20);
+    assert_glob(&mut session, &fds, "*(mm1N)", &["n_60s", "n_61s"]);
+    assert_glob(&mut session, &fds, "*(mm2N)", &[]);
     assert_glob(&mut session, &fds, "*(ms1N)", &["n_1s"]);
-    assert_glob(&mut session, &fds, "*(ms3600N)", &["n_3600s", "z_modify"]);
-    assert_glob(&mut session, &fds, "*(mh1ms1N)", &["n_1s"]);
-    assert_glob(
-        &mut session,
-        &fds,
-        "*(mh1ms3600N)",
-        &["n_3600s", "z_modify"],
-    );
+    for pattern in ["*(ms3600N)", "*(mh1ms3600N)"] {
+        assert_glob(&mut session, &fds, pattern, &["n_3600s", "z_modify"]);
+    }
+    assert_glob(&mut session, &fds, "*(mh1ms1N)", &[]);
     assert_glob(
         &mut session,
         &fds,
         "*(mh-1,ms3601N)",
-        &["n_3601s", "n_future", "n_now"],
+        &[
+            "n_1s", "n_3599s", "n_3601s", "n_59s", "n_60s", "n_61s", "n_future", "n_now",
+        ],
     );
-    assert_glob(&mut session, &fds, "*(mw2N)", &["n_604801s"]);
-    assert_glob(&mut session, &fds, "*(mM2N)", &["n_2592001s"]);
-    assert_glob(&mut session, &fds, "*(mM+1N)", &["n_2592001s"]);
-    assert_glob(&mut session, &fds, "*(aM2N)", &["n_2592001s"]);
-    let week = glob_names(&mut session, &fds, "*(mw1N)");
-    let week_sorted = glob_names(&mut session, &fds, "*(mw1omN)");
-    assert_ne!(week, week_sorted);
-    assert!(same_members(&week, &week_sorted));
-    assert_eq!(week.len(), 16, "{}", week.join(" "));
-    assert!(week.iter().any(|name| name == "n_604800s"));
-    assert!(week.iter().any(|name| name == "n_1s"));
-    assert!(
-        !week
-            .iter()
-            .any(|name| name == "n_604801s" || name == "n_2591999s" || name == "n_now")
-    );
-    let month = glob_names(&mut session, &fds, "*(mM1N)");
-    assert_eq!(month.len(), 19, "{}", month.join(" "));
-    assert!(month.iter().any(|name| name == "n_2592000s"));
-    assert!(month.iter().any(|name| name == "n_1s"));
-    assert!(
-        !month
-            .iter()
-            .any(|name| name == "n_2592001s" || name == "n_future")
-    );
-
-    let negated = glob_names(&mut session, &fds, "*(^mh1N)");
-    assert_eq!(negated.len(), 15, "{}", negated.join(" "));
-    assert!(negated.iter().any(|name| name == "n_3601s"));
-    assert!(negated.iter().any(|name| name == "n_future"));
-    assert!(
-        !negated
-            .iter()
-            .any(|name| name == "n_1s" || name == "z_modify")
-    );
+    for pattern in ["*(mw2N)", "*(mM2N)", "*(mM+1N)", "*(aM2N)"] {
+        assert_glob(&mut session, &fds, pattern, &[]);
+    }
+    assert_glob(&mut session, &fds, "*(mw1N)", &["n_604800s", "n_604801s"]);
+    assert_glob(&mut session, &fds, "*(mw1omN)", &["n_604800s", "n_604801s"]);
+    assert_glob(&mut session, &fds, "*(mM1N)", &["n_2592000s", "n_2592001s"]);
+    let negated: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|name| !hour.contains(name))
+        .collect();
+    assert_glob(&mut session, &fds, "*(^mh1N)", &negated);
 
     session.shell.options.insert_id(opt!("extendedglob"));
     assert_glob(&mut session, &fds, "*(#qm+1N)", &older_than_day);
-    assert_glob(&mut session, &fds, "*(#qmh-1N)", &age0);
+    assert_glob(&mut session, &fds, "*(#qmh-1N)", &hour0);
 }
 
 #[test]
@@ -2014,20 +2214,19 @@ fn glob_age_boundary_moves_with_the_injected_clock() {
         place(root, name, NOW - ago, NOW - ago);
     }
     let (mut session, fds) = aged_shell(root, NOW);
-    // `sec` is one second old, which already counts as one hour.
-    assert_glob(&mut session, &fds, "*(mh1N)", &["edge", "sec", "under"]);
-    assert_glob(&mut session, &fds, "*(mh2N)", &["over"]);
-    assert_glob(&mut session, &fds, "*(mh-1N)", &["zero"]);
-    assert_glob(&mut session, &fds, "*(mh+1N)", &["over"]);
+    assert_glob(&mut session, &fds, "*(mh1N)", &["edge", "over"]);
+    assert_glob(&mut session, &fds, "*(mh2N)", &[]);
+    assert_glob(&mut session, &fds, "*(mh-1N)", &["sec", "under", "zero"]);
+    assert_glob(&mut session, &fds, "*(mh+1N)", &[]);
     assert_glob(&mut session, &fds, "*(ms1N)", &["sec"]);
     assert_glob(&mut session, &fds, "*(ms0N)", &["zero"]);
     assert_glob(&mut session, &fds, "*(ms-1N)", &["zero"]);
 
     let (mut later, fds) = aged_shell(root, NOW + 1);
-    // The exact hour steps up to two. The file that was "now" becomes one second, hence one hour.
-    assert_glob(&mut later, &fds, "*(mh1N)", &["sec", "under", "zero"]);
-    assert_glob(&mut later, &fds, "*(mh2N)", &["edge", "over"]);
-    assert_glob(&mut later, &fds, "*(mh-1N)", &[]);
+    // Only the file one second short of the hour crosses the boundary.
+    assert_glob(&mut later, &fds, "*(mh1N)", &["edge", "over", "under"]);
+    assert_glob(&mut later, &fds, "*(mh2N)", &[]);
+    assert_glob(&mut later, &fds, "*(mh-1N)", &["sec", "zero"]);
     assert_glob(&mut later, &fds, "*(ms1N)", &["zero"]);
     assert_glob(&mut later, &fds, "*(ms2N)", &["sec"]);
 }
@@ -2038,7 +2237,8 @@ fn glob_age_rejects_a_partial_qualifier_and_keeps_other_letters() {
     let dir = tempfile::tempdir().unwrap();
     let (mut session, fds) = aged_shell(dir.path(), NOW);
     for pattern in [
-        "*(m+)", "*(mh)", "*(mh-)", "*(mh+)", "*(md)", "*(mm)", "*(aM)", "*(c+)",
+        "*(m)", "*(a)", "*(c)", "*(d)", "*(m+)", "*(mh)", "*(mh-)", "*(mh+)", "*(md)", "*(mm)",
+        "*(aM)", "*(c+)",
     ] {
         let mut group = Group::default();
         let mut out = vec![];
@@ -2048,13 +2248,10 @@ fn glob_age_rejects_a_partial_qualifier_and_keeps_other_letters() {
             .generate(raw.clone(), raw, &mut group, &mut out, &fds)
             .expect_err(pattern)
             .message;
-        assert!(
-            message.contains("invalid age qualifier"),
-            "{pattern}: {message}"
-        );
+        assert!(message.contains("number expected"), "{pattern}: {message}");
         assert!(out.is_empty());
     }
-    for pattern in ["*(m)", "*(a)", "*(c)", "*(q)", "*(d)", "*(h)"] {
+    for pattern in ["*(q)", "*(h)"] {
         let mut group = Group::default();
         let mut out = vec![];
         let raw = pattern.as_bytes().to_vec();
@@ -2081,7 +2278,7 @@ fn glob_age_rejects_a_partial_qualifier_and_keeps_other_letters() {
         .generate(raw.clone(), raw, &mut group, &mut out, &fds)
         .expect_err("overflow")
         .message;
-    assert!(message.contains("invalid age qualifier"), "{message}");
+    assert!(message.contains("number expected"), "{message}");
 }
 
 #[test]
@@ -2115,21 +2312,21 @@ fn glob_change_time_uses_the_injected_clock_not_mtime() {
         (0, "*(ms0N)", false),
         (1, "*(cs1N)", true),
         (1, "*(cs-1N)", false),
-        (1, "*(ch1N)", true),
-        (1, "*(c-1N)", false),
-        (1, "*(c1N)", true),
-        (59, "*(cm1N)", true),
+        (1, "*(ch1N)", false),
+        (1, "*(c-1N)", true),
+        (1, "*(c1N)", false),
+        (59, "*(cm1N)", false),
         (60, "*(cm1N)", true),
-        (61, "*(cm1N)", false),
-        (61, "*(cm2N)", true),
-        (3_599, "*(ch1N)", true),
+        (61, "*(cm1N)", true),
+        (61, "*(cm2N)", false),
+        (3_599, "*(ch1N)", false),
         (3_599, "*(ch2N)", false),
         (3_600, "*(ch1N)", true),
         (3_600, "*(ch2N)", false),
-        (3_601, "*(ch1N)", false),
-        (3_601, "*(ch2N)", true),
-        (3_601, "*(ch+1N)", true),
-        (3_601, "*(ch-2N)", false),
+        (3_601, "*(ch1N)", true),
+        (3_601, "*(ch2N)", false),
+        (3_601, "*(ch+1N)", false),
+        (3_601, "*(ch-2N)", true),
         (3_601, "*(mh1N)", false),
         (3_601, "*(ah1N)", false),
         (7_200, "*(ch2N)", true),
@@ -2140,8 +2337,8 @@ fn glob_change_time_uses_the_injected_clock_not_mtime() {
         (86_400, "*(cd1N)", true),
         (86_400, "*(c2N)", false),
         (86_400, "*(c+1N)", false),
-        (86_401, "*(cd2N)", true),
-        (86_401, "*(cd+1N)", true),
+        (86_401, "*(cd2N)", false),
+        (86_401, "*(cd+1N)", false),
         (86_401, "*(c-1N)", false),
     ];
     for (offset, pattern, want) in checks {
@@ -2168,3 +2365,7 @@ fn glob_age_follow_reads_the_target_modification_time() {
 #[cfg(test)]
 #[path = "tests/d02_unreadable.rs"]
 mod d02_unreadable;
+
+#[cfg(test)]
+#[path = "tests/glob_differential.rs"]
+mod glob_differential;
