@@ -635,6 +635,18 @@ pub(super) fn run_job(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_changed_directory_stack_retires_a_standby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        let base = Baseline::capture(sh);
+        assert!(base.compatible(sh));
+        sh.dir_stack = Shared::new(vec![b"/x".to_vec()]);
+        assert!(!base.compatible(sh));
+    }
+
     #[cfg(windows)]
     #[test]
     fn request_waits_for_a_starting_standby_instead_of_missing_it() {

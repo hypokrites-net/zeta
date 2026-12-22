@@ -10222,6 +10222,10 @@ fn userdirs_and_usergroups_show_the_system_accounts() {
         panic!("userdirs is an association");
     };
     assert_eq!(*homes, platform::user_homes());
+    #[cfg(unix)]
+    if let Some(user) = platform::id_name(platform::identity("UID"), false) {
+        assert!(homes.contains_key(user.as_bytes()), "{user}");
+    }
     for (name, home) in homes.iter() {
         assert_eq!(platform::user_home(name).as_ref(), Some(home));
     }

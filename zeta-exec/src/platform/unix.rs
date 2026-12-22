@@ -1597,10 +1597,26 @@ pub(crate) fn user_groups() -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
             }
         }
     }
-    ids.push(unsafe { libc::getegid() });
+    group_names(ids, unsafe { libc::getegid() })
+}
+
+/// getgroups may leave out the effective group, `own`.
+fn group_names(
+    ids: Vec<libc::gid_t>,
+    own: libc::gid_t,
+) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
     ids.into_iter()
+        .chain([own])
         .filter_map(|id| Some((id_name(id, true)?.into_bytes(), id.to_string().into_bytes())))
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn group_names_include_the_effective_group() {
+    let own = identity("EGID");
+    let expected = id_name(own, true).map(|name| (name.into_bytes(), own.to_string().into_bytes()));
+    assert_eq!(group_names(Vec::new(), own), expected.into_iter().collect());
 }
 
 pub(super) fn user_home(name: &[u8]) -> Option<Vec<u8>> {

@@ -2328,7 +2328,7 @@ mod tests {
                  galiases[b]=2; print ${(t)galiases} ${(ok)galiases}
                  unset galiases; f() { local galiases; galiases=x; }; f; print $+galiases
                  galiases=(c 3); print ${(kv)galiases}
-                 dirs /x; unset dirstack; print $+dirstack; dirstack=(/y); print $dirstack; dirs -c; print $#dirstack"
+                 dirs /x; unset dirstack; print $+dirstack; dirstack+=(/y); print $dirstack; dirs -c; print $#dirstack"
             ),
             "0 [] []\nalias -g a=1\nassociation-hide-hideval-special a b\n0\nc 3\n0\n/y\n0\n"
         );
