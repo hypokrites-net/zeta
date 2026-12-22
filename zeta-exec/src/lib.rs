@@ -3485,6 +3485,7 @@ impl<'a> Shell<'a> {
             .collect::<Result<Vec<_>>>()?;
         environment.clear_for_exec = options.clear_env;
         environment.use_default_path = options.default_path;
+        environment.path_dirs = self.options.contains_id(opt!("pathdirs"));
         if !options.default_path && std::path::Path::new(native).file_name() == Some(native) {
             environment.preferred_command = self.find_command(native, false);
         }

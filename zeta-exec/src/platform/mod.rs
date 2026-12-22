@@ -398,6 +398,7 @@ pub(crate) struct Environment {
     pub(crate) launch_slot: Option<Arc<std::sync::OnceLock<Child>>>,
     pub clear_for_exec: bool,
     pub use_default_path: bool,
+    pub path_dirs: bool,
     pub preferred_command: Option<PathBuf>,
     #[cfg(unix)]
     pub replace_process: bool,
@@ -450,6 +451,7 @@ impl Environment {
             launch_slot: None,
             clear_for_exec: false,
             use_default_path: false,
+            path_dirs: false,
             preferred_command: None,
             #[cfg(unix)]
             replace_process: false,
@@ -892,26 +894,36 @@ pub(crate) fn spawn(
 
 fn command_directories(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
     let path = Path::new(name);
-    if path.components().count() > 1
+    let explicit = path.components().count() > 1
         || name.as_encoded_bytes().contains(&b'/')
-        || cfg!(windows) && name.as_encoded_bytes().contains(&b'\\')
+        || cfg!(windows) && name.as_encoded_bytes().contains(&b'\\');
+    if explicit
+        && !(environment.path_dirs
+            && matches!(
+                path.components().next(),
+                Some(std::path::Component::Normal(_))
+            ))
     {
-        vec![cwd.to_owned()]
-    } else {
-        if environment.use_default_path {
-            // The Unix utility path is independent of the shell's PATH. On
-            // Windows use the executable search path inherited by the host.
-            #[cfg(unix)]
-            let default = OsString::from("/bin:/usr/bin");
-            #[cfg(windows)]
-            let default = env::var_os("PATH").unwrap_or_default();
-            env::split_paths(&default)
-                .filter(|dir| dir.is_absolute())
-                .collect()
-        } else {
-            environment.search_path().map(|dir| cwd.join(dir)).collect()
-        }
+        return vec![cwd.to_owned()];
     }
+    let mut dirs: Vec<_> = if environment.use_default_path {
+        // The Unix utility path is independent of the shell's PATH. On
+        // Windows use the executable search path inherited by the host.
+        #[cfg(unix)]
+        let default = OsString::from("/bin:/usr/bin");
+        #[cfg(windows)]
+        let default = env::var_os("PATH").unwrap_or_default();
+        env::split_paths(&default)
+            .filter(|dir| dir.is_absolute())
+            .collect()
+    } else {
+        environment.search_path().map(|dir| cwd.join(dir)).collect()
+    };
+    if explicit {
+        dirs.retain(|dir| dir != cwd);
+        dirs.insert(0, cwd.to_owned());
+    }
+    dirs
 }
 
 pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {

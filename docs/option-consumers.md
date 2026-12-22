@@ -41,17 +41,20 @@ for a bare script operand after checking the current directory.
 `printexitvalue` reports failures from standard input, including foreground
 external commands on Windows.
 
-These 46 names remain state only. Scripts can inspect their values, but
+`autonamedirs` registers global scalar paths in interactive shells.
+`pathdirs` searches PATH for eligible relative command and source paths.
+
+These 44 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
-alwaystoend appendcreate autonamedirs autoparamkeys autoparamslash
+alwaystoend appendcreate autoparamkeys autoparamslash
 autoremoveslash autoresume bgnice casepaths combiningchars
 completealiases completeinword cshjunkiehistory dvorak
 emacs flowcontrol globcomplete histallowclobber histbeep histfcntllock
 ignoreeof listambiguous listbeep
 listpacked listrowsfirst listtypes magicequalsubst mailwarning
-menucomplete pathdirs printeightbit privileged promptbang
+menucomplete printeightbit privileged promptbang
 promptcr promptsp recexact rmstarsilent rmstarwait shfileexpansion
 shoptionletters singlecommand singlelinezle sunkeyboardhack
 transientrprompt trapsasync vi

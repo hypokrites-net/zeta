@@ -17,7 +17,6 @@ pub enum OptionSupport {
 const STATE_ONLY: &[&str] = &[
     "alwaystoend",
     "appendcreate",
-    "autonamedirs",
     "autoparamkeys",
     "autoparamslash",
     "autoremoveslash",
@@ -44,7 +43,6 @@ const STATE_ONLY: &[&str] = &[
     "magicequalsubst",
     "mailwarning",
     "menucomplete",
-    "pathdirs",
     "printeightbit",
     "privileged",
     "promptbang",

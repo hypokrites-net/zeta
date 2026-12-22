@@ -1285,6 +1285,9 @@ impl Shell<'_> {
             if name == "argv" && !p.hide_special {
                 self.positional = Arc::default();
             }
+            if p.named_directory && !self.scopes.iter().any(|scope| scope.contains_key(name)) {
+                self.named_dirs.remove(name.as_bytes());
+            }
             self.unset_tied_peer(name, &p);
             let storage = params::path_scalar(name).unwrap_or(name);
             if name == "NULLCMD"
@@ -3412,7 +3415,14 @@ impl Shell<'_> {
                 };
                 let native = word::native(file)?;
                 let direct = word::file_path(&self.cwd, native);
-                let path = if std::path::Path::new(native).file_name() != Some(native)
+                let operand = std::path::Path::new(native);
+                let explicit = operand.file_name() != Some(native);
+                let search = self.options.contains_id(opt!("pathdirs"))
+                    && matches!(
+                        operand.components().next(),
+                        Some(std::path::Component::Normal(_) | std::path::Component::CurDir)
+                    );
+                let path = if explicit && (!search || direct.is_file())
                     || name == "source" && direct.is_file()
                 {
                     direct
@@ -3559,15 +3569,17 @@ impl Shell<'_> {
             {
                 matches.push(("hashed", Some(value)));
             }
+            let mut environment = self.environment.clone();
+            environment.path_dirs = self.options.contains_id(opt!("pathdirs"));
             if all {
-                for path in platform::paths(word::native(arg)?, &self.cwd, &self.environment) {
-                    if path.is_file() && platform::executable(&path, &self.environment) {
+                for path in platform::paths(word::native(arg)?, &self.cwd, &environment) {
+                    if path.is_file() && platform::executable(&path, &environment) {
                         matches.push(("command", Some(word::directory_bytes(&path))));
                     }
                 }
             } else if matches.is_empty()
                 && let Some(p) = if external && !default_path {
-                    platform::find_executable(word::native(arg)?, &self.cwd, &self.environment)
+                    platform::find_executable(word::native(arg)?, &self.cwd, &environment)
                 } else {
                     self.find_command(word::native(arg)?, default_path)
                 }
@@ -6539,3 +6551,7 @@ mod p6b_listings;
 #[cfg(test)]
 #[path = "tests/p4_dot_status.rs"]
 mod p4_dot_status;
+
+#[cfg(test)]
+#[path = "tests/e01_directories.rs"]
+mod e01_directories;
