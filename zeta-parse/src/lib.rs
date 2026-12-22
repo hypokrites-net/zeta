@@ -455,6 +455,12 @@ pub fn word_part_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
     word_boundary(source, encoding, |lex| lex.word_part_end())
 }
 
+/// End of a `${..}` that stands in double quotes, where single quotes do not
+/// protect a closing brace.
+pub fn quoted_part_end(source: &str, encoding: SourceEncoding) -> Result<usize> {
+    word_boundary(source, encoding, |lex| lex.quoted_part_end())
+}
+
 fn word_boundary(
     source: &str,
     encoding: SourceEncoding,

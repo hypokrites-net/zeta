@@ -98,6 +98,8 @@ pub(super) struct Substitution {
     // :S forces pattern matching; :& repeats the last substitution.
     force_pattern: bool,
     again: bool,
+    /// The expansion stands in double quotes, where single quotes stay.
+    quoted: bool,
 }
 
 impl Substitution {
@@ -117,6 +119,7 @@ impl Substitution {
                 repeat,
                 force_pattern: false,
                 again: true,
+                quoted: false,
             };
             return Ok((sub, rest));
         }
@@ -154,14 +157,24 @@ impl Substitution {
                 repeat,
                 force_pattern,
                 again: false,
+                quoted: false,
             },
             rest,
         ))
     }
 
-    pub fn with_global(mut self, global: bool) -> Self {
+    pub fn with_context(mut self, global: bool, quoted: bool) -> Self {
         self.global |= global;
+        self.quoted = quoted;
         self
+    }
+
+    fn mode(&self) -> expansion::Mode<'static> {
+        if self.quoted {
+            expansion::Mode::QuotedModifier
+        } else {
+            expansion::Mode::Scalar
+        }
     }
 
     pub fn apply(
@@ -203,7 +216,7 @@ impl Substitution {
         } else if filename {
             word::bytes(&self.from[prefix..], shell.encoding)
         } else {
-            shell.scalar(&self.from[prefix..], fds)?
+            shell.scalar_in_mode(&self.from[prefix..], fds, self.mode())?
         };
         lhs.extend_from_slice(&literal);
         shell.history.substitution = Some((lhs, word::bytes(&to, shell.encoding)));
@@ -267,7 +280,7 @@ impl Substitution {
                     };
                     if let Some(stop) = shell.match_at(pat, &subject, i, how, fds)? {
                         out.extend(subject.slice(copied..i));
-                        out.extend(shell.scalar(to, fds)?);
+                        out.extend(shell.scalar_in_mode(to, fds, self.mode())?);
                         copied = stop;
                         if !self.global || start || stop == subject.len() {
                             break;
@@ -297,7 +310,7 @@ impl Substitution {
                         out.extend(shell.scalar_in_mode(
                             to,
                             fds,
-                            expansion::Mode::ModifierReplacement(needle),
+                            expansion::Mode::ModifierReplacement(needle, self.quoted),
                         )?);
                     }
                     rest = &rest[i + needle.len()..];

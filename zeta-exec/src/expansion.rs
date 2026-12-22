@@ -553,14 +553,16 @@ impl Padding {
 pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
     let mut depth = 0usize;
     let mut quote = None;
+    let mut ansi = false;
     let mut iter = s.char_indices();
     while let Some((i, c)) = iter.next() {
-        if c == '\\' && quote != Some('\'') {
+        if c == '\\' && (ansi || quote != Some('\'')) {
             iter.next();
             continue;
         }
         if quote == Some(c) {
             quote = None;
+            ansi = false;
             continue;
         }
         if quote.is_some() {
@@ -568,6 +570,7 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
         }
         if matches!(c, '\'' | '"' | '`') {
             quote = Some(c);
+            ansi = c == '\'' && s[..i].ends_with('$');
             continue;
         }
         if c == open {
@@ -582,6 +585,20 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
     Err(Fault::error("bad substitution"))
 }
 
+/// Length after the dollar of a `${..}` in double quotes.
+fn quoted_expansion_end(s: &str, encoding: zeta_parse::SourceEncoding) -> Result<usize> {
+    // Most expansions hold nothing that could hide their brace.
+    let simple = s
+        .find('}')
+        .filter(|&end| end >= 2 && !s[2..end].contains(['"', '\\', '`', '$', '{', '|', ' ', '\t']));
+    let end = match simple {
+        Some(end) => end + 1,
+        None => zeta_parse::quoted_part_end(s, encoding)
+            .map_err(|_| Fault::error("bad substitution"))?,
+    };
+    Ok(end - 1)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode<'a> {
     Argument,
@@ -589,7 +606,20 @@ pub(super) enum Mode<'a> {
     HereDoc,
     EvalArgument,
     Scalar,
-    ModifierReplacement(&'a [u8]),
+    /// The replacement of `:s` with the text it replaces, and whether the
+    /// expansion stands in double quotes.
+    ModifierReplacement(&'a [u8], bool),
+    /// The word of a parameter expansion in double quotes: single quotes are
+    /// ordinary characters and double quotes only group. In the text of a
+    /// here-document (`here`) a backslash does not escape a double quote.
+    QuotedOperand {
+        here: bool,
+    },
+    /// A side of `:s` in double quotes, where a backslash escapes everything.
+    QuotedModifier,
+    /// The same word in text that an unquoted `(e)` evaluates: its expansions
+    /// split like unquoted ones.
+    EvalOperand,
     ParameterOperand,
     SplitOperand,
     GlobAssignment,
@@ -597,11 +627,32 @@ pub(super) enum Mode<'a> {
     Pattern,
 }
 
+impl Mode<'_> {
+    fn operand(self, quoted: bool, evaluated: bool) -> Self {
+        if quoted || self == Mode::Arithmetic {
+            Self::QuotedOperand {
+                here: matches!(
+                    self,
+                    Mode::HereDoc | Mode::Prompt | Mode::QuotedOperand { here: true }
+                ),
+            }
+        } else if evaluated {
+            Self::EvalOperand
+        } else {
+            Self::Scalar
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PatternUse {
     Word,
     Subscript,
-    Replacement,
+    /// The pattern before a slash, and whether single quotes are ordinary
+    /// characters there, which do not protect the slash.
+    Replacement {
+        quoted: bool,
+    },
 }
 
 const FIELD_BYTES: usize = 16 * 1024 * 1024;
@@ -610,6 +661,9 @@ const FIELD_COUNT: usize = 100_000;
 #[derive(Default)]
 struct ParameterSyntax {
     nested: bool,
+    /// Text evaluated by `(e)` is read like text in double quotes, even when
+    /// its expansions are split as unquoted ones.
+    evaluated: bool,
     operand: Option<Vec<Field>>,
     glob: Option<bool>,
     keep_empty: bool,
@@ -1353,7 +1407,7 @@ impl Shell<'_> {
         let mut fields = self.fields(word, fds, mode)?.into_iter();
         let mut value = fields.next().map(|f| f.bytes).unwrap_or_default();
         if !fields.as_slice().is_empty() {
-            let sep = if mode == Mode::Scalar {
+            let sep = if matches!(mode, Mode::Scalar | Mode::QuotedOperand { .. }) {
                 self.join_separator()
             } else {
                 vec![b' ']
@@ -1657,7 +1711,13 @@ impl Shell<'_> {
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
         let skip_files = matches!(
             mode,
-            Mode::Pattern | Mode::Prompt | Mode::HereDoc | Mode::EvalArgument
+            Mode::Pattern
+                | Mode::Prompt
+                | Mode::HereDoc
+                | Mode::EvalArgument
+                | Mode::EvalOperand
+                | Mode::QuotedModifier
+                | Mode::QuotedOperand { .. }
         );
         let magic_equals =
             mode == Mode::Argument && self.options.contains_id(opt!("magicequalsubst"));
@@ -1737,7 +1797,18 @@ impl Shell<'_> {
         // An ordinary array splits the word. Only fields before that split
         // participate in a Cartesian product with an array to their left.
         let mut first_split = None;
-        let literal_quotes = matches!(mode, Mode::Prompt | Mode::HereDoc | Mode::EvalArgument);
+        // The word of a quoted expansion, and whether an escaped double quote
+        // is one there.
+        let operand = match mode {
+            Mode::QuotedOperand { here } => Some(!here),
+            Mode::EvalOperand => Some(false),
+            Mode::ModifierReplacement(_, true) | Mode::QuotedModifier => Some(true),
+            _ => None,
+        };
+        let mut grouped = false;
+        let evaluated = matches!(mode, Mode::EvalArgument | Mode::EvalOperand);
+        let literal_quotes =
+            operand.is_some() || matches!(mode, Mode::Prompt | Mode::HereDoc | Mode::EvalArgument);
         let mut quote = literal_quotes.then_some('"');
         let mut i = 0;
         while i < raw.len() {
@@ -1765,7 +1836,7 @@ impl Shell<'_> {
             let field = fields.last_mut().unwrap();
             // Only ampersands in the modifier source stand for the match.
             // Bytes produced by an expansion or inserted here stay literal.
-            if let Mode::ModifierReplacement(matched) = mode {
+            if let Mode::ModifierReplacement(matched, _) = mode {
                 if c == '&' {
                     field.bytes.extend_from_slice(matched);
                     continue;
@@ -1775,6 +1846,10 @@ impl Shell<'_> {
                     i += 1;
                     continue;
                 }
+            }
+            if operand.is_some() && c == '"' {
+                grouped = !grouped;
+                continue;
             }
             if !literal_quotes && quote == Some(c) {
                 if c == '\'' && tail.starts_with('\'') && self.parse_options.rc_quotes {
@@ -1809,7 +1884,24 @@ impl Shell<'_> {
             if c == '\\'
                 && (quote.is_none()
                     || tail.starts_with(['$', '`', '\\', '\n'])
-                    || !matches!(mode, Mode::HereDoc | Mode::EvalArgument) && tail.starts_with('"'))
+                    || match operand {
+                        Some(_)
+                            if matches!(
+                                mode,
+                                Mode::ModifierReplacement(..) | Mode::QuotedModifier
+                            ) =>
+                        {
+                            true
+                        }
+                        Some(_) if grouped => tail.starts_with('"'),
+                        Some(escaped_quote) => {
+                            tail.starts_with('}') || escaped_quote && tail.starts_with('"')
+                        }
+                        None => {
+                            !matches!(mode, Mode::HereDoc | Mode::EvalArgument)
+                                && tail.starts_with('"')
+                        }
+                    })
             {
                 if let Some(n) = tail.chars().next() {
                     i += n.len_utf8();
@@ -1876,8 +1968,7 @@ impl Shell<'_> {
                     tail = joined;
                 }
             }
-            let quoted =
-                (quote.is_some() || single || assignment_value) && mode != Mode::EvalArgument;
+            let quoted = (quote.is_some() || single || assignment_value) && (!evaluated || grouped);
             let mut keep_empty = quoted;
             let mut cross = false;
             let mut glob_subst = matches!(c, '$' | '`')
@@ -1929,7 +2020,11 @@ impl Shell<'_> {
             {
                 let braced = tail.starts_with('{');
                 let (expr, n) = if braced {
-                    let n = balanced(tail, '{', '}')?;
+                    let n = if quote.is_some() || mode == Mode::Arithmetic {
+                        quoted_expansion_end(&raw[i - 1..], self.encoding)?
+                    } else {
+                        balanced(tail, '{', '}')?
+                    };
                     (&tail[1..n - 1], n)
                 } else {
                     let prefix = tail
@@ -1971,17 +2066,22 @@ impl Shell<'_> {
                 {
                     cross = mode == Mode::Argument;
                 }
-                let mut syntax = ParameterSyntax::default();
+                let mut syntax = ParameterSyntax {
+                    evaluated: evaluated && !grouped,
+                    ..Default::default()
+                };
                 let nested_mode = if assignment_value {
                     Mode::Scalar
-                } else if matches!(mode, Mode::SplitOperand | Mode::EvalArgument) {
+                } else if mode == Mode::SplitOperand || evaluated {
                     Mode::Argument
+                } else if grouped {
+                    Mode::QuotedOperand { here: false }
                 } else {
                     mode
                 };
                 let value = self.parameter(
                     expr,
-                    quote.is_some() && mode != Mode::EvalArgument,
+                    quote.is_some() && (!evaluated || grouped),
                     nested_mode,
                     fds,
                     &mut syntax,
@@ -1998,7 +2098,7 @@ impl Shell<'_> {
                     let mut parts = parts.into_iter();
                     if let Some(first) = parts.next() {
                         field.append(&first);
-                        field.keep |= first.keep;
+                        field.keep |= first.keep || quoted;
                         if parts.len() > 0 {
                             first_split.get_or_insert(fields.len());
                             fields.extend(parts);
@@ -2205,8 +2305,35 @@ impl Shell<'_> {
 
 impl Shell<'_> {
     pub fn pattern_argument(&mut self, raw: &str, fds: &Descriptors) -> Result<Vec<u8>> {
-        self.parameter_pattern(raw, fds, PatternUse::Word)
-            .map(|(pattern, _)| pattern)
+        if raw.contains(['\'', '"']) && !self.whole_words(raw) {
+            // A quote without its partner, as in "${x#*'}": nothing is
+            // expanded and only the pattern characters keep their meaning.
+            let mut pattern = Vec::new();
+            for c in raw.chars() {
+                if matches!(c, '\'' | '"' | '$' | '`') && pattern.last() != Some(&b'\\') {
+                    pattern.push(b'\\');
+                }
+                word::push(&mut pattern, c, self.encoding);
+            }
+            return Ok(pattern);
+        }
+        Ok(self
+            .fields(raw, fds, Mode::Pattern)?
+            .iter()
+            .map(|f| f.pattern(false))
+            .collect::<Vec<_>>()
+            .join(&b' '))
+    }
+
+    /// Whether every quote and substitution of the text is closed.
+    fn whole_words(&self, mut text: &str) -> bool {
+        while !text.is_empty() {
+            match zeta_parse::word_part_end(text, self.encoding) {
+                Ok(end) => text = &text[end..],
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     pub(super) fn parameter_pattern<'s>(
@@ -2216,21 +2343,14 @@ impl Shell<'_> {
         mode: PatternUse,
     ) -> Result<(Vec<u8>, &'s str)> {
         if mode == PatternUse::Word {
-            return Ok((
-                self.fields(raw, fds, Mode::Pattern)?
-                    .iter()
-                    .map(|f| f.pattern(false))
-                    .collect::<Vec<_>>()
-                    .join(&b' '),
-                "",
-            ));
+            return Ok((self.pattern_argument(raw, fds)?, ""));
         }
         let mut out = Vec::new();
         let mut start = 0;
         let mut end = 0;
         while end < raw.len() {
             let tail = &raw[end..];
-            if mode == PatternUse::Replacement && tail.starts_with('/') {
+            if matches!(mode, PatternUse::Replacement { .. }) && tail.starts_with('/') {
                 break;
             }
             let quoted = tail.starts_with(['\'', '"', '\\']) || tail.starts_with("$'");
@@ -2248,6 +2368,10 @@ impl Shell<'_> {
                 out.push(b'"');
                 end += 1;
                 start = end;
+                continue;
+            }
+            if mode == (PatternUse::Replacement { quoted: true }) && tail.starts_with('\'') {
+                end += 1;
                 continue;
             }
             let length = zeta_parse::word_part_end(tail, self.encoding)
@@ -2271,7 +2395,7 @@ impl Shell<'_> {
             }
             end += length;
         }
-        if mode == PatternUse::Replacement {
+        if matches!(mode, PatternUse::Replacement { .. }) {
             out = self.pattern_argument(&raw[..end], fds)?;
         } else {
             out.extend(self.scalar(&raw[start..end], fds)?);
@@ -2473,6 +2597,9 @@ impl Shell<'_> {
         }
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
+        // Arithmetic is read like text in double quotes.
+        let quotes_stay = explicitly_quoted || mode == Mode::Arithmetic || syntax.evaluated;
+        let operand = mode.operand(explicitly_quoted, syntax.evaluated);
         let mut flags = String::new();
         let mut extended_match = false;
         let mut signed_sort = false;
@@ -2703,7 +2830,11 @@ impl Shell<'_> {
             return Err(Fault::error("bad substitution"));
         }
         let n = if nested {
-            1 + balanced(&expr[1..], '{', '}')?
+            if quotes_stay || quoted_nested {
+                1 + quoted_expansion_end(expr, self.encoding)?
+            } else {
+                1 + balanced(&expr[1..], '{', '}')?
+            }
         } else if command {
             2 + zeta_parse::command_sub_end(&expr[2..], self.encoding)
                 .map_err(|e| Fault::error(e.message))?
@@ -2881,6 +3012,7 @@ impl Shell<'_> {
                 });
             let mut inner_syntax = ParameterSyntax {
                 nested: true,
+                evaluated: quotes_stay,
                 ..Default::default()
             };
             let result = self.parameter(
@@ -3066,7 +3198,9 @@ impl Shell<'_> {
                     };
             let kind = op.as_bytes()[op.len() - 1];
             if op == "::=" || if kind == b'+' { !empty } else { empty } {
-                let nested_mode = if split_words {
+                let nested_mode = if quotes_stay {
+                    operand
+                } else if split_words {
                     Mode::SplitOperand
                 } else if mode == Mode::Argument && !suppress_split {
                     Mode::Argument
@@ -3079,7 +3213,7 @@ impl Shell<'_> {
                         self.fields(
                             &rest[op.len()..],
                             fds,
-                            if nested_mode == Mode::SplitOperand || suppress_split {
+                            if quotes_stay || nested_mode == Mode::SplitOperand || suppress_split {
                                 nested_mode
                             } else {
                                 Mode::Argument
@@ -3096,7 +3230,7 @@ impl Shell<'_> {
                     && getkeys.is_none()
                     && join.is_none()
                     && split.is_none()
-                    && !explicitly_quoted
+                    && (!quotes_stay || flags.is_empty())
                 {
                     // The selected word keeps its own quoting, even when the outer
                     // expansion enables GLOB_SUBST. An explicit ~ can override it.
@@ -3129,7 +3263,7 @@ impl Shell<'_> {
                         Data::Array(words)
                     }
                 } else {
-                    Data::Scalar(self.scalar(&rest[op.len()..], fds)?)
+                    Data::Scalar(self.scalar_in_mode(&rest[op.len()..], fds, operand)?)
                 };
                 if kind == b'?' {
                     let bytes = data_to_assign.scalar();
@@ -3251,7 +3385,16 @@ impl Shell<'_> {
                     .collect(),
             );
         } else if let Some(raw) = rest.strip_prefix(":/") {
-            let (pattern, repl) = self.parameter_pattern(raw, fds, PatternUse::Replacement)?;
+            if explicitly_quoted && !separate && !length && !matches!(data, Data::Scalar(_)) {
+                data = Data::Scalar(data.fields().join(self.ifs().get(..1).unwrap_or_default()));
+            }
+            let (pattern, repl) = self.parameter_pattern(
+                raw,
+                fds,
+                PatternUse::Replacement {
+                    quoted: quotes_stay,
+                },
+            )?;
             let pattern = compile_match(self, &pattern)?;
             let array = matches!(data, Data::Array(_));
             let mut fields = data.fields();
@@ -3261,7 +3404,7 @@ impl Shell<'_> {
                     .match_at(&pattern, &subject, 0, pattern::End::Full, fds)?
                     .is_some()
                 {
-                    *value = self.scalar(repl, fds)?;
+                    *value = self.scalar_in_mode(repl, fds, operand)?;
                 }
             }
             data = if array {
@@ -3270,6 +3413,9 @@ impl Shell<'_> {
                 Data::Scalar(fields.concat())
             };
         } else if let Some(pat) = rest.strip_prefix(":#") {
+            if explicitly_quoted && !separate && !length && !matches!(data, Data::Scalar(_)) {
+                data = Data::Scalar(data.fields().join(self.ifs().get(..1).unwrap_or_default()));
+            }
             let p = self.pattern_argument(pat, fds)?;
             let p = compile_match(self, &p)?;
             let array = matches!(data, Data::Array(_));
@@ -3295,7 +3441,7 @@ impl Shell<'_> {
             // zsh reads a letter after the colon as a history-style modifier chain.
             let array = matches!(data, Data::Array(_));
             let mut values = data.fields();
-            self.apply_modifiers(rest, &mut values, fds)?;
+            self.apply_modifiers(rest, &mut values, operand, fds)?;
             data = if array {
                 Data::Array(values)
             } else {
@@ -3305,7 +3451,7 @@ impl Shell<'_> {
             let (off, len) = offset
                 .split_once(':')
                 .map_or((offset, None), |(o, l)| (o, Some(l)));
-            let off = self.scalar(off, fds)?;
+            let off = self.scalar_in_mode(off, fds, operand)?;
             let mut offset = self.math(&String::from_utf8_lossy(&off))?.integer();
             let scalar = matches!(data, Data::Scalar(_));
             let mut fields = if scalar {
@@ -3335,7 +3481,7 @@ impl Shell<'_> {
                 }
                 // zsh reads a length that does not parse as the start of
                 // modifiers, so a malformed one is an unknown modifier.
-                let l = self.scalar(l, fds).map_err(|e| {
+                let l = self.scalar_in_mode(l, fds, operand).map_err(|e| {
                     if e.message == "bad substitution" {
                         let c = l.chars().next().unwrap_or_default();
                         Fault::error(format!("unrecognized modifier `{c}'"))
@@ -3375,7 +3521,9 @@ impl Shell<'_> {
                 pat,
                 fds,
                 if op == b'/' {
-                    PatternUse::Replacement
+                    PatternUse::Replacement {
+                        quoted: quotes_stay,
+                    }
                 } else {
                     PatternUse::Word
                 },
@@ -3433,7 +3581,7 @@ impl Shell<'_> {
                     if let Some(range) = range {
                         *value = [
                             subject.slice(0..range.start),
-                            &self.scalar(repl, fds)?,
+                            &self.scalar_in_mode(repl, fds, operand)?,
                             subject.slice(range.end..count),
                         ]
                         .concat();
@@ -3452,7 +3600,7 @@ impl Shell<'_> {
                                     out.extend(subject.slice(i..end));
                                 }
                             } else {
-                                out.extend(self.scalar(repl, fds)?);
+                                out.extend(self.scalar_in_mode(repl, fds, operand)?);
                                 if !longest {
                                     out.extend(subject.slice(end..count));
                                     break;
@@ -4119,6 +4267,7 @@ impl Shell<'_> {
         &mut self,
         mut rest: &str,
         values: &mut [Vec<u8>],
+        operand: Mode,
         fds: &Descriptors,
     ) -> Result<()> {
         let mut budget = FIELD_BYTES;
@@ -4141,7 +4290,11 @@ impl Shell<'_> {
                 .ok_or_else(|| Fault::error("unrecognized modifier"))?;
             let (substitution, components, tail) = if matches!(m, b's' | b'S' | b'&') {
                 let (sub, tail) = modifiers::Substitution::parse(raw)?;
-                (Some(sub.with_global(prefix.global)), 0, tail)
+                (
+                    Some(sub.with_context(prefix.global, operand != Mode::Scalar)),
+                    0,
+                    tail,
+                )
             } else if b"PAachtreluqQ".contains(&m) {
                 let count = if matches!(m, b'h' | b't') {
                     raw[1..].bytes().take_while(u8::is_ascii_digit).count()
