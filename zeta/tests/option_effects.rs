@@ -189,6 +189,21 @@ fn hist_allow_clobber_keeps_the_bar_in_the_history() {
     }
 }
 
+#[test]
+fn ignore_eof_refuses_nine_ends_of_file() {
+    for (command, expected) in [("setopt", 9), ("unsetopt", 0)] {
+        let home = tempdir().unwrap();
+        let input = format!("unsetopt promptsp; {command} ignoreeof\nprint a\n");
+        let (out, err) = run_in(home.path(), &["-fi"], &input);
+        assert_eq!(out, "a\n");
+        assert_eq!(
+            err.matches("zsh: use 'exit' to exit.").count(),
+            expected,
+            "{err}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn bg_nice_lowers_the_priority_of_background_jobs() {
@@ -305,4 +320,18 @@ fn auto_resume_continues_a_job_by_its_name() {
         ],
     );
     assert_eq!(got, "[1]  + suspended  cat\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn flow_control_leaves_the_stop_key_to_the_terminal() {
+    for (command, expected) in [("setopt", ""), ("unsetopt", "got\n")] {
+        let got = typed(
+            &format!(
+                "stty ixon; stop() {{ print got >&3 }}; zle -N stop; bindkey '^S' stop; {command} flowcontrol"
+            ),
+            &[("<1>", "\x13\x11:\r"), ("<1>", "")],
+        );
+        assert_eq!(got, expected, "{command}");
+    }
 }

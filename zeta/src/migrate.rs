@@ -612,8 +612,8 @@ mod tests {
                     zmodload -i zsh/nosuch # comment setopt frob\n\
                     # setopt menu_complete\n\
                     echo 'setopt menu_complete' \"zmodload zsh/x\"; print '# set -o vi'\n\
-                    setopt extended_glob NO_MENU_COMPLETE frobnicate\n\
-                    unsetopt \"$opt\" ; set -o vi && set +o histignoredups\n\
+                    setopt extended_glob NO_GLOB_COMPLETE frobnicate\n\
+                    unsetopt \"$opt\" ; set -o pathdirs && set +o histignoredups\n\
                     zmodload -F zsh/stat b:zstat\n";
         fs::write(&rc, text).unwrap();
         let found = detect(&f.places);
@@ -629,10 +629,10 @@ mod tests {
                 (2, "zmodload zsh/nosuch: module not in zeta"),
                 (
                     5,
-                    "option NO_MENU_COMPLETE is kept as state only (no effect)"
+                    "option NO_GLOB_COMPLETE is kept as state only (no effect)"
                 ),
                 (5, "unknown option frobnicate"),
-                (6, "option vi is kept as state only (no effect)"),
+                (6, "option pathdirs is kept as state only (no effect)"),
             ]
         );
         let mut out = vec![];

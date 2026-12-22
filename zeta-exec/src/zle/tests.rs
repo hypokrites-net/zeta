@@ -170,6 +170,7 @@ fn cursor_form_local_to_nested_widget() {
             &format!(
                 r#"
             bindkey -v
+            unsetopt promptcr promptsp
             PS1=
             examine() {{ () {{ local CURSOR_FORM=inspect }} }}
             zle -N examine
@@ -269,7 +270,10 @@ fn terminal_integration_marks_commands_and_prompts() {
 // Only the six base64 characters of the application ID vary between runs.
 fn assert_x07_prompts(setup: &str, keys: &[u8], edits: [&str; 3]) {
     let mut s = session();
-    eval(&mut s, "bindkey -v; PS1='> '; RPS1=r; PS2='+ '; RPS2=");
+    eval(
+        &mut s,
+        "unsetopt promptcr promptsp; bindkey -v; PS1='> '; RPS1=r; PS2='+ '; RPS2=",
+    );
     eval(&mut s, setup);
     let mut t = Scripted {
         queries: true,
@@ -407,7 +411,9 @@ fn cursor_form_respects_base_and_extensions() {
         let mut s = session();
         eval(
             &mut s,
-            &format!("bindkey -v; zle_cursorform=( {config} ); .term.extensions=( {extensions} )"),
+            &format!(
+                "unsetopt promptcr promptsp; bindkey -v; zle_cursorform=( {config} ); .term.extensions=( {extensions} )"
+            ),
         );
         let mut t = Scripted::default();
         t.keys(b"exit\r");
@@ -741,6 +747,7 @@ fn ignored_suffix_stays_right_of_the_cursor_when_menu_completion_starts() {
     eval(
         &mut s,
         r#"
+        setopt completeinword
         _prefixes() { ISUFFIX=$SUFFIX SUFFIX=''; compadd -- file1 file2 }
         zle -C prefixes complete-word _prefixes
         bindkey '^I' prefixes
@@ -1988,7 +1995,7 @@ fn anchored_completion_keeps_common_suffix_and_reports_character_positions() {
     assert_eq!(s.shell.get("positions").unwrap().scalar(), b"6:12");
     eval(
         &mut s,
-        "_packages() { compadd -M 'r:|[.-]=**' -- notes-paper.pdf }",
+        "setopt completeinword; _packages() { compadd -M 'r:|[.-]=**' -- notes-paper.pdf }",
     );
     let mut t = Scripted::default();
     t.keys(b": ndf\x02\x02\t");
@@ -2525,7 +2532,7 @@ fn check_clipboard_output(keys: &str, payload: &str, expected: &str) {
     let mut s = session();
     eval(
         &mut s,
-        "export PS1= PS2= TERM=; .term.extensions=( -bracketed-paste -integration )",
+        "unsetopt promptcr promptsp; export PS1= PS2= TERM=; .term.extensions=( -bracketed-paste -integration )",
     );
     let mut t = Scripted {
         queries: true,
@@ -2802,7 +2809,7 @@ fn completion_specs_at_word_edges() {
         eval(
             &mut s,
             &format!(
-                "_item() {{ compadd -M '{spec}' -- {candidate}; }}; zle -C item .complete-word _item; bindkey '^I' item"
+                "setopt completeinword; _item() {{ compadd -M '{spec}' -- {candidate}; }}; zle -C item .complete-word _item; bindkey '^I' item"
             ),
         );
         let mut t = Scripted::default();
@@ -2992,3 +2999,4 @@ fn called_widget_becomes_lastwidget_unless_nolast() {
     assert!(err.contains("'nolast' expected after -f"), "{err:?}");
     assert!(err.contains("3:g\n"), "{err:?}");
 }
+mod options;

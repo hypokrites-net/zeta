@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 // One function, two functions, nested functions, a compound command at the
 // top level and an `exit` in a resumed function. `st''art` is echoed by the
 // terminal as typed but printed as `start`.
-const INPUT: &str = r#"PS1=''; print -r -- st''art
+const INPUT: &str = r#"PS1=''; unsetopt promptsp; print -r -- st''art
 one() { local x=first; /bin/sh -c 'kill -TSTP 0; exit 7'; print $x-$?; return 31; }
 two() { /bin/sh -c 'kill -TSTP 0'; print second-tail; }
 outer() { one; print outer-$?; }

@@ -79,6 +79,8 @@ pub struct History {
     rewrite_in_place: bool,
     /// CSH_JUNKIE_HISTORY: `!:1` is always about the previous event.
     junkie: bool,
+    /// HIST_BEEP: a motion that finds only copies of the line fails.
+    pub(crate) beep: bool,
     /// HIST_FCNTL_LOCK
     fcntl_lock: bool,
     entries: std::sync::Arc<Vec<Entry>>,
@@ -104,6 +106,7 @@ impl History {
         self.no_functions = enabled("histnofunctions");
         self.rewrite_in_place = !enabled("histsavebycopy");
         self.junkie = enabled("cshjunkiehistory");
+        self.beep = enabled("histbeep");
         self.fcntl_lock = enabled("histfcntllock");
     }
 

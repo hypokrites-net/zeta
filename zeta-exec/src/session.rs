@@ -491,6 +491,28 @@ impl Interactive {
             line.remove(end - 1);
         }
     }
+    /// PROMPT_SP for a prompt that no editor draws.
+    pub fn cooked_partial_line(&mut self) -> io::Result<()> {
+        if let Some(mark) = self.shell.partial_line_mark(&self.fds) {
+            platform::file(&self.fds, 2)?.write_all(mark.as_bytes())?;
+        }
+        Ok(())
+    }
+    /// IGNORE_EOF: answer an end of file with a message, up to the tenth in
+    /// a row. False when the shell shall end.
+    pub fn refuse_eof(&mut self, refusals: &mut u32) -> io::Result<bool> {
+        if !self.shell.options.contains_id(opt!("ignoreeof"))
+            || !self.shell.options.contains_id(opt!("interactive"))
+        {
+            return Ok(false);
+        }
+        *refusals += 1;
+        if *refusals >= crate::zle::EOF_REFUSALS {
+            return Ok(false);
+        }
+        writeln!(platform::file(&self.fds, 2)?, "{}", self.shell.exit_hint())?;
+        Ok(true)
+    }
     pub fn cooked_precmd(&mut self) {
         self.shell.run_hook("precmd", &[], &self.fds);
     }

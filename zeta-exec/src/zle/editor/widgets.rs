@@ -666,12 +666,24 @@ impl Editor {
                         }
                         return false;
                     }
-                    if !self.history(h, down, None) {
-                        if !w.contains("line") {
-                            break;
-                        }
+                    // vared without -h has no history to go to.
+                    if w.contains("line")
+                        && self.dispatch == Dispatch::Vared
+                        && h.entries().is_empty()
+                    {
                         self.line.cursor = p.min(self.line.text.len());
                         if !vi {
+                            return false;
+                        }
+                        break;
+                    }
+                    let event = self.line.event;
+                    let moved = self.step(h, down);
+                    if self.line.event == event {
+                        if w.contains("line") {
+                            self.line.cursor = p.min(self.line.text.len());
+                        }
+                        if moved == Some(false) && !vi {
                             return false;
                         }
                         break;

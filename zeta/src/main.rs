@@ -271,12 +271,16 @@ fn run(
         // Reading ahead here would steal data from a following shell read or child.
         let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
         let mut buffer = vec![];
+        let mut refusals = 0;
         while !session.exited() {
             let terminal = io::stdin().is_terminal();
             if buffer.is_empty() {
                 if terminal && session.editor_enabled() {
                     let result = session.edit(&mut zeta_exec::zle::Console::default());
                     return result.and(session.close()).map_err(io_error);
+                }
+                if terminal {
+                    session.cooked_partial_line().map_err(io_error)?;
                 }
                 session.cooked_precmd();
                 if session.exited() {
@@ -301,11 +305,15 @@ fn run(
                 buffer.append(&mut line);
             }
             if count == 0 && buffer.is_empty() {
+                if session.refuse_eof(&mut refusals).map_err(io_error)? {
+                    continue;
+                }
                 if io::stdin().is_terminal() && !session.confirm_eof().map_err(io_error)? {
                     continue;
                 }
                 break;
             }
+            refusals = 0;
             if buffer.ends_with(b"\r\n") {
                 buffer.truncate(buffer.len() - 2);
                 buffer.push(b'\n');

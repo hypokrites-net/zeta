@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: 0BSD
+//! What the options of the editor change. The expected lines and output are
+//! those of zsh 5.9.3 on a pseudoterminal, its attributes left out.
+use super::*;
+
+/// The session's terminal output for the typed keys, without attributes.
+fn screen(s: &mut Interactive, keys: &str) -> String {
+    let mut t = Scripted::default();
+    for part in keys.split('…') {
+        // The line is drawn before the next keys arrive.
+        t.events.push_back(Input::Resize);
+        t.keys(part.as_bytes());
+    }
+    s.edit(&mut t).unwrap();
+    without_attributes(&t.output)
+}
+
+/// A session where Tab completes files (`dir1`) and parameters by itself, or
+/// the words in `$W` through a function that logs what it was asked.
+fn completing(setup: &str) -> (Interactive, tempfile::TempDir) {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("dir1")).unwrap();
+    let mut s = session();
+    s.shell.cwd = dir.path().to_owned();
+    eval(
+        &mut s,
+        r#"
+        _words() {
+            compadd -- ${=W}
+            print -r -- "$PREFIX|$SUFFIX|$compstate[exact]|$compstate[to_end]|${(j.,.)words}|$CURRENT"
+        }
+        zle -C words .expand-or-complete _words
+        bindkey '^I' .expand-or-complete '^W' words
+        unset W
+        "#,
+    );
+    eval(&mut s, setup);
+    (s, dir)
+}
+
+/// The line, the cursor and the bells after `keys`.
+fn typed(s: &mut Interactive, keys: &str) -> (String, usize, usize) {
+    let mut t = Scripted::default();
+    t.keys(keys.as_bytes());
+    let (line, cursor) = play(s, &mut t, false);
+    let bells = t.output.iter().filter(|b| **b == 7).count();
+    (line, cursor, bells)
+}
+
+#[test]
+fn prompt_sp_marks_a_partial_line_and_prompt_cr_returns_the_carriage() {
+    let blanks = |n: usize| " ".repeat(n);
+    for (setup, expected) in [
+        ("", format!("%{}\r \r\r> ", blanks(39))),
+        ("PROMPT_EOL_MARK=", format!("{}\r\r\r> ", blanks(40))),
+        (
+            "PROMPT_EOL_MARK='<%B>'",
+            format!("<>{}\r  \r\r> ", blanks(38)),
+        ),
+        ("unsetopt promptsp", "\r> ".into()),
+        ("unsetopt promptcr", "> ".into()),
+    ] {
+        let mut s = session();
+        eval(&mut s, "TERM=xterm; PS1='> '");
+        eval(&mut s, setup);
+        let got = screen(&mut s, "\x04");
+        assert!(got.starts_with(&expected), "{setup}: {got:?}");
+    }
+    // A terminal that wraps at the last column itself gets a space less.
+    let mut s = session();
+    eval(&mut s, "TERM=unknown-terminal; PS1='> '");
+    let got = screen(&mut s, "\x04");
+    assert!(got.contains(&format!("{}\r", blanks(38))), "{got:?}");
+    assert!(!got.contains(&blanks(39)), "{got:?}");
+}
+
+#[test]
+fn prompt_cr_returns_the_carriage_at_a_continuation_too() {
+    for (command, expected) in [("setopt", "\r+ "), ("unsetopt", "+ ")] {
+        let mut s = session();
+        eval(&mut s, &format!("PS2='+ '; {command} promptcr"));
+        let got = screen(&mut s, "{\r\x03\x04");
+        let (_, rest) = got.split_once("\r\r\n").unwrap();
+        assert!(rest.starts_with(expected), "{command}: {got:?}");
+    }
+}
+
+#[test]
+fn ignore_eof_answers_with_a_message_until_the_tenth_time() {
+    let hint = "zsh: use 'exit' to exit.";
+    let count = |setup: &str, keys: &str| {
+        let mut s = session();
+        eval(&mut s, setup);
+        let mut t = Scripted::default();
+        t.keys(keys.as_bytes());
+        s.edit(&mut t).unwrap();
+        let out = String::from_utf8_lossy(&t.output).into_owned();
+        (
+            out.matches(hint).count(),
+            out.matches('\x07').count(),
+            t.events.len(),
+        )
+    };
+    let keys = |n: usize| "\x04".repeat(n);
+    assert_eq!(count("unsetopt ignoreeof", &keys(12)), (0, 0, 11));
+    assert_eq!(count("setopt ignoreeof", &keys(12)), (10, 10, 2));
+    // A command starts the count again.
+    let again = format!("{}:\r{}", keys(9), keys(12));
+    assert_eq!(count("setopt ignoreeof", &again), (19, 19, 2));
+    // A widget of the user's own gets the key.
+    let own = "setopt ignoreeof; own() { zle -U x }; zle -N own; bindkey '^D' own";
+    assert_eq!(count(own, "\x04").0, 0);
+    let login = "setopt ignoreeof; unsetopt promptsp";
+    let mut s = session();
+    eval(&mut s, login);
+    s.shell.options.insert("login");
+    assert!(screen(&mut s, "\x04").contains("zsh: use 'logout' to logout."));
+}
+
+#[test]
+fn ignore_eof_keeps_the_prompt_on_its_line() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "setopt ignoreeof; unsetopt promptsp promptcr; PS1='> '",
+    );
+    let got = screen(&mut s, "\x04…:\r");
+    assert!(
+        got.starts_with("> \x07\r\r\nzsh: use 'exit' to exit.\x1b[1A\r\x1b[2C\r> :\r\r\n\x1b[J"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn transient_rprompt_leaves_no_right_prompt_behind() {
+    for (command, expected) in [("setopt", ":\x1b[K\r\r\n"), ("unsetopt", ":\r\r\n")] {
+        let mut s = session();
+        eval(
+            &mut s,
+            &format!("PS1='> '; RPS1=right; {command} transientrprompt"),
+        );
+        let got = screen(&mut s, ":\r");
+        assert!(got.contains("right"), "{command}: {got:?}");
+        assert!(got.contains(expected), "{command}: {got:?}");
+    }
+}
+
+#[test]
+fn emacs_and_vi_select_the_keymap() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "show() { print $options[emacs] $options[vi] $(bindkey -lL main) }
+        setopt vi; show; setopt emacs; show; set -o vi; show; unsetopt vi; show
+        setopt vi; bindkey -e; show
+        emulate zsh -c 'setopt vi' 2>/dev/null; print $?; show",
+    );
+    assert_eq!(
+        output(&s, 1),
+        "off on bindkey -A viins main\non off bindkey -A emacs main\n\
+         off on bindkey -A viins main\noff off bindkey -A viins main\n\
+         off on bindkey -A emacs main\n1\noff on bindkey -A emacs main\n"
+    );
+}
+
+#[test]
+fn hist_beep_rings_when_only_copies_of_the_line_are_left() {
+    for (setup, bells) in [
+        ("setopt histignoredups histbeep", 1),
+        ("setopt histignoredups; unsetopt histbeep", 0),
+        ("unsetopt histignoredups; setopt histbeep", 0),
+    ] {
+        for up in ["\x10", "\x1b[A"] {
+            let mut s = session();
+            eval(&mut s, setup);
+            eval(&mut s, "print -s ': a'");
+            assert_eq!(typed(&mut s, &format!(": a{up}")), (": a".into(), 3, bells));
+        }
+    }
+    // An event equal to the line is passed over.
+    let mut s = session();
+    eval(
+        &mut s,
+        "setopt histignoredups; print -s ': b'; print -s ': a'",
+    );
+    assert_eq!(typed(&mut s, ": a\x10").0, ": b");
+    assert_eq!(typed(&mut s, "\x10\x10\x10\x10"), (": b".into(), 3, 0));
+}
+
+#[test]
+fn sun_keyboard_hack_drops_a_stray_backquote() {
+    let mut s = session();
+    eval(&mut s, "setopt sunkeyboardhack");
+    screen(&mut s, "print a`\rprint `print b`\r");
+    assert_eq!(output(&s, 1), "a\nb\n");
+    let mut s = session();
+    eval(&mut s, "unsetopt sunkeyboardhack");
+    screen(&mut s, "print a`\r\x03print c\r");
+    assert_eq!(output(&s, 1), "c\n");
+}
+
+#[test]
+fn list_beep_rings_while_the_word_is_ambiguous() {
+    for (setup, bells) in [
+        ("setopt listbeep", [0, 1, 2]),
+        ("unsetopt listbeep", [0, 0, 0]),
+        // Without LIST_AMBIGUOUS the list comes with the common prefix.
+        ("setopt listbeep; unsetopt listambiguous", [1, 1, 2]),
+    ] {
+        let (mut s, _dir) = completing(setup);
+        eval(&mut s, "W='foobar foobaz'");
+        let got =
+            [("x foo\x17", 7), ("x fooba\x17", 7), ("x fooba\x17\x17", 8)].map(|(keys, cursor)| {
+                let (_, at, bells) = typed(&mut s, keys);
+                assert_eq!(at, cursor, "{setup} {keys:?}");
+                bells
+            });
+        assert_eq!(got, bells, "{setup}");
+    }
+}
+
+#[test]
+fn menu_complete_takes_the_first_match_at_once() {
+    for (command, lines) in [
+        ("setopt", ["x foobar", "x foobaz", "x foobar"]),
+        ("unsetopt", ["x fooba", "x fooba", "x foobar"]),
+    ] {
+        let (mut s, _dir) = completing(&format!("{command} menucomplete; W='foobar foobaz'"));
+        for (i, line) in lines.iter().enumerate() {
+            let keys = format!("x foo{}", "\x17".repeat(i + 1));
+            assert_eq!(typed(&mut s, &keys).0, *line, "{command} {i}");
+        }
+    }
+}
+
+#[test]
+fn complete_in_word_works_from_the_cursor() {
+    let back = "\x02\x02\x17";
+    for (command, words, keys, line, cursor, asked) in [
+        (
+            "setopt",
+            "foobar foobaz",
+            "x fooar",
+            "x foobar ",
+            9,
+            "foo|ar",
+        ),
+        (
+            "unsetopt",
+            "foobar foobaz",
+            "x fooar",
+            "x fooar",
+            5,
+            "fooar|",
+        ),
+        ("setopt", "foobar foobaz", "x fooba", "x fooba", 5, "foo|ba"),
+        (
+            "unsetopt",
+            "foobar foobaz",
+            "x fooba",
+            "x fooba",
+            7,
+            "fooba|",
+        ),
+        ("unsetopt", "foobar", "x foob", "x foobar ", 9, "foob|"),
+    ] {
+        let (mut s, _dir) = completing(&format!("{command} completeinword; W='{words}'"));
+        let (got, at, _) = typed(&mut s, &format!("{keys}{back}"));
+        assert_eq!((got.as_str(), at), (line, cursor), "{command} {keys}");
+        assert!(output(&s, 1).starts_with(&format!("{asked}|")), "{asked}");
+    }
+    // The closing quote stays outside the word; a whole word that is no
+    // parameter's name has no matches.
+    for (keys, line) in [
+        ("x \"fo\"\x02\x02\x17", "x \"foobar\" "),
+        ("x ${pva}z\x02\x02\t", "x ${pva}z"),
+    ] {
+        let (mut s, _dir) = completing("W=foobar; pval=1");
+        let got = typed(&mut s, keys).0;
+        assert_eq!(got.trim_end(), line.trim_end(), "{keys:?}");
+    }
+}
+
+#[test]
+fn always_to_end_lets_a_menu_from_inside_a_word_drop_its_slash() {
+    for (setup, end, line) in [
+        ("setopt alwaystoend", "match", "x dir1 "),
+        ("unsetopt alwaystoend", "single", "x dir1/ "),
+    ] {
+        let (mut s, _dir) = completing(&format!("setopt menucomplete; {setup}"));
+        eval(
+            &mut s,
+            "_dirs() { compadd -f -- dir1 dir2; print $compstate[to_end] }
+            zle -C words .expand-or-complete _dirs",
+        );
+        fs::create_dir(s.shell.cwd.join("dir2")).unwrap();
+        assert_eq!(typed(&mut s, "x di\x02\x17 ").0, line, "{setup}");
+        assert_eq!(output(&s, 1), format!("{end}\n"));
+        assert_eq!(typed(&mut s, "x di\x17 ").0, "x dir1 ");
+    }
+}
+
+#[test]
+fn rec_exact_accepts_a_word_that_others_begin_with() {
+    for (command, lines) in [
+        ("setopt", ["x foo ", "x foo", "x foo"]),
+        ("unsetopt", ["x foo", "x foo", "x foo"]),
+    ] {
+        let (mut s, _dir) = completing(&format!("{command} recexact; W='foo foobar'"));
+        // What completion itself inserted is not taken for the user's word.
+        for (keys, line) in ["x foo\x17", "x fo\x17", "x fo\x17\x17"].iter().zip(lines) {
+            assert_eq!(typed(&mut s, keys).0, line, "{command} {keys:?}");
+        }
+        let exact = if command == "setopt" { "accept" } else { "" };
+        assert!(output(&s, 1).starts_with(&format!("foo||{exact}|match|")));
+    }
+}
+
+#[test]
+fn complete_aliases_keeps_the_alias_in_the_words() {
+    for (command, words) in [("setopt", "q,|2"), ("unsetopt", "echo,hi,|3")] {
+        let (mut s, _dir) = completing(&format!("{command} completealiases; W=abc"));
+        eval(&mut s, "alias q='echo hi'");
+        assert_eq!(typed(&mut s, "q \x17").0, "q abc ");
+        // The word being completed is itself never expanded.
+        typed(&mut s, "q\x17");
+        assert_eq!(output(&s, 1), format!("|||match|{words}\nq|||match|q|1\n"));
+    }
+}
+
+#[test]
+fn completed_parameters_and_directories_get_removable_endings() {
+    let defaults = [
+        ("$mydi\t", "$mydir/"),
+        ("$pva\t", "$pval "),
+        ("$pva\t:", "$pval:"),
+        ("$pva\t[", "$pval["),
+        ("$pva\t-", "$pval -"),
+        ("$pva\t}", "$pval }"),
+        ("$pva\t ", "$pval "),
+        ("$pva\t;", "$pval;"),
+        ("$pva\t|", "$pval|"),
+        ("${pva\t", "${pval} "),
+        ("${pva\t:", "${pval:"),
+        ("${pva\t#", "${pval#"),
+        ("${pva\t,", "${pval} ,"),
+        ("${mydi\t", "${mydir}/"),
+        ("${mydi\t:", "${mydir:"),
+        ("$yar\t", "$yarr "),
+        ("$nodi\t", "$nodir "),
+        ("$mydi\t:", "$mydir:"),
+        ("$mydi\t/", "$mydir/"),
+        ("$mydi\t ", "$mydir "),
+        ("$mydi\tq", "$mydir/q"),
+        ("di\t", "dir1/"),
+        ("di\t ", "dir1 "),
+        ("di\t/", "dir1/"),
+        ("di\t;", "dir1;"),
+        ("di\t|", "dir1|"),
+        ("di\tq", "dir1/q"),
+    ];
+    for (option, changed) in [
+        ("", &[][..]),
+        (
+            "autoparamkeys",
+            &[
+                ("$pva\t:", "$pval :"),
+                ("$pva\t[", "$pval ["),
+                ("${pva\t:", "${pval} :"),
+                ("${pva\t#", "${pval} #"),
+                ("${mydi\t:", "${mydir}/:"),
+                ("$mydi\t:", "$mydir/:"),
+            ],
+        ),
+        (
+            "autoparamslash",
+            &[
+                ("$mydi\t", "$mydir "),
+                ("${mydi\t", "${mydir} "),
+                ("$mydi\t/", "$mydir /"),
+                ("$mydi\tq", "$mydir q"),
+            ],
+        ),
+        (
+            "autoremoveslash",
+            &[
+                ("$mydi\t/", "$mydir//"),
+                ("$mydi\t ", "$mydir/ "),
+                ("di\t ", "dir1/ "),
+                ("di\t/", "dir1//"),
+                ("di\t;", "dir1/;"),
+                ("di\t|", "dir1/|"),
+            ],
+        ),
+    ] {
+        let (mut s, dir) = completing("pval=abc; yarr=(a b); nodir=/nonexist");
+        let path = String::from_utf8(crate::word::directory_bytes(dir.path())).unwrap();
+        eval(&mut s, &format!("mydir='{path}'"));
+        if !option.is_empty() {
+            eval(&mut s, &format!("unsetopt {option}"));
+        }
+        for (keys, line) in defaults {
+            let line = changed.iter().find(|c| c.0 == keys).map_or(line, |c| c.1);
+            let got = typed(&mut s, &format!("x {keys}")).0;
+            assert_eq!(got, format!("x {line}"), "no {option}: {keys:?}");
+        }
+    }
+}
+
+#[test]
+fn an_accepted_directory_loses_the_slash_completion_added() {
+    for (command, line) in [("setopt", "dir1"), ("unsetopt", "dir1/")] {
+        let (mut s, _dir) = completing(&format!("{command} autoremoveslash"));
+        screen(&mut s, "print di\t\r");
+        assert_eq!(output(&s, 1), format!("{line}\n"), "{command}");
+    }
+}

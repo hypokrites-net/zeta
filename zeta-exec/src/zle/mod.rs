@@ -197,6 +197,8 @@ pub(super) struct Redisplay {
     regions: Vec<Vec<u8>>,
     hlgroups: Option<std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>,
     palette: Palette,
+    /// TRANSIENT_RPROMPT: the line is done, take its right prompt away.
+    no_right: bool,
 }
 
 impl Redisplay {
@@ -237,6 +239,7 @@ impl Redisplay {
             regions: e.regions.clone(),
             hlgroups,
             palette,
+            no_right: false,
         }
     }
 
@@ -275,6 +278,7 @@ impl Redisplay {
             key_span!(Regions);
             display.set_regions_with(&self.regions, self.hlgroups.as_deref(), &self.palette);
         }
+        let right = if self.no_right { "" } else { right };
         display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
     }
 }
@@ -381,6 +385,33 @@ impl Shell<'_> {
             || default.into(),
             |d| String::from_utf8_lossy(&d.scalar()).into_owned(),
         )
+    }
+    /// What IGNORE_EOF answers to an end of file.
+    pub(crate) fn exit_hint(&self) -> &'static str {
+        if self.options.contains("login") {
+            "zsh: use 'logout' to logout."
+        } else {
+            "zsh: use 'exit' to exit."
+        }
+    }
+    /// PROMPT_SP (Src/utils.c, preprompt): the mark of a partial line, spaces
+    /// up to the margin so that the cursor wraps only after such a line, and
+    /// spaces over the mark where it did not.
+    pub(crate) fn partial_line_mark(&mut self, fds: &Descriptors) -> Option<String> {
+        if !self.options.contains("promptsp") || !self.options.contains("promptcr") {
+            return None;
+        }
+        let mark = self.setting("PROMPT_EOL_MARK", "%B%S%#%s%b");
+        let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+        let mark = self.with_prompt(false, columns, fds, |prompt| prompt.expand(&mark));
+        let width = display::width(&mark);
+        // A terminal that wraps at once would leave an empty line.
+        let late = self
+            .terminal_entry()
+            .get(b"xenl")
+            .is_some_and(|v| v == b"yes");
+        let fill = columns.saturating_sub(width + usize::from(!late));
+        Some(format!("{mark}{:fill$}\r{:width$}\r", "", ""))
     }
     pub(super) fn prompts(
         &mut self,
@@ -1565,10 +1596,25 @@ fn perform<T: Terminal>(
         }
     }
     let repeat_change = w == "vi-repeat-change" && !shell.widgets.contains_key(&w);
+    // A widget of the user's own answers the end-of-file key itself.
+    let user = shell.widgets.contains_key(&w);
+    let eof_hint = (shell.options.contains("ignoreeof") && !user).then(|| shell.exit_hint());
     let e = shell.editor.as_mut().unwrap();
     // Raw input disables the terminal driver's interrupt character.
     if e.keys == [3] && matches!(w.as_str(), "undefined-key" | "self-insert") {
         w = "send-break".into();
+    }
+    if e.keys == [4]
+        && e.line.text.is_empty()
+        && e.prebuffer.is_empty()
+        && !e.ignore_eof
+        && let Some(hint) = eof_hint
+    {
+        e.message = hint.into();
+        e.eof_refused = true;
+        e.result = Outcome::Eof;
+        bell(t)?;
+        return Ok(true);
     }
     if e.keys == [4]
         && e.line.text.is_empty()
@@ -1581,25 +1627,7 @@ fn perform<T: Terminal>(
     }
     let old = e.line.clone();
     e.base = Some(old.clone());
-    if let Some((at, suffix)) = e.auto_suffix.take()
-        && at == e.line.cursor
-        && at > 0
-        && e.line.text.get(at - 1) == Some(&suffix)
-        && (w == "self-insert" && (e.keys == b" " || suffix == '/' && e.keys == b"/")
-            || matches!(
-                w.as_str(),
-                "backward-word"
-                    | "forward-word"
-                    | "backward-char"
-                    | "forward-char"
-                    | "beginning-of-line"
-                    | "end-of-line"
-                    | "backward-kill-word"
-                    | "kill-word"
-            ))
-    {
-        e.line.splice(at - 1..at, &[]);
-    }
+    e.remove_suffix(&w, user);
     if repeat_change {
         if let Some(keys) = e.repeat_change() {
             decoder.push(&keys);
@@ -1681,6 +1709,9 @@ fn perform<T: Terminal>(
     e.last = w;
     Ok(true)
 }
+/// With IGNORE_EOF, the end of file that ends the shell all the same.
+pub const EOF_REFUSALS: u32 = 10;
+
 impl Interactive {
     /// Run one interactive shell on the provided terminal; restore cooked modes
     /// before submitting every command so child processes inherit normal input.
@@ -1694,9 +1725,16 @@ impl Interactive {
         let mut query = term.supports_queries();
         self.shell.options.insert("zle");
         self.shell.modules.resolve('b', "zle");
+        let mut refusals = 0;
         while self.shell.jump != Some(Jump::Exit) {
             if pre.is_empty() {
                 self.shell.editor_dimensions(term.size()?);
+                // The message about ^D is still below the last prompt.
+                if refusals == 0
+                    && let Some(mark) = self.shell.partial_line_mark(&self.fds)
+                {
+                    term.write_cooked(mark.as_bytes())?;
+                }
                 self.shell.notify_jobs(&self.fds);
                 let revision = self.shell.fd_revision;
                 self.shell.run_hook("precmd", &[], &self.fds);
@@ -1760,6 +1798,7 @@ impl Interactive {
                     .unwrap_or_default();
                 integration = terminal::Integration::new(term.supports_queries(), &extensions);
                 term.bracketed_paste(!extensions.iter().any(|s| s == b"-bracketed-paste"));
+                term.flow_control(self.shell.options.contains("flowcontrol"));
                 term.enter()?;
                 if std::mem::take(&mut query) {
                     terminal::query(term, &mut self.shell, &self.fds, &mut decoder, extensions)?;
@@ -1767,6 +1806,9 @@ impl Interactive {
                 let size = term.size()?;
                 self.shell.editor_dimensions(size);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
+                if self.shell.options.contains("promptcr") {
+                    term.write(b"\r")?;
+                }
                 integration.begin_prompt(term, !pre.is_empty())?;
                 // On a terminal without clear-to-EOL, blank the initial cell
                 // of an empty prompt and return to the editing column.
@@ -1778,6 +1820,7 @@ impl Interactive {
                 }
                 let mut display = Display::default();
                 display.mark_right = integration.prompt;
+                display.message_below = refusals > 0;
                 if integration.prompt {
                     // The prompt markers already reset attributes where zsh
                     // does, between the prompt start and its first text.
@@ -1817,7 +1860,9 @@ impl Interactive {
                         .then(|| self.shell.hlgroups.0.clone());
                     let e = self.shell.editor.as_mut().unwrap();
                     if !e.deferred_paint {
-                        let frame = Redisplay::take(e, last_prompt, hlgroups, palette);
+                        let done = e.result != Outcome::Editing || exiting;
+                        let mut frame = Redisplay::take(e, last_prompt, hlgroups, palette);
+                        frame.no_right = done && self.shell.options.contains("transientrprompt");
                         self.shell
                             .paint_frame(&self.fds, term, &frame, &mut paint)?;
                     }
@@ -1859,7 +1904,18 @@ impl Interactive {
                     .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
                 cursor.lock().unwrap().reset(term)?;
                 let fds = &self.fds;
-                self.shell.transformed(fds, term, |t| display.finish(t))
+                let refused = self
+                    .shell
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.eof_refused && refusals + 1 < EOF_REFUSALS);
+                self.shell.transformed(fds, term, |t| {
+                    if refused {
+                        display.rewind(t)
+                    } else {
+                        display.finish(t)
+                    }
+                })
             })();
             let keys = if modkeys {
                 term.write(b"\x1b[>4m")
@@ -1884,6 +1940,13 @@ impl Interactive {
                     pre.clear();
                     continue;
                 }
+                Outcome::Eof if e.eof_refused => {
+                    refusals += 1;
+                    if refusals >= EOF_REFUSALS {
+                        break;
+                    }
+                    continue;
+                }
                 Outcome::Eof if pre.is_empty() => {
                     if self.confirm_eof()? {
                         break;
@@ -1898,6 +1961,7 @@ impl Interactive {
                 }
                 _ => {}
             }
+            refusals = 0;
             let cwd = integration.pwd.then(|| self.shell.cwd.clone());
             let mut started = false;
             let submitted =
@@ -2251,6 +2315,7 @@ impl Shell<'_> {
         let cursor = std::sync::Mutex::new(cursor::Cursor::new(self));
         let mut decoder = Decoder::default();
         let run = (|| -> io::Result<()> {
+            term.flow_control(self.options.contains("flowcontrol"));
             term.enter()?;
             term.start_input()?;
             let size = term.size()?;
