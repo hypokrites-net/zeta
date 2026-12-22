@@ -186,6 +186,145 @@ fn conpty_comptest(source: &str) -> io::Result<String> {
     Ok(source.replace(old, &format!("{CONPTY_ROW_ENDS}\n{old}")))
 }
 
+const SCREEN_MARKER: &str = "<XTASK-ZLE-READY>";
+
+pub(super) fn screen_filter(styled: bool) -> io::Result<()> {
+    use io::Write;
+    let raw = runner::read_output(io::stdin().lock())?;
+    let text = zeta_exec::zle::replay_screen(&raw, SCREEN_MARKER, styled)?;
+    io::stdout().write_all(text.as_bytes())
+}
+
+fn replace_section(
+    source: &mut String,
+    start: &str,
+    end: &str,
+    replacement: &str,
+) -> io::Result<()> {
+    let (offset, rest) = source
+        .find(start)
+        .map(|pos| (pos, &source[pos..]))
+        .ok_or_else(|| io::Error::other(format!("missing suite driver section {start:?}")))?;
+    let end = rest
+        .find(end)
+        .ok_or_else(|| io::Error::other(format!("missing suite driver section end {end:?}")))?;
+    source.replace_range(offset..offset + end, replacement);
+    Ok(())
+}
+
+fn conpty_highlight(source: &str) -> io::Result<String> {
+    let mut source = source.replace("\r\n", "\n");
+    // The first marker is written after the editor enters raw mode. Accept
+    // the refreshed line before taking the screenshot at the next prompt.
+    // The private driver gives the same widget input to the unmodified shell.
+    let capture = r#"
+    zpty_enable_zle() {
+      zpty -w zsh 'tcfunc() { REPLY=""; }'
+      zpty -w zsh 'zle-line-init() { printf "%s\r\n" "<XTASK-ZLE-READY>"; }; zle -N zle-line-init'
+      zpty -w zsh '_xtask_capture() { zle -R; zle .accept-line; }; zle -N _xtask_capture; bindkey "^Zq" _xtask_capture'
+      zpty -w zsh "setopt zle; zle -T tc tcfunc"
+      zpty -r -m zsh _xtask_open '*<XTASK-ZLE-READY>' || return 1
+    }
+    zpty_line() {
+      local frame
+      zpty -n -w zsh $'\C-Zq'
+      zpty -r -m zsh frame '*<XTASK-ZLE-READY>' || return 1
+      print -rn -- "$_xtask_open$frame" | "$ZETA_TEST_XTASK" conpty-screen "${2:-plain}"
+    }
+    zpty_stop() {
+      zpty -d zsh
+    }
+"#;
+    replace_section(
+        &mut source,
+        "    zpty_enable_zle() {",
+        "  else\n    ZTST_unimplemented=",
+        capture.trim_start_matches('\n'),
+    )?;
+    // Use actual terminal colours on ConPTY. The replay prints the indexed
+    // colour probes in the same notation as the upstream zle_highlight codes.
+    let probe = r#"      zpty -w zsh 'zle_highlight=( fg_start_code:"CDE|3" fg_end_code:"|" bg_start_code:"BCDE|4" bg_end_code:"|" )'"#;
+    if !source.lines().any(|line| line == probe) {
+        return Err(io::Error::other("missing zle_highlight colour probes"));
+    }
+    source = source.replace(&format!("{probe}\n"), "");
+    // A NUL typed into the Windows console is discarded. Quote the shell
+    // command on the sending side so eval receives the original bytes.
+    let input = r#"      zpty ${${(M)2:#nonl}:+-n} -w zsh "$1""#;
+    let quoted = r#"      if [[ $1 == *$'\0'* ]]; then
+        zpty -w zsh "eval ${(qqqq)1}"
+      else
+        zpty ${${(M)2:#nonl}:+-n} -w zsh "$1"
+      fi"#;
+    if !source.lines().any(|line| line == input) {
+        return Err(io::Error::other("missing highlight suite input function"));
+    }
+    source = source.replace(input, quoted);
+    // A second reset before the first cell has the same screen effect.
+    Ok(source.replace("\n>0m0m", "\n>0m"))
+}
+
+fn conpty_incarg(source: &str) -> io::Result<String> {
+    let mut source = source.replace("\r\n", "\n");
+    // Each finish widget gives the next prompt a fresh identity. A repaint
+    // of the preceding prompt cannot release the next burst of input.
+    let finish = r#"
+  print -r -- "<XTASK-REPORT-END>"
+  (( ++_xtask_prompt ))
+  PS1="<XTASK-IDLE:${_xtask_prompt}><PROMPT>"
+  zle accept-line
+}
+"#;
+    replace_section(
+        &mut source,
+        "  zle accept-line\n}\nesc-finish () {",
+        "esc-finish () {",
+        finish.trim_start_matches('\n'),
+    )?;
+
+    // The report has its own delimiter, so it can stay on the current screen.
+    // Clearing here can repaint an old prompt after the report.
+    source = source.replace(
+        "  zle clear-screen\n  zle redisplay\n  print -lr \"<WIDGET><finish>\"",
+        "  print -lr \"<WIDGET><finish>\"",
+    );
+    source = source
+        .replace(r#"bindkey "^Zz" zle-finish"#, r#"bindkey "^Xz" zle-finish"#)
+        .replace(
+            r#"bindkey -a "^Zz" zle-finish"#,
+            r#"bindkey -a "^Xz" zle-finish"#,
+        );
+    let run = r#"
+zpty_run() {
+  local code="$*"
+  (( ++_xtask_read_prompt ))
+  zpty -w zsh "eval ${(qq)code}; _xtask_prompt=$_xtask_read_prompt; PS1='<XTASK-IDLE:$_xtask_read_prompt><PROMPT>'"
+  zpty_read log "*<XTASK-IDLE:${_xtask_read_prompt}><PROMPT>"
+}
+"#;
+    replace_section(&mut source, "zpty_run() {", "comptesteval () {", run)?;
+    let zletest = format!(
+        r#"
+zletest () {{
+  local log
+  local -i beeps
+  # X05 supplies one key burst per edit. Send its finish key on the same
+  # write and wait for the next editor entry before sending any more input.
+  (( $# == 1 )) || {{ print -u2 'X05 capture requires one key burst'; return 1; }}
+  (( ++_xtask_read_prompt ))
+  zpty -n -w zsh "$1"$'\C-Xz'
+  zpty_read log "*<WIDGET><finish>*<XTASK-REPORT-END>*<XTASK-IDLE:${{_xtask_read_prompt}}><PROMPT>" || return 1
+  log=${{log%%<XTASK-REPORT-END>*}}
+{CONPTY_ROW_ENDS}
+  (( beeps = "${{#${{(@As.<BEEP>.)log}}}}" - 1 )) && print "BEEP: $beeps"
+  print -lr "${{(@)${{(@ps:\r\n:)log##*<WIDGET><finish>}}[2,-2]}}"
+}}
+"#
+    );
+    replace_section(&mut source, "zletest () {", "\ncsi=", &zletest)?;
+    Ok(source)
+}
+
 fn timeout(value: Option<&OsStr>) -> io::Result<Duration> {
     let Some(value) = value else {
         return Ok(Duration::from_secs(300));
@@ -347,7 +486,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
         suites,
         |suite| {
             let start = Instant::now();
-            let test = dir.join(format!("{suite}.ztst"));
+            let mut test = dir.join(format!("{suite}.ztst"));
             let declared = declared_cases(&fs::read(&test)?);
             let mut ok = true;
             let mut candidate_skipped = false;
@@ -373,15 +512,25 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     "\"$ZETA_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
                     "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout.norm; then"
                 )))?;
-                } else if cfg!(windows) && suite.starts_with('Y') {
+                } else if cfg!(windows) && label == "zeta" && suite == "X04zlehighlight" {
+                    let adapted = work.path().join("X04zlehighlight.ztst");
+                    fs::write(&adapted, conpty_highlight(&fs::read_to_string(&test)?)?)?;
+                    fs::write(&script, &source)?;
+                    test = adapted;
+                } else if cfg!(windows)
+                    && (suite.starts_with('Y') || label == "zeta" && suite == "X05zleincarg")
+                {
                     let setting = "ZTST_comptest=$ZTST_srcroot/Test/comptest";
                     if !source.lines().any(|line| line == setting) {
                         return Err(io::Error::other("unrecognized ztst comptest setting"));
                     }
-                    fs::write(
-                        work.path().join("comptest"),
-                        conpty_comptest(&fs::read_to_string(dir.join("comptest"))?)?,
-                    )?;
+                    let comptest = fs::read_to_string(dir.join("comptest"))?;
+                    let comptest = if suite == "X05zleincarg" {
+                        conpty_incarg(&comptest)?
+                    } else {
+                        conpty_comptest(&comptest)?
+                    };
+                    fs::write(work.path().join("comptest"), comptest)?;
                     fs::write(
                         &script,
                         source.replace(setting, "ZTST_comptest=$ZETA_TEST_WORK/comptest"),
@@ -1163,4 +1312,31 @@ fn xpassed_suite_is_counted_separately_and_reported() {
     .unwrap();
     assert!(success);
     assert_eq!(lines, ["0/1 suites passed, 1 xpassed, 0 skipped, 0 failed"]);
+}
+
+#[test]
+fn screen_comparison_preserves_colour_attribute_and_column() {
+    let make = |style: &str, col: u8| {
+        let stream = format!(
+            "\x1b[2J\x1b[2;1H{SCREEN_MARKER}\r\n\x1b[?25l\x1b[3;1H\x1b[34mold\x1b[3;1H\x1b[2K\x1b[3;{col}H\x1b[{style}mhi\x1b[?25h\x1b[0m\x1b[4;1H{SCREEN_MARKER}"
+        );
+        zeta_exec::zle::replay_screen(stream.as_bytes(), SCREEN_MARKER, true).unwrap()
+    };
+    let want = "0m1mCDE|31|hi\n";
+    assert_eq!(make("1;31", 1), want);
+    assert_ne!(make("1;32", 1), want);
+    assert_ne!(make("31", 1), want);
+    assert_ne!(make("1;31", 2), want);
+}
+
+#[test]
+fn screen_replay_scrolls_erases_lines_and_ends_a_style() {
+    let show = |body: &str, styled| {
+        let stream = format!("\x1b[2J{SCREEN_MARKER}{body}{SCREEN_MARKER}");
+        zeta_exec::zle::replay_screen(stream.as_bytes(), SCREEN_MARKER, styled).unwrap()
+    };
+    let scrolled = "\x1b[24;1Hlast\r\nnext\x1b[23;1H\x1b[2KL\x1b[24;1H\r\n";
+    assert_eq!(show(scrolled, false), "L\nnext\n");
+    let coloured = "\x1b[2;1H\x1b[31ma\x1b[0mb\r\n";
+    assert_eq!(show(coloured, true), "0mCDE|31|a0mb\n");
 }

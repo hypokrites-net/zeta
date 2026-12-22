@@ -2211,14 +2211,12 @@ fn prompt_attributes_track_independent_changes_per_expansion() {
 // Captured writes are applied to an xterm-style automargin with the eat-newline
 // glitch: a graphic in the last column arms a pending wrap, and the next graphic
 // continues on the following row. A carriage return cancels that wrap.
-#[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct PaintCell {
     ch: char,
     style: String,
 }
 
-#[cfg(test)]
 impl PaintCell {
     fn blank() -> Self {
         Self {
@@ -2254,7 +2252,6 @@ impl Terminal for FakeTerm {
     }
 }
 
-#[cfg(test)]
 struct Screen {
     width: usize,
     rows: Vec<Vec<PaintCell>>,
@@ -2263,9 +2260,9 @@ struct Screen {
     pending: bool,
     style: String,
     pen: Pen,
+    height: Option<usize>,
 }
 
-#[cfg(test)]
 impl Screen {
     fn new(width: usize) -> Self {
         Self {
@@ -2276,6 +2273,7 @@ impl Screen {
             pending: false,
             style: String::new(),
             pen: Pen::default(),
+            height: None,
         }
     }
     fn ensure(&mut self, row: usize) {
@@ -2283,13 +2281,35 @@ impl Screen {
             self.rows.push(vec![PaintCell::blank(); self.width.max(1)]);
         }
     }
+    fn next_row(&mut self) {
+        self.row += 1;
+        if self.height == Some(self.row) {
+            self.ensure(self.row - 1);
+            self.rows.remove(0);
+            self.row -= 1;
+        }
+    }
+
     fn feed(&mut self, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\u{1b}' {
-                if chars.next() != Some('[') {
-                    continue;
+                match chars.next() {
+                    Some('[') => {}
+                    Some(']' | 'P' | 'X' | '^' | '_') => {
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' || c == '\x1b' && chars.next_if_eq(&'\\').is_some() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    Some('(' | ')') => {
+                        chars.next();
+                        continue;
+                    }
+                    _ => continue,
                 }
                 let mut params = String::new();
                 for item in chars.by_ref() {
@@ -2308,8 +2328,17 @@ impl Screen {
             }
             if ch == '\n' {
                 self.pending = false;
-                self.row += 1;
+                self.next_row();
                 self.ensure(self.row);
+                continue;
+            }
+            if matches!(ch, '\t' | '\x08') {
+                self.col = if ch == '\t' {
+                    ((self.col / 8 + 1) * 8).min(self.width - 1)
+                } else {
+                    self.col.saturating_sub(1)
+                };
+                self.pending = false;
                 continue;
             }
             let width = ch.width().unwrap_or(0);
@@ -2317,12 +2346,12 @@ impl Screen {
                 continue;
             }
             if self.pending {
-                self.row += 1;
+                self.next_row();
                 self.col = 0;
                 self.pending = false;
             }
             if self.col > 0 && self.col + width > self.width {
-                self.row += 1;
+                self.next_row();
                 self.col = 0;
             }
             self.ensure(self.row);
@@ -2343,45 +2372,168 @@ impl Screen {
         }
     }
     fn csi(&mut self, params: &str, cmd: char) {
+        let mut args = params.split(';');
+        let count =
+            |s: Option<&str>| s.and_then(|s| s.parse::<u16>().ok()).unwrap_or(1).max(1) as usize;
+        let n = count(args.next());
+        let max_row = self.height.unwrap_or(usize::MAX) - 1;
         match cmd {
             'm' => {
                 self.pen.sgr(params);
                 self.style = self.pen.canonical();
             }
+            'J' if params == "2" => self.rows.clear(),
             'K' => {
-                if self.pending {
-                    self.pending = false;
-                    self.col = self.width.saturating_sub(1);
-                }
+                self.col = self.col.min(self.width - 1);
+                self.pending = false;
                 self.ensure(self.row);
-                for cell in &mut self.rows[self.row][self.col.min(self.width)..] {
-                    *cell = PaintCell::blank();
-                }
+                let range = match params {
+                    "1" => 0..self.col + 1,
+                    "2" => 0..self.width,
+                    _ => self.col..self.width,
+                };
+                self.rows[self.row][range].fill(PaintCell::blank());
             }
-            'A' | 'B' | 'C' | 'D' => {
-                if self.pending {
-                    self.pending = false;
-                    self.col = self.width.saturating_sub(1);
-                }
-                let n = params.parse::<usize>().unwrap_or(1).max(1);
+            'H' | 'f' => {
+                self.row = (n - 1).min(max_row);
+                self.col = (count(args.next()) - 1).min(self.width - 1);
+                self.pending = false;
+            }
+            'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'd' => {
+                self.col = self.col.min(self.width - 1);
+                self.pending = false;
                 match cmd {
-                    'A' => self.row = self.row.saturating_sub(n),
-                    'B' => self.row += n,
-                    'C' => self.col += n,
+                    'A' | 'F' => self.row = self.row.saturating_sub(n),
+                    'B' | 'E' => self.row = (self.row + n).min(max_row),
+                    'C' => self.col = (self.col + n).min(self.width - 1),
                     'D' => self.col = self.col.saturating_sub(n),
-                    _ => {}
+                    'G' => self.col = (n - 1).min(self.width - 1),
+                    'd' => self.row = (n - 1).min(max_row),
+                    _ => unreachable!(),
+                }
+                if matches!(cmd, 'E' | 'F') {
+                    self.col = 0;
                 }
                 self.ensure(self.row);
             }
             _ => {}
         }
     }
+
+    #[cfg(test)]
     fn cursor(&self) -> (usize, usize) {
         if self.pending {
             (self.row + 1, 0)
         } else {
             (self.row, self.col)
         }
+    }
+}
+
+/// Replay a console transcript and render the rows between two capture markers.
+pub fn replay_screen(transcript: &[u8], marker: &str, styled: bool) -> io::Result<String> {
+    let text = std::str::from_utf8(transcript).map_err(io::Error::other)?;
+    let (prefix, after) = text
+        .split_once(marker)
+        .ok_or_else(|| io::Error::other("missing opening screen marker"))?;
+    let (body, _) = after
+        .split_once(marker)
+        .ok_or_else(|| io::Error::other("missing closing screen marker"))?;
+    let mut screen = Screen::new(80);
+    screen.height = Some(24);
+    screen.feed(prefix.as_bytes());
+    screen.feed(marker.as_bytes());
+    screen.rows.clear();
+    screen.feed(body.as_bytes());
+
+    let mut out = String::new();
+    for row in screen.rows.iter().take(screen.row) {
+        let Some(end) = row
+            .iter()
+            .rposition(|cell| cell.ch != '\0' && cell.ch != ' ')
+        else {
+            continue;
+        };
+        let mut style = "";
+        if styled {
+            out.push_str("0m");
+        }
+        let mut wide = 0;
+        for cell in &row[..=end] {
+            if wide != 0 {
+                wide -= 1;
+                continue;
+            }
+            if styled && cell.style != style {
+                // Keep independent SGR parameters together with their colour.
+                let split = |s: &str| {
+                    let mut rest = s;
+                    let mut parts = Vec::new();
+                    while !rest.is_empty() {
+                        let length = match rest.split(';').next().unwrap() {
+                            "38" | "48" if rest.as_bytes().get(3) == Some(&b'2') => 5,
+                            "38" | "48" => 3,
+                            _ => 1,
+                        };
+                        let end = rest
+                            .match_indices(';')
+                            .nth(length - 1)
+                            .map_or(rest.len(), |(i, _)| i);
+                        parts.push(rest[..end].to_owned());
+                        rest = rest.get(end + 1..).unwrap_or_default();
+                    }
+                    parts
+                };
+                let old = split(style);
+                let new = split(&cell.style);
+                let reset = old.iter().any(|code| {
+                    !new.contains(code)
+                        && !new.iter().any(|next| {
+                            let channel = |code: &str| match code.as_bytes().first() {
+                                Some(b'3' | b'9') if code.len() > 1 => 1,
+                                Some(b'4') if code.len() > 1 => 2,
+                                _ => 0,
+                            };
+                            channel(code) != 0 && channel(code) == channel(next)
+                        })
+                });
+                if reset {
+                    out.push_str("0m");
+                }
+                for code in new {
+                    if reset || !old.contains(&code) {
+                        write_screen_sgr(&mut out, &code);
+                    }
+                }
+                style = &cell.style;
+            }
+            let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+            out.push(ch);
+            wide = ch.width().unwrap_or(1).saturating_sub(1);
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+// The suite renders indexed colours with its custom zle_highlight text.
+fn write_screen_sgr(out: &mut String, code: &str) {
+    let index = match code.as_bytes() {
+        [b'3' | b'4', digit] => Some(digit - b'0'),
+        _ => code
+            .strip_prefix("38;5;")
+            .or_else(|| code.strip_prefix("48;5;"))
+            .and_then(|index| index.parse().ok()),
+    };
+    if let Some(index) = index {
+        let prefix = if code.starts_with('3') {
+            "CDE|3"
+        } else {
+            "BCDE|4"
+        };
+        let _ = write!(out, "{prefix}{index}|");
+    } else {
+        let _ = write!(out, "{code}m");
     }
 }
 
@@ -2393,7 +2545,6 @@ struct Grid {
 
 /// What a cell shows, however the sequences that set it were split: written
 /// in a fixed order, with a palette colour below 8 as 3N/4N.
-#[cfg(test)]
 #[derive(Clone, Default)]
 struct Pen {
     flags: [bool; 5],
@@ -2401,7 +2552,6 @@ struct Pen {
     bg: Option<String>,
 }
 
-#[cfg(test)]
 impl Pen {
     const CODES: [&str; 5] = ["1", "2", "3", "4", "7"];
     fn colour(fg: bool, index: u32) -> String {
@@ -2450,6 +2600,7 @@ impl Pen {
         }
     }
     /// Lay a highlight specification over this pen, in order.
+    #[cfg(test)]
     fn highlight(&mut self, spec: &str) {
         const NAMES: [&str; 8] = [
             "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
@@ -2828,7 +2979,55 @@ fn highlight_writes_only_attribute_changes_as_zsh() {
         b"bg_start_code:BCDE|4".to_vec(),
         b"bg_end_code:|".to_vec(),
     ]);
-    let cases: [(&Palette, &str, &[&str], &str); 10] = [
+    let mut near = codes.clone();
+    near.near = Some(NearColor::Colors256);
+    let mut custom_rgb = codes.clone();
+    custom_rgb.truecolor = true;
+    let cases: &[(&Palette, &str, &[&str], &str)] = &[
+        (
+            &codes,
+            "true word2 word3",
+            &["2 3 standout"],
+            "tr\x1b[7mu\x1b[0me word2 word3",
+        ),
+        (&codes, "true", &["0 4 fg=green"], "CDE|32|true"),
+        (
+            &custom_rgb,
+            "true",
+            &["0 4 fg=#040810"],
+            "\x1b[38;2;4;8;16mtrue",
+        ),
+        (&near, "true", &["0 4 fg=#040810"], "CDE|3232|true"),
+        (
+            &near,
+            "true",
+            &["0 4 fg=#000000,bg=#ffffff"],
+            "CDE|316|BCDE|4231|true",
+        ),
+        (
+            &codes,
+            "true",
+            &["0 4 fg=green", "1 2 fg=red"],
+            "CDE|32|tCDE|31|rCDE|32|ue",
+        ),
+        (
+            &custom_rgb,
+            "true",
+            &["0 4 fg=#00cc00", "1 2 fg=#cc0000"],
+            "\x1b[38;2;0;204;0mt\x1b[38;2;204;0;0mr\x1b[38;2;0;204;0mue",
+        ),
+        (
+            &near,
+            "true",
+            &["0 4 fg=#00cc00", "1 2 fg=#cc0000"],
+            "CDE|340|tCDE|3160|rCDE|340|ue",
+        ),
+        (
+            &codes,
+            ": abcde",
+            &["3 4 fg=149,opacity=80", "5 6 fg=182,opacity=49"],
+            ": aCDE|3149|b\x1b[0mcde",
+        ),
         // The later attribute wins; an unknown one ends the list.
         (
             &truecolor,
@@ -2902,7 +3101,7 @@ fn highlight_writes_only_attribute_changes_as_zsh() {
             ": aCDE|3149|b\x1b[0mcdBCDE|416|e",
         ),
     ];
-    for (palette, text, regions, want) in cases {
+    for &(palette, text, regions, want) in cases {
         let mut display = Display::default();
         let raw: Vec<Vec<u8>> = regions.iter().map(|r| r.as_bytes().to_vec()).collect();
         display.set_regions_with(&raw, None, palette);
