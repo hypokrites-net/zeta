@@ -5,6 +5,7 @@ use std::{mem::MaybeUninit, time::Instant};
 #[derive(Default)]
 pub struct Console {
     pub(super) disable_paste: bool,
+    pub(super) flow_control: bool,
     pub(super) saved: Option<libc::termios>,
     pub(super) output: Option<std::fs::File>,
     size: (usize, usize),
@@ -39,7 +40,7 @@ impl Console {
             self.output = Some(std::fs::OpenOptions::new().write(true).open("/dev/tty")?);
         }
         self.size = self.dimensions()?;
-        self.saved = Some(input_modes(0, cbreak)?);
+        self.saved = Some(input_modes(0, cbreak, self.flow_control)?);
         Ok(())
     }
     pub(super) fn write_screen(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -130,7 +131,7 @@ impl Console {
     }
 }
 
-fn input_modes(fd: libc::c_int, cbreak: bool) -> io::Result<libc::termios> {
+fn input_modes(fd: libc::c_int, cbreak: bool, flow: bool) -> io::Result<libc::termios> {
     let mut modes = MaybeUninit::uninit();
     // tcgetattr initializes the termios on success. Widgets still print
     // through ordinary shell descriptors while the editor owns the tty.
@@ -154,6 +155,9 @@ fn input_modes(fd: libc::c_int, cbreak: bool) -> io::Result<libc::termios> {
         } else {
             libc::cfmakeraw(&mut raw);
             raw.c_oflag = original.c_oflag | libc::ONLCR;
+            if flow {
+                raw.c_iflag |= original.c_iflag & (libc::IXON | libc::IXOFF);
+            }
         }
         check(libc::tcsetattr(fd, libc::TCSANOW, &raw))?;
         Ok(original)
@@ -182,7 +186,7 @@ fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
         .unwrap();
         (File::from_raw_fd(master), File::from_raw_fd(slave))
     };
-    let original = input_modes(slave.as_raw_fd(), false).unwrap();
+    let original = input_modes(slave.as_raw_fd(), false, false).unwrap();
     assert_ne!(original.c_oflag & libc::OPOST, 0);
     slave.write_all(b"left\nright\n").unwrap();
     let mut console = Console {
@@ -236,7 +240,7 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     user.c_iflag |= libc::IXON;
     user.c_cc[libc::VSUSP] = 0x1a;
     unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &user)).unwrap() };
-    let saved = input_modes(fd, true).unwrap();
+    let saved = input_modes(fd, true, false).unwrap();
     assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
     assert_eq!(modes(fd).c_lflag & (libc::ICANON | libc::ECHO), 0);
     unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &saved)).unwrap() };

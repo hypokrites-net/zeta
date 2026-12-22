@@ -255,9 +255,12 @@ impl Keymaps {
         self.maps.retain(|k, _| self.names.values().any(|v| v == k));
         self.primary.retain(|k, _| self.maps.contains_key(k));
     }
-    pub fn vi(&mut self) {
-        let viins = self.names["viins"];
-        self.names.insert("main".into(), viins);
+    /// Link `main` to the keymap of the VI or the EMACS option.
+    pub fn select(&mut self, vi: bool) {
+        let map = if vi { "viins" } else { "emacs" };
+        if let Some(&id) = self.names.get(map) {
+            self.names.insert("main".into(), id);
+        }
     }
     pub(super) fn shared(&self, name: &str) -> Option<Arc<Map>> {
         self.maps.get(self.names.get(name)?).cloned()

@@ -1,6 +1,10 @@
 ## Unreleased
 
+- Startup files run one command at a time as in zsh: an error skips the rest of its command or file, an alias or option takes effect from the next line, and a file with one very long command starts quickly. `sh` and `ksh` read `profile`, `.profile` and `$ENV`; `-s`, `+i` and other single letters work in any order and with `+`. Completion functions see `compstate[unambiguous]`.
+
 - `alias +g`, `+r`, `+s`, `+m` and `alias +` list only the names, and an unknown option of `alias` or `unalias` is named in the error. `alias -L` warns about a name that cannot be written as a definition. A function whose name comes from an alias is refused unless `ALIAS_FUNC_DEF` is set. `nocorrect` with no command after it is a syntax error in `then` and `do` bodies too.
+
+- Thirty options that only kept their value now act as in zsh 5.9.3. Some are on by default, so an interactive shell changes: output without a final newline is followed by an inverse `%` and the prompt starts on a new line (`PROMPT_SP`, `PROMPT_CR`), Tab inside a word completes the whole word (`COMPLETE_IN_WORD`), an ambiguous completion rings (`LIST_BEEP`), a completed `$name` that holds a directory gets a slash (`AUTO_PARAM_SLASH`), background jobs run at a lower priority (`BG_NICE`), a trap waits for the foreground command (`TRAPS_ASYNC`), and ^S stops the output of a Unix terminal (`FLOW_CONTROL`). `docs/option-consumers.md` lists them all.
 
 - `COLUMNS` and `LINES` follow the terminal as in zsh: right after a foreground job ends (over a value you assigned), and from the start in `zeta -c` and scripts. A noninteractive shell keeps a size from its environment. `typeset +i COLUMNS` and other changes of their type are refused.
 

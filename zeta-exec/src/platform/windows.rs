@@ -114,6 +114,12 @@ pub(crate) fn pipe() -> io::Result<(File, File)> {
     ))
 }
 
+pub(super) fn is_disk_file(file: &File) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
+    // SAFETY: the borrowed File keeps the handle valid during the query.
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+}
+
 pub(crate) fn receive_fd(raw: usize) -> io::Result<File> {
     use windows_sys::Win32::Foundation::DUPLICATE_CLOSE_SOURCE;
     let mut dest = ptr::null_mut();
@@ -785,6 +791,13 @@ pub(crate) fn protect_programs(stages: &[JobStage], protected: bool) {
     }
 }
 
+/// Windows has no setuid programs, so the shell never holds borrowed rights.
+pub(crate) fn privileged() -> bool {
+    false
+}
+pub(crate) fn drop_privileges() -> io::Result<()> {
+    Ok(())
+}
 // Hold the launch lock through process exit so another stage cannot start
 // between the last termination and ExitProcess.
 pub(crate) fn end_programs(owner: Option<u32>, sig: i32) -> impl Drop {
@@ -1029,6 +1042,11 @@ fn spawn_native(
             EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT
                 | if grouped { CREATE_NEW_PROCESS_GROUP } else { 0 }
+                | if environment.lower_priority {
+                    BELOW_NORMAL_PRIORITY_CLASS
+                } else {
+                    0
+                }
                 | CREATE_SUSPENDED,
             env_block.as_ptr().cast(),
             cwd.as_ptr(),

@@ -788,6 +788,13 @@ fn styled_suffix(prefix: &str, old: &str, new: &str) -> Option<(usize, usize, St
     ))
 }
 
+/// The cells a prompt without line breaks takes.
+pub(super) fn width(prompt: &str) -> usize {
+    let mut layout = Layout::new(usize::MAX);
+    layout.prompt(prompt);
+    layout.col
+}
+
 struct Layout {
     rows: Vec<String>,
     col: usize,
@@ -1661,6 +1668,8 @@ impl Frame {
 #[derive(Default)]
 pub(super) struct Display {
     pub(super) mark_right: bool,
+    /// A message about ^D is still on the screen under the prompt.
+    pub message_below: bool,
     last: Frame,
     regions: Vec<Region>,
     pub(super) at: (usize, usize),
@@ -1822,6 +1831,11 @@ impl Display {
             out.push_str("\x1b[0m");
             self.pen = 0;
             self.reset = true;
+        }
+        if self.message_below && !self.last.rows.is_empty() && next.rows.len() > 1 {
+            out.push_str("\r\n\x1b[J");
+            self.at = (self.at.0 + 1, 0);
+            self.message_below = false;
         }
         for i in 0..self.last.rows.len().max(next.rows.len()) {
             let new = next.rows.get(i);
@@ -1996,6 +2010,13 @@ impl Display {
         }
         term.write(out.as_bytes())
     }
+    /// Go back to where the prompt started, with the message still below it.
+    pub fn rewind(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
+        let mut out = String::new();
+        self.apply(&mut out, 0);
+        self.go(&mut out, (0, 0));
+        term.write(out.as_bytes())
+    }
     /// Leave the line as trashzle does: attributes off where the cursor is,
     /// then down past the last row with a carriage return before the newline.
     pub fn finish(&mut self, term: &mut dyn Terminal) -> io::Result<()> {
@@ -2017,6 +2038,9 @@ impl Display {
             );
         }
         out.push_str("\r\r\n");
+        if self.message_below {
+            out.push_str("\x1b[J");
+        }
         self.at = (last + 1, 0);
         term.write(out.as_bytes())
     }

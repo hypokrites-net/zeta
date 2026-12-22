@@ -153,7 +153,7 @@ impl Shell<'_> {
         let Some(editor) = self.editor.as_ref().filter(|e| e.matches.is_some()) else {
             return Err(Fault::error("compcall requires a completion widget"));
         };
-        let mut ctx = Context::new(&editor.line);
+        let mut ctx = self.completion_context(&editor.line, false);
         ctx.prefix = self.setting("PREFIX", "");
         ctx.suffix = self.setting("SUFFIX", "");
         let (mut top, mut default) = (false, false);

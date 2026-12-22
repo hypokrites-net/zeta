@@ -68,6 +68,11 @@ fn listings_and_menus_show_controls_without_changing_candidates() {
     let listing = listing.text;
     assert!(listing.starts_with("\x1b[32ma\\u{1b}[2J"));
     let menu = Menu {
+        endings: Endings {
+            remove_slash: true,
+            parameter_keys: true,
+            removable: true,
+        },
         values,
         index: 0,
         original: None,
@@ -100,8 +105,74 @@ pub(super) fn widget(w: &str) -> bool {
             | "menu-select"
     )
 }
+/// The end of a completed word that the next key may take back, as
+/// makesuffix and makeparamsuffix (Src/Zle/zle_misc.c) arrange.
+#[derive(Clone)]
+pub(super) struct Suffix {
+    /// Where the suffix ends.
+    end: usize,
+    text: char,
+    /// AUTO_PARAM_KEYS: the word names a parameter, in braces or not.
+    parameter: Option<bool>,
+    /// The suffix goes before a space or the end of a command.
+    removable: bool,
+}
+impl Suffix {
+    /// How much of the suffix the typed character removes.
+    fn removed_by(&self, c: char) -> usize {
+        match self.parameter {
+            Some(true) if ":[#%?-+=".contains(c) => return 2,
+            Some(false) if ":[".contains(c) => return 1,
+            _ => {}
+        }
+        usize::from(self.removable && (" \t\n;&|".contains(c) || self.text == '/' && c == '/'))
+    }
+}
+
+/// How the options shape the end of an inserted match.
+#[derive(Clone, Copy)]
+struct Endings {
+    remove_slash: bool,
+    parameter_keys: bool,
+    /// False while a menu runs from inside a word: its matches keep their
+    /// suffix unless ALWAYS_TO_END is set.
+    removable: bool,
+}
+impl Endings {
+    /// The suffix of `candidate`, whose text ends at `end`.
+    fn suffix(self, candidate: &Candidate, space: bool, end: usize) -> Option<Suffix> {
+        let text = if space {
+            ' '
+        } else if candidate.auto_slash {
+            '/'
+        } else {
+            return None;
+        };
+        let name = candidate.word.as_str();
+        let parameter =
+            (self.parameter_keys && parameter_word(name).is_some()).then(|| name.starts_with("${"));
+        Some(Suffix {
+            end,
+            text,
+            parameter,
+            removable: self.removable && (text == ' ' || self.remove_slash),
+        })
+    }
+}
+
+/// The name in `$name`, `${name` or `${name}`, with or without a slash.
+fn parameter_word(word: &str) -> Option<&str> {
+    let word = word.strip_suffix('/').unwrap_or(word);
+    let name = match word.strip_prefix("${") {
+        Some(name) => name.strip_suffix('}').unwrap_or(name),
+        None => word.strip_prefix('$')?,
+    };
+    params::identifier(name).then_some(name)
+}
+
 #[derive(Clone)]
 pub(super) struct Menu {
+    endings: Endings,
     deferred_list: bool,
     // A listing held back by LISTMAX until the completion key repeats.
     held: Option<String>,
@@ -128,6 +199,9 @@ impl Menu {
         self.line = line.text.clone();
         self.cursor = line.cursor;
     }
+    fn suffix(&self, end: usize) -> Option<Suffix> {
+        self.endings.suffix(&self.values[self.index], false, end)
+    }
     fn listing(&self) -> String {
         self.values
             .iter()
@@ -144,6 +218,42 @@ impl Menu {
     }
 }
 impl super::Editor {
+    /// Take back what completion added to the word when widget `w` or the
+    /// key it inserts ends the word there.
+    pub(super) fn remove_suffix(&mut self, w: &str, user: bool) {
+        let ends = matches!(
+            w,
+            "accept-line"
+                | "backward-word"
+                | "forward-word"
+                | "backward-char"
+                | "forward-char"
+                | "beginning-of-line"
+                | "end-of-line"
+                | "backward-kill-word"
+                | "kill-word"
+        );
+        if user && !ends && w != "self-insert" {
+            return;
+        }
+        let Some(suffix) = self.auto_suffix.take() else {
+            return;
+        };
+        let end = suffix.end;
+        if end != self.line.cursor || end == 0 || self.line.text.get(end - 1) != Some(&suffix.text)
+        {
+            return;
+        }
+        let count = match w {
+            "self-insert" => match self.keys.as_slice() {
+                [key] => suffix.removed_by(char::from(*key)),
+                _ => 0,
+            },
+            _ => usize::from(ends && suffix.removable),
+        };
+        self.line.splice(end - count.min(end)..end, &[]);
+    }
+
     // The listing owns the next keystroke while its question or pager is up.
     pub(super) fn listmax_asking(&self) -> bool {
         self.list_pager.is_some() || self.menu.as_ref().is_some_and(|m| m.held.is_some())
@@ -201,9 +311,7 @@ impl super::Editor {
                     "backward-char" | "up-line-or-history" | "up-line" | "reverse-menu-complete"
                 );
                 menu.advance(&mut self.line, forward);
-                self.auto_suffix = menu.values[menu.index]
-                    .auto_slash
-                    .then_some((self.line.cursor, '/'));
+                self.auto_suffix = menu.suffix(self.line.cursor);
                 self.message = menu.listing();
                 self.menu = Some(menu);
                 true
@@ -839,6 +947,8 @@ struct Context {
     quote: Option<char>,
     redirect: Option<String>,
     array: Option<String>,
+    /// The end of `prefix` in the line.
+    cursor: usize,
 }
 
 fn unquote(chars: &[char], native_paths: bool) -> String {
@@ -1015,6 +1125,7 @@ impl Context {
             words,
             current,
             range,
+            cursor,
             prefix,
             suffix,
             quote,
@@ -1023,6 +1134,21 @@ impl Context {
                 .map(|(_, op)| op),
             array,
         }
+    }
+    /// Where the word ends that completion works on: a dynamic name not past
+    /// its `]`, a quoted word not past its closing quote.
+    fn word_end(&self, text: &[char]) -> usize {
+        if self.prefix.starts_with("~[") && !self.prefix.contains(']') {
+            return self.cursor;
+        }
+        let closing = self.range.end.saturating_sub(1);
+        if self.range.len() > 1
+            && self.cursor <= closing
+            && self.quote.is_some_and(|q| text[closing] == q)
+        {
+            return closing;
+        }
+        self.range.end
     }
     fn render(&self, s: &str, prequoted: bool, finished: bool) -> String {
         if let Some(q) = self.quote {
@@ -1046,6 +1172,7 @@ impl Context {
             return s.to_owned();
         }
         let parameter = self.prefix.starts_with('$');
+        let braced = parameter && s.starts_with("${") && parameter_word(s).is_some();
         let mut result = String::new();
         let dynamic = self.prefix.starts_with("~[") && s.starts_with("~[");
         let body = if dynamic {
@@ -1056,7 +1183,10 @@ impl Context {
         };
         let close = dynamic && body.ends_with(']');
         for c in body[..body.len() - usize::from(close)].chars() {
-            if c.is_whitespace() || "'\"\\`*?[]{}()|;&<>!#".contains(c) || c == '$' && !parameter {
+            if c.is_whitespace()
+                || "'\"\\`*?[]{}()|;&<>!#".contains(c) && !(braced && matches!(c, '{' | '}'))
+                || c == '$' && !parameter
+            {
                 result.push('\\');
             }
             result.push(c);
@@ -1113,6 +1243,62 @@ impl Shell<'_> {
             }
         }
         status
+    }
+    /// The word to complete. Without COMPLETE_IN_WORD the cursor counts as
+    /// being at its end; without COMPLETE_ALIASES the words before it have
+    /// their aliases expanded.
+    fn completion_context(&self, line: &Line, in_word: bool) -> Context {
+        let mut ctx = Context::new(line);
+        if !in_word && !self.options.contains("completeinword") {
+            let end = ctx.word_end(&line.text);
+            if end > line.cursor {
+                let mut line = line.clone();
+                line.cursor = end;
+                ctx = Context::new(&line);
+            }
+        }
+        if !self.options.contains("completealiases") && self.options.contains("aliases") {
+            self.expand_command_alias(&mut ctx);
+        }
+        ctx
+    }
+    fn expand_command_alias(&self, ctx: &mut Context) {
+        let mut seen = std::collections::HashSet::new();
+        while ctx.current > 0 && seen.insert(ctx.words[0].clone()) {
+            let word = ctx.words[0].as_bytes();
+            let Some(value) = self
+                .aliases
+                .get(word)
+                .or_else(|| self.global_aliases.get(word))
+            else {
+                break;
+            };
+            let source = zeta_parse::decode_source(value);
+            let mut words = zeta_parse::parameter_words(&source, "");
+            // Only the last command of the alias takes the words that follow.
+            if let Some(i) = words
+                .iter()
+                .rposition(|w| matches!(*w, ";" | "|" | "|&" | "&" | "&&" | "||"))
+            {
+                words.drain(..=i);
+            }
+            ctx.current = ctx.current + words.len() - 1;
+            ctx.words
+                .splice(..1, words.into_iter().map(str::to_owned))
+                .for_each(drop);
+        }
+    }
+    /// Whether a completed `$name` holds a directory's path (AUTO_PARAM_SLASH).
+    fn names_directory(&mut self, word: &str) -> bool {
+        let Some(name) = parameter_word(word) else {
+            return false;
+        };
+        match self.get(name) {
+            Some(Data::Scalar(value)) if !value.is_empty() => {
+                word::native(&value).is_ok_and(|path| self.cwd.join(path).is_dir())
+            }
+            _ => false,
+        }
     }
     fn default_matches(&self, ctx: &Context, source: Option<char>) -> Option<Vec<String>> {
         let mut remaining = CANDIDATE_BYTES;
@@ -1248,6 +1434,7 @@ impl Shell<'_> {
             .parse::<usize>()
             .unwrap_or(80)
             .max(1);
+        let endings = self.endings(true);
         let editor = self.editor.as_mut().unwrap();
         if let Some((prompt, local, main)) = pager {
             if rows >= lines && !editor.listing.is_empty() {
@@ -1273,6 +1460,7 @@ impl Shell<'_> {
                 format!("zsh: do you wish to see all {count} possibilities ({rows} lines)? ")
             };
             let menu = editor.menu.get_or_insert_with(|| Menu {
+                endings,
                 deferred_list: false,
                 held: None,
                 replay: None,
@@ -1291,6 +1479,14 @@ impl Shell<'_> {
         Ok(status)
     }
 
+    fn endings(&self, removable: bool) -> Endings {
+        Endings {
+            remove_slash: self.options.contains("autoremoveslash"),
+            parameter_keys: self.options.contains("autoparamkeys"),
+            removable,
+        }
+    }
+
     fn complete_matches(
         &mut self,
         base: &str,
@@ -1305,8 +1501,18 @@ impl Shell<'_> {
         let packed = self.options.contains("listpacked");
         let rows_first = self.options.contains("listrowsfirst");
         let types = self.options.contains("listtypes");
+        let param_slash = self.options.contains("autoparamslash");
         let complist = self.keymaps.get("listscroll").is_some();
-        let context = Context::new(&self.editor.as_ref().unwrap().line);
+        let list_beep = i32::from(self.options.contains("listbeep"));
+        let recexact = self.options.contains("recexact");
+        let in_word = base == "expand-or-complete-prefix";
+        let context = self.completion_context(&self.editor.as_ref().unwrap().line, in_word);
+        let at_end = {
+            let line = &self.editor.as_ref().unwrap().line;
+            self.options.contains("alwaystoend") || line.cursor >= context.word_end(&line.text)
+        };
+        let menu_complete = self.options.contains("menucomplete")
+            && !matches!(base, "list-choices" | "delete-char-or-list");
         let command = context.words.first().map_or("", String::as_str);
         let style = format!(":completion::complete:{command}::");
         let select = self.keymaps.get("menuselect").is_some()
@@ -1324,7 +1530,7 @@ impl Shell<'_> {
                 false,
             )));
         }
-        let mut cycling = base.contains("menu");
+        let mut cycling = base.contains("menu") || menu_complete;
         let mut automenu_started = false;
         let mut show_deferred = false;
         let mut replay = None;
@@ -1351,17 +1557,27 @@ impl Shell<'_> {
                 if menu.selecting() {
                     editor.message = menu.listing();
                 }
-                editor.auto_suffix = menu.values[menu.index]
-                    .auto_slash
-                    .then_some((editor.line.cursor, '/'));
+                editor.auto_suffix = menu.suffix(editor.line.cursor);
                 editor.menu = Some(menu);
                 return Ok(0);
             }
         }
         let repeated = replay.is_some();
-        let mut ctx = replay.unwrap_or_else(|| Context::new(&editor.line));
+        let mut ctx = match replay {
+            Some(replay) => Context {
+                cursor: editor.line.cursor,
+                ..replay
+            },
+            None => context,
+        };
+        // A word that completion itself wrote is not taken as exact while
+        // AUTO_MENU is waiting for the next key.
+        let mut exact_wanted = recexact;
+        let written = automenu && editor.completed.take().as_ref() == Some(&editor.line.text);
+        let mut to_end = String::from(if at_end { "match" } else { "single" });
         let mut insert = String::from("unambiguous");
         let mut list = autolist;
+        let mut list_ambiguous = autolist && self.options.contains("listambiguous");
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
         let (mut matches, rendered) = if let Some(f) = function {
             let mut saved = HashMap::new();
@@ -1426,6 +1642,12 @@ impl Shell<'_> {
                 (b"list_max".to_vec(), limit.to_string().into_bytes()),
                 (b"nmatches".to_vec(), b"0".to_vec()),
                 (
+                    b"exact".to_vec(),
+                    if recexact { b"accept".to_vec() } else { vec![] },
+                ),
+                (b"to_end".to_vec(), to_end.clone().into_bytes()),
+                (b"unambiguous".to_vec(), vec![]),
+                (
                     b"redirect".to_vec(),
                     ctx.redirect.as_deref().unwrap_or("").as_bytes().into(),
                 ),
@@ -1480,7 +1702,17 @@ impl Shell<'_> {
                 if let Some(mode) = state.get(b"insert".as_slice()) {
                     insert = String::from_utf8_lossy(mode).into_owned();
                 }
+                exact_wanted = state
+                    .get(b"exact".as_slice())
+                    .is_some_and(|mode| mode == b"accept");
+                to_end = state
+                    .get(b"to_end".as_slice())
+                    .map(|mode| String::from_utf8_lossy(mode).into_owned())
+                    .unwrap_or_default();
                 if let Some(mode) = state.get(b"list".as_slice()) {
+                    list_ambiguous = mode
+                        .split(|b| b.is_ascii_whitespace())
+                        .any(|part| part == b"ambiguous");
                     list = mode
                         .split(|b| b.is_ascii_whitespace())
                         .any(|part| !part.is_empty() && !matches!(part, b"packed" | b"rows"));
@@ -1543,16 +1775,14 @@ impl Shell<'_> {
         let editor = self.editor.as_mut().unwrap();
         // _prefix moves the right buffer to ISUFFIX. Keep those original
         // characters in the editor, including during common-prefix insertion.
-        let raw_suffix: String = editor.line.text[editor.line.cursor..ctx.range.end]
-            .iter()
-            .collect();
+        let raw_suffix: String = editor.line.text[ctx.cursor..ctx.range.end].iter().collect();
         if !raw_suffix.is_empty()
             && matches.iter().all(|m| {
                 m.ignored_suffix == raw_suffix
                     || (!ctx.suffix.is_empty() && m.ignored_suffix == ctx.suffix)
             })
         {
-            ctx.range.end = editor.line.cursor;
+            ctx.range.end = ctx.cursor;
             for m in &mut matches {
                 m.word.truncate(m.word.len() - m.ignored_suffix.len());
             }
@@ -1570,17 +1800,53 @@ impl Shell<'_> {
             return Ok(0);
         }
         cycling |= insert == "menu";
-        let unique = matches.len() == 1;
+        // REC_EXACT: the only match that is the word as typed is accepted,
+        // whatever else the word begins.
+        let typed = format!("{}{}", ctx.prefix, ctx.suffix);
+        let mut exact = matches.iter().enumerate().filter(|(_, m)| {
+            m.word
+                .strip_suffix('/')
+                .filter(|_| m.auto_slash)
+                .unwrap_or(&m.word)
+                == typed
+        });
+        let exact = match (exact.next(), exact.next()) {
+            (Some((i, _)), None) if exact_wanted && !written && matches.len() > 1 => Some(i),
+            _ => None,
+        };
+        let unique = matches.len() == 1 || exact.is_some();
         let selected = insert
             .parse::<usize>()
             .ok()
             .and_then(|n| n.checked_sub(1))
             .filter(|&i| i < matches.len());
-        let index = if base == "reverse-menu-complete" {
+        let index = if let Some(i) = exact {
+            i
+        } else if base == "reverse-menu-complete" {
             matches.len() - 1
         } else {
             selected.unwrap_or(0)
         };
+        if unique || cycling || selected.is_some() {
+            let closed = editor.line.text.get(ctx.range.end) == Some(&'}');
+            for m in &mut matches {
+                if !m.add_space || parameter_word(&m.word).is_none() {
+                    continue;
+                }
+                let close = m.word.starts_with("${") && !m.word.ends_with('}') && !closed;
+                let slash = param_slash && self.names_directory(&m.word);
+                if close {
+                    m.word.push('}');
+                }
+                if slash {
+                    m.word.push('/');
+                    m.auto_slash = true;
+                    m.add_space = false;
+                }
+            }
+        }
+        let endings = self.endings(!cycling || matches!(to_end.as_str(), "match" | "always"));
+        let editor = self.editor.as_mut().unwrap();
         let menu_values = |matches: &mut Vec<Candidate>| {
             for m in matches.iter_mut() {
                 m.word = ctx.render(&m.word, m.quoted, m.add_space);
@@ -1605,11 +1871,16 @@ impl Shell<'_> {
                 || repeated
             {
                 let defer = bashlist && !show_deferred && !repeated;
+                if !insert.is_empty() {
+                    editor.line.cursor = editor.line.cursor.max(ctx.cursor);
+                    editor.completed = Some(editor.line.text.clone());
+                }
                 if list && !defer {
                     editor.listing = listing;
                 }
                 if automenu || defer {
                     editor.menu = Some(Menu {
+                        endings,
                         deferred_list: defer,
                         held: None,
                         replay: None,
@@ -1622,7 +1893,7 @@ impl Shell<'_> {
                         cursor: editor.line.cursor,
                     });
                 }
-                return Ok(0);
+                return Ok(if insert.is_empty() { 0 } else { list_beep });
             }
             common
         };
@@ -1634,10 +1905,23 @@ impl Shell<'_> {
         let chars: Vec<_> = value.chars().collect();
         let original =
             ((base == "menu-select" || select && cycling) && !unique).then(|| editor.line.clone());
-        let auto_slash = matches[index].auto_slash;
+        let before = editor.line.text.clone();
         editor.line.splice(ctx.range.clone(), &chars);
         let end = ctx.range.start + chars.len();
-        editor.line.cursor = if split { ctx.range.start + cursor } else { end };
+        let whole = unique || cycling || selected.is_some();
+        editor.auto_suffix = whole
+            .then(|| endings.suffix(&matches[index], add_space, end))
+            .flatten();
+        editor.completed = (!whole).then(|| editor.line.text.clone());
+        // LIST_BEEP: the word is still ambiguous and a list is due.
+        let settled = unique || !cycling && selected.is_some();
+        let progress = !cycling && list_ambiguous && before != editor.line.text;
+        let status = if settled || progress { 0 } else { list_beep };
+        editor.line.cursor = if split && to_end != "always" {
+            ctx.range.start + cursor
+        } else {
+            end
+        };
         if split {
             if list && ctx.words[ctx.current] == value {
                 editor.listing = listing.clone();
@@ -1645,6 +1929,7 @@ impl Shell<'_> {
             let mut next_ctx = ctx.clone();
             next_ctx.range.end = end;
             editor.menu = Some(Menu {
+                endings,
                 original: None,
                 pending: true,
                 replay: Some(next_ctx),
@@ -1657,17 +1942,13 @@ impl Shell<'_> {
                 cursor: editor.line.cursor,
             });
         }
-        editor.auto_suffix = if add_space {
-            Some((end, ' '))
-        } else {
-            ((unique || cycling || selected.is_some()) && auto_slash).then_some((end, '/'))
-        };
         editor.message.clear();
         if cycling && !unique {
             if list && base != "menu-select" && insert == "menu" && !automenu_started {
                 editor.listing = listing;
             }
             let menu = Menu {
+                endings,
                 deferred_list: false,
                 held: None,
                 replay: None,
@@ -1684,7 +1965,7 @@ impl Shell<'_> {
             }
             editor.menu = Some(menu);
         }
-        Ok(0)
+        Ok(status)
     }
     pub(crate) fn completion_condition(
         &mut self,
@@ -2233,13 +2514,20 @@ impl Shell<'_> {
             let lines = m.list_lines(columns, types);
             if n > 0 {
                 let start = Context::new(&editor.line).range.start;
-                let (_, positions, _) =
+                let (common, positions, _) =
                     merged_match(m.groups.iter().flat_map(|g| g.entries.iter()));
                 let pos = positions
                     .iter()
                     .map(|i| (start + i).to_string())
                     .collect::<Vec<_>>()
                     .join(":");
+                // The _prefix completer compares this with what was typed.
+                self.assign(
+                    "compstate[unambiguous]",
+                    Data::Scalar(common.into_bytes()),
+                    false,
+                    fds,
+                )?;
                 self.assign(
                     "compstate[insert_positions]",
                     Data::Scalar(pos.into_bytes()),

@@ -23,32 +23,239 @@ static EMPTY: Script<'static> = Script {
     documents: Vec::new(),
 };
 
+fn incomplete_event(bytes: &[u8], source: &str, parsed: &zeta_parse::Result<Script<'_>>) -> bool {
+    continued_line(bytes)
+        || match parsed {
+            Ok(ast) => ast.documents.iter().any(|doc| !doc.terminated),
+            Err(err) => incomplete_syntax(source, err),
+        }
+}
+
+fn continued_line(bytes: &[u8]) -> bool {
+    let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+}
+
+fn incomplete_syntax(source: &str, err: &zeta_parse::Error) -> bool {
+    err.offset >= source.trim_end().len()
+        || err.message.starts_with("unmatched")
+        || err.message.starts_with("closing")
+}
+
+fn recovery_end(text: &str, err: &zeta_parse::Error) -> usize {
+    if err.message == "parse error near `\\n'" && text[..err.offset].ends_with('\n') {
+        return err.offset;
+    }
+    text[err.offset..]
+        .find('\n')
+        .map_or(text.len(), |n| err.offset + n + 1)
+}
+
+struct EventSource<'a>(&'a str, SourceEncoding);
+
+impl ParseSource for EventSource<'_> {
+    fn source(&self) -> (&str, SourceEncoding) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> EventSource<'a> {
+    fn parse_event(
+        &self,
+        options: zeta_parse::Options,
+        raw_end: Option<usize>,
+    ) -> zeta_parse::Result<(Script<'_>, &'a str, usize)> {
+        if let Some(end) = raw_end {
+            parse_file_input(|| zeta_parse::parse_with(self, options))
+                .map(|script| (script, self.0, end))
+        } else {
+            parse_file_input(|| zeta_parse::parse_event(self.0, self.1, options))
+                .map(|event| (event.script, &self.0[..event.end], event.end))
+        }
+    }
+}
+
+fn parse_file_input<T>(parse: impl FnOnce() -> T) -> T {
+    cache::FILE_PARSES.set(cache::file_parse_count() + 1);
+    parse()
+}
+
 impl Shell<'_> {
     fn source_rc(&mut self, fds: &mut Descriptors, path: PathBuf) -> io::Result<()> {
-        let source = match std::fs::File::open(&path)
-            .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
-        {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let revision = self.fd_revision;
-        let outer = std::mem::take(&mut self.eval_context);
-        let result = self.evaluate_file(
-            source,
-            &path.to_string_lossy(),
-            &word::directory_bytes(&path),
-            fds,
-        );
-        self.eval_context = outer;
-        if let Err(f) = result {
-            self.report(f, fds, None);
+        if self.jump.is_some() {
+            return Ok(());
         }
-        self.update_descriptors(revision, fds);
-        if !matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+        let Ok(file) = std::fs::File::open(self.cwd.join(&path)) else {
+            return Ok(());
+        };
+        let bytes =
+            zeta_lex::normalize_script(zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)?);
+        let path = word::directory_bytes(&path);
+        let label = String::from_utf8_lossy(&path);
+        let outer = std::mem::take(&mut self.eval_context);
+        let line = self.line;
+        let result = self.with_file_context(&label, None, |shell| {
+            shell.read_rc_events(&bytes, &label, fds)
+        });
+        self.line = line;
+        self.eval_context = outer;
+        if !matches!(
+            self.jump,
+            Some(Jump::Exit | Jump::ExpansionExit | Jump::EndInput)
+        ) {
             self.jump = None;
         }
+        result
+    }
 
+    fn read_rc_events(
+        &mut self,
+        bytes: &[u8],
+        label: &str,
+        fds: &mut Descriptors,
+    ) -> io::Result<()> {
+        let decoded = zeta_parse::decode_source(bytes);
+        let mut remaining: &str = &decoded;
+        let encoding = decoded.encoding();
+        let mut first_line = 1;
+        let mut executed = false;
+        while !remaining.is_empty() {
+            let options = self.parser_options();
+            let expanded = match self.expand_event(remaining, encoding, options, first_line) {
+                Ok(expanded) => expanded,
+                Err(err) => {
+                    writeln!(
+                        platform::file(fds, 2)?,
+                        "{label}:{first_line}: {}",
+                        err.message
+                    )?;
+                    self.last = err.code;
+                    return Ok(());
+                }
+            };
+            let input = EventSource(
+                expanded.as_ref().map_or(remaining, |(text, _)| text),
+                encoding,
+            );
+            let event = input.parse_event(options, expanded.as_ref().map(|(_, end)| *end));
+            let (script, text, end) = match event {
+                Ok(event) => event,
+                Err(err) => {
+                    let text = expanded.as_ref().map_or(remaining, |(text, _)| text);
+                    let line = first_line + text[..err.offset].matches('\n').count();
+                    writeln!(platform::file(fds, 2)?, "{label}:{line}: {}", err.message)?;
+                    return Ok(());
+                }
+            };
+            if !script.list.is_empty() {
+                executed = true;
+                let revision = self.fd_revision;
+                if let Err(err) = self.evaluate_script(
+                    &script,
+                    &EventSource(text, encoding),
+                    label,
+                    fds,
+                    Some(first_line),
+                    options,
+                ) {
+                    writeln!(
+                        platform::file(fds, 2)?,
+                        "{label}:{first_line}: {}",
+                        err.message
+                    )?;
+                    self.last = err.code;
+                }
+                self.update_descriptors(revision, fds);
+                if self.jump.is_some() {
+                    break;
+                }
+            }
+            first_line += remaining[..end].matches('\n').count();
+            remaining = &remaining[end..];
+        }
+        if !executed {
+            self.last = 0;
+        }
+        Ok(())
+    }
+
+    fn expand_event(
+        &self,
+        source: &str,
+        encoding: SourceEncoding,
+        options: zeta_parse::Options,
+        line: usize,
+    ) -> Result<Option<(String, usize)>> {
+        if !self.has_aliases() {
+            return Ok(None);
+        }
+
+        // Expansion can supply grammar tokens. Give the scanner a bounded
+        // prefix and grow it geometrically if those tokens span more lines.
+        let mut end = 0;
+        let mut next = 0;
+        loop {
+            let target = (end + next).min(source.len());
+            end = source.as_bytes()[target..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(source.len(), |newline| target + newline + 1);
+            let prefix = &source[..end];
+            let mut boundaries = Vec::new();
+            let expanded = alias_scan::expand_event_prefix(
+                self,
+                prefix,
+                encoding,
+                ("zsh", line),
+                &mut boundaries,
+            )?;
+            let text = expanded.as_deref().unwrap_or(prefix);
+            let parsed = parse_file_input(|| zeta_parse::parse_event(text, encoding, options));
+            let pos = match parsed {
+                Ok(event)
+                    if end == source.len()
+                        || (event.newline
+                            && event.script.documents.iter().all(|doc| doc.terminated)) =>
+                {
+                    Some(event.end)
+                }
+                Err(ref err) if end == source.len() || !incomplete_syntax(text, err) => {
+                    Some(recovery_end(text, err))
+                }
+                _ => None,
+            };
+            if let Some(pos) = pos {
+                let (expanded_end, raw_end) = if expanded.is_none() {
+                    (pos, pos)
+                } else {
+                    boundaries
+                        .into_iter()
+                        .find(|&(expanded, _)| expanded >= pos)
+                        .unwrap_or((text.len(), end))
+                };
+                return Ok(Some((text[..expanded_end].to_owned(), raw_end)));
+            }
+            next = end.max(1);
+        }
+    }
+
+    fn posix_startup(&self) -> bool {
+        matches!(self.emulation, "sh" | "ksh")
+    }
+
+    fn home_rc_file(&mut self, fds: &mut Descriptors, file: &str) -> io::Result<()> {
+        let home = if self.posix_startup() {
+            self.get("HOME")
+        } else {
+            self.get("ZDOTDIR").or_else(|| self.get("HOME"))
+        };
+        if let Some(dir) = home {
+            let bytes = dir.scalar();
+            if !bytes.is_empty() {
+                let dir = word::native(&bytes).map_err(|e| io::Error::other(e.message))?;
+                self.source_rc(fds, Path::new(dir).join(file))?;
+            }
+        }
         Ok(())
     }
 
@@ -59,31 +266,51 @@ impl Shell<'_> {
         file: &str,
         global: bool,
     ) -> io::Result<()> {
-        if self.options.contains_id(opt!("norcs"))
-            || matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit))
-        {
+        if self.options.contains_id(opt!("norcs")) {
             return Ok(());
         }
         if global {
             if self.options.contains_id(opt!("globalrcs")) {
                 self.source_rc(fds, etc.join(file))?;
             }
-        } else if let Some(dir) = self.get("ZDOTDIR").or_else(|| self.get("HOME")) {
-            let bytes = dir.scalar();
-            // An empty setting must never select the current directory.
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            let dir = word::native(&bytes).map_err(|e| io::Error::other(e.message))?;
-            self.source_rc(fds, self.cwd.join(dir).join(format!(".{file}")))?;
+        } else {
+            self.home_rc_file(fds, &format!(".{file}"))?;
         }
         Ok(())
     }
 
     pub(super) fn startup_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
+        let suppression =
+            std::mem::replace(&mut self.suppress_error, ErrorSuppression::ExitAndReturn);
+        let result = self.source_startup_files(fds, etc);
+        self.suppress_error = suppression;
+        result
+    }
+
+    fn source_startup_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
+        if self.posix_startup() {
+            if self.options.contains_id(opt!("login")) {
+                self.source_rc(fds, etc.join("profile"))?;
+            }
+            if self.options.contains_id(opt!("login")) {
+                self.home_rc_file(fds, ".profile")?;
+            }
+            if self.jump.is_none()
+                && self.options.contains_id(opt!("interactive"))
+                && let Some(value) = self.get("ENV")
+                && let Ok(path) = self.scalar(&String::from_utf8_lossy(&value.scalar()), fds)
+                && !path.is_empty()
+                && let Ok(path) = word::native(&path)
+            {
+                self.source_rc(fds, path.into())?;
+            }
+            return Ok(());
+        }
         // The system zshenv is unconditional, even under -f or -d.
         self.source_rc(fds, etc.join("zshenv"))?;
-        self.rc_file(fds, etc, "zshenv", false)?;
+        if !self.options.contains_id(opt!("privileged")) {
+            self.rc_file(fds, etc, "zshenv", false)?;
+        }
         for (option, file) in [
             ("login", "zprofile"),
             ("interactive", "zshrc"),
@@ -91,7 +318,10 @@ impl Shell<'_> {
         ] {
             if self.options.contains(option) {
                 self.rc_file(fds, etc, file, true)?;
-                self.rc_file(fds, etc, file, false)?;
+                // The user's files must not steer a privileged shell.
+                if !self.options.contains_id(opt!("privileged")) {
+                    self.rc_file(fds, etc, file, false)?;
+                }
             }
         }
         Ok(())
@@ -101,11 +331,19 @@ impl Shell<'_> {
         // zsh's zexit sources the logout files before the EXIT trap.
         if self.options.contains_id(opt!("interactive")) && self.options.contains_id(opt!("login"))
         {
-            let status = self.last;
+            let mut status = self.last;
+            self.last = self.exit_previous_status.take().unwrap_or(status);
             self.jump = None;
-            self.rc_file(fds, etc, "zlogout", false)?;
+            self.explicit_exit_status = None;
+            if !self.options.contains_id(opt!("norcs")) {
+                self.home_rc_file(fds, ".zlogout")?;
+            }
+            status = self.explicit_exit_status.take().unwrap_or(status);
+            self.jump = None;
             self.rc_file(fds, etc, "zlogout", true)?;
+            status = self.explicit_exit_status.take().unwrap_or(status);
             self.last = status;
+            self.exit_previous_status = None;
         }
         self.dispatch_trap("EXIT", fds);
         Ok(())
@@ -274,25 +512,113 @@ impl Interactive {
         Self::start_script_with_options(startup.session(false, rcs, true))
     }
     pub fn start_script_with_options(startup: SessionOptions) -> io::Result<Self> {
-        let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
-        let window = startup.window;
-        s.shell.options.remove_id(opt!("interactive"));
-        s.shell.options.remove_id(opt!("hashdirs"));
-        s.shell.worker = Some(env::current_exe()?);
-        s.shell.host = Some(Default::default());
-        startup.apply(&mut s.shell, &s.fds)?;
-        s.terminal = s
-            .shell
-            .acquire_job_terminal(|| platform::start_monitor(false))?;
-        s.shell.start_window(window());
-        s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
-        Ok(s)
+        startup.start_input(false, false, &[])
     }
     pub fn read_script_input(&mut self) -> io::Result<()> {
+        let file = self.stdin()?;
+        if platform::is_small_regular_file(&file, zeta_lex::MAX_SOURCE_BYTES) {
+            return self.read_regular_script_input(file);
+        }
+        self.read_streaming_script_input(file, 1)
+    }
+
+    fn read_regular_script_input(&mut self, mut file: std::fs::File) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
+        if self.exited() {
+            return Ok(());
+        }
+        let start = file.stream_position()?;
+        let raw = zeta_lex::read_bounded(&mut file, zeta_lex::MAX_SOURCE_BYTES)?;
+        let crlf = raw.windows(2).any(|pair| pair == b"\r\n");
+        let normalized;
+        let bytes = if crlf {
+            normalized = raw
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b != b'\r' || raw.get(i + 1) != Some(&b'\n')).then_some(b))
+                .collect::<Vec<_>>();
+            normalized.as_slice()
+        } else {
+            raw.as_slice()
+        };
+        let decoded = zeta_parse::decode_source(bytes);
+        let encoding = decoded.encoding();
+        let mut remaining: &str = &decoded;
+        let mut raw_offset = 0;
+        let mut line = 1;
+        while !remaining.is_empty() && !self.exited() {
+            let options = self.shell.parser_options();
+            let expanded = match self.shell.expand_event(remaining, encoding, options, line) {
+                Ok(expanded) => expanded,
+                Err(err) => {
+                    self.shell.last = self.shell.report_at(err, &self.fds, line);
+                    return Ok(());
+                }
+            };
+            let input = EventSource(
+                expanded.as_ref().map_or(remaining, |(text, _)| text),
+                encoding,
+            );
+            let parsed = input.parse_event(options, expanded.as_ref().map(|(_, end)| *end));
+            let end = match &parsed {
+                Ok((_, _, end)) => *end,
+                Err(_) if let Some((_, end)) = expanded.as_ref() => *end,
+                Err(err) => recovery_end(remaining, err),
+            };
+            let event = &remaining[..end];
+            let lines = event.matches('\n').count();
+            raw_offset += if crlf {
+                // The parser stops on a physical newline or at EOF.
+                if end == remaining.len() {
+                    raw.len() - raw_offset
+                } else {
+                    raw[raw_offset..]
+                        .split_inclusive(|&b| b == b'\n')
+                        .take(lines)
+                        .map(<[u8]>::len)
+                        .sum()
+                }
+            } else if encoding == SourceEncoding::Utf8 {
+                end
+            } else {
+                event.chars().count()
+            };
+            let position = start + raw_offset as u64;
+            file.seek(SeekFrom::Start(position))?;
+            match parsed {
+                Ok((script, text, _)) => {
+                    if matches!(
+                        self.run_script_event(
+                            &script,
+                            &EventSource(text, encoding),
+                            line,
+                            options
+                        )?,
+                        InputResult::Exit
+                    ) {
+                        return Ok(());
+                    }
+                }
+                Err(err) => self.report_stdin_syntax(&err)?,
+            }
+            line += lines;
+            remaining = &remaining[end..];
+            if file.stream_position()? != position {
+                // A command consumed its own input from the same descriptor.
+                return self.read_streaming_script_input(file, line);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_streaming_script_input(
+        &mut self,
+        file: std::fs::File,
+        mut first_line: usize,
+    ) -> io::Result<()> {
         use std::io::BufRead;
-        let mut reader = io::BufReader::with_capacity(1, self.stdin()?);
+        let mut reader = io::BufReader::with_capacity(1, file);
         let mut buffer = Vec::new();
-        let mut first_line = 1;
         while !self.exited() {
             let count = reader.read_until(b'\n', &mut buffer)?;
             if count == 0 && buffer.is_empty() {
@@ -331,34 +657,14 @@ impl Interactive {
         };
         let source = zeta_parse::decode_source(&input);
         let options = self.shell.parser_options();
-        // A line ending in an unescaped backslash continues on the next physical line,
-        // which the lexer would otherwise drop as a finished command.
-        let line = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-        if !eof && line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1 {
+        let parsed = zeta_parse::parse_with(&source, options);
+        if !eof && incomplete_event(bytes, &source, &parsed) {
             return Ok(InputResult::Continue);
         }
-        let script = match zeta_parse::parse_with(&source, options) {
-            Ok(ast) if !eof && ast.documents.iter().any(|doc| !doc.terminated) => {
-                return Ok(InputResult::Continue);
-            }
-            Err(e)
-                if !eof
-                    && (e.offset >= source.trim_end().len()
-                        || e.message.starts_with("unmatched")
-                        || e.message.starts_with("closing")) =>
-            {
-                return Ok(InputResult::Continue);
-            }
-            // Blank lines and comments leave the previous status intact.
-            Ok(ast) if ast.list.is_empty() => return Ok(InputResult::Complete),
+        let script = match parsed {
             Ok(ast) => ast,
             Err(e) => {
-                // On stdin zsh discards the failed input event, then reads the
-                // next one with a nonzero status, preserving an earlier failure.
-                writeln!(platform::file(&self.fds, 2)?, "zsh: {}", e.message)?;
-                if self.shell.last == 0 {
-                    self.shell.last = 1;
-                }
+                self.report_stdin_syntax(&e)?;
                 return Ok(if eof {
                     InputResult::Exit
                 } else {
@@ -366,24 +672,44 @@ impl Interactive {
                 });
             }
         };
+        self.run_script_event(&script, &source, first_line, options)
+    }
+
+    fn report_stdin_syntax(&mut self, error: &zeta_parse::Error) -> io::Result<()> {
+        writeln!(platform::file(&self.fds, 2)?, "zsh: {}", error.message)?;
+        if self.shell.last == 0 {
+            self.shell.last = 1;
+        }
+        Ok(())
+    }
+
+    fn run_script_event(
+        &mut self,
+        script: &Script<'_>,
+        source: &impl ParseSource,
+        first_line: usize,
+        options: zeta_parse::Options,
+    ) -> io::Result<InputResult> {
+        // Blank lines and comments leave the previous status intact.
+        if script.list.is_empty() {
+            return Ok(InputResult::Complete);
+        }
         let revision = self.shell.fd_revision;
-        if let Err(e) = self.shell.evaluate_script(
-            &script,
-            &source,
-            "zsh",
-            &self.fds,
-            Some(first_line),
-            options,
-        ) {
+        if let Err(e) =
+            self.shell
+                .evaluate_script(script, source, "zsh", &self.fds, Some(first_line), options)
+        {
             self.shell.last = self.shell.report(e, &self.fds, None);
             return Ok(InputResult::Exit);
         }
         self.shell.update_descriptors(revision, &mut self.fds);
-        Ok(if self.exited() {
-            InputResult::Exit
-        } else {
-            InputResult::Complete
-        })
+        Ok(
+            if self.exited() || self.shell.options.contains_id(opt!("singlecommand")) {
+                InputResult::Exit
+            } else {
+                InputResult::Complete
+            },
+        )
     }
     pub fn start(ignore_space: bool, rcs: bool) -> io::Result<Self> {
         Self::start_with(ignore_space, rcs, Default::default())
@@ -392,24 +718,64 @@ impl Interactive {
         Self::start_with_options(ignore_space, startup.session(false, rcs, true))
     }
     pub fn start_with_options(ignore_space: bool, startup: SessionOptions) -> io::Result<Self> {
+        startup.start_input(ignore_space, true, &[])
+    }
+
+    fn prepare_input(
+        &mut self,
+        startup: SessionOptions,
+        interactive: bool,
+        args: &[std::ffi::OsString],
+    ) -> io::Result<()> {
+        if let Some(name) = &startup.process_name {
+            self.shell.argzero = name.as_encoded_bytes().to_vec();
+        }
+        self.shell.positional =
+            Arc::new(args.iter().map(|s| s.as_encoded_bytes().to_vec()).collect());
+        startup.apply_input(&mut self.shell, &self.fds, interactive, true, interactive)
+    }
+
+    fn source_input_startup(&mut self, etc: &Path, interactive: bool) -> io::Result<()> {
+        self.shell.startup_files(&mut self.fds, etc)?;
+        if self.shell.jump == Some(Jump::EndInput) {
+            self.shell.jump = (!interactive).then_some(Jump::ExpansionExit);
+        }
+        Ok(())
+    }
+
+    fn start_input(
+        ignore_space: bool,
+        startup: SessionOptions,
+        interactive: bool,
+        args: &[std::ffi::OsString],
+    ) -> io::Result<Self> {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
         let window = startup.window;
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
-        startup.apply_with_monitor_default(&mut s.shell, &s.fds, true)?;
+        s.prepare_input(startup, interactive, args)?;
         s.terminal = s
             .shell
-            .acquire_job_terminal(|| platform::start_monitor(true))?;
+            .acquire_job_terminal(|| platform::start_monitor(interactive))?;
+        if !interactive {
+            s.shell.start_window(window());
+            s.source_input_startup(Path::new("/etc"), false)?;
+            return Ok(s);
+        }
         let mode = s
             .shell
             .get("VISUAL")
             .or_else(|| s.shell.get("EDITOR"))
             .map(Data::scalar)
             .unwrap_or_default();
-        if mode.windows(2).any(|v| v == b"vi") {
-            s.shell.keymaps.vi();
+        // The EMACS and VI options on the command line come before EDITOR.
+        if !s.shell.options.contains_id(opt!("emacs"))
+            && !s.shell.options.contains_id(opt!("vi"))
+            && mode.windows(2).any(|v| v == b"vi")
+        {
+            s.shell.keymaps.select(true);
         }
         if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             s.shell.options.insert_id(opt!("zle"));
@@ -418,7 +784,7 @@ impl Interactive {
             s.shell.start_window(window());
         }
         s.shell.initialize_signals()?;
-        s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
+        s.source_input_startup(Path::new("/etc"), true)?;
         s.shell
             .history_settings()
             .map_err(|e| io::Error::other(e.message))?;
@@ -470,6 +836,40 @@ impl Interactive {
     }
     pub fn editor_enabled(&self) -> bool {
         self.shell.options.contains_id(opt!("zle"))
+    }
+    /// SUN_KEYBOARD_HACK: drop a backquote just before the end of a typed
+    /// line when the line has an odd number of them (Src/input.c, inputline).
+    pub fn keyboard_hack(&self, line: &mut Vec<u8>) {
+        if !self.shell.options.contains_id(opt!("sunkeyboardhack")) {
+            return;
+        }
+        let newline = line.ends_with(b"\n");
+        let end = line.len() - usize::from(newline);
+        if line[..end].ends_with(b"`") && line.iter().filter(|&&b| b == b'`').count() % 2 == 1 {
+            line.remove(end - 1);
+        }
+    }
+    /// PROMPT_SP for a prompt that no editor draws.
+    pub fn cooked_partial_line(&mut self) -> io::Result<()> {
+        if let Some(mark) = self.shell.partial_line_mark(&self.fds) {
+            platform::file(&self.fds, 2)?.write_all(mark.as_bytes())?;
+        }
+        Ok(())
+    }
+    /// IGNORE_EOF: answer an end of file with a message, up to the tenth in
+    /// a row. False when the shell shall end.
+    pub fn refuse_eof(&mut self, refusals: &mut u32) -> io::Result<bool> {
+        if !self.shell.options.contains_id(opt!("ignoreeof"))
+            || !self.shell.options.contains_id(opt!("interactive"))
+        {
+            return Ok(false);
+        }
+        *refusals += 1;
+        if *refusals >= crate::zle::EOF_REFUSALS {
+            return Ok(false);
+        }
+        writeln!(platform::file(&self.fds, 2)?, "{}", self.shell.exit_hint())?;
+        Ok(true)
     }
     pub fn cooked_precmd(&mut self) {
         self.shell.run_hook("precmd", &[], &self.fds);
@@ -615,6 +1015,11 @@ impl Interactive {
         if script.list.is_empty() {
             return Ok(InputResult::Complete);
         }
+        let line = if sh.options.contains_id(opt!("histallowclobber")) {
+            std::borrow::Cow::Owned(history::allow_clobber(&line))
+        } else {
+            std::borrow::Cow::Borrowed(&line)
+        };
         let start = history::now();
         let event = match sh.history.accept(&line, start) {
             Ok(n) => n,
@@ -629,7 +1034,7 @@ impl Interactive {
         };
         if action == Action::Print {
             sh.append_timed_history(&self.fds);
-            return Ok(InputResult::Print(line.clone()));
+            return Ok(InputResult::Print(line.into_owned()));
         }
         if changed {
             display(Some(&line))?;
@@ -642,7 +1047,7 @@ impl Interactive {
         let revision = sh.fd_revision;
         sh.run_hook(
             "preexec",
-            &[line.clone(), line.clone(), line.clone()],
+            &[line.to_vec(), line.to_vec(), line.to_vec()],
             &self.fds,
         );
         sh.update_descriptors(revision, &mut self.fds);
@@ -673,10 +1078,19 @@ impl Interactive {
         }
         sh.append_timed_history(&self.fds);
         sh.jump = None;
-        Ok(InputResult::Complete)
+        // SINGLE_COMMAND: the shell ends after the first command it reads.
+        Ok(if sh.options.contains_id(opt!("singlecommand")) {
+            InputResult::Exit
+        } else {
+            InputResult::Complete
+        })
     }
-    pub fn close(mut self) -> io::Result<i32> {
-        self.shell.exit_files(&mut self.fds, Path::new("/etc"))?;
+    pub fn close(self) -> io::Result<i32> {
+        self.close_at(Path::new("/etc"))
+    }
+
+    fn close_at(mut self, etc: &Path) -> io::Result<i32> {
+        self.shell.exit_files(&mut self.fds, etc)?;
         self.shell.hangup_jobs(&self.fds);
         // With -f the fork keeps incremental writes as-is at EOF. An
         // explicit fc -P still saves and compacts its history normally.
@@ -709,6 +1123,8 @@ pub struct SessionOptions {
     login: bool,
     rcs: bool,
     global_rcs: bool,
+    process_name: Option<std::ffi::OsString>,
+    pub command_stdin: bool,
     /// Where the shell reads its terminal's size.
     pub(super) window: WindowSource,
 }
@@ -724,12 +1140,52 @@ impl StartupOptions {
             login,
             rcs,
             global_rcs,
+            process_name: None,
+            command_stdin: false,
             window: zle::Console::window,
         }
     }
 }
 
 impl SessionOptions {
+    pub fn with_process_name(mut self, name: &OsStr) -> Self {
+        self.process_name = Some(name.to_owned());
+        self
+    }
+
+    pub fn start_input(
+        self,
+        ignore_space: bool,
+        interactive: bool,
+        args: &[std::ffi::OsString],
+    ) -> io::Result<Interactive> {
+        Interactive::start_input(ignore_space, self, interactive, args)
+    }
+
+    fn apply_input(
+        self,
+        shell: &mut Shell<'_>,
+        fds: &Descriptors,
+        interactive: bool,
+        stdin: bool,
+        monitor_default: bool,
+    ) -> io::Result<()> {
+        self.apply_with_monitor_default(shell, fds, monitor_default)?;
+        for (option, enabled) in [
+            (opt!("interactive"), interactive),
+            (opt!("hashdirs"), interactive),
+            (opt!("shinstdin"), stdin),
+        ] {
+            if enabled {
+                shell.options.insert_id(option);
+            } else {
+                shell.options.remove_id(option);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
         self.apply_with_monitor_default(shell, fds, false)
     }
@@ -741,6 +1197,9 @@ impl SessionOptions {
         monitor_default: bool,
     ) -> io::Result<()> {
         shell.no_cache = self.no_cache;
+        if platform::privileged() {
+            shell.options.insert_id(opt!("privileged"));
+        }
         self.startup.apply(shell, fds)?;
         if monitor_default {
             shell.options.insert_id(opt!("monitor"));
@@ -755,6 +1214,13 @@ impl SessionOptions {
                 .map_err(|e| io::Error::other(e.message))?;
         }
         for (name, enabled) in &self.options {
+            // Only the command line may turn this one on.
+            if builtins::option_key(name) == ("singlecommand", false) {
+                if *enabled {
+                    shell.options.insert_id(opt!("singlecommand"));
+                }
+                continue;
+            }
             // MONITOR is a request until CLI startup checks for a controlling tty.
             shell
                 .option_with_tty(name, *enabled, || true)
@@ -783,9 +1249,10 @@ impl SessionOptions {
         input: CliInput,
     ) -> io::Result<i32> {
         let (src, encoding) = source.source();
-        let process_name = (input == CliInput::CommandWithProcessName)
-            .then(|| env::args_os().next())
-            .flatten();
+        let process_name = (self.command_stdin
+            || matches!(input, CliInput::Stdin | CliInput::CommandWithProcessName))
+        .then(|| self.process_name.clone().or_else(|| env::args_os().next()))
+        .flatten();
         let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
         let state = new_runtime(
             argzero.as_deref().unwrap_or(name),
@@ -807,7 +1274,15 @@ impl SessionOptions {
         if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
             state.eval_context = vec!["cmdarg".into()];
         }
-        Self::finish_cli(script, source, name, interactive, &mut state, fds)
+        Self::finish_cli(
+            script,
+            source,
+            name,
+            interactive,
+            &mut state,
+            fds,
+            Path::new("/etc"),
+        )
     }
 
     /// Load a script operand after startup files have set PATH and options.
@@ -840,8 +1315,16 @@ impl SessionOptions {
             )
             .map_err(io_error)?;
         if matches!(state.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
-            return Self::finish_cli(&EMPTY, "", &name, interactive, &mut state, fds)
-                .map_err(io_error);
+            return Self::finish_cli(
+                &EMPTY,
+                "",
+                &name,
+                interactive,
+                &mut state,
+                fds,
+                Path::new("/etc"),
+            )
+            .map_err(io_error);
         }
         let missing = || {
             let executable = word::directory_bytes(Path::new(argv0));
@@ -882,7 +1365,16 @@ impl SessionOptions {
             return inspect(&script, &source, &name);
         }
         state.file_input = true;
-        Self::finish_cli(&script, &source, &name, interactive, &mut state, fds).map_err(io_error)
+        Self::finish_cli(
+            &script,
+            &source,
+            &name,
+            interactive,
+            &mut state,
+            fds,
+            Path::new("/etc"),
+        )
+        .map_err(io_error)
     }
 
     pub(super) fn start_cli<T>(
@@ -908,11 +1400,14 @@ impl SessionOptions {
             widget_refresh: None,
         };
         let window = self.window;
-        self.apply_with_monitor_default(&mut shell, &fds, interactive && run_startup)?;
-        if interactive {
-            shell.options.insert_id(opt!("interactive"));
-            shell.options.insert_id(opt!("hashdirs"));
-        }
+        let stdin = self.command_stdin || input_parameter.is_none();
+        self.apply_input(
+            &mut shell,
+            &fds,
+            interactive,
+            stdin,
+            interactive && run_startup,
+        )?;
         shell.worker = Some(env::current_exe()?);
         shell.host = Some(Default::default());
         shell.owns_process = true;
@@ -927,17 +1422,29 @@ impl SessionOptions {
         if interactive && run_startup {
             shell.initialize_signals()?;
         }
+        Self::set_input_parameter(&mut shell, &fds, input_parameter)?;
+        if run_startup {
+            shell.startup_files(&mut fds, Path::new("/etc"))?;
+            if shell.jump == Some(Jump::EndInput) {
+                shell.jump = Some(Jump::ExpansionExit);
+            }
+        }
+        Ok((state, fds, terminal))
+    }
+
+    fn set_input_parameter(
+        shell: &mut Shell<'_>,
+        fds: &Descriptors,
+        input_parameter: Option<(&str, Vec<u8>)>,
+    ) -> io::Result<()> {
         if let Some((key, value)) = input_parameter {
             let mut p = shell.current(key);
             p.data = Data::Scalar(value);
             shell
-                .store_param(key, p, &fds)
+                .store_param(key, p, fds)
                 .map_err(|e| io::Error::other(e.message))?;
         }
-        if run_startup {
-            shell.startup_files(&mut fds, Path::new("/etc"))?;
-        }
-        Ok((state, fds, terminal))
+        Ok(())
     }
 
     fn finish_cli(
@@ -947,6 +1454,7 @@ impl SessionOptions {
         interactive: bool,
         state: &mut Runtime,
         mut fds: Descriptors,
+        etc: &Path,
     ) -> io::Result<i32> {
         // Noninteractive shells never source logout files.
         if !interactive {
@@ -978,7 +1486,7 @@ impl SessionOptions {
             };
             shell.update_descriptors(revision, &mut fds);
         }
-        shell.exit_files(&mut fds, Path::new("/etc"))?;
+        shell.exit_files(&mut fds, etc)?;
         shell.hangup_jobs(&fds);
         drop(fds);
         Ok(if shell.close_redirections().is_err() {
@@ -996,3 +1504,7 @@ mod monitor_ic_tests;
 #[cfg(test)]
 #[path = "tests/stdin_parse_error.rs"]
 mod stdin_parse_error_tests;
+
+#[cfg(test)]
+#[path = "tests/startup_differential.rs"]
+mod startup_differential;

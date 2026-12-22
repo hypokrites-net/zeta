@@ -104,17 +104,22 @@ pub struct AliasSpan {
 
 const ALIAS_FUNCTION_ERROR: &str = "defining function based on alias";
 
-/// Check alias provenance at the grammar's parenthesized function headers.
-/// Other syntax errors are reported by the caller's usual parser entry point.
+/// Check alias provenance at the grammar's parenthesized function headers, in
+/// the whole input or in its first `event`. Other syntax errors are reported by
+/// the caller's usual parser entry point.
 pub fn alias_function_error(
     source: &str,
     encoding: SourceEncoding,
     options: Options,
     aliases: &[AliasSpan],
+    event: bool,
 ) -> Option<Error> {
-    parse_with_alias_spans(source, encoding, options, aliases)
-        .err()
-        .filter(|error| error.message.starts_with(ALIAS_FUNCTION_ERROR))
+    let error = if event {
+        parse_event_with_alias_spans(source, encoding, options, aliases).err()
+    } else {
+        parse_with_alias_spans(source, encoding, options, aliases).err()
+    };
+    error.filter(|error| error.message.starts_with(ALIAS_FUNCTION_ERROR))
 }
 
 fn parse_with_alias_spans<'a>(
@@ -123,22 +128,62 @@ fn parse_with_alias_spans<'a>(
     options: Options,
     aliases: &'a [AliasSpan],
 ) -> Result<Script<'a>> {
+    parse_input(source, encoding, options, |lex| parse_script(lex, aliases))
+}
+
+pub struct Event<'a> {
+    pub script: Script<'a>,
+    pub end: usize,
+    /// Whether a top-level newline ended this event before EOF.
+    pub newline: bool,
+}
+
+/// Parse through the first top-level newline, including any here-documents
+/// attached to it. Offsets refer to the decoded input.
+pub fn parse_event(source: &str, encoding: SourceEncoding, options: Options) -> Result<Event<'_>> {
+    parse_event_with_alias_spans(source, encoding, options, &[])
+}
+
+fn parse_event_with_alias_spans<'a>(
+    source: &'a str,
+    encoding: SourceEncoding,
+    options: Options,
+    aliases: &'a [AliasSpan],
+) -> Result<Event<'a>> {
+    parse_input(source, encoding, options, |lex| {
+        let mut parser = Parser::new(lex);
+        parser.aliases = aliases;
+        let list = parser.list_items(&[], ListMode::Event)?;
+        Ok(Event {
+            script: Script {
+                list,
+                documents: parser.documents,
+            },
+            end: parser.lex.pos,
+            newline: parser.event_newline,
+        })
+    })
+}
+
+fn parse_input<'a, T: Send>(
+    source: &'a str,
+    encoding: SourceEncoding,
+    options: Options,
+    parse: impl Fn(Lexer<'a>) -> Result<T> + Sync,
+) -> Result<T> {
     // Ordinary scripts use the caller's stack. Retry deep input on a stack
     // sized for the full recursive grammar, including unoptimized builds.
     let parse_at_limit = |depth_limit| {
         zeta_lex::memo_scope(|| {
-            parse_script(
-                Lexer {
-                    source,
-                    pos: 0,
-                    options,
-                    depth: 0,
-                    depth_limit,
-                    encoding,
-                    substitution,
-                },
-                aliases,
-            )
+            parse(Lexer {
+                source,
+                pos: 0,
+                options,
+                depth: 0,
+                depth_limit,
+                encoding,
+                substitution,
+            })
         })
     };
     match parse_at_limit(16) {
@@ -162,7 +207,7 @@ pub const MAX_NESTING: usize = 1024;
 fn parse_script<'a>(lex: Lexer<'a>, aliases: &'a [AliasSpan]) -> Result<Script<'a>> {
     let mut p = Parser::new(lex);
     p.aliases = aliases;
-    let list = p.list_items(&[], true)?;
+    let list = p.list_items(&[], ListMode::Script)?;
     let t = p.peek(Command)?;
     if t.kind != Kind::End {
         return Err(p.unexpected(t));
@@ -437,7 +482,7 @@ fn word_boundary(
 
 fn substitution(lex: Lexer<'_>) -> Result<usize> {
     let mut p = Parser::new(lex);
-    p.list_items(&[")"], true)?;
+    p.list_items(&[")"], ListMode::Script)?;
     if p.peek(Command)?.kind == Kind::End {
         let mut err = p.command_error()?;
         err.incomplete = true;
@@ -447,12 +492,20 @@ fn substitution(lex: Lexer<'_>) -> Result<usize> {
     Ok(p.lex.pos)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    Nested,
+    Script,
+    Event,
+}
+
 struct Parser<'a> {
     lex: Lexer<'a>,
     aliases: &'a [AliasSpan],
     last: Option<Token<'a>>,
     cache: Option<(Context, Token<'a>)>,
     in_time: bool,
+    event_newline: bool,
     documents: Vec<HereDoc>,
     pending: Vec<usize>,
 }
@@ -464,6 +517,7 @@ impl<'a> Parser<'a> {
             cache: None,
             last: None,
             in_time: false,
+            event_newline: false,
             documents: vec![],
             pending: vec![],
         }
@@ -582,28 +636,44 @@ impl<'a> Parser<'a> {
         result
     }
     fn list(&mut self, stops: &[&str]) -> Result<List<'a>> {
-        self.list_items(stops, false)
+        self.list_items(stops, ListMode::Nested)
     }
-    fn list_items(&mut self, stops: &[&str], event: bool) -> Result<List<'a>> {
+    fn list_items(&mut self, stops: &[&str], mode: ListMode) -> Result<List<'a>> {
         let mut list = vec![];
         loop {
-            self.separators()?;
+            if mode != ListMode::Event {
+                self.separators()?;
+            } else {
+                while self.eat(Command, ";")? {}
+                if self.eat(Command, "\n")? {
+                    self.event_newline = true;
+                    break;
+                }
+            }
             let t = self.peek(Command)?;
             let syntax = self.keyword(t.syntax());
-            if t.kind == Kind::End
-                || stops.contains(&syntax)
-                || (!event && (reserved_end(syntax) || syntax == ")"))
+            if t.kind == Kind::End {
+                if mode == ListMode::Event {
+                    self.pop(Command)?;
+                }
+                break;
+            }
+            if stops.contains(&syntax)
+                || (mode == ListMode::Nested && (reserved_end(syntax) || syntax == ")"))
             {
                 break;
             }
             let Some(mut item) = self.sublist()? else {
                 let next = self.peek(Command)?;
-                if event {
+                if mode != ListMode::Nested {
                     if next.kind == Kind::End
                         && !self.lex.source[self.lex.pos..next.start]
                             .trim_start()
                             .starts_with('#')
                     {
+                        if mode == ListMode::Event {
+                            self.pop(Command)?;
+                        }
                         break;
                     }
                     return Err(self.unexpected(next));
@@ -629,9 +699,19 @@ impl<'a> Parser<'a> {
             };
             list.push(item);
             if !matches!(end, "&" | "&!" | "&|" | ";" | "\n") {
+                if mode == ListMode::Event {
+                    let next = self.pop(Command)?;
+                    if next.kind != Kind::End {
+                        return Err(self.unexpected(next));
+                    }
+                }
                 break;
             }
             self.pop(Command)?;
+            if mode == ListMode::Event && end == "\n" {
+                self.event_newline = true;
+                break;
+            }
         }
         Ok(list)
     }

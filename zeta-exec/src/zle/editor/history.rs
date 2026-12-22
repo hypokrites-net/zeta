@@ -19,6 +19,37 @@ impl Editor {
             false
         }
     }
+    /// One event back or forward, as zle_goto_hist moves: HIST_IGNORE_DUPS
+    /// passes over events equal to the line. False when only such events are
+    /// left and HIST_BEEP is set; `None` when there is no event at all.
+    pub(super) fn step(&mut self, h: &History, forward: bool) -> Option<bool> {
+        let dir = if forward {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        };
+        let line = self.text();
+        let mut at = self.line.event;
+        let mut skipped = false;
+        loop {
+            at = match h.search(Some(at), b"", dir) {
+                Some(e) => e.number,
+                None if forward && at != self.current => self.current,
+                None => return skipped.then_some(!h.beep),
+            };
+            let same = h.settings.ignore_dups
+                && match self.drafts.get(&at) {
+                    Some(draft) => draft.text.iter().copied().eq(line.chars()),
+                    None => h
+                        .get(at)
+                        .is_some_and(|e| String::from_utf8_lossy(&e.command) == line),
+                };
+            if !same {
+                return Some(self.visit(h, at));
+            }
+            skipped = true;
+        }
+    }
     pub(super) fn history(&mut self, h: &History, forward: bool, prefix: Option<&str>) -> bool {
         let dir = if forward {
             Direction::Forward

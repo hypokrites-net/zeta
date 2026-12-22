@@ -60,7 +60,7 @@ fn blank_prompt_survives_buffered_edits_in_vi_and_emacs() {
     for keys in ["bindkey -e", "bindkey -v"] {
         let mut s = session();
         let setup = format!(
-            "{keys}; TERM= PS1= PS2= RPS1=; .term.extensions=( -query -integration -bracketed-paste )"
+            "{keys}; unsetopt promptcr; TERM= PS1= PS2= RPS1=; .term.extensions=( -query -integration -bracketed-paste )"
         );
         s.shell.evaluate(setup.as_bytes(), "test", &s.fds).unwrap();
         let mut terminal = Replay::default();

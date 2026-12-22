@@ -1,6 +1,79 @@
 //! Read-only lookups for the install-time compatibility scan (T1312): which
 //! `zmodload` modules zeta's catalog holds and how far zeta acts on an option.
 
+use crate::{StartupOptions, session::SessionOptions};
+use std::{ffi::OsStr, path::Path};
+
+/// Select the initial emulation and login state from the process name.
+pub fn invocation_name(argv0: &OsStr) -> (Option<&'static str>, bool) {
+    let name = Path::new(argv0)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    #[cfg(windows)]
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let name = name.strip_prefix('-').unwrap_or(name);
+    let emulation = match name {
+        "sh" | "bash" => Some("sh"),
+        "ksh" => Some("ksh"),
+        _ => None,
+    };
+    (emulation, argv0.as_encoded_bytes().starts_with(b"-"))
+}
+
+/// Startup switches applied in command-line order.
+pub struct InvocationFlags {
+    login: bool,
+    rcs: bool,
+    global_rcs: bool,
+    pub interactive: Option<bool>,
+    pub stdin: bool,
+}
+
+impl InvocationFlags {
+    pub fn new(login: bool) -> Self {
+        Self {
+            login,
+            rcs: true,
+            global_rcs: true,
+            interactive: None,
+            stdin: false,
+        }
+    }
+
+    pub fn set_named(&mut self, name: &str, enabled: bool) -> bool {
+        match name {
+            "login" => self.login = enabled,
+            "rcs" => self.rcs = enabled,
+            "globalrcs" => self.global_rcs = enabled,
+            "interactive" => self.interactive = Some(enabled),
+            "shinstdin" => self.stdin = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn set_short(&mut self, flag: char, enabled: bool) -> bool {
+        match flag {
+            'l' => self.login = enabled,
+            'f' => self.rcs = !enabled,
+            'd' => self.global_rcs = !enabled,
+            'i' => self.interactive = Some(enabled),
+            's' => self.stdin = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn session(&self, startup: StartupOptions, argv0: &OsStr) -> SessionOptions {
+        let mut session = startup
+            .session(self.login, self.rcs, self.global_rcs)
+            .with_process_name(argv0);
+        session.command_stdin = self.stdin;
+        session
+    }
+}
+
 /// How zeta treats an option name given to `setopt`, `unsetopt` or `set -o`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionSupport {
@@ -15,57 +88,23 @@ pub enum OptionSupport {
 
 /// Options zeta keeps as state only; mirrors docs/option-consumers.md.
 const STATE_ONLY: &[&str] = &[
-    "alwaystoend",
-    "appendcreate",
     "autonamedirs",
-    "autoparamkeys",
-    "autoparamslash",
-    "autoremoveslash",
-    "autoresume",
-    "bgnice",
-    "casepaths",
     "combiningchars",
-    "completealiases",
-    "completeinword",
-    "cshjunkiehistory",
-    "dvorak",
-    "emacs",
-    "flowcontrol",
     "globcomplete",
-    "histallowclobber",
-    "histbeep",
-    "histfcntllock",
-    "ignoreeof",
-    "listambiguous",
-    "listbeep",
-    "listpacked",
-    "listrowsfirst",
-    "listtypes",
-    "magicequalsubst",
     "mailwarning",
-    "menucomplete",
     "pathdirs",
-    "printeightbit",
-    "privileged",
-    "promptbang",
-    "promptcr",
-    "promptsp",
-    "recexact",
-    "rmstarsilent",
-    "rmstarwait",
-    "shfileexpansion",
-    "shoptionletters",
-    "singlecommand",
     "singlelinezle",
-    "sunkeyboardhack",
-    "transientrprompt",
-    "trapsasync",
-    "vi",
 ];
 
 /// Whether `zmodload` of `name` (e.g. `zsh/complist`) is in zeta's catalog.
 pub fn module_known(name: &str) -> bool {
     crate::modules::module_id(name).is_some()
+}
+
+/// The option that a single letter on the command line turns on, spelled with
+/// `no` when the letter turns it off. sh and ksh have their own letters.
+pub fn option_for_letter(letter: char, emulation: Option<&str>) -> Option<&'static str> {
+    crate::builtins::option_letter(letter, matches!(emulation, Some("sh" | "ksh")))
 }
 
 /// Classifies an option name the way zsh spells it: case and underscores
@@ -111,7 +150,7 @@ mod tests {
     #[test]
     fn options_and_modules_classify() {
         assert_eq!(option_support("EXTENDED_GLOB"), OptionSupport::Active);
-        assert_eq!(option_support("no_menu_complete"), OptionSupport::StateOnly);
+        assert_eq!(option_support("no_glob_complete"), OptionSupport::StateOnly);
         assert_eq!(option_support("frobnicate"), OptionSupport::Unknown);
         assert!(module_known("zsh/complist"));
         assert!(!module_known("zsh/nosuch"));
@@ -127,7 +166,8 @@ mod tests {
             ("notify", OptionSupport::Active),
             ("mailwarn", OptionSupport::StateOnly),
             ("NO_MAIL_WARN", OptionSupport::StateOnly),
-            ("onecmd", OptionSupport::StateOnly),
+            ("onecmd", OptionSupport::Active),
+            ("no_menu_complete", OptionSupport::Active),
             ("", OptionSupport::Unknown),
             ("___", OptionSupport::Unknown),
             ("no", OptionSupport::Unknown),

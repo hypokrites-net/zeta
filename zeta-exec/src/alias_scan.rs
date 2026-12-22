@@ -65,7 +65,25 @@ pub(super) fn expand(
     encoding: SourceEncoding,
     location: (&str, usize),
 ) -> Result<Option<String>> {
-    scan(shell, source, encoding, None, location)
+    scan(shell, source, encoding, None, location, &mut None)
+}
+
+/// Expand a bounded input prefix and record where its physical newlines land.
+pub(super) fn expand_event_prefix(
+    shell: &Shell<'_>,
+    source: &str,
+    encoding: SourceEncoding,
+    location: (&str, usize),
+    boundaries: &mut Vec<(usize, usize)>,
+) -> Result<Option<String>> {
+    scan(
+        shell,
+        source,
+        encoding,
+        None,
+        location,
+        &mut Some(boundaries),
+    )
 }
 
 // A speculative scan inside $(...) only commits aliases that change where
@@ -76,6 +94,7 @@ fn scan(
     encoding: SourceEncoding,
     mut boundary: Option<&mut usize>,
     location: (&str, usize),
+    event_boundaries: &mut Option<&mut Vec<(usize, usize)>>,
 ) -> Result<Option<String>> {
     let options = shell.parser_options();
     let mut cursor = Cursor {
@@ -109,6 +128,7 @@ fn scan(
     let mut alias_spans = Vec::<zeta_parse::AliasSpan>::new();
     let mut function_header = false;
     let mut probe_bytes = 0usize;
+    let mut root_delta = 0isize;
     // Preserve ordinary aliases for execution, even between two replacements
     // that each consume a delimiter from the caller.
     let mut committed = String::new();
@@ -159,6 +179,7 @@ fn scan(
                     encoding,
                     Some(&mut consumed),
                     location,
+                    &mut None,
                 )?
                 else {
                     continue;
@@ -167,7 +188,9 @@ fn scan(
                     return Err(Fault::error("alias expansion too large"));
                 }
                 resume = start + body.len();
+                let root_len = frames[0].text.len();
                 replace_body(&mut frames, start, consumed, &body);
+                root_delta += frames[0].text.len() as isize - root_len as isize;
                 token = look(&frames, context, options, encoding);
                 changed = true;
             }
@@ -318,12 +341,21 @@ fn scan(
                 span.end = output.len();
             }
         }
+        let root_before = frames[0].pos;
         consume(&mut frames, seen.raw.len());
         if !(context == Context::Command && options.assignment(&seen.raw).is_some()) {
             cursor.note(&seen);
         }
         if seen.kind == Kind::Newline {
             cursor.drain_heredocs(&mut frames, &mut output)?;
+            if let Some(boundaries) = event_boundaries
+                && frames[0].pos > root_before
+            {
+                boundaries.push((
+                    output.len(),
+                    frames[0].pos.saturating_add_signed(-root_delta),
+                ));
+            }
         }
     }
     if boundary.is_some() {
@@ -334,8 +366,13 @@ fn scan(
     }
     if function_header
         && !alias_spans.is_empty()
-        && let Some(error) =
-            zeta_parse::alias_function_error(&output, encoding, options, &alias_spans)
+        && let Some(error) = zeta_parse::alias_function_error(
+            &output,
+            encoding,
+            options,
+            &alias_spans,
+            event_boundaries.is_some(),
+        )
     {
         let (name, start) = location;
         let line = start

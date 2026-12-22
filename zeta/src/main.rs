@@ -9,19 +9,9 @@ mod default_shell;
 mod migrate;
 mod terminal_default;
 
-fn login_shell(argv0: &std::ffi::OsStr) -> bool {
-    argv0.as_encoded_bytes().starts_with(b"-")
-}
-
 fn startup_options(argv0: &std::ffi::OsStr) -> zeta_exec::StartupOptions {
-    // The process name selects the default before any explicit --emulate.
-    let name = std::path::Path::new(argv0)
-        .file_name()
-        .and_then(|s| s.to_str());
-    #[cfg(windows)]
-    let name = name.map(|s| s.strip_suffix(".exe").unwrap_or(s));
     zeta_exec::StartupOptions {
-        emulation: matches!(name, Some("sh" | "bash")).then_some("sh"),
+        emulation: zeta_exec::compat::invocation_name(argv0).0,
         ..Default::default()
     }
 }
@@ -89,15 +79,12 @@ fn run(
     let mut check = false;
     let mut command = false;
     let mut dump = false;
-    let mut interactive = false;
-    let mut script_input = false;
-    let mut login = login_shell(argv0);
-    let mut global_rcs = true;
+    let mut invocation =
+        zeta_exec::compat::InvocationFlags::new(zeta_exec::compat::invocation_name(argv0).1);
     let mut posix_builtins = None;
     let mut sh_word_split = None;
     let mut options = Vec::new();
     let mut saw_option = false;
-    let mut rcs = true;
     let mut edit = true;
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
@@ -155,10 +142,9 @@ fn run(
                     .replace('_', "");
                 let positive = normalized.strip_prefix("no");
                 let enabled = (arg == "-o") != positive.is_some();
-                match positive.unwrap_or(&normalized) {
-                    "login" => login = enabled,
-                    "rcs" => rcs = enabled,
-                    "globalrcs" => global_rcs = enabled,
+                let option_name = positive.unwrap_or(&normalized);
+                match option_name {
+                    _ if invocation.set_named(option_name, enabled) => {}
                     "posixbuiltins" => posix_builtins = Some(enabled),
                     "shwordsplit" => sh_word_split = Some(enabled),
                     // zsh parseopts: any other option name is set in order.
@@ -176,43 +162,61 @@ fn run(
                 saw_option = true;
                 continue;
             }
-            Some("--login") => login = true,
-            Some("--no-rcs" | "--norcs") => rcs = false,
-            Some("--no-global-rcs" | "--noglobalrcs") => global_rcs = false,
+            Some("--login") => {
+                invocation.set_named("login", true);
+            }
+            Some("--no-rcs" | "--norcs") => {
+                invocation.set_named("rcs", false);
+            }
+            Some("--no-global-rcs" | "--noglobalrcs") => {
+                invocation.set_named("globalrcs", false);
+            }
             Some("-n") => check = true,
             Some("--dump-ast") => dump = true,
             Some("+Z") => edit = false,
-            Some("+m") => options.push(("monitor".into(), false)),
-            Some("+i") => {
-                interactive = false;
-                script_input = true;
-            }
             Some(s)
-                if s.starts_with('-')
+                if s.starts_with(['-', '+'])
                     && s.len() > 1
-                    && s[1..].bytes().all(|b| b"cdfgilmnsVx".contains(&b)) =>
+                    && s[1..].chars().all(|c| {
+                        "cdfgilmnsx".contains(c)
+                            || zeta_exec::compat::option_for_letter(c, startup.emulation).is_some()
+                    }) =>
             {
-                startup.xtrace |= s.contains('x');
-                if s.contains('m') {
-                    options.push(("monitor".into(), true));
+                let enabled = s.starts_with('-');
+                let posix = matches!(startup.emulation, Some("sh" | "ksh"));
+                for flag in s[1..].chars() {
+                    match flag {
+                        'c' => command = true,
+                        'd' if posix => {
+                            return Err((
+                                1,
+                                format!("{}: bad option: -d", argv0.to_string_lossy()),
+                            ));
+                        }
+                        'f' if posix => options.push(("glob".into(), !enabled)),
+                        _ if invocation.set_short(flag, enabled) => {}
+                        'g' => ignore_space = enabled,
+                        'm' => options.push(("monitor".into(), enabled)),
+                        'n' => check = enabled,
+                        'x' => startup.xtrace = enabled,
+                        _ => options.extend(
+                            zeta_exec::compat::option_for_letter(flag, startup.emulation)
+                                .map(|name| (name.to_owned(), enabled)),
+                        ),
+                    }
                 }
-                interactive |= s.contains('i');
-                if s.contains('i') {
-                    script_input = false;
-                }
-                login |= s.contains('l');
-                global_rcs &= !s.contains('d');
-                rcs &= !s.contains('f');
-                ignore_space |= s.contains('g');
-                check |= s.contains('n');
-                command |= s.contains('c');
             }
             _ => break,
         }
         saw_option = true;
         args = tail;
     }
-    let mut startup = startup.session(login, rcs, global_rcs);
+    let mut startup = invocation.session(startup, argv0);
+    let stdin_input = invocation.stdin;
+    let read_stdin = !command && (stdin_input || args.is_empty());
+    let interactive = invocation
+        .interactive
+        .unwrap_or_else(|| read_stdin && io::stdin().is_terminal());
     startup.no_cache = no_cache;
     startup.posix_builtins = posix_builtins;
     startup.sh_word_split = sh_word_split;
@@ -237,7 +241,10 @@ fn run(
             }
             Ok(status)
         };
-    if !command && let [file, rest @ ..] = args {
+    if !command
+        && !read_stdin
+        && let [file, rest @ ..] = args
+    {
         return startup.execute_file(
             argv0,
             file,
@@ -246,16 +253,12 @@ fn run(
             (check || dump).then_some(inspect),
         );
     }
-    if !command && args.is_empty() && !(check || dump) {
-        script_input |= !interactive && !io::stdin().is_terminal();
-        let mut session = if script_input {
-            zeta_exec::Interactive::start_script_with_options(startup)
-        } else {
-            zeta_exec::Interactive::start_with_options(ignore_space, startup)
-        }
-        .map_err(io_error)?;
+    if read_stdin && !(check || dump) {
+        let mut session = startup
+            .start_input(ignore_space, interactive, args)
+            .map_err(io_error)?;
         session.allow_process_replacement();
-        if script_input {
+        if !interactive {
             session.read_script_input().map_err(io_error)?;
             return session.close().map_err(io_error);
         }
@@ -265,12 +268,16 @@ fn run(
         // Reading ahead here would steal data from a following shell read or child.
         let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
         let mut buffer = vec![];
+        let mut refusals = 0;
         while !session.exited() {
             let terminal = io::stdin().is_terminal();
             if buffer.is_empty() {
                 if terminal && session.editor_enabled() {
                     let result = session.edit(&mut zeta_exec::zle::Console::default());
                     return result.and(session.close()).map_err(io_error);
+                }
+                if terminal {
+                    session.cooked_partial_line().map_err(io_error)?;
                 }
                 session.cooked_precmd();
                 if session.exited() {
@@ -287,13 +294,23 @@ fn run(
                     break;
                 }
             }
+            let start = buffer.len();
             let count = zeta_exec::read_cooked_line(&mut reader, &mut buffer).map_err(io_error)?;
+            if terminal {
+                let mut line = buffer.split_off(start);
+                session.keyboard_hack(&mut line);
+                buffer.append(&mut line);
+            }
             if count == 0 && buffer.is_empty() {
+                if session.refuse_eof(&mut refusals).map_err(io_error)? {
+                    continue;
+                }
                 if io::stdin().is_terminal() && !session.confirm_eof().map_err(io_error)? {
                     continue;
                 }
                 break;
             }
+            refusals = 0;
             if buffer.ends_with(b"\r\n") {
                 buffer.truncate(buffer.len() - 2);
                 buffer.push(b'\n');
@@ -318,19 +335,24 @@ fn run(
         return session.close().map_err(io_error);
     }
     let (name, bytes, positional) = match (command, args) {
+        (true, [source, rest @ ..]) if stdin_input => (
+            argv0.to_string_lossy(),
+            source.as_encoded_bytes().to_vec(),
+            rest,
+        ),
         (true, [source, rest @ ..]) => (
             rest.first()
                 .map_or_else(|| "zsh".into(), |s| s.to_string_lossy()),
             source.as_encoded_bytes().to_vec(),
             rest.get(1..).unwrap_or_default(),
         ),
-        (false, []) => {
+        (false, args) if read_stdin => {
             let bytes =
                 zeta_parse::read_bounded(stdin, zeta_parse::MAX_SOURCE_BYTES).map_err(io_error)?;
-            ("zsh".into(), bytes, &[][..])
+            ("zsh".into(), bytes, args)
         }
         (true, []) => return Err((1, "zsh: string expected after -c".into())),
-        (false, [_, ..]) => unreachable!("script operands were handled above"),
+        (false, _) => unreachable!("script operands were handled above"),
     };
     let source = decode_source(&bytes);
     let ast =
@@ -338,7 +360,7 @@ fn run(
     if check || dump {
         inspect(&ast, &source, &name)
     } else {
-        let input = if args.len() == 1 {
+        let input = if stdin_input || args.len() == 1 {
             zeta_exec::CliInput::CommandWithProcessName
         } else {
             zeta_exec::CliInput::Command
@@ -467,8 +489,8 @@ mod tests {
     }
     #[test]
     fn login_flag_combines_with_fast_start_and_command() {
-        assert!(login_shell("-zsh".as_ref()));
-        assert!(!login_shell("zsh".as_ref()));
+        assert!(zeta_exec::compat::invocation_name("-zsh".as_ref()).1);
+        assert!(!zeta_exec::compat::invocation_name("zsh".as_ref()).1);
         assert!(
             check(
                 &[
