@@ -3,6 +3,198 @@
 use super::*;
 use pattern::{End, Flags, Pattern, Subject};
 
+// POSIX extended regular expressions used by [[ ... =~ ... ]].
+// Oniguruma accepts reversed intervals as possessive repetitions and
+// permits larger counts than the fork's POSIX RE_DUP_MAX.
+fn ere_intervals(source: &[u8]) -> std::result::Result<std::borrow::Cow<'_, [u8]>, &'static str> {
+    use std::borrow::Cow;
+    if !source.contains(&b'{') {
+        return Ok(Cow::Borrowed(source));
+    }
+    if source.starts_with(b"{") {
+        return Err("Invalid preceding regular expression");
+    }
+    let mut pattern = source;
+    let mut result = Vec::new();
+    let mut copied = 0;
+    while let Some((&c, rest)) = pattern.split_first() {
+        pattern = rest;
+        match c {
+            b'\\' => pattern = rest.get(1..).unwrap_or_default(),
+            b'[' => {
+                let rest = rest.strip_prefix(b"^").unwrap_or(rest);
+                let rest = rest.strip_prefix(b"]").unwrap_or(rest);
+                pattern = rest;
+                while let Some((&ch, tail)) = pattern.split_first() {
+                    pattern = tail;
+                    if ch == b']' {
+                        break;
+                    }
+                    // The closing bracket of [:class:] is internal.
+                    if ch == b'[' && tail.starts_with(b":") {
+                        pattern = tail.splitn(2, |&b| b == b']').nth(1).unwrap_or_default();
+                    }
+                }
+            }
+            b'{' => {
+                // GNU ERE accepts {,} as zero or more.
+                if let Some(tail) = rest.strip_prefix(b",}") {
+                    let i = source.len() - rest.len() - 1;
+                    result.extend_from_slice(&source[copied..i]);
+                    result.push(b'*');
+                    copied = i + 3;
+                    pattern = tail;
+                    continue;
+                }
+                let n = rest
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit() || **b == b',')
+                    .count();
+                if rest.get(n) != Some(&b'}') {
+                    continue;
+                }
+                let mut bounds = rest[..n].split(|&b| b == b',');
+                let count = |digits: &[u8]| {
+                    digits.iter().fold(0u32, |v, &d| {
+                        v.saturating_mul(10).saturating_add(u32::from(d - b'0'))
+                    })
+                };
+                let min = count(bounds.next().unwrap());
+                let max = bounds.next().filter(|v| !v.is_empty()).map_or(min, count);
+                if max > 32767 || min > 32767 {
+                    return Err("Regular expression too big");
+                }
+                if max < min {
+                    return Err(r"Invalid content of \{\}");
+                }
+                pattern = &rest[n + 1..];
+            }
+            _ => {}
+        }
+    }
+    if copied == 0 {
+        return Ok(Cow::Borrowed(source));
+    }
+    result.extend_from_slice(&source[copied..]);
+    Ok(Cow::Owned(result))
+}
+
+// Translate Oniguruma's compile error codes to the fork's regerror text.
+fn ere_error(pattern: &[u8], code: i32) -> &'static str {
+    match code {
+        -100 => r"Unmatched \{",
+        -103..=-101 if pattern.ends_with(b"[") || pattern.ends_with(b"[^") => {
+            "Invalid regular expression"
+        }
+        -103..=-101 => "Unmatched [, [^, [:, [., or [=",
+        -104 => "Trailing backslash",
+        -112..=-110 | -204..=-203 => "Invalid range end",
+        -115..=-113 => "Invalid preceding regular expression",
+        -118..=-116 => r"Unmatched ( or \(",
+        -121 => "Invalid character class name",
+        -123 if pattern
+            .rsplit(|&b| b == b'{')
+            .next()
+            .is_some_and(|s| !s.contains(&b'}')) =>
+        {
+            r"Unmatched \{"
+        }
+        -123 | -202 => r"Invalid content of \{\}",
+        -201 | -200 => "Regular expression too big",
+        -208 | -207 => "Invalid back reference",
+        _ => "Invalid regular expression",
+    }
+}
+
+impl Shell<'_> {
+    pub(crate) fn regex_condition(
+        &mut self,
+        text: &[u8],
+        pattern: &[u8],
+        fds: &Descriptors,
+    ) -> Result<bool> {
+        use onig::{
+            EncodedBytes, EncodedChars, MatchParam, Regex, RegexOptions, Region, SearchOptions,
+            Syntax, SyntaxBehavior,
+        };
+        // The fork's regcomp and regexec take NUL-terminated strings.
+        let text = text.split(|&b| b == 0).next().unwrap();
+        let pattern = pattern.split(|&b| b == 0).next().unwrap();
+        let mut options =
+            RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
+        if !self.options.contains_id(opt!("casematch")) {
+            options |= RegexOptions::REGEX_OPTION_IGNORECASE;
+        }
+        let encoding = if !self.ascii_locale()
+            && std::str::from_utf8(pattern).is_ok()
+            && std::str::from_utf8(text).is_ok()
+        {
+            "".encoding()
+        } else {
+            EncodedBytes::ascii(b"").encoding()
+        };
+        let mut syntax = *Syntax::posix_extended();
+        syntax.enable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_INTERVAL_LOW_ABBREV);
+        syntax.disable_behavior(SyntaxBehavior::SYNTAX_BEHAVIOR_ALLOW_DOUBLE_RANGE_OP_IN_CC);
+        let compile = || {
+            let normalized = ere_intervals(pattern)?;
+            Regex::with_options_and_encoding(
+                EncodedBytes::from_parts(&normalized, encoding),
+                options,
+                &syntax,
+            )
+            .map_err(|err| ere_error(pattern, err.code()))
+        };
+        let re = match compile() {
+            Ok(re) => re,
+            Err(err) => {
+                self.report_at(
+                    Fault::error(format!("failed to compile regex: {err}")),
+                    fds,
+                    self.line,
+                );
+                return Ok(false);
+            }
+        };
+        let haystack = || EncodedBytes::from_parts(text, encoding);
+        // Bound both passes. Exhausting the retry budget is a failed
+        // condition, not a shell evaluation error.
+        let limits = || {
+            let mut params = MatchParam::default();
+            params.set_retry_limit_in_match(1_000_000);
+            params
+        };
+        let checked = |result: std::result::Result<Option<usize>, onig::Error>| match result {
+            Err(e) if matches!(e.code(), -17 | -18) => Ok(None),
+            other => other.map_err(|e| Fault::error(e.to_string())),
+        };
+        let Some(start) = checked(re.search_with_param(
+            haystack(),
+            0,
+            text.len(),
+            SearchOptions::empty(),
+            None,
+            limits(),
+        ))?
+        else {
+            return Ok(false);
+        };
+        // POSIX ERE chooses the longest match at the earliest starting point.
+        let mut captures = Region::new();
+        let longest =
+            SearchOptions::from_bits_retain(RegexOptions::REGEX_OPTION_FIND_LONGEST.bits());
+        if checked(re.match_with_param(haystack(), start, longest, Some(&mut captures), limits()))?
+            .is_none()
+        {
+            return Ok(false);
+        }
+
+        let spans: Vec<_> = (0..captures.len()).map(|i| captures.pos(i)).collect();
+        self.publish_captures(text, &spans, false, fds)?;
+        Ok(true)
+    }
+}
+
 enum Node<'a> {
     Branch(Vec<usize>),
     Action(&'a [u8], usize),
@@ -567,3 +759,7 @@ mod tests {
         assert_eq!(out, "4 4 hell\n");
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/regex_differential.rs"]
+mod regex_differential;

@@ -3557,9 +3557,10 @@ impl Shell<'_> {
             if let Some(upper) = param.case {
                 text.push_str(if upper { "-upper" } else { "-lower" });
             }
-            if special {
+            if special || param.readonly {
                 text.push_str("-readonly");
-            } else if param.hide_special && params::readonly_special(name) {
+            }
+            if param.hide_special && params::readonly_special(name) {
                 text.push_str("-hide");
             }
             if param.tied_to.is_some()

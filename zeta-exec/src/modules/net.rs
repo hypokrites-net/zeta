@@ -38,6 +38,38 @@ pub(super) fn port(s: &str) -> Result<u16> {
         }
     }
 }
+fn tcp_error(message: impl Into<String>) -> Fault {
+    Fault {
+        builtin: Some("ztcp"),
+        ..Fault::error(message)
+    }
+}
+
+// The module reads decimal prefixes (including a sign) even when a
+// descriptor has trailing text. Zero denotes a failed conversion.
+fn decimal(s: &str) -> i32 {
+    let s = s.trim_start();
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let n = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return 0;
+    }
+    s[..s.len() - digits.len() + n]
+        .parse::<i64>()
+        .unwrap_or(if s.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        }) as i32
+}
+
+fn tcp_fd(s: &str, flag: char) -> Result<i32> {
+    match decimal(s) {
+        0 if flag == 'a' => Err(tcp_error("invalid numerical argument")),
+        0 => Err(tcp_error(format!("{s} is an invalid argument to -{flag}"))),
+        n => Ok(n),
+    }
+}
 fn descriptor(s: &str) -> Result<i32> {
     s.parse()
         .ok()
@@ -84,92 +116,170 @@ impl Shell<'_> {
         let mut rest = words.as_slice();
         let mut flags = String::new();
         let mut dest = None;
+        let mut address = "0.0.0.0";
+        let mut interface = None;
         while let [arg, tail @ ..] = rest {
             let Some(opts) = arg.strip_prefix('-') else {
                 break;
             };
-            rest = tail;
-            if opts == "-" {
+            if tcp && opts.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 break;
             }
+            rest = tail;
+            if opts == "-" || tcp && opts.is_empty() {
+                break;
+            }
+            let opts = if tcp {
+                opts.strip_prefix('-').unwrap_or(opts)
+            } else {
+                opts
+            };
             for (i, c) in opts.char_indices() {
-                if c == 'd' {
+                if !(if tcp { "abcdfilLrstv" } else { "adltv" }).contains(c) {
+                    return Err(if tcp {
+                        tcp_error(format!("bad option: -{c}"))
+                    } else {
+                        bad()
+                    });
+                }
+                flags.push(c);
+                if matches!(c, 'd' | 'b' | 'i') {
                     let mut value = &opts[i + 1..];
                     if value.is_empty() {
                         let Some((v, t)) = rest.split_first() else {
-                            return Err(bad());
+                            return Err(if tcp {
+                                tcp_error(format!("argument expected: -{c}"))
+                            } else {
+                                bad()
+                            });
                         };
                         value = v;
                         rest = t;
                     }
-                    dest = Some(descriptor(value)?);
+                    match c {
+                        'b' => address = value,
+                        'i' => interface = Some(value),
+                        _ => dest = Some(value),
+                    }
                     break;
                 }
-                if !(if tcp { "acflLtv" } else { "altv" }).contains(c) {
-                    return Err(bad());
-                }
-                flags.push(c);
             }
         }
         let has = |c| flags.contains(c);
-        if [has('a'), has('l'), has('c')]
-            .into_iter()
-            .filter(|v| *v)
-            .count()
-            > 1
-            || has('t') && !has('a')
-        {
-            return Err(bad());
+        if tcp && rest.len() > 2 {
+            return Err(tcp_error("too many arguments"));
         }
-        if tcp && !has('a') && !has('l') && (rest.is_empty() || has('c')) {
-            if rest.len() > 1 {
+        let dest = dest
+            .map(|s| if tcp { tcp_fd(s, 'd') } else { descriptor(s) })
+            .transpose()?;
+        if !tcp {
+            if has('a') && has('l') || has('t') && !has('a') {
                 return Err(bad());
             }
-            let target = rest.first().map(|s| descriptor(s)).transpose()?;
-            let mut found = false;
-            for (&fd, entry) in self.modules.sockets.clone().iter() {
-                let Entry::Tcp(kind, local, peer) = entry else {
-                    continue;
-                };
-                if target.is_some_and(|n| n != fd) {
-                    continue;
-                }
-                found = true;
-                if has('c') {
-                    if *kind == 'Z' && !has('f') {
-                        if target.is_some() {
-                            return Err(Fault::error("protected FTP session"));
-                        }
-                        continue;
-                    }
-                    self.persist_descriptor(fd, None);
-                    if has('v') {
-                        writeln!(platform::file(fds, 1)?, "closed fd {fd}")?
-                    }
-                } else if has('L') {
-                    writeln!(
-                        platform::file(fds, 1)?,
-                        "{fd} {kind} {} {} {} {}",
-                        local.ip(),
-                        local.port(),
-                        peer.ip(),
-                        peer.port()
-                    )?;
-                } else {
-                    writeln!(platform::file(fds, 1)?, "{fd} {kind} {local} -> {peer}")?;
+        } else {
+            for flag in ['r', 'b', 'i'] {
+                if has(flag) && !has('l') {
+                    return Err(tcp_error(format!("-{flag} is only valid with -l")));
                 }
             }
-            return Ok(i32::from(target.is_some() && !found));
+            if has('s') || has('c') {
+                let Some(source) = rest.first() else {
+                    if has('s') {
+                        return Err(tcp_error("-s requires an argument"));
+                    }
+                    for (&fd, entry) in self.modules.sockets.clone().iter() {
+                        if matches!(entry,Entry::Tcp(kind, ..) if *kind != 'Z') {
+                            self.persist_descriptor(fd, None);
+                        }
+                    }
+                    return Ok(0);
+                };
+                let fd = tcp_fd(source, if has('s') { 's' } else { 'c' })?;
+                let Some(Entry::Tcp(kind, ..)) = self.modules.sockets.get(&fd) else {
+                    return Err(tcp_error(format!("fd {source} not found in tcp table")));
+                };
+                if has('s') {
+                    let warning = match kind {
+                        'L' => Some("can't shutdown a listening socket".to_owned()),
+                        'S' => Some("session is already shutdown".to_owned()),
+                        _ => {
+                            let result = socket::shutdown_write(platform::file(fds, fd)?);
+                            if *kind != 'Z'
+                                && let Some(Entry::Tcp(k, ..)) =
+                                    Arc::make_mut(&mut self.modules.sockets).get_mut(&fd)
+                            {
+                                *k = 'S';
+                            }
+                            result.err().map(|e| format!("shutdown failed: {e}"))
+                        }
+                    };
+                    if let Some(message) = warning {
+                        self.report_at(Fault::error(message), fds, self.line);
+                    }
+                } else {
+                    if *kind == 'Z' && !has('f') {
+                        return Err(tcp_error(
+                            "use -f to force closure of a zftp control connection",
+                        ));
+                    }
+                    self.persist_descriptor(fd, None);
+                }
+                return Ok(0);
+            }
+            if has('l') || has('a') {
+                let flag = if has('l') { 'l' } else { 'a' };
+                if rest.is_empty() {
+                    return Err(tcp_error(format!("-{flag} requires an argument")));
+                }
+                rest = &rest[..1];
+            } else if rest.is_empty() {
+                let mut out = platform::file(fds, 1)?;
+                for (&fd, entry) in self.modules.sockets.iter() {
+                    let Entry::Tcp(kind, local, peer) = entry else {
+                        continue;
+                    };
+                    if has('L') {
+                        writeln!(
+                            out,
+                            "{fd} {kind} {} {} {} {}",
+                            local.ip(),
+                            local.port(),
+                            peer.ip(),
+                            peer.port()
+                        )?;
+                    } else {
+                        let arrow = match kind {
+                            'L' => "-<",
+                            'I' => "<-",
+                            'S' => "<>",
+                            _ => "->",
+                        };
+                        let label = if *kind == 'Z' { " ZFTP" } else { "" };
+                        writeln!(out, "{local} {arrow} {peer} is on fd {fd}{label}")?;
+                    }
+                }
+                return Ok(0);
+            }
         }
         let fd = dest.unwrap_or(self.unused_descriptor(fds)?);
         let (file, entry) = match rest {
-            [source] if has('a') => {
-                let n = descriptor(source)?;
-                if !matches!(
-                    (tcp, self.modules.sockets.get(&n)),
-                    (true, Some(Entry::Tcp('L', ..))) | (false, Some(Entry::Local))
-                ) {
-                    return Err(bad());
+            [source] if has('a') && !has('l') => {
+                let n = if tcp {
+                    tcp_fd(source, 'a')?
+                } else {
+                    descriptor(source)?
+                };
+                match (tcp, self.modules.sockets.get(&n)) {
+                    (true, Some(Entry::Tcp('L', ..))) | (false, Some(Entry::Local)) => (),
+                    (true, Some(Entry::Tcp(..))) => {
+                        return Err(tcp_error("tcp connection not a listener"));
+                    }
+                    (true, _) => {
+                        return Err(tcp_error(format!(
+                            "fd {source} is not registered as a tcp connection"
+                        )));
+                    }
+                    _ => return Err(bad()),
                 }
                 let file = match socket::accept(platform::file(fds, n)?, has('t')) {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(1),
@@ -185,7 +295,25 @@ impl Shell<'_> {
             }
             [path] if !tcp => (socket::local(&self.cwd.join(path), has('l'))?, Entry::Local),
             [p] if has('l') => {
-                let listener = socket::tcp("0.0.0.0", port(p)?, true)?;
+                let port = port(p).unwrap_or_else(|_| decimal(p) as u16);
+                if port == 0 {
+                    return Err(tcp_error("bad service name or port number"));
+                }
+                if let Some(iface) = interface {
+                    if iface.is_empty() {
+                        return Err(tcp_error("argument can't be empty: -i"));
+                    }
+                    if iface.len() > 15 {
+                        return Err(tcp_error(format!(
+                            "interface name too long (max 15 bytes): {iface}"
+                        )));
+                    }
+                }
+                let ip = address
+                    .parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| tcp_error(format!("bad address: {address}")))?;
+                let listener = socket::listen_tcp(ip, port, has('r'), interface)
+                    .map_err(|e| tcp_error(e.to_string()))?;
                 let local = listener.local_addr()?;
                 (
                     socket::file(listener),
@@ -207,11 +335,17 @@ impl Shell<'_> {
         )?;
         self.register_socket(fd, file, entry);
         if has('v') {
-            writeln!(
-                platform::file(fds, 1)?,
-                "{name}: {} on fd {fd}",
-                rest.join(" ")
-            )?;
+            let mut out = platform::file(fds, 1)?;
+            match &self.modules.sockets[&fd] {
+                Entry::Tcp('L', local, _) => {
+                    writeln!(out, "{} listener is on fd {fd}", local.port())?
+                }
+                Entry::Tcp('I', _, peer) => writeln!(out, "{} is on fd {fd}", peer.port())?,
+                Entry::Tcp(_, _, peer) => {
+                    writeln!(out, "{}:{} is now on fd {fd}", rest[0], peer.port().to_be())?
+                }
+                Entry::Local => writeln!(out, "{name}: {} on fd {fd}", rest.join(" "))?,
+            }
         }
         Ok(0)
     }

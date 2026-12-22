@@ -964,7 +964,8 @@ impl Shell<'_> {
             return computed(self.current(name).data);
         }
         if !self.variables.contains_key(name)
-            && self.modules.resolve('p', name)
+            && (name.starts_with("ZFTP_") && self.modules.loaded.contains_key("zsh/zftp")
+                || self.modules.resolve('p', name))
             && let Some(value) = self.module_parameter(name)
         {
             return computed(value);
@@ -1576,14 +1577,18 @@ impl Shell<'_> {
             }
             n if n.starts_with("ZFTP_")
                 && !matches!(n, "ZFTP_TMOUT" | "ZFTP_VERBOSE" | "ZFTP_PREFS")
-                && self.modules.available('p', n)
-                && !self.variables.contains_key(n) =>
+                && self.modules.loaded.contains_key("zsh/zftp")
+                && !self.variables.contains_key(n)
+                && let Some(data) = self.module_parameter(n) =>
             {
-                let data = self.module_parameter(n);
                 return Parameter {
                     readonly: true,
-                    unset: data.is_none(),
-                    data: data.unwrap_or_else(|| Data::Scalar(Vec::new())),
+                    number: if matches!(n, "ZFTP_PORT" | "ZFTP_COUNT" | "ZFTP_SIZE") {
+                        Numeric::Integer(10)
+                    } else {
+                        Numeric::None
+                    },
+                    data,
                     ..Default::default()
                 };
             }
