@@ -3337,23 +3337,36 @@ impl Shell<'_> {
             return Ok(Data::Scalar(length.to_string().into_bytes()));
         }
         if flags.contains('t') {
-            if name == "functions_source"
-                && !self.variables.contains_key(name)
-                && self.modules.available('p', name)
-            {
-                return Ok(Data::Scalar(
-                    b"association-readonly-hide-hideval-special".to_vec(),
-                ));
+            // (P) describes the parameter it names, and a name reference
+            // the special it reaches.
+            let mut name = name.to_owned();
+            if flags.contains('P') {
+                name = target.split('[').next().unwrap().to_owned();
             }
-            let param = self.current(name);
-            if !self.variables.contains_key(name)
-                && self.modules.available('p', name)
-                && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
+            if self
+                .variables
+                .get(&name)
+                .is_some_and(|p| p.reference_depth.is_some())
+                && let (referent, None) = self.reference_binding(&name)?
+                && self.table_parameter(&referent).is_some()
+            {
+                name = referent;
+            }
+            let name = name.as_str();
+            // Only a declaration gives an unset parameter a type.
+            if !set && !self.variables.get(name).is_some_and(|p| p.declared) {
+                return Ok(Data::Scalar(Vec::new()));
+            }
+            if self.table_parameter(name).is_some()
+                || !self.variables.contains_key(name)
+                    && self.modules.available('p', name)
+                    && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
             {
                 return Ok(Data::Scalar(
                     self.binding_type(name, None, false).into_bytes(),
                 ));
             }
+            let param = self.current(name);
             let kind = match data {
                 Data::Association(_) => "association",
                 Data::Array(_) => "array",

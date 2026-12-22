@@ -270,6 +270,12 @@ impl Data {
     }
 }
 
+/// zsh/parameter associations where a list assignment changes only the
+/// entries it names.
+pub(super) fn set_by_entry(name: &str) -> bool {
+    matches!(name, "options" | "commands" | "functions" | "dis_functions")
+}
+
 /// Startup specials the fork creates for every shell: the running executable
 /// and the terminal dimensions (integers; 0 without a terminal, the
 /// environment's numeric prefix when imported).
@@ -480,7 +486,7 @@ pub(crate) struct Parameter {
     pub hide_special: bool,
     // Set only on the binding supplied by zsh/parameter. A local declaration
     // with the same name starts with the ordinary parameter defaults.
-    pub live_options: bool,
+    pub live: bool,
     pub hide_value: bool,
     pub reference_depth: Option<usize>,
     pub reference_upscope: bool,
@@ -924,13 +930,11 @@ impl Shell<'_> {
         if path_scalar(name).is_some() {
             return computed(self.current(name).data);
         }
-        if !self.variables.contains_key(name) && self.modules.resolve('p', name) {
-            if name == "functions_source" {
-                return computed(self.functions.sources());
-            }
-            if let Some(value) = self.module_parameter(name) {
-                return computed(value);
-            }
+        if !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+            && let Some(value) = self.module_parameter(name)
+        {
+            return computed(value);
         }
         let scalar = match name {
             "?" | "status" => self.last.to_string(),
@@ -1119,6 +1123,103 @@ impl Shell<'_> {
         }
     }
 
+    /// The zsh/parameter special that `name` reaches, unless an ordinary
+    /// parameter hides it.
+    pub(super) fn table_parameter(&self, name: &str) -> Option<modules::TableParameter> {
+        modules::table_parameter(name)
+            .filter(|_| !self.variables.contains_key(name) && self.modules.available('p', name))
+    }
+
+    /// Write a zsh/parameter special back to the table it shows.
+    fn store_table(&mut self, name: &str, param: Parameter, fds: &Descriptors) -> Result<()> {
+        let map = match param.data {
+            Data::Association(map) => map,
+            data => {
+                self.dir_stack = Shared::new(data.fields());
+                return Ok(());
+            }
+        };
+        // An empty list replaces nothing, as in zsh.
+        if map.is_empty() {
+            return Ok(());
+        }
+        if name == "nameddirs" {
+            self.named_dirs.clear();
+        } else if let Some(table) = self.alias_table(name) {
+            table.clear();
+        }
+        for (key, value) in map.iter() {
+            self.set_table_entry(name, key, value, fds)?;
+        }
+        Ok(())
+    }
+
+    fn set_table_entry(
+        &mut self,
+        name: &str,
+        key: &[u8],
+        value: &[u8],
+        fds: &Descriptors,
+    ) -> Result<()> {
+        match name {
+            "options" => self.set_option_entry(key, value, fds),
+            "nameddirs" => {
+                self.named_dirs.insert(key.into(), value.into());
+            }
+            "commands" => {
+                self.hash_commands("hash", b"", &[[key, b"=", value].concat()], fds)?;
+            }
+            "functions" => self.define_from_text(key, value, fds)?,
+            "dis_functions" => {
+                self.define_from_text(key, value, fds)?;
+                if let Some(function) = self.functions.remove(key) {
+                    self.disabled.functions.insert(key.into(), function);
+                }
+            }
+            _ => self.define_alias(name, key, value),
+        }
+        Ok(())
+    }
+
+    /// `unset 'special[key]'` for a writable zsh/parameter association.
+    pub(super) fn unset_table_entry(
+        &mut self,
+        name: &str,
+        key: &[u8],
+        fds: &Descriptors,
+    ) -> Result<()> {
+        match name {
+            "options" => {
+                let name = String::from_utf8_lossy(key)
+                    .to_ascii_lowercase()
+                    .replace('_', "");
+                if builtins::OPTION_NAMES.contains(&builtins::option_key(&name).0) {
+                    self.set_option_entry(key, b"off", fds);
+                }
+            }
+            "nameddirs" => {
+                self.named_dirs.remove(key);
+            }
+            "commands" => {
+                if self.explicit_hash(key).is_some() || self.command_parameter(key).is_some() {
+                    self.hash_commands("unhash", b"", &[key.into()], fds)?;
+                }
+            }
+            "functions" => {
+                self.functions.remove(key);
+            }
+            "dis_functions" => {
+                self.disabled.functions.remove(key);
+            }
+            _ => {
+                if let Some(table) = self.alias_table(name) {
+                    table.remove(key);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set_option_entry(&mut self, key: &[u8], value: &[u8], fds: &Descriptors) {
         let key = String::from_utf8_lossy(key);
         let result = match value {
@@ -1190,15 +1291,8 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<()> {
         param.unset = false;
-        if param.live_options
-            && !param.hide_special
-            && self.modules.resolve('p', name)
-            && let Data::Association(map) = &param.data
-        {
-            for (key, value) in map.iter() {
-                self.set_option_entry(key, value, fds);
-            }
-            return Ok(());
+        if param.live && !param.hide_special && self.modules.resolve('p', name) {
+            return self.store_table(name, param, fds);
         }
         if matches!(name, "PATH" | "FPATH")
             && param.unique
@@ -1372,12 +1466,19 @@ impl Shell<'_> {
         if let Some(p) = self.variables.get(name).filter(|p| p.hide_special) {
             return p.clone();
         }
+        if let Some(table) = self.table_parameter(name) {
+            let (frozen, unique) = self.modules.table_marks(name);
+            return Parameter {
+                data: self
+                    .module_parameter(name)
+                    .expect("every zsh/parameter special has a value"),
+                readonly: table.readonly || frozen,
+                live: !table.readonly,
+                unique,
+                ..Default::default()
+            };
+        }
         let dynamic = match name {
-            "functions_source"
-                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
-            {
-                Some(self.functions.sources())
-            }
             "sysparams" | "errnos" | "exint" | "exstr" | "exarr"
                 if self.modules.available('p', name) && !self.variables.contains_key(name) =>
             {
@@ -1393,17 +1494,6 @@ impl Shell<'_> {
                 };
             }
             "zgdbm_tied" if self.modules.available('p', name) => self.module_parameter(name),
-            "options"
-                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
-            {
-                return Parameter {
-                    data: self
-                        .module_parameter(name)
-                        .expect("options is an association"),
-                    live_options: true,
-                    ..Default::default()
-                };
-            }
             "mapfile"
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
             {
@@ -1546,6 +1636,9 @@ impl Shell<'_> {
         kind: Option<&str>,
     ) -> Result<()> {
         let base = target.split('[').next().unwrap();
+        if !self.variables.contains_key(base) {
+            self.modules.revive_parameter(base);
+        }
         if self.modules.has_extra_autoloads() && !self.variables.contains_key(base) {
             self.modules.resolve('p', base);
             self.autoload_result()?;
@@ -1950,7 +2043,7 @@ impl Shell<'_> {
             && let Some(p) = self.variables.get(name)
             && !p.readonly
             && !p.unset
-            && !p.live_options
+            && !p.live
             && p.database.is_none()
             && !p.exported
             && p.tied_to.is_none()
@@ -2012,9 +2105,13 @@ impl Shell<'_> {
         if index.is_none()
             && matches!(param.data, Data::Association(_))
             && matches!(data, Data::Scalar(_))
-            && !param.live_options
             && !self.options.contains_id(opt!("ksharrays"))
         {
+            if param.live && !param.hide_special {
+                return Err(Fault::error(format!(
+                    "{name}: attempt to set slice of associative array"
+                )));
+            }
             param.data = Data::default();
         }
         let index = match (&param.data, index) {
@@ -2065,15 +2162,14 @@ impl Shell<'_> {
                     }
                     let key =
                         self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
-                    if param.live_options && !param.hide_special {
+                    if param.live && !param.hide_special {
                         let mut value = if append {
                             map.remove(&key).unwrap_or_default()
                         } else {
                             Vec::new()
                         };
                         value.extend(data.scalar());
-                        self.set_option_entry(&key, &value, fds);
-                        return Ok(());
+                        return self.set_table_entry(name, &key, &value, fds);
                     }
                     let value = map.entry(key).or_default();
                     if !append {
@@ -2163,7 +2259,7 @@ impl Shell<'_> {
                         "bad set of key/value pairs for associative array",
                     ));
                 }
-                let mut map = if append && !param.live_options {
+                let mut map = if append && !(param.live && set_by_entry(name)) {
                     (**old).clone()
                 } else {
                     BTreeMap::new()

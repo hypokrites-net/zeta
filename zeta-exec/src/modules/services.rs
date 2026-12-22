@@ -525,6 +525,7 @@ impl Shell<'_> {
             .map(String::as_str)
             .chain(self.environment.names())
             .chain(SPECIAL_PARAMETERS.iter().copied())
+            .chain(self.modules.table_names())
             .collect()
     }
     pub(crate) fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
@@ -534,8 +535,15 @@ impl Shell<'_> {
         let clock = p.is_none()
             && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
             && self.modules.available('p', name);
-        let hidden_special =
-            clock || p.is_none() && name == "parameters" && self.modules.available('p', name);
+        let table = match p {
+            None => self.table_parameter(name),
+            Some(_) => None,
+        };
+        let (frozen, unique) = match table {
+            Some(_) => self.modules.table_marks(name),
+            None => (false, false),
+        };
+        let hidden_special = clock || table.is_some();
         let kind = match p {
             Some(p) if p.reference_depth.is_some() => "nameref",
             Some(p) => match (&p.number, &p.data) {
@@ -550,7 +558,8 @@ impl Shell<'_> {
                 "EPOCHREALTIME" => "float",
                 _ => "array",
             },
-            None if hidden_special => "association",
+            None if table.is_some_and(|t| t.array) => "array",
+            None if table.is_some() => "association",
             None if name == "ZSH_SUBSHELL" => "integer",
             None if matches!(
                 name,
@@ -565,8 +574,11 @@ impl Shell<'_> {
         if local {
             kind.push_str("-local");
         }
-        if hidden_special || p.is_some_and(|p| p.readonly) {
+        if clock || table.is_some_and(|t| t.readonly) || frozen || p.is_some_and(|p| p.readonly) {
             kind.push_str("-readonly");
+        }
+        if unique {
+            kind.push_str("-unique");
         }
         if hidden_special && !self.unhidden_specials.contains(name)
             || p.is_some_and(|p| p.hide_special)
@@ -609,6 +621,65 @@ impl Shell<'_> {
                 ])
             }
             "aliases" => Data::Association(self.aliases.0.clone()),
+            "galiases" => Data::Association(self.global_aliases.0.clone()),
+            "saliases" => Data::Association(self.suffix_aliases.0.clone()),
+            "dis_aliases" => Data::Association(self.disabled.aliases.0.clone()),
+            "dis_galiases" => Data::Association(self.disabled.global.0.clone()),
+            "dis_saliases" => Data::Association(self.disabled.suffix.0.clone()),
+            "dirstack" => Data::Array(self.dir_stack.to_vec()),
+            "nameddirs" => Data::Association(self.named_dirs.0.clone()),
+            // zsh collects the accounts for an interactive shell only.
+            "userdirs" => Data::association(if self.options.contains_id(opt!("interactive")) {
+                platform::user_homes()
+            } else {
+                BTreeMap::new()
+            }),
+            #[cfg(not(windows))]
+            "usergroups" => Data::association(platform::user_groups()),
+            "reswords" | "dis_reswords" => {
+                let disabled = name == "dis_reswords";
+                let words = zeta_lex::KEYWORDS.iter().filter(|w| {
+                    zeta_lex::reserved_word(w)
+                        && (self.disabled.words & zeta_lex::keyword_bit(w) != 0) == disabled
+                });
+                Data::Array(words.map(|w| w.as_bytes().into()).collect())
+            }
+            "patchars" | "dis_patchars" => {
+                let disabled = name == "dis_patchars";
+                let operators = pattern::OPERATORS
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| (self.disabled.patterns & (1 << i) != 0) == disabled);
+                Data::Array(operators.map(|(_, op)| op.as_bytes().into()).collect())
+            }
+            "historywords" => Data::Array(
+                self.history
+                    .word_list(self.options.contains_id(opt!("histlexwords"))),
+            ),
+            "functions_source" => self.functions.sources(),
+            "dis_functions_source" => self.disabled.functions.sources(),
+            "dis_functions" => Data::association(
+                self.disabled
+                    .functions
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.body_text()))
+                    .collect(),
+            ),
+            "dis_builtins" => Data::association(
+                self.disabled
+                    .builtins
+                    .iter()
+                    .map(|key| {
+                        let state = match std::str::from_utf8(key) {
+                            Ok(name) if !builtins::is_core_builtin(name) => {
+                                self.modules.builtin_state(name).unwrap_or("undefined")
+                            }
+                            _ => "defined",
+                        };
+                        (key.clone(), state.into())
+                    })
+                    .collect(),
+            ),
             "functions" => Data::association(
                 self.functions
                     .iter()
@@ -725,7 +796,7 @@ impl Shell<'_> {
                     .map(|f| f.name.clone())
                     .collect(),
             ),
-            "jobstates" | "jobtexts" => self.jobs.parameter(name),
+            "jobdirs" | "jobstates" | "jobtexts" => self.jobs.parameter(name),
             "exint" => scalar(42),
             "exstr" => scalar("example"),
             "exarr" => Data::Array(vec![b"example".to_vec(), b"array".to_vec()]),

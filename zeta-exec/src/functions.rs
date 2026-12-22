@@ -406,6 +406,48 @@ impl Function {
         Ok(())
     }
 
+    /// The body alone, laid out as zsh/parameter shows a function's value.
+    pub(super) fn body_text(&self) -> Vec<u8> {
+        let (tree, function) = match &self.kind {
+            FunctionKind::Defined(def) => match def.tree() {
+                Ok(tree) => (tree, true),
+                Err(_) => return self.listing(),
+            },
+            FunctionKind::Body { tree, .. } => (tree, false),
+            FunctionKind::Pending { .. } => return self.listing(),
+        };
+        let script = tree.borrow_dependent();
+        let (body, redirects) = if function {
+            let command = &script.list[0].first.commands[0];
+            match &command.form {
+                Form::Function { body, .. } => (body, command.redirections.as_slice()),
+                _ => return self.listing(),
+            }
+        } else {
+            (&script.list, &[][..])
+        };
+        // The braces show only when redirections follow them.
+        let mut source = String::from(if redirects.is_empty() { "\t" } else { "{\n\t" });
+        let mut documents: Vec<_> = script.documents.iter().map(Some).collect();
+        let mut text = Text {
+            out: &mut source,
+            unit: "\t",
+            indent: 1,
+            documents: &mut documents,
+            pending: vec![],
+            job: false,
+        };
+        text.list(body);
+        if !redirects.is_empty() {
+            text.indent = 0;
+            text.newline();
+            text.push("}");
+            text.redirects(redirects);
+        }
+        text.flush();
+        word::bytes(&source, tree.borrow_owner().encoding).to_vec()
+    }
+
     pub fn listing(&self) -> Vec<u8> {
         match &self.kind {
             FunctionKind::Defined(d) => d.definition.to_vec(),
@@ -1043,6 +1085,12 @@ impl Shell<'_> {
                 "invalid function definition: {}",
                 String::from_utf8_lossy(body)
             )));
+        }
+        // Text from a parameter comes from no file.
+        if let Some(function) = self.functions.get_mut(name)
+            && let FunctionKind::Defined(def) = &mut function.kind
+        {
+            def.location = ("".into(), 0);
         }
         Ok(())
     }

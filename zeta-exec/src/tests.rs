@@ -10209,7 +10209,45 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
         assert!(err.contains(want_err), "{script}: {err}");
     }
     expect("zmodload -s no/such/mod", 1, "");
-    expect("zmodload -sF zsh/datetime b:unknown", 2, "");
+    expect("zmodload -sF zsh/datetime b:unknown", 1, "");
+}
+
+#[test]
+fn userdirs_and_usergroups_show_the_system_accounts() {
+    // zsh fills $userdirs in an interactive shell only.
+    expect("print $#userdirs", 0, "0\n");
+    let mut p = prompt(None);
+    p.session.shell.options.insert_id(opt!("interactive"));
+    let Some(Data::Association(homes)) = p.session.shell.get("userdirs") else {
+        panic!("userdirs is an association");
+    };
+    assert_eq!(*homes, platform::user_homes());
+    for (name, home) in homes.iter() {
+        assert_eq!(platform::user_home(name).as_ref(), Some(home));
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(Data::Association(groups)) = p.session.shell.get("usergroups") else {
+            panic!("usergroups is an association");
+        };
+        for (name, id) in groups.iter() {
+            let id = String::from_utf8_lossy(id).into_owned();
+            let known = platform::identity_name(name, true).map(|id| id.to_string());
+            assert_eq!(known, Some(id));
+        }
+        let own = platform::id_name(platform::identity("EGID"), true);
+        assert!(own.is_none_or(|own| groups.contains_key(own.as_bytes())));
+    }
+    // Windows has no numeric group ids, so the feature is not offered there.
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            homes.len(),
+            usize::from(std::env::var_os("USERNAME").is_some())
+        );
+        assert_eq!(p.session.shell.get("usergroups"), None);
+        assert_eq!(p.eval("zmodload -F zsh/parameter p:usergroups"), 1);
+    }
 }
 
 #[test]

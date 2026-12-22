@@ -138,25 +138,45 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     ("zsh/nearcolor", &[], true),
     ("zsh/net/socket", &["b:zsocket"], true),
     ("zsh/net/tcp", &["b:ztcp"], true),
-    ("zsh/param/private", &["b:private"], false),
+    ("zsh/param/private", &["b:private"], true),
     (
         "zsh/parameter",
         &[
-            "p:parameters",
+            "p:aliases",
+            "p:builtins",
             "p:commands",
+            "p:dirstack",
+            "p:dis_aliases",
+            "p:dis_builtins",
+            "p:dis_functions",
+            "p:dis_functions_source",
+            "p:dis_galiases",
+            "p:dis_patchars",
+            "p:dis_reswords",
+            "p:dis_saliases",
+            "p:funcfiletrace",
+            "p:funcsourcetrace",
+            "p:funcstack",
             "p:functions",
             "p:functions_source",
-            "p:funcstack",
             "p:functrace",
-            "p:funcsourcetrace",
-            "p:funcfiletrace",
-            "p:builtins",
-            "p:options",
-            "p:modules",
+            "p:galiases",
             "p:history",
-            "p:aliases",
+            "p:historywords",
+            "p:jobdirs",
             "p:jobstates",
             "p:jobtexts",
+            "p:modules",
+            "p:nameddirs",
+            "p:options",
+            "p:parameters",
+            "p:patchars",
+            "p:reswords",
+            "p:saliases",
+            "p:userdirs",
+            // Windows accounts have no numeric group ids to report.
+            #[cfg(not(windows))]
+            "p:usergroups",
         ],
         true,
     ),
@@ -385,6 +405,51 @@ pub(super) const fn builtin_feature(spec: &str) -> (usize, usize) {
     panic!("unknown module builtin")
 }
 
+/// A zsh/parameter special: a view of one of the shell's own tables.
+#[derive(Clone, Copy)]
+pub(super) struct TableParameter {
+    /// An array. The others are associations.
+    pub array: bool,
+    pub readonly: bool,
+}
+
+pub(super) fn table_parameter(name: &str) -> Option<TableParameter> {
+    let (module, _) = feature('p', name)?;
+    if CATALOG[module].0 != "zsh/parameter" {
+        return None;
+    }
+    Some(TableParameter {
+        array: matches!(
+            name,
+            "dirstack"
+                | "dis_patchars"
+                | "dis_reswords"
+                | "funcfiletrace"
+                | "funcsourcetrace"
+                | "funcstack"
+                | "functrace"
+                | "historywords"
+                | "patchars"
+                | "reswords"
+        ),
+        readonly: !matches!(
+            name,
+            "aliases"
+                | "commands"
+                | "dirstack"
+                | "dis_aliases"
+                | "dis_functions"
+                | "dis_galiases"
+                | "dis_saliases"
+                | "functions"
+                | "galiases"
+                | "nameddirs"
+                | "options"
+                | "saliases"
+        ),
+    })
+}
+
 fn feature(kind: char, name: &str) -> Option<(usize, usize)> {
     let pos = INDEX
         .by_name
@@ -485,6 +550,11 @@ pub(super) struct Modules {
     whole: FeatureSet,
     // INDEX.hidden, less what the user registered.
     hidden: FeatureSet,
+    // zsh/parameter specials that `unset` hid until the next assignment, and
+    // those `typeset -r` and `typeset -U` marked.
+    unset: FeatureSet,
+    frozen: FeatureSet,
+    unique: FeatureSet,
     dependencies: Arc<BTreeMap<String, BTreeSet<String>>>,
     aliases: Arc<BTreeMap<String, String>>,
     // User registrations with no catalog entry or a different owner.
@@ -497,6 +567,9 @@ impl Default for Modules {
             pcre: None,
             loaded: Loaded(1 << module_id("zsh/main").unwrap()),
             enabled: FeatureSet::EMPTY,
+            unset: FeatureSet::EMPTY,
+            frozen: FeatureSet::EMPTY,
+            unique: FeatureSet::EMPTY,
             dependencies: Arc::default(),
             autoload: INDEX.defaults,
             stubs: INDEX.defaults,
@@ -663,7 +736,10 @@ impl Modules {
     // whether that registration is one of the user's extra ones.
     fn lookup(&self, kind: char, name: &str, known: Option<(usize, usize)>) -> (bool, bool, bool) {
         let (enabled, stub) = known.map_or((false, false), |(_, id)| {
-            (self.enabled.has(id), self.stubs.has(id))
+            (
+                self.enabled.has(id) && !self.unset.has(id),
+                self.stubs.has(id),
+            )
         });
         let extra = !enabled
             && self
@@ -802,6 +878,9 @@ impl Modules {
         for id in INDEX.offsets[m]..INDEX.offsets[m + 1] {
             self.enabled.set(id, false);
             self.stubs.set(id, self.autoload.has(id));
+            for marks in [&mut self.unset, &mut self.frozen, &mut self.unique] {
+                marks.set(id, false);
+            }
         }
         was_loaded
     }
@@ -849,37 +928,57 @@ impl Modules {
     /// `unset` of a whole parameter that only an autoload or a zsh/parameter
     /// feature stands for. False when it is neither.
     pub(super) fn unset_parameter(&mut self, name: &str) -> Result<bool> {
-        const READ_ONLY: &[&str] = &[
-            "builtins",
-            "funcfiletrace",
-            "funcsourcetrace",
-            "funcstack",
-            "functions_source",
-            "functrace",
-            "history",
-            "jobstates",
-            "jobtexts",
-            "modules",
-            "parameters",
-        ];
         if self.extra.is_some() && self.remove_extra(&format!("p:{name}")) {
             return Ok(true);
         }
-        let Some((module, id)) = feature('p', name) else {
+        let Some((_, id)) = feature('p', name) else {
             return Ok(false);
         };
         if self.stubs.has(id) {
             self.stubs.set(id, false);
             return Ok(true);
         }
-        if CATALOG[module].0 != "zsh/parameter" || !self.enabled.has(id) {
+        let Some(table) = table_parameter(name).filter(|_| self.enabled.has(id)) else {
             return Ok(false);
-        }
-        if READ_ONLY.contains(&name) {
+        };
+        if table.readonly || self.frozen.has(id) {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
-        self.enabled.set(id, false);
+        self.unset.set(id, true);
+        self.unique.set(id, false);
         Ok(true)
+    }
+
+    /// An assignment brings back a zsh/parameter special that `unset` hid.
+    pub(super) fn revive_parameter(&mut self, name: &str) {
+        if self.unset.0 != FeatureSet::EMPTY.0
+            && let Some((_, id)) = feature('p', name)
+        {
+            self.unset.set(id, false);
+        }
+    }
+
+    /// Whether `typeset` marked a zsh/parameter special -r and -U.
+    pub(super) fn table_marks(&self, name: &str) -> (bool, bool) {
+        feature('p', name).map_or((false, false), |(_, id)| {
+            (self.frozen.has(id), self.unique.has(id))
+        })
+    }
+
+    pub(super) fn mark_table(&mut self, name: &str, frozen: bool, unique: bool) {
+        if let Some((_, id)) = feature('p', name) {
+            self.frozen.set(id, frozen);
+            self.unique.set(id, unique);
+        }
+    }
+
+    /// The zsh/parameter specials a loaded module supplies now.
+    pub(super) fn table_names(&self) -> impl Iterator<Item = &str> {
+        INDEX.by_name.iter().filter_map(|&(spec, _, id)| {
+            let name = spec.strip_prefix("p:")?;
+            (self.enabled.has(id) && !self.unset.has(id) && table_parameter(name).is_some())
+                .then_some(name)
+        })
     }
 
     fn listed_features(
@@ -1141,12 +1240,9 @@ impl Shell<'_> {
                 for &w in wanted {
                     let f = w.trim_start_matches(['+', '-']);
                     if !catalog.clone().any(|x| x == f) {
-                        if opt('s') {
-                            return Ok(2);
-                        }
-                        let mut fault = Fault::error(format!("no such feature: {f}"));
-                        fault.code = 2;
-                        return Err(fault);
+                        return Err(Fault::error(format!(
+                            "module `{module}' has no such feature: `{f}'"
+                        )));
                     }
                 }
                 let listed = self
@@ -1181,21 +1277,26 @@ impl Shell<'_> {
                         return Ok(1);
                     }
                 }
+                // One unknown feature refuses the whole request: an unloaded
+                // module stays unloaded, and a loaded one keeps its features.
+                if let Some(unknown) = wanted
+                    .iter()
+                    .map(|w| w.trim_start_matches(['+', '-']))
+                    .find(|f| !catalog.clone().any(|x| x == *f))
+                {
+                    if was_loaded || !opt('s') {
+                        self.modules.notice(format!(
+                            "module `{module}' has no such feature: `{unknown}'"
+                        ));
+                    }
+                    return Ok(1);
+                }
                 if self.modules.load(module, false) && !was_loaded {
                     self.note_module_loaded(module);
                 }
                 let mut status = 0;
                 for w in wanted {
                     let f = w.trim_start_matches(['+', '-']);
-                    if !catalog.clone().any(|x| x == f) {
-                        status = 2;
-                        if !opt('s')
-                            && let Ok(mut err) = platform::file(fds, 2)
-                        {
-                            let _ = writeln!(err, "{}: no such feature: {}", self.name, f);
-                        }
-                        continue;
-                    }
                     let enable = !w.starts_with('-');
                     if enable
                         && !self.modules.enabled_in(module, f)
@@ -2057,6 +2158,377 @@ mod tests {
     }
 
     #[test]
+    fn zsh_parameter_supplies_every_special_with_its_type() {
+        // V01zmodload "Listing feature autoloads" for zsh/parameter, and
+        // ${(t)...}, $parameters and typeset for each name.
+        let expected = [
+            ("aliases", "association-hide-hideval-special"),
+            ("builtins", "association-readonly-hide-hideval-special"),
+            ("commands", "association-hide-hideval-special"),
+            ("dirstack", "array-hide-hideval-special"),
+            ("dis_aliases", "association-hide-hideval-special"),
+            ("dis_builtins", "association-readonly-hide-hideval-special"),
+            ("dis_functions", "association-hide-hideval-special"),
+            (
+                "dis_functions_source",
+                "association-readonly-hide-hideval-special",
+            ),
+            ("dis_galiases", "association-hide-hideval-special"),
+            ("dis_patchars", "array-readonly-hide-hideval-special"),
+            ("dis_reswords", "array-readonly-hide-hideval-special"),
+            ("dis_saliases", "association-hide-hideval-special"),
+            ("funcfiletrace", "array-readonly-hide-hideval-special"),
+            ("funcsourcetrace", "array-readonly-hide-hideval-special"),
+            ("funcstack", "array-readonly-hide-hideval-special"),
+            ("functions", "association-hide-hideval-special"),
+            (
+                "functions_source",
+                "association-readonly-hide-hideval-special",
+            ),
+            ("functrace", "array-readonly-hide-hideval-special"),
+            ("galiases", "association-hide-hideval-special"),
+            ("history", "association-readonly-hide-hideval-special"),
+            ("historywords", "array-readonly-hide-hideval-special"),
+            ("jobdirs", "association-readonly-hide-hideval-special"),
+            ("jobstates", "association-readonly-hide-hideval-special"),
+            ("jobtexts", "association-readonly-hide-hideval-special"),
+            ("modules", "association-readonly-hide-hideval-special"),
+            ("nameddirs", "association-hide-hideval-special"),
+            ("options", "association-hide-hideval-special"),
+            ("parameters", "association-readonly-hide-hideval-special"),
+            ("patchars", "array-readonly-hide-hideval-special"),
+            ("reswords", "array-readonly-hide-hideval-special"),
+            ("saliases", "association-hide-hideval-special"),
+            ("userdirs", "association-readonly-hide-hideval-special"),
+            #[cfg(not(windows))]
+            ("usergroups", "association-readonly-hide-hideval-special"),
+        ];
+        let names: String = expected
+            .iter()
+            .map(|(name, _)| format!("+p:{name}\n"))
+            .collect();
+        assert_eq!(
+            listing("PATH=; zmodload zsh/parameter; zmodload -lF zsh/parameter"),
+            names
+        );
+        for (name, kind) in expected {
+            let readonly = kind.contains("readonly");
+            let shape = kind.split('-').next().unwrap();
+            assert_eq!(
+                listing(&format!(
+                    "PATH=; print ${{(t){name}}} ${{+{name}}}; zmodload zsh/parameter
+                     n={name}; print ${{(Pt)n}} $parameters[{name}]
+                     typeset -n r={name}; print ${{(t)r}}; typeset +m {name}; typeset -p {name}"
+                )),
+                format!(
+                    "{kind} 1\n{kind} {kind}\n{kind}\n{shape} hide {}{name}\n{}",
+                    if readonly { "readonly " } else { "" },
+                    if readonly {
+                        String::new()
+                    } else {
+                        format!(
+                            "typeset -{}h {name}\n",
+                            if shape == "array" { "a" } else { "A" }
+                        )
+                    }
+                )
+            );
+            // Reading a hidden name is unaffected, and the special returns.
+            assert_eq!(
+                listing(&format!(
+                    "PATH=; f() {{ local {name}=x; print ${name} ${{(t){name}}}; }}; f; print ${{(t){name}}}"
+                )),
+                format!("x scalar-local\n{kind}\n")
+            );
+            if readonly {
+                let whole = format!("read-only variable: {name}");
+                for script in [
+                    format!("{name}=(a b); print no"),
+                    format!("zmodload zsh/parameter; unset {name}; print no"),
+                    format!(
+                        "zmodload zsh/parameter; f() {{ unset {name}; print no; }}; f; print no"
+                    ),
+                ] {
+                    check(&format!("PATH=; {script}"), 1, "", &[&whole]);
+                }
+                let element = if shape == "array" {
+                    whole.clone()
+                } else {
+                    "read-only variable: 1".into()
+                };
+                check(&format!("PATH=; {name}[1]=x; print no"), 1, "", &[&whole]);
+                check(
+                    &format!("PATH=; unset '{name}[1]'; print no"),
+                    1,
+                    "",
+                    &[&element],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alias_specials_read_and_write_the_alias_tables() {
+        assert_eq!(
+            listing(
+                "alias n=1; alias -g g='| x'; alias -s s=2
+                 print -r -- ${(kv)aliases} / ${(kv)galiases} / ${(kv)saliases} / $+galiases[n] $+aliases[g]
+                 disable -a n g; disable -s s
+                 print -r -- ${(kv)dis_aliases} / ${(kv)dis_galiases} / ${(kv)dis_saliases} / $#aliases $#galiases $#saliases"
+            ),
+            "n 1 / g | x / s 2 / 0 0\nn 1 / g | x / s 2 / 0 0 0\n"
+        );
+        // Regular and global aliases share their names, enabled or not.
+        assert_eq!(
+            listing(
+                "alias a=1; galiases[a]=2; print $+aliases[a] $galiases[a]
+                 dis_aliases[a]=3; print $+galiases[a] $dis_aliases[a]
+                 dis_galiases[a]=4; print $+dis_aliases[a] $dis_galiases[a]
+                 aliases[a]=5; print $+dis_galiases[a] $aliases[a]
+                 saliases[a]=6; print $aliases[a] $saliases[a]
+                 dis_saliases[a]=7; print $+saliases[a] $dis_saliases[a]; enable -s a; alias -sL"
+            ),
+            "0 2\n0 3\n0 4\n0 5\n5 6\n0 7\nalias -s a=7\n"
+        );
+        for (name, flag) in [("aliases", ""), ("galiases", "-g "), ("saliases", "-s ")] {
+            assert_eq!(
+                listing(&format!(
+                    "alias {flag}a=1 b=2; {name}[c]=3; {name}[c]+=4; unset '{name}[a]' '{name}[z]'
+                     print ${{(okv){name}}}; {name}=(); print ${{(okv){name}}}
+                     {name}+=(d 5); print ${{(okv){name}}}; {name}=([e]=6 [f]=7); print ${{(okv){name}}}
+                     {name}=(g 8); alias -L {}",
+                    flag.trim()
+                )),
+                format!("2 34 b c\n2 34 b c\n2 34 5 b c d\n6 7 e f\nalias {flag}g=8\n"),
+                "{name}"
+            );
+            check(
+                &format!("{name}=x; print no"),
+                1,
+                "",
+                &[&format!(
+                    "{name}: attempt to set slice of associative array"
+                )],
+            );
+            check(
+                &format!("{name}=(x); print no"),
+                1,
+                "",
+                &["bad set of key/value pairs for associative array"],
+            );
+        }
+    }
+
+    #[test]
+    fn unset_hides_a_table_until_the_next_assignment() {
+        assert_eq!(
+            listing(
+                "zmodload zsh/parameter; alias -g a=1; unset galiases
+                 print \"$+galiases [${(t)galiases}] [$parameters[galiases]]\"; alias -gL
+                 galiases[b]=2; print ${(t)galiases} ${(ok)galiases}
+                 unset galiases; f() { local galiases; galiases=x; }; f; print $+galiases
+                 galiases=(c 3); print ${(kv)galiases}
+                 dirs /x; unset dirstack; print $+dirstack; dirstack=(/y); print $dirstack; dirs -c; print $#dirstack"
+            ),
+            "0 [] []\nalias -g a=1\nassociation-hide-hideval-special a b\n0\nc 3\n0\n/y\n0\n"
+        );
+    }
+
+    #[test]
+    fn an_unset_parameter_has_a_type_only_once_declared() {
+        // E03posix "(t) returns correct type".
+        assert_eq!(
+            listing(
+                "setopt typesettounset; f() { local v; print \"[${(t)v}]\"; }; f; typeset -i i
+                 print \"[${(t)i}] [${(t)none}]\"; unset i; n=none; print \"[${(t)i}] [${(Pt)n}]\""
+            ),
+            "[scalar-local]\n[integer] []\n[] []\n"
+        );
+    }
+
+    #[test]
+    fn typeset_marks_a_table_without_copying_it() {
+        assert_eq!(
+            listing(
+                "zmodload zsh/parameter; typeset -A galiases=(a 1); typeset -g galiases=(b 2)
+                 typeset -A galiases; alias -g c=3; print ${(okv)galiases}
+                 typeset -U dirstack; dirstack=(/a /a); print $dirstack ${(t)dirstack}
+                 typeset -r galiases; alias -g d=4; print ${(ok)galiases} ${(t)galiases}
+                 zmodload -u zsh/parameter; galiases[e]=5; print ${(t)galiases}"
+            ),
+            "2 3 b c\n/a /a array-unique-hide-hideval-special\n\
+             b c d association-readonly-hide-hideval-special\nassociation-hide-hideval-special\n"
+        );
+        for write in ["galiases[a]=1", "galiases=(a 1)", "unset galiases"] {
+            check(
+                &format!("zmodload zsh/parameter; typeset -r galiases; {write}; print no"),
+                1,
+                "",
+                &["read-only variable: galiases"],
+            );
+        }
+        check(
+            "zmodload zsh/parameter; typeset -a galiases; print no",
+            1,
+            "",
+            &["galiases: can't change type of a special parameter"],
+        );
+    }
+
+    #[test]
+    fn dis_functions_defines_and_shows_disabled_functions() {
+        assert_eq!(
+            listing(
+                "f() { print hi; if true; then print y; fi }; g() { :; } >o; disable -f f g
+                 print -r -- \"[$dis_functions[f]]\" \"[$dis_functions[g]]\" $+functions[f] ${(t)dis_functions}
+                 unset 'dis_functions[g]'; print ${(k)dis_functions} $dis_functions_source[f]
+                 f() { :; }; dis_functions[f]='print $1 # text'; print $+functions[f]
+                 print -r -- \"[$dis_functions[f]]\" \"[$dis_functions_source[f]]\"
+                 dis_functions=(h 'print h'); print ${(ok)dis_functions}; enable -f f h; f 7; h
+                 functions[k]=':'; print \"[$functions_source[k]]\""
+            ),
+            "[\tprint hi\n\tif true\n\tthen\n\t\tprint y\n\tfi] [{\n\t:\n} > o] 0 association-hide-hideval-special\n\
+             f zsh\n0\n[\tprint $1] []\nf h\n7\nh\n[]\n"
+        );
+    }
+
+    #[test]
+    fn unsetting_one_function_or_command_entry_keeps_the_others() {
+        assert_eq!(
+            listing(
+                "PATH=; f() { :; }; g() { print g; }; unset 'functions[f]' 'functions[no]'
+                 print ${(k)functions}; g
+                 commands[tool]=/bin/tool; print $commands[tool]; hash; commands=(b /b); print ${(ok)commands}
+                 unset 'commands[tool]' 'commands[no]'; print ${(k)commands}
+                 setopt nomatch; unset 'options[nomatch]'; print $options[nomatch]"
+            ),
+            "g\ng\n/bin/tool\ntool=/bin/tool\nb tool\nb\noff\n"
+        );
+    }
+
+    #[test]
+    fn dirstack_is_the_directory_stack() {
+        assert_eq!(
+            listing(
+                "dirs /a /b; print $dirstack; dirstack=(/c /d); dirstack+=(/e); dirstack[1]=/f
+                 dirs -p | { read x; while read x; do print $x; done; }
+                 f() { local dirstack=(/z); dirs /g; print $dirstack ${(t)dirstack}; }; f; print $dirstack
+                 dirstack=/h; print $dirstack ${(t)dirstack}; dirstack=(); pushd -q .; print $#dirstack"
+            ),
+            "/a /b\n/f\n/d\n/e\n/z array-local\n/g\n/h array-hide-hideval-special\n1\n"
+        );
+    }
+
+    #[test]
+    fn nameddirs_reads_and_writes_named_directories() {
+        assert_eq!(
+            listing(
+                "hash -d a=/x; nameddirs[b]=/y; nameddirs[b]+=/z; print -r -- ~b ${(okv)nameddirs}
+                 nameddirs=(); nameddirs+=(c rel); print ${(okv)nameddirs}
+                 unset 'nameddirs[a]' 'nameddirs[no]'; print ${(ok)nameddirs}
+                 nameddirs=(d /w); hash -d; print ${nameddirs[(r)/w]} $+nameddirs[b]"
+            ),
+            "/y/z /x /y/z a b\n/x /y/z a b c rel\nb c\nd=/w\n/w 0\n"
+        );
+    }
+
+    #[test]
+    fn word_operator_and_builtin_specials_follow_disable() {
+        assert_eq!(
+            listing(
+                "print $#reswords $#dis_reswords $+reswords[(r)in]; disable -r while time
+                 print $#reswords $dis_reswords ${reswords[(I)while]}; enable -r while; print $dis_reswords
+                 print -r -- $patchars / $dis_patchars; disable -p '*' '<'; print -r -- $#patchars / $dis_patchars
+                 disable cd zstyle; print ${(kv)dis_builtins} $+builtins[cd] $+dis_builtins[print]
+                 zmodload zsh/zutil; print $dis_builtins[zstyle]"
+            ),
+            "31 0 0\n29 time while 0\ntime\n| ~ ( ? * [ < ^ # ?( *( +( !( \\!( @( /\n13 / * <\n\
+             cd defined zstyle undefined 0 0\ndefined\n"
+        );
+    }
+
+    #[test]
+    fn historywords_lists_the_words_of_earlier_events() {
+        assert_eq!(
+            listing(
+                "print -s 'one  two' three; print -s last; print -rl -- $historywords; print $#historywords"
+            ),
+            "three\none  two\n2\n"
+        );
+    }
+
+    #[test]
+    fn an_unknown_feature_refuses_the_whole_request() {
+        for request in [
+            "b:unknown",
+            "b:strftime b:unknown p:EPOCHSECONDS",
+            "-b:unknown",
+            "b:unknown b:other",
+        ] {
+            check(
+                &format!(
+                    "zmodload -F zsh/datetime {request}; print $?; zmodload -e zsh/datetime; print $?"
+                ),
+                0,
+                "1\n1\n",
+                &["zsh:1: module `zsh/datetime' has no such feature: `b:unknown'"],
+            );
+        }
+        // A loaded module keeps the features it had.
+        check(
+            "zmodload -F zsh/datetime b:strftime
+             zmodload -F zsh/datetime p:EPOCHSECONDS -b:strftime b:unknown; print $?
+             zmodload -LF zsh/datetime; zmodload -lF zsh/datetime b:unknown; print $?",
+            0,
+            "1\nzmodload -F zsh/datetime b:strftime\n1\n",
+            &[
+                "module `zsh/datetime' has no such feature: `b:unknown'",
+                "zmodload:3: module `zsh/datetime' has no such feature: `b:unknown'",
+            ],
+        );
+    }
+
+    #[test]
+    fn unset_of_a_read_only_parameter_stops_the_list() {
+        let error = &["read-only variable: x"];
+        check("typeset -r x=1; unset x; print no", 1, "", error);
+        check("typeset -r x=1; unset x y || print no", 1, "", error);
+        check(
+            "typeset -r x=1; eval 'unset x; print no'; print $? $x",
+            0,
+            "1 1\n",
+            error,
+        );
+    }
+
+    #[test]
+    fn private_is_autoloaded_and_yields_to_a_function() {
+        assert_eq!(
+            listing(
+                "zmodload -ab | { while read x; do [[ $x = private* ]] && print $x; done; }
+                 zmodload -e zsh/param/private; print $? $builtins[private]; whence -w private
+                 g() { print \"[$a]\"; }; f() { private a=(1 2); print $a; g; }; f
+                 zmodload -LF zsh/param/private
+                 private() { print -r -- $*; }; private k=v; f"
+            ),
+            "private (zsh/param/private)\n1 undefined\nprivate: builtin\n1 2\n[]\n\
+             zmodload -F zsh/param/private b:private\nk=v\na=1 2\n\n[]\n"
+        );
+    }
+
+    #[test]
+    fn text_math_functions_see_their_quotes() {
+        assert_eq!(
+            listing(
+                "zmodload zsh/example; y=q; f() { print -r -- \"[$1]\"; }; functions -Ms f 1 1 f
+                 print $(( length(\"abc\") )) $(( length('a b') )) $(( length(\"$y\") )) $(( length(a b) )) $(( length(\"é\") ))
+                 (( n = length(\"abc\") + \"1\" )); print $n; : $(( f(\"a $y\") )) $(( f(\\\"a) )) $(( f(\"$(print \"x  y\")\") ))"
+            ),
+            "5 5 3 3 4\n6\n[\"a q\"]\n[\\\"a]\n[\"x  y\"]\n"
+        );
+    }
+
+    #[test]
     fn assigning_an_autoloaded_watch_ties_the_pair() {
         // V01zmodload "Autoload tied parameters".
         assert_eq!(
@@ -2283,7 +2755,6 @@ mod tests {
             ("zsh/stat", 'b', "zstat"),
             (files::NAME, 'b', "mkdir"),
             (files::NAME, 'b', "zf_mkdir"),
-            ("zsh/param/private", 'b', "private"),
         ];
         for (module, kind, name) in cases {
             let mut modules = Modules::default();
