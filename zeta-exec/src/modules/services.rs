@@ -1638,7 +1638,7 @@ impl Shell<'_> {
             );
         }
         if explicit.is_none() && self.current(target).readonly {
-            return Err(Fault::error(format!("read-only variable: {target}")));
+            return Err(Fault::read_only(target));
         }
         let fd = match explicit {
             Some(fd) => fd,
@@ -1933,7 +1933,7 @@ impl Shell<'_> {
         self.with_reference(name, |sh, target| {
             let mut p = sh.current(target);
             if p.readonly {
-                return Err(Fault::error(format!("read-only variable: {target}")));
+                return Err(Fault::read_only(target));
             }
             // zsh's setaparam fills an existing association from key/value
             // pairs (D07 workers/50150: `typeset -A h; zstat -nA h`).
@@ -1970,7 +1970,7 @@ impl Shell<'_> {
         self.with_reference(name, |sh, target| {
             let mut p = sh.current(target);
             if p.readonly {
-                return Err(Fault::error(format!("read-only variable: {target}")));
+                return Err(Fault::read_only(target));
             }
             p.data = Data::association(entries);
             p.number = params::Numeric::None;

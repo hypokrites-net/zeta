@@ -3034,7 +3034,10 @@ impl Shell<'_> {
                     | ".zle.esc"
             )
         {
-            return Err(Fault::error(format!("read-only variable: {target}")));
+            return Err(Fault {
+                ends_list: false,
+                ..Fault::read_only(target)
+            });
         }
         let existing = self.get(base);
         let is_new = existing.is_none();

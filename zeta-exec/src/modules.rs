@@ -953,7 +953,7 @@ impl Modules {
             return Ok(false);
         };
         if table.readonly || self.frozen.has(id) {
-            return Err(Fault::error(format!("read-only variable: {name}")));
+            return Err(Fault::read_only(name));
         }
         self.unset.set(id, true);
         self.unique.set(id, false);

@@ -142,6 +142,9 @@ struct Fault {
     location: Option<SourceLocation>,
     fatal: bool,
     keep_command_list: bool,
+    /// The command list ends with this error, as after zsh's zerr, although
+    /// a builtin or a loop reports it.
+    ends_list: bool,
     builtin: Option<&'static str>,
 }
 type Result<T> = std::result::Result<T, Fault>;
@@ -154,7 +157,14 @@ impl Fault {
             location: None,
             fatal: false,
             keep_command_list: false,
+            ends_list: false,
             builtin: None,
+        }
+    }
+    fn read_only(name: impl fmt::Display) -> Self {
+        Self {
+            ends_list: true,
+            ..Self::error(format!("read-only variable: {name}"))
         }
     }
     fn unsupported(what: impl fmt::Display) -> Self {
@@ -865,6 +875,29 @@ pub(crate) fn run_with(
     }
 }
 
+/// The first word of a condition, to find its line.
+fn condition_word<'a>(cond: &Condition<'a>) -> Option<&'a str> {
+    match cond {
+        Condition::Word(word) => Some(word),
+        Condition::Prefix { arguments, .. } => arguments.first().copied(),
+        Condition::Binary { left, .. } => Some(left),
+        Condition::Not(inner) => condition_word(inner),
+        Condition::And(all) | Condition::Or(all) => all.first().and_then(condition_word),
+    }
+}
+
+/// The value of a condition whose operands did not expand. zsh still applies
+/// the operator, to an empty text and to the number 0.
+fn condition_after_error(cond: &Condition<'_>) -> bool {
+    match cond {
+        Condition::Prefix { operator, .. } => *operator == "-z",
+        Condition::Binary { operator, .. } => {
+            matches!(*operator, "-eq" | "-le" | "-ge" | "!=")
+        }
+        _ => false,
+    }
+}
+
 // A final external command in -c can replace the shell, including through
 // final groups and subshells. A pipeline or pending command needs a parent.
 fn ends_command_string(mut list: &List<'_>, cmd: &Command<'_>) -> bool {
@@ -1563,6 +1596,9 @@ impl<'a> Shell<'a> {
         self.report_at(e, fds, line)
     }
     fn report_at(&mut self, e: Fault, fds: &Descriptors, line: usize) -> i32 {
+        if e.ends_list && self.jump.is_none() {
+            self.abort_expansion();
+        }
         // A declined interactive query already supplied its own output.
         if e.message.is_empty() {
             return e.code;
@@ -1848,8 +1884,10 @@ impl<'a> Shell<'a> {
                                 self.last = status;
                             }
                             self.jump = Some(Jump::Exit);
-                        } else if self.jump.is_none() && self.options.contains_id(opt!("errreturn"))
+                        } else if matches!(self.jump, None | Some(Jump::EndEval))
+                            && self.options.contains_id(opt!("errreturn"))
                         {
+                            // An error that ends eval's text fails like a command.
                             self.jump = Some(if !self.scopes.is_empty() {
                                 Jump::ErrReturn { trapped }
                             } else {
@@ -1874,6 +1912,12 @@ impl<'a> Shell<'a> {
                 }
             }
             if self.jump.is_some() {
+                // A script that an error ends fails, whatever its last
+                // command returned.
+                let script = file_input || top_level && self.depth == 1 && self.is_stdin_event();
+                if script && self.jump == Some(Jump::ExpansionExit) && self.last == 0 {
+                    self.last = 1;
+                }
                 if !file_input || !self.can_resume_input() {
                     break;
                 }
@@ -2144,6 +2188,18 @@ impl<'a> Shell<'a> {
                 })
                 .or_else(|| cmd.redirections.first().map(|r| r.target)),
             Form::Arithmetic(expr) => Some(*expr),
+            Form::For {
+                header: Iteration::Words { names, .. },
+                ..
+            } => names.first().copied(),
+            Form::For {
+                header: Iteration::Arithmetic([init, ..]),
+                ..
+            } => Some(*init),
+            Form::Select { name, .. } => Some(*name),
+            Form::Repeat { count, .. } => Some(*count),
+            Form::Case { subject, .. } => Some(*subject),
+            Form::Test(cond) => condition_word(cond),
             _ => None,
         };
         if let Some(line) = token.and_then(|w| self.source_line(w)) {
@@ -2303,7 +2359,21 @@ impl<'a> Shell<'a> {
                     ));
                     self.loops += is_loop;
                     self.current_shell_depth += 1;
-                    let result = self.form(cmd, &mut io.fds);
+                    let mut result = self.form(cmd, &mut io.fds);
+                    if let Err(error) = &mut result {
+                        // An error in the header of a compound command is no
+                        // failed command that the list could go on from.
+                        match cmd.form {
+                            Form::For { .. } | Form::Select { .. } | Form::Repeat { .. } => {
+                                error.ends_list = true;
+                            }
+                            Form::Case { .. } => {
+                                error.ends_list = true;
+                                error.code = 0;
+                            }
+                            _ => {}
+                        }
+                    }
                     self.current_shell_depth -= 1;
                     self.loops -= is_loop;
                     if matches!(&cmd.form, Form::Function { names, .. } if names.is_empty())
@@ -2342,6 +2412,7 @@ impl<'a> Shell<'a> {
                     | Form::Repeat { .. }
             );
         let stage = result.unwrap_or_else(|e| {
+            unnumbered |= e.ends_list && self.is_stdin_event();
             Stage::Finished(
                 if unnumbered || self.is_stdin_event() && self.can_resume_input() {
                     self.report_at(e, &io.fds, 0)
@@ -2453,8 +2524,9 @@ impl<'a> Shell<'a> {
                 loop {
                     let code = self.condition_list(condition, fds);
                     if self.jump.is_some() {
+                        let error = self.jump.is_some_and(Jump::is_expansion_error);
                         if self.leave_loop() {
-                            return Ok(code);
+                            return Ok(if error && !*until { result } else { code });
                         }
                         continue;
                     }
@@ -2615,7 +2687,11 @@ impl<'a> Shell<'a> {
             Form::Arithmetic(expr) => self
                 .math_word(expr, fds)
                 .map(|v| i32::from(!v.truth()))
-                .map_err(|e| Fault { code: 2, ..e }),
+                .map_err(|e| Fault {
+                    code: 2,
+                    ends_list: false,
+                    ..e
+                }),
             Form::Repeat { count, body } => {
                 let n = self.loop_math(count, fds)?.integer();
                 let mut status = 0;
@@ -2649,11 +2725,16 @@ impl<'a> Shell<'a> {
                         }
                         Ok(self.report_at(fault, fds, self.line))
                     }
+                    Err(fault) if fault.code == 1 => Err(Fault {
+                        code: i32::from(!condition_after_error(cond)),
+                        ends_list: true,
+                        ..fault
+                    }),
                     result => Ok(i32::from(!result?)),
                 }
             }
             Form::Always { body, cleanup } => {
-                let code = self.list_in_place(body, fds);
+                let mut code = self.list_in_place(body, fds);
                 if self.jump == Some(Jump::Exit) {
                     return Ok(code);
                 }
@@ -2668,6 +2749,11 @@ impl<'a> Shell<'a> {
                         ..Default::default()
                     },
                 );
+                // The block fails with an error even when the command that met
+                // it returned 0. The cleanup still sees that status.
+                if error && code == 0 {
+                    code = 1;
+                }
                 let outer_pending = self.cleanup_status;
                 if let Some(Jump::DeferredExit(status)) = jump {
                     self.cleanup_status = Some(CleanupStatus::Exit(status));
@@ -2793,8 +2879,14 @@ impl<'a> Shell<'a> {
                         .and_then(|i| choices.get(i))
                         .cloned()
                         .unwrap_or_default();
-                    self.assign("REPLY", Data::Scalar(reply), false, fds)?;
-                    self.assign(name, Data::Scalar(choice), false, fds)?;
+                    self.assign("REPLY", Data::Scalar(reply), false, fds)
+                        .map_err(|error| Fault { code: 0, ..error })?;
+                    let status = self.last;
+                    self.assign(name, Data::Scalar(choice), false, fds)
+                        .map_err(|error| Fault {
+                            code: status,
+                            ..error
+                        })?;
                     result = self.list_in_place(body, fds);
                     if self.leave_loop() {
                         return Ok(result);

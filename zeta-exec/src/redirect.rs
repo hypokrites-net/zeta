@@ -128,6 +128,15 @@ pub(crate) struct Redirections {
     #[cfg(windows)]
     pub relay_append: bool,
 }
+/// zsh reads the text of a here-string or here-document while it opens the
+/// redirections: an error in it fails the command, not the list.
+fn command_fault(error: Fault) -> Fault {
+    Fault {
+        ends_list: false,
+        ..error
+    }
+}
+
 fn open_exclusive(
     path: &std::path::Path,
     allow_empty: bool,
@@ -431,7 +440,8 @@ impl Redirections {
                 word::bytes(&doc.text, shell.encoding)
             } else {
                 shell
-                    .fields(&doc.text, &self.fds, crate::expansion::Mode::HereDoc)?
+                    .fields(&doc.text, &self.fds, crate::expansion::Mode::HereDoc)
+                    .map_err(command_fault)?
                     .into_iter()
                     .map(|f| f.bytes)
                     .collect::<Vec<_>>()
@@ -466,7 +476,13 @@ impl Redirections {
                 }
                 return Ok(());
             }
-            let bytes = shell.scalar(redir.target, &self.fds)?;
+            let bytes =
+                shell
+                    .scalar(redir.target, &self.fds)
+                    .map_err(|error| match redir.operator {
+                        "<<<" => command_fault(error),
+                        _ => error,
+                    })?;
             let name = String::from_utf8_lossy(&bytes);
             match redir.operator {
                 "<<<" => {
