@@ -3,6 +3,7 @@
 use super::*;
 use std::{
     io::Read,
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -250,9 +251,10 @@ fn output_pipe(fds: &Descriptors) -> Result<(std::fs::File, Descriptors)> {
 
 /// zsh gettempfile(): the =(...) file is $TMPPREFIX followed by six random
 /// characters, so its directory part names the directory and the rest starts
-/// the file name. An unset TMPPREFIX means zsh's DEFAULT_TMPPREFIX, "zsh" in
-/// the temporary directory.
-fn temp_prefix_file(prefix: Option<&[u8]>) -> Result<tempfile::NamedTempFile> {
+/// the file name. Relative prefixes start in the shell's working directory.
+/// An unset TMPPREFIX means zsh's DEFAULT_TMPPREFIX, "zsh" in the temporary
+/// directory.
+fn temp_prefix_file(cwd: &Path, prefix: Option<&[u8]>) -> Result<tempfile::NamedTempFile> {
     let default;
     let bytes = match prefix {
         Some(p) => p,
@@ -274,7 +276,7 @@ fn temp_prefix_file(prefix: Option<&[u8]>) -> Result<tempfile::NamedTempFile> {
     Ok(tempfile::Builder::new()
         .prefix(word::native(name)?)
         .rand_bytes(6)
-        .tempfile_in(word::native(dir)?)?)
+        .tempfile_in(cwd.join(word::native(dir)?))?)
 }
 
 #[test]
@@ -282,7 +284,7 @@ fn equals_substitution_file_starts_with_tmpprefix() {
     let dir = tempfile::tempdir().unwrap();
     let mut prefix = dir.path().as_os_str().as_encoded_bytes().to_vec();
     prefix.extend_from_slice(b"/exit");
-    let file = temp_prefix_file(Some(&prefix)).unwrap();
+    let file = temp_prefix_file(dir.path(), Some(&prefix)).unwrap();
     let name = file.path().file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("exit"), "{name}");
     assert_eq!(name.len(), "exit".len() + 6, "{name}");
@@ -292,9 +294,9 @@ fn equals_substitution_file_starts_with_tmpprefix() {
     );
     // A prefix that ends in a separator is a directory with no name start.
     prefix.truncate(prefix.len() - "exit".len());
-    let file = temp_prefix_file(Some(&prefix)).unwrap();
+    let file = temp_prefix_file(dir.path(), Some(&prefix)).unwrap();
     assert_eq!(file.path().file_name().unwrap().len(), 6);
-    let file = temp_prefix_file(None).unwrap();
+    let file = temp_prefix_file(dir.path(), None).unwrap();
     let name = file.path().file_name().unwrap().to_str().unwrap();
     assert!(name.starts_with("zsh") && name.len() == 9, "{name}");
 }
@@ -1392,7 +1394,7 @@ impl Shell<'_> {
         if kind == '=' || spool_input {
             let (file, path) = if kind == '=' {
                 let prefix = self.get("TMPPREFIX").map(Data::scalar);
-                temp_prefix_file(prefix.as_deref())?
+                temp_prefix_file(&self.cwd, prefix.as_deref())?
             } else {
                 tempfile::NamedTempFile::new()?
             }
@@ -4093,3 +4095,7 @@ fn scalar_lengths_follow_padding_for_multibyte_and_partial_input() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/d03procsubst.rs"]
+mod d03procsubst;
