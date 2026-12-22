@@ -6,8 +6,8 @@ pub(crate) use permissions::{chmod, masked_open, mkdir};
 mod limits;
 pub(crate) use limits::validate_limit;
 pub(crate) use permissions::{
-    ancestor_access, check_access, file_access, handle_access, id_name, identity, identity_name,
-    owned,
+    ancestor_access, check_access, check_handle_access, file_access, handle_access, handle_owned,
+    id_name, identity, identity_name, owned,
 };
 pub(crate) use permissions::{
     check_history_replacement, create_private_history, private_history, same_history_file,
@@ -550,10 +550,14 @@ fn command_lookup_sees_new_files_and_preserves_search_order() {
     }
 }
 
-// Quote one argv[1..] element for CommandLineToArgvW/MSVCRT. Backslashes
-// double only before a quote and at the end of a quoted argument.
+// Quote one argv[1..] element, unless it is a plain word that every parser
+// reads alike: programs that read their command line themselves may expect
+// a bare switch. MSYS also treats unquoted control whitespace as separators
+// and unquoted glob characters as patterns. Backslashes double before a
+// quote, including the closing delimiter.
 fn quote(s: &str) -> String {
-    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./:=,+%".contains(&b);
+    if !s.is_empty() && s.bytes().all(plain) {
         return s.to_owned();
     }
     let mut out = String::from("\"");
@@ -704,6 +708,15 @@ fn argv_zero_is_a_single_valid_windows_field() {
     assert_eq!(line, r#""display name" "second word""#);
 }
 
+#[test]
+fn native_arguments_are_quoted() {
+    crate::zpty::v08zpty::check_native_arguments(|path, args| {
+        command_line(Path::new(path), OsStr::new("tool"), args)
+            .unwrap()
+            .1
+    });
+}
+
 fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathBuf, String)> {
     let batch = path
         .extension()
@@ -735,9 +748,19 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
             .filter(|s| !s.contains(['"', '\0']))
             .ok_or(io::ErrorKind::InvalidInput)?;
         let mut line = format!("\"{name}\"");
+        // cmd.exe parses the tail of /c and /k as command text. Quoting a
+        // bare command or switch changes its meaning in that grammar.
+        let cmd = path
+            .file_name()
+            .is_some_and(|file| file.eq_ignore_ascii_case("cmd.exe"));
         for arg in args {
             line.push(' ');
-            line.push_str(&quote(&arg.to_string_lossy()));
+            let arg = arg.to_string_lossy();
+            if cmd && !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+                line.push_str(&arg);
+            } else {
+                line.push_str(&quote(&arg));
+            }
         }
         Ok((path.to_owned(), line))
     }
@@ -1100,11 +1123,25 @@ impl Child {
         }
         Ok(dest as usize)
     }
-    pub(crate) fn wait(self) -> io::Result<i32> {
-        match self.event(true)? {
-            Some(JobState::Done(code)) => Ok(code),
-            _ => Err(io::Error::other("invalid process wait result")),
-        }
+    pub(crate) fn wait_usage(
+        &self,
+        block: bool,
+    ) -> io::Result<Option<(i32, Option<crate::timing::ProcessUsage>)>> {
+        let Some(code) = self.event(block)?.and_then(JobState::exit_status) else {
+            return Ok(None);
+        };
+        let handle = self.handle.as_raw_handle();
+        let usage = process_times(handle)
+            .ok()
+            .map(|times| crate::timing::ProcessUsage {
+                cpu: times.map(|value| value as f64 / 1e7),
+                counters: peak_working_set(handle)
+                    .ok()
+                    .map(|kib| ('M', kib as i64))
+                    .into_iter()
+                    .collect(),
+            });
+        Ok(Some((code, usage)))
     }
 }
 impl JobBackend for Child {
@@ -1581,11 +1618,48 @@ pub(crate) struct Pty {
     pub stop_reader: Arc<File>,
     pub stop_writer: Option<File>,
 }
-pub(crate) fn cooked_input(file: &File) -> bool {
+pub(crate) fn cooked_input(file: &File) -> Option<u32> {
     use windows_sys::Win32::System::Console::{ENABLE_LINE_INPUT, GetConsoleMode};
     let mut mode = 0;
     // SAFETY: the file owns the handle and mode is writable.
     unsafe { GetConsoleMode(file.as_raw_handle(), &mut mode) != 0 && mode & ENABLE_LINE_INPUT != 0 }
+        .then_some(mode)
+}
+
+pub(crate) fn console_key(file: &File) -> io::Result<Option<(u16, u16, u16, u32)>> {
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        System::Console::{INPUT_RECORD, KEY_EVENT, ReadConsoleInputW},
+    };
+    let handle = file.as_raw_handle();
+    // Wait in short intervals so the caller can handle the worker's stop signal.
+    // SAFETY: file owns a console input handle.
+    match unsafe { WaitForSingleObject(handle, 25) } {
+        WAIT_TIMEOUT => return Ok(None),
+        WAIT_OBJECT_0 => {}
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let mut record = INPUT_RECORD::default();
+    let mut count = 0;
+    // SAFETY: both output pointers refer to writable storage.
+    if unsafe { ReadConsoleInputW(handle, &mut record, 1, &mut count) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count == 0 || u32::from(record.EventType) != KEY_EVENT {
+        return Ok(None);
+    }
+    // SAFETY: only key records have been accepted.
+    let key = unsafe { record.Event.KeyEvent };
+    let unit = unsafe { key.uChar.UnicodeChar };
+    // Alt+numpad text arrives on the Alt release.
+    Ok(
+        (key.bKeyDown != 0 || key.wVirtualKeyCode == 0x12 && unit != 0).then_some((
+            key.wVirtualKeyCode,
+            unit,
+            key.wRepeatCount.max(1),
+            key.dwControlKeyState,
+        )),
+    )
 }
 
 pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
@@ -2183,7 +2257,7 @@ pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
     list_streams(&file)
 }
 
-pub(super) fn locate_open_directory(file: &std::fs::File) -> std::io::Result<PathBuf> {
+pub(crate) fn open_file_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let mut buffer = vec![0u16; 1024];

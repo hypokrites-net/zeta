@@ -46,12 +46,14 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
         "zsh/curses",
         &[
             "b:zcurses",
-            "p:ZCURSES_WINDOWS",
-            "p:ZCURSES_ATTRS",
-            "p:zcurses_windows",
+            "p:zcurses_colors",
             "p:zcurses_attrs",
+            "p:zcurses_keycodes",
+            "p:zcurses_windows",
+            "p:ZCURSES_COLORS",
+            "p:ZCURSES_COLOR_PAIRS",
         ],
-        true,
+        false,
     ),
     (
         "zsh/datetime",
@@ -193,7 +195,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     ("zsh/regex", &["C:regex-match"], true),
     #[cfg(any(windows, target_os = "linux"))]
     ("zsh/rlimits", &["b:ulimit", "b:limit", "b:unlimit"], true),
-    ("zsh/sched", &["b:sched"], true),
+    ("zsh/sched", &["b:sched", "p:zsh_scheduled_events"], true),
     (sleep::NAME, sleep::FEATURES, true),
     (stat::NAME, stat::FEATURES, false),
     (
@@ -213,37 +215,8 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
     ),
     ("zsh/termcap", &["b:echotc", "p:termcap"], true),
     ("zsh/terminfo", &["p:terminfo", "b:echoti"], true),
-    (
-        "zsh/watch",
-        &["b:log", "p:watch", "p:WATCH", "p:WATCHFMT", "p:LOGCHECK"],
-        true,
-    ),
-    (
-        "zsh/zftp",
-        &[
-            "b:zftp",
-            "p:ZFTP_HOST",
-            "p:ZFTP_PORT",
-            "p:ZFTP_IP",
-            "p:ZFTP_SYSTEM",
-            "p:ZFTP_USER",
-            "p:ZFTP_ACCOUNT",
-            "p:ZFTP_PWD",
-            "p:ZFTP_TYPE",
-            "p:ZFTP_MODE",
-            "p:ZFTP_SESSION",
-            "p:ZFTP_CODE",
-            "p:ZFTP_REPLY",
-            "p:ZFTP_TMOUT",
-            "p:ZFTP_VERBOSE",
-            "p:ZFTP_PREFS",
-            "p:ZFTP_FILE",
-            "p:ZFTP_TRANSFER",
-            "p:ZFTP_COUNT",
-            "p:ZFTP_SIZE",
-        ],
-        true,
-    ),
+    ("zsh/watch", &["b:log", "p:watch", "p:WATCH"], true),
+    ("zsh/zftp", &["b:zftp"], true),
     ("zsh/zle", &["b:bindkey", "b:vared", "b:zle"], true),
     ("zsh/zleparameter", &["p:widgets", "p:keymaps"], true),
     ("zsh/zprof", &["b:zprof"], true),
@@ -463,6 +436,20 @@ fn feature(kind: char, name: &str) -> Option<(usize, usize)> {
 
 pub(crate) fn module_id(name: &str) -> Option<usize> {
     CATALOG.binary_search_by_key(&name, |m| m.0).ok()
+}
+
+/// Linked modules and their direct dependencies for the suite driver.
+#[cfg(feature = "pty-driver")]
+pub fn module_catalog() -> impl Iterator<Item = (&'static str, Option<&'static str>, bool)> {
+    CATALOG
+        .iter()
+        .map(|&(name, _, auto)| (name, dependency(name), auto))
+}
+
+/// Read max_colors from a compiled terminal entry using the shell's decoder.
+#[cfg(feature = "pty-driver")]
+pub fn terminfo_colors(data: &[u8]) -> Option<u32> {
+    terminfo::colors(data)
 }
 
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
@@ -1035,6 +1022,7 @@ mod services;
 mod sleep;
 mod stat;
 mod system;
+mod terminfo;
 pub(super) use services::{fixed_zone, format_time};
 
 fn write_feature_listing(
@@ -1101,7 +1089,7 @@ impl Shell<'_> {
         }
         if opt('A') || opt('R') {
             if opts.contains(['b', 'c', 'p', 'f', 'a', 'u', 'd']) || opt('R') && opt('e') {
-                return Err(Fault::error("invalid flags combined with -A or -R"));
+                return Err(Fault::error("illegal flags combined with -A or -R"));
             }
             if !opt('e') {
                 return self.module_aliases(rest, opt('R'), opt('L'), fds);
@@ -1327,10 +1315,11 @@ impl Shell<'_> {
             } else if opt('u') {
                 if module == "zsh/main"
                     || module == "zsh/param/private"
-                        && self
-                            .scopes
-                            .iter()
-                            .any(|scope| scope.values().any(|saved| saved.private))
+                        && (!self.hidden_privates.is_empty()
+                            || self
+                                .scopes
+                                .iter()
+                                .any(|scope| scope.values().any(|saved| saved.private)))
                     || self.modules.loaded.keys().any(|n| {
                         dependency(n) == Some(module)
                             || self
@@ -1354,6 +1343,9 @@ impl Shell<'_> {
                     return Err(Fault::error(format!("no such module: {named}")));
                 }
                 if removed {
+                    if module == "zsh/curses" {
+                        self.close_curses(fds)?;
+                    }
                     self.note_module_unloaded(module);
                 }
                 // An occupied parameter name prevents installation of its autoload stub.
@@ -1694,6 +1686,8 @@ impl Shell<'_> {
     fn note_module_loaded(&mut self, module: &str) {
         if module == "zsh/watch" {
             self.install_watch_defaults();
+        } else if module == "zsh/zftp" {
+            self.install_ftp_defaults();
         }
     }
 
@@ -1706,7 +1700,6 @@ impl Shell<'_> {
                 self.modules.ftp = Arc::default()
             }
             "zsh/net/tcp" => self.unload_sockets(module),
-            "zsh/curses" => self.modules.curses = Arc::default(),
             "zsh/sched" => self.sched_events.clear(),
             "zsh/example" => {
                 for name in ["exint", "exstr", "exarr"] {
@@ -2109,7 +2102,7 @@ mod tests {
             ("-R a=b", "bad syntax for removing module alias: a"),
             ("-A zsh/zutil=foo", "module is not an alias: zsh/zutil"),
             ("-A a=", "invalid module name `'"),
-            ("-Ab x", "invalid flags combined with -A or -R"),
+            ("-Ad x", "illegal flags combined with -A or -R"),
         ] {
             check(&format!("zmodload {args}"), 1, "", &[message]);
         }

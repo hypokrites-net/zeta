@@ -4,7 +4,7 @@ mod correction;
 mod tests;
 use super::*;
 use history::{Action, Expansion, History, Settings};
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 
 pub enum InputResult {
     Complete,
@@ -212,14 +212,20 @@ impl Shell<'_> {
             .transpose()?;
         let options = self.options;
         let opt = |s: &str| options.contains(s);
+        let timed = options.contains_id(opt!("incappendhistorytime"));
         let settings = Settings {
             size: size_limit,
             save,
             file,
             extended: self.options.contains_id(opt!("extendedhistory")),
-            append: self.options.contains_id(opt!("appendhistory")),
-            incremental: self.options.contains_id(opt!("incappendhistory")),
+            append: options.contains_id(opt!("appendhistory")) || timed,
+            // A pushed history may be popped during execution. Save its
+            // event at acceptance, even for INC_APPEND_HISTORY_TIME.
+            incremental: options.contains_id(opt!("incappendhistory"))
+                || (timed && !self.history_stack.is_empty()),
             share: self.options.contains_id(opt!("sharehistory")),
+            lex_words: options.contains_id(opt!("histlexwords")),
+            subst_pattern: options.contains_id(opt!("histsubstpattern")),
             ignore_dups: self.options.contains_id(opt!("histignoredups")),
             ignore_all_dups: self.options.contains_id(opt!("histignorealldups")),
             ignore_space: self.options.contains_id(opt!("histignorespace")),
@@ -236,11 +242,25 @@ impl Shell<'_> {
         self.history.resize();
         Ok(())
     }
+
+    // INC_APPEND_HISTORY_TIME normally writes when returning to the prompt.
+    // Incremental or shared histories have already written at acceptance.
+    fn append_timed_history(&mut self, fds: &Descriptors) {
+        if self.options.contains_id(opt!("incappendhistorytime"))
+            && !self.history.settings.incremental
+            && !self.history.settings.share
+            && let Err(e) = self.history.append_finished()
+        {
+            self.report(Fault::error(format!("saving history: {e}")), fds, None);
+        }
+    }
 }
 impl Interactive {
     /// Allow an external exec to replace the standalone shell on Unix.
+    /// Its terminal is then the one this process runs on.
     pub fn allow_process_replacement(&mut self) {
         self.shell.owns_process = true;
+        self.shell.window_source = Some(zle::Console::window);
     }
     pub fn new(ignore_space: bool) -> io::Result<Self> {
         Self::start(ignore_space, true)
@@ -254,11 +274,13 @@ impl Interactive {
     }
     pub fn start_script_with_options(startup: SessionOptions) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
+        let window = startup.window;
         s.shell.options.remove_id(opt!("interactive"));
         s.shell.options.remove_id(opt!("hashdirs"));
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
+        s.shell.start_window(window());
         s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
         Ok(s)
     }
@@ -323,12 +345,21 @@ impl Interactive {
             {
                 return Ok(InputResult::Continue);
             }
+            // Blank lines and comments leave the previous status intact.
+            Ok(ast) if ast.list.is_empty() => return Ok(InputResult::Complete),
             Ok(ast) => ast,
             Err(e) => {
-                let line = first_line + source[..e.offset].bytes().filter(|&b| b == b'\n').count();
-                writeln!(platform::file(&self.fds, 2)?, "zsh:{line}: {}", e.message)?;
-                self.shell.last = 1;
-                return Ok(InputResult::Exit);
+                // On stdin zsh discards the failed input event, then reads the
+                // next one with a nonzero status, preserving an earlier failure.
+                writeln!(platform::file(&self.fds, 2)?, "zsh: {}", e.message)?;
+                if self.shell.last == 0 {
+                    self.shell.last = 1;
+                }
+                return Ok(if eof {
+                    InputResult::Exit
+                } else {
+                    InputResult::Complete
+                });
             }
         };
         let revision = self.shell.fd_revision;
@@ -360,6 +391,7 @@ impl Interactive {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
+        let window = startup.window;
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
@@ -383,6 +415,8 @@ impl Interactive {
             }
             s.shell.options.insert_id(opt!("zle"));
             s.shell.modules.resolve('b', "zle");
+            // Startup files may lay out a prompt from the terminal's width.
+            s.shell.start_window(window());
         }
         s.shell.initialize_signals()?;
         s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
@@ -409,6 +443,7 @@ impl Interactive {
         };
         shell.options.insert_id(opt!("interactive"));
         shell.options.insert_id(opt!("hashdirs"));
+        shell.options.insert_id(opt!("shinstdin"));
         if ignore_space {
             shell.options.insert_id(opt!("histignorespace"));
         }
@@ -432,6 +467,9 @@ impl Interactive {
     }
     pub fn editor_enabled(&self) -> bool {
         self.shell.options.contains_id(opt!("zle"))
+    }
+    pub fn cooked_precmd(&mut self) {
+        self.shell.run_hook("precmd", &[], &self.fds);
     }
     pub fn cooked_prompt(&mut self, continuation: bool) -> io::Result<()> {
         self.shell.notify_jobs(&self.fds);
@@ -471,19 +509,26 @@ impl Interactive {
     /// Submit the accumulated input, including physical newlines. On Continue,
     /// append the next physical line and resubmit. Recall returns editable bytes.
     pub fn submit(&mut self, input: &[u8], eof: bool) -> io::Result<InputResult> {
-        self.submit_with(input, eof, |_| Ok(()))
+        self.submit_interactive(input, eof, |_| Ok(()))
     }
-    /// Report a completed history expansion to the caller before executing it.
+    /// Submit cooked input. Print-only expansions use the same terminal
+    /// display as executed expansions. There is no editor to receive recalls.
     pub fn submit_with(
         &mut self,
         input: &[u8],
         eof: bool,
         mut display: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<InputResult> {
-        self.submit_interactive(input, eof, |event| match event {
+        let result = self.submit_interactive(input, eof, |event| match event {
             Some(line) => display(line),
             None => Ok(()),
-        })
+        })?;
+        match result {
+            InputResult::Print(line) => display(&line)?,
+            InputResult::Recall(_) => {}
+            other => return Ok(other),
+        }
+        Ok(InputResult::Complete)
     }
 
     // A history expansion can be displayed before the command starts. Only
@@ -512,7 +557,9 @@ impl Interactive {
             match sh.history.expand_input(line, verify, &cwd, comments) {
                 Ok(v) => v,
                 Err(e) => {
-                    sh.last = sh.report(Fault::error(e), &self.fds, None);
+                    sh.last = e.map_or(1, |message| {
+                        sh.report(Fault::error(message), &self.fds, None)
+                    });
                     return Ok(InputResult::Complete);
                 }
             }
@@ -578,6 +625,7 @@ impl Interactive {
             }
         };
         if action == Action::Print {
+            sh.append_timed_history(&self.fds);
             return Ok(InputResult::Print(line.clone()));
         }
         if changed {
@@ -620,23 +668,33 @@ impl Interactive {
         if matches!(sh.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             return Ok(InputResult::Exit);
         }
+        sh.append_timed_history(&self.fds);
         sh.jump = None;
         Ok(InputResult::Complete)
     }
     pub fn close(mut self) -> io::Result<i32> {
         self.shell.exit_files(&mut self.fds, Path::new("/etc"))?;
         self.shell.hangup_jobs(&self.fds);
-        while !self.shell.history_stack.is_empty() {
-            self.shell
-                .pop_history()
-                .map_err(|e| io::Error::other(e.message))?;
+        // With -f the fork keeps incremental writes as-is at EOF. An
+        // explicit fc -P still saves and compacts its history normally.
+        if self.shell.options.contains_id(opt!("interactive"))
+            && !self.shell.options.contains_id(opt!("norcs"))
+        {
+            while !self.shell.history_stack.is_empty() {
+                self.shell
+                    .pop_history()
+                    .map_err(|e| io::Error::other(e.message))?;
+            }
+            self.shell.history.save()?;
         }
-        self.shell.history.save()?;
         self.fds.clear();
         self.shell.close_redirections()?;
         Ok(self.shell.last)
     }
 }
+
+/// Reads a terminal's columns and rows. None without a terminal.
+pub(super) type WindowSource = fn() -> Option<(usize, usize)>;
 
 pub struct SessionOptions {
     startup: StartupOptions,
@@ -648,6 +706,8 @@ pub struct SessionOptions {
     login: bool,
     rcs: bool,
     global_rcs: bool,
+    /// Where the shell reads its terminal's size.
+    pub(super) window: WindowSource,
 }
 
 impl StartupOptions {
@@ -661,6 +721,7 @@ impl StartupOptions {
             login,
             rcs,
             global_rcs,
+            window: zle::Console::window,
         }
     }
 }
@@ -705,17 +766,168 @@ impl SessionOptions {
         interactive: bool,
         input: CliInput,
     ) -> io::Result<i32> {
-        let mut fds = platform::inherited()?;
         let (src, encoding) = source.source();
         let process_name = (input == CliInput::CommandWithProcessName)
             .then(|| env::args_os().next())
             .flatten();
         let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
-        let mut state = new_runtime(
+        let state = new_runtime(
             argzero.as_deref().unwrap_or(name),
             env::current_dir()?,
             args,
         );
+        let input_parameter = match input {
+            CliInput::Command | CliInput::CommandWithProcessName => {
+                Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding)))
+            }
+            CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
+            CliInput::Stdin => None,
+        };
+        let (mut state, fds) = self.start_cli(state, name, interactive, input_parameter, true)?;
+        state.file_input = input == CliInput::Script;
+        if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
+            state.eval_context = vec!["cmdarg".into()];
+        }
+        Self::finish_cli(script, source, name, interactive, &mut state, fds)
+    }
+
+    /// Load a script operand after startup files have set PATH and options.
+    /// The inspector can finish early for syntax checking or AST output.
+    pub fn execute_file(
+        self,
+        argv0: &OsStr,
+        file: &OsStr,
+        args: &[std::ffi::OsString],
+        interactive: bool,
+        inspect: Option<
+            impl FnOnce(
+                &Script<'_>,
+                &zeta_parse::DecodedSource<'_>,
+                &str,
+            ) -> std::result::Result<i32, (u8, String)>,
+        >,
+    ) -> std::result::Result<i32, (u8, String)> {
+        let io_error = |e: io::Error| (1, e.to_string());
+        let name = file.to_string_lossy();
+        let state = new_runtime(&name, env::current_dir().map_err(io_error)?, args);
+        let (mut state, fds) = self
+            .start_cli(
+                state,
+                &name,
+                interactive,
+                Some(("ZSH_SCRIPT", file.as_encoded_bytes().to_vec())),
+                inspect.is_none(),
+            )
+            .map_err(io_error)?;
+        if matches!(state.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+            return Self::finish_cli(&EMPTY, "", &name, interactive, &mut state, fds)
+                .map_err(io_error);
+        }
+        let missing = || {
+            let executable = word::directory_bytes(Path::new(argv0));
+            let executable = String::from_utf8_lossy(&executable);
+            (127, format!("{executable}: can't open input file: {name}"))
+        };
+        let path = if state.options.contains_id(opt!("pathscript")) {
+            state.variables.get("PATH").map_or_else(
+                || {
+                    state
+                        .environment
+                        .get("PATH")
+                        .map_or_else(Vec::new, |p| p.as_encoded_bytes().to_vec())
+                },
+                |p| p.data.clone().scalar(),
+            )
+        } else {
+            Vec::new()
+        };
+        #[cfg(windows)]
+        let path = {
+            let mut path = path;
+            commands::normalize_path_list(&mut path);
+            path
+        };
+        let search_path = word::native(&path)
+            .ok()
+            .filter(|p| !p.is_empty())
+            .into_iter()
+            .flat_map(env::split_paths);
+        let path = commands::script_path(&state.cwd, file, search_path).ok_or_else(missing)?;
+        let bytes = zeta_parse::read_script(&path).map_err(|_| missing())?;
+        let source = zeta_parse::decode_source(&bytes);
+        let options = state.parser_options();
+        let script = zeta_parse::parse_with(&source, options)
+            .map_err(|e| (1, e.diagnostic(&name, &source, true)))?;
+        if let Some(inspect) = inspect {
+            return inspect(&script, &source, &name);
+        }
+        state.file_input = true;
+        Self::finish_cli(&script, &source, &name, interactive, &mut state, fds).map_err(io_error)
+    }
+
+    pub(super) fn start_cli(
+        self,
+        mut state: Runtime,
+        name: &str,
+        interactive: bool,
+        input_parameter: Option<(&str, Vec<u8>)>,
+        run_startup: bool,
+    ) -> io::Result<(Runtime, Descriptors)> {
+        let mut fds = platform::inherited()?;
+        let mut shell = Shell {
+            script: &EMPTY,
+            source: "",
+            script_aliases: None,
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding: SourceEncoding::Utf8,
+            name,
+            state: ShellState::Borrowed(&mut state),
+            widget_refresh: None,
+        };
+        let window = self.window;
+        self.apply(&mut shell, &fds)?;
+        if interactive {
+            shell.options.insert_id(opt!("interactive"));
+            shell.options.insert_id(opt!("hashdirs"));
+        }
+        shell.worker = Some(env::current_exe()?);
+        shell.host = Some(Default::default());
+        shell.owns_process = true;
+        if run_startup {
+            shell.start_window(window());
+            shell.window_source = Some(window);
+        }
+        if interactive && run_startup {
+            shell.initialize_signals()?;
+        }
+        if let Some((key, value)) = input_parameter {
+            let mut p = shell.current(key);
+            p.data = Data::Scalar(value);
+            shell
+                .store_param(key, p, &fds)
+                .map_err(|e| io::Error::other(e.message))?;
+        }
+        if run_startup {
+            shell.startup_files(&mut fds, Path::new("/etc"))?;
+        }
+        Ok((state, fds))
+    }
+
+    fn finish_cli(
+        script: &Script<'_>,
+        source: &(impl ParseSource + ?Sized),
+        name: &str,
+        interactive: bool,
+        state: &mut Runtime,
+        mut fds: Descriptors,
+    ) -> io::Result<i32> {
+        // Noninteractive shells never source logout files.
+        if !interactive {
+            return Ok(run(script, source, name, state, fds).last);
+        }
+        let (src, encoding) = source.source();
         let mut shell = Shell {
             script,
             source: src,
@@ -725,43 +937,9 @@ impl SessionOptions {
             parse_options: Default::default(),
             encoding,
             name,
-            state: ShellState::Borrowed(&mut state),
+            state: ShellState::Borrowed(state),
             widget_refresh: None,
         };
-        self.apply(&mut shell, &fds)?;
-        if interactive {
-            shell.options.insert_id(opt!("interactive"));
-            shell.options.insert_id(opt!("hashdirs"));
-        }
-        shell.worker = Some(env::current_exe()?);
-        shell.host = Some(Default::default());
-        shell.owns_process = true;
-        if interactive {
-            shell.initialize_signals()?;
-        }
-        let input_parameter = match input {
-            CliInput::Command | CliInput::CommandWithProcessName => {
-                Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding)))
-            }
-            CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
-            CliInput::Stdin => None,
-        };
-        if let Some((key, value)) = input_parameter {
-            let mut p = shell.current(key);
-            p.data = Data::Scalar(value);
-            shell
-                .store_param(key, p, &fds)
-                .map_err(|e| io::Error::other(e.message))?;
-        }
-        shell.startup_files(&mut fds, Path::new("/etc"))?;
-        if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
-            shell.eval_context = vec!["cmdarg".into()];
-        }
-
-        // Noninteractive shells never source logout files.
-        if !interactive {
-            return Ok(run(script, source, name, &mut shell.state, fds).last);
-        }
         if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             let revision = shell.fd_revision;
             let result = if shell.has_aliases() {
@@ -785,3 +963,7 @@ impl SessionOptions {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/stdin_parse_error.rs"]
+mod stdin_parse_error_tests;

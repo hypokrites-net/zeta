@@ -2,7 +2,123 @@
 // See LICENSE.md.
 use super::*;
 use params::Numeric;
-use std::io::Read;
+#[cfg(unix)]
+use std::path::Path;
+use std::{
+    fs::{File, Metadata},
+    io::Read,
+};
+
+enum ConditionFile<'a> {
+    Path(PathBuf),
+    Descriptor(&'a File),
+    Missing,
+}
+
+impl ConditionFile<'_> {
+    fn metadata(&self) -> Option<Metadata> {
+        match self {
+            Self::Path(path) => path.metadata().ok(),
+            Self::Descriptor(file) => file.metadata().ok(),
+            Self::Missing => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn access_path(&self) -> Option<std::borrow::Cow<'_, Path>> {
+        use std::{borrow::Cow, os::fd::AsRawFd};
+        match self {
+            Self::Path(path) => Some(Cow::Borrowed(path)),
+            Self::Descriptor(file) => {
+                // The kernel checks permissions on the open file, even after unlink.
+                Some(Cow::Owned(PathBuf::from(format!(
+                    "/proc/self/fd/{}",
+                    file.as_raw_fd()
+                ))))
+            }
+            Self::Missing => None,
+        }
+    }
+
+    fn exists(&self) -> bool {
+        match self {
+            Self::Path(path) => path.exists(),
+            Self::Descriptor(_) => true,
+            Self::Missing => false,
+        }
+    }
+
+    fn is_symlink(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.access_path().is_some_and(|path| path.is_symlink())
+        }
+        #[cfg(windows)]
+        {
+            matches!(self, Self::Path(path) if path.is_symlink())
+        }
+    }
+
+    fn can_access(&self, write: bool) -> bool {
+        #[cfg(unix)]
+        {
+            self.access_path()
+                .is_some_and(|path| platform::check_access(&path, write).is_ok())
+        }
+        #[cfg(windows)]
+        {
+            match self {
+                Self::Path(path) => platform::check_access(path, write).is_ok(),
+                Self::Descriptor(file) => platform::check_handle_access(file, write).is_ok(),
+                Self::Missing => false,
+            }
+        }
+    }
+
+    fn is_executable(&self, environment: &platform::Environment) -> bool {
+        #[cfg(unix)]
+        {
+            self.access_path()
+                .is_some_and(|path| platform::executable(&path, environment))
+        }
+        #[cfg(windows)]
+        {
+            match self {
+                Self::Path(path) => platform::executable(path, environment),
+                Self::Descriptor(file) => platform::open_file_path(file)
+                    .is_ok_and(|path| platform::executable(&path, environment)),
+                Self::Missing => false,
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn with_handle<T>(&self, query: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        match self {
+            Self::Descriptor(file) => query(file),
+            Self::Path(path) => {
+                // Query identity without read access, including for directories.
+                let file = File::options()
+                    .access_mode(0)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)?;
+                query(&file)
+            }
+            Self::Missing => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+}
+
+fn standard_descriptor(path: &[u8]) -> Option<i32> {
+    match path {
+        b"/dev/stdin" => Some(0),
+        b"/dev/stdout" => Some(1),
+        b"/dev/stderr" => Some(2),
+        _ => None,
+    }
+}
 
 pub(super) const DECLARATIONS: &[&str] = &[
     "typeset", "declare", "local", "integer", "float", "export", "readonly",
@@ -400,6 +516,7 @@ pub(super) struct Prepared {
     pub(super) exec: Option<ExecOptions>,
     pub(super) words: Vec<Vec<u8>>,
     declaration: Vec<Operand>,
+    reserved_declaration: bool,
     pub(super) nullcmd: bool,
     alias: Option<Vec<u8>>,
     login: bool,
@@ -1014,7 +1131,11 @@ impl Shell<'_> {
             }
             self.store_param(name, p, fds)?;
         } else {
-            if (name == "SHLVL" || !params::prompt_names(name).is_empty()) && !p.hide_special {
+            if (name == "SHLVL"
+                || params::terminal_dimension(name)
+                || !params::prompt_names(name).is_empty())
+                && !p.hide_special
+            {
                 if !p.unset {
                     p.unset = true;
                     p.declared = false;
@@ -1058,8 +1179,14 @@ impl Shell<'_> {
         data: Initializer,
         append: bool,
         fds: &Descriptors,
+        temporary: bool,
     ) -> Result<()> {
         let items = match data {
+            // Restored prefixes neither modify an enclosing binding permanently
+            // nor belong in the pipeline's write-back records.
+            Initializer::Value(data) if temporary => {
+                return self.assign_as(name, data, append, fds, None);
+            }
             Initializer::Value(data) if !append => return self.pipeline_assign(name, data, fds),
             Initializer::Value(data) => return self.assign(name, data, append, fds),
             Initializer::Globbed(data) => {
@@ -1067,7 +1194,11 @@ impl Shell<'_> {
                     if !target.contains('[') {
                         shell.unset_parameter(target, None, fds)?;
                     }
-                    shell.assign(target, data, append, fds)
+                    if temporary {
+                        shell.assign_as(target, data, append, fds, None)
+                    } else {
+                        shell.assign(target, data, append, fds)
+                    }
                 });
             }
             Initializer::Indexed(items) => items,
@@ -1114,7 +1245,18 @@ impl Shell<'_> {
         if !self.variables.contains_key(name) {
             self.modules.revive_parameter(name);
         }
+        self.check_private_write(name)?;
         let mut p = self.for_update(name)?;
+        if !self.declaring
+            && matches!(p.data, Data::Scalar(_))
+            && self
+                .scopes
+                .last()
+                .is_some_and(|s| s.get(name).is_some_and(|e| e.private))
+        {
+            self.abort_expansion();
+            return Err(Fault::error("invalid use of [key]=value assignment syntax"));
+        }
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
@@ -1196,6 +1338,7 @@ impl Shell<'_> {
         let mut words = vec![];
         let mut operands = vec![];
         let mut declaring = false;
+        let mut reserved_declaration = false;
         let mut split_declarations = false;
         let mut alias = None;
         let mut precommand = None;
@@ -1246,15 +1389,19 @@ impl Shell<'_> {
                     if declaring {
                         operands.extend(fields.into_iter().map(Operand::Word));
                     } else {
-                        if pending.is_empty() {
-                            declaring = fields
-                                .first()
-                                .and_then(|f| std::str::from_utf8(&f.bytes).ok())
-                                .is_some_and(|n| {
-                                    !self.disabled.builtins.contains(n.as_bytes())
-                                        && DECLARATIONS.contains(&n)
-                                        || n == "private" && self.declares_private(precommand)
-                                });
+                        if pending.is_empty() && !self.command_external_only(precommand) {
+                            reserved_declaration = precommand.is_none()
+                                && DECLARATIONS.contains(w)
+                                && zeta_lex::keyword_bit(w) & !self.disabled.words != 0;
+                            declaring = reserved_declaration
+                                || fields
+                                    .first()
+                                    .and_then(|f| std::str::from_utf8(&f.bytes).ok())
+                                    .is_some_and(|n| {
+                                        !self.disabled.builtins.contains(n.as_bytes())
+                                            && DECLARATIONS.contains(&n)
+                                            || n == "private" && self.declares_private(precommand)
+                                    });
                         }
                         if declaring && !self.options.contains_id(opt!("kshtypeset")) {
                             split_declarations = fields
@@ -1376,6 +1523,17 @@ impl Shell<'_> {
             precommand = precommand.or(Some("-"));
         }
         for field in pending {
+            // Check the expanded word while quoted and active stars are still distinct.
+            if generate
+                && words.first().is_some_and(|name: &Vec<u8>| name == b"rm")
+                && self.options.contains_id(opt!("interactive"))
+                && self.options.contains_id(opt!("shinstdin"))
+                && !self.options.contains_id(opt!("rmstarsilent"))
+                && let Some(dir) = field.rm_star_directory()
+                && !self.confirm_rm_star(dir, fds)?
+            {
+                return Err(Fault::error(""));
+            }
             let jobspec = field.bytes.starts_with(b"%")
                 && words.first().is_none_or(|first: &Vec<u8>| {
                     first.starts_with(b"%")
@@ -1402,8 +1560,18 @@ impl Shell<'_> {
         // A redirect-only exec keeps its descriptors but normally restores
         // prefix assignments. A bare exec has assignment-only semantics.
         let mut assign_trace = vec![];
-        let temporary = !words.is_empty()
-            || exec.is_some() && has_redirects && !self.options.contains_id(opt!("posixbuiltins"));
+        // POSIX_BUILTINS keeps an assignment before a special builtin or a function;
+        // before a function it is exported too.
+        let posix_prefix = !prefix.is_empty() && self.options.contains_id(opt!("posixbuiltins"));
+        let special = posix_prefix && self.special_builtin(&words, precommand, exec.is_some());
+        let function = posix_prefix
+            && !special
+            && !matches!(precommand, Some("command" | "builtin" | "exec"))
+            && words
+                .first()
+                .is_some_and(|name| self.functions.contains_key(name));
+        let persistent = special || function;
+        let temporary = !persistent && (!words.is_empty() || exec.is_some() && has_redirects);
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
@@ -1471,8 +1639,15 @@ impl Shell<'_> {
                 }
                 line.push(b' ');
             }
-            self.initialize(name, data, append, fds)?;
-            if !declaring && !words.is_empty()
+            self.initialize(name, data, append, fds, temporary)
+                .map_err(|mut error| {
+                    error.keep_command_list &= !words.is_empty();
+                    if special && !self.options.contains_id(opt!("interactive")) {
+                        self.jump = Some(Jump::Exit);
+                    }
+                    error
+                })?;
+            if !declaring && !words.is_empty() && (temporary || function || exec.is_some())
                 || self.options.contains_id(opt!("allexport"))
                     && !self
                         .scopes
@@ -1494,6 +1669,7 @@ impl Shell<'_> {
             exec,
             words,
             declaration,
+            reserved_declaration,
             nullcmd: parts.is_empty(),
             precommand,
             login,
@@ -1566,7 +1742,8 @@ impl Shell<'_> {
         // assignment inherits the status of a substitution in its operands.
         self.substitution_status = None;
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
-            && !self.disabled.builtins.contains(name.as_bytes())
+            && !self.command_external_only(cmd.precommand)
+            && (cmd.reserved_declaration || !self.disabled.builtins.contains(name.as_bytes()))
             && (DECLARATIONS.contains(&name)
                 || name == "private"
                     && self.declares_private(cmd.precommand)
@@ -1672,7 +1849,7 @@ impl Shell<'_> {
                     }
                     for f in s[1..end].chars() {
                         if !"aAixrFgEulpfmhHUTtnLRZ-".contains(f)
-                            || (kind == "private" && matches!(f, 'g' | 'f' | 'x'))
+                            || (kind == "private" && matches!(f, 'g' | 'f'))
                         {
                             return Err(Fault {
                                 builtin: (kind == "private").then_some("private"),
@@ -1727,8 +1904,8 @@ impl Shell<'_> {
         }
         if remove.contains('f') || flags.contains('f') {
             let mut selected = std::collections::BTreeSet::new();
-            let changing_trace =
-                !keys.is_empty() && (flags.contains(['T', 't']) || remove.contains(['T', 't']));
+            let changing_trace = !keys.is_empty()
+                && (flags.contains(['T', 't', 'W']) || remove.contains(['T', 't', 'W']));
             if keys.is_empty() {
                 selected.extend(self.functions.keys().cloned());
             }
@@ -1765,9 +1942,34 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
+        let posix = self.options.contains_id(opt!("posixbuiltins"));
+        let posix_listing = posix && matches!(kind, "export" | "readonly");
+        if posix_listing && !keys.is_empty() {
+            // With operands, POSIX export and readonly ignore -p.
+            flags.retain(|c| c != 'p');
+        }
         if keys.is_empty() {
-            for (name, p) in self.variables.iter() {
-                if p.unset && p.hide_special {
+            let inherited = self
+                .environment
+                .names()
+                .filter(|_| kind == "export" && flags.contains('p'));
+            let names: std::collections::BTreeSet<_> = self
+                .variables
+                .keys()
+                .map(String::as_str)
+                .chain(inherited)
+                .collect();
+            for name in names {
+                let inherited;
+                let p = if let Some(p) = self.variables.get(name) {
+                    p
+                } else {
+                    inherited = self.current(name);
+                    &inherited
+                };
+                if p.unset && p.hide_special
+                    || flags.contains('p') && params::readonly_special(name) && !p.hide_special
+                {
                     continue;
                 }
                 if (!flags.contains('x') && kind != "export" || p.exported)
@@ -1786,17 +1988,51 @@ impl Shell<'_> {
                         continue;
                     }
                     if flags.contains('p') {
+                        if posix_listing
+                            && match p.data {
+                                Data::Array(_) => !flags.contains('a'),
+                                Data::Association(_) => !flags.contains('A'),
+                                Data::Scalar(_) => false,
+                            }
+                        {
+                            continue;
+                        }
                         let mut out = platform::file(fds, 1)?;
-                        out.write_all(&p.declaration(
-                            name,
-                            precision == Some(1),
-                            kind,
-                            self.listed_tied_peer(name, p),
-                        ))?;
+                        if posix_listing {
+                            write!(out, "{kind} ")?;
+                            out.write_all(&p.assignment_text(name, precision == Some(1), false))?;
+                        } else if matches!(kind, "export" | "readonly") {
+                            let p = self.current(name);
+                            let local = self.scopes.iter().any(|scope| scope.contains_key(name));
+                            let command = if local && p.exported {
+                                "local"
+                            } else if p.exported && matches!(p.data, Data::Scalar(_)) {
+                                "export"
+                            } else if !local && !self.scopes.is_empty() {
+                                "typeset -g"
+                            } else {
+                                "typeset"
+                            };
+                            let peer = self.listed_tied_peer(name, &p);
+                            out.write_all(&p.declaration(
+                                name,
+                                precision == Some(1),
+                                command,
+                                peer.as_deref(),
+                            ))?;
+                        } else {
+                            let peer = self.listed_tied_peer(name, p);
+                            out.write_all(&p.declaration(
+                                name,
+                                precision == Some(1),
+                                kind,
+                                peer.as_deref(),
+                            ))?;
+                        }
                         writeln!(out)?;
                         continue;
                     }
-                    if self.options.contains_id(opt!("posixbuiltins")) && kind == "typeset" {
+                    if kind == "typeset" {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         let description = p.type_description(name, local);
                         let mut out = platform::file(fds, 1)?;
@@ -1918,6 +2154,12 @@ impl Shell<'_> {
                     });
                 }
             }
+            if special(scalar).is_some() && sep != b':' {
+                return Err(Fault {
+                    builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                    ..Fault::error("cannot change the join character of special tied parameters")
+                });
+            }
             Some((scalar.clone(), array.clone(), sep))
         } else {
             None
@@ -1925,7 +2167,20 @@ impl Shell<'_> {
         let mut status = 0;
         for (target, value) in keys {
             let name = target.split('[').next().unwrap();
+            if flags.contains('p')
+                && params::readonly_special(name)
+                && !self.variables.get(name).is_some_and(|p| p.hide_special)
+            {
+                // The fork omits read-only specials even when named explicitly.
+                continue;
+            }
             if !params::identifier(name) {
+                if name.starts_with('{') && name.ends_with('}') {
+                    return Err(Fault {
+                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        ..Fault::error(format!("not valid in this context: {name}"))
+                    });
+                }
                 return Err(Fault::error(format!("not an identifier: {name}")));
             }
             // A module's clock special lives outside `variables`; its hide flag
@@ -1995,9 +2250,101 @@ impl Shell<'_> {
                     "typeset"
                 };
                 let peer = self.listed_tied_peer(name, &p);
-                out.write_all(&p.declaration(name, precision == Some(1), command, peer))?;
+                out.write_all(&p.declaration(
+                    name,
+                    precision == Some(1),
+                    command,
+                    peer.as_deref(),
+                ))?;
                 writeln!(out)?;
                 continue;
+            }
+            let global = flags.contains('g')
+                || kind == "export"
+                || kind == "readonly" && posix
+                || !matches!(kind, "local" | "private")
+                    && flags.contains('x')
+                    && !remove.contains('g')
+                    && self.options.contains_id(opt!("globalexport"));
+            let new_local = !global && self.scopes.last().is_some_and(|s| !s.contains_key(name));
+            if let Some(scope) = self.scopes.last() {
+                // private creates a new binding. An ordinary local at this
+                // level cannot be promoted, and specials require explicit -h.
+                if kind == "private"
+                    && (scope.get(name).is_some_and(|s| !s.private)
+                        || new_local && !flags.contains('h') && self.private_needs_hide(name, &p))
+                {
+                    self.abort_expansion();
+                    return Err(Fault {
+                        builtin: Some("private"),
+                        ..Fault::error(format!("can't change scope of existing param: {name}"))
+                    });
+                }
+                if matches!(kind, "local" | "typeset")
+                    && scope.get(name).is_some_and(|s| s.private)
+                    && !matches!(p.data, Data::Scalar(_))
+                    && matches!(value, Some((Initializer::Value(Data::Scalar(_)), _)))
+                {
+                    self.abort_expansion();
+                    return Err(Fault {
+                        builtin: Some(if kind == "local" { "local" } else { "typeset" }),
+                        ..Fault::error(format!("{name}: inconsistent type for assignment"))
+                    });
+                }
+            }
+            let hide_local = new_local && (flags.contains('h') || kind == "private");
+            let special = params::readonly_special(name) && !p.hide_special && !hide_local;
+            // COLUMNS and LINES are writable, but as fixed in type.
+            let dimension = params::terminal_dimension(name) && !p.hide_special && !hide_local;
+            if special || dimension {
+                let integer = dimension || matches!(p.number, Numeric::Integer(_));
+                let array = matches!(p.data, Data::Array(_));
+                let posix = self.options.contains_id(opt!("posixbuiltins"));
+                let redeclared = posix && kind != "readonly" && !flags.contains('r');
+                let array_value = value.as_ref().is_some_and(|(v, _)| {
+                    matches!(
+                        v,
+                        Initializer::Indexed(_) | Initializer::Value(Data::Array(_))
+                    )
+                });
+                let reason = if array_value && !array {
+                    Some(if flags.contains('i') || kind == "integer" {
+                        "can't assign array value to non-array"
+                    } else {
+                        "can't assign array value to non-array special"
+                    })
+                } else if special && flags.contains('h') {
+                    Some("can't change parameter attribute")
+                } else if special && remove.contains('r')
+                    || integer && remove.contains('i')
+                    || array && remove.contains('a')
+                    || !integer && (flags.contains('i') || kind == "integer")
+                    || !array && flags.contains('a')
+                    || flags.contains(['A', 'F', 'E', 'T', 'n'])
+                    || kind == "float"
+                {
+                    Some("can't change type of a special parameter")
+                } else if array && value.is_some() && !array_value && !redeclared {
+                    Some("inconsistent type for assignment")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    self.abort_expansion();
+                    return Err(Fault {
+                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        ..Fault::error(format!("{name}: {reason}"))
+                    });
+                }
+                if special && (value.is_some() || redeclared) {
+                    self.abort_expansion();
+                    // Native typeset succeeds in creating the local binding
+                    // even though its initializer aborts the command list.
+                    return Err(Fault {
+                        code: i32::from(!new_local || posix),
+                        ..Fault::error(format!("read-only variable: {name}"))
+                    });
+                }
             }
             if value.is_none()
                 && flags.is_empty()
@@ -2022,20 +2369,24 @@ impl Shell<'_> {
                 continue;
             }
             let mut declare_unset = value.is_none()
-                && self.options.contains_id(opt!("typesettounset"))
+                && (kind == "readonly" && posix
+                    || self.options.contains_id(opt!("typesettounset")))
                 && self.get(name).is_none();
+            // Unset can leave an empty local slot to keep the outer binding
+            // hidden. A new ordinary declaration starts with fresh attributes.
+            if p.unset
+                && p.hide_special
+                && !p.declared
+                && table.is_none()
+                && !self.private_needs_hide(name, &Parameter::default())
+            {
+                p = Parameter::default();
+            }
             if flags.contains('n') && target != name {
                 return Err(Fault::error(format!(
                     "{target}: reference variable cannot be an array"
                 )));
             }
-            let global = flags.contains('g')
-                || kind == "export"
-                || kind == "readonly" && self.options.contains_id(opt!("posixbuiltins"))
-                || !matches!(kind, "local" | "private")
-                    && flags.contains('x')
-                    && !remove.contains('g')
-                    && self.options.contains_id(opt!("globalexport"));
             if !self.scopes.is_empty() && !global {
                 // An unhidden special stays special, and readonly, when made local.
                 if module_special
@@ -2056,29 +2407,45 @@ impl Shell<'_> {
                         ..Fault::error(format!("{target}: can't create local array elements"))
                     });
                 }
-                let mut saved = self.snapshot(name);
-                match self.scopes.last_mut().unwrap().entry(name.to_owned()) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        saved.private = kind == "private";
-                        entry.insert(saved);
-                        p = Parameter::default();
-                        declare_unset =
-                            value.is_none() && self.options.contains_id(opt!("typesettounset"));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        if kind == "private" {
-                            entry.get_mut().private = true;
+                if new_local {
+                    let mut saved = self.snapshot(name);
+                    saved.private = kind == "private";
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(name.to_owned(), saved);
+                    // A local terminal dimension stays an integer and
+                    // starts with the outer value.
+                    let dimension = params::terminal_dimension(name)
+                        && kind != "private"
+                        && !p.unset
+                        && !flags.contains(['h', 'a', 'A', 'T', 'n'])
+                        && matches!(p.number, params::Numeric::Integer(_));
+                    p = if dimension {
+                        Parameter {
+                            data: p.data,
+                            number: p.number,
+                            numeric_value: p.numeric_value,
+                            ..Default::default()
                         }
-                    }
+                    } else if special {
+                        p
+                    } else {
+                        Parameter::default()
+                    };
+                    declare_unset =
+                        value.is_none() && self.options.contains_id(opt!("typesettounset"));
                 }
             }
             let numeric_declaration =
                 flags.contains(['i', 'F', 'E']) || matches!(kind, "integer" | "float");
+            let readonly = kind == "readonly" || flags.contains('r');
             if p.readonly
+                && !special
                 && (value.is_some()
                     || remove.contains(['r', 'i', 'F', 'E'])
                     || numeric_declaration
-                    || flags.contains(['a', 'A', 'T', 'n']))
+                    || flags.contains(['a', 'A', 'n']))
             {
                 return Err(Fault::error(format!("read-only variable: {name}")));
             }
@@ -2158,19 +2525,44 @@ impl Shell<'_> {
                 declare_unset = false;
             }
             if let Some((scalar, array, sep)) = &tie {
-                if name == scalar && p.tied_to.is_some() && !matches!(p.data, Data::Scalar(_)) {
-                    return Err(Fault {
-                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
-                        ..Fault::error(format!("already tied as non-scalar: {name}"))
-                    });
+                let peer = if name == array { scalar } else { array };
+                if let Some((previous, separator)) = &p.tied_to {
+                    if name == scalar && !matches!(p.data, Data::Scalar(_)) {
+                        return Err(Fault {
+                            builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                            ..Fault::error(format!("already tied as non-scalar: {name}"))
+                        });
+                    }
+                    if previous != peer {
+                        let role = if name == scalar { "scalar" } else { "array" };
+                        return Err(Fault {
+                            builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                            ..Fault::error(format!("can't tie already tied {role}: {name}"))
+                        });
+                    }
+                    if p.readonly && separator != sep {
+                        return Err(Fault::error(format!("read-only variable: {name}")));
+                    }
                 }
                 if name == array {
-                    let val = self.current(scalar).data.scalar();
-                    p.data = Data::Array(val.split(|c| c == sep).map(<[u8]>::to_vec).collect());
-                    p.tied_to = Some((scalar.clone(), *sep));
-                } else {
-                    p.tied_to = Some((array.clone(), *sep));
+                    if readonly && value.is_some() {
+                        self.abort_expansion();
+                        return Err(Fault::error(format!("read-only variable: {name}")));
+                    }
+                    // A multi-element array keeps its fields when the join character
+                    // changes. A scalar with no old separator can be split anew.
+                    let keep_fields = matches!((&p.data, &p.tied_to),
+                        (Data::Array(fields), Some((_, old_sep))) if fields.len() != 1 || old_sep == sep);
+                    if !keep_fields {
+                        let val = self.current(scalar).data.scalar();
+                        p.data = Data::Array(if val.is_empty() {
+                            Vec::new()
+                        } else {
+                            val.split(|c| c == sep).map(<[u8]>::to_vec).collect()
+                        });
+                    }
                 }
+                p.tied_to = Some((peer.clone(), *sep));
             }
             p.hide_special = (p.hide_special || flags.contains('h') || kind == "private")
                 && !remove.contains('h');
@@ -2234,18 +2626,11 @@ impl Shell<'_> {
                 p.case = Some(false);
             }
             if flags.contains('x') || kind == "export" {
-                let is_private = self
-                    .scopes
-                    .last()
-                    .is_some_and(|s| s.get(name).is_some_and(|e| e.private));
-                if !is_private {
-                    p.exported = !matches!((&p.data, &p.tied_to), (Data::Array(_), Some(_)));
-                }
+                p.exported = !matches!((&p.data, &p.tied_to), (Data::Array(_), Some(_)));
             }
-            if remove.contains('x') || kind == "private" {
+            if remove.contains('x') {
                 p.exported = false;
             }
-            let readonly = kind == "readonly" || flags.contains('r');
             if declare_unset || p.unset && value.is_none() {
                 p.readonly |= readonly;
                 p.unset = true;
@@ -2253,7 +2638,7 @@ impl Shell<'_> {
                 self.store_single(name, p)?;
                 continue;
             }
-            let default = (numeric_declaration && value.is_none()).then(|| {
+            let default = (numeric_declaration && value.is_none() && !special).then(|| {
                 p.numeric_value
                     .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()))
             });
@@ -2272,12 +2657,15 @@ impl Shell<'_> {
                 }
                 let (frozen, _) = self.modules.table_marks(name);
                 self.modules.mark_table(name, frozen, p.unique);
+            } else if tie.as_ref().is_some_and(|(scalar, _, _)| name == scalar) {
+                // The array definition supplies the new fields for the pair.
+                self.store_single(name, p)?;
             } else {
                 self.store_param(name, p, fds)?;
             }
             let declaring = std::mem::replace(&mut self.declaring, true);
             let set = if let Some((v, append)) = value {
-                self.initialize(&target, v, append, fds)
+                self.initialize(&target, v, append, fds, false)
             } else if let Some(default) = default {
                 self.assign(name, default, false, fds)
             } else {
@@ -2289,7 +2677,12 @@ impl Shell<'_> {
                 let (_, unique) = self.modules.table_marks(name);
                 self.modules.mark_table(name, true, unique);
             } else if readonly {
-                self.variables.get_mut(name).unwrap().readonly = true;
+                let storage = if self.variables.contains_key(name) {
+                    name
+                } else {
+                    params::path_scalar(name).unwrap_or(name)
+                };
+                self.variables.get_mut(storage).unwrap().readonly = true;
             }
         }
         Ok(status)
@@ -2619,11 +3012,11 @@ impl Shell<'_> {
                     builtin: Some("bindkey"),
                     ..e
                 }),
-            Id::Zle => self.zle_command(args, fds).map_err(|e| Fault {
+            Id::Zle => self.run_zle_command(args, fds).map_err(|e| Fault {
                 builtin: Some("zle"),
                 ..e
             }),
-            Id::Vared => self.vared(args, fds).map_err(|e| Fault {
+            Id::Vared => self.run_vared(args, fds).map_err(|e| Fault {
                 builtin: Some("vared"),
                 ..e
             }),
@@ -2773,6 +3166,13 @@ impl Shell<'_> {
                     let (name, index) = n
                         .split_once('[')
                         .map_or((&*n, None), |(n, i)| (n, i.strip_suffix(']')));
+                    if params::readonly_special(name) && !params::identifier(name) {
+                        self.abort_expansion();
+                        return Err(Fault {
+                            builtin: Some("unset"),
+                            ..Fault::error(format!("{name}: invalid parameter name"))
+                        });
+                    }
                     if indirect {
                         self.with_reference(name, |s, n| s.unset_parameter(n, index, fds))?;
                     } else {
@@ -2882,13 +3282,8 @@ impl Shell<'_> {
                 } else {
                     path.to_string_lossy()
                 };
-                if zwc::damaged_sidecar(&path) {
-                    let base = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.report_at(
-                        Fault::error(format!("{label}.zwc: invalid description: {base}")),
-                        fds,
-                        self.line,
-                    );
+                if let Some(message) = zwc::damaged_sidecar(&path, &label) {
+                    self.report_at(Fault::error(message), fds, self.line);
                 }
                 let result = self.evaluate_file(code, &label, file, fds);
                 if let Some(old) = old {
@@ -3113,7 +3508,7 @@ impl Shell<'_> {
                         FunctionKind::Defined(Definition { location, .. })
                         | FunctionKind::Body { location, .. } => {
                             write!(out, "{n} is a shell function")?;
-                            if command && !location.0.is_empty() {
+                            if !location.0.is_empty() {
                                 out.write_all(b" from ")?;
                                 out.write_all(&expansion::display_quoted(
                                     location.0.as_bytes(),
@@ -3201,7 +3596,10 @@ impl Shell<'_> {
         let global = flags.contains('g');
         let regular = flags.contains('r');
         if [suffix, global, regular].into_iter().filter(|v| *v).count() > 1 {
-            return Err(Fault::error("conflicting alias options"));
+            return Err(Fault {
+                builtin: Some("alias"),
+                ..Fault::error("illegal combination of options")
+            });
         }
         let mut status = 0;
         let mut names = vec![];
@@ -3683,16 +4081,28 @@ impl Shell<'_> {
         }
         Ok(status)
     }
+    pub(super) fn command_external_only(&self, precommand: Option<&str>) -> bool {
+        precommand == Some("command") && !self.options.contains_id(opt!("posixbuiltins"))
+    }
+
     pub(super) fn is_special_builtin(&self, cmd: &Prepared) -> bool {
-        if cmd.exec.is_some() {
+        self.special_builtin(&cmd.words, cmd.precommand, cmd.exec.is_some())
+    }
+    fn special_builtin(
+        &self,
+        words: &[Vec<u8>],
+        precommand: Option<&str>,
+        replacing: bool,
+    ) -> bool {
+        if replacing {
             return true;
         }
-        let Some(name) = cmd.words.first() else {
+        let Some(name) = words.first() else {
             return false;
         };
-        if cmd.precommand == Some("command")
+        if precommand == Some("command")
             || self.disabled.builtins.contains(name)
-            || (cmd.precommand != Some("builtin") && self.functions.contains_key(name))
+            || (precommand != Some("builtin") && self.functions.contains_key(name))
         {
             return false;
         }
@@ -3790,6 +4200,17 @@ impl Shell<'_> {
             }
             Condition::Word(w) => {
                 self.cond_line(w);
+                let operator = if w.contains("\\\n") {
+                    std::borrow::Cow::Owned(w.replace("\\\n", ""))
+                } else {
+                    std::borrow::Cow::Borrowed(*w)
+                };
+                if matches!(operator.as_bytes(), [b'-', _]) {
+                    return Err(Fault {
+                        code: 2,
+                        ..Fault::error(format!("unknown condition: {operator}"))
+                    });
+                }
                 let value = self.condition_operand(w, fds)?;
                 self.cond_note(&[b" -n ", &params::declaration_word(&value)]);
                 Ok(!value.is_empty())
@@ -3888,7 +4309,9 @@ impl Shell<'_> {
                     );
                     return self.pcre_condition(&left, &pattern, fds);
                 }
-                if matches!(*operator, "=~" | "-regex-match")
+                if (*operator == "=~"
+                    || (*operator == "-regex-match"
+                        && self.modules.loaded.contains_key("zsh/regex")))
                     && self.modules.resolve('C', "regex-match")
                 {
                     let pattern = self.scalar(right, fds)?;
@@ -3971,84 +4394,19 @@ impl Shell<'_> {
         let left = params::declaration_word(left);
         self.cond_note(&[b" ", &left, b" ", operator.as_bytes(), b" ", right]);
     }
-    fn regex_condition(&mut self, text: &[u8], pattern: &[u8], fds: &Descriptors) -> Result<bool> {
-        use onig::{
-            EncodedBytes, EncodedChars, MatchParam, Regex, RegexOptions, Region, SearchOptions,
-            Syntax,
-        };
-        let mut options =
-            RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
-        if !self.options.contains_id(opt!("casematch")) {
-            options |= RegexOptions::REGEX_OPTION_IGNORECASE;
-        }
-        let encoding = if self.options.contains_id(opt!("multibyte"))
-            && std::str::from_utf8(pattern).is_ok()
-            && std::str::from_utf8(text).is_ok()
-        {
-            "".encoding()
-        } else {
-            EncodedBytes::ascii(b"").encoding()
-        };
-        let re = match Regex::with_options_and_encoding(
-            EncodedBytes::from_parts(pattern, encoding),
-            options,
-            Syntax::posix_extended(),
-        ) {
-            Ok(re) => re,
-            Err(err) => {
-                self.report_at(
-                    Fault::error(format!("failed to compile regex: {err}")),
-                    fds,
-                    self.line,
-                );
-                return Ok(false);
-            }
-        };
-        let haystack = || EncodedBytes::from_parts(text, encoding);
-        let Some(start) = re
-            .search_with_param(
-                haystack(),
-                0,
-                text.len(),
-                SearchOptions::empty(),
-                None,
-                MatchParam::default(),
-            )
-            .map_err(|e| Fault::error(e.to_string()))?
-        else {
-            return Ok(false);
-        };
-        // POSIX ERE chooses the longest match at the earliest starting point.
-        let mut captures = Region::new();
-        let longest =
-            SearchOptions::from_bits_retain(RegexOptions::REGEX_OPTION_FIND_LONGEST.bits());
-        re.match_with_param(
-            haystack(),
-            start,
-            longest,
-            Some(&mut captures),
-            MatchParam::default(),
-        )
-        .map_err(|e| Fault::error(e.to_string()))?;
-
-        let spans: Vec<_> = (0..captures.len()).map(|i| captures.pos(i)).collect();
-        self.publish_captures(text, &spans, None, fds)?;
-        Ok(true)
-    }
     pub(super) fn publish_captures(
         &mut self,
         text: &[u8],
         spans: &[platform::pcre::Span],
-        output: Option<(&str, &str, bool)>,
+        pcre: bool,
         fds: &Descriptors,
     ) -> Result<()> {
-        let (scalar, array, positions) = output.unwrap_or(("MATCH", "match", true));
         let mut groups = vec![];
         let mut starts = vec![];
         let mut ends = vec![];
         let origin = i64::from(!self.options.contains_id(opt!("ksharrays")));
-        let bash = output.is_none() && self.options.contains_id(opt!("bashrematch"));
-        let multibyte = self.options.contains_id(opt!("multibyte"));
+        let bash = self.options.contains_id(opt!("bashrematch"));
+        let multibyte = self.options.contains_id(opt!("multibyte")) && !self.ascii_locale();
         let offset = |i| {
             (if multibyte {
                 String::from_utf8_lossy(&text[..i]).chars().count()
@@ -4057,19 +4415,25 @@ impl Shell<'_> {
             }) as i64
                 + origin
         };
+        // PCRE counts an unset group like an empty match at the
+        // beginning of the subject. POSIX uses -1 for both indices.
+        let missing = if pcre { (origin, origin - 1) } else { (-1, -1) };
         for (i, span) in spans.iter().enumerate() {
-            let (value, begin, end) = span.map_or((vec![], -1, -1), |(start, end)| {
-                (text[start..end].to_vec(), offset(start), offset(end) - 1)
-            });
+            let (value, begin, end) = span
+                .map_or((vec![], missing.0, missing.1), |(start, end)| {
+                    (text[start..end].to_vec(), offset(start), offset(end) - 1)
+                });
             if bash {
                 groups.push(value);
             } else if i == 0 {
-                self.assign(scalar, Data::Scalar(value), false, fds)?;
-                if !positions {
-                    continue;
+                self.assign("MATCH", Data::Scalar(value), false, fds)?;
+                for (name, position) in [("MBEGIN", begin), ("MEND", end)] {
+                    self.assign(name, Data::Scalar(position.to_string().into()), false, fds)?;
+                    if let Some(param) = self.variables.get_mut(name) {
+                        param.number = Numeric::Integer(10);
+                        param.numeric_value = Some(arithmetic::Number::Int(position));
+                    }
                 }
-                self.assign("MBEGIN", Data::Scalar(begin.to_string().into()), false, fds)?;
-                self.assign("MEND", Data::Scalar(end.to_string().into()), false, fds)?;
             } else {
                 groups.push(value);
                 starts.push(begin.to_string().into());
@@ -4079,10 +4443,7 @@ impl Shell<'_> {
         if bash {
             self.assign("BASH_REMATCH", Data::Array(groups), false, fds)?;
         } else if !groups.is_empty() {
-            self.assign(array, Data::Array(groups), false, fds)?;
-            if !positions {
-                return Ok(());
-            }
+            self.assign("match", Data::Array(groups), false, fds)?;
             self.assign("mbegin", Data::Array(starts), false, fds)?;
             self.assign("mend", Data::Array(ends), false, fds)?;
         }
@@ -4211,6 +4572,41 @@ impl Shell<'_> {
         }
     }
 
+    fn condition_file<'a>(
+        &'a self,
+        value: &[u8],
+        fds: &'a Descriptors,
+    ) -> Result<ConditionFile<'a>> {
+        let descriptor = standard_descriptor(value).or_else(|| {
+            let number = std::str::from_utf8(value.strip_prefix(b"/dev/fd/")?).ok()?;
+            if !number.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            number.parse().ok()
+        });
+        if let Some(fd) = descriptor {
+            let file = match fds.get(&fd) {
+                Some(entry) => entry.as_deref(),
+                #[cfg(unix)]
+                // Process substitution owns these descriptors until the command ends.
+                None => {
+                    use std::os::fd::AsRawFd;
+                    self.substitution_pipes
+                        .iter()
+                        .find(|file| file.as_raw_fd() == fd)
+                        .map(Arc::as_ref)
+                }
+                #[cfg(windows)]
+                None => None,
+            };
+            return Ok(file.map_or(ConditionFile::Missing, ConditionFile::Descriptor));
+        }
+        if value.is_empty() {
+            return Ok(ConditionFile::Missing);
+        }
+        Ok(ConditionFile::Path(self.cwd.join(word::native(value)?)))
+    }
+
     fn test_atom(
         &mut self,
         args: &[Vec<u8>],
@@ -4268,19 +4664,14 @@ impl Shell<'_> {
                 }
             }
             [op, v] => {
-                // Joining an empty operand would silently test the current directory.
-                let path = if v.is_empty() {
-                    std::path::PathBuf::new()
-                } else {
-                    self.cwd.join(word::native(v)?)
-                };
+                let file = self.condition_file(v, fds)?;
                 Ok(match op.as_slice() {
-                    b"-e" | b"-a" => path.exists(),
-                    b"-f" => path.is_file(),
+                    b"-e" | b"-a" => file.exists(),
+                    b"-f" => file.metadata().is_some_and(|m| m.is_file()),
                     #[cfg(unix)]
                     b"-b" | b"-c" | b"-p" | b"-S" => {
                         use std::os::unix::fs::FileTypeExt;
-                        path.metadata().is_ok_and(|m| match op.as_slice() {
+                        file.metadata().is_some_and(|m| match op.as_slice() {
                             b"-b" => m.file_type().is_block_device(),
                             b"-c" => m.file_type().is_char_device(),
                             b"-p" => m.file_type().is_fifo(),
@@ -4294,26 +4685,38 @@ impl Shell<'_> {
                     #[cfg(windows)]
                     b"-b" | b"-c" | b"-p" | b"-S" | b"-g" | b"-k" | b"-u" => false,
                     #[cfg(windows)]
-                    b"-O" | b"-G" => platform::owned(&path, op == b"-G").unwrap_or(false),
+                    b"-O" | b"-G" => match file {
+                        ConditionFile::Path(path) => platform::owned(&path, op == b"-G"),
+                        ConditionFile::Descriptor(file) => {
+                            platform::handle_owned(file, op == b"-G")
+                        }
+                        ConditionFile::Missing => Ok(false),
+                    }
+                    .unwrap_or(false),
                     #[cfg(unix)]
-                    b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => path
-                        .metadata()
-                        .and_then(|m| platform::file_access(&path, &m, true))
-                        .is_ok_and(|(uid, gid, mode)| match op.as_slice() {
-                            b"-g" => mode & 0o2000 != 0,
-                            b"-k" => mode & 0o1000 != 0,
-                            b"-u" => mode & 0o4000 != 0,
-                            b"-O" => uid == platform::identity("EUID"),
-                            _ => gid == platform::identity("EGID"),
-                        }),
-                    b"-N" => path.metadata().is_ok_and(
+                    b"-g" | b"-k" | b"-u" | b"-G" | b"-O" => {
+                        use std::os::unix::fs::MetadataExt;
+                        file.metadata().is_some_and(|m| match op.as_slice() {
+                            b"-g" => m.mode() & 0o2000 != 0,
+                            b"-k" => m.mode() & 0o1000 != 0,
+                            b"-u" => m.mode() & 0o4000 != 0,
+                            b"-O" => m.uid() == platform::identity("EUID"),
+                            _ => m.gid() == platform::identity("EGID"),
+                        })
+                    }
+                    b"-N" => file.metadata().is_some_and(
                         |m| matches!((m.modified(), m.accessed()), (Ok(w), Ok(r)) if w >= r),
                     ),
-                    b"-d" => path.is_dir(),
-                    b"-s" => path.metadata().is_ok_and(|m| m.len() > 0),
-                    b"-L" | b"-h" => path.is_symlink(),
-                    b"-r" | b"-w" => platform::check_access(&path, op == b"-w").is_ok(),
-                    b"-x" => platform::executable(&path, &self.environment),
+                    b"-d" => file.metadata().is_some_and(|m| m.is_dir()),
+                    b"-s" => file.metadata().is_some_and(|m| m.len() > 0),
+                    // lstat on a standard-stream alias tests the link itself.
+                    #[cfg(unix)]
+                    b"-L" | b"-h" if standard_descriptor(v).is_some() => {
+                        Path::new(word::native(v)?).is_symlink()
+                    }
+                    b"-L" | b"-h" => file.is_symlink(),
+                    b"-r" | b"-w" => file.can_access(op == b"-w"),
+                    b"-x" => file.is_executable(&self.environment),
                     b"-o" => {
                         let key = text(v).to_ascii_lowercase().replace('_', "");
                         let (name, invert) = option_key(&key);
@@ -4347,11 +4750,9 @@ impl Shell<'_> {
             [a, op, b] if matches!(op.as_slice(), b"-nt" | b"-ot") => {
                 let modified = |value| -> Result<_> {
                     Ok(self
-                        .cwd
-                        .join(word::native(value)?)
+                        .condition_file(value, fds)?
                         .metadata()
-                        .and_then(|m| m.modified())
-                        .ok())
+                        .and_then(|m| m.modified().ok()))
                 };
                 Ok(
                     matches!((modified(a)?, modified(b)?), (Some(l), Some(r)) if if op == b"-nt" { l > r } else { l < r }),
@@ -4359,29 +4760,19 @@ impl Shell<'_> {
             }
             #[cfg(windows)]
             [a, op, b] if op == b"-ef" => {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-                // Query identity without read access, including for directories.
-                let open = |value: &[u8]| -> Result<_> {
-                    Ok(std::fs::OpenOptions::new()
-                        .access_mode(0)
-                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                        .open(self.cwd.join(word::native(value)?))
-                        .ok())
-                };
-                Ok(
-                    matches!((open(a)?, open(b)?), (Some(l), Some(r)) if platform::same_history_file(&l,&r).unwrap_or(false)),
-                )
+                let left = self.condition_file(a, fds)?;
+                let right = self.condition_file(b, fds)?;
+                Ok(left
+                    .with_handle(|l| right.with_handle(|r| platform::same_history_file(l, r)))
+                    .unwrap_or(false))
             }
             #[cfg(unix)]
             [a, op, b] if op == b"-ef" => {
                 use std::os::unix::fs::MetadataExt;
                 let identity = |value| -> Result<_> {
                     Ok(self
-                        .cwd
-                        .join(word::native(value)?)
+                        .condition_file(value, fds)?
                         .metadata()
-                        .ok()
                         .map(|m| (m.dev(), m.ino())))
                 };
                 Ok(matches!((identity(a)?, identity(b)?), (Some(l), Some(r)) if l == r))
@@ -4835,9 +5226,17 @@ impl Shell<'_> {
         let mut chars = 0;
         let mut char_start = 0;
         #[cfg(windows)]
-        let cooked = input.is_some_and(platform::cooked_input);
+        let mode = input.and_then(platform::cooked_input);
+        #[cfg(windows)]
+        let cooked = mode.is_some();
         #[cfg(not(windows))]
         let cooked = false;
+        #[cfg(windows)]
+        let mut silent_line = mode.and_then(|mode| {
+            (self.zpty_worker && count.is_none() && delim == b"\n")
+                .then(|| zpty::SilentLine::for_mode(mode))
+                .flatten()
+        });
         let mut buffered_line = false;
         while count.is_none_or(|n| chars < n) {
             let mut b = [0];
@@ -4863,6 +5262,30 @@ impl Shell<'_> {
                 }
             }
             let result = if let Some(mut file) = input {
+                #[cfg(windows)]
+                if let Some(line) = &mut silent_line {
+                    match line.read_byte(file) {
+                        Ok(Some(byte)) => {
+                            b[0] = byte;
+                            Ok(1)
+                        }
+                        Ok(None) => {
+                            buffered_line = true;
+                            timeout = None;
+                            if self.signal_ready() {
+                                self.pending_signals(fds);
+                                if self.jump.is_some() {
+                                    return Ok(self.last);
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    file.read(&mut b)
+                }
+                #[cfg(not(windows))]
                 file.read(&mut b)
             } else {
                 stack_input.read(&mut b)
@@ -5806,3 +6229,15 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/p7_dev_fd.rs"]
+mod p7_dev_fd;
+
+#[cfg(test)]
+#[path = "tests/p6b_listings.rs"]
+mod p6b_listings;
+
+#[cfg(test)]
+#[path = "tests/p4_dot_status.rs"]
+mod p4_dot_status;

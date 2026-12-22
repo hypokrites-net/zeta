@@ -10,7 +10,10 @@ pub use sys::{
     PCRE2_EXTENDED as EXTENDED, PCRE2_MULTILINE as MULTILINE, PCRE2_UTF as UTF,
 };
 
-fn message(error: i32) -> String {
+pub(crate) fn message(error: i32) -> String {
+    if error == 0 {
+        return "too many PCRE2 matches".into();
+    }
     let mut buf = [0; 256];
     // SAFETY: buffer has the advertised writable capacity.
     let n = unsafe { sys::pcre2_get_error_message_8(error, buf.as_mut_ptr(), buf.len()) };
@@ -55,9 +58,7 @@ impl Code {
                 ptr::null_mut(),
             )
         };
-        NonNull::new(raw)
-            .map(Self)
-            .ok_or_else(|| format!("{} at offset {offset}", message(err)))
+        NonNull::new(raw).map(Self).ok_or_else(|| message(err))
     }
     fn info(&self, field: u32) -> u32 {
         let mut n = 0u32;
@@ -104,7 +105,7 @@ impl Code {
             })
             .collect()
     }
-    pub fn captures(&self, text: &[u8], offset: usize, dfa: bool) -> Result<Vec<Span>, String> {
+    pub fn captures(&self, text: &[u8], offset: usize, dfa: bool) -> Result<Vec<Span>, i32> {
         let size = if dfa {
             1024
         } else {
@@ -113,7 +114,7 @@ impl Code {
         // SAFETY: default allocator, sized for all captures.
         let data = MatchData(
             NonNull::new(unsafe { sys::pcre2_match_data_create_8(size, ptr::null_mut()) })
-                .ok_or("PCRE2 allocation failed")?,
+                .ok_or(sys::PCRE2_ERROR_NOMEMORY)?,
         );
         let code = self.0.as_ptr();
         let out = data.0.as_ptr();
@@ -147,8 +148,7 @@ impl Code {
         };
         match rc {
             sys::PCRE2_ERROR_NOMATCH => return Ok(vec![]),
-            0 => return Err("too many PCRE2 matches".into()),
-            n if n < 0 => return Err(message(n)),
+            n if n <= 0 => return Err(n),
             _ => {}
         }
         // SAFETY: rc positive pairs are initialized. Unmatched trailing

@@ -537,6 +537,7 @@ impl Shell<'_> {
             let mut terminators = 0;
             if !values {
                 a = a.get(1..).ok_or_else(|| Fault::error("missing format"))?;
+                spec.matcher = b"r:|[_-]=* r:|=*".to_vec();
             }
             while let Some((key, tail)) = a.split_first() {
                 match key.as_slice() {

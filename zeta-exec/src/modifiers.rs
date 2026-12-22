@@ -1,5 +1,94 @@
-//! The :s modifier used by parameter expansion and filename generation (zsh Src/hist.c).
+//! Modifiers used by parameter expansion and filename generation (zsh Src/hist.c).
 use super::*;
+use std::path::{Component, Path};
+
+pub(super) fn absolute_path(cwd: &Path, name: &[u8], modifier: u8) -> Result<Vec<u8>> {
+    if name.is_empty() && modifier != b'P' {
+        return Ok(Vec::new());
+    }
+    let mut path = cwd.join(word::native(name)?);
+    // :a and :A cancel parents lexically, even across missing components.
+    // :P needs the original spelling until after symlinks are resolved.
+    if modifier != b'P' {
+        let mut logical = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    logical.pop();
+                }
+                _ => logical.push(part),
+            }
+        }
+        path = logical;
+    }
+    let result = if modifier == b'a' {
+        word::directory_bytes(&path)
+    } else {
+        physical_prefix(&path)?
+    };
+    // A shell root like / has no drive in its spelling, even though Win32
+    // needs one for filesystem lookups. Keep explicit drives and UNC paths.
+    #[cfg(windows)]
+    if name.starts_with(b"/") && !name.starts_with(b"//") && result.get(1) == Some(&b':') {
+        return Ok(result[2..].to_vec());
+    }
+    Ok(result)
+}
+
+// Win32 normally folds parents before opening a path. Use the same
+// physical directory traversal as cd -P when a parent must cross a link.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        // Win32 would silently open a different name after trimming it.
+        if path
+            .file_name()
+            .is_some_and(|s| matches!(s.as_encoded_bytes().last(), Some(b' ' | b'.')))
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if path.components().any(|part| part == Component::ParentDir) {
+            return match (path.parent(), path.file_name()) {
+                (Some(dir), Some(file)) => {
+                    platform::physical_path(&platform::physical_directory(dir)?.join(file))
+                }
+                _ => platform::physical_directory(path),
+            };
+        }
+    }
+    platform::physical_path(path)
+}
+
+fn physical_prefix(path: &Path) -> Result<Vec<u8>> {
+    let full = word::directory_bytes(path);
+    let prefix = match path.components().next() {
+        Some(Component::Prefix(p)) => p.as_os_str().len(),
+        _ => 0,
+    };
+    // Try the complete name first. Missing names, loops and overlong paths
+    // leave the suffix after the last resolvable prefix byte-for-byte intact.
+    let mut end = full.len();
+    // Bound repeated filesystem work for inputs with millions of separators.
+    // If the budget runs out, retain the absolute spelling as for a lookup failure.
+    let mut budget = 16 * 1024 * 1024;
+    while end > prefix {
+        if end > budget {
+            break;
+        }
+        budget -= end;
+        if let Ok(real) = resolve(Path::new(word::native(&full[..end])?)) {
+            let mut out = word::directory_bytes(&real);
+            out.extend_from_slice(&full[end..]);
+            return Ok(out);
+        }
+        let Some(slash) = full[..end].iter().rposition(|&b| b == b'/') else {
+            break;
+        };
+        end = slash;
+    }
+    Ok(full)
+}
 
 pub(super) struct Substitution {
     from: String,
@@ -305,8 +394,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires component count parsing in glob.rs"]
     fn glob_counted_head() {
         check(": >file.txt; print *.txt(:h2)", "file.txt\n");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/d02_path_modifiers.rs"]
+mod d02_path_modifiers;

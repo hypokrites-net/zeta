@@ -102,6 +102,10 @@ fn run(
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
+            Some("-" | "+" | "--") => {
+                args = tail;
+                break;
+            }
             Some("--emulate") => {
                 let Some((mode, rest)) = tail.split_first() else {
                     return Err((1, "zeta: --emulate: argument required".into()));
@@ -126,13 +130,13 @@ fn run(
                 writeln!(stdout, "{}", path.display()).map_err(|e| (1, e.to_string()))?;
                 return Ok(0);
             }
+            // Like zsh, a release shows no patch level here.
             Some("--version") => {
                 let class = zeta_exec::parity_label(zeta_exec::parity_policy());
                 writeln!(
                     stdout,
-                    "zsh {} [{}] (zeta {} {} {}-{})",
+                    "zsh {} (zeta {} {} {}-{})",
                     zeta_exec::ZSH_VERSION,
-                    zeta_exec::ZSH_PATCHLEVEL,
                     zeta_exec::PUBLIC_BUILD,
                     class,
                     env::consts::ARCH,
@@ -198,28 +202,41 @@ fn run(
                 rcs &= !s.contains('f');
                 ignore_space |= s.contains('g');
                 check |= s.contains('n');
-                command = s.contains('c');
+                command |= s.contains('c');
             }
             _ => break,
         }
         saw_option = true;
         args = tail;
-        if command {
-            break;
-        }
     }
     let mut startup = startup.session(login, rcs, global_rcs);
     startup.no_cache = no_cache;
     startup.posix_builtins = posix_builtins;
     startup.sh_word_split = sh_word_split;
     startup.options = options;
-    let usage = || {
-        (
-            2,
-            "usage: zeta [-ilfdn] [--no-cache] [--dump-ast] [FILE | -c STRING] | zeta --clear-cache | zeta --install-default|--revert-default [--dry-run] [--import-psreadline]".to_owned(),
-        )
-    };
     let io_error = |e: io::Error| (1, e.to_string());
+    let mut inspect =
+        |ast: &zeta_parse::ast::Script<'_>, source: &zeta_parse::DecodedSource<'_>, name: &str| {
+            let mut status = 0;
+            if check {
+                status = zeta_parse::noexec_status(ast, source)
+                    .map_err(|err| (1, err.diagnostic(name, source, !args.is_empty())))?;
+                zeta_exec::check_noexec(ast).map_err(|e| (1, format!("{name}: {e}")))?;
+            }
+            if dump {
+                writeln!(stdout, "{}", ast.dump()).map_err(io_error)?;
+            }
+            Ok(status)
+        };
+    if !command && let [file, rest @ ..] = args {
+        return startup.execute_file(
+            argv0,
+            file,
+            rest,
+            interactive,
+            (check || dump).then_some(inspect),
+        );
+    }
     if !command && args.is_empty() && !(check || dump) {
         script_input |= !interactive && !io::stdin().is_terminal();
         let mut session = if script_input {
@@ -240,11 +257,18 @@ fn run(
         let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
         let mut buffer = vec![];
         while !session.exited() {
-            if io::stdin().is_terminal() {
-                if session.editor_enabled() && buffer.is_empty() {
-                    let edited = session.edit(&mut zeta_exec::zle::Console::default());
-                    return edited.and(session.close()).map_err(io_error);
+            let terminal = io::stdin().is_terminal();
+            if buffer.is_empty() {
+                if terminal && session.editor_enabled() {
+                    let result = session.edit(&mut zeta_exec::zle::Console::default());
+                    return result.and(session.close()).map_err(io_error);
                 }
+                session.cooked_precmd();
+                if session.exited() {
+                    break;
+                }
+            }
+            if terminal {
                 session
                     .cooked_prompt(!buffer.is_empty())
                     .map_err(io_error)?;
@@ -278,12 +302,7 @@ fn run(
             {
                 zeta_exec::InputResult::Continue => continue,
                 zeta_exec::InputResult::Exit => break,
-                zeta_exec::InputResult::Recall(s) | zeta_exec::InputResult::Print(s) => {
-                    let mut err = io::stderr().lock();
-                    err.write_all(&s).map_err(io_error)?;
-                    writeln!(err).map_err(io_error)?;
-                }
-                zeta_exec::InputResult::Complete => {}
+                _ => {}
             }
             buffer.clear();
         }
@@ -301,39 +320,19 @@ fn run(
                 zeta_parse::read_bounded(stdin, zeta_parse::MAX_SOURCE_BYTES).map_err(io_error)?;
             ("zsh".into(), bytes, &[][..])
         }
-        (true, []) => return Err(usage()),
-        (false, [file, rest @ ..]) => {
-            let name = file.to_string_lossy();
-            let bytes = zeta_parse::read_script(std::path::Path::new(file))
-                .map_err(|_| (127, format!("zeta: can't open input file: {name}")))?;
-            (name, bytes, rest)
-        }
+        (true, []) => return Err((1, "zsh: string expected after -c".into())),
+        (false, [_, ..]) => unreachable!("script operands were handled above"),
     };
     let source = decode_source(&bytes);
-    let ast = parse(&source).map_err(|err| {
-        let prefix = if args.is_empty() {
-            name.to_string()
-        } else {
-            let line = 1 + source[..err.offset].bytes().filter(|b| *b == b'\n').count();
-            format!("{name}:{line}")
-        };
-        (1, format!("{prefix}: {}", err.message))
-    })?;
-    if check {
-        zeta_exec::check_noexec(&ast).map_err(|e| (1, format!("{name}: {e}")))?;
-    }
-    if dump {
-        writeln!(stdout, "{}", ast.dump()).map_err(io_error)?
-    }
+    let ast =
+        parse(&source).map_err(|err| (1, err.diagnostic(&name, &source, !args.is_empty())))?;
     if check || dump {
-        Ok(0)
+        inspect(&ast, &source, &name)
     } else {
-        let input = if command && args.len() == 1 {
+        let input = if args.len() == 1 {
             zeta_exec::CliInput::CommandWithProcessName
-        } else if command {
-            zeta_exec::CliInput::Command
         } else {
-            zeta_exec::CliInput::Script
+            zeta_exec::CliInput::Command
         };
         startup
             .execute(&ast, &source, &name, positional, interactive, input)
@@ -401,15 +400,45 @@ mod tests {
         Ok(String::from_utf8(output).unwrap())
     }
     #[test]
+    fn command_option_requires_a_string_after_the_option_terminator() {
+        for flag in ["-fc", "-fnc"] {
+            assert_eq!(
+                check(&[flag, "-"], b""),
+                Err((1, "zsh: string expected after -c".into()))
+            );
+        }
+        assert_eq!(check(&["-fnc", "--", "true"], b""), Ok(String::new()));
+        assert_eq!(check(&["-fnc", ""], b""), Ok(String::new()));
+        assert_eq!(
+            check(&["-fc", "-n"], b""),
+            Err((1, "zsh: string expected after -c".into()))
+        );
+        assert_eq!(
+            check(&["-fc", "-n", "missing_command"], b""),
+            Ok(String::new())
+        );
+        assert_eq!(
+            check(&["-c", "-fn", "missing_command"], b""),
+            Ok(String::new())
+        );
+    }
+    #[test]
+    fn bracket_condition_rejects_a_lone_unquoted_dash() {
+        assert_eq!(
+            check(&["-fnc", "[[ - ]]"], b""),
+            Err((1, "zsh:1: condition expected: -".into()))
+        );
+        assert_eq!(check(&["-fnc", "[[ '-' ]]"], b""), Ok(String::new()));
+    }
+    #[test]
     fn version_banner_uses_the_public_build_and_keeps_compatibility_names() {
         let banner = check(&["-f", "--version"], b")").unwrap();
         let class = zeta_exec::parity_label(zeta_exec::parity_policy());
         assert_eq!(
             banner,
             format!(
-                "zsh {} [{}] (zeta {} {} {}-{})\n",
+                "zsh {} (zeta {} {} {}-{})\n",
                 zeta_exec::ZSH_VERSION,
-                zeta_exec::ZSH_PATCHLEVEL,
                 zeta_exec::PUBLIC_BUILD,
                 class,
                 env::consts::ARCH,
@@ -421,8 +450,8 @@ mod tests {
             zeta_exec::parity_policy(),
             zeta_exec::ReleaseClass::Development
         );
-        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.999.3-test");
-        assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.3");
+        assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
     }
     #[test]
     fn login_flag_combines_with_fast_start_and_command() {
@@ -543,7 +572,10 @@ mod tests {
             check(&["-n"], b"'").unwrap_err(),
             (1, "zsh: unmatched '".into())
         );
-        assert_eq!(check(&["-n", "-c"], b"").unwrap_err().0, 2);
+        assert_eq!(
+            check(&["-n", "-c"], b"").unwrap_err(),
+            (1, "zsh: string expected after -c".into())
+        );
         assert_eq!(check(&["-finc", "echo )"], b"").unwrap_err().0, 1);
     }
     #[test]

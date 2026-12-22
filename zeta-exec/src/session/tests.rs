@@ -5,6 +5,9 @@ use std::{
 };
 use tempfile::{tempdir, tempfile};
 
+#[path = "../tests/history_session.rs"]
+mod history_session;
+
 fn session(cwd: &std::path::Path) -> Interactive {
     let fds = (0..3)
         .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))

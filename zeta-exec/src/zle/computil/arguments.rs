@@ -7,6 +7,13 @@ struct Scope {
     group: String,
 }
 impl Scope {
+    /// The set or group name in front of tags and opt_args keys.
+    fn label(&self, name: &str) -> String {
+        [self.group.as_str(), self.set.as_str()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map_or_else(|| name.to_owned(), |s| format!("{s}-{name}"))
+    }
     fn excluded(&self, used: &BTreeSet<&str>, name: &str, all: &str) -> bool {
         used.contains(name)
             || used.contains(all)
@@ -326,7 +333,7 @@ impl Rules {
                 used.extend(rule.exclude.iter().map(String::as_str));
                 let values = spec
                     .option_values
-                    .entry(name.as_bytes().to_owned())
+                    .entry(rule.scope.label(name).into_bytes())
                     .or_default();
                 let inline = &word[end..];
                 let mut args = rule.args.iter().enumerate();
@@ -350,8 +357,8 @@ impl Rules {
                 }
                 pending.extend(args.map(|(i, a)| {
                     (
-                        name.as_bytes().to_owned(),
-                        format!("option{name}-{}", i + 1),
+                        rule.scope.label(name).into_bytes(),
+                        rule.scope.label(&format!("option{name}-{}", i + 1)),
                         a,
                     )
                 }));
@@ -398,7 +405,7 @@ impl Rules {
                 spec.actions.push((
                     arg.description.clone(),
                     arg.action.clone(),
-                    format!("option{name}-1"),
+                    rule.scope.label(&format!("option{name}-1")),
                 ));
                 normal = false;
                 offer = stacking;
@@ -444,8 +451,11 @@ impl Rules {
             } else {
                 "argument-rest".into()
             };
-            spec.actions
-                .push((arg.description.clone(), arg.action.clone(), tag));
+            spec.actions.push((
+                arg.description.clone(),
+                arg.action.clone(),
+                arg.scope.label(&tag),
+            ));
         }
         if offer && !used.contains("-") {
             for (name, rule) in &self.options {
@@ -464,7 +474,7 @@ impl Rules {
                             (
                                 arg.description.clone(),
                                 arg.action.clone(),
-                                format!("option{name}-1"),
+                                rule.scope.label(&format!("option{name}-1")),
                             ),
                         );
                     }
@@ -633,5 +643,31 @@ mod tests {
                 "argument-rest".into()
             )]
         );
+    }
+
+    #[test]
+    fn tags_and_option_values_name_their_set() {
+        let rules = [
+            "-e",
+            "-",
+            "one",
+            "-o:file:_files",
+            "*:number:(1 2)",
+            "-",
+            "two",
+            "*:letter:(a b)",
+        ];
+        let tags = |words: &[&str]| -> Vec<String> {
+            let actions = complete(&rules, words).actions;
+            actions.into_iter().map(|(_, _, tag)| tag).collect()
+        };
+        assert_eq!(
+            tags(&["tool", ""]),
+            ["two-argument-rest", "one-argument-rest"]
+        );
+        assert_eq!(tags(&["tool", "-o", ""]), ["one-option-o-1"]);
+        let spec = complete(&rules, &["tool", "-e", "-o", "x", ""]);
+        let keys: Vec<_> = spec.option_values.into_keys().collect();
+        assert_eq!(keys, [b"-e".to_vec(), b"one--o".to_vec()]);
     }
 }

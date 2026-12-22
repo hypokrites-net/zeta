@@ -97,6 +97,13 @@ pub(super) struct Search {
     pub matched: Option<Range<usize>>,
     sensitive: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+    Key,
+    Widget,
+    Vared,
+}
+
 #[derive(Clone)]
 pub(crate) struct Editor {
     pub(super) line: Line,
@@ -132,6 +139,7 @@ pub(crate) struct Editor {
     pub(super) auto_suffix: Option<(usize, char)>,
     pub(super) matches: Option<super::listing::Matches>,
     pub(super) listing: String,
+    pub(super) list_pager: Option<super::listing::Pager>,
     pub(super) computil: super::computil::State,
     undo: Vec<Change>,
     redo: Vec<Change>,
@@ -154,6 +162,9 @@ pub(crate) struct Editor {
     marks: BTreeMap<char, usize>,
     last_find: Option<(String, char)>,
     goal_col: Option<usize>,
+    remaining_lines: i32,
+    dispatch: Dispatch,
+    bell_requested: bool,
 }
 #[derive(Clone)]
 struct ViChange {
@@ -206,6 +217,9 @@ impl Editor {
             }),
             previous: None,
             replaying: false,
+            undo: Change::between(&Line::new("", event), &line)
+                .into_iter()
+                .collect(),
             line,
             map: "main".into(),
             last: String::new(),
@@ -239,8 +253,8 @@ impl Editor {
             auto_suffix: None,
             matches: None,
             listing: String::new(),
+            list_pager: None,
             computil: Default::default(),
-            undo: Vec::new(),
             base: None,
             vi_undo_start: 0,
             redo: vec![],
@@ -255,6 +269,9 @@ impl Editor {
             marks: BTreeMap::new(),
             last_find: None,
             goal_col: None,
+            remaining_lines: 0,
+            dispatch: Dispatch::Key,
+            bell_requested: false,
         }
     }
     pub(super) fn remember(&mut self, old: Line) {
@@ -317,6 +334,9 @@ impl Editor {
         }
     }
     pub(super) fn finish_change(&mut self, ok: bool) {
+        // A shell widget can observe or use an end-of-line position between
+        // nested zle calls. Enforce command-mode bounds on return to the loop.
+        self.clamp_vi();
         if std::mem::take(&mut self.vichange) {
             // A widget asked to be the change `.` repeats. Keep the key that
             // invoked it, not the insert that was open when the line started.
@@ -650,7 +670,21 @@ impl Editor {
         });
     }
     pub(super) fn insert(&mut self, text: &str) {
-        let chars: Vec<_> = text.chars().collect();
+        if self.widget.trim_start_matches('.') == "bracketed-paste"
+            && let Some(linewise) = self.visual.take()
+        {
+            let mut span = self.region();
+            if linewise {
+                span = self.line.bol(span.start)..self.line.eol(span.end);
+            }
+            self.cut(span, true, linewise, false);
+        }
+        let magic = self.widget.trim_start_matches('.') == "magic-space";
+        let chars: Vec<_> = if magic {
+            text.repeat(self.count()).chars().collect()
+        } else {
+            text.chars().collect()
+        };
         let at = self.line.cursor;
         let end = if self.overwrite {
             (at + chars.len()).min(self.line.eol(at))
@@ -658,6 +692,103 @@ impl Editor {
             at
         };
         self.line.splice(at..end, &chars);
+        if magic && self.numeric.is_some_and(|n| n < 0) {
+            self.line.cursor = at;
+        }
+    }
+}
+
+impl crate::Shell<'_> {
+    pub(crate) fn run_vared(&mut self, args: &[Vec<u8>], fds: &crate::Descriptors) -> Result<i32> {
+        let saved = self.vared_interrupted.replace(false);
+        let result = self.vared(args, fds);
+        let interrupted = std::mem::replace(&mut self.vared_interrupted, saved);
+        if interrupted == Some(true) && result.is_ok() {
+            self.jump = Some(crate::Jump::EndInput);
+            return Ok(0);
+        }
+        result
+    }
+
+    /// The key loop needs success or failure, but a called widget can also
+    /// return the signed number of lines left to travel. A motion supplied
+    /// by zle -U belongs to the operator before control returns to its caller.
+    pub(crate) fn run_zle_command(
+        &mut self,
+        args: &[Vec<u8>],
+        fds: &crate::Descriptors,
+    ) -> Result<i32> {
+        let in_vared = self.vared_interrupted.is_some();
+        let Some(editor) = self.editor.as_mut() else {
+            return self.zle_command(args, fds);
+        };
+        let pending = editor.operator.is_some();
+        let saved = editor.dispatch;
+        editor.dispatch = if in_vared {
+            Dispatch::Vared
+        } else {
+            Dispatch::Widget
+        };
+        editor.remaining_lines = 0;
+        let result = self.zle_command(args, fds);
+        let state = &mut *self.state;
+        let Some(e) = state.editor.as_mut() else {
+            return result;
+        };
+        e.dispatch = saved;
+        let code = result?;
+        if std::mem::take(&mut e.bell_requested) {
+            // Key dispatch rings on failure. An explicit zle beep succeeds
+            // and sends its bell to the tty, never to redirected output.
+            use std::io::{IsTerminal, Write};
+            let bell = self
+                .get("ZBEEP")
+                .map(|v| super::keymap::parse_key(&v.scalar()))
+                .or_else(|| self.options.contains("beep").then(|| vec![7]));
+            if let Some(bytes) = bell {
+                for fd in [2, 1, 0] {
+                    if let Ok(mut tty) = crate::platform::file(fds, fd)
+                        && tty.is_terminal()
+                        && tty.write_all(&bytes).is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+            return Ok(code);
+        }
+        if e.result == Outcome::Interrupt {
+            if let Some(interrupted) = &mut state.vared_interrupted {
+                *interrupted = true;
+            }
+            self.jump = Some(crate::Jump::EndInput);
+            return Ok(code);
+        }
+        let remaining = std::mem::take(&mut e.remaining_lines);
+        if code != 0 {
+            return Ok(if remaining != 0 { remaining } else { code });
+        }
+        if pending || e.operator.is_none() {
+            return Ok(code);
+        }
+        if e.pushed_keys.is_empty() {
+            return Ok(code);
+        }
+        let Some(mut map) = state.keymaps.shared(&e.map) else {
+            return Ok(code);
+        };
+        if let Some(local) = state.keymaps.get("viopp") {
+            std::sync::Arc::make_mut(&mut map).extend(local.clone());
+        }
+        // The prefix is still in NUMERIC during a nested call.
+        e.operator.as_mut().unwrap().1 = 1;
+        let super::WidgetGot::Key(super::input::Key::Bound(_, super::Binding::Widget(motion))) =
+            self.widget_read(super::WidgetRead::Key(map))?
+        else {
+            self.editor.as_mut().unwrap().operator = None;
+            return Ok(1);
+        };
+        self.invoke(&motion, &[], fds)
     }
 }
 
@@ -695,3 +826,7 @@ fn region_entries_keep_one_memo_up_to_its_end() {
         assert_eq!(region_entry(raw.as_bytes()), kept.as_bytes(), "{raw}");
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/widgets_differential.rs"]
+mod widgets_differential;

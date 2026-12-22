@@ -26,12 +26,20 @@ impl Console {
     }
 
     pub(super) fn raw(&mut self) -> io::Result<()> {
+        self.set_input_mode(false)
+    }
+
+    pub(crate) fn cbreak(&mut self) -> io::Result<()> {
+        self.set_input_mode(true)
+    }
+
+    fn set_input_mode(&mut self, cbreak: bool) -> io::Result<()> {
         use std::io::IsTerminal;
         if !io::stderr().is_terminal() && self.output.is_none() {
             self.output = Some(std::fs::OpenOptions::new().write(true).open("/dev/tty")?);
         }
         self.size = self.dimensions()?;
-        self.saved = Some(editor_modes(0)?);
+        self.saved = Some(input_modes(0, cbreak)?);
         Ok(())
     }
     pub(super) fn write_screen(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -66,12 +74,12 @@ impl Console {
         Ok(())
     }
     pub(super) fn dimensions(&self) -> io::Result<(usize, usize)> {
-        let mut ws = MaybeUninit::<libc::winsize>::uninit();
-        let size = unsafe {
-            check(libc::ioctl(0, libc::TIOCGWINSZ, ws.as_mut_ptr()))?;
-            ws.assume_init()
-        };
-        Ok(window_size(size.ws_col, size.ws_row))
+        dimensions_of(0)
+    }
+    /// The size of the shell's terminal, found as init_io (Src/init.c) does:
+    /// standard input, standard output, then the controlling terminal.
+    pub(crate) fn window() -> Option<(usize, usize)> {
+        window_of([0, 1], "/dev/tty")
     }
     pub(super) fn input(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         let start = Instant::now();
@@ -122,7 +130,7 @@ impl Console {
     }
 }
 
-fn editor_modes(fd: libc::c_int) -> io::Result<libc::termios> {
+fn input_modes(fd: libc::c_int, cbreak: bool) -> io::Result<libc::termios> {
     let mut modes = MaybeUninit::uninit();
     // tcgetattr initializes the termios on success. Widgets still print
     // through ordinary shell descriptors while the editor owns the tty.
@@ -139,8 +147,14 @@ fn editor_modes(fd: libc::c_int) -> io::Result<libc::termios> {
             }
         };
         let mut raw = original;
-        libc::cfmakeraw(&mut raw);
-        raw.c_oflag = original.c_oflag | libc::ONLCR;
+        if cbreak {
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+        } else {
+            libc::cfmakeraw(&mut raw);
+            raw.c_oflag = original.c_oflag | libc::ONLCR;
+        }
         check(libc::tcsetattr(fd, libc::TCSANOW, &raw))?;
         Ok(original)
     }
@@ -168,7 +182,7 @@ fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
         .unwrap();
         (File::from_raw_fd(master), File::from_raw_fd(slave))
     };
-    let original = editor_modes(slave.as_raw_fd()).unwrap();
+    let original = input_modes(slave.as_raw_fd(), false).unwrap();
     assert_ne!(original.c_oflag & libc::OPOST, 0);
     slave.write_all(b"left\nright\n").unwrap();
     let mut console = Console {
@@ -222,6 +236,10 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     user.c_iflag |= libc::IXON;
     user.c_cc[libc::VSUSP] = 0x1a;
     unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &user)).unwrap() };
+    let saved = input_modes(fd, true).unwrap();
+    assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
+    assert_eq!(modes(fd).c_lflag & (libc::ICANON | libc::ECHO), 0);
+    unsafe { check(libc::tcsetattr(fd, libc::TCSANOW, &saved)).unwrap() };
     crate::platform::defer_terminal_modes(fd, &user).unwrap();
     assert_eq!(modes(fd).c_lflag & libc::ISIG, libc::ISIG);
     assert_eq!(modes(fd).c_cc[libc::VSUSP], libc::_POSIX_VDISABLE);
@@ -244,6 +262,59 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
     assert_eq!(modes(fd).c_lflag & libc::ICANON, libc::ICANON);
     assert_eq!(modes(fd).c_iflag & libc::IXON, libc::IXON);
+}
+
+fn window_of(streams: [libc::c_int; 2], terminal: &str) -> Option<(usize, usize)> {
+    use std::os::fd::AsRawFd;
+    streams
+        .into_iter()
+        .find_map(|fd| dimensions_of(fd).ok())
+        .or_else(|| dimensions_of(std::fs::File::open(terminal).ok()?.as_raw_fd()).ok())
+}
+
+#[cfg(test)]
+#[test]
+fn the_window_comes_from_input_then_output_then_the_terminal() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (-1, -1);
+    let mut name = [0; 128];
+    let ws = libc::winsize {
+        ws_row: 33,
+        ws_col: 111,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // openpty returns two owned descriptors; no process uses this tty.
+    let (_master, slave) = unsafe {
+        check(libc::openpty(
+            &mut master,
+            &mut slave,
+            name.as_mut_ptr(),
+            std::ptr::null(),
+            &ws,
+        ))
+        .unwrap();
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let name = name.to_str().unwrap();
+    let null = std::fs::File::open("/dev/null").unwrap();
+    let (null, tty) = (null.as_raw_fd(), slave.as_raw_fd());
+    let size = Some((111, 33));
+    assert_eq!(window_of([tty, null], "/dev/null"), size);
+    assert_eq!(window_of([null, tty], "/dev/null"), size);
+    assert_eq!(window_of([null, null], name), size);
+    assert_eq!(window_of([null, null], "/dev/null"), None);
+}
+
+fn dimensions_of(fd: libc::c_int) -> io::Result<(usize, usize)> {
+    let mut ws = MaybeUninit::<libc::winsize>::uninit();
+    // SAFETY: ws is writable for a winsize and read only after success.
+    let size = unsafe {
+        check(libc::ioctl(fd, libc::TIOCGWINSZ, ws.as_mut_ptr()))?;
+        ws.assume_init()
+    };
+    Ok(window_size(size.ws_col, size.ws_row))
 }
 
 /// A pty that was never sized reports 0x0. Like zsh, which keeps its

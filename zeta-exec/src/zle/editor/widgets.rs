@@ -3,6 +3,12 @@
 use super::*;
 
 impl Editor {
+    pub(super) fn region(&self) -> Range<usize> {
+        let l = &self.line;
+        let end = l.cursor.max(l.mark) + usize::from(self.map == "vicmd");
+        l.cursor.min(l.mark)..end.min(l.text.len())
+    }
+
     pub(in crate::zle) fn builtin(
         &mut self,
         w: &str,
@@ -16,7 +22,11 @@ impl Editor {
         let len = self.line.text.len();
         let bol = self.line.bol(p);
         let eol = self.line.eol(p);
-        if w == "digit-argument" || w == "vi-digit-or-beginning-of-line" && self.numeric.is_some() {
+        if w == "digit-argument"
+            || w == "vi-digit-or-beginning-of-line"
+                && self.numeric.is_some()
+                && self.keys.last().is_some_and(u8::is_ascii_digit)
+        {
             let key = self.keys.last().copied().unwrap_or(b'0');
             if !key.is_ascii_digit() {
                 return false;
@@ -31,7 +41,8 @@ impl Editor {
             });
             return true;
         }
-        let w = if self.numeric.is_some_and(|n| n < 0) {
+        let negative = self.numeric.is_some_and(|n| n < 0);
+        let w = if negative {
             match w {
                 "forward-char" => "backward-char",
                 "backward-char" => "forward-char",
@@ -49,6 +60,26 @@ impl Editor {
                 "down-line-or-history" => "up-line-or-history",
                 "up-history" => "down-history",
                 "down-history" => "up-history",
+                "vi-forward-word" => "vi-backward-word",
+                "vi-backward-word" => "vi-forward-word",
+                "vi-forward-blank-word" => "vi-backward-blank-word",
+                "vi-backward-blank-word" => "vi-forward-blank-word",
+                "vi-forward-word-end" => "vi-backward-word-end",
+                "vi-backward-word-end" => "vi-forward-word-end",
+                "vi-forward-blank-word-end" => "vi-backward-blank-word-end",
+                "vi-backward-blank-word-end" => "vi-forward-blank-word-end",
+                "delete-word" => "backward-delete-word",
+                "backward-delete-word" => "delete-word",
+                "kill-line" => "backward-kill-line",
+                "backward-kill-line" => "kill-line",
+                "beginning-of-line" => "end-of-line",
+                "end-of-line" => "beginning-of-line",
+                "up-line" => "down-line",
+                "down-line" => "up-line",
+                "vi-up-line-or-history" => "vi-down-line-or-history",
+                "vi-down-line-or-history" => "vi-up-line-or-history",
+                "vi-delete-char" => "vi-backward-delete-char",
+                "vi-backward-delete-char" => "vi-delete-char",
                 other => other,
             }
         } else {
@@ -91,6 +122,9 @@ impl Editor {
                         | "vi-down-line-or-history"
                 );
             let whole = self.force_line.take().unwrap_or(line_motion);
+            if !whole && matches!(op.as_str(), "vi-indent" | "vi-unindent") {
+                return false;
+            }
             if w.starts_with("select-") {
                 let Some(range) = self.word_object(w, count) else {
                     return false;
@@ -137,10 +171,40 @@ impl Editor {
                 self.line.cursor = range.start;
             }
             self.operate(&op, range, whole);
-            self.clamp_vi();
             return true;
         }
-        if n > 0 && self.motion(w, words, n, false) {
+        if n == 0
+            && matches!(
+                w,
+                "backward-char"
+                    | "forward-char"
+                    | "vi-backward-char"
+                    | "vi-forward-char"
+                    | "beginning-of-line"
+                    | "end-of-line"
+                    | "forward-word"
+                    | "backward-word"
+                    | "emacs-forward-word"
+                    | "emacs-backward-word"
+                    | "vi-forward-word"
+                    | "vi-backward-word"
+                    | "vi-forward-blank-word"
+                    | "vi-backward-blank-word"
+                    | "vi-forward-word-end"
+                    | "vi-backward-word-end"
+                    | "vi-forward-blank-word-end"
+                    | "vi-backward-blank-word-end"
+            )
+        {
+            return true;
+        }
+        if (n > 0
+            || matches!(
+                w,
+                "vi-goto-column" | "vi-beginning-of-line" | "vi-first-non-blank"
+            ))
+            && self.motion(w, words, n.max(1), false)
+        {
             return true;
         }
         match w {
@@ -157,6 +221,9 @@ impl Editor {
                 for _ in 0..n {
                     self.insert(&s);
                 }
+                if negative {
+                    self.line.cursor = p;
+                }
             }
             "accept-line" | "accept-line-and-down-history" | "accept-and-hold" => {
                 if w == "accept-and-hold" {
@@ -172,11 +239,30 @@ impl Editor {
                 self.result = Outcome::Accept;
             }
             "send-break" => self.result = Outcome::Interrupt,
+            "beep" if self.dispatch != Dispatch::Key => self.bell_requested = true,
             "push-line" | "push-line-or-edit" | "push-input" => {
+                if negative {
+                    return false;
+                }
+                let continuation = w != "push-line"
+                    && (self.dispatch == Dispatch::Vared || !self.prebuffer.is_empty());
+                let prefix = if w == "push-line" {
+                    ""
+                } else {
+                    &self.prebuffer
+                };
+                let at = p + prefix.chars().count();
+                let mut text = prefix.as_bytes().to_vec();
+                text.extend_from_slice(self.text().as_bytes());
+                self.memory.stack.push((text, at));
+                let blanks = n.saturating_sub(1) + usize::from(continuation && w == "push-input");
                 self.memory
                     .stack
-                    .push((self.line.text.iter().collect::<String>().into_bytes(), p));
+                    .extend((0..blanks).map(|_| (Vec::new(), 0)));
                 self.line.splice(0..len, &[]);
+                if continuation {
+                    self.result = Outcome::Interrupt;
+                }
             }
             "get-line" => {
                 let Some((s, _)) = self.memory.stack.pop() else {
@@ -188,9 +274,13 @@ impl Editor {
                 let span = if w == "quote-line" {
                     0..len
                 } else {
-                    p.min(self.line.mark)..p.max(self.line.mark)
+                    self.region()
                 };
-                let text: String = self.line.text[span.clone()].iter().collect();
+                let mut text: String = self.line.text[span.clone()].iter().collect();
+                // An inclusive command-mode selection can include the terminator.
+                if w == "quote-region" && self.map == "vicmd" && p.max(self.line.mark) == len {
+                    text.push('\0');
+                }
                 let quoted: Vec<_> = format!("'{}'", text.replace('\'', "'\\''"))
                     .chars()
                     .collect();
@@ -199,37 +289,59 @@ impl Editor {
                 self.line.cursor = start + quoted.len();
             }
             "copy-prev-word" | "copy-prev-shell-word" | "transpose-words" => {
-                for _ in 0..n {
-                    if !self.edit_words(w, words) {
-                        return false;
-                    }
-                }
+                return self.edit_words(w, words);
             }
             "insert-last-word" => {
-                let Some(entry) = h.search(Some(self.line.event), b"", Direction::Backward) else {
-                    return false;
+                let entry = h.search(Some(self.line.event), b"", Direction::Backward);
+                let current;
+                let command = if let Some(entry) = entry {
+                    &entry.command
+                } else {
+                    current = self.text().into_bytes();
+                    &current
                 };
                 let ranges =
-                    zeta_parse::history_tokens(&zeta_parse::decode_source(&entry.command), false)
-                        .words;
-                let Some(r) = self
-                    .numeric
-                    .and_then(|n| ranges.get(n.saturating_sub(1) as usize))
-                    .or_else(|| ranges.last())
-                else {
+                    zeta_parse::history_tokens(&zeta_parse::decode_source(command), false).words;
+                let index = match self.numeric.unwrap_or(1) {
+                    i if i > 0 => ranges.len().checked_sub(n),
+                    i if i < 0 => Some(n),
+                    _ => Some(0),
+                };
+                let Some(r) = index.and_then(|i| ranges.get(i)) else {
                     return false;
                 };
-                self.insert(&String::from_utf8_lossy(&entry.command[r.clone()]));
+                self.insert(&String::from_utf8_lossy(&command[r.clone()]));
             }
-            "pound-insert" | "vi-pound-insert" => {
-                if self.line.text.first() == Some(&'#') {
-                    self.line.splice(0..1, &[]);
+            "vi-pound-insert" => {
+                let at = self.line.first_nonblank(p);
+                if self.line.text.get(at) == Some(&'#') {
+                    self.line.splice(at..at + 1, &[]);
                 } else {
-                    self.line.splice(0..0, &['#']);
+                    self.line.splice(at..at, &['#']);
                 }
-                if w.starts_with("vi-") {
-                    self.result = Outcome::Accept;
+            }
+            "pound-insert" => {
+                let remove = self.line.text.get(self.line.first_nonblank(0)) == Some(&'#');
+                let mut out = Vec::with_capacity(len + 1);
+                for (i, line) in self.line.text.split(|c| *c == '\n').enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    let indent = line.iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+                    let (indent, rest) = line.split_at(indent);
+                    out.extend_from_slice(indent);
+                    if !remove {
+                        out.push('#');
+                    }
+                    out.extend_from_slice(if remove {
+                        rest.strip_prefix(&['#']).unwrap_or(rest)
+                    } else {
+                        rest
+                    });
                 }
+                self.line.splice(0..len, &out);
+                self.line.cursor = out.len();
+                self.result = Outcome::Accept;
             }
             "clear-screen" => {
                 self.clear_screen = true;
@@ -287,25 +399,26 @@ impl Editor {
                 }
             }
             "undo" | "redo" => {
-                for _ in 0..n {
-                    let redo = w == "redo";
-                    let stack = if redo { &mut self.redo } else { &mut self.undo };
-                    let Some(change) = stack.last() else {
-                        return false;
-                    };
-                    if change.event != self.line.event {
-                        let event = change.event;
-                        return self.visit(h, event);
-                    }
-                    if !change.apply(&mut self.line, redo) {
-                        return false;
-                    }
-                    let change = stack.pop().unwrap();
-                    if redo {
-                        self.undo.push(change);
-                    } else {
-                        self.redo.push(change);
-                    }
+                let redo = w == "redo";
+                let stack = if redo { &mut self.redo } else { &mut self.undo };
+                let Some(change) = stack.last() else {
+                    return false;
+                };
+                if change.event != self.line.event {
+                    let event = change.event;
+                    return self.visit(h, event);
+                }
+                if !change.apply(&mut self.line, redo) {
+                    return false;
+                }
+                let change = stack.pop().unwrap();
+                if redo {
+                    self.undo.push(change);
+                } else {
+                    self.redo.push(change);
+                }
+                if self.base.is_some() {
+                    self.base = Some(self.line.clone());
                 }
             }
             "split-undo" => {
@@ -315,14 +428,39 @@ impl Editor {
                     self.vi_undo_start = self.undo.len();
                 }
             }
-            "kill-region" | "copy-region-as-kill" => self.cut(
-                p.min(self.line.mark)..p.max(self.line.mark),
-                true,
-                false,
-                w.starts_with("copy"),
-            ),
-            "kill-line" | "vi-kill-eol" | "vi-change-eol" => {
-                if self.visual.is_some() && w.starts_with("vi-") {
+            "kill-region" | "copy-region-as-kill" => {
+                self.cut(self.region(), true, false, w.starts_with("copy"))
+            }
+            "kill-line" | "backward-kill-line" => {
+                let mut end = p;
+                for _ in 0..n {
+                    if w == "kill-line" {
+                        if end == len {
+                            break;
+                        }
+                        end = if self.line.text[end] == '\n' {
+                            end + 1
+                        } else {
+                            self.line.eol(end)
+                        };
+                    } else {
+                        if end == 0 {
+                            break;
+                        }
+                        end = if self.line.text[end - 1] == '\n' {
+                            end - 1
+                        } else {
+                            self.line.bol(end)
+                        };
+                    }
+                }
+                self.cut(p.min(end)..p.max(end), true, false, false);
+            }
+            "vi-kill-eol" | "vi-change-eol" => {
+                if w == "vi-kill-eol" && p == eol {
+                    return false;
+                }
+                if self.visual.is_some() && (w == "vi-change-eol" || self.map == "vicmd") {
                     self.operate(
                         if w == "vi-change-eol" {
                             "vi-change"
@@ -334,24 +472,42 @@ impl Editor {
                     );
                     return true;
                 }
-                self.cut(
-                    p..if p == eol && w == "kill-line" {
-                        (eol + 1).min(len)
-                    } else {
-                        eol
-                    },
-                    true,
-                    false,
-                    false,
-                );
+                self.cut(p..eol, true, false, false);
                 if w == "vi-change-eol" {
                     self.begin_insert();
                 }
             }
             "kill-buffer" => self.cut(0..len, true, false, false),
-            "kill-whole-line" => self.cut(bol..(eol + 1).min(len), true, true, false),
-            "backward-kill-line" | "vi-kill-line" => self.cut(bol..p, true, false, false),
+            "kill-whole-line" => {
+                if negative {
+                    return false;
+                }
+                let mut range = p..p;
+                for _ in 0..n {
+                    if range.end < len {
+                        range.start = range.start.min(bol);
+                        range.end = (self.line.eol(range.end) + 1).min(len);
+                    } else if range.start > 0 {
+                        range.start = self.line.bol(range.start - 1);
+                    } else {
+                        break;
+                    }
+                }
+                self.cut(range, true, true, false);
+            }
+            "vi-kill-line" => {
+                if self.insert_start > p {
+                    return false;
+                }
+                self.cut(self.insert_start..p, true, false, false);
+            }
             "backward-delete-char" | "vi-backward-delete-char" => {
+                if w == "vi-backward-delete-char"
+                    && (p == bol
+                        || (self.map != "vicmd" && n > p.saturating_sub(self.insert_start)))
+                {
+                    return false;
+                }
                 let start = p.saturating_sub(n);
                 self.cut(
                     if w.starts_with("vi-") {
@@ -370,8 +526,25 @@ impl Editor {
                         self.result = Outcome::Eof;
                     }
                 } else {
-                    let end = if w.starts_with("vi-") { eol } else { len };
-                    self.cut(p..(p + n).min(end), w.starts_with("vi-"), false, false);
+                    if w.starts_with("vi-") {
+                        if p == eol || (w == "vi-substitute" && negative) {
+                            return false;
+                        }
+                        if w == "vi-substitute" && self.visual.is_some() {
+                            self.operate("vi-change", self.region(), self.visual == Some(true));
+                            return true;
+                        }
+                        self.cut(p..(p + n).min(eol), true, false, false);
+                    } else if p == len && w == "delete-char-or-list" {
+                        return false;
+                    } else if negative && w == "delete-char-or-list" {
+                        self.cut(p.saturating_sub(n)..p, false, false, false);
+                    } else if n > len - p {
+                        self.line.cursor = len;
+                        return false;
+                    } else {
+                        self.cut(p..p + n, false, false, false);
+                    }
                     if w == "vi-substitute" {
                         self.begin_insert();
                     }
@@ -382,6 +555,9 @@ impl Editor {
             | "backward-delete-word"
             | "kill-word"
             | "delete-word" => {
+                if negative && w == "vi-backward-kill-word" {
+                    return false;
+                }
                 self.motion(
                     if w.starts_with("vi-") {
                         "vi-backward-word"
@@ -399,19 +575,24 @@ impl Editor {
                 self.cut(p.min(end)..p.max(end), w.contains("kill"), false, false);
             }
             "transpose-chars" | "gosmacs-transpose-chars" => {
-                if len < 2 || p == 0 {
-                    return false;
+                let gosmacs = w == "gosmacs-transpose-chars";
+                for _ in 0..if gosmacs { 1 } else { n } {
+                    let cursor = self.line.cursor;
+                    let back = negative && !gosmacs;
+                    let next = if back {
+                        cursor.saturating_sub(1).max(bol)
+                    } else if gosmacs {
+                        cursor.max(bol + 2).min(eol)
+                    } else {
+                        (cursor + 1).max(bol + 2).min(eol)
+                    };
+                    self.line.cursor = next;
+                    if eol - bol < 2 {
+                        return false;
+                    }
+                    let mid = if back { next.max(bol + 1) } else { next - 1 };
+                    self.line.text.swap(mid - 1, mid);
                 }
-                let i = if w == "gosmacs-transpose-chars" {
-                    p.saturating_sub(1)
-                } else {
-                    p.min(len - 1)
-                };
-                if i == 0 {
-                    return false;
-                }
-                self.line.text.swap(i, i - 1);
-                self.line.cursor = i + 1;
             }
             "up-case-word" | "down-case-word" | "capitalize-word" => {
                 self.motion("emacs-forward-word", words, n, true);
@@ -421,7 +602,7 @@ impl Editor {
                     .iter()
                     .map(|c| {
                         let upper = w == "up-case-word" || w == "capitalize-word" && first;
-                        first = !(c.is_alphanumeric() || words.contains(*c));
+                        first = !super::words::is_word(*c, words);
                         if upper {
                             c.to_uppercase().collect::<String>()
                         } else {
@@ -430,6 +611,9 @@ impl Editor {
                     })
                     .collect::<String>();
                 self.line.splice(p..end, &s.chars().collect::<Vec<_>>());
+                if negative {
+                    self.line.cursor = p;
+                }
             }
             "yank" | "vi-put-after" | "vi-put-before" | "put-replace-selection" => {
                 for _ in 0..n {
@@ -466,13 +650,36 @@ impl Editor {
             | "up-history"
             | "down-history" => {
                 let down = w.contains("down");
-                for _ in 0..n {
+                let vi = w.starts_with("vi-");
+                let goal = self.goal_col;
+                for step in 0..n {
                     if w.contains("line") && self.vertical(down) {
                         continue;
                     }
-                    if !w.ends_with("history") || !self.history(h, down, None) {
+                    if !w.ends_with("history") {
+                        let remaining = (n - step) as i32;
+                        self.remaining_lines = if negative { -remaining } else { remaining };
+                        if !down {
+                            self.line.cursor = 0;
+                        } else if step > 0 {
+                            self.line.cursor = self.line.bol(self.line.cursor);
+                        }
                         return false;
                     }
+                    if !self.history(h, down, None) {
+                        if !w.contains("line") {
+                            break;
+                        }
+                        self.line.cursor = p.min(self.line.text.len());
+                        if !vi {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+                if vi {
+                    self.goal_col = goal;
+                    self.line.cursor = self.line.first_nonblank(self.line.cursor);
                 }
             }
             "beginning-of-buffer-or-history" if bol > 0 => self.line.cursor = 0,
@@ -506,8 +713,12 @@ impl Editor {
                     self.visit(h, e.number);
                 }
             }
+            "vi-fetch-history" if negative => return false,
+            "vi-fetch-history" if self.numeric.is_none() && self.line.event == self.current => {
+                self.line.cursor = self.line.bol(len);
+            }
             "end-of-history" | "end-of-buffer-or-history" | "vi-fetch-history" => {
-                self.visit(
+                return self.visit(
                     h,
                     if w == "vi-fetch-history" {
                         self.numeric.map_or(self.current, |v| v.max(0) as usize)
@@ -554,6 +765,9 @@ impl Editor {
             | "history-incremental-pattern-search-forward"
             | "vi-history-search-backward"
             | "vi-history-search-forward" => {
+                if self.dispatch == Dispatch::Vared && h.entries().is_empty() {
+                    return false;
+                }
                 self.search = Some(Search {
                     origin: self.line.clone(),
                     query: args
@@ -577,6 +791,9 @@ impl Editor {
                 return self.vi_search(h, w == "vi-rev-repeat-search");
             }
             "vi-cmd-mode" => {
+                if self.map == "vicmd" {
+                    return false;
+                }
                 self.map = "vicmd".into();
                 self.overwrite = false;
                 if p > bol {
@@ -607,37 +824,54 @@ impl Editor {
                 self.line.cursor = at + usize::from(w.ends_with("below"));
             }
             "vi-join" => {
+                if negative || n == 0 || eol == len {
+                    return false;
+                }
                 for _ in 0..n.saturating_sub(1).max(1) {
                     let i = self.line.eol(self.line.cursor);
                     if i == self.line.text.len() {
                         break;
                     }
                     let end = self.line.first_nonblank(i + 1);
-                    self.line.splice(i..end, &[' ']);
-                    self.line.cursor = i;
+                    if i > 0 && matches!(self.line.text[i - 1], ' ' | '\t') {
+                        self.line.splice(i..end, &[]);
+                        self.line.cursor = i - 1;
+                    } else {
+                        self.line.splice(i..end, &[' ']);
+                        self.line.cursor = i;
+                    }
                 }
             }
-            "vi-change-whole-line" | "vi-yank-whole-line" => self.operate(
-                if w.contains("change") {
-                    "vi-change"
-                } else {
-                    "vi-yank"
-                },
-                bol..eol,
-                true,
-            ),
+            "vi-change-whole-line" => {
+                self.line.cursor = self.line.first_nonblank(p);
+                self.cut(self.line.cursor..eol, true, false, false);
+                self.begin_insert();
+            }
+            "vi-yank-whole-line" => {
+                if n == 0 || negative {
+                    return false;
+                }
+                let mut end = eol;
+                for _ in 1..n {
+                    if end == len {
+                        return false;
+                    }
+                    end = self.line.eol(end + 1);
+                }
+                self.save_cut(bol..end, true, true);
+            }
             "vi-delete" | "vi-change" | "vi-yank" | "vi-indent" | "vi-unindent" | "vi-up-case"
             | "vi-down-case" | "vi-oper-swap-case" => {
                 if let Some(linewise) = self.visual {
                     if len == 0 {
                         return false;
                     }
-                    self.operate(
-                        w,
-                        p.min(self.line.mark)
-                            ..(p.max(self.line.mark) + usize::from(!linewise)).min(len),
-                        linewise,
-                    );
+                    let range = if linewise {
+                        p.min(self.line.mark)..p.max(self.line.mark)
+                    } else {
+                        self.region()
+                    };
+                    self.operate(w, range, linewise);
                 } else {
                     self.operator = Some((w.into(), n));
                 }
@@ -651,23 +885,36 @@ impl Editor {
                 };
             }
             "deactivate-region" => self.visual = None,
-            _ if w.starts_with("select-") && self.visual.is_some() => {
-                let Some(range) = self.word_object(w, n) else {
+            _ if w.starts_with("select-") => {
+                let shell = w.ends_with("shell-word");
+                if shell && (negative || n == 0) {
+                    return false;
+                }
+                let count = if negative { 1 } else { n };
+                let Some(range) = self.word_object(w, count) else {
+                    if !shell {
+                        if p == len && self.map == "vicmd" && w.ends_with("blank-word") {
+                            self.clamp_vi();
+                        }
+                        return true;
+                    }
                     return false;
                 };
-                if w.ends_with("shell-word") {
+                let last = range.end.saturating_sub(usize::from(self.map == "vicmd"));
+                if shell || self.visual.is_none() {
                     self.line.mark = range.start;
-                    self.line.cursor = range.end.saturating_sub(1);
+                    self.line.cursor = last;
+                    self.visual = Some(false);
                 } else if p >= self.line.mark {
                     self.line.mark = self.line.mark.min(range.start);
-                    self.line.cursor = range.end.saturating_sub(1);
+                    self.line.cursor = last;
                 } else {
-                    self.line.mark = self.line.mark.max(range.end.saturating_sub(1));
+                    self.line.mark = self.line.mark.max(last);
                     self.line.cursor = range.start;
                 }
             }
             "vi-swap-case" => {
-                if p == eol {
+                if negative || n == 0 || p == eol {
                     return false;
                 }
                 let end = (p + n).min(eol);
@@ -693,6 +940,7 @@ impl Editor {
                 }
                 return self.literal(&find, c);
             }
+            "vi-replace-chars" if negative || n == 0 => return false,
             "vi-replace-chars" if self.visual.is_none() && p + n > eol && !self.replaying => {
                 return false;
             }
@@ -708,7 +956,22 @@ impl Editor {
             | "vi-find-next-char-skip"
             | "vi-find-prev-char-skip"
             | "delete-to-char"
-            | "zap-to-char" => self.pending = Some(w.into()),
+            | "zap-to-char" => {
+                // zle -U supplies a literal synchronously to nested widgets.
+                if let Some(keys) = self.pushed_keys.last_mut()
+                    && let Ok(text) = std::str::from_utf8(keys)
+                    && let Some(c) = text.chars().next()
+                {
+                    keys.drain(..c.len_utf8());
+                    if keys.is_empty() {
+                        self.pushed_keys.pop();
+                    }
+                    return self.literal(w, c);
+                }
+                self.pending = Some(w.into());
+            }
+            "accept-search" => self.search = None,
+            "execute-last-named-cmd" if self.last_named.is_empty() => {}
             "execute-named-cmd" => self.named = Some(String::new()),
             "neg-argument" => self.numeric = Some(-1),
             "universal-argument" => {
@@ -716,7 +979,6 @@ impl Editor {
             }
             _ => return false,
         }
-        self.clamp_vi();
         true
     }
 }

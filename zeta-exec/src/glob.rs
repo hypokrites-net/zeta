@@ -44,10 +44,15 @@ fn charge(remaining: &mut usize, amount: usize) -> Result<()> {
 }
 
 impl ScanBudget {
-    fn enqueue(&mut self, todo: &mut Vec<Cursor>, cursor: Cursor) -> Result<()> {
+    fn enqueue(
+        &mut self,
+        todo: &mut Vec<(Cursor, Option<fs::ReadDir>)>,
+        cursor: Cursor,
+        entries: Option<fs::ReadDir>,
+    ) -> Result<()> {
         charge(&mut self.visits, 1)?;
         charge(&mut self.pending, cursor.size())?;
-        todo.push(cursor);
+        todo.push((cursor, entries));
         Ok(())
     }
 }
@@ -152,7 +157,7 @@ enum SortKey {
 }
 
 enum Modifier {
-    Path(u8),
+    Path(u8, usize),
     Substitute(super::modifiers::Substitution),
 }
 
@@ -278,23 +283,24 @@ fn change_epoch(meta: &fs::Metadata) -> Option<i64> {
     meta.created().ok().and_then(system_epoch)
 }
 
-fn unquote(s: &[u8]) -> Vec<u8> {
+fn pattern_bytes(s: &[u8]) -> impl Iterator<Item = (u8, bool)> + '_ {
     let mut iter = s.iter().copied();
-    let mut out = vec![];
-    while let Some(c) = iter.next() {
-        out.push(if c == b'\\' {
-            iter.next().unwrap_or(c)
-        } else {
-            c
-        });
-    }
-    out
+    std::iter::from_fn(move || {
+        let c = iter.next()?;
+        let escaped = if c == b'\\' { iter.next() } else { None };
+        Some((escaped.unwrap_or(c), escaped.is_some()))
+    })
+}
+
+fn unquote(s: &[u8]) -> Vec<u8> {
+    pattern_bytes(s).map(|(byte, _)| byte).collect()
 }
 
 // Only a final, unescaped parenthesis pair without alternation or nested
 // groups is a bare qualifier. Slash inside the pair is a file-type test.
 pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -> Option<usize> {
     let mut open = None;
+    let mut chain = None;
     let mut nested = 0;
     let mut explicit = false;
     let mut ksh_operator = false;
@@ -309,18 +315,25 @@ pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -
             b'\\' => escaped = true,
             b'(' if explicit => nested += 1,
             b'(' => {
-                open = (!ksh_operator).then_some(i);
+                // An explicit qualifier takes precedence over a ksh group.
                 explicit = extended && s[i + 1..].starts_with(b"#q");
+                open = (explicit || !ksh_operator).then_some(i);
             }
             b')' if nested > 0 => nested -= 1,
             b'|' if explicit => {}
             b'|' => open = None,
             b')' if i + 1 == s.len() => {
-                return open.filter(|&j| {
+                return chain.or(open).filter(|&j| {
                     bare && s[j + 1] != b'#' || extended && s[j + 1..].starts_with(b"#q")
                 });
             }
             b')' => {
+                // Adjacent (#q...) groups form one list of qualifiers.
+                chain = if explicit && s[i + 1..].starts_with(b"(#q") {
+                    chain.or(open)
+                } else {
+                    None
+                };
                 open = None;
                 explicit = false;
             }
@@ -330,8 +343,56 @@ pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -
     }
     None
 }
+fn qualifier_command(s: &mut &[u8], missing: &'static str) -> Result<Vec<u8>> {
+    let len = s
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+        .count();
+    if len == 0 {
+        return Err(Fault::error(missing));
+    }
+    let (command, rest) = s.split_at(len);
+    *s = rest;
+    Ok(command.to_vec())
+}
+
+fn qualifier_script(s: &[u8], quoted: &[bool]) -> Result<(Vec<u8>, usize)> {
+    let Some(&open) = s.first() else {
+        return Err(Fault::error("missing end of string"));
+    };
+    let width = s
+        .utf8_chunks()
+        .next()
+        .and_then(|chunk| chunk.valid().chars().next())
+        .map_or(1, char::len_utf8);
+    let close: &[u8] = match open {
+        b'(' => b")",
+        b'[' => b"]",
+        b'{' => b"}",
+        b'<' => b">",
+        _ => &s[..width],
+    };
+    // A glob token and the same quoted byte are distinct delimiters.
+    // Ordinary characters such as ':' keep their identity inside quotes.
+    let token = quoted
+        .first()
+        .copied()
+        .filter(|_| b"*?[]()|^~#".contains(&open));
+    let end = s[width..]
+        .windows(close.len())
+        .enumerate()
+        .find_map(|(i, candidate)| {
+            (candidate == close && token.is_none_or(|q| quoted[width + i] == q))
+                .then_some(width + i)
+        })
+        .ok_or_else(|| Fault::error("missing end of string"))?;
+    Ok((s[width..end].to_vec(), end + close.len()))
+}
+
 impl Qualifiers {
-    fn parse(mut s: &[u8], mut dots: bool, mut null: bool, mut mark_dirs: bool) -> Result<Self> {
+    fn parse(source: &[u8], mut dots: bool, mut null: bool, mut mark_dirs: bool) -> Result<Self> {
+        let (spec, quoted): (Vec<_>, Vec<_>) = pattern_bytes(source).unzip();
+        let mut s = spec.as_slice();
         let mut q = Self::default();
         let mut negate = false;
         let mut alternatives = vec![];
@@ -340,6 +401,7 @@ impl Qualifiers {
         while let Some((&b, rest)) = s.split_first() {
             s = rest;
             match b {
+                b')' if s.starts_with(b"(#q") => s = &s[3..],
                 b',' => {
                     alternatives.push(std::mem::take(&mut q));
                     negate = false;
@@ -363,22 +425,16 @@ impl Qualifiers {
                         })? as usize;
                     s = &s[len..];
                 }
+                b'+' => q.tests.push((
+                    qualifier_command(&mut s, "missing glob qualifier command")?,
+                    negate,
+                )),
                 b'e' | b'P' => {
-                    let (&open, tail) = s
-                        .split_first()
-                        .ok_or_else(|| Fault::error("missing end of string"))?;
-                    let close = match open {
-                        b'(' => b')',
-                        b'[' => b']',
-                        b'{' => b'}',
-                        b'<' => b'>',
-                        b => b,
+                    let (word, used) = if b == b'e' {
+                        qualifier_script(s, &quoted[spec.len() - s.len()..])?
+                    } else {
+                        qualifier_script(s, &[])?
                     };
-                    let end = tail
-                        .iter()
-                        .position(|&b| b == close)
-                        .ok_or_else(|| Fault::error("missing end of string"))?;
-                    let word = tail[..end].to_vec();
                     if b == b'e' {
                         q.tests.push((word, negate));
                     } else if negate {
@@ -386,7 +442,7 @@ impl Qualifiers {
                     } else {
                         q.before.push(word);
                     }
-                    s = &tail[end + 1..];
+                    s = &s[used..];
                 }
                 b'^' => negate = !negate,
                 b'o' if s.starts_with(b"N") => s = &s[1..],
@@ -455,18 +511,10 @@ impl Qualifiers {
                     let key = match kind {
                         b'n' => SortKey::Name,
                         b'm' => SortKey::Modified,
-                        _ => {
-                            let len = s
-                                .iter()
-                                .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
-                                .count();
-                            if len == 0 {
-                                return Err(Fault::error("missing glob sort command"));
-                            }
-                            let (command, rest) = s.split_at(len);
-                            s = rest;
-                            SortKey::Command(command.to_vec())
-                        }
+                        _ => SortKey::Command(qualifier_command(
+                            &mut s,
+                            "missing glob sort command",
+                        )?),
                     };
                     order.push((key, negate ^ (b == b'O')));
                 }
@@ -546,9 +594,20 @@ impl Qualifiers {
                     };
                     q.modifiers.push(Modifier::Substitute(sub));
                 }
-                b':' if s.first().is_some_and(|c| b"threP".contains(c)) => {
-                    q.modifiers.push(Modifier::Path(s[0]));
+                b':' if s.first().is_some_and(|c| b"threPaA".contains(c)) => {
+                    let m = s[0];
                     s = &s[1..];
+                    let mut count = 0usize;
+                    if matches!(m, b'h' | b't') {
+                        while let Some(digit @ b'0'..=b'9') = s.first() {
+                            count = count
+                                .checked_mul(10)
+                                .and_then(|n| n.checked_add(usize::from(digit - b'0')))
+                                .ok_or_else(|| Fault::error("invalid component count"))?;
+                            s = &s[1..];
+                        }
+                    }
+                    q.modifiers.push(Modifier::Path(m, count));
                 }
                 _ => {
                     return Err(Fault::error(format!(
@@ -647,6 +706,14 @@ impl Qualifiers {
                 }) != negate
             }))
     }
+
+    fn needs_metadata(&self) -> bool {
+        !self.types.is_empty()
+            || !self.access.is_empty()
+            || !self.ages.is_empty()
+            || !self.sizes.is_empty()
+            || !self.tests.is_empty()
+    }
 }
 fn modify(
     mut name: Vec<u8>,
@@ -655,14 +722,12 @@ fn modify(
     fds: &Descriptors,
 ) -> Result<Vec<u8>> {
     for modifier in mods {
-        let m = match modifier {
-            Modifier::Path(m) => m,
+        match modifier {
+            Modifier::Path(m, count) => path_modifier(&mut name, *m, *count, shell)?,
             Modifier::Substitute(sub) => {
                 sub.apply(shell, std::slice::from_mut(&mut name), fds, true)?;
-                continue;
             }
-        };
-        path_modifier(&mut name, *m, 0, shell)?;
+        }
     }
     Ok(name)
 }
@@ -674,6 +739,10 @@ pub(crate) fn path_modifier(
     components: usize,
     shell: &Shell<'_>,
 ) -> Result<()> {
+    if matches!(m, b'a' | b'A' | b'P') {
+        *name = super::modifiers::absolute_path(&shell.cwd, name, m)?;
+        return Ok(());
+    }
     while name.len() > 1 && name.ends_with(b"/") {
         name.pop();
     }
@@ -705,28 +774,6 @@ pub(crate) fn path_modifier(
         .rposition(|&b| b == b'.')
         .map(|i| i + tail);
     match m {
-        b'P' | b'A' => {
-            *name = word::directory_bytes(&super::platform::physical_path(
-                &shell.cwd.join(word::native(name)?),
-            )?)
-        }
-        b'a' => {
-            let full = word::directory_bytes(&shell.cwd.join(word::native(name)?));
-            let root = full.iter().position(|&b| b == b'/').map_or(0, |i| i + 1);
-            let mut parts: Vec<&[u8]> = Vec::new();
-            for part in full[root..].split(|&b| b == b'/') {
-                match part {
-                    b"" | b"." => {}
-                    b".." => {
-                        parts.pop();
-                    }
-                    _ => parts.push(part),
-                }
-            }
-            let mut out = full[..root].to_vec();
-            out.extend(parts.join(&b'/'));
-            *name = out;
-        }
         b'r' => {
             if let Some(i) = dot {
                 name.truncate(i);
@@ -856,7 +903,7 @@ struct Cursor {
 }
 impl Cursor {
     fn size(&self) -> usize {
-        size_of::<Self>()
+        size_of::<(Self, Option<fs::ReadDir>)>()
             + self.path.capacity()
             + self.name.capacity()
             + self.ancestors.capacity() * size_of::<PathBuf>()
@@ -916,7 +963,7 @@ impl Shell<'_> {
         let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
             let q = Qualifiers::parse(
-                &unquote(spec.strip_prefix(b"#q").unwrap_or(spec)),
+                spec.strip_prefix(b"#q").unwrap_or(spec),
                 dots,
                 null,
                 mark_dirs,
@@ -962,24 +1009,27 @@ impl Shell<'_> {
                 a.cmp(b)
             }
         };
-        matches.sort_by(|a, b| {
-            let mut index = 0;
-            for (key, reverse) in &q.order {
-                let order = match key {
-                    SortKey::Name => compare(&a.name, &b.name),
-                    SortKey::Modified => b.modified.cmp(&a.modified),
-                    SortKey::Command(_) => {
-                        let order = compare(&a.keys[index], &b.keys[index]);
-                        index += 1;
-                        order
+        // Y implies unsorted traversal order unless a sort was requested.
+        if q.limit == 0 || !q.order.is_empty() {
+            matches.sort_by(|a, b| {
+                let mut index = 0;
+                for (key, reverse) in &q.order {
+                    let order = match key {
+                        SortKey::Name => compare(&a.name, &b.name),
+                        SortKey::Modified => b.modified.cmp(&a.modified),
+                        SortKey::Command(_) => {
+                            let order = compare(&a.keys[index], &b.keys[index]);
+                            index += 1;
+                            order
+                        }
+                    };
+                    if !order.is_eq() {
+                        return if *reverse { order.reverse() } else { order };
                     }
-                };
-                if !order.is_eq() {
-                    return if *reverse { order.reverse() } else { order };
                 }
-            }
-            compare(&a.name, &b.name)
-        });
+                compare(&a.name, &b.name)
+            });
+        }
         if matches.is_empty() {
             if q.null {
                 return Ok(());
@@ -1208,27 +1258,43 @@ impl Shell<'_> {
                 metadata: None,
                 edited: 0,
             },
+            None,
         )?;
         let by_time = q
             .order
             .iter()
             .any(|(key, _)| matches!(key, SortKey::Modified));
+        let groups = if q.alternatives.is_empty() {
+            std::slice::from_ref(q)
+        } else {
+            &q.alternatives
+        };
+        // A directory entry proves that a name matched even if we lack
+        // search permission to stat it. Literal components need a lookup.
+        let needs_metadata = q.mark_dirs
+            || trailing
+            || !matches!(segments.last(), Some(Segment::Wild(_)))
+            || groups.iter().any(Qualifiers::needs_metadata);
         let mut matches = vec![];
         let mut names = HashSet::new();
         let now = self.wall_secs();
-        'scan: while let Some(mut here) = todo.pop() {
+        'scan: while let Some((mut here, resume)) = todo.pop() {
             budget.pending += here.size();
             let Some(segment) = segments.get(here.segment) else {
                 #[cfg(windows)]
-                let metadata = here
-                    .metadata
-                    .take()
-                    .map_or_else(|| fs::symlink_metadata(&here.path), Ok);
+                let meta = here.metadata.take();
                 #[cfg(unix)]
-                let metadata = fs::symlink_metadata(&here.path);
-                let Ok(meta) = metadata else {
+                let meta = None;
+                let meta = meta.or_else(|| {
+                    if needs_metadata || by_time {
+                        fs::symlink_metadata(&here.path).ok()
+                    } else {
+                        None
+                    }
+                });
+                if needs_metadata && meta.is_none() {
                     continue;
-                };
+                }
                 let is_dir = (trailing || q.mark_dirs) && here.path.is_dir();
                 if trailing && !is_dir {
                     continue;
@@ -1261,14 +1327,17 @@ impl Shell<'_> {
                 }
                 charge(&mut budget.retained, here.name.len() + size_of::<Vec<u8>>())?;
                 names.insert(here.name.clone());
-                let groups = if q.alternatives.is_empty() {
-                    std::slice::from_ref(q)
-                } else {
-                    &q.alternatives
-                };
                 let mut access = [None; 2];
                 for group in groups {
-                    if group.accepts(&here.path, &meta, self, &mut access, now)? {
+                    if !group.needs_metadata()
+                        || group.accepts(
+                            &here.path,
+                            meta.as_ref().expect("glob qualifiers require metadata"),
+                            self,
+                            &mut access,
+                            now,
+                        )?
+                    {
                         let values = self.qualified_names(group, &here.name, fds)?;
                         if values.is_empty() {
                             // A user qualifier may have changed the candidate's permissions.
@@ -1284,11 +1353,16 @@ impl Shell<'_> {
                             )?;
                             matches.push(GlobMatch {
                                 name,
-                                modified: if by_time { meta.modified().ok() } else { None },
+                                modified: if by_time {
+                                    meta.as_ref().and_then(|m| m.modified().ok())
+                                } else {
+                                    None
+                                },
                                 keys: Vec::new(),
                             });
                             if q.limit != 0 && matches.len() >= q.limit {
-                                budget.pending += todo.iter().map(Cursor::size).sum::<usize>();
+                                budget.pending +=
+                                    todo.iter().map(|(cursor, _)| cursor.size()).sum::<usize>();
                                 break 'scan;
                             }
                         }
@@ -1301,11 +1375,12 @@ impl Shell<'_> {
                 let mut child = here.child(name)?;
                 child.segment += 1;
                 child.ancestors.clear();
-                budget.enqueue(&mut todo, child)?;
+                budget.enqueue(&mut todo, child, None)?;
                 continue;
             }
             let recursive = matches!(segment, Segment::Recursive(_));
             if let Segment::Recursive(follow) = segment
+                && resume.is_none()
                 && !std::mem::take(&mut here.resume_descent)
             {
                 if *follow {
@@ -1324,16 +1399,16 @@ impl Shell<'_> {
                     // Try zero more directories before looking for descendants.
                     // A match here can satisfy Y before scanning for subdirectories.
                     here.resume_descent = true;
-                    budget.enqueue(&mut todo, here)?;
-                    budget.enqueue(&mut todo, next)?;
+                    budget.enqueue(&mut todo, here, None)?;
+                    budget.enqueue(&mut todo, next, None)?;
                     continue;
                 }
-                budget.enqueue(&mut todo, next)?;
+                budget.enqueue(&mut todo, next, None)?;
             }
-            let Ok(entries) = fs::read_dir(&here.path) else {
+            let Some(mut entries) = resume.or_else(|| fs::read_dir(&here.path).ok()) else {
                 continue;
             };
-            for entry in entries {
+            for entry in entries.by_ref() {
                 charge(&mut budget.visits, 1)?;
                 let Ok(entry) = entry else { continue };
                 let name = entry.file_name();
@@ -1372,7 +1447,13 @@ impl Shell<'_> {
                         child.metadata = entry.metadata().ok();
                     }
                 }
-                budget.enqueue(&mut todo, child)?;
+                if q.limit != 0 {
+                    // Test this child before reading another sibling.
+                    budget.enqueue(&mut todo, here, Some(entries))?;
+                    budget.enqueue(&mut todo, child, None)?;
+                    continue 'scan;
+                }
+                budget.enqueue(&mut todo, child, None)?;
             }
         }
         Ok(matches)
@@ -1481,6 +1562,85 @@ fn assert_glob(session: &mut crate::Interactive, fds: &Descriptors, pattern: &st
 #[cfg(test)]
 mod glob_options {
     use super::*;
+
+    #[test]
+    fn qualifier_selection() {
+        let (dir, mut session, fds) = fixture();
+        fs::write(dir.path().join(".note"), b"").unwrap();
+        session
+            .shell
+            .evaluate(
+                br#"keep_1() { [[ $REPLY == .note ]] }
+                inline=(*(DNe:'[[ $REPLY == .note ]]':))"#,
+                "test",
+                &fds,
+            )
+            .unwrap();
+        assert_eq!(session.shell.get("inline").unwrap().fields(), [b".note"]);
+        assert_glob(&mut session, &fds, "*(DN+keep_1)", &[".note"]);
+        assert_glob(&mut session, &fds, "*(N+keep_1)", &[]);
+        assert_glob(&mut session, &fds, "*(DN^+keep_1)", &["Sub", "top.txt"]);
+    }
+
+    #[test]
+    fn qualifier_sort_slice_and_prefix() {
+        let (dir, mut session, fds) = fixture();
+        fs::write(dir.path().join(".note"), b"").unwrap();
+        session
+            .shell
+            .evaluate(br#"key() { REPLY=${REPLY#?} }"#, "test", &fds)
+            .unwrap();
+        // Keys are note, op.txt, ub. Slice the sorted names before adding words.
+        assert_eq!(
+            glob_names(&mut session, &fds, "*(DNo+key[-2,-1]P:one two:P:--:)"),
+            ["one two", "--", "top.txt", "one two", "--", "Sub"]
+        );
+        assert_glob(&mut session, &fds, "*(DN[1,-2])", &[".note", "Sub"]);
+        assert_glob(&mut session, &fds, "missing*(DNP:--:)", &[]);
+    }
+
+    #[test]
+    fn qualifier_limit_stops_directory_reads() {
+        let (_dir, mut session, fds) = fixture();
+        let mut group = Group::default();
+        // Allow the root, one directory entry and its match, and a continuation.
+        group.budget.visits = 4;
+        let mut out = vec![];
+        let raw = b"*(DY1)".to_vec();
+        session
+            .shell
+            .generate(raw.clone(), raw, &mut group, &mut out, &fds)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn qualifier_short_circuit() {
+        let (dir, mut session, fds) = fixture();
+        fs::write(dir.path().join(".note"), b"").unwrap();
+        let first: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .take(2)
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        session
+            .shell
+            .evaluate(
+                br#"seen=()
+                record() { seen+=("$REPLY"); REPLY=$((4 - ${#seen})) }"#,
+                "test",
+                &fds,
+            )
+            .unwrap();
+        let names = glob_names(&mut session, &fds, "*(DNY2e:record:)");
+        assert_eq!(
+            session.shell.get("seen").unwrap().fields(),
+            first.iter().map(String::as_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(names, ["3", "2"]);
+        session.shell.evaluate(b"seen=()", "test", &fds).unwrap();
+        assert_glob(&mut session, &fds, "*(DNY2one:record:)", &["2", "3"]);
+    }
 
     fn fixture() -> (tempfile::TempDir, crate::Interactive, Descriptors) {
         let dir = tempfile::tempdir().unwrap();
@@ -1990,3 +2150,7 @@ fn glob_age_follow_reads_the_target_modification_time() {
     assert_glob(&mut session, &fds, "*(mh1N)", &["target"]);
     assert_glob(&mut session, &fds, "*(-mh1N)", &["link", "target"]);
 }
+
+#[cfg(test)]
+#[path = "tests/d02_unreadable.rs"]
+mod d02_unreadable;
