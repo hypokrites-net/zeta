@@ -112,14 +112,11 @@ fn windows_foreground_external_status_uses_the_shell_stderr() {
     assert!(shell.external_exit_diagnostic(&fds).is_none());
     shell.options.insert_id(opt!("shinstdin"));
     let diagnostic = shell.external_exit_diagnostic(&fds).unwrap();
-    assert_eq!(shell.report_external_exit(Ok(0), Some(&diagnostic)), 0);
-    assert_eq!(shell.report_external_exit(Ok(7), Some(&diagnostic)), 7);
-    assert_eq!(
-        shell.report_external_exit(Err(io::Error::other("wait failed")), Some(&diagnostic)),
-        1
-    );
+    shell.report_external_exit(&Ok((0, None)), Some(&diagnostic));
+    shell.report_external_exit(&Ok((7, None)), Some(&diagnostic));
+    shell.report_external_exit(&Err(io::Error::other("wait failed")), Some(&diagnostic));
     shell.replaced = true;
-    assert_eq!(shell.report_external_exit(Ok(3), Some(&diagnostic)), 3);
+    shell.report_external_exit(&Ok((3, None)), Some(&diagnostic));
     err.rewind().unwrap();
     let mut text = String::new();
     err.read_to_string(&mut text).unwrap();
