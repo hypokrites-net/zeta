@@ -1772,14 +1772,15 @@ impl Shell<'_> {
     }
     pub(crate) fn completion_builtin(
         &mut self,
-        name: &str,
+        name: &'static str,
         mut args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
         if self.editor.as_ref().is_none_or(|e| e.matches.is_none()) {
-            return Err(Fault::error(format!(
-                "{name}: can only be called from completion function"
-            )));
+            return Err(Fault {
+                builtin: Some(name),
+                ..Fault::error("can only be called from completion function")
+            });
         }
         let mut prefix = self.setting("PREFIX", "");
         let mut suffix = self.setting("SUFFIX", "");
@@ -1886,7 +1887,15 @@ impl Shell<'_> {
             let (value, pname, iname, from_end) = match flag.as_slice() {
                 b"-P" | b"-p" => (&mut prefix, "PREFIX", "IPREFIX", false),
                 b"-S" | b"-s" => (&mut suffix, "SUFFIX", "ISUFFIX", true),
-                _ => return Err(Fault::error("unsupported compset option")),
+                _ => {
+                    return Err(Fault {
+                        builtin: Some(name),
+                        ..Fault::error(match flag.as_slice() {
+                            [b'-', option, ..] => format!("bad option -{}", *option as char),
+                            _ => "missing option".into(),
+                        })
+                    });
+                }
             };
             let chars: Vec<_> = value
                 .char_indices()
@@ -2061,7 +2070,12 @@ impl Shell<'_> {
                             _ => {}
                         }
                     }
-                    _ => return Err(Fault::error(format!("compadd: bad option: {}", f as char))),
+                    _ => {
+                        return Err(Fault {
+                            builtin: Some(name),
+                            ..Fault::error(format!("bad option: -{}", f as char))
+                        });
+                    }
                 }
             }
         }
@@ -2309,6 +2323,26 @@ mod y01 {
             ));
         }
         out
+    }
+
+    #[test]
+    fn completion_option_errors_use_the_invoked_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        let mut editor = Editor::new("", "", 1, Memory::default(), false, false);
+        editor.matches = Some(Default::default());
+        sh.editor = Some(crate::Shared::new(editor));
+        for (name, message) in [("compadd", "bad option: -@"), ("compset", "bad option -@")] {
+            let err = sh
+                .completion_builtin(name, &[b"-@".to_vec()], &fds)
+                .unwrap_err();
+            assert_eq!(
+                (err.builtin, err.code, err.message.as_str()),
+                (Some(name), 1, message)
+            );
+        }
     }
 
     #[test]

@@ -231,14 +231,15 @@ impl Shell<'_> {
     }
     pub(crate) fn computil(
         &mut self,
-        name: &str,
+        name: &'static str,
         args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
         if self.editor.as_ref().is_none_or(|e| e.matches.is_none()) {
-            return Err(Fault::error(format!(
-                "{name}: can only be called from completion function"
-            )));
+            return Err(Fault {
+                builtin: Some(name),
+                ..Fault::error("can only be called from completion function")
+            });
         }
         match name {
             "compgroups" => {
