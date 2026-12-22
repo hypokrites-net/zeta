@@ -24,7 +24,7 @@ Run `cargo run -p xtask -- oracle --exec --suites all` on Linux to run every ups
 
 History saves require a file owned by the current user. On Windows, a file owned by the Administrators group, for example after an elevated save, is refused. Choose a user-owned `HISTFILE` to resume saving.
 
-On Windows, `zpty -d` waits up to two seconds for graceful shutdown. A timeout leaves the session available for a retry. When the shell drops a session, a background thread keeps reading until the job exits and the pipe reaches EOF. A deadline there could leave a worker blocked while flushing its final output. A job that stays alive can retain the thread and its handles for the rest of the shell process.
+On Windows, `zpty -d` gives the worker and its descendants two seconds to exit while draining their output. If they are still running, it terminates their job and allows two more seconds to confirm exit. `zpty -df` skips the grace period. After the job exits, the console gets up to two seconds to finish flushing. Shell teardown runs the same shutdown in the background.
 
 ## Loading zsh plugins
 

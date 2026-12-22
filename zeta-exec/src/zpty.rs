@@ -602,7 +602,12 @@ pub(super) struct Session {
     state: Mutex<State>,
     // Reads must have exclusive access to the partially matched line, and
     // writers must not interleave. Neither direction owns the lifecycle lock.
+    #[cfg(unix)]
     reader: Mutex<Reader>,
+    #[cfg(windows)]
+    reader: Arc<Mutex<Reader>>,
+    #[cfg(windows)]
+    close_gate: Mutex<()>,
     writer: Mutex<()>,
     closing: AtomicBool,
     output: Arc<File>,
@@ -956,15 +961,12 @@ impl Drop for Session {
         let state = self.state.get_mut().unwrap();
         #[cfg(windows)]
         {
-            state.input.take();
-            state.stop_writer.take();
-            let mut child = state.child.take();
-            let mut console = state.console.take();
-            let output = self.output.clone();
+            let (child, console) = state.disconnect();
             if child.is_some() || console.is_some() {
-                // Drop has no caller to retry a timeout. Keep reading until EOF so
-                // a worker flushing during shutdown cannot block on a full pipe.
-                thread::spawn(move || drain_close(&mut child, &mut console, &output, None));
+                let output = self.output.clone();
+                let reader = self.reader.clone();
+                // Drop uses the same bounded shutdown as explicit deletion.
+                thread::spawn(move || close_windows(child, console, output, reader, false));
             }
         }
         #[cfg(unix)]
@@ -978,102 +980,133 @@ impl Drop for Session {
     }
 }
 #[cfg(windows)]
-fn close_timeout() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "PTY close timed out; retry zpty -d or force with zpty -df",
-    )
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const CLOSE_REAP: Duration = Duration::from_secs(2);
+
+#[cfg(windows)]
+impl State {
+    fn disconnect(&mut self) -> (Option<Box<dyn JobBackend>>, Option<platform::Pty>) {
+        // EOF on the private stop pipe queues HUP even if a writer still holds
+        // an input handle. The worker can handle HUP at its next safe point.
+        self.stop_writer.take();
+        self.input.take();
+        (self.child.take(), self.console.take())
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_pty_job(
+    job: &dyn JobBackend,
+    force: bool,
+    now: impl Fn() -> std::time::Instant,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<()> {
+    let mut deadline = now() + if force { Duration::ZERO } else { CLOSE_GRACE };
+    let mut terminated = false;
+    loop {
+        // For a native PTY this checks the job's active process count as well
+        // as the leader. A descendant can outlive a cooperative leader.
+        if job.event(false)?.and_then(JobState::exit_status).is_some() {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        if !remaining.is_zero() {
+            sleep(remaining.min(Duration::from_millis(10)));
+        } else if terminated {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "PTY job did not exit",
+            ));
+        } else {
+            job.signal(9)?;
+            terminated = true;
+            deadline = now() + CLOSE_REAP;
+        }
+    }
 }
 
 #[cfg(windows)]
 fn drain_close(
-    child: &mut Option<Box<dyn JobBackend>>,
-    console: &mut Option<platform::Pty>,
     mut output: &File,
-    deadline: Option<std::time::Instant>,
+    reader: &Mutex<Reader>,
+    deadline: std::time::Instant,
 ) -> io::Result<()> {
-    let mut eof = false;
-    let mut done = child.is_none();
     let mut buffer = [0; 8192];
     loop {
-        let tick = Duration::from_millis(10).min(deadline.map_or(Duration::MAX, |end| {
-            end.saturating_duration_since(std::time::Instant::now())
-        }));
-        if !done && let Some(job) = child {
-            done = job.event(false)?.and_then(JobState::exit_status).is_some();
-        }
-        if done {
-            if let Some(console) = console.take() {
-                thread::spawn(move || drop(console));
-            }
-            if eof {
-                child.take();
-                return Ok(());
-            }
-        }
-        if eof {
-            thread::sleep(tick);
-        } else if platform::ready(output, tick)? {
-            match output.read(&mut buffer) {
-                Ok(0) => eof = true,
-                Err(e) if pty_eof(&e) => eof = true,
-                Err(e) => return Err(e),
-                Ok(_) => (),
-            }
-        }
-        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
-            return Err(close_timeout());
-        }
-    }
-}
-#[cfg(windows)]
-fn lock_until<T>(
-    lock: &Mutex<T>,
-    deadline: std::time::Instant,
-) -> io::Result<std::sync::MutexGuard<'_, T>> {
-    loop {
-        match lock.try_lock() {
-            Ok(guard) => return Ok(guard),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err(io::Error::other("PTY lock poisoned"));
-            }
-            Err(std::sync::TryLockError::WouldBlock) => (),
-        }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return Err(close_timeout());
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "PTY output did not close",
+            ));
         }
-        thread::sleep(remaining.min(Duration::from_millis(5)));
+        let tick = remaining.min(Duration::from_millis(10));
+        // Wait for zpty -r to see the close flag and release the stream.
+        // Neither that reader nor synchronous pipe I/O can delay the job wait.
+        if let Ok(_reader) = reader.try_lock() {
+            if platform::ready(output, tick)? {
+                match output.read(&mut buffer) {
+                    Ok(0) => return Ok(()),
+                    Err(e) if pty_eof(&e) => return Ok(()),
+                    Err(e) => return Err(e),
+                    Ok(_) => (),
+                }
+            }
+        } else {
+            thread::sleep(tick);
+        }
     }
 }
 
 #[cfg(windows)]
+fn close_windows(
+    child: Option<Box<dyn JobBackend>>,
+    console: Option<platform::Pty>,
+    output: Arc<File>,
+    reader: Arc<Mutex<Reader>>,
+    force: bool,
+) -> io::Result<()> {
+    use std::{sync::mpsc, time::Instant};
+    let (send, receive) = mpsc::sync_channel(1);
+    let grace = if force { Duration::ZERO } else { CLOSE_GRACE };
+    let drain_deadline = Instant::now() + grace + CLOSE_REAP + CLOSE_REAP;
+    thread::spawn(move || {
+        let _ = send.send(drain_close(&output, &reader, drain_deadline));
+    });
+    let reaped = child.as_deref().map_or(Ok(()), |job| {
+        wait_for_pty_job(job, force, Instant::now, thread::sleep)
+    });
+    // Even if polling or signaling failed, releasing the native job handle
+    // requests termination of any remaining processes.
+    let child = if reaped.is_ok() { child } else { None };
+    if let Some(console) = console {
+        // ClosePseudoConsole can itself wait for the output to be drained.
+        thread::spawn(move || drop(console));
+    }
+    reaped?;
+    let result = receive
+        .recv_timeout(CLOSE_REAP)
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "PTY output did not close"))?;
+    drop(child);
+    result
+}
+
+#[cfg(windows)]
 impl Session {
-    fn close(&self, force: bool, timeout: Duration) -> io::Result<()> {
-        let deadline = std::time::Instant::now() + timeout;
-        self.closing.store(true, Ordering::Release);
-        {
-            let mut state = lock_until(&self.state, deadline)?;
-            state.input.take();
-            state.stop_writer.take();
+    fn close(&self, force: bool) -> io::Result<()> {
+        let _close = self.close_gate.lock().unwrap();
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return Ok(());
         }
-        // Do not race an existing reader for the final flush. Give it the
-        // same deadline as shutdown and keep the job available after a timeout.
-        let _reader = lock_until(&self.reader, deadline)?;
-        let (mut child, mut console) = {
-            let mut state = lock_until(&self.state, deadline)?;
-            if force && let Some(child) = &state.child {
-                child.signal(9)?;
-            }
-            (state.child.take(), state.console.take())
-        };
-        let result = drain_close(&mut child, &mut console, &self.output, Some(deadline));
-        if result.is_err() {
-            let mut state = self.state.lock().unwrap();
-            state.child = child;
-            state.console = console;
-        }
-        result
+        let (child, console) = self.state.lock().unwrap().disconnect();
+        close_windows(
+            child,
+            console,
+            self.output.clone(),
+            self.reader.clone(),
+            force,
+        )
     }
 }
 #[cfg(test)]
@@ -1095,7 +1128,9 @@ fn pattern_read_leaves_the_following_line_for_the_next_read() {
         command: vec![],
         echo: false,
         nonblocking: true,
-        reader: Mutex::default(),
+        reader: Default::default(),
+        #[cfg(windows)]
+        close_gate: Mutex::default(),
         writer: Mutex::default(),
         closing: AtomicBool::default(),
     };
@@ -1163,22 +1198,25 @@ impl Shell<'_> {
             };
             let mut status = 0;
             for name in names {
-                let fd = {
+                let (fd, closed) = {
                     let Some(p) = self.ptys.get(&name) else {
                         status = self.report_at(missing_pty(&name), fds, self.line);
                         continue;
                     };
                     #[cfg(windows)]
-                    p.close(has('f'), Duration::from_secs(2))?;
+                    let closed = p.close(has('f'));
                     #[cfg(unix)]
                     {
                         p.closing.store(true, Ordering::Release);
                         p.state.lock().unwrap().input.take();
                     }
-                    p.fd
+                    #[cfg(unix)]
+                    let closed = io::Result::Ok(());
+                    (p.fd, closed)
                 };
                 self.ptys.remove(&name);
                 self.persist_descriptor(fd, None);
+                closed?;
             }
             return Ok(status);
         }
@@ -1362,7 +1400,9 @@ impl Shell<'_> {
                 command: args.to_vec(),
                 echo: has('e'),
                 nonblocking: has('b'),
-                reader: Mutex::default(),
+                reader: Default::default(),
+                #[cfg(windows)]
+                close_gate: Mutex::default(),
                 writer: Mutex::default(),
                 closing: AtomicBool::default(),
             }),
@@ -1402,7 +1442,9 @@ mod driver_tests {
                 command: vec![],
                 echo: false,
                 nonblocking: false,
-                reader: Mutex::default(),
+                reader: Default::default(),
+                #[cfg(windows)]
+                close_gate: Mutex::default(),
                 writer: Mutex::default(),
                 closing: AtomicBool::default(),
             }),
@@ -1805,7 +1847,9 @@ mod close_tests {
             command: vec![],
             echo: false,
             nonblocking: false,
-            reader: Mutex::default(),
+            reader: Default::default(),
+            #[cfg(windows)]
+            close_gate: Mutex::default(),
             writer: Mutex::default(),
             closing: AtomicBool::default(),
         });
@@ -1842,7 +1886,7 @@ mod close_tests {
         input: File,
         shutdown: File,
         output: Mutex<Option<File>>,
-        acknowledge: Arc<AtomicBool>,
+        acknowledge: bool,
         reader: Arc<File>,
         events: mpsc::Sender<WorkerEvent>,
     }
@@ -1857,7 +1901,7 @@ mod close_tests {
                     Some(platform::ReadEvent::Hangup)
                 ));
             }
-            if !self.acknowledge.load(Ordering::Relaxed) {
+            if !self.acknowledge && self.output.lock().unwrap().is_some() {
                 return Ok(None);
             }
             if let Some(mut out) = self.output.lock().unwrap().take() {
@@ -1867,6 +1911,7 @@ mod close_tests {
         }
         fn signal(&self, sig: i32) -> io::Result<()> {
             self.events.send(WorkerEvent::Signal(sig)).unwrap();
+            self.output.lock().unwrap().take();
             Ok(())
         }
     }
@@ -1879,7 +1924,7 @@ mod close_tests {
             let _ = self.events.send(WorkerEvent::Released { drained });
         }
     }
-    fn session(acknowledge: Arc<AtomicBool>) -> (Session, mpsc::Receiver<WorkerEvent>) {
+    fn session(acknowledge: bool) -> (Session, mpsc::Receiver<WorkerEvent>) {
         let (input, write) = platform::pipe().unwrap();
         let (shutdown, stop) = platform::pipe().unwrap();
         let (read, output) = platform::pipe().unwrap();
@@ -1906,7 +1951,9 @@ mod close_tests {
             command: vec![],
             echo: false,
             nonblocking: false,
-            reader: Mutex::default(),
+            reader: Default::default(),
+            #[cfg(windows)]
+            close_gate: Mutex::default(),
             writer: Mutex::default(),
             closing: AtomicBool::default(),
         };
@@ -1914,18 +1961,31 @@ mod close_tests {
     }
 
     #[test]
-    fn close_deadline_includes_reader_contention_and_allows_retry() {
-        let (session, observed) = session(Arc::new(AtomicBool::new(true)));
-        let (finished, report) = mpsc::channel();
-        thread::scope(|scope| {
-            let busy = session.reader.lock().unwrap();
-            scope.spawn(|| finished.send(session.close(false, Duration::ZERO)).unwrap());
-            let result = report.recv_timeout(Duration::from_secs(1));
-            drop(busy);
-            assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
-        });
-        assert_eq!(session.pid().unwrap(), Some(42));
-        session.close(false, Duration::from_secs(1)).unwrap();
+    fn close_escalates_on_schedule_even_with_a_busy_reader() {
+        use std::{cell::Cell, time::Instant};
+
+        let (session, observed) = session(false);
+        let _busy = session.reader.lock().unwrap();
+        let (job, _) = session.state.lock().unwrap().disconnect();
+        let job = job.unwrap();
+        let clock = Cell::new(Instant::now());
+        let start = clock.get();
+        wait_for_pty_job(
+            job.as_ref(),
+            false,
+            || clock.get(),
+            |tick| {
+                assert!(
+                    observed.try_recv().is_err(),
+                    "job terminated before grace expired"
+                );
+                clock.set(clock.get() + tick);
+            },
+        )
+        .unwrap();
+        assert_eq!(clock.get() - start, CLOSE_GRACE);
+        assert_eq!(observed.try_recv(), Ok(WorkerEvent::Signal(9)));
+        drop(job);
         assert_eq!(
             observed.try_recv(),
             Ok(WorkerEvent::Released { drained: true })
@@ -1933,8 +1993,46 @@ mod close_tests {
     }
 
     #[test]
+    fn forced_close_waits_for_the_tree_only_up_to_its_deadline() {
+        use std::{cell::Cell, time::Instant};
+
+        // The job backend is shared on Windows; keep the fake clock local to
+        // the test and use a separate atomic counter for job events.
+        struct Tree(AtomicUsize);
+        impl JobBackend for Tree {
+            fn pid(&self) -> u32 {
+                42
+            }
+            fn event(&self, block: bool) -> io::Result<Option<JobState>> {
+                assert!(!block);
+                assert!(self.0.fetch_add(1, Ordering::Relaxed) < 250);
+                Ok(None)
+            }
+            fn signal(&self, signal: i32) -> io::Result<()> {
+                assert_eq!(signal, 9);
+                assert_eq!(self.0.load(Ordering::Relaxed), 1);
+                Ok(())
+            }
+        }
+
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let error = wait_for_pty_job(
+            &Tree(AtomicUsize::new(0)),
+            true,
+            || clock.get(),
+            |tick| {
+                clock.set(clock.get() + tick);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(clock.get() - start, CLOSE_REAP);
+    }
+
+    #[test]
     fn drop_drains_the_worker_without_signaling_it() {
-        let (session, observed) = session(Arc::new(AtomicBool::new(true)));
+        let (session, observed) = session(true);
         drop(session);
         assert_eq!(
             observed.recv_timeout(Duration::from_secs(2)),
@@ -1943,28 +2041,31 @@ mod close_tests {
     }
 
     #[test]
-    fn graceful_removal_drains_the_flush_and_retains_a_slow_job() {
-        for delayed in [false, true] {
-            let acknowledge = Arc::new(AtomicBool::new(!delayed));
-            let (session, observed) = session(acknowledge.clone());
-            if delayed {
-                assert_eq!(
-                    session.close(false, Duration::ZERO).unwrap_err().kind(),
-                    io::ErrorKind::TimedOut
-                );
-                assert_eq!(
-                    session.state.lock().unwrap().child.as_ref().unwrap().pid(),
-                    42
-                );
-                acknowledge.store(true, Ordering::Relaxed);
-            }
-            session.close(false, Duration::from_secs(1)).unwrap();
-            assert!(session.state.lock().unwrap().child.is_none());
-            assert_eq!(
-                observed.try_recv(),
-                Ok(WorkerEvent::Released { drained: true })
-            );
-        }
+    fn graceful_removal_drains_the_flush() {
+        let (session, observed) = session(true);
+        session.close(false).unwrap();
+        assert!(session.state.lock().unwrap().child.is_none());
+        assert_eq!(
+            observed.try_recv(),
+            Ok(WorkerEvent::Released { drained: true })
+        );
+    }
+
+    #[test]
+    fn force_reaps_the_worker_while_a_reader_is_still_leaving() {
+        let (session, observed) = session(false);
+        let busy = session.reader.lock().unwrap();
+        thread::scope(|scope| {
+            let close = scope.spawn(|| session.close(true));
+            let signal = observed.recv_timeout(Duration::from_secs(1));
+            drop(busy);
+            assert_eq!(signal, Ok(WorkerEvent::Signal(9)));
+            close.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            observed.try_recv(),
+            Ok(WorkerEvent::Released { drained: true })
+        );
     }
 }
 

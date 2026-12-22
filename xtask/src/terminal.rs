@@ -504,7 +504,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     if !source.contains(comparison) {
                         return Err(io::Error::other("missing ztst stdout comparison"));
                     }
-                    let source = skip_blocking(&source, suite)?;
+                    let source = skip_windows_cases(&source, suite)?;
                     fs::write(&script, source.replace(comparison, concat!(
                     "\"$ZETA_TEST_XTASK\" conpty-job-output < $ZTST_tout > $ZTST_tout.norm || return 1\n",
                     "if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout.norm; then"
@@ -532,6 +532,8 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                         &script,
                         source.replace(setting, "ZTST_comptest=$ZETA_TEST_WORK/comptest"),
                     )?;
+                } else if cfg!(windows) && label == "zeta" && suite == "E01options" {
+                    fs::write(&script, skip_windows_cases(&source, suite)?)?;
                 } else {
                     fs::write(&script, &source)?;
                 }
@@ -696,21 +698,27 @@ const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
         "fg %- with function superjob does not pick internal job as previous",
         "needs a stopped job; Windows has no stopped jobs (owner decision 2026-12-19, T995)",
     ),
+    (
+        "E01options",
+        "RM_STAR_SILENT",
+        "ConPTY can emit BEL before the painted question regardless of the original write order (T1789)",
+    ),
 ];
 
-/// Of those, the cases that wait for output which never comes on Windows.
-/// They would hold the suite until its time limit, so ztst skips them.
-const BLOCKING_ON_WINDOWS: &[(&str, &str)] = &[(
-    "W02jobs",
-    "fg %- with function superjob does not pick internal job as previous",
-)];
+/// Cases that block or cannot measure the behavior they assert through ConPTY.
+const SKIP_ON_WINDOWS: &[(&str, &str)] = &[
+    (
+        "W02jobs",
+        "fg %- with function superjob does not pick internal job as previous",
+    ),
+    ("E01options", "RM_STAR_SILENT"),
+];
 const SKIPPED_NA: &str = "not applicable on Windows";
 
-/// The driver without the cases of this suite that would block it.
-fn skip_blocking(source: &str, suite: &str) -> io::Result<String> {
+fn skip_windows_cases(source: &str, suite: &str) -> io::Result<String> {
     let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
     let mut out = source.to_owned();
-    for (_, case) in BLOCKING_ON_WINDOWS.iter().filter(|(s, _)| *s == suite) {
+    for (_, case) in SKIP_ON_WINDOWS.iter().filter(|(s, _)| *s == suite) {
         if source.matches(run).count() != 1 {
             return Err(io::Error::other("unrecognized ztst case start"));
         }
@@ -731,19 +739,24 @@ fn not_applicable(suite: &str, stdout: &[u8]) -> (Vec<(String, &'static str)>, u
     let output = String::from_utf8_lossy(stdout);
     let mut na = vec![];
     let mut rest = 0;
-    for case in output.lines().filter_map(|l| {
-        l.strip_prefix("Was testing: ").or_else(|| {
-            l.strip_prefix("Test case skipped: ")?
-                .strip_prefix(SKIPPED_NA)?
-                .strip_prefix(": ")
-        })
+    for (case, skipped) in output.lines().filter_map(|l| {
+        if let Some(case) = l.strip_prefix("Was testing: ") {
+            return Some((case, false));
+        }
+        let case = l
+            .strip_prefix("Test case skipped: ")?
+            .strip_prefix(SKIPPED_NA)?
+            .strip_prefix(": ")?;
+        Some((case, true))
     }) {
         match NOT_APPLICABLE_ON_WINDOWS
             .iter()
             .find(|(s, c, _)| *s == suite && *c == case)
         {
-            Some((_, _, reason)) => na.push((case.to_owned(), *reason)),
-            None => rest += 1,
+            Some((_, _, reason)) if skipped || suite != "E01options" => {
+                na.push((case.to_owned(), *reason));
+            }
+            _ => rest += 1,
         }
     }
     (na, rest)
@@ -775,25 +788,36 @@ fn not_applicable_cases_are_reported_apart_and_never_hide_a_failure() {
         1,
         "only that case"
     );
-    // A case that blocks is skipped by the driver and still reported as n/a.
+    // A driver skip is counted as n/a and does not count as a match.
     let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
-    for (suite, case) in BLOCKING_ON_WINDOWS {
-        let driver = skip_blocking(run, suite).unwrap();
+    for (suite, case) in [
+        (
+            "W02jobs",
+            "fg %- with function superjob does not pick internal job as previous",
+        ),
+        ("E01options", "RM_STAR_SILENT"),
+    ] {
+        let driver = skip_windows_cases(run, suite).unwrap();
         assert!(driver.contains(&format!("if [[ $ZTST_message = \"{case}\" ]]; then")));
         assert!(driver.contains(&format!("else\n{run}      fi\n")));
         let skipped = format!("Test case skipped: {SKIPPED_NA}: {case}\n");
         let (na, rest) = not_applicable(suite, skipped.as_bytes());
         assert_eq!((na.len(), rest), (1, 0));
-        assert_eq!(na[0].0, *case);
+        assert_eq!(na[0].0, case);
         // One n/a case beside a pass is a complete run, one that died is not.
         let done = format!("Running test: a\nTest successful.\nRunning test: b\n{skipped}");
         assert!(Tally::of(done.as_bytes(), 2).complete_with(1));
         assert!(!Tally::of(done.as_bytes(), 3).complete_with(1));
         let died = format!("Running test: a\nRunning test: b\n{skipped}");
         assert!(!Tally::of(died.as_bytes(), 2).complete_with(1));
-        assert!(skip_blocking("", suite).is_err());
+        assert!(skip_windows_cases("", suite).is_err());
     }
-    assert_eq!(skip_blocking(run, "W03jobparameters").unwrap(), run);
+    // A real E01 failure must never be recategorized as a driver skip.
+    assert_eq!(
+        not_applicable("E01options", b"Was testing: RM_STAR_SILENT\n"),
+        (vec![], 1)
+    );
+    assert_eq!(skip_windows_cases(run, "W03jobparameters").unwrap(), run);
     assert_eq!(
         not_applicable("W02jobs", b"Test case skipped: no zpty\n").0,
         vec![]
