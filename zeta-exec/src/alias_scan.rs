@@ -754,7 +754,7 @@ mod tests {
                 expected.as_bytes()
             );
         }
-        sh.evaluate(b"unalias -g 'G'", "remove", &fds).unwrap();
+        sh.evaluate(b"unalias 'G'", "remove", &fds).unwrap();
         assert_eq!(sh.alias_input(b"P G").unwrap().as_ref(), b"print G");
         sh.evaluate(b"setopt NO_ALIASES", "disable", &fds).unwrap();
         assert_eq!(sh.alias_input(b"P P").unwrap().as_ref(), b"P P");

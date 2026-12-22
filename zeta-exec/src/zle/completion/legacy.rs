@@ -90,7 +90,12 @@ impl Shell<'_> {
                         .last_mut()
                         .map_or(&mut rule.base, |(_, a)| a)
                         .push((flag, value)),
-                    _ => return Err(Fault::error(format!("bad option: {flag}"))),
+                    _ => {
+                        return Err(Fault {
+                            builtin: Some("compctl"),
+                            ..Fault::error(format!("bad option: -{flag}"))
+                        });
+                    }
                 }
             }
         }

@@ -335,19 +335,23 @@ fn private_temp(
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let mode = mode_from.map_or(0o600, |m| m.mode() & 0o600);
-        tempfile::Builder::new().make_in(parent, |path| {
-            File::options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(path)
+        crate::temp::create(parent, || {
+            tempfile::Builder::new().make_in(parent, |path| {
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(mode)
+                    .open(path)
+            })
         })?
     };
     #[cfg(windows)]
     let temp = {
         let _ = mode_from;
-        tempfile::Builder::new().make_in(parent, crate::platform::create_private_history)?
+        crate::temp::create(parent, || {
+            tempfile::Builder::new().make_in(parent, crate::platform::create_private_history)
+        })?
     };
     if !private_history(temp.as_file())? {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -686,6 +690,17 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_history_retries_denied_names() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::temp::tests::check_denials(dir.path(), || {
+            private_temp(dir.path(), None)
+                .err()
+                .map_or_else(String::new, |e| e.to_string())
+        });
+    }
+
     #[test]
     fn releasing_history_lock_preserves_another_marker() {
         let dir = tempfile::tempdir().unwrap();
