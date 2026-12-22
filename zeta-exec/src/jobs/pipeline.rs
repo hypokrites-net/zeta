@@ -756,7 +756,7 @@ mod tests {
         drop(fds);
         let mut err = String::new();
         reader.read_to_string(&mut err).unwrap();
-        assert_eq!(err, "zsh:2: 1: bad file descriptor\n");
+        assert_eq!(err, "zsh:2: 1: Bad file descriptor\n");
     }
 
     struct Scripted(u32, Mutex<VecDeque<JobState>>);

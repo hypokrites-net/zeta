@@ -2092,7 +2092,7 @@ fn closed_standard_output_warns_and_preserves_print_status() {
     let (status, out, err) = eval("(exec >&-\nprint message); print $?");
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
-        (0, "0\n", "zsh:2: write error: bad file descriptor\n")
+        (0, "0\n", "zsh:2: write error: Bad file descriptor\n")
     );
 }
 
@@ -2403,12 +2403,48 @@ fn autoloaded_function_lists_and_applies_output_redirections() {
 }
 
 #[test]
-fn failed_exec_redirection_uses_zsh_error_casing() {
+fn failed_redirections_print_the_system_error_text() {
     let dir = tempdir().unwrap();
-    let (status, out, err) = eval_at("exec >./missing/path", dir.path());
-    assert_eq!(status.last, 1);
-    assert_eq!(out, "");
-    assert_eq!(err, "zsh:1: no such file or directory: ./missing/path\n");
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    std::fs::write(dir.path().join("f"), "x").unwrap();
+    let long = "a".repeat(300);
+    for (source, text) in [
+        (
+            "exec >./missing/path",
+            "No such file or directory: ./missing/path",
+        ),
+        ("print x >missing/a", "No such file or directory: missing/a"),
+        (": <missing", "No such file or directory: missing"),
+        (
+            "exec {fd}>missing/b",
+            "No such file or directory: missing/b",
+        ),
+        ("print x >''", "No such file or directory: "),
+        ("print x >d", "Is a directory: d"),
+        ("print x >>d", "Is a directory: d"),
+        ("print x >f/a", "Not a directory: f/a"),
+        (": <f/a", "Not a directory: f/a"),
+        ("setopt noclobber; print x >d", "File exists: d"),
+        ("setopt noclobber; print x >f", "File exists: f"),
+        ("print x >&9", "9: Bad file descriptor"),
+        (
+            &format!("print x >{long}"),
+            &format!("File name too long: {long}"),
+        ),
+    ] {
+        let (status, out, err) = eval_at(source, dir.path());
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}");
+        assert_eq!(err, format!("zsh:1: {text}\n"), "{source}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_loop_is_named_without_the_error_number() {
+    let dir = tempdir().unwrap();
+    std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+    let (_, _, err) = eval_at("print x >loop", dir.path());
+    assert_eq!(err, "zsh:1: Too many levels of symbolic links: loop\n");
 }
 
 #[cfg(unix)]
@@ -6761,7 +6797,7 @@ fn descriptors_are_ordered_scoped_and_shared() {
     expect("print one >a >b; <a <b", 0, "one\none\n");
     let (s, out, err) = eval("print no 4>&- >&4; print $?");
     assert_eq!((s.last, out.as_str()), (0, "1\n"));
-    assert!(err.contains("bad file descriptor"));
+    assert!(err.contains("4: Bad file descriptor"));
 }
 #[test]
 fn heredocs_bind_by_index_and_definition_time() {
@@ -7364,11 +7400,41 @@ fn highlight_unknown_groups_leave_other_attributes_intact() {
     );
 }
 
+/// A terminfo database whose entries give a colour count and nothing else.
+fn terminfo_database(terminals: &[(&str, u16)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, colors) in terminals {
+        let mut names = name.as_bytes().to_vec();
+        names.push(0);
+        let mut entry = Vec::new();
+        for v in [0x11a, names.len() as u16, 0, 14, 0, 0] {
+            entry.extend(v.to_le_bytes());
+        }
+        entry.extend(names);
+        if entry.len() % 2 == 1 {
+            entry.push(0);
+        }
+        for i in 0..14 {
+            entry.extend(if i == 13 { *colors } else { 0xffff }.to_le_bytes());
+        }
+        let sub = dir.path().join(&name[..1]);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(name), entry).unwrap();
+    }
+    dir
+}
+
 #[test]
 fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
-    expect(
-        r#"unset COLORTERM
+    let dir = terminfo_database(&[
+        ("xterm-256color", 256),
+        ("xterm-88color", 88),
+        ("xterm-direct", 32767),
+    ]);
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let script = r#"unset COLORTERM
         TERM=xterm-256color
+        typeset -a .term.extensions=(truecolor)
         print -r -- ${(%):-'%F{#ff0000}r%f %K{#01ab03}g%k'}
         zmodload zsh/nearcolor
         print -r -- ${(%):-'%F{#ff0000}r%f %K{#01ab03}g%k'}
@@ -7383,7 +7449,9 @@ fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
         print -r -- ${(%):-'%F{#ff0000}r%f'}
         TERM=xterm-256color
         zmodload -u zsh/nearcolor
-        print -r -- ${(%):-'%F{#ff0000}r%f'}"#,
+        print -r -- ${(%):-'%F{#ff0000}r%f'}"#;
+    expect(
+        &format!("export TERMINFO='{root}'; {script}"),
         0,
         concat!(
             "\x1b[38;2;255;0;0mr\x1b[39m \x1b[48;2;1;171;3mg\x1b[49m\n",
@@ -9246,6 +9314,99 @@ fn termcap_parameter_reads_strings_and_colours_from_terminfo() {
         ),
         0,
         "1 256\n^[[m\n\x1b[m",
+    );
+}
+
+#[test]
+fn prompt_styles_need_a_terminal_that_shows_them() {
+    // zz9 stands in no database and belongs to no family.
+    expect(
+        "for TERM in dumb zz9; do print -rP '%B%S%U%F{red}%K{4}x%f%k%u%s%b%E%F{#ff0000}y'; done; \
+         TERM=xterm; print -rP '%B%F{red}x%f%b'",
+        0,
+        "xy\nxy\n\x1b[1m\x1b[31mx\x1b[39m\x1b[22m\n",
+    );
+}
+
+#[test]
+fn echoti_fills_in_parameters() {
+    let (_, out, err) = eval(
+        "zmodload zsh/terminfo; TERM=xterm; echoti cup 3 4; echoti setaf 2; echoti colors 3; \
+         [[ $(echoti setaf 2) == ${(%):-%2F} ]]; print $?; echoti; print $?; \
+         echoti cup 1 2 3 4 5 6 7 8 9 10; print $?",
+    );
+    assert_eq!(out, "\x1b[4;5H\x1b[32m8\n0\n1\n1\n");
+    assert_eq!(
+        err,
+        "zsh:echoti:1: not enough arguments\nzsh:echoti:1: too many arguments\n"
+    );
+}
+
+#[test]
+fn a_hex_colour_loads_nearcolor_unless_the_terminal_has_truecolor() {
+    // A compiled entry, so that every host knows the terminal.
+    let dir = terminfo_database(&[("qq", 256)]);
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    expect(
+        &format!(
+            r#"unset COLORTERM; export TERMINFO='{root}' TERM=qq
+            loaded() {{ print ${{+modules[zsh/nearcolor]}} }}
+            typeset -a .term.extensions=(truecolor)
+            print -r -- ${{(%):-'%F{{#f00}}'}}; loaded
+            .term.extensions=(-truecolor)
+            print -r -- ${{(%):-'%F{{red}}'}}; loaded
+            print -r -- ${{(%):-'%F{{#f00}}%K{{#0f0}}'}}; loaded
+            .term.extensions=(truecolor)
+            print -r -- ${{(%):-'%F{{#f00}}'}}"#
+        ),
+        0,
+        concat!(
+            "\x1b[38;2;255;0;0m\n0\n",
+            "\x1b[31m\n0\n",
+            "\x1b[38;5;196m\x1b[48;5;46m\n1\n",
+            "\x1b[38;2;255;0;0m\n",
+        ),
+    );
+}
+
+#[test]
+fn terminfo_parameter_gives_flags_and_numbers() {
+    // Legacy magic, one flag short of am's neighbours, 14 numbers, no strings.
+    let mut entry = Vec::new();
+    for v in [0x11au16, 3, 2, 14, 0, 0] {
+        entry.extend(v.to_le_bytes());
+    }
+    entry.extend(b"qq\0\0\x01\0");
+    for i in 0..14u16 {
+        entry.extend(if i == 13 { 88u16 } else { 0xffff }.to_le_bytes());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("q")).unwrap();
+    std::fs::write(dir.path().join("q").join("qq"), entry).unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let (_, out, err) = eval(&format!(
+        "zmodload zsh/terminfo; export TERMINFO='{root}' TERM=qq; \
+         print $terminfo[colors] $((terminfo[colors]+1)) $terminfo[am] $terminfo[bw] \
+         $terminfo[lines] ${{+terminfo[it]}} ${{+terminfo[clear]}} ${{terminfo[(I)colo*]}}; \
+         echoti colors; echoti am; echoti it; print $?; \
+         TERM=qr; print ${{+terminfo[colors]}}; echoti colors; print $?"
+    ));
+    assert_eq!(out, "88 89 yes no 24 0 0 colors\n88\nyes\n1\n0\n1\n");
+    assert_eq!(err, "zsh:echoti:1: no such terminfo capability: it\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn terminfo_describes_the_console_without_a_database() {
+    let (_, out, err) = eval(
+        "unset TERMINFO TERMINFO_DIRS TERM; zmodload zsh/terminfo; \
+         print $terminfo[colors] $terminfo[am] ${(V)terminfo[kRIT5]}; \
+         TERM=xterm; print $terminfo[colors]; TERM=dumb; print $#terminfo; \
+         TERM=; print $#terminfo",
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        ("256 yes ^[[1;5C\n8\n0\n0\n", "")
     );
 }
 

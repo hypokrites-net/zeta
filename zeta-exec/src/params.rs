@@ -154,12 +154,6 @@ impl Variables {
         self.get(name)?;
         Some(Arc::make_mut(Node::value_mut(self.0.as_mut()?, name)))
     }
-    pub(super) fn get_or_default(&mut self, name: &str) -> &mut Parameter {
-        if !self.contains_key(name) {
-            self.insert(name.into(), Parameter::default());
-        }
-        Arc::make_mut(Node::value_mut(self.0.as_mut().unwrap(), name))
-    }
 
     /// Skip an entire identical subtree when producing a standby delta.
     #[cfg(any(windows, target_os = "linux"))]
@@ -309,6 +303,11 @@ pub(super) fn startup_specials(
         ));
     }
     specials
+}
+
+/// The integers that follow the terminal's size.
+pub(super) fn terminal_dimension(name: &str) -> bool {
+    matches!(name, "COLUMNS" | "LINES")
 }
 
 pub(super) fn imported_integer(bytes: &[u8]) -> i64 {
@@ -2375,6 +2374,19 @@ impl Shell<'_> {
                     if name == "HISTSIZE" {
                         self.history.settings.size = n as usize;
                         self.history.resize();
+                    }
+                }
+                // Without a size of its own the terminal's applies.
+                "COLUMNS" | "LINES"
+                    if !param.hide_special
+                        && matches!(param.numeric_value, Some(arithmetic::Number::Int(..=0))) =>
+                {
+                    if let (Numeric::Integer(base), Some((cols, rows))) =
+                        (param.number, self.window)
+                    {
+                        let n = (if name == "COLUMNS" { cols } else { rows }) as i64;
+                        param.numeric_value = Some(arithmetic::Number::Int(n));
+                        data = Data::Scalar(self.integer_text(n, base, true).into_bytes());
                     }
                 }
                 "SECONDS" => {

@@ -635,6 +635,106 @@ fn file_list_and_menu_survive_a_reporting_widget_redraw() {
 }
 
 #[test]
+fn terminal_dimensions_stay_integers_with_their_attributes() {
+    let mut s = session();
+    let size = |s: &mut Interactive, size| s.shell.editor_dimensions(size);
+    size(&mut s, (80, 24));
+    eval(
+        &mut s,
+        "print $((COLUMNS-5)) $((LINES-1)) ${(t)COLUMNS} ${(t)LINES}; \
+         typeset -x COLUMNS; typeset -i16 LINES",
+    );
+    size(&mut s, (100, 30));
+    eval(
+        &mut s,
+        "print $COLUMNS $LINES $((LINES-1)) ${(t)COLUMNS}; typeset +x COLUMNS; typeset -i10 LINES",
+    );
+    assert_eq!(s.shell.environment.get("COLUMNS"), None);
+    size(&mut s, (90, 31));
+    assert_eq!(s.shell.environment.get("COLUMNS"), None);
+    assert_eq!(
+        output(&s, 1),
+        "75 23 integer-special integer-special\n100 16#1E 29 integer-export-special\n"
+    );
+}
+
+#[test]
+fn an_exported_terminal_dimension_reaches_the_environment() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(&mut s, "export COLUMNS");
+    s.shell.editor_dimensions((100, 24));
+    assert_eq!(s.shell.environment.get("COLUMNS"), Some("100".as_ref()));
+}
+
+#[test]
+fn an_assigned_terminal_dimension_stands_until_a_resize_or_a_foreground_job() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(&mut s, "COLUMNS=30+10; LINES=0; print $COLUMNS $LINES");
+    s.shell.editor_dimensions((80, 24));
+    eval(
+        &mut s,
+        "print $COLUMNS; COLUMNS=-3; print $COLUMNS; COLUMNS=41",
+    );
+    s.shell.editor_dimensions((80, 25));
+    eval(&mut s, "print $COLUMNS $LINES; COLUMNS=42");
+    s.shell.window_stale = true;
+    s.shell.editor_dimensions((80, 25));
+    eval(&mut s, "print $COLUMNS");
+    assert_eq!(output(&s, 1), "40 24\n40\n80\n80 25\n80\n");
+}
+
+#[test]
+fn an_unset_terminal_dimension_stays_unset_and_keeps_its_type() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(&mut s, "export COLUMNS; unset COLUMNS");
+    s.shell.editor_dimensions((100, 24));
+    eval(
+        &mut s,
+        "print ${+COLUMNS} \"$COLUMNS\"; COLUMNS=30; print $COLUMNS ${(t)COLUMNS}",
+    );
+    assert_eq!(output(&s, 1), "0 \n30 integer-export-special\n");
+}
+
+#[test]
+fn a_local_terminal_dimension_is_an_integer_with_the_outer_value() {
+    let mut s = session();
+    s.shell.editor_dimensions((80, 24));
+    eval(
+        &mut s,
+        "f() { local COLUMNS=3+4 LINES; print $COLUMNS $LINES ${(t)LINES}; }; f; print $COLUMNS; \
+         g() { local -h COLUMNS=q; print $COLUMNS ${(t)COLUMNS}; }; g; print $COLUMNS",
+    );
+    assert_eq!(
+        output(&s, 1),
+        "7 24 integer-local-special\n80\nq scalar-local\n80\n"
+    );
+}
+
+#[test]
+fn terminfo_gives_the_size_of_the_terminal() {
+    let mut s = session();
+    s.shell.editor_dimensions((101, 33));
+    eval(
+        &mut s,
+        "zmodload zsh/terminfo; TERM=xterm; print $terminfo[cols] $terminfo[lines]",
+    );
+    assert_eq!(output(&s, 1), "101 33\n");
+}
+
+#[test]
+fn precmd_sees_the_terminal_size_at_the_first_prompt() {
+    let mut s = session();
+    eval(&mut s, "precmd() { print $((COLUMNS-1)) $((LINES-1)) }");
+    let mut t = Scripted::default();
+    t.keys(b"\x04");
+    s.edit(&mut t).unwrap();
+    assert_eq!(output(&s, 1), "39 7\n");
+}
+
+#[test]
 fn ignored_suffix_stays_right_of_the_cursor_when_menu_completion_starts() {
     let mut s = session();
     eval(

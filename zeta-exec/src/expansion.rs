@@ -2701,6 +2701,7 @@ impl Shell<'_> {
                 | "widgets"
                 | "options"
                 | "mapfile"
+                | "terminfo"
                 | ".zle.hlgroups"
                 | ".zle.sgr"
                 | ".zle.esc"
@@ -2777,6 +2778,7 @@ impl Shell<'_> {
                             self.mapfile_read(&key)
                         }
                     }
+                    "terminfo" => self.terminal_entry().get(&key).cloned(),
                     ".zle.hlgroups" => self.hlgroups.get(&key).cloned(),
                     ".zle.sgr" => self.hlgroup_sgr(&key),
                     ".zle.esc" => self.hlgroup_esc(&key),
@@ -3571,7 +3573,10 @@ impl Shell<'_> {
             if param.exported {
                 text.push_str("-export");
             }
-            if special || param.database.is_some() {
+            if special
+                || param.database.is_some()
+                || params::terminal_dimension(name) && !param.hide_special
+            {
                 text.push_str("-special");
             }
             if param.unique {

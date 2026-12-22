@@ -160,7 +160,13 @@ impl Fault {
             io::ErrorKind::NotFound => "No such file or directory".into(),
             io::ErrorKind::PermissionDenied => "Permission denied".into(),
             io::ErrorKind::NotADirectory => "Not a directory".into(),
-            _ => e.to_string(),
+            _ => {
+                let text = e.to_string();
+                match text.split_once(" (os error ") {
+                    Some((text, _)) => text.into(),
+                    None => text,
+                }
+            }
         };
         Self {
             path_start: Some(msg.len() + 2),
@@ -302,6 +308,14 @@ struct Runtime {
     continuation: bool,
     inherited_jobs: bool,
     fd_handlers: Shared<BTreeMap<i32, (Vec<u8>, bool)>>,
+    /// The terminal size last given to COLUMNS and LINES.
+    window: Option<(usize, usize)>,
+    /// A foreground job ended since: the next prompt reads the size again,
+    /// over a value the user assigned.
+    window_stale: bool,
+    /// A hex colour loaded zsh/nearcolor, not the user. It then gives way to
+    /// a terminal that turns out to have truecolor.
+    nearcolor_autoloaded: bool,
     host: Option<signals::Host>,
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
@@ -958,6 +972,9 @@ fn runtime_from_environment(
         continuation: false,
         inherited_jobs: false,
         fd_handlers: Default::default(),
+        window: None,
+        window_stale: false,
+        nearcolor_autoloaded: false,
         host: None,
         #[cfg(windows)]
         signal_target: None,
