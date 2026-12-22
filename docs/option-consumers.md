@@ -70,17 +70,18 @@ other programs reach a waiting shell). `privileged` there only skips the
 user's startup files. With an empty prompt on piped input, `promptsp` writes
 no mark because zeta shows no prompt there either.
 
-These 6 names remain state only. Scripts can inspect their values, but
+`autonamedirs` registers global scalar paths in interactive shells, and
+`pathdirs` searches PATH for relative command and source paths with a slash (T1645).
+
+These 4 names remain state only. Scripts can inspect their values, but
 setting them does not activate the corresponding shell behavior.
 
 ```text
-autonamedirs combiningchars globcomplete mailwarning pathdirs singlelinezle
+combiningchars globcomplete mailwarning singlelinezle
 ```
 
 | Name | zsh 5.9.3 | Why it is left |
 |---|---|---|
-| `autonamedirs` | A parameter set to an absolute path names that directory at once | T1645 |
-| `pathdirs` | A command with a slash is also looked up below the `path` directories | T1645 |
 | `mailwarning` | Reports mail that was read since the last check | Zeta checks no mail (`MAIL`, `MAILPATH`, `MAILCHECK`) |
 | `globcomplete` | Completes a pattern to its matches through a menu | Zeta's completion does not match patterns |
 | `combiningchars` | Off, a combining character is shown as `<0301>` | Zeta always combines; the display has no such form |

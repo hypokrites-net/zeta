@@ -523,6 +523,7 @@ pub(crate) struct Parameter {
     // with the same name starts with the ordinary parameter defaults.
     pub live: bool,
     pub hide_value: bool,
+    pub named_directory: bool,
     pub reference_depth: Option<usize>,
     pub reference_upscope: bool,
     pub reference_expired: bool,
@@ -1510,7 +1511,7 @@ impl Shell<'_> {
         }
         self.store_single(name, param)
     }
-    pub(super) fn store_single(&mut self, name: &str, param: Parameter) -> Result<()> {
+    pub(super) fn store_single(&mut self, name: &str, mut param: Parameter) -> Result<()> {
         if param.exported && !param.unset && matches!(param.data, Data::Scalar(_)) {
             let mut bytes = param.data.clone().scalar();
             match param.case {
@@ -1538,6 +1539,26 @@ impl Shell<'_> {
             // On Windows an array named "outer" shares an environment slot
             // with the exported scalar "OUTER". Only its scalar owns the slot.
             self.environment.remove(name);
+        }
+        let auto_name = self.options.contains_id(opt!("autonamedirs"));
+        if (auto_name || param.named_directory)
+            && self.options.contains_id(opt!("interactive"))
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
+        {
+            let key = name.as_bytes();
+            if auto_name || self.named_dirs.contains_key(key) {
+                if let Data::Scalar(bytes) = &param.data
+                    && !param.unset
+                    && param.number == Numeric::None
+                    && param.reference_depth.is_none()
+                    && let Some(path) = named_directory_path(bytes)
+                {
+                    self.named_dirs.insert(key.into(), path.into());
+                    param.named_directory = true;
+                } else if param.named_directory || matches!(param.data, Data::Scalar(_)) {
+                    self.named_dirs.remove(key);
+                }
+            }
         }
         self.update_prompt_peers(name, &param);
         self.variables.insert(name.to_owned(), param);
@@ -3057,6 +3078,19 @@ impl Shell<'_> {
             Data::Array(slice)
         }))
     }
+}
+
+fn named_directory_path(bytes: &[u8]) -> Option<&[u8]> {
+    let path = std::path::Path::new(word::native(bytes).ok()?);
+    if !(bytes.starts_with(b"/") || path.is_absolute()) || bytes.contains(&0) {
+        return None;
+    }
+    let end = if path.parent().is_some() {
+        bytes.iter().rposition(|&b| !directory_separator(b))? + 1
+    } else {
+        bytes.len()
+    };
+    Some(&bytes[..end])
 }
 
 pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {
