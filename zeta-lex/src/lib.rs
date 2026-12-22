@@ -171,6 +171,11 @@ impl<'a> Token<'a> {
 pub struct Error {
     pub offset: usize,
     pub message: String,
+    /// A failed inner parse can also invalidate the enclosing word.
+    pub context: Option<(usize, String)>,
+    pub previous_line: bool,
+    /// An unfinished substitution has no independent inner diagnostic.
+    pub incomplete: bool,
 }
 impl Error {
     pub fn is_nesting_limit(&self) -> bool {
@@ -181,7 +186,95 @@ impl Error {
         Self {
             offset,
             message: message.into(),
+            context: None,
+            previous_line: false,
+            incomplete: false,
         }
+    }
+
+    pub fn diagnostic(&self, name: &str, source: &str, numbered: bool) -> String {
+        let prefix = |offset: usize, previous: bool| {
+            let line = 1 + source[..offset].matches('\n').count() - usize::from(previous);
+            if numbered && line > 0 {
+                format!("{name}:{line}")
+            } else {
+                name.to_owned()
+            }
+        };
+        let mut out = format!(
+            "{}: {}",
+            prefix(self.offset, self.previous_line),
+            self.message
+        );
+        if let Some((offset, context)) = &self.context {
+            out.push_str(&format!("\n{}: {context}", prefix(*offset, false)));
+        }
+        out
+    }
+
+    pub fn near(offset: usize, raw: &str, encoding: SourceEncoding) -> Self {
+        // The fork clips the internal token to 20 bytes before rendering
+        // control bytes. NUL and shell metacharacters take two bytes each.
+        let mut bytes = Vec::with_capacity(24);
+        let mut chars = raw.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.next_if_eq(&'\n').is_some() {
+                continue;
+            }
+            if c == '\n' {
+                break;
+            }
+            let single = [c as u8];
+            let mut buf = [0; 4];
+            let octets = match encoding {
+                SourceEncoding::SingleByte => &single[..],
+                SourceEncoding::Utf8 => c.encode_utf8(&mut buf).as_bytes(),
+            };
+            for &b in octets {
+                if b == 0 || (0x83..=0xa2).contains(&b) {
+                    bytes.extend([0x83, b ^ 0x20]);
+                } else {
+                    bytes.push(b);
+                }
+            }
+            if bytes.len() >= 20 {
+                break;
+            }
+        }
+        let mut near = String::new();
+        for chunk in bytes[..bytes.len().min(20)].utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if c.is_control() {
+                    visible_byte(&mut near, c as u8);
+                } else {
+                    near.push(c);
+                }
+            }
+            for &b in chunk.invalid() {
+                visible_byte(&mut near, b);
+            }
+        }
+        if bytes.len() >= 20 {
+            near.push_str("...");
+        }
+        if near.is_empty() {
+            Self::new(offset, "parse error")
+        } else {
+            Self::new(offset, format!("parse error near `{near}'"))
+        }
+    }
+}
+
+fn visible_byte(out: &mut String, byte: u8) {
+    if byte >= 128 {
+        out.push_str("\\M-");
+    }
+    let low = byte & 127;
+    if low.is_ascii_control() {
+        out.push('^');
+        out.push(char::from(low ^ 64));
+    } else {
+        out.push(char::from(low));
     }
 }
 
@@ -335,7 +428,7 @@ impl<'a> Lexer<'a> {
         self.pos += n;
         self.token(start, kind)
     }
-    pub fn next(&mut self, context: Context) -> Result<Token<'a>> {
+    fn skip_blanks(&mut self) {
         loop {
             let s = self.rest();
             if s.starts_with([' ', '\t']) {
@@ -350,6 +443,9 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+    }
+    pub fn next(&mut self, context: Context) -> Result<Token<'a>> {
+        self.skip_blanks();
         let start = self.pos;
         let s = self.rest();
         if s.is_empty() {

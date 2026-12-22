@@ -55,7 +55,7 @@ impl<'a> Parser<'a> {
         }
         let first = self.pop(Cond)?;
         if first.kind != Kind::Word || first.raw == "]]" {
-            return Err(unexpected(first));
+            return Err(self.unexpected(first));
         }
         self.cond_lines()?;
         let op = self.peek(Cond)?;
@@ -65,6 +65,11 @@ impl<'a> Parser<'a> {
         self.pop(Cond)?;
         while self.eat(Pattern, "\n")? {}
         let right = self.peek(Pattern)?;
+        let comparison = matches!(op.raw, "<" | ">");
+        let operand = right.kind == Kind::Word && right.raw != "]]";
+        if comparison && !operand {
+            return Err(self.unexpected(right));
+        }
         let unary = op.raw.starts_with('-') && op.raw.len() == 2;
         if unary {
             if first.raw.starts_with('-') && first.raw.len() > 1 {
@@ -74,12 +79,24 @@ impl<'a> Parser<'a> {
                 });
             }
             return Err(Error::new(
-                first.start,
+                right.start,
                 format!("parse error: condition expected: {}", first.raw),
             ));
         }
-        if right.kind == Kind::Word && right.raw != "]]" {
+        if operand {
             self.pop(Pattern)?;
+            self.cond_lines()?;
+            let next = self.peek(Cond)?;
+            if !comparison
+                && next.kind == Kind::Word
+                && next.raw != "]]"
+                && !first.raw.starts_with('-')
+            {
+                return Err(Error::new(
+                    next.start,
+                    format!("condition expected: {}", first.raw),
+                ));
+            }
             if matches!(op.raw, "=" | "==" | "!=" | "=~" | "<" | ">") || op.raw.starts_with('-') {
                 return Ok(Condition::Binary {
                     left: first.raw,
@@ -90,7 +107,7 @@ impl<'a> Parser<'a> {
         }
         if first.raw.starts_with('-') && first.raw.len() > 1 {
             let mut arguments = vec![op.raw];
-            if right.kind == Kind::Word && right.raw != "]]" {
+            if operand {
                 arguments.push(right.raw);
                 while self.peek(Cond)?.kind == Kind::Word && self.peek(Cond)?.raw != "]]" {
                     arguments.push(self.pop(Cond)?.raw);
@@ -102,11 +119,12 @@ impl<'a> Parser<'a> {
             });
         }
         Err(Error::new(
-            op.start,
-            format!(
-                "condition expected: {}",
-                if right.raw == "]]" { first.raw } else { op.raw }
-            ),
+            right.start,
+            if operand {
+                format!("condition expected: {}", op.raw)
+            } else {
+                format!("parse error: condition expected: {}", first.raw)
+            },
         ))
     }
 }
