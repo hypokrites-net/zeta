@@ -400,6 +400,12 @@ S	_c() { compadd -p 'a b' -P '&' -- foo }	demo 	^T	demo &a\ bfoo |14|
 S	_c() { compadd -i '(' -I ')' -- foo }	demo 	^T	demo (foo) |11|
 S	_c() { compadd -Q -S ' ' -- 'a b' }	demo 	^T	demo a b |9|
 S	_c() { compadd -S '; ' -- foo }	demo f bar	^A\ef\ef^B^T	demo foo;  bar|10|
+S	_c() { compadd -- foo; compadd -J x -- foo }	demo f	^T	demo foo |9|
+S	_c() { compadd -- foo; compadd -J x -- foo }	demo f	^T 	demo foo |9|
+S	_c() { compadd -- foo; compadd -J x -- foo }	demo f	^T^M	demo foo|8|
+S	_c() { compadd -- foo; compadd -J x -- foo }	demo f	^N	demo foo |9|
+S	_c() { compadd -- foo; compadd -J x -- foo fob }	demo f	^T	demo fo|7|
+S	_c() { compadd -- foo; compadd -J x -- foo fob }	demo f	^N^N^Nx	demo foox|9|
 V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f	a	^T	foo |4|[a:1:command:1:f:f]
 V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f	a	^T^T	foo foo |8|[a:1:command:1:f:f][a:1:command:2::foo ]
 V	_c() { note "$compstate[vared]:${+compstate[vared]}:$compstate[context]:$CURRENT:$PREFIX:$words"; compadd -- foo }; a=f	a	^L	f|1|[a:1:command:1:f:f]
@@ -558,3 +564,6 @@ G	_c() { compadd -a n; : }	demo 	^P	||demo |5|
 G	_c() { local -a n=(z y); compadd -a n; compadd -- x }	demo 	^P	x y z||demo x y z |11|
 G	_c() { local -A h=(z 1 y 2); compadd -k h }	demo 	^P	y z||demo y z |9|
 G	_c() { compadd -S ' &' -- b 'a c' }	demo 	^P	a\ c b||demo a\ c & b &|15|
+G	_c() { local -a d=(z y x w v); compadd -J x -o -d d -- b a10 c a9 a }	demo 	^P	v y w z x||demo a a10 a9 b c |18|
+G	_c() { local -a d=(z y x w v); compadd -V x -o -d d -- b a10 c a9 a }	demo 	^P	v y w z x||demo a a10 a9 b c |18|
+G	_c() { local -a d=(z y x w v); compadd -Q -J x -d d -o -- b a10 c a9 a }	demo 	^P	v y w z x||demo a a10 a9 b c |18|
