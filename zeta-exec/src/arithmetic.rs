@@ -490,6 +490,10 @@ impl<'a> Parser<'a, '_, '_> {
                 .strip_prefix(')')
                 .ok_or_else(|| bad("')' expected"))?;
             n
+        } else if let Some(tail) = self.rest.strip_prefix('?') {
+            // In operand position, zsh reads ? as the previous shell status.
+            self.rest = tail;
+            Operand::Number(Int(i64::from(self.shell.last)))
         } else if let Some(op @ ("++" | "--" | "!" | "~" | "+" | "-")) = operator(self.rest) {
             self.rest = &self.rest[op.len()..];
             let v = self.expr(16, active, depth + 1)?;

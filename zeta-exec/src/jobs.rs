@@ -2568,9 +2568,12 @@ impl Shell<'_> {
             self.job_warning_delay = 2;
         }
         self.jobs.observe();
+        let interactive = self.options.contains_id(opt!("interactive"));
         // Noninteractive shells have no prompt loop to collect completed
-        // jobs. Keep their wait statuses, but omit them from the listing.
-        if name == "jobs" && !self.options.contains_id(opt!("interactive")) && !self.inherited_jobs
+        // jobs. Keep their PID statuses when listing or resolving jobspecs.
+        if !interactive
+            && !self.inherited_jobs
+            && (name == "jobs" || name == "wait" && args.iter().any(|s| s.parse::<u32>().is_err()))
         {
             let finished = self
                 .jobs
@@ -2592,19 +2595,21 @@ impl Shell<'_> {
             for &s in args {
                 match self.jobs.resolve(s) {
                     Ok(i) => ids.push(Target::Live(i)),
-                    Err(_) if name == "wait" => {
-                        if let Some(job) = self.jobs.recent_job(s) {
+                    Err(error) if name == "wait" => {
+                        let pid = s.parse::<u32>().ok();
+                        if (interactive || pid.is_some())
+                            && let Some(job) = self.jobs.recent_job(s)
+                        {
                             ids.push(Target::Finished(job));
                             continue;
                         }
                         if self.options.contains_id(opt!("posixbuiltins")) {
                             return Ok(127);
                         }
-                        let message = match s.strip_prefix('%') {
-                            None => format!("pid {s} is not a child of this shell"),
-                            Some("%" | "+" | "-" | "") => format!("{s}: no such job"),
-                            Some(n) if n.parse::<usize>().is_ok() => format!("{s}: no such job"),
-                            Some(text) => format!("job not found: {text}"),
+                        let message = match (pid, s) {
+                            (Some(pid), _) => format!("pid {pid} is not a child of this shell"),
+                            (None, "%") => "%%: no such job".into(),
+                            (None, _) => error.message,
                         };
                         return Err(Fault {
                             code: 127,
@@ -3068,14 +3073,19 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct Simulated {
+    pub(super) struct Simulated {
         pid: u32,
         event: Arc<Mutex<Option<JobState>>>,
         trace: Arc<Mutex<Vec<&'static str>>>,
         on_resume: Option<JobState>,
     }
     impl Simulated {
-        fn insert(table: &mut Table, pid: u32, name: &str, on_resume: Option<JobState>) -> Self {
+        pub(super) fn insert(
+            table: &mut Table,
+            pid: u32,
+            name: &str,
+            on_resume: Option<JobState>,
+        ) -> Self {
             let child = Self {
                 pid,
                 event: Arc::default(),
@@ -3091,7 +3101,7 @@ mod tests {
             table.spawned(id);
             child
         }
-        fn emit(&self, state: JobState) {
+        pub(super) fn emit(&self, state: JobState) {
             assert!(self.event.lock().unwrap().replace(state).is_none());
         }
     }
@@ -4375,3 +4385,7 @@ mod substitution_routes {
 #[cfg(test)]
 #[path = "tests/columns_lines.rs"]
 mod columns_lines;
+
+#[cfg(test)]
+#[path = "tests/a05_execution.rs"]
+mod a05_execution;

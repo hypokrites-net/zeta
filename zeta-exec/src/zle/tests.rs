@@ -2560,7 +2560,14 @@ fn check_clipboard_output(keys: &str, payload: &str, expected: &str) {
     // On a shared terminal, editor control sequences must stay off output lines.
     let transcript = output(&s, 1);
     let (_, editing) = transcript.split_once('\r').unwrap();
-    let lines = editing.replace('\r', "");
+    let mut lines = editing.replace('\r', "");
+    if cfg!(windows) {
+        // The blank cell belongs to the prompt there. It follows a clipboard
+        // query and a reset, which the console takes and does not print.
+        lines = lines
+            .replace("\x1b]52;p;?\x1b\\", "")
+            .replace("\x1b[0m ", " ");
+    }
     let output: Vec<_> = lines
         .lines()
         .filter(|line| !line.starts_with(' '))
@@ -2793,7 +2800,8 @@ fn terminal_query_foot_and_fragmented_console_input() {
         let (_, transcript) = t
             .output
             .split_at(t.output.iter().position(|&b| b == b'\r').unwrap() + 1);
-        assert!(transcript.starts_with(b" \r"));
+        let blank: &[u8] = if cfg!(windows) { b"\x1b[0m " } else { b" \r" };
+        assert!(transcript.starts_with(blank));
         assert_eq!(
             output(&s, 1),
             "typeset .term.id=foot\ntypeset .term.fg='#000000'\ntypeset .term.bg='#ffffdd'\ntypeset .term.version=1.20.2\ntypeset .term.mode=light\ntypeset -a .term.extensions=( -bracketed-paste -integration modkeys-kitty truecolor )\n"

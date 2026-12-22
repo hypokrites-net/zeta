@@ -2900,7 +2900,11 @@ impl Shell<'_> {
             }
         };
         let mut separate = name == "@" || flags.contains('@');
-        if !indexed
+        // KSH_ARRAYS supplies an implicit index for a parameter lookup.
+        // Nested expansions and substitutions already produced their words.
+        if !nested
+            && !command
+            && !indexed
             && !rest.starts_with('[')
             && self.options.contains_id(opt!("ksharrays"))
             && !matches!(name, "@" | "*")

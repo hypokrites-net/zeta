@@ -1,7 +1,7 @@
 use std::{
     env,
     ffi::OsString,
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read, Write},
 };
 use zeta_parse::{decode_source, parse};
 
@@ -217,7 +217,13 @@ fn run(
     startup.posix_builtins = posix_builtins;
     startup.sh_word_split = sh_word_split;
     startup.options = options;
-    let io_error = |e: io::Error| (1, e.to_string());
+    let io_error = |e: io::Error| {
+        if zeta_exec::closed_windows_pipe(&e) {
+            (141, String::new())
+        } else {
+            (1, e.to_string())
+        }
+    };
     let mut inspect =
         |ast: &zeta_parse::ast::Script<'_>, source: &zeta_parse::DecodedSource<'_>, name: &str| {
             let mut status = 0;
@@ -281,7 +287,7 @@ fn run(
                     break;
                 }
             }
-            let count = reader.read_until(b'\n', &mut buffer).map_err(io_error)?;
+            let count = zeta_exec::read_cooked_line(&mut reader, &mut buffer).map_err(io_error)?;
             if count == 0 && buffer.is_empty() {
                 if io::stdin().is_terminal() && !session.confirm_eof().map_err(io_error)? {
                     continue;
@@ -372,6 +378,7 @@ fn main() {
             .and_then(zeta_exec::execute_worker);
         match status {
             Ok(code) => std::process::exit(code),
+            Err(e) if zeta_exec::closed_windows_pipe(&e) => std::process::exit(141),
             Err(e) => {
                 eprintln!("zeta: {e}");
                 std::process::exit(1);
@@ -387,7 +394,9 @@ fn main() {
     match result {
         Ok(status) => std::process::exit(status),
         Err((code, msg)) => {
-            eprintln!("{msg}");
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
             std::process::exit(i32::from(code))
         }
     }
