@@ -43,25 +43,27 @@ impl Editor {
         }
         for _ in 0..count {
             match w {
-                "backward-char" => p = p.saturating_sub(1),
-                "forward-char" => p = (p + 1).min(len),
+                "backward-char" => p = l.backward(p, 1, self.combining),
+                "forward-char" => p = l.forward(p, 1, self.combining),
                 "vi-backward-char" => {
                     if p == l.bol(p) {
                         // Keep the empty-line key silent. A nested widget
                         // still needs the failure status for a blocked motion.
                         return len == 0 && !operator && self.dispatch == Dispatch::Key;
                     }
-                    p = p.saturating_sub(count).max(l.bol(p));
+                    p = l.backward(p, count, self.combining).max(l.bol(p));
                     break;
                 }
                 "vi-forward-char" => {
-                    let limit = l
-                        .eol(p)
-                        .saturating_sub(usize::from(self.map == "vicmd" && !operator));
+                    let limit = l.backward(
+                        l.eol(p),
+                        usize::from(self.map == "vicmd" && !operator),
+                        self.combining,
+                    );
                     if p >= limit {
                         return false;
                     }
-                    p = (p + count).min(limit);
+                    p = l.forward(p, count, self.combining).min(limit);
                     break;
                 }
                 "beginning-of-line" => {

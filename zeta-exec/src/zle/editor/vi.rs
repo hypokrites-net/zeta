@@ -6,7 +6,7 @@ impl Editor {
     pub(in crate::zle) fn clamp_vi(&mut self) {
         let l = &mut self.line;
         if self.map == "vicmd" && l.cursor == l.eol(l.cursor) && l.cursor > l.bol(l.cursor) {
-            l.cursor -= 1;
+            l.cursor = l.backward(l.cursor, 1, self.combining);
         }
     }
     pub(super) fn operate(&mut self, op: &str, mut range: Range<usize>, whole: bool) {

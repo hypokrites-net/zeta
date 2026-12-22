@@ -627,10 +627,6 @@ mod tests {
             got,
             [
                 (2, "zmodload zsh/nosuch: module not in zeta"),
-                (
-                    5,
-                    "option NO_GLOB_COMPLETE is kept as state only (no effect)"
-                ),
                 (5, "unknown option frobnicate"),
                 (6, "option pathdirs is kept as state only (no effect)"),
             ]

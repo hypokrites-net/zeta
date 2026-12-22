@@ -1487,6 +1487,40 @@ impl Shell<'_> {
         }
     }
 
+    // A pattern on Tab is normally expanded as a single edit. With
+    // GLOB_COMPLETE the same paths feed the regular menu and suffix code.
+    fn pattern_files(
+        &mut self,
+        pattern: String,
+        menu: bool,
+        fds: &Descriptors,
+    ) -> Option<Vec<String>> {
+        let mut paths = Vec::new();
+        // An unmatched literal (NO_NOMATCH) is not a candidate.
+        self.generate(
+            Vec::new(),
+            pattern.into_bytes(),
+            &mut glob::Group::default(),
+            &mut paths,
+            fds,
+        )
+        .ok()?;
+        let mut budget = CANDIDATE_BYTES;
+        let mut files = Vec::new();
+        for path in paths {
+            if path.is_empty() {
+                continue;
+            }
+            let mut name = String::from_utf8(path).ok()?;
+            if menu && !name.ends_with('/') && self.cwd.join(&name).is_dir() {
+                name.push('/');
+            }
+            retain_candidate(files.len(), &mut budget, name.len())?;
+            files.push(name);
+        }
+        Some(files)
+    }
+
     fn complete_matches(
         &mut self,
         base: &str,
@@ -1536,7 +1570,7 @@ impl Shell<'_> {
         let mut replay = None;
         if let Some(mut menu) = editor.menu.take()
             && (cycling
-                || (automenu || menu.deferred_list)
+                || (automenu || menu.deferred_list || !menu.pending)
                     && matches!(base, "complete-word" | "expand-or-complete"))
             && menu.line == editor.line.text
             && menu.cursor == editor.line.cursor
@@ -1570,6 +1604,12 @@ impl Shell<'_> {
             },
             None => context,
         };
+        let glob_complete = state.options.contains("globcomplete");
+        let raw = &ctx.words[ctx.current];
+        let pattern = ctx.quote.is_none()
+            && !raw.contains(['\'', '"'])
+            && glob::magic(raw.as_bytes(), state.options.contains("extendedglob"));
+        let glob_menu = glob_complete && pattern;
         // A word that completion itself wrote is not taken as exact while
         // AUTO_MENU is waiting for the next key.
         let mut exact_wanted = recexact;
@@ -1639,6 +1679,10 @@ impl Shell<'_> {
                     },
                 ),
                 (b"list".to_vec(), list_mode.join(" ").into_bytes()),
+                (
+                    b"pattern_match".to_vec(),
+                    if glob_complete { b"*".to_vec() } else { vec![] },
+                ),
                 (b"list_max".to_vec(), limit.to_string().into_bytes()),
                 (b"nmatches".to_vec(), b"0".to_vec()),
                 (
@@ -1738,7 +1782,37 @@ impl Shell<'_> {
                 matches.finish(columns, types, complist, colors.as_deref(), prompt)
             })
         } else {
-            let Some(mut matches) = self.legacy_matches(&ctx, true, true, fds)?.1 else {
+            let files = if pattern && (glob_complete || base.contains("expand-or-complete")) {
+                let mut source = raw.clone();
+                if glob_complete {
+                    let offset = source
+                        .char_indices()
+                        .nth(ctx.cursor - ctx.range.start)
+                        .map_or(source.len(), |(i, _)| i);
+                    source.insert(offset, '*');
+                }
+                let Some(files) = self.pattern_files(source, glob_complete, fds) else {
+                    return Ok(1);
+                };
+                if !glob_complete {
+                    if files.is_empty() {
+                        return Ok(1);
+                    }
+                    let mut value = Vec::new();
+                    for file in files {
+                        value.extend(ctx.render(&file, false, true).chars());
+                        value.push(' ');
+                    }
+                    let line = &mut self.editor.as_mut().unwrap().line;
+                    line.splice(ctx.range.clone(), &value);
+                    line.cursor = ctx.range.start + value.len();
+                    return Ok(0);
+                }
+                Some(files)
+            } else {
+                self.legacy_matches(&ctx, true, true, fds)?.1
+            };
+            let Some(mut matches) = files else {
                 self.editor.as_mut().unwrap().message = "Too many matches to complete".into();
                 return Ok(1);
             };
@@ -1799,7 +1873,7 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
-        cycling |= insert == "menu";
+        cycling |= insert == "menu" || glob_menu;
         // REC_EXACT: the only match that is the word as typed is accepted,
         // whatever else the word begins.
         let typed = format!("{}{}", ctx.prefix, ctx.suffix);
@@ -1944,7 +2018,8 @@ impl Shell<'_> {
         }
         editor.message.clear();
         if cycling && !unique {
-            if list && base != "menu-select" && insert == "menu" && !automenu_started {
+            if list && base != "menu-select" && (insert == "menu" || glob_menu) && !automenu_started
+            {
                 editor.listing = listing;
             }
             let menu = Menu {
@@ -2374,6 +2449,19 @@ impl Shell<'_> {
                 values.push(v.clone());
             }
         }
+        let pattern = if matching
+            && self.options.contains("globcomplete")
+            && glob::magic(
+                format!("{prefix}{suffix}").as_bytes(),
+                self.options.contains("extendedglob"),
+            )
+            && matches!(self.get("compstate"), Some(Data::Association(state))
+                if state.get(b"pattern_match".as_slice()).is_some_and(|value| !value.is_empty()))
+        {
+            Some(self.compile_pattern(format!("{prefix}*{suffix}").as_bytes())?)
+        } else {
+            None
+        };
         let mut indices = vec![];
         for (i, v) in values.iter().enumerate() {
             if matching && ignored_patterns.iter().any(|p| p.matches(v)) {
@@ -2386,6 +2474,11 @@ impl Shell<'_> {
                 word
             };
             let core = if !matching {
+                word.into_owned()
+            } else if let Some(pattern) = &pattern {
+                if !pattern.matches(format!("{match_prefix}{word}{match_suffix}").as_bytes()) {
+                    continue;
+                }
                 word.into_owned()
             } else if let Some(rendered) = matchers.complete(
                 &prefix,

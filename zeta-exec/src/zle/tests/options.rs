@@ -415,3 +415,149 @@ fn an_accepted_directory_loses_the_slash_completion_added() {
         assert_eq!(output(&s, 1), format!("{line}\n"), "{command}");
     }
 }
+
+#[test]
+fn mail_warning_uses_the_access_time_and_mailpath_takes_precedence() {
+    let dir = tempdir().unwrap();
+    let start = 1_700_000_000;
+    let later = std::time::UNIX_EPOCH + Duration::from_secs(start + 10);
+    fs::create_dir(dir.path().join("incoming")).unwrap();
+    for (name, accessed, modified) in [
+        ("incoming/letter", later, later),
+        ("inbox", later, later),
+        ("read", later + Duration::from_secs(1), later),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, "mail").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_accessed(accessed)
+                    .set_modified(modified),
+            )
+            .unwrap();
+    }
+    for (cmd, warning) in [
+        ("setopt", "The mail in read has been read.\n"),
+        ("unsetopt", ""),
+    ] {
+        let mut s = session();
+        s.shell.cwd = dir.path().to_owned();
+        let clock = crate::clock::ManualClock::new(start as i64);
+        s.shell.install_clock(clock.clone());
+        s.shell.mail_checked = start as i64;
+        eval(
+            &mut s,
+            &format!("unset MAILPATH; MAIL=inbox; MAILCHECK=0; {cmd} mailwarning"),
+        );
+        clock.add_wall(5);
+        s.cooked_precmd();
+        eval(&mut s, "MAILCHECK=5");
+        s.cooked_precmd();
+        assert_eq!(output(&s, 2), "");
+        clock.add_wall(1);
+        s.cooked_precmd();
+        eval(&mut s, "MAILCHECK=-1; MAILPATH='incoming?new $_'");
+        s.cooked_precmd();
+        eval(&mut s, "MAILPATH='inbox?new $_:read'");
+        clock.add_wall(6);
+        s.cooked_precmd();
+        // Both timestamps now precede the last check.
+        s.cooked_precmd();
+        assert_eq!(
+            output(&s, 2),
+            format!("You have new mail.\nnew incoming/letter\nnew inbox\n{warning}")
+        );
+    }
+}
+
+#[test]
+fn glob_complete_cycles_instead_of_expanding_the_pattern() {
+    for (setup, keys, expected) in [
+        ("unsetopt globcomplete", "x fo*ba?\t", "x foobar foobaz "),
+        ("setopt globcomplete", "x fo*ba?\t", "x foobar"),
+        ("setopt globcomplete", "x fo*ba?\t\t", "x foobaz"),
+        (
+            "unsetopt globcomplete; setopt menucomplete",
+            "x fo*ba?\t",
+            "x foobar foobaz ",
+        ),
+        (
+            "setopt globcomplete; unsetopt automenu",
+            "x fo*b\t\t",
+            "x foobaz",
+        ),
+        ("setopt globcomplete menucomplete", "x fo*b\t\t", "x foobaz"),
+        (
+            "setopt globcomplete completeinword",
+            "x fo?ar\x02\x02\t",
+            "x foobar ",
+        ),
+        ("setopt globcomplete", "x fo\t", "x fooba"),
+        (
+            "setopt globcomplete; W='foobar foobaz'",
+            "x fo*b\x17\x17",
+            "x foobaz",
+        ),
+        ("setopt globcomplete", "x fo\\*\t", "x fo\\*"),
+    ] {
+        let (mut s, dir) = completing(setup);
+        for name in ["foobar", "foobaz"] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        assert_eq!(typed(&mut s, keys).0, expected, "{setup} {keys:?}");
+    }
+}
+
+#[test]
+fn combining_chars_draw_and_move_with_the_base() {
+    for (cmd, shown, back, erased) in [
+        ("setopt", "e\u{301}\u{302}", 2, "x "),
+        ("unsetopt", "e<0301><0302>", 4, "x e\u{301}"),
+    ] {
+        let mut s = session();
+        eval(&mut s, &format!("{cmd} combiningchars"));
+        let text = "x e\u{301}\u{302}";
+        assert_eq!(typed(&mut s, &format!("{text}\x02")).1, back);
+        let mut t = Scripted::default();
+        eval(&mut s, "bindkey -v");
+        t.keys(format!("{text}Z\x1bh").as_bytes());
+        assert_eq!(play(&mut s, &mut t, true).1, back);
+        eval(&mut s, "bindkey -e");
+        assert_eq!(typed(&mut s, &format!("{text}\x7f")).0, erased);
+        assert_eq!(typed(&mut s, &format!("{text}\x02\x06")).1, 5);
+        assert_eq!(typed(&mut s, &format!("{text}\x02\x04")).0, erased);
+        let got = screen(&mut s, &format!("{text}…\x03"));
+        assert!(got.contains(shown), "{cmd} {got:?}");
+    }
+}
+
+#[test]
+fn single_line_zle_scrolls_and_returns_to_the_prompt() {
+    for cmd in ["setopt", "unsetopt"] {
+        let mut s = session();
+        eval(
+            &mut s,
+            &format!("PS1='P '; unsetopt promptsp; {cmd} singlelinezle"),
+        );
+        let got = screen(
+            &mut s,
+            ": 123456789012345678901234567890123456789012345…\x01…\x03",
+        );
+        if cmd == "setopt" {
+            assert!(got.contains("<890123456789012345"), "{got:?}");
+            assert!(
+                got.contains("P : 1234567890123456789012345678901234>"),
+                "{got:?}"
+            );
+        } else {
+            assert!(
+                got.contains("P : 123456789012345678901234567890123456789012345"),
+                "{got:?}"
+            );
+        }
+    }
+}

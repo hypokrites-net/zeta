@@ -469,6 +469,7 @@ struct Runtime {
     login_source: Option<Arc<dyn platform::LoginSource>>,
     sched_events: Vec<sched::Event>,
     watch_seen: Vec<platform::LoginRecord>,
+    mail_checked: i64,
     watch_checked: Option<i64>,
     watch_booted: bool,
     profile: BTreeMap<Vec<u8>, zprof::Entry>,
@@ -983,6 +984,7 @@ fn runtime_from_environment(
             },
         );
     }
+    let clock = clock::HostClock::host();
     Runtime {
         compile_dirs: Default::default(),
         no_cache: false,
@@ -1132,7 +1134,8 @@ fn runtime_from_environment(
         file_input: false,
         loops: 0,
         ancestor_loops: false,
-        clock: clock::HostClock::host(),
+        mail_checked: clock.wall_secs(),
+        clock,
         login_source: None,
         sched_events: Vec::new(),
         watch_seen: Vec::new(),

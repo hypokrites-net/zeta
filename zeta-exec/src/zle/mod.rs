@@ -203,18 +203,20 @@ pub(super) struct Redisplay {
     palette: Palette,
     /// TRANSIENT_RPROMPT: the line is done, take its right prompt away.
     no_right: bool,
+    combining: bool,
+    single_line: bool,
 }
 
 impl Redisplay {
     fn take(
         e: &mut Editor,
-        last_prompt: bool,
+        options: crate::builtins::ShellOptions,
         hlgroups: Option<std::sync::Arc<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>,
         palette: Palette,
     ) -> Self {
         e.deferred_paint = false;
         let mut listing = std::mem::take(&mut e.listing);
-        if last_prompt && !listing.is_empty() {
+        if options.contains("alwayslastprompt") && !listing.is_empty() {
             e.message = std::mem::take(&mut listing);
         }
         let status = if let Some(s) = &e.search {
@@ -244,6 +246,8 @@ impl Redisplay {
             hlgroups,
             palette,
             no_right: false,
+            combining: options.contains("combiningchars"),
+            single_line: options.contains("singlelinezle"),
         }
     }
 
@@ -282,6 +286,7 @@ impl Redisplay {
             key_span!(Regions);
             display.set_regions_with(&self.regions, self.hlgroups.as_deref(), &self.palette);
         }
+        display.set_view(self.combining, self.single_line);
         let right = if self.no_right { "" } else { right };
         display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
     }
@@ -611,18 +616,13 @@ impl Shell<'_> {
         if self.editor.is_none() {
             return Ok(());
         }
-        let last_prompt = self.options.contains("alwayslastprompt");
+        let options = self.options;
         let palette = self.region_palette();
         let hlgroups = self
             .modules
             .available('p', ".zle.hlgroups")
             .then(|| self.hlgroups.0.clone());
-        let frame = Redisplay::take(
-            self.editor.as_mut().unwrap(),
-            last_prompt,
-            hlgroups,
-            palette,
-        );
+        let frame = Redisplay::take(self.editor.as_mut().unwrap(), options, hlgroups, palette);
         Self::send_refresh(output, frame)
     }
 
@@ -1177,6 +1177,8 @@ impl Shell<'_> {
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         key_span!(Widget);
+        let combining = self.options.contains("combiningchars");
+        self.editor.as_mut().unwrap().combining = combining;
         let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
         let result = if let Some(f) = self.widgets.get(w).cloned() {
             self.call_function(&f, args, fds)
@@ -1870,7 +1872,7 @@ impl Interactive {
                         self.shell
                             .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
                     }
-                    let last_prompt = self.shell.options.contains("alwayslastprompt");
+                    let options = self.shell.options;
                     let palette = self.shell.region_palette();
                     let hlgroups = self
                         .shell
@@ -1880,7 +1882,7 @@ impl Interactive {
                     let e = self.shell.editor.as_mut().unwrap();
                     if !e.deferred_paint {
                         let done = e.result != Outcome::Editing || exiting;
-                        let mut frame = Redisplay::take(e, last_prompt, hlgroups, palette);
+                        let mut frame = Redisplay::take(e, options, hlgroups, palette);
                         frame.no_right = done && self.shell.options.contains("transientrprompt");
                         self.shell
                             .paint_frame(&self.fds, term, &frame, &mut paint)?;
@@ -2381,7 +2383,7 @@ impl Shell<'_> {
                 {
                     self.editor_hook("zle-line-pre-redraw", fds, term, &mut paint);
                 }
-                let last_prompt = self.options.contains("alwayslastprompt");
+                let options = self.options;
                 let palette = self.region_palette();
                 let hlgroups = self
                     .modules
@@ -2389,7 +2391,7 @@ impl Shell<'_> {
                     .then(|| self.hlgroups.0.clone());
                 let e = self.editor.as_mut().unwrap();
                 if !e.deferred_paint {
-                    let frame = Redisplay::take(e, last_prompt, hlgroups, palette);
+                    let frame = Redisplay::take(e, options, hlgroups, palette);
                     self.paint_frame(fds, term, &frame, &mut paint)?;
                 }
                 let e = self.editor.as_mut().unwrap();

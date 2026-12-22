@@ -288,9 +288,9 @@ pub(super) fn startup_specials(
             },
         ));
     }
-    for name in ["COLUMNS", "LINES"] {
+    for (name, default) in [("COLUMNS", 0), ("LINES", 0), ("MAILCHECK", 60)] {
         let imported = environment.get(name);
-        let size = imported.map_or(0, |v| imported_integer(v.as_encoded_bytes()));
+        let size = imported.map_or(default, |v| imported_integer(v.as_encoded_bytes()));
         specials.push((
             name,
             Parameter {
@@ -382,6 +382,7 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "fpath",
     "MANPATH",
     "manpath",
+    "MAILCHECK",
     "MAILPATH",
     "mailpath",
     "MODULE_PATH",
