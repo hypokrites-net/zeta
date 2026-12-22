@@ -164,10 +164,17 @@ impl Shell<'_> {
         }
         let parse = |i: usize, key: &str, default: usize| -> Result<usize> {
             args.get(i).map_or(Ok(default), |v| {
-                String::from_utf8_lossy(v)
-                    .parse::<i64>()
-                    .map(|n| n.max(0) as usize)
-                    .map_err(|_| Fault::error(format!("{key} must be an integer")))
+                let text = String::from_utf8_lossy(v);
+                let text = text.trim_start();
+                let size = if text.is_empty() {
+                    Ok(0)
+                } else {
+                    text.parse::<i64>()
+                };
+                size.map(|n| n.max(0) as usize).map_err(|_| Fault {
+                    builtin: Some("fc"),
+                    ..Fault::error(format!("{key} must be an integer"))
+                })
             })
         };
         let size = parse(
@@ -274,7 +281,10 @@ impl Shell<'_> {
         }
         if flags.has(b'P') {
             if !flags.args.is_empty() {
-                return Err(Fault::error("too many arguments"));
+                return Err(Fault {
+                    builtin: Some("fc"),
+                    ..Fault::error("too many arguments")
+                });
             }
             return self.pop_history();
         }
@@ -326,6 +336,14 @@ impl Shell<'_> {
             return Err(Fault::error("too many arguments"));
         }
         let list = flags.has(b'l');
+        if self.editor.is_some() {
+            return Err(Fault::error("no interactive history within ZLE"));
+        }
+        if !list && args.is_empty() && self.history.entries().is_empty() {
+            return Err(Fault::error(
+                "current history line would recurse endlessly, aborted",
+            ));
+        }
         let selected = flags.select(self.history.entries(), self.active_event, args)?;
         let mut commands = vec![];
         let mut matched = substitutions.is_empty();

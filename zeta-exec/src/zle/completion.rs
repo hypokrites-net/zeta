@@ -4,7 +4,7 @@
 use super::display::visible;
 use super::editor::Line;
 use super::listing::{
-    Alignment, Candidate, Group, Listing, Matches, Pager, file_kind, target_kind,
+    Alignment, Candidate, Duplicates, Group, Listing, Matches, Pager, file_kind, target_kind,
 };
 use crate::*;
 use std::ops::Range;
@@ -58,6 +58,8 @@ fn listings_and_menus_show_controls_without_changing_candidates() {
         line: false,
         add_space: true,
         auto_slash: false,
+        removable_suffix: 0,
+        keep_quote: false,
     };
     let mut matches = Matches::default();
     matches.add(Group {
@@ -112,6 +114,7 @@ pub(super) struct Suffix {
     /// Where the suffix ends.
     end: usize,
     text: char,
+    length: usize,
     /// AUTO_PARAM_KEYS: the word names a parameter, in braces or not.
     parameter: Option<bool>,
     /// The suffix goes before a space or the end of a command.
@@ -125,7 +128,11 @@ impl Suffix {
             Some(false) if ":[".contains(c) => return 1,
             _ => {}
         }
-        usize::from(self.removable && (" \t\n;&|".contains(c) || self.text == '/' && c == '/'))
+        if self.removable && (" \t\n;&|".contains(c) || self.length == 1 && self.text == c) {
+            self.length
+        } else {
+            0
+        }
     }
 }
 
@@ -141,6 +148,15 @@ struct Endings {
 impl Endings {
     /// The suffix of `candidate`, whose text ends at `end`.
     fn suffix(self, candidate: &Candidate, space: bool, end: usize) -> Option<Suffix> {
+        if candidate.removable_suffix > 0 {
+            return Some(Suffix {
+                end,
+                text: candidate.word.chars().next_back()?,
+                length: candidate.removable_suffix,
+                parameter: None,
+                removable: true,
+            });
+        }
         let text = if space {
             ' '
         } else if candidate.auto_slash {
@@ -154,6 +170,7 @@ impl Endings {
         Some(Suffix {
             end,
             text,
+            length: 1,
             parameter,
             removable: self.removable && (text == ' ' || self.remove_slash),
         })
@@ -249,7 +266,7 @@ impl super::Editor {
                 [key] => suffix.removed_by(char::from(*key)),
                 _ => 0,
             },
-            _ => usize::from(ends && suffix.removable),
+            _ => suffix.length * usize::from(ends && suffix.removable),
         };
         self.line.splice(end - count.min(end)..end, &[]);
     }
@@ -329,7 +346,7 @@ pub(super) struct Previous {
     matches: Matches,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Matchers {
     rules: Vec<Rule>,
     anchors: Vec<Anchor>,
@@ -337,6 +354,7 @@ struct Matchers {
     stopped: bool,
 }
 
+#[derive(Clone)]
 struct Anchor {
     boundary: Atom,
     left: Option<Atom>,
@@ -406,6 +424,7 @@ fn corresponds(a: &Atom, b: &Atom, x: char, y: char) -> bool {
     }
 }
 
+#[derive(Clone)]
 struct Rule {
     kind: char,
     keep: bool,
@@ -961,7 +980,7 @@ impl Matchers {
     }
 }
 
-fn display_only(m: &Candidate) -> bool {
+pub(super) fn display_only(m: &Candidate) -> bool {
     m.word.is_empty() && m.explicit_display && !m.add_space && m.quoted
 }
 
@@ -980,6 +999,8 @@ fn display_candidate(display: String, line: bool) -> Candidate {
         line,
         add_space: false,
         auto_slash: false,
+        removable_suffix: 0,
+        keep_quote: false,
     }
 }
 
@@ -2145,7 +2166,7 @@ impl Shell<'_> {
             }
             result
         } else {
-            let files = if pattern && (glob_complete || base.contains("expand-or-complete")) {
+            let groups = if pattern && (glob_complete || base.contains("expand-or-complete")) {
                 let mut source = raw.clone();
                 if glob_complete {
                     let offset = source
@@ -2171,45 +2192,35 @@ impl Shell<'_> {
                     line.cursor = ctx.range.start + value.len();
                     return Ok(0);
                 }
-                Some(files)
+                Some(legacy::plain_matches(files))
             } else {
-                self.legacy_matches(&ctx, true, true, fds)?.1
+                let (_, groups, unconditional) = self.legacy_matches(&ctx, true, true, fds)?;
+                cycling |= automenu && unconditional;
+                groups
             };
-            let Some(mut matches) = files else {
+            let Some(mut groups) = groups else {
                 self.editor.as_mut().unwrap().message = "Too many matches to complete".into();
                 return Ok(1);
             };
-            matches.sort();
-            matches.dedup();
-            let mut groups = Matches::default();
-            groups.add(Group {
-                packed,
-                rows_first,
-                entries: matches
-                    .into_iter()
-                    .map(|word| Candidate {
-                        alignment: None,
-                        ignored_suffix: String::new(),
-                        quoted: false,
-                        auto_slash: word.ends_with('/'),
-                        add_space: !word.ends_with(['/', '\\']),
-                        display: word.clone(),
-                        quoted_display: None,
-                        explicit_display: false,
-                        kind: "no",
-                        target_kind: "no",
-                        hidden: false,
-                        line: false,
-                        word,
-                    })
-                    .collect(),
-                ..Group::default()
-            });
-            groups.finish(columns, types, false, None, &Default::default())
+            for group in &mut groups.groups {
+                group.packed = packed;
+                group.rows_first = rows_first;
+            }
+            self.with_prompt(false, columns, fds, |prompt| {
+                groups.finish(columns, types, false, None, prompt)
+            })
         };
         *stats = rendered;
         let listing = std::mem::take(&mut stats.text);
         let editor = self.editor.as_mut().unwrap();
+        if !matches.is_empty()
+            && matches.iter().all(|m| m.keep_quote)
+            && ctx.range.len() > 1
+            && ctx.quote == editor.line.text.get(ctx.range.end - 1).copied()
+        {
+            ctx.range.end -= 1;
+            ctx.cursor = ctx.cursor.min(ctx.range.end);
+        }
         // _prefix moves the right buffer to ISUFFIX. Keep those original
         // characters in the editor, including during common-prefix insertion.
         let raw_suffix: String = editor.line.text[ctx.cursor..ctx.range.end].iter().collect();
@@ -2979,6 +2990,8 @@ impl Shell<'_> {
                 ignored_suffix: ignored_suffix.clone(),
                 add_space: allow_space && !explicit_suffix && !auto_slash && !quoted_context,
                 auto_slash,
+                removable_suffix: 0,
+                keep_quote: false,
                 word,
                 display,
                 quoted_display,
@@ -3032,8 +3045,6 @@ impl Shell<'_> {
             };
             group.packed = mode.split_ascii_whitespace().any(|word| word == "packed");
             group.rows_first = mode.split_ascii_whitespace().any(|word| word == "rows");
-            let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-            let types = self.options.contains("listtypes");
             let editor = self.editor.as_deref_mut().unwrap();
             if parameter_names {
                 editor
@@ -3065,106 +3076,119 @@ impl Shell<'_> {
             }
             let m = editor.matches.as_mut().unwrap();
             m.add(group);
-            let n = m.words().count() + usize::from(editor.computil.all_match.is_some());
-            let lines = m.list_lines(columns, types);
-            if n > 0 {
-                let context = Context::new(&editor.line);
-                let start = context.range.start;
-                let entries = m
-                    .groups
-                    .iter()
-                    .flat_map(|g| g.entries.iter())
-                    .filter(|e| !display_only(e));
-                let (mut common, mut positions, mut cursor) =
-                    merged_match(entries.clone(), &suffix);
-                let exact = entries
-                    .clone()
-                    .find(|e| e.word == format!("{prefix}{suffix}"))
-                    .map(|e| e.word.clone());
-                if n == 1
-                    && let Some(entry) = entries.clone().next()
-                {
-                    if entry.auto_slash {
-                        common.pop();
-                    }
-                    if let Some(core) = common.strip_suffix(&after) {
-                        common.truncate(core.len());
-                    }
-                    cursor = common.chars().count();
-                    positions = vec![cursor];
+            self.update_completion_state(&prefix, &suffix, &after, fds)?;
+        }
+        Ok(status)
+    }
+    fn update_completion_state(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        after: &str,
+        fds: &Descriptors,
+    ) -> Result<()> {
+        let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
+        let types = self.options.contains("listtypes");
+        let editor = self.editor.as_ref().unwrap();
+        let m = editor.matches.as_ref().unwrap();
+        let n = m.words().count() + usize::from(editor.computil.all_match.is_some());
+        let lines = m.list_lines(columns, types);
+        if n > 0 {
+            let context = Context::new(&editor.line);
+            let start = context.range.start;
+            let entries = m
+                .groups
+                .iter()
+                .flat_map(|g| g.entries.iter())
+                .filter(|e| !display_only(e));
+            let (mut common, mut positions, mut cursor) = merged_match(entries.clone(), suffix);
+            let exact = entries
+                .clone()
+                .find(|e| e.word == format!("{prefix}{suffix}"))
+                .map(|e| e.word.clone());
+            if n == 1
+                && let Some(entry) = entries.clone().next()
+            {
+                if entry.auto_slash {
+                    common.pop();
                 }
-                // Text the function set aside belongs to every match alike.
-                let ignored = entries.clone().map(|m| m.ignored_suffix.as_str());
-                let ignored = common_prefix(ignored);
-                if !ignored.is_empty() {
-                    let words = entries.map(|m| m.word.strip_suffix(ignored).unwrap_or(&m.word));
-                    common = common_prefix(words).to_owned() + ignored;
+                if let Some(core) = common.strip_suffix(after) {
+                    common.truncate(core.len());
                 }
-                if let Some(quote) = context.quote {
-                    common.insert(0, quote);
-                    cursor += 1;
-                    for i in &mut positions {
-                        *i += 1;
-                    }
+                cursor = common.chars().count();
+                positions = vec![cursor];
+            }
+            // Text the function set aside belongs to every match alike.
+            let ignored = entries.clone().map(|m| m.ignored_suffix.as_str());
+            let ignored = common_prefix(ignored);
+            if !ignored.is_empty() {
+                let words = entries.map(|m| m.word.strip_suffix(ignored).unwrap_or(&m.word));
+                common = common_prefix(words).to_owned() + ignored;
+            }
+            if let Some(quote) = context.quote {
+                common.insert(0, quote);
+                cursor += 1;
+                for i in &mut positions {
+                    *i += 1;
                 }
-                if let Some(value) = exact {
-                    self.assign(
-                        "compstate[exact_string]",
-                        Data::Scalar(value.into_bytes()),
-                        false,
-                        fds,
-                    )?;
-                }
-                let relative = positions
-                    .iter()
-                    .map(usize::to_string)
-                    .collect::<Vec<_>>()
-                    .join(":");
+            }
+            if let Some(value) = exact {
                 self.assign(
-                    "compstate[unambiguous_positions]",
-                    Data::Scalar(relative.into_bytes()),
-                    false,
-                    fds,
-                )?;
-                self.assign(
-                    "compstate[unambiguous_cursor]",
-                    Data::Scalar((cursor + 1).to_string().into_bytes()),
-                    false,
-                    fds,
-                )?;
-                let pos = positions
-                    .iter()
-                    .map(|i| (start + i).to_string())
-                    .collect::<Vec<_>>()
-                    .join(":");
-                // The _prefix completer compares this with what was typed.
-                self.assign(
-                    "compstate[unambiguous]",
-                    Data::Scalar(common.into_bytes()),
-                    false,
-                    fds,
-                )?;
-                self.assign(
-                    "compstate[insert_positions]",
-                    Data::Scalar(pos.into_bytes()),
+                    "compstate[exact_string]",
+                    Data::Scalar(value.into_bytes()),
                     false,
                     fds,
                 )?;
             }
+            let relative = positions
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(":");
             self.assign(
-                "compstate[list_lines]",
-                Data::Scalar(lines.to_string().into_bytes()),
+                "compstate[unambiguous_positions]",
+                Data::Scalar(relative.into_bytes()),
                 false,
                 fds,
             )?;
             self.assign(
-                "compstate[nmatches]",
-                Data::Scalar(n.to_string().into_bytes()),
+                "compstate[unambiguous_cursor]",
+                Data::Scalar((cursor + 1).to_string().into_bytes()),
+                false,
+                fds,
+            )?;
+            let pos = positions
+                .iter()
+                .map(|i| (start + i).to_string())
+                .collect::<Vec<_>>()
+                .join(":");
+            // The _prefix completer compares this with what was typed.
+            self.assign(
+                "compstate[unambiguous]",
+                Data::Scalar(common.into_bytes()),
+                false,
+                fds,
+            )?;
+            self.assign(
+                "compstate[insert_positions]",
+                Data::Scalar(pos.into_bytes()),
                 false,
                 fds,
             )?;
         }
-        Ok(status)
+        self.assign(
+            "compstate[list_lines]",
+            Data::Scalar(lines.to_string().into_bytes()),
+            false,
+            fds,
+        )?;
+        self.assign(
+            "compstate[nmatches]",
+            Data::Scalar(n.to_string().into_bytes()),
+            false,
+            fds,
+        )?;
+        Ok(())
     }
 }
 

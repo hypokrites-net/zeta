@@ -1575,7 +1575,11 @@ impl<'a> Shell<'a> {
         self.autoload_notices(fds, line);
         if let Ok(mut err) = platform::file(fds, 2) {
             if let Some((name, line)) = &e.location {
-                let _ = writeln!(err, "{name}:{line}: {}", e.message);
+                if *line == 0 {
+                    let _ = writeln!(err, "{name}: {}", e.message);
+                } else {
+                    let _ = writeln!(err, "{name}:{line}: {}", e.message);
+                }
                 return e.code;
             }
             if self.options.contains_id(opt!("interactive")) && self.name == "zsh" {
@@ -3338,10 +3342,7 @@ impl<'a> Shell<'a> {
 
     fn leave_shell(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         if name == "logout" && !self.options.contains_id(opt!("login")) {
-            return Err(Fault {
-                builtin: Some("logout"),
-                ..Fault::error("not login shell")
-            });
+            return Err(self.abort_builtin(Some("logout"), "not login shell"));
         }
         let is_exit = matches!(name, "exit" | "bye" | "logout");
         if is_exit && self.warn_jobs(fds)? {

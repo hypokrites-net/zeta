@@ -9188,11 +9188,11 @@ fn bye_and_logout_leave_the_shell_like_exit() {
     expect("setopt login; false; logout; print after", 1, "");
     expect("setopt login; logout 6; print after", 6, "");
     let (status, out, err) = eval("logout; print -r -- after:$?");
-    assert_eq!((status.last, out.as_str()), (0, "after:1\n"));
+    assert_eq!((status.last, out.as_str()), (1, ""));
     assert!(err.contains("logout"));
     assert!(err.contains("not login shell"));
     let (status, out, err) = eval("builtin logout; print -r -- stayed:$?");
-    assert_eq!((status.last, out.as_str()), (0, "stayed:1\n"));
+    assert_eq!((status.last, out.as_str()), (1, ""));
     assert!(err.contains("not login shell"));
     let (status, out, err) = eval("bye 1 2; print -r -- stayed:$?");
     assert_eq!((status.last, out.as_str()), (0, "stayed:1\n"));

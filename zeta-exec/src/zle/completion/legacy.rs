@@ -432,6 +432,103 @@ fn check_matcher(sh: &Shell<'_>, value: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct LegacyMatches {
+    matches: Matches,
+    found: bool,
+    unconditional: bool,
+}
+
+struct Search<'a> {
+    fds: &'a Descriptors,
+    result: &'a mut LegacyMatches,
+    remaining: usize,
+    count: usize,
+    entries: usize,
+}
+
+impl Search<'_> {
+    fn add(&mut self, group: Group) -> bool {
+        for entry in &group.entries {
+            if retain_candidate(
+                self.entries,
+                &mut self.remaining,
+                entry.word.len() + entry.display.len(),
+            )
+            .is_none()
+            {
+                return false;
+            }
+            self.entries += 1;
+            self.count += usize::from(!display_only(entry));
+        }
+        self.result.matches.add(group);
+        true
+    }
+}
+
+fn candidate(word: String) -> Candidate {
+    Candidate {
+        alignment: None,
+        ignored_suffix: String::new(),
+        quoted: false,
+        auto_slash: word.ends_with('/'),
+        add_space: !word.ends_with(['/', '\\']),
+        display: word.clone(),
+        quoted_display: None,
+        explicit_display: false,
+        kind: "no",
+        target_kind: "no",
+        hidden: false,
+        line: false,
+        removable_suffix: 0,
+        keep_quote: false,
+        word,
+    }
+}
+
+pub(super) fn plain_matches(words: Vec<String>) -> Matches {
+    Matches {
+        groups: vec![Group {
+            name: "default".into(),
+            legacy_duplicates: Some(Duplicates::Remove),
+            entries: words.into_iter().map(candidate).collect(),
+            ..Group::default()
+        }],
+    }
+}
+
+fn matcher_context(ctx: &Context, matchers: &Matchers, files: bool) -> Context {
+    let mut probe = ctx.clone();
+    if !matchers.rules.is_empty() || !matchers.anchors.is_empty() {
+        let keep = if files {
+            probe
+                .prefix
+                .rfind(|c| c == '/' || cfg!(windows) && c == '\\')
+                .map_or(0, |i| i + 1)
+        } else {
+            0
+        };
+        probe.prefix.truncate(keep);
+        probe.suffix.clear();
+    }
+    probe
+}
+
+fn nested_context(ctx: &Context, range: &Range<usize>, cmd: &str) -> Option<Context> {
+    if !range.contains(&ctx.current) {
+        return None;
+    }
+    let mut inner = ctx.clone();
+    inner.words = ctx.words[range.clone()].to_vec();
+    inner.current -= range.start;
+    if !cmd.is_empty() {
+        inner.words.insert(0, cmd.into());
+        inner.current += 1;
+    }
+    Some(inner)
+}
+
 impl Shell<'_> {
     pub(crate) fn compctl(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let words = args
@@ -597,13 +694,19 @@ impl Shell<'_> {
                 _ => {}
             }
         }
-        let (found, matches) = self.legacy_matches(&ctx, top, default, fds)?;
-        if let Some(words) = matches
-            && !words.is_empty()
+        let (found, matches, _) = self.legacy_matches(&ctx, top, default, fds)?;
+        if let Some(matches) = matches
+            && let Some(editor) = self.editor.as_mut()
+            && let Some(active) = editor.matches.as_mut()
         {
-            let mut add = vec![b"--".to_vec()];
-            add.extend(words.into_iter().map(String::into_bytes));
-            self.completion_builtin("compadd", &add, fds)?;
+            let mut added = false;
+            for group in matches.groups {
+                added |= !group.entries.is_empty();
+                active.add(group);
+            }
+            if added {
+                self.update_completion_state(&ctx.prefix, &ctx.suffix, "", fds)?;
+            }
         }
         Ok(i32::from(found))
     }
@@ -634,9 +737,47 @@ impl Shell<'_> {
         top: bool,
         default: bool,
         fds: &Descriptors,
-    ) -> Result<(bool, Option<Vec<String>>)> {
+    ) -> Result<(bool, Option<Matches>, bool)> {
+        let specs = self.controls.matchers.clone();
+        let mut result = LegacyMatches::default();
+        for spec in if specs.is_empty() {
+            vec![String::new()]
+        } else {
+            specs
+        } {
+            let mut matchers = Matchers::default();
+            matchers.add(self, &spec)?;
+            result = LegacyMatches::default();
+            let mut search = Search {
+                fds,
+                result: &mut result,
+                remaining: CANDIDATE_BYTES,
+                count: 0,
+                entries: 0,
+            };
+            if !self.legacy_search(ctx, top, default, &matchers, &mut search, 0)? {
+                return Ok((result.found, None, false));
+            }
+            if search.count != 0 {
+                break;
+            }
+        }
+        Ok((result.found, Some(result.matches), result.unconditional))
+    }
+
+    fn legacy_search(
+        &mut self,
+        ctx: &Context,
+        top: bool,
+        default: bool,
+        matchers: &Matchers,
+        search: &mut Search<'_>,
+        depth: usize,
+    ) -> Result<bool> {
+        if depth >= 32 {
+            return Ok(true);
+        }
         let command = ctx.words.first().map_or("", String::as_str);
-        let first = self.controls.first.clone().filter(|_| top);
         let mut rules = if ctx.current == 0 {
             self.controls.command.iter().cloned().collect()
         } else {
@@ -645,109 +786,212 @@ impl Shell<'_> {
         if default && ctx.current != 0 && rules.is_empty() {
             rules.extend(self.controls.default.clone());
         }
-        let mut found = false;
-        let mut all = vec![];
-        if let Some(rule) = first {
-            found = true;
-            let Some(results) = self.rule_matches(&rule, ctx, fds)? else {
-                return Ok((true, None));
-            };
-            if !results.is_empty() {
-                return Ok((true, Some(results)));
+        if let Some(rule) = self.controls.first.clone().filter(|_| top) {
+            search.result.found = true;
+            let start = search.count;
+            if !self.rule_matches(&rule, ctx, matchers, search, depth)? {
+                return Ok(false);
+            }
+            if search.count != start {
+                return Ok(true);
             }
         }
-        if !rules.is_empty() {
-            for rule in rules {
-                let Some(results) = self.rule_matches(&rule, ctx, fds)? else {
-                    return Ok((true, None));
-                };
-                all.extend(results);
-            }
-            return Ok((true, Some(all)));
+        if rules.is_empty() {
+            return Ok(!default || self.add_default(ctx, matchers, search));
         }
-        Ok((
-            found,
-            if default {
-                self.default_matches(ctx, None)
-            } else {
-                Some(vec![])
-            },
-        ))
+        search.result.found = true;
+        for rule in rules {
+            if !self.rule_matches(&rule, ctx, matchers, search, depth)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
-    /// The words of one rule and, when it finds none, of the rule after `+`.
-    /// None is the answer for too many.
+    fn add_default(&self, ctx: &Context, matchers: &Matchers, search: &mut Search<'_>) -> bool {
+        let source = if ctx.command_position(None) {
+            Some('c')
+        } else {
+            None
+        };
+        let probe = matcher_context(ctx, matchers, source != Some('c'));
+        let Some(mut words) = self.default_matches(&probe, source) else {
+            return false;
+        };
+        if probe.prefix != ctx.prefix || probe.suffix != ctx.suffix {
+            words.retain_mut(|word| {
+                if let Some(matched) = matchers.complete(&ctx.prefix, &ctx.suffix, word) {
+                    *word = matched;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        let mut group = plain_matches(words);
+        search.add(group.groups.pop().unwrap_or_default())
+    }
+
     fn rule_matches(
         &mut self,
-        rule: &Control,
+        mut rule: &Control,
         ctx: &Context,
-        fds: &Descriptors,
-    ) -> Result<Option<Vec<String>>> {
-        let mut all = vec![];
-        let mut budget = CANDIDATE_BYTES;
-        let mut rule = rule;
+        matchers: &Matchers,
+        search: &mut Search<'_>,
+        depth: usize,
+    ) -> Result<bool> {
+        let start = search.count;
         loop {
-            let mut split = 0;
+            let mut selected = Condition::new(ctx);
             let mut active = rule;
             for (test, branch) in &rule.branches {
-                if let Some(offset) = condition(self, ctx, test)? {
-                    split = offset;
+                if let Some(condition) = condition(self, ctx, test)? {
+                    selected = condition;
                     active = branch;
                     break;
                 }
             }
             let mut local = ctx.clone();
-            let ignored = &ctx.prefix[..split];
-            local.prefix.drain(..split);
+            let ignored = &ctx.prefix[..selected.offset];
+            local.prefix.drain(..selected.offset);
             let mut chain = active;
             loop {
-                let Some(words) = self.flag_matches(chain, &local, fds)? else {
-                    return Ok(None);
+                let mut attempts = matchers.clone();
+                if let Some(spec) = chain.values.get(&'M') {
+                    attempts.add(self, spec)?;
+                }
+                let Some(mut group) = self.flag_matches(chain, &local, &attempts, search.fds)?
+                else {
+                    return Ok(false);
                 };
-                for word in words {
-                    if retain_candidate(all.len(), &mut budget, ignored.len() + word.len())
-                        .is_none()
-                    {
-                        return Ok(None);
+                for entry in &mut group.entries {
+                    if !display_only(entry) {
+                        entry.word.insert_str(0, ignored);
                     }
-                    all.push(format!("{ignored}{word}"));
+                }
+                if chain.has('U') && group.entries.iter().any(|entry| !display_only(entry)) {
+                    search.result.unconditional = true;
+                }
+                if !search.add(group) {
+                    return Ok(false);
+                }
+                if let Some(cmd) = chain.values.get(&'l')
+                    && let Some(nested) = nested_context(&local, &selected.words, cmd)
+                    && !self.legacy_search(&nested, true, true, &attempts, search, depth + 1)?
+                {
+                    return Ok(false);
+                }
+                if let Some(cmd) = chain.values.get(&'h')
+                    && !self.quoted_rule(cmd, &local, &attempts, search, depth + 1)?
+                {
+                    return Ok(false);
                 }
                 match &chain.alternative {
                     Some(Alternative::Rule(next))
                         if !std::ptr::eq(chain, rule)
-                            && (all.is_empty() || chain.retry == Some('+')) =>
+                            && (search.count == start || chain.retry == Some('+')) =>
                     {
-                        chain = next
+                        chain = next;
                     }
                     _ => break,
                 }
             }
-            if !all.is_empty() && rule.retry != Some('+') {
-                return Ok(Some(all));
+            if search.count != start && rule.retry != Some('+') {
+                return Ok(true);
             }
             match &rule.alternative {
-                None => return Ok(Some(all)),
+                None => return Ok(true),
                 Some(Alternative::Rule(next)) => rule = next,
                 Some(Alternative::Default) => {
-                    let Some(words) = (match self.controls.default.clone() {
-                        Some(default) => self.rule_matches(&default, ctx, fds)?,
-                        None => self.default_matches(ctx, None),
-                    }) else {
-                        return Ok(None);
+                    return if let Some(default) = self
+                        .controls
+                        .default
+                        .clone()
+                        .filter(|d| !std::ptr::eq(rule, &**d))
+                    {
+                        if depth >= 32 {
+                            Ok(true)
+                        } else {
+                            self.rule_matches(&default, ctx, matchers, search, depth + 1)
+                        }
+                    } else {
+                        Ok(self.add_default(ctx, matchers, search))
                     };
-                    all.extend(words);
-                    return Ok(Some(all));
                 }
             }
         }
+    }
+
+    fn quoted_rule(
+        &mut self,
+        cmd: &str,
+        ctx: &Context,
+        matchers: &Matchers,
+        search: &mut Search<'_>,
+        depth: usize,
+    ) -> Result<bool> {
+        let mut inner = ctx.clone();
+        let start = ctx.prefix.rfind(char::is_whitespace).map_or(0, |i| {
+            i + ctx.prefix[i..].chars().next().unwrap().len_utf8()
+        });
+        let end = ctx
+            .suffix
+            .find(char::is_whitespace)
+            .unwrap_or(ctx.suffix.len());
+        let before = &ctx.prefix[..start];
+        let after = &ctx.suffix[end..];
+        inner.prefix = ctx.prefix[start..].into();
+        inner.suffix = ctx.suffix[..end].into();
+        inner.words = before.split_whitespace().map(str::to_owned).collect();
+        inner.current = inner.words.len();
+        inner
+            .words
+            .push(format!("{}{}", inner.prefix, inner.suffix));
+        inner
+            .words
+            .extend(after.split_whitespace().map(str::to_owned));
+        let len = inner.words.len();
+        let Some(inner) = nested_context(&inner, &(0..len), cmd) else {
+            return Ok(true);
+        };
+        let mut result = LegacyMatches::default();
+        let mut nested = Search {
+            fds: search.fds,
+            result: &mut result,
+            remaining: search.remaining,
+            count: 0,
+            entries: search.entries,
+        };
+        if !self.legacy_search(&inner, true, true, matchers, &mut nested, depth)? {
+            return Ok(false);
+        }
+        search.result.unconditional |= result.unconditional;
+        for mut group in result.matches.groups {
+            for entry in &mut group.entries {
+                if !display_only(entry) {
+                    entry.word.insert_str(0, before);
+                    entry.word.push_str(after);
+                    entry.keep_quote = ctx.quote.is_some();
+                    entry.add_space = ctx.quote.is_none() && after.is_empty() && entry.add_space;
+                    if !after.is_empty() {
+                        entry.removable_suffix = 0;
+                    }
+                }
+            }
+            if !search.add(group) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn flag_matches(
         &mut self,
         rule: &Control,
         ctx: &Context,
+        matchers: &Matchers,
         fds: &Descriptors,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<Group>> {
         let value = |flag: char| rule.values.get(&flag).map(String::as_str);
         let (before, after) = (value('P').unwrap_or(""), value('S').unwrap_or(""));
         // What is typed may already hold the words of -P and -S.
@@ -756,13 +1000,21 @@ impl Shell<'_> {
             inner.prefix = rest.to_owned();
         } else if before.starts_with(&ctx.prefix) {
             inner.prefix.clear();
-        } else {
-            return Ok(Some(vec![]));
+        } else if !rule.has('U') {
+            return Ok(Some(Group::default()));
         }
         if let Some(rest) = ctx.suffix.strip_suffix(after) {
             inner.suffix = rest.to_owned();
         }
-        let mut results: Vec<String> = vec![];
+        let unconditional = rule.has('U');
+        let mut probe = matcher_context(&inner, matchers, true);
+        if unconditional {
+            probe.prefix.clear();
+            probe.suffix.clear();
+        }
+        let filtered =
+            probe.prefix == inner.prefix && probe.suffix == inner.suffix && !unconditional;
+        let mut results = Vec::new();
 
         // Files come from the directories of -W, or from the current one.
         let home = self.cwd.clone();
@@ -783,22 +1035,30 @@ impl Shell<'_> {
         }
         let mut words: Vec<Vec<u8>> = vec![];
         if rule.has('c') {
-            let Some(names) = self.default_matches(&inner, Some('c')) else {
+            let Some(names) = self.default_matches(&probe, Some('c')) else {
                 return Ok(None);
             };
-            results.extend(names);
+            if filtered {
+                results.extend(names);
+            } else {
+                words.extend(names.into_iter().map(String::into_bytes));
+            }
         }
         for place in places {
             self.cwd = place;
             let mut run = || -> Result<Option<()>> {
                 if rule.has('f') || rule.has('/') {
-                    let Some(mut names) = self.default_matches(&inner, Some('f')) else {
+                    let Some(mut names) = self.default_matches(&probe, Some('f')) else {
                         return Ok(None);
                     };
                     if !rule.has('f') {
                         names.retain(|name| name.ends_with(['/', '\\']));
                     }
-                    results.extend(names);
+                    if filtered {
+                        results.extend(names);
+                    } else {
+                        words.extend(names.into_iter().map(String::into_bytes));
+                    }
                 }
                 for pattern in value('g').unwrap_or("").split_whitespace() {
                     self.generate(
@@ -831,36 +1091,168 @@ impl Shell<'_> {
             && self.functions.contains_key(function.as_bytes())
         {
             let typed = [ctx.prefix.clone().into(), ctx.suffix.clone().into()];
-            self.call_function(function.as_bytes(), &typed, fds)?;
+            self.legacy_function(function, &typed, ctx, fds)?;
             words.extend(self.get("reply").unwrap_or_default().fields());
         }
-        if let Some((_, pattern)) = &rule.history {
-            let pattern = match pattern.as_str() {
-                "" => None,
-                pattern => Some(self.compile_pattern(pattern.as_bytes())?),
+        if let Some((count, pattern)) = &rule.history {
+            let pattern = if pattern.is_empty() {
+                None
+            } else {
+                Some(self.compile_pattern(pattern.as_bytes())?)
             };
-            let past = self.table_words("historywords");
             words.extend(
-                past.into_iter()
-                    .filter(|word| pattern.as_ref().is_none_or(|pattern| pattern.matches(word))),
+                self.history
+                    .completion_words(*count as usize)
+                    .into_iter()
+                    .filter(|word| {
+                        !word.starts_with(b"'")
+                            && !word.starts_with(b"\"")
+                            && !word.starts_with(b"`")
+                            && !word.starts_with(b"$")
+                            && pattern.as_ref().is_none_or(|pattern| pattern.matches(word))
+                    }),
             );
         }
         words.extend(self.shell_names(rule));
         for word in words {
             let word = String::from_utf8_lossy(&word);
-            if word.len() >= inner.prefix.len() + inner.suffix.len()
-                && word.starts_with(&inner.prefix)
-                && word.ends_with(&inner.suffix)
-            {
+            if unconditional {
                 results.push(word.into_owned());
+            } else if let Some(word) = matchers.complete(&inner.prefix, &inner.suffix, &word) {
+                results.push(word);
             }
         }
-        if !before.is_empty() || !after.is_empty() {
-            for word in &mut results {
-                *word = format!("{before}{word}{after}");
-            }
+        let mut entries: Vec<_> = results
+            .into_iter()
+            .map(|word| {
+                let mut entry = candidate(format!("{before}{word}{after}"));
+                entry.display = word;
+                entry.quoted = rule.has('Q');
+                if !after.is_empty() {
+                    entry.add_space = false;
+                    entry.auto_slash = false;
+                    if rule.has('q') {
+                        entry.removable_suffix = after.chars().count();
+                    }
+                }
+                entry
+            })
+            .collect();
+        let count = entries.len();
+        if count == 0 {
+            return Ok(Some(Group::default()));
         }
-        Ok(Some(results))
+        if let Some(list) = value('y')
+            && let Some(display) = self.legacy_display(list, &entries, ctx, fds)?
+        {
+            for entry in &mut entries {
+                entry.hidden = true;
+            }
+            let lines = display.iter().any(|text| text.contains(&b'\n'));
+            entries.extend(
+                display.into_iter().map(|text| {
+                    display_candidate(String::from_utf8_lossy(&text).into_owned(), lines)
+                }),
+            );
+        }
+        let explanation = if let Some(text) = value('Y') {
+            let source = format!("\"{text}\"");
+            Some(String::from_utf8_lossy(&self.scalar(&source, fds)?).into_owned())
+        } else {
+            value('X').map(str::to_owned)
+        };
+        let unsorted = value('V').is_some();
+        let name = value('V').or_else(|| value('J'));
+        let duplicates = match (rule.unique, unsorted, name.is_some()) {
+            (Some('1'), true, _) => Duplicates::Consecutive,
+            (Some('2'), _, true) => Duplicates::Keep,
+            _ => Duplicates::Remove,
+        };
+        Ok(Some(Group {
+            name: name.unwrap_or("default").into(),
+            unsorted,
+            legacy_duplicates: Some(duplicates),
+            explanations: explanation
+                .into_iter()
+                .map(|text| (text, Some(count)))
+                .collect(),
+            entries,
+            ..Group::default()
+        }))
+    }
+
+    fn legacy_display(
+        &mut self,
+        list: &str,
+        entries: &[Candidate],
+        ctx: &Context,
+        fds: &Descriptors,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        if let Some(name) = list.strip_prefix('$') {
+            return Ok(self.get(name).map(Data::fields));
+        }
+        if list.starts_with('(') {
+            return self.word_list(list);
+        }
+        if self.functions.contains_key(list.as_bytes()) {
+            let words: Vec<_> = entries
+                .iter()
+                .map(|entry| entry.word.as_bytes().to_vec())
+                .collect();
+            self.legacy_function(list, &words, ctx, fds)?;
+            return Ok(self.get("reply").map(Data::fields));
+        }
+        Ok(None)
+    }
+
+    fn legacy_function(
+        &mut self,
+        name: &str,
+        args: &[Vec<u8>],
+        ctx: &Context,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let values = [
+            (
+                "words",
+                Data::Array(
+                    ctx.words
+                        .iter()
+                        .map(|word| word.as_bytes().to_vec())
+                        .collect(),
+                ),
+            ),
+            (
+                "CURRENT",
+                Data::Scalar((ctx.current + 1).to_string().into_bytes()),
+            ),
+        ];
+        let saved = values
+            .iter()
+            .map(|&(name, _)| (name.to_owned(), self.snapshot(name)))
+            .collect();
+        for (name, data) in values {
+            self.variables.insert(
+                name.into(),
+                Parameter {
+                    data,
+                    ..Parameter::default()
+                },
+            );
+        }
+        let started = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.matches.is_none());
+        if started {
+            self.editor.as_mut().unwrap().matches = Some(Matches::default());
+        }
+        let result = self.call_function(name.as_bytes(), args, fds);
+        if started && let Some(editor) = self.editor.as_mut() {
+            editor.matches = None;
+        }
+        self.restore(saved);
+        result
     }
 
     /// The words of a literal `(a b c)`, or None for the name of something.
@@ -1102,7 +1494,21 @@ fn parse_condition(mut input: &str) -> Result<Vec<Vec<Test>>> {
     }
 }
 
-fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Option<usize>> {
+struct Condition {
+    offset: usize,
+    words: Range<usize>,
+}
+
+impl Condition {
+    fn new(ctx: &Context) -> Self {
+        Self {
+            offset: 0,
+            words: 1..ctx.words.len().max(1),
+        }
+    }
+}
+
+fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Option<Condition>> {
     let count = ctx.words.len() as i64 - 1;
     let pos = ctx.current as i64;
     let absolute = |i: i32| {
@@ -1110,7 +1516,7 @@ fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Opti
         if i < 0 { count + 1 + i } else { i }
     };
     'or: for group in groups {
-        let mut offset = 0;
+        let mut condition = Condition::new(ctx);
         for Test { kind, alternatives } in group {
             let kind = *kind;
             let mut matched = false;
@@ -1131,13 +1537,19 @@ fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Opti
                     's' | 'S' => {
                         let yes = ctx.prefix.starts_with(text);
                         if yes && kind == 's' {
-                            offset = text.len()
+                            condition.offset = text.len()
                         }
                         yes
                     }
                     'p' | 'm' => {
                         let n = if kind == 'p' { pos } else { count };
-                        (absolute(number)..=absolute(last)).contains(&n)
+                        let start = absolute(number);
+                        let end = absolute(last);
+                        if kind == 'p' {
+                            condition.words =
+                                start.max(1) as usize..(end + 1).clamp(1, count + 1) as usize;
+                        }
+                        (start..=end).contains(&n)
                     }
                     'w' | 'W' | 'c' | 'C' => {
                         let i = if matches!(kind, 'w' | 'W') {
@@ -1169,24 +1581,35 @@ fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Opti
                         }
                         let index = (number.unsigned_abs() as usize).wrapping_sub(1);
                         if let Some(&end) = hits.get(index) {
-                            offset = end;
+                            condition.offset = end;
                             true
                         } else {
                             false
                         }
                     }
                     'r' | 'R' => {
-                        let mut inside = false;
-                        for w in ctx.words.iter().take(ctx.current) {
-                            if compare(w, text)? {
-                                inside = true
-                            } else if let Some(until) = &operand.until
-                                && compare(w, until)?
-                            {
-                                inside = false
+                        let mut start = None;
+                        for i in (1..ctx.current).rev() {
+                            if compare(&ctx.words[i], text)? {
+                                start = Some(i + 1);
+                                break;
                             }
                         }
-                        inside
+                        if let Some(start) = start {
+                            let mut end = ctx.words.len();
+                            if let Some(until) = &operand.until {
+                                for i in start..end {
+                                    if compare(&ctx.words[i], until)? {
+                                        end = i;
+                                        break;
+                                    }
+                                }
+                            }
+                            condition.words = start..end;
+                            ctx.current < end
+                        } else {
+                            false
+                        }
                     }
                     _ => matches!(
                         (ctx.quote, text.chars().next()),
@@ -1203,7 +1626,7 @@ fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Opti
                 continue 'or;
             }
         }
-        return Ok(Some(offset));
+        return Ok(Some(condition));
     }
     Ok(None)
 }
@@ -1212,6 +1635,15 @@ fn condition(sh: &Shell<'_>, ctx: &Context, groups: &[Vec<Test>]) -> Result<Opti
 mod tests {
     use super::*;
     use crate::zle::editor::Line;
+
+    fn match_words(
+        (found, matches, _): (bool, Option<Matches>, bool),
+    ) -> (bool, Option<Vec<String>>) {
+        (
+            found,
+            matches.map(|m| m.words().map(str::to_owned).collect()),
+        )
+    }
 
     fn args(words: &[&str]) -> Vec<Vec<u8>> {
         words.iter().map(|word| word.as_bytes().to_vec()).collect()
@@ -1279,7 +1711,7 @@ mod tests {
         assert_eq!(sh.compctl(&args(&["-L", "missing"]), &fds).unwrap(), 1);
         let ctx = context("demo al");
         assert_eq!(
-            sh.legacy_matches(&ctx, false, false, &fds).unwrap(),
+            match_words(sh.legacy_matches(&ctx, false, false, &fds).unwrap()),
             (true, Some(vec!["alpha".into(), "alpine".into()]))
         );
         for (text, want) in [
@@ -1289,11 +1721,15 @@ mod tests {
             ("p[2]", None),
         ] {
             let test = parse_condition(text).unwrap();
-            assert_eq!(condition(sh, &ctx, &test).unwrap(), want, "{text}");
+            assert_eq!(
+                condition(sh, &ctx, &test).unwrap().map(|c| c.offset),
+                want,
+                "{text}"
+            );
         }
         assert_eq!(sh.compctl(&args(&["+", "demo"]), &fds).unwrap(), 0);
         assert_eq!(
-            sh.legacy_matches(&ctx, false, false, &fds).unwrap(),
+            match_words(sh.legacy_matches(&ctx, false, false, &fds).unwrap()),
             (false, Some(vec![]))
         );
     }
@@ -1337,7 +1773,7 @@ mod tests {
             assert_eq!(sh.compctl(&args(&words), &fds).unwrap(), 0, "{rule:?}");
             let found = sh.legacy_matches(&context(line), false, false, &fds);
             let want = want.iter().map(|w| w.to_string()).collect();
-            assert_eq!(found.unwrap(), (true, Some(want)), "{rule:?}");
+            assert_eq!(match_words(found.unwrap()), (true, Some(want)), "{rule:?}");
         }
     }
 }

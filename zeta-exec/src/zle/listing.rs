@@ -1,5 +1,6 @@
 // Match groups and list colors follow Src/Zle/compresult.c and complist.c.
 // Copyright (c) 1999 Sven Wischnowsky. See LICENSE.md.
+use super::completion::display_only;
 use crate::pattern::{Flags, Pattern};
 use std::{collections::HashSet, path::Path};
 use unicode_width::UnicodeWidthChar;
@@ -26,6 +27,8 @@ pub(super) struct Candidate {
     pub line: bool,
     pub add_space: bool,
     pub auto_slash: bool,
+    pub removable_suffix: usize,
+    pub keep_quote: bool,
 }
 
 pub(super) fn quote_filename(value: &[u8]) -> Vec<u8> {
@@ -95,6 +98,13 @@ fn metadata_kind(meta: &std::fs::Metadata) -> &'static str {
     if meta.is_dir() { "di" } else { "fi" }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Duplicates {
+    Remove,
+    Consecutive,
+    Keep,
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Group {
     pub name: String,
@@ -102,6 +112,7 @@ pub(super) struct Group {
     pub reverse: bool,
     pub numeric: bool,
     pub sort_match: bool,
+    pub legacy_duplicates: Option<Duplicates>,
     pub explanations: Vec<(String, Option<usize>)>,
     pub packed: bool,
     pub rows_first: bool,
@@ -262,6 +273,9 @@ impl Group {
         if !self.sort_match && rank(a) != rank(b) {
             return rank(a).cmp(&rank(b));
         }
+        if self.legacy_duplicates.is_some() && display_only(a) && display_only(b) {
+            return std::cmp::Ordering::Equal;
+        }
         let (a, b) = if self.sort_match {
             (&a.word, &b.word)
         } else {
@@ -279,7 +293,9 @@ impl Group {
 fn visible_entries(group: &Group) -> impl Iterator<Item = &Candidate> {
     let mut seen = HashSet::new();
     group.entries.iter().filter(move |m| {
-        !m.hidden && seen.insert((&m.display, m.explicit_display.then_some(&m.word)))
+        !m.hidden
+            && (group.legacy_duplicates.is_some()
+                || seen.insert((&m.display, m.explicit_display.then_some(&m.word))))
     })
 }
 
@@ -291,6 +307,7 @@ impl Matches {
                 && g.reverse == group.reverse
                 && g.numeric == group.numeric
                 && g.sort_match == group.sort_match
+                && g.legacy_duplicates == group.legacy_duplicates
         }) {
             if !group.entries.is_empty() {
                 if existing.entries.is_empty() {
@@ -317,9 +334,13 @@ impl Matches {
     }
 
     pub fn words(&self) -> impl Iterator<Item = &str> {
-        self.groups
-            .iter()
-            .flat_map(|g| g.entries.iter().map(|m| m.word.as_str()))
+        self.groups.iter().flat_map(|group| {
+            group
+                .entries
+                .iter()
+                .filter(|entry| group.legacy_duplicates.is_none() || !display_only(entry))
+                .map(|entry| entry.word.as_str())
+        })
     }
 
     fn sort(&mut self) {
@@ -344,9 +365,30 @@ impl Matches {
         self.sort();
         let mut words = vec![];
         let mut seen = HashSet::new();
-        for candidate in self.groups.iter().flat_map(|g| &g.entries) {
-            if seen.insert(&candidate.word) {
-                words.push(candidate.clone());
+        for group in &mut self.groups {
+            match group.legacy_duplicates {
+                None => words.extend(
+                    group
+                        .entries
+                        .iter()
+                        .filter(|entry| seen.insert(entry.word.clone()))
+                        .cloned(),
+                ),
+                Some(duplicates) => {
+                    match duplicates {
+                        Duplicates::Remove => {
+                            let mut seen = HashSet::new();
+                            group.entries.retain(|entry| {
+                                display_only(entry) || seen.insert(entry.word.clone())
+                            });
+                        }
+                        Duplicates::Consecutive => group.entries.dedup_by(|a, b| {
+                            !display_only(a) && !display_only(b) && a.word == b.word
+                        }),
+                        Duplicates::Keep => {}
+                    }
+                    words.extend(group.entries.iter().filter(|m| !display_only(m)).cloned());
+                }
             }
         }
         (words, self.render(columns, types, complist, colors, prompt))
@@ -407,7 +449,7 @@ impl Matches {
                 for (i, line) in entry.candidate.display.split('\n').enumerate() {
                     // Only the plain list expands prompt escapes here.
                     let line = super::display::visible(line);
-                    let line = if complist {
+                    let line = if complist || grid.group.legacy_duplicates.is_some() {
                         line.into_owned()
                     } else {
                         prompt.expand(&line)
@@ -1005,6 +1047,8 @@ fn display_strings_sort_before_plain_matches() {
         line,
         add_space: true,
         auto_slash: false,
+        removable_suffix: 0,
+        keep_quote: false,
     };
     let words = |sort_match| -> String {
         let mut matches = Matches::default();

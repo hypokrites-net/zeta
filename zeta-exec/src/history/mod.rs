@@ -332,6 +332,24 @@ impl History {
         }
         list
     }
+    /// Words in the last matching events, excluding the input being edited.
+    pub(crate) fn completion_words(&self, count: usize) -> Vec<Vec<u8>> {
+        self.entries
+            .iter()
+            .rev()
+            .filter(|event| !event.foreign && !event.temporary)
+            .take(if count == 0 { usize::MAX } else { count })
+            .flat_map(|event| {
+                event
+                    .injected_words
+                    .clone()
+                    .unwrap_or_else(|| words(&event.command))
+                    .into_iter()
+                    .rev()
+                    .map(|range| event.command[range].to_vec())
+            })
+            .collect()
+    }
     fn discard_temporary(&mut self) {
         if self.entries.last().is_some_and(|e| e.temporary) {
             self.discard_last();
