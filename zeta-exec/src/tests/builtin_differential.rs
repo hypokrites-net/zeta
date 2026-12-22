@@ -116,6 +116,9 @@ fn main() {
 
 #[rustfmt::skip]
 const CASES: &[(&str, i32, &str, &str)] = &[
+    // Added in review: a second autoload keeps the style given first.
+    ("autoload -k f; autoload -t f; functions f", 0, "f () {\n\t# undefined\n\t# traced\n\tbuiltin autoload -Xtk\n}\n", ""),
+    ("autoload -z f; autoload f; functions f", 0, "f () {\n\t# undefined\n\tbuiltin autoload -Xz\n}\n", ""),
 
     // Output flags and format conversions.
     ("print", 0, "\n", ""),
