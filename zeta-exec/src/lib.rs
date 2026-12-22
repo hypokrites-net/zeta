@@ -131,6 +131,7 @@ enum Stage {
 struct Fault {
     code: i32,
     message: String,
+    path_start: Option<usize>,
     location: Option<SourceLocation>,
     fatal: bool,
     builtin: Option<&'static str>,
@@ -141,6 +142,7 @@ impl Fault {
         Self {
             code: 1,
             message: message.into(),
+            path_start: None,
             location: None,
             fatal: false,
             builtin: None,
@@ -166,7 +168,10 @@ impl Fault {
                 }
             }
         };
-        Self::error(format!("{msg}: {path}"))
+        Self {
+            path_start: Some(msg.len() + 2),
+            ..Self::error(format!("{msg}: {path}"))
+        }
     }
 }
 impl From<io::Error> for Fault {
@@ -388,6 +393,7 @@ struct Runtime {
     argzero: Vec<u8>,
     invocation_name: Vec<u8>,
     shell_pid: u32,
+    parent_pid: usize,
     previous_arg: Vec<u8>,
     line: usize,
     options: builtins::ShellOptions,
@@ -425,6 +431,7 @@ struct Runtime {
     in_eval: bool,
     eval_line: Option<usize>,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
+    stdin_event: bool,
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
@@ -1036,6 +1043,7 @@ fn runtime_from_environment(
         argzero: name.as_bytes().to_vec(),
         invocation_name: name.as_bytes().to_vec(),
         shell_pid: std::process::id(),
+        parent_pid: platform::readiness::parent_pid(),
         previous_arg: vec![],
         line: 1,
         options: {
@@ -1078,6 +1086,7 @@ fn runtime_from_environment(
         eval_line: None,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
+        stdin_event: false,
         loops: 0,
         ancestor_loops: false,
         clock: clock::HostClock::host(),
@@ -1301,6 +1310,16 @@ impl<'a> Shell<'a> {
     ) -> Result<i32> {
         let newlines = source.newline_offsets();
         let (source, encoding) = source.source();
+        // The streaming reader submits each complete event from its
+        // persistent session shell, which has no enclosing script.
+        let stdin_event = matches!(self.state, ShellState::Owned(_))
+            && self.source.is_empty()
+            && self.depth == 0
+            && start_line.is_some()
+            && self.eval_context.last().is_some_and(|s| s == "toplevel")
+            && !self.options.contains_id(opt!("interactive"));
+        let outer_stdin_event = self.stdin_event;
+        self.stdin_event |= stdin_event;
         // Multiline evals (including worker preludes) look up a line for every
         // command. Index the source once, as for compiled functions.
         let offsets;
@@ -1359,6 +1378,10 @@ impl<'a> Shell<'a> {
                 Ok(nested.list(&script.list, fds))
             }
         })();
+        if stdin_event && nested.jump == Some(Jump::EndInput) {
+            nested.jump = None;
+        }
+        nested.stdin_event = outer_stdin_event;
         nested.prompt_context = context;
         result
     }
@@ -1811,6 +1834,10 @@ impl<'a> Shell<'a> {
         });
     }
 
+    fn is_stdin_event(&self) -> bool {
+        self.stdin_event && self.eval_context.last().is_some_and(|s| s == "toplevel")
+    }
+
     fn command(
         &mut self,
         cmd: &'a Command<'a>,
@@ -1869,6 +1896,7 @@ impl<'a> Shell<'a> {
         }
         let mut temporary = HashMap::new();
         let mut temporary_hash = None;
+        let mut unnumbered = false;
         let mut external = false;
         let owner = self.owns_process;
         let math_fds = std::mem::take(&mut self.math_fds);
@@ -1889,7 +1917,17 @@ impl<'a> Shell<'a> {
                     )
                     .inspect_err(|e| {
                         if !e.fatal && self.jump.is_none() {
+                            unnumbered = self.is_stdin_event();
                             self.abort_expansion();
+                            // Discard the rest of this stdin event. The reader
+                            // can resume at the next complete event.
+                            if self.jump == Some(Jump::ExpansionExit)
+                                && unnumbered
+                                && self.options.contains_id(opt!("continueonerror"))
+                                && !self.options.contains_id(opt!("posixbuiltins"))
+                            {
+                                self.jump = Some(Jump::EndInput);
+                            }
                         }
                     })?,
                 ),
@@ -2057,7 +2095,13 @@ impl<'a> Shell<'a> {
                     | Form::While { .. }
                     | Form::Repeat { .. }
             );
-        let stage = result.unwrap_or_else(|e| Stage::Finished(self.report(e, &io.fds, token)));
+        let stage = result.unwrap_or_else(|e| {
+            Stage::Finished(if unnumbered {
+                self.report_at(e, &io.fds, 0)
+            } else {
+                self.report(e, &io.fds, token)
+            })
+        });
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
         io.fds.clear();
@@ -2572,21 +2616,30 @@ impl<'a> Shell<'a> {
                 .and_then(|v| v.to_str()?.parse().ok())
         };
         if self.calls >= limit.unwrap_or(500).min(500) {
-            if self.math_calls != 0 {
-                self.last_math = arithmetic::Number::Int(0);
-            } else if self
+            let sourced_or_trapped = self
                 .eval_context
                 .iter()
                 .rev()
                 .find(|context| matches!(context.as_ref(), "file" | "trap" | "eval"))
-                .is_some_and(|context| context.as_ref() != "eval")
-            {
+                .is_some_and(|context| context.as_ref() != "eval");
+            if self.math_calls != 0 {
+                self.last_math = arithmetic::Number::Int(0);
+            } else if sourced_or_trapped {
                 // A sourced file or trap consumes its own execution error.
                 self.jump = Some(Jump::Funcnest);
             } else {
                 self.abort_expansion();
             }
-            return Err(Fault::error("maximum nested function level reached"));
+            let mut fault = Fault::error("maximum nested function level reached");
+            if self.math_calls == 0
+                && !sourced_or_trapped
+                && let Some(name) = name
+            {
+                fault.message.push_str("; increase FUNCNEST?");
+                fault.location =
+                    Some((String::from_utf8_lossy(name).into_owned().into(), self.line));
+            }
+            return Err(fault);
         }
         self.calls += 1;
         let argv = std::mem::replace(&mut self.positional, Arc::new(args.to_vec()));
@@ -2891,7 +2944,36 @@ impl<'a> Shell<'a> {
             return self.job_builtin("fg", words, fds).map(Stage::Finished);
         }
         if !disabled && let Some(result) = self.builtin(name, args, fds) {
-            return result.map(Stage::Finished);
+            return result.map(Stage::Finished).map_err(|mut error| {
+                if let (Some(start), [operand, ..], Some(builtin)) = (
+                    error.path_start,
+                    args,
+                    match name.as_slice() {
+                        b"." => Some("."),
+                        b"source" => Some("source"),
+                        _ => None,
+                    },
+                ) {
+                    error.builtin = Some(builtin);
+                    // The direct lookup uses the shell's cwd internally.
+                    // Report the path as the caller supplied it.
+                    if let Ok(native) = word::native(operand)
+                        && error.message.get(start..).is_some_and(|path| {
+                            path == word::file_path(&self.cwd, native).to_string_lossy()
+                        })
+                    {
+                        error.message.truncate(start);
+                        error.message.push_str(&native.to_string_lossy());
+                    }
+                    if precommand != Some("command")
+                        && self.options.contains_id(opt!("posixbuiltins"))
+                        && !self.options.contains_id(opt!("interactive"))
+                    {
+                        self.jump = Some(Jump::Exit);
+                    }
+                }
+                error
+            });
         }
         let status = match (!disabled).then_some(name.as_slice()) {
             Some(b":" | b"true") => Ok(0),
@@ -3244,3 +3326,7 @@ fn line_source<'a>(definition: &'a str, body: &List<'_>) -> &'a str {
 #[cfg(test)]
 #[path = "tests/e01options_local_options.rs"]
 mod e01options_local_options;
+
+#[cfg(test)]
+#[path = "tests/c04funcdef.rs"]
+mod c04funcdef;

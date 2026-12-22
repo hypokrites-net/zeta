@@ -1001,7 +1001,7 @@ mod tests {
         assert!(err.is_empty(), "{err}");
         assert_eq!(
             out,
-            "greet () {\n\tprint hello\n}\ngreet is a shell function\nliteral\n"
+            "greet () {\n\tprint hello\n}\ngreet is a shell function from zsh\nliteral\n"
         );
     }
 

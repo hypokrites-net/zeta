@@ -3374,7 +3374,7 @@ fn string_predicates_accept_non_unicode_bytes() {
     expect(r#"[[ -n $'\xff' && ! -z $'\xff' ]]"#, 0, "");
 }
 
-fn eval(source: &str) -> (Status, String, String) {
+pub(crate) fn eval(source: &str) -> (Status, String, String) {
     let dir = tempdir().unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
     eval_at(source, dir.path())
@@ -6620,7 +6620,7 @@ fn posix_classes_can_be_combined_and_negated() {
     }
 }
 
-fn expect(code: &str, want: i32, text: &str) {
+pub(crate) fn expect(code: &str, want: i32, text: &str) {
     let (status, stdout, stderr) = eval(code);
     assert_eq!(
         (status.last, stdout.as_str(), stderr.as_str()),

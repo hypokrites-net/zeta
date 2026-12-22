@@ -110,7 +110,7 @@ pub enum Iteration<'a> {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct CaseArm<'a> {
-    pub patterns: Vec<&'a str>,
+    pub patterns: Vec<std::borrow::Cow<'a, str>>,
     pub body: List<'a>,
     pub action: CaseAction,
 }

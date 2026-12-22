@@ -874,3 +874,7 @@ mod tests {
         assert!(diagnostic.contains("multio: short write"));
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/d03_pipeline_fds.rs"]
+mod d03_pipeline_fds;

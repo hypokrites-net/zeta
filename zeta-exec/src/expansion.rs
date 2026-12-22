@@ -855,6 +855,7 @@ impl Field {
         out: &mut Vec<Field>,
         used: &mut usize,
         fds: &Descriptors,
+        magic_equals: bool,
     ) -> Result<()> {
         if self.syntax.is_empty() {
             if self.keep || !self.bytes.is_empty() {
@@ -894,91 +895,97 @@ impl Field {
                     pending.push(f);
                 }
             } else if field.keep || !field.bytes.is_empty() {
-                let bytes = &mut field.bytes;
-                if bytes.starts_with(b"=")
-                    && bytes.len() > 1
-                    && field.syntax.first() == Some(&0)
-                    && sh.options.contains_id(opt!("equals"))
-                {
-                    let end = field
-                        .syntax
-                        .iter()
-                        .copied()
-                        .find(|&i| bytes[i] == b'(')
-                        .unwrap_or(bytes.len());
-                    if end > 1 {
-                        let name = word::native(&bytes[1..end])?;
-                        if let Some(path) = sh.find_command(name, false) {
-                            let replacement = word::directory_bytes(&path);
-                            *used = used.saturating_sub(end).saturating_add(replacement.len());
-                            if *used > FIELD_BYTES {
-                                return Err(Fault::error("brace expansion too large"));
-                            }
-                            field.syntax.retain(|&i| i >= end);
-                            for i in &mut field.syntax {
-                                *i = *i - end + replacement.len();
-                            }
-                            bytes.splice(..end, replacement);
-                        } else if sh.options.contains_id(opt!("nomatch")) {
-                            return Err(Fault::error(format!(
-                                "{} not found",
-                                name.to_string_lossy()
-                            )));
-                        }
-                    }
-                } else if bytes.starts_with(b"~") && field.syntax.first() == Some(&0) {
-                    // Dynamic names may include slashes.
-                    let dynamic = bytes
-                        .strip_prefix(b"~[")
-                        .and_then(|tail| tail.iter().position(|&b| b == b']').map(|i| i + 3))
-                        .filter(|&end| end == bytes.len() || bytes[end] == b'/');
-                    let end = dynamic.unwrap_or_else(|| {
-                        bytes.iter().position(|&b| b == b'/').unwrap_or(bytes.len())
-                    });
-                    let name = &bytes[1..end];
-                    let home = match name {
-                        b"" => sh.get("HOME"),
-                        b"+" => sh.get("PWD"),
-                        b"-" => sh.get("OLDPWD"),
-                        _ if dynamic.is_some() => sh
-                            .directory_hook(b"n", &name[1..name.len() - 1], fds)
-                            .and_then(|reply| reply.into_iter().next())
-                            .map(Data::Scalar),
-                        _ => sh.named_directory(name).map(Data::Scalar),
-                    };
-                    let Some(home) = home else {
-                        if !sh.options.contains_id(opt!("nomatch")) {
-                            out.push(field);
-                            continue;
-                        }
-                        if dynamic.is_some() {
-                            return Err(Fault::error(format!(
-                                "no directory expansion: ~{}",
-                                String::from_utf8_lossy(name)
-                            )));
-                        }
-                        return Err(Fault::error(format!(
-                            "no such user or named directory: {}",
-                            String::from_utf8_lossy(name)
-                        )));
-                    };
-                    let home = home.scalar();
-                    *used = used.saturating_sub(end).saturating_add(home.len());
-                    if *used > FIELD_BYTES {
-                        return Err(Fault::error("brace expansion too large"));
-                    }
-                    field.syntax.retain(|&i| i >= end);
-                    for i in &mut field.syntax {
-                        *i = *i - end + home.len();
-                    }
-                    bytes.splice(..end, home);
+                if !sh.options.contains_id(opt!("shfileexpansion")) {
+                    field.expand_files(sh, fds, magic_equals, used)?;
                 }
                 out.push(field);
             }
         }
         Ok(())
     }
+
+    fn expand_files(
+        &mut self,
+        sh: &mut Shell<'_>,
+        fds: &Descriptors,
+        magic_equals: bool,
+        used: &mut usize,
+    ) -> Result<()> {
+        let mut start = 0;
+        let mut in_assignment = false;
+        loop {
+            if self.syntax.binary_search(&start).is_ok()
+                && let Some(b'~' | b'=') = self.bytes.get(start)
+            {
+                let tail = &self.bytes[start..];
+                let end = file_prefix_end(tail, magic_equals, |offset| {
+                    self.syntax.binary_search(&(start + offset)).is_ok()
+                });
+                if let Some(path) = sh.file_prefix(&tail[..end], fds)? {
+                    *used = used.saturating_sub(end).saturating_add(path.len());
+                    if *used > FIELD_BYTES {
+                        return Err(Fault::error("file expansion too large"));
+                    }
+                    let syntax_start = self.syntax.partition_point(|&i| i < start);
+                    let syntax_end = self.syntax.partition_point(|&i| i < start + end);
+                    self.syntax.drain(syntax_start..syntax_end);
+                    for offset in &mut self.syntax[syntax_start..] {
+                        *offset = *offset - end + path.len();
+                    }
+                    let path_len = path.len();
+                    self.bytes.splice(start..start + end, path);
+                    start += path_len;
+                }
+            }
+            let separator = if !magic_equals {
+                None
+            } else if !in_assignment {
+                self.syntax
+                    .iter()
+                    .copied()
+                    .find(|&i| i >= start.max(1) && self.bytes[i] == b'=')
+            } else {
+                self.bytes[start..]
+                    .iter()
+                    .position(|&b| b == b':')
+                    .map(|i| start + i)
+            };
+            let Some(separator) = separator else {
+                return Ok(());
+            };
+            in_assignment = true;
+            start = separator + 1;
+        }
+    }
 }
+// A parenthesis can begin a pattern after the file prefix.
+fn file_prefix_end(bytes: &[u8], assignment: bool, active: impl Fn(usize) -> bool) -> usize {
+    let tilde = bytes[0] == b'~';
+    if tilde
+        && let Some(tail) = bytes.strip_prefix(b"~[")
+        && let Some(close) = tail.iter().position(|&b| b == b']')
+    {
+        return close + 3;
+    }
+    bytes
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|&(i, &b)| b == b'(' && active(i) || assignment && b == b':' || tilde && b == b'/')
+        .map_or(bytes.len(), |(i, _)| i)
+}
+
+fn substitution_syntax(value: &[u8], i: usize, sh_glob: bool) -> bool {
+    let byte = value[i];
+    if sh_glob
+        && (b"()|<".contains(&byte)
+            || byte == b'\\' && value.get(i + 1).is_some_and(|b| b"()|<".contains(b)))
+    {
+        return false;
+    }
+    byte == b'=' || pattern::subst_meta(value, i)
+}
+
 #[cfg(test)]
 #[test]
 fn brace_products_count_repeated_bytes_and_syntax() {
@@ -1284,7 +1291,13 @@ impl Shell<'_> {
             )
             .is_some()
         {
-            let names = self.expand_words(&[word], fds)?;
+            // A failed glob (including NOMATCH) stops expansion even when
+            // the condition's exit status would otherwise be ignored.
+            let names = self.expand_words(&[word], fds).inspect_err(|error| {
+                if !error.fatal && self.jump.is_none() {
+                    self.abort_expansion();
+                }
+            })?;
             return Ok(names.join(self.join_separator().as_slice()));
         }
         self.scalar(word, fds)
@@ -1492,12 +1505,134 @@ impl Shell<'_> {
         self.expand_depth -= 1;
         result
     }
+    fn file_prefix(&mut self, prefix: &[u8], fds: &Descriptors) -> Result<Option<Vec<u8>>> {
+        let nomatch = self.options.contains_id(opt!("nomatch"));
+        let name = &prefix[1..];
+        if prefix[0] == b'=' {
+            if name.is_empty() || !self.options.contains_id(opt!("equals")) {
+                return Ok(None);
+            }
+            let name = word::native(name)?;
+            if let Some(path) = self.find_command(name, false) {
+                return Ok(Some(word::directory_bytes(&path)));
+            }
+            if nomatch {
+                return Err(Fault::error(format!(
+                    "{} not found",
+                    name.to_string_lossy()
+                )));
+            }
+            return Ok(None);
+        }
+        if name.starts_with(b"=") {
+            return Ok(None);
+        }
+        let dynamic = name.strip_prefix(b"[").and_then(|s| s.strip_suffix(b"]"));
+        let home = if let Some(name) = dynamic {
+            self.directory_hook(b"n", name, fds)
+                .and_then(|reply| reply.into_iter().next())
+                .map(Data::Scalar)
+        } else {
+            match name {
+                b"" => self.get("HOME"),
+                b"+" => self.get("PWD"),
+                b"-" => self.get("OLDPWD"),
+                _ => self.named_directory(name).map(Data::Scalar),
+            }
+        };
+        if nomatch && home.is_none() {
+            let name = String::from_utf8_lossy(name);
+            return Err(Fault::error(if dynamic.is_some() {
+                format!("no directory expansion: ~{name}")
+            } else {
+                format!("no such user or named directory: {name}")
+            }));
+        }
+        Ok(home.map(|data| data.scalar()))
+    }
+
+    fn early_file_expansion(
+        &mut self,
+        raw: &str,
+        magic_equals: bool,
+        fds: &Descriptors,
+    ) -> Result<Option<String>> {
+        let mut rewritten = String::new();
+        let mut copied = 0;
+        let mut start = 0;
+        let mut in_assignment = false;
+        let bytes = raw.as_bytes();
+        while start < raw.len() {
+            if matches!(bytes[start], b'~' | b'=')
+                && (start == 0 || in_assignment && matches!(bytes[start - 1], b'=' | b':'))
+            {
+                let tail = &raw[start..];
+                let end = file_prefix_end(tail.as_bytes(), magic_equals, |_| true);
+                let prefix = &tail[..end];
+                // A tilde name must already be complete in the source word.
+                let complete = !prefix.starts_with('~')
+                    || prefix.starts_with("~[") && prefix.ends_with(']')
+                    || prefix[1..]
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "_+.-".contains(c));
+                if complete
+                    && let Some(path) =
+                        self.file_prefix(&word::bytes(prefix, self.encoding), fds)?
+                {
+                    rewritten.push_str(&raw[copied..start]);
+                    // Protect the replacement from the word scanner, including
+                    // spaces and shell syntax in a HOME or a command path.
+                    let quoted = dollar_quote(&path, false);
+                    rewritten.push_str(std::str::from_utf8(&quoted).expect("quoted path is UTF-8"));
+                    copied = start + end;
+                    start = copied;
+                    if rewritten.len() > FIELD_BYTES {
+                        return Err(Fault::error("file expansion too large"));
+                    }
+                    continue;
+                }
+            }
+            if !magic_equals {
+                break;
+            }
+            in_assignment |= start > 0 && bytes[start] == b'=';
+            let tail = &raw[start..];
+            let first = tail.chars().next().unwrap();
+            let len = if matches!(first, '\'' | '"' | '`' | '$' | '\\') {
+                zeta_parse::word_part_end(tail, self.encoding)
+                    .map_err(|e| Fault::error(e.message))?
+            } else if matches!(first, '<' | '>' | '=') && tail[1..].starts_with('(') {
+                1 + zeta_parse::command_sub_end(&tail[2..], self.encoding)
+                    .map_err(|e| Fault::error(e.message))?
+            } else {
+                first.len_utf8()
+            };
+            start += len;
+        }
+        if copied == 0 {
+            return Ok(None);
+        }
+        rewritten.push_str(&raw[copied..]);
+        Ok(Some(rewritten))
+    }
+
     fn expand_inner(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<Field>> {
-        let (fields, _) = self.word_fields(raw, fds, mode, 0)?;
-        if matches!(
+        let skip_files = matches!(
             mode,
             Mode::Pattern | Mode::Prompt | Mode::HereDoc | Mode::EvalArgument
-        ) {
+        );
+        let magic_equals =
+            mode == Mode::Argument && self.options.contains_id(opt!("magicequalsubst"));
+        let early = if !skip_files
+            && self.options.contains_id(opt!("shfileexpansion"))
+            && (raw.starts_with(['~', '=']) || magic_equals && raw.contains('='))
+        {
+            self.early_file_expansion(raw, magic_equals, fds)?
+        } else {
+            None
+        };
+        let (fields, _) = self.word_fields(early.as_deref().unwrap_or(raw), fds, mode, 0)?;
+        if skip_files {
             return Ok(fields);
         }
         let mut out = vec![];
@@ -1508,7 +1643,7 @@ impl Shell<'_> {
                 // its prefix and suffix. Unattached empty fields then vanish.
                 out.push(field);
             } else {
-                field.expand(self, &mut out, &mut used, fds)?;
+                field.expand(self, &mut out, &mut used, fds, magic_equals)?;
             }
         }
         Ok(out)
@@ -1540,6 +1675,11 @@ impl Shell<'_> {
             zeta_parse::decode_source(&ifs).to_string()
         });
         let single = !matches!(mode, Mode::Argument | Mode::SplitOperand);
+        let magic_equals =
+            mode == Mode::Argument && self.options.contains_id(opt!("magicequalsubst"));
+        let ksh_assignment = magic_equals && self.options.contains_id(opt!("kshtypeset"));
+        let sh_glob = self.options.contains_id(opt!("shglob"));
+        let mut assignment_value = false;
         #[cfg(windows)]
         let native_path = mode == Mode::Argument
             && raw.split_once('\\').is_some_and(|(prefix, tail)| {
@@ -1698,7 +1838,8 @@ impl Shell<'_> {
                     tail = joined;
                 }
             }
-            let quoted = (quote.is_some() || single) && mode != Mode::EvalArgument;
+            let quoted =
+                (quote.is_some() || single || assignment_value) && mode != Mode::EvalArgument;
             let mut keep_empty = quoted;
             let mut cross = false;
             let mut glob_subst = matches!(c, '$' | '`')
@@ -1793,7 +1934,9 @@ impl Shell<'_> {
                     cross = mode == Mode::Argument;
                 }
                 let mut syntax = ParameterSyntax::default();
-                let nested_mode = if matches!(mode, Mode::SplitOperand | Mode::EvalArgument) {
+                let nested_mode = if assignment_value {
+                    Mode::Scalar
+                } else if matches!(mode, Mode::SplitOperand | Mode::EvalArgument) {
                     Mode::Argument
                 } else {
                     mode
@@ -1886,11 +2029,15 @@ impl Shell<'_> {
                     }
                     continue;
                 }
+                if quote.is_none() && c == '=' && i > 1 && ksh_assignment {
+                    assignment_value = true;
+                }
                 if quote.is_none()
                     && (c == '~'
                         || c == '='
-                            && field.bytes.is_empty()
-                            && self.options.contains_id(opt!("equals"))
+                            && (magic_equals
+                                || field.bytes.is_empty()
+                                    && self.options.contains_id(opt!("equals")))
                         || matches!(
                             mode,
                             Mode::Pattern
@@ -1941,7 +2088,7 @@ impl Shell<'_> {
                 for value in &values {
                     let offsets = if glob_subst {
                         (0..value.len())
-                            .filter(|&i| pattern::subst_meta(value, i))
+                            .filter(|&i| substitution_syntax(value, i, sh_glob))
                             .count()
                     } else {
                         0
@@ -1964,7 +2111,7 @@ impl Shell<'_> {
                             value
                                 .iter()
                                 .enumerate()
-                                .filter(|&(i, _)| pattern::subst_meta(&value, i))
+                                .filter(|&(i, _)| substitution_syntax(&value, i, sh_glob))
                                 .map(|(i, _)| item.bytes.len() + i),
                         );
                     }
@@ -1986,7 +2133,7 @@ impl Shell<'_> {
                         first
                             .iter()
                             .enumerate()
-                            .filter(|&(i, _)| pattern::subst_meta(first, i))
+                            .filter(|&(i, _)| substitution_syntax(first, i, sh_glob))
                             .map(|(i, _)| i + field.bytes.len()),
                     );
                 }
@@ -2001,7 +2148,7 @@ impl Shell<'_> {
                         syntax: if glob_subst {
                             v.iter()
                                 .enumerate()
-                                .filter(|&(i, _)| pattern::subst_meta(v, i))
+                                .filter(|&(i, _)| substitution_syntax(v, i, sh_glob))
                                 .map(|(i, _)| i)
                                 .collect()
                         } else {
@@ -2287,6 +2434,7 @@ impl Shell<'_> {
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
         let mut flags = String::new();
+        let mut extended_match = false;
         let mut signed_sort = false;
         let mut join = None;
         let mut pattern_args = false;
@@ -2407,6 +2555,8 @@ impl Shell<'_> {
                 } else if c == 'F' {
                     join = Some(vec![b'\n']);
                     pattern_join = false;
+                } else if c == '*' {
+                    extended_match = true;
                 } else if c == '~' {
                     // Inside (...) tilde toggles pattern syntax only for
                     // subsequent flag arguments, never for the array items.
@@ -2426,6 +2576,14 @@ impl Shell<'_> {
                 }
             }
         }
+        let compile_match = |shell: &mut Self, pattern: &[u8]| {
+            let restore = extended_match && shell.options.insert_id(opt!("extendedglob"));
+            let compiled = shell.compile_pattern(pattern);
+            if restore {
+                shell.options.remove_id(opt!("extendedglob"));
+            }
+            compiled
+        };
         if let Some(name) = expr.strip_prefix("~~") {
             syntax.glob = Some(false);
             expr = name;
@@ -3016,7 +3174,7 @@ impl Shell<'_> {
             };
         } else if let Some(raw) = rest.strip_prefix(":/") {
             let (pattern, repl) = self.parameter_pattern(raw, fds, PatternUse::Replacement)?;
-            let pattern = self.compile_pattern(&pattern)?;
+            let pattern = compile_match(self, &pattern)?;
             let array = matches!(data, Data::Array(_));
             let mut fields = data.fields();
             for value in &mut fields {
@@ -3035,7 +3193,7 @@ impl Shell<'_> {
             };
         } else if let Some(pat) = rest.strip_prefix(":#") {
             let p = self.pattern_argument(pat, fds)?;
-            let p = self.compile_pattern(&p)?;
+            let p = compile_match(self, &p)?;
             let array = matches!(data, Data::Array(_));
             let mut selected = Vec::new();
             for value in data.fields() {
@@ -3139,7 +3297,10 @@ impl Shell<'_> {
                     PatternUse::Word
                 },
             )?;
-            let pat = self.compile_pattern(&pat)?;
+            if !set && self.options.contains_id(opt!("nounset")) {
+                return Err(Fault::error(format!("{name}: parameter not set")));
+            }
+            let pat = compile_match(self, &pat)?;
             // zsh tries an empty match before scanning forward for the
             // shortest substring. The regular scan still starts at zero.
             // Global replacement visits each boundary only once.
@@ -3371,7 +3532,8 @@ impl Shell<'_> {
                 ));
             }
             let param = self.current(name);
-            let kind = match data {
+            let special = params::readonly_special(name) && !param.hide_special;
+            let kind = match if special { &param.data } else { &data } {
                 Data::Association(_) => "association",
                 Data::Array(_) => "array",
                 _ => match param.number {
@@ -3397,13 +3559,23 @@ impl Shell<'_> {
             if let Some(upper) = param.case {
                 text.push_str(if upper { "-upper" } else { "-lower" });
             }
-            if param.tied_to.is_some() {
+            if special {
+                text.push_str("-readonly");
+            } else if param.hide_special && params::readonly_special(name) {
+                text.push_str("-hide");
+            }
+            if param.tied_to.is_some()
+                || special && matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context")
+            {
                 text.push_str("-tied");
             }
             if param.exported {
                 text.push_str("-export");
             }
-            if param.database.is_some() || params::terminal_dimension(name) && !param.hide_special {
+            if special
+                || param.database.is_some()
+                || params::terminal_dimension(name) && !param.hide_special
+            {
                 text.push_str("-special");
             }
             if param.unique {
@@ -4114,3 +4286,11 @@ fn scalar_lengths_follow_padding_for_multibyte_and_partial_input() {
 #[cfg(test)]
 #[path = "tests/d03procsubst.rs"]
 mod d03procsubst;
+
+#[cfg(test)]
+#[path = "tests/e01_sh_expansion.rs"]
+mod e01_sh_expansion;
+
+#[cfg(test)]
+#[path = "tests/d02_glob_in_conditions.rs"]
+mod d02_glob_in_conditions;
