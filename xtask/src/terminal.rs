@@ -239,9 +239,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let shell_parent = shell_dir.path().join("Src");
     fs::create_dir(&shell_parent)?;
     let shell_link = shell_parent.join(format!("zsh{}", env::consts::EXE_SUFFIX));
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&port, &shell_link)?;
-    #[cfg(windows)]
+    // A copy and no link: Linux gives ZSH_EXEPATH with links resolved.
     fs::copy(&port, &shell_link)?;
     let port = shell_link;
     // The host interpreter drives zpty. The executable in that pty is
@@ -259,6 +257,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
             fs::metadata(&test)?;
             let mut ok = true;
             let mut candidate_skipped = false;
+            let mut candidate_xpassed = false;
             let mut candidate_na = None;
             let targets = if compare {
                 vec![("native", native.as_os_str()), ("zeta", port.as_os_str())]
@@ -338,6 +337,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 println!("{suite} ({label}) {result:?} ({})", output.status);
                 ok &= result != Outcome::Failed;
                 candidate_skipped |= label == "zeta" && result == Outcome::Skipped;
+                candidate_xpassed |= label == "zeta" && result == Outcome::XPassed;
                 if let Outcome::NotApplicable(n) = result {
                     candidate_na = Some(n);
                 }
@@ -348,6 +348,8 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 Outcome::Skipped
             } else if let Some(n) = candidate_na {
                 Outcome::NotApplicable(n)
+            } else if candidate_xpassed {
+                Outcome::XPassed
             } else {
                 Outcome::Passed
             })
