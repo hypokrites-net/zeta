@@ -3524,7 +3524,8 @@ impl Shell<'_> {
                 ));
             }
             let param = self.current(name);
-            let kind = match data {
+            let special = params::readonly_special(name) && !param.hide_special;
+            let kind = match if special { &param.data } else { &data } {
                 Data::Association(_) => "association",
                 Data::Array(_) => "array",
                 _ => match param.number {
@@ -3550,13 +3551,20 @@ impl Shell<'_> {
             if let Some(upper) = param.case {
                 text.push_str(if upper { "-upper" } else { "-lower" });
             }
-            if param.tied_to.is_some() {
+            if special {
+                text.push_str("-readonly");
+            } else if param.hide_special && params::readonly_special(name) {
+                text.push_str("-hide");
+            }
+            if param.tied_to.is_some()
+                || special && matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context")
+            {
                 text.push_str("-tied");
             }
             if param.exported {
                 text.push_str("-export");
             }
-            if param.database.is_some() {
+            if special || param.database.is_some() {
                 text.push_str("-special");
             }
             if param.unique {

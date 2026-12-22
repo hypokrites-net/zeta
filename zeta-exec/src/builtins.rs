@@ -1767,7 +1767,9 @@ impl Shell<'_> {
         }
         if keys.is_empty() {
             for (name, p) in self.variables.iter() {
-                if p.unset && p.hide_special {
+                if p.unset && p.hide_special
+                    || flags.contains('p') && params::readonly_special(name) && !p.hide_special
+                {
                     continue;
                 }
                 if (!flags.contains('x') && kind != "export" || p.exported)
@@ -1925,6 +1927,13 @@ impl Shell<'_> {
         let mut status = 0;
         for (target, value) in keys {
             let name = target.split('[').next().unwrap();
+            if flags.contains('p')
+                && params::readonly_special(name)
+                && !self.variables.get(name).is_some_and(|p| p.hide_special)
+            {
+                // The fork omits read-only specials even when named explicitly.
+                continue;
+            }
             if !params::identifier(name) {
                 return Err(Fault::error(format!("not an identifier: {name}")));
             }
@@ -1999,6 +2008,66 @@ impl Shell<'_> {
                 writeln!(out)?;
                 continue;
             }
+            let global = flags.contains('g')
+                || kind == "export"
+                || kind == "readonly" && self.options.contains_id(opt!("posixbuiltins"))
+                || !matches!(kind, "local" | "private")
+                    && flags.contains('x')
+                    && !remove.contains('g')
+                    && self.options.contains_id(opt!("globalexport"));
+            let new_local = !global && self.scopes.last().is_some_and(|s| !s.contains_key(name));
+            let hide_local = new_local && (flags.contains('h') || kind == "private");
+            let special = params::readonly_special(name) && !p.hide_special && !hide_local;
+            if special {
+                let integer = matches!(p.number, Numeric::Integer(_));
+                let array = matches!(p.data, Data::Array(_));
+                let posix = self.options.contains_id(opt!("posixbuiltins"));
+                let redeclared = posix && kind != "readonly" && !flags.contains('r');
+                let array_value = value.as_ref().is_some_and(|(v, _)| {
+                    matches!(
+                        v,
+                        Initializer::Indexed(_) | Initializer::Value(Data::Array(_))
+                    )
+                });
+                let reason = if array_value && !array {
+                    Some(if flags.contains('i') || kind == "integer" {
+                        "can't assign array value to non-array"
+                    } else {
+                        "can't assign array value to non-array special"
+                    })
+                } else if flags.contains('h') {
+                    Some("can't change parameter attribute")
+                } else if remove.contains('r')
+                    || integer && remove.contains('i')
+                    || array && remove.contains('a')
+                    || !integer && (flags.contains('i') || kind == "integer")
+                    || !array && flags.contains('a')
+                    || flags.contains(['A', 'F', 'E', 'T', 'n'])
+                    || kind == "float"
+                {
+                    Some("can't change type of a special parameter")
+                } else if array && value.is_some() && !array_value && !redeclared {
+                    Some("inconsistent type for assignment")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    self.abort_expansion();
+                    return Err(Fault {
+                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        ..Fault::error(format!("{name}: {reason}"))
+                    });
+                }
+                if value.is_some() || redeclared {
+                    self.abort_expansion();
+                    // Native typeset succeeds in creating the local binding
+                    // even though its initializer aborts the command list.
+                    return Err(Fault {
+                        code: i32::from(!new_local || posix),
+                        ..Fault::error(format!("read-only variable: {name}"))
+                    });
+                }
+            }
             if value.is_none()
                 && flags.is_empty()
                 && remove.is_empty()
@@ -2029,13 +2098,6 @@ impl Shell<'_> {
                     "{target}: reference variable cannot be an array"
                 )));
             }
-            let global = flags.contains('g')
-                || kind == "export"
-                || kind == "readonly" && self.options.contains_id(opt!("posixbuiltins"))
-                || !matches!(kind, "local" | "private")
-                    && flags.contains('x')
-                    && !remove.contains('g')
-                    && self.options.contains_id(opt!("globalexport"));
             if !self.scopes.is_empty() && !global {
                 // An unhidden special stays special, and readonly, when made local.
                 if module_special
@@ -2061,7 +2123,9 @@ impl Shell<'_> {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         saved.private = kind == "private";
                         entry.insert(saved);
-                        p = Parameter::default();
+                        if !special {
+                            p = Parameter::default();
+                        }
                         declare_unset =
                             value.is_none() && self.options.contains_id(opt!("typesettounset"));
                     }
@@ -2075,6 +2139,7 @@ impl Shell<'_> {
             let numeric_declaration =
                 flags.contains(['i', 'F', 'E']) || matches!(kind, "integer" | "float");
             if p.readonly
+                && !special
                 && (value.is_some()
                     || remove.contains(['r', 'i', 'F', 'E'])
                     || numeric_declaration
@@ -2253,7 +2318,7 @@ impl Shell<'_> {
                 self.store_single(name, p)?;
                 continue;
             }
-            let default = (numeric_declaration && value.is_none()).then(|| {
+            let default = (numeric_declaration && value.is_none() && !special).then(|| {
                 p.numeric_value
                     .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()))
             });
@@ -2773,6 +2838,13 @@ impl Shell<'_> {
                     let (name, index) = n
                         .split_once('[')
                         .map_or((&*n, None), |(n, i)| (n, i.strip_suffix(']')));
+                    if params::readonly_special(name) && !params::identifier(name) {
+                        self.abort_expansion();
+                        return Err(Fault {
+                            builtin: Some("unset"),
+                            ..Fault::error(format!("{name}: invalid parameter name"))
+                        });
+                    }
                     if indirect {
                         self.with_reference(name, |s, n| s.unset_parameter(n, index, fds))?;
                     } else {
