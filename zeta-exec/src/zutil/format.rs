@@ -127,6 +127,14 @@ impl Shell<'_> {
         let flags = text(opt)?
             .strip_prefix('-')
             .ok_or_else(|| Fault::error("one of -afF expected"))?;
+        if flags.chars().any(|c| !"afFqQ".contains(c)) {
+            let what = if flags.chars().count() == 1 {
+                "option"
+            } else {
+                "argument"
+            };
+            return Err(Fault::error(format!("invalid {what}: -{flags}")));
+        }
         let modes: HashSet<_> = flags.chars().filter(|c| "afF".contains(*c)).collect();
         if modes.len() != 1 {
             return Err(Fault::error(if modes.is_empty() {

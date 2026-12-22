@@ -72,12 +72,27 @@ impl Database {
                 bytes.extend_from_slice(field);
             }
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(self.path.parent().ok_or_else(invalid)?)?;
+        let parent = self.path.parent().ok_or_else(invalid)?;
+        let mut tmp = crate::temp::create(parent, || tempfile::NamedTempFile::new_in(parent))?;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         tmp.persist(&self.path).map_err(|e| e.error)?;
         Ok(())
     }
+}
+
+#[test]
+fn database_retries_denied_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database {
+        path: dir.path().join("data"),
+        readonly: false,
+    };
+    crate::temp::tests::check_denials(dir.path(), || {
+        db.write(&Data::association(BTreeMap::new()))
+            .err()
+            .map_or_else(String::new, |e| e.message)
+    });
 }
 
 impl Shell<'_> {
