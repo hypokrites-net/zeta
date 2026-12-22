@@ -158,7 +158,13 @@ impl Fault {
             io::ErrorKind::NotFound => "No such file or directory".into(),
             io::ErrorKind::PermissionDenied => "Permission denied".into(),
             io::ErrorKind::NotADirectory => "Not a directory".into(),
-            _ => e.to_string(),
+            _ => {
+                let text = e.to_string();
+                match text.split_once(" (os error ") {
+                    Some((text, _)) => text.into(),
+                    None => text,
+                }
+            }
         };
         Self::error(format!("{msg}: {path}"))
     }

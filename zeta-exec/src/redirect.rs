@@ -140,13 +140,21 @@ fn open_exclusive(
     };
     match options.open(path, env) {
         Err(exists) if exists.kind() == io::ErrorKind::AlreadyExists => {
-            let file = OpenOptions::new().write(true).open(path)?;
+            // What cannot be opened either, such as a directory, exists all the same.
+            let Ok(file) = OpenOptions::new().write(true).open(path) else {
+                return Err(exists);
+            };
             let meta = file.metadata()?;
             if meta.is_file() && !(allow_empty && meta.len() == 0) {
                 Err(exists)
             } else {
                 Ok(file)
             }
+        }
+        // Windows denies access to a directory before it says that it exists.
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() => {
+            Err(io::ErrorKind::AlreadyExists.into())
         }
         result => result,
     }
@@ -176,6 +184,10 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
             opts.create = true;
         }
     };
+    // An empty word names no file. Joined to the directory it would open that.
+    if bytes.is_empty() {
+        return Err(Fault::path("", io::ErrorKind::NotFound.into()));
+    }
     let path = word::file_path(&shell.cwd, word::native(bytes)?);
     let exclusive =
         matches!(operator, ">" | ">&" | "&>") && !shell.options.contains_id(opt!("clobber"));
@@ -186,13 +198,48 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
         opts.open(&path, &shell.environment)
     };
     Ok(Arc::new(file.map_err(|e| {
-        let missing = e.kind() == io::ErrorKind::NotFound;
-        let mut fault = Fault::path(&String::from_utf8_lossy(bytes), e);
-        if missing && let Some(first) = fault.message.get_mut(..1) {
-            first.make_ascii_lowercase();
+        let name = String::from_utf8_lossy(bytes);
+        #[cfg(windows)]
+        if let Some(text) = posix_open_error(&path, &e) {
+            return Fault::error(format!("{text}: {name}"));
         }
-        fault
+        Fault::path(&name, e)
     })?))
+}
+
+/// The POSIX text of an open failure that Windows reports under another
+/// code: a directory as a denied access, a file used as a directory as a
+/// missing path, a symbolic link loop and an overlong name.
+#[cfg(windows)]
+fn posix_open_error(path: &std::path::Path, e: &io::Error) -> Option<&'static str> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_CANT_RESOLVE_FILENAME, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME,
+    };
+    const NAME_MAX: usize = 255;
+    Some(match e.kind() {
+        io::ErrorKind::PermissionDenied if path.is_dir() => "Is a directory",
+        io::ErrorKind::NotFound
+            if path
+                .ancestors()
+                .skip(1)
+                .find(|p| p.exists())
+                .is_some_and(|p| !p.is_dir()) =>
+        {
+            "Not a directory"
+        }
+        _ => match e.raw_os_error()?.cast_unsigned() {
+            ERROR_CANT_RESOLVE_FILENAME => "Too many levels of symbolic links",
+            ERROR_FILENAME_EXCED_RANGE => "File name too long",
+            ERROR_INVALID_NAME
+                if path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().encode_utf16().count() > NAME_MAX) =>
+            {
+                "File name too long"
+            }
+            _ => return None,
+        },
+    })
 }
 
 impl Redirections {
@@ -502,7 +549,7 @@ impl Redirections {
         if self.changed.contains(&2) {
             self.fds.insert(2, saved_stderr.cloned());
         }
-        Err(Fault::error(format!("{from}: bad file descriptor")))
+        Err(Fault::error(format!("{from}: Bad file descriptor")))
     }
 
     pub fn pipe_stderr(&mut self) -> Result<()> {
@@ -583,7 +630,7 @@ pub(crate) fn write_fd(
     }
     if !bytes.is_empty() && !shell.command_redirections.contains(&fd) {
         shell.report_at(
-            Fault::error("write error: bad file descriptor"),
+            Fault::error("write error: Bad file descriptor"),
             fds,
             shell.line,
         );
@@ -637,7 +684,7 @@ mod tests {
         );
         check_redirect(
             "setopt noclobber noappendcreate; print blocked &>>missing",
-            (1, "", "zsh:1: no such file or directory: missing\n"),
+            (1, "", "zsh:1: No such file or directory: missing\n"),
             &[],
         );
     }
@@ -673,7 +720,7 @@ mod tests {
     fn redirect_named_close_persists_and_keeps_parameter() {
         check_redirect(
             "exec {fd}>f; print ok >&$fd; : {fd}>&-; print $fd; print bad >&$fd",
-            (1, "10\n", "zsh:1: 10: bad file descriptor\n"),
+            (1, "10\n", "zsh:1: 10: Bad file descriptor\n"),
             &[("f", "ok\n")],
         );
     }
@@ -740,14 +787,14 @@ mod tests {
         assert_eq!(out, "");
         assert_eq!(
             err,
-            "zsh:2: write error: bad file descriptor\nzsh:3: write error: bad file descriptor\n"
+            "zsh:2: write error: Bad file descriptor\nzsh:3: write error: Bad file descriptor\n"
         );
         let (status, out, err) = run_with_pipes("{\nprint grouped\necho grouped\n} >&-");
         assert_eq!(status, 0, "{err}");
         assert_eq!(out, "");
         assert_eq!(
             err,
-            "zsh:2: write error: bad file descriptor\nzsh:3: write error: bad file descriptor\n"
+            "zsh:2: write error: Bad file descriptor\nzsh:3: write error: Bad file descriptor\n"
         );
         let (status, out, err) = run_with_pipes(
             "print local >&-\necho local >&-\nexec >&-\nprint hidden >&-\necho hidden >&-\ntrue",
@@ -884,7 +931,7 @@ mod tests {
         let (status, out, err) =
             crate::tests::eval_at("fd=old; exec {fd}>bad/path; print $fd", dir.path());
         assert_eq!((status.last, out.as_str()), (0, "old\n"));
-        assert_eq!(err, "zsh:1: no such file or directory: bad/path\n");
+        assert_eq!(err, "zsh:1: No such file or directory: bad/path\n");
     }
 
     #[test]
@@ -941,16 +988,16 @@ mod tests {
             assert_eq!((result.last, stdout.as_str()), (status, out), "{source}");
             assert_eq!(
                 stderr,
-                "zsh:2: no such file or directory: ./nonexistent/nonexistent\n"
+                "zsh:2: No such file or directory: ./nonexistent/nonexistent\n"
             );
         }
         check_output(
             "setopt posixbuiltins; set >&9 || print or; print after",
-            (1, "", "zsh:1: 9: bad file descriptor\n"),
+            (1, "", "zsh:1: 9: Bad file descriptor\n"),
         );
         check_output(
             "setopt posixbuiltins; set() { print shadow; }; set >&9; print after",
-            (0, "after\n", "zsh:1: 9: bad file descriptor\n"),
+            (0, "after\n", "zsh:1: 9: Bad file descriptor\n"),
         );
     }
 
@@ -963,15 +1010,15 @@ mod tests {
             "print hi 2>&1 >&- 3>&1",
             "print hi 2>&- >&- 3>&1",
         ] {
-            check_output(source, (1, "", "zsh:1: 1: bad file descriptor\n"));
+            check_output(source, (1, "", "zsh:1: 1: Bad file descriptor\n"));
         }
         check_output(
             "f() { print hi 2>&1 }; f >&-",
-            (1, "", "f: 1: bad file descriptor\n"),
+            (1, "", "f: 1: Bad file descriptor\n"),
         );
         check_output(
             "{ print x } 2>&1 >&-",
-            (0, "zsh:1: write error: bad file descriptor\n", ""),
+            (0, "zsh:1: write error: Bad file descriptor\n", ""),
         );
     }
 
@@ -984,11 +1031,11 @@ mod tests {
         );
         check_output(
             "exec >&-; printf foo",
-            (0, "", "zsh:1: write error: bad file descriptor\n"),
+            (0, "", "zsh:1: write error: Bad file descriptor\n"),
         );
         check_output(
             "f() { print hi; false }; f >&-",
-            (1, "", "f: write error: bad file descriptor\n"),
+            (1, "", "f: write error: Bad file descriptor\n"),
         );
     }
 
@@ -1001,7 +1048,7 @@ mod tests {
         ] {
             check_output(
                 source,
-                (0, "0 0\n", "zsh:1: write error: bad file descriptor\n"),
+                (0, "0 0\n", "zsh:1: write error: Bad file descriptor\n"),
             );
         }
         for source in [
@@ -1013,7 +1060,7 @@ mod tests {
         }
         check_output(
             "print hi 2>&1 >&- | read x; print $pipestatus $x",
-            (0, "0 0 zsh:1: write error: bad file descriptor\n", ""),
+            (0, "0 0 zsh:1: write error: Bad file descriptor\n", ""),
         );
     }
 
@@ -1023,7 +1070,7 @@ mod tests {
             "print hi >&- |& read x; print $pipestatus",
             "print hi >&- 2>&1 | read x; print $pipestatus",
         ] {
-            check_output(source, (0, "1 1\n", "zsh:1: 1: bad file descriptor\n"));
+            check_output(source, (0, "1 1\n", "zsh:1: 1: Bad file descriptor\n"));
         }
         check_output(
             "print hi 2>&1 >&- |& read x; print $pipestatus $x",
@@ -1031,7 +1078,7 @@ mod tests {
         );
         check_output(
             "setopt pipefail; print hi >&- |& :",
-            (1, "", "zsh:1: 1: bad file descriptor\n"),
+            (1, "", "zsh:1: 1: Bad file descriptor\n"),
         );
     }
 

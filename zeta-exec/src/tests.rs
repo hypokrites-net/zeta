@@ -2092,7 +2092,7 @@ fn closed_standard_output_warns_and_preserves_print_status() {
     let (status, out, err) = eval("(exec >&-\nprint message); print $?");
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
-        (0, "0\n", "zsh:2: write error: bad file descriptor\n")
+        (0, "0\n", "zsh:2: write error: Bad file descriptor\n")
     );
 }
 
@@ -2403,12 +2403,48 @@ fn autoloaded_function_lists_and_applies_output_redirections() {
 }
 
 #[test]
-fn failed_exec_redirection_uses_zsh_error_casing() {
+fn failed_redirections_print_the_system_error_text() {
     let dir = tempdir().unwrap();
-    let (status, out, err) = eval_at("exec >./missing/path", dir.path());
-    assert_eq!(status.last, 1);
-    assert_eq!(out, "");
-    assert_eq!(err, "zsh:1: no such file or directory: ./missing/path\n");
+    std::fs::create_dir(dir.path().join("d")).unwrap();
+    std::fs::write(dir.path().join("f"), "x").unwrap();
+    let long = "a".repeat(300);
+    for (source, text) in [
+        (
+            "exec >./missing/path",
+            "No such file or directory: ./missing/path",
+        ),
+        ("print x >missing/a", "No such file or directory: missing/a"),
+        (": <missing", "No such file or directory: missing"),
+        (
+            "exec {fd}>missing/b",
+            "No such file or directory: missing/b",
+        ),
+        ("print x >''", "No such file or directory: "),
+        ("print x >d", "Is a directory: d"),
+        ("print x >>d", "Is a directory: d"),
+        ("print x >f/a", "Not a directory: f/a"),
+        (": <f/a", "Not a directory: f/a"),
+        ("setopt noclobber; print x >d", "File exists: d"),
+        ("setopt noclobber; print x >f", "File exists: f"),
+        ("print x >&9", "9: Bad file descriptor"),
+        (
+            &format!("print x >{long}"),
+            &format!("File name too long: {long}"),
+        ),
+    ] {
+        let (status, out, err) = eval_at(source, dir.path());
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}");
+        assert_eq!(err, format!("zsh:1: {text}\n"), "{source}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_loop_is_named_without_the_error_number() {
+    let dir = tempdir().unwrap();
+    std::os::unix::fs::symlink("loop", dir.path().join("loop")).unwrap();
+    let (_, _, err) = eval_at("print x >loop", dir.path());
+    assert_eq!(err, "zsh:1: Too many levels of symbolic links: loop\n");
 }
 
 #[cfg(unix)]
@@ -6761,7 +6797,7 @@ fn descriptors_are_ordered_scoped_and_shared() {
     expect("print one >a >b; <a <b", 0, "one\none\n");
     let (s, out, err) = eval("print no 4>&- >&4; print $?");
     assert_eq!((s.last, out.as_str()), (0, "1\n"));
-    assert!(err.contains("bad file descriptor"));
+    assert!(err.contains("4: Bad file descriptor"));
 }
 #[test]
 fn heredocs_bind_by_index_and_definition_time() {
