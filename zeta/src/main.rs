@@ -417,6 +417,10 @@ mod tests {
             check(&["-fc", "-n", "missing_command"], b""),
             Ok(String::new())
         );
+        assert_eq!(
+            check(&["-c", "-fn", "missing_command"], b""),
+            Ok(String::new())
+        );
     }
     #[test]
     fn bracket_condition_rejects_a_lone_unquoted_dash() {
