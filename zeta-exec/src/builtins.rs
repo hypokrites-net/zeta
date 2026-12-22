@@ -2442,12 +2442,22 @@ impl Shell<'_> {
                 }
             }
             let hide_local = new_local && (flags.contains('h') || kind == "private");
-            let special = params::readonly_special(name) && !p.hide_special && !hide_local;
-            // COLUMNS and LINES are writable, but as fixed in type.
-            let dimension = params::terminal_dimension(name) && !p.hide_special && !hide_local;
-            if special || dimension {
-                let integer = dimension || matches!(p.number, Numeric::Integer(_));
-                let array = matches!(p.data, Data::Array(_));
+            let unhidden = !p.hide_special && !hide_local;
+            let special = unhidden && params::readonly_special(name);
+            let special_type = unhidden.then(|| params::special_type(name)).flatten();
+            let integer_declaration = flags.contains('i') || kind == "integer";
+            let float_declaration = flags.contains(['F', 'E']) || kind == "float";
+            let numeric_declaration = integer_declaration || float_declaration;
+            if special || special_type.is_some() {
+                let integer = matches!(p.number, Numeric::Integer(_));
+                let array = special_type.is_none() && matches!(p.data, Data::Array(_));
+                let seconds = special_type == Some(params::SpecialType::Seconds);
+                let removes_number = match p.number {
+                    Numeric::Integer(_) => remove.contains('i'),
+                    Numeric::Fixed(_) => remove.contains('F'),
+                    Numeric::Scientific(_) => remove.contains('E'),
+                    Numeric::None => false,
+                };
                 let posix = self.options.contains_id(opt!("posixbuiltins"));
                 let redeclared = posix && kind != "readonly" && !flags.contains('r');
                 let array_value = value.as_ref().is_some_and(|(v, _)| {
@@ -2457,20 +2467,22 @@ impl Shell<'_> {
                     )
                 });
                 let reason = if array_value && !array {
-                    Some(if flags.contains('i') || kind == "integer" {
+                    Some(if integer_declaration {
                         "can't assign array value to non-array"
                     } else {
                         "can't assign array value to non-array special"
                     })
-                } else if special && flags.contains('h') {
+                } else if flags.contains('h') {
                     Some("can't change parameter attribute")
                 } else if special && remove.contains('r')
-                    || integer && remove.contains('i')
+                    || removes_number && !(seconds && numeric_declaration)
                     || array && remove.contains('a')
-                    || !integer && (flags.contains('i') || kind == "integer")
+                    || integer_declaration && float_declaration
+                    || !seconds && (!integer && integer_declaration || float_declaration)
                     || !array && flags.contains('a')
-                    || flags.contains(['A', 'F', 'E', 'T', 'n'])
-                    || kind == "float"
+                    || flags.contains(['A', 'n'])
+                    || flags.contains('T')
+                        && (special || special_type.is_some_and(params::SpecialType::numeric))
                 {
                     Some("can't change type of a special parameter")
                 } else if array && value.is_some() && !array_value && !redeclared {
@@ -2563,18 +2575,13 @@ impl Shell<'_> {
                         .last_mut()
                         .unwrap()
                         .insert(name.to_owned(), saved);
-                    // A local terminal dimension stays an integer and
-                    // starts with the outer value.
-                    let dimension = params::terminal_dimension(name)
-                        && kind != "private"
-                        && !p.unset
-                        && !flags.contains(['h', 'a', 'A', 'T', 'n'])
-                        && matches!(p.number, params::Numeric::Integer(_));
-                    p = if dimension {
+                    // A local numeric special starts with the outer value.
+                    p = if !special && special_type.is_some_and(params::SpecialType::numeric) {
                         Parameter {
                             data: p.data,
                             number: p.number,
                             numeric_value: p.numeric_value,
+                            unset: p.unset,
                             ..Default::default()
                         }
                     } else if special {
@@ -2586,8 +2593,6 @@ impl Shell<'_> {
                         value.is_none() && self.options.contains_id(opt!("typesettounset"));
                 }
             }
-            let numeric_declaration =
-                flags.contains(['i', 'F', 'E']) || matches!(kind, "integer" | "float");
             let readonly = kind == "readonly" || flags.contains('r');
             if p.readonly
                 && !special
@@ -2628,6 +2633,17 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            let changes_type = flags.contains('n')
+                || flags.contains('a') && !matches!(p.data, Data::Array(_))
+                || flags.contains('A') && !matches!(p.data, Data::Association(_))
+                || match p.number {
+                    Numeric::Integer(_) => remove.contains('i') || float_declaration,
+                    Numeric::Fixed(_) => remove.contains('F') || integer_declaration,
+                    Numeric::Scientific(_) => remove.contains('E') || integer_declaration,
+                    Numeric::None => numeric_declaration,
+                };
+            p.hide_attribute =
+                (flags.contains('h') || p.hide_attribute && !changes_type) && !remove.contains('h');
             if flags.contains('n') {
                 if flags.chars().any(|c| !"nghHru".contains(c)) {
                     return Err(Fault::error("invalid named reference"));
@@ -2732,7 +2748,7 @@ impl Shell<'_> {
                 p.number = Numeric::None;
                 p.numeric_value = None;
             }
-            if flags.contains('i') || kind == "integer" {
+            if integer_declaration {
                 let base = precision.unwrap_or(match p.number {
                     Numeric::Integer(base) => base as usize,
                     _ => 10,
@@ -2787,7 +2803,11 @@ impl Shell<'_> {
                 self.store_single(name, p)?;
                 continue;
             }
-            let default = (numeric_declaration && value.is_none() && !special).then(|| {
+            let default = (numeric_declaration
+                && value.is_none()
+                && !special
+                && special_type != Some(params::SpecialType::Seconds))
+            .then(|| {
                 p.numeric_value
                     .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()))
             });

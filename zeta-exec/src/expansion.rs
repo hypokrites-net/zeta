@@ -3594,7 +3594,7 @@ impl Shell<'_> {
             if special || param.readonly {
                 text.push_str("-readonly");
             }
-            if param.hide_special && params::readonly_special(name) {
+            if param.hide_attribute {
                 text.push_str("-hide");
             }
             if param.tied_to.is_some()
@@ -3610,7 +3610,8 @@ impl Shell<'_> {
             }
             if special
                 || param.database.is_some()
-                || params::terminal_dimension(name) && !param.hide_special
+                || !param.hide_special
+                    && params::special_type(name).is_some_and(params::SpecialType::numeric)
                 || self.is_path_tie(name)
             {
                 text.push_str("-special");

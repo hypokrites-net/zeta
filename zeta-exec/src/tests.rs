@@ -7,6 +7,7 @@ use tempfile::tempdir;
 
 mod empty_command_words;
 mod option_errors;
+mod special_types;
 
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {
