@@ -44,10 +44,15 @@ fn charge(remaining: &mut usize, amount: usize) -> Result<()> {
 }
 
 impl ScanBudget {
-    fn enqueue(&mut self, todo: &mut Vec<Cursor>, cursor: Cursor) -> Result<()> {
+    fn enqueue(
+        &mut self,
+        todo: &mut Vec<(Cursor, Option<fs::ReadDir>)>,
+        cursor: Cursor,
+        entries: Option<fs::ReadDir>,
+    ) -> Result<()> {
         charge(&mut self.visits, 1)?;
         charge(&mut self.pending, cursor.size())?;
-        todo.push(cursor);
+        todo.push((cursor, entries));
         Ok(())
     }
 }
@@ -330,6 +335,19 @@ pub(super) fn qualifier_start(s: &[u8], bare: bool, extended: bool, ksh: bool) -
     }
     None
 }
+fn qualifier_command(s: &mut &[u8], missing: &'static str) -> Result<Vec<u8>> {
+    let len = s
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+        .count();
+    if len == 0 {
+        return Err(Fault::error(missing));
+    }
+    let (command, rest) = s.split_at(len);
+    *s = rest;
+    Ok(command.to_vec())
+}
+
 impl Qualifiers {
     fn parse(mut s: &[u8], mut dots: bool, mut null: bool, mut mark_dirs: bool) -> Result<Self> {
         let mut q = Self::default();
@@ -363,6 +381,10 @@ impl Qualifiers {
                         })? as usize;
                     s = &s[len..];
                 }
+                b'+' => q.tests.push((
+                    qualifier_command(&mut s, "missing glob qualifier command")?,
+                    negate,
+                )),
                 b'e' | b'P' => {
                     let (&open, tail) = s
                         .split_first()
@@ -455,18 +477,10 @@ impl Qualifiers {
                     let key = match kind {
                         b'n' => SortKey::Name,
                         b'm' => SortKey::Modified,
-                        _ => {
-                            let len = s
-                                .iter()
-                                .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
-                                .count();
-                            if len == 0 {
-                                return Err(Fault::error("missing glob sort command"));
-                            }
-                            let (command, rest) = s.split_at(len);
-                            s = rest;
-                            SortKey::Command(command.to_vec())
-                        }
+                        _ => SortKey::Command(qualifier_command(
+                            &mut s,
+                            "missing glob sort command",
+                        )?),
                     };
                     order.push((key, negate ^ (b == b'O')));
                 }
@@ -856,7 +870,7 @@ struct Cursor {
 }
 impl Cursor {
     fn size(&self) -> usize {
-        size_of::<Self>()
+        size_of::<(Self, Option<fs::ReadDir>)>()
             + self.path.capacity()
             + self.name.capacity()
             + self.ancestors.capacity() * size_of::<PathBuf>()
@@ -962,24 +976,27 @@ impl Shell<'_> {
                 a.cmp(b)
             }
         };
-        matches.sort_by(|a, b| {
-            let mut index = 0;
-            for (key, reverse) in &q.order {
-                let order = match key {
-                    SortKey::Name => compare(&a.name, &b.name),
-                    SortKey::Modified => b.modified.cmp(&a.modified),
-                    SortKey::Command(_) => {
-                        let order = compare(&a.keys[index], &b.keys[index]);
-                        index += 1;
-                        order
+        // Y implies unsorted traversal order unless a sort was requested.
+        if q.limit == 0 || !q.order.is_empty() {
+            matches.sort_by(|a, b| {
+                let mut index = 0;
+                for (key, reverse) in &q.order {
+                    let order = match key {
+                        SortKey::Name => compare(&a.name, &b.name),
+                        SortKey::Modified => b.modified.cmp(&a.modified),
+                        SortKey::Command(_) => {
+                            let order = compare(&a.keys[index], &b.keys[index]);
+                            index += 1;
+                            order
+                        }
+                    };
+                    if !order.is_eq() {
+                        return if *reverse { order.reverse() } else { order };
                     }
-                };
-                if !order.is_eq() {
-                    return if *reverse { order.reverse() } else { order };
                 }
-            }
-            compare(&a.name, &b.name)
-        });
+                compare(&a.name, &b.name)
+            });
+        }
         if matches.is_empty() {
             if q.null {
                 return Ok(());
@@ -1208,6 +1225,7 @@ impl Shell<'_> {
                 metadata: None,
                 edited: 0,
             },
+            None,
         )?;
         let by_time = q
             .order
@@ -1216,7 +1234,7 @@ impl Shell<'_> {
         let mut matches = vec![];
         let mut names = HashSet::new();
         let now = self.wall_secs();
-        'scan: while let Some(mut here) = todo.pop() {
+        'scan: while let Some((mut here, resume)) = todo.pop() {
             budget.pending += here.size();
             let Some(segment) = segments.get(here.segment) else {
                 #[cfg(windows)]
@@ -1288,7 +1306,8 @@ impl Shell<'_> {
                                 keys: Vec::new(),
                             });
                             if q.limit != 0 && matches.len() >= q.limit {
-                                budget.pending += todo.iter().map(Cursor::size).sum::<usize>();
+                                budget.pending +=
+                                    todo.iter().map(|(cursor, _)| cursor.size()).sum::<usize>();
                                 break 'scan;
                             }
                         }
@@ -1301,11 +1320,12 @@ impl Shell<'_> {
                 let mut child = here.child(name)?;
                 child.segment += 1;
                 child.ancestors.clear();
-                budget.enqueue(&mut todo, child)?;
+                budget.enqueue(&mut todo, child, None)?;
                 continue;
             }
             let recursive = matches!(segment, Segment::Recursive(_));
             if let Segment::Recursive(follow) = segment
+                && resume.is_none()
                 && !std::mem::take(&mut here.resume_descent)
             {
                 if *follow {
@@ -1324,16 +1344,16 @@ impl Shell<'_> {
                     // Try zero more directories before looking for descendants.
                     // A match here can satisfy Y before scanning for subdirectories.
                     here.resume_descent = true;
-                    budget.enqueue(&mut todo, here)?;
-                    budget.enqueue(&mut todo, next)?;
+                    budget.enqueue(&mut todo, here, None)?;
+                    budget.enqueue(&mut todo, next, None)?;
                     continue;
                 }
-                budget.enqueue(&mut todo, next)?;
+                budget.enqueue(&mut todo, next, None)?;
             }
-            let Ok(entries) = fs::read_dir(&here.path) else {
+            let Some(mut entries) = resume.or_else(|| fs::read_dir(&here.path).ok()) else {
                 continue;
             };
-            for entry in entries {
+            for entry in entries.by_ref() {
                 charge(&mut budget.visits, 1)?;
                 let Ok(entry) = entry else { continue };
                 let name = entry.file_name();
@@ -1372,7 +1392,13 @@ impl Shell<'_> {
                         child.metadata = entry.metadata().ok();
                     }
                 }
-                budget.enqueue(&mut todo, child)?;
+                if q.limit != 0 {
+                    // Test this child before reading another sibling.
+                    budget.enqueue(&mut todo, here, Some(entries))?;
+                    budget.enqueue(&mut todo, child, None)?;
+                    continue 'scan;
+                }
+                budget.enqueue(&mut todo, child, None)?;
             }
         }
         Ok(matches)
@@ -1481,6 +1507,85 @@ fn assert_glob(session: &mut crate::Interactive, fds: &Descriptors, pattern: &st
 #[cfg(test)]
 mod glob_options {
     use super::*;
+
+    #[test]
+    fn qualifier_selection() {
+        let (dir, mut session, fds) = fixture();
+        fs::write(dir.path().join(".note"), b"").unwrap();
+        session
+            .shell
+            .evaluate(
+                br#"keep_1() { [[ $REPLY == .note ]] }
+                inline=(*(DNe:'[[ $REPLY == .note ]]':))"#,
+                "test",
+                &fds,
+            )
+            .unwrap();
+        assert_eq!(session.shell.get("inline").unwrap().fields(), [b".note"]);
+        assert_glob(&mut session, &fds, "*(DN+keep_1)", &[".note"]);
+        assert_glob(&mut session, &fds, "*(N+keep_1)", &[]);
+        assert_glob(&mut session, &fds, "*(DN^+keep_1)", &["Sub", "top.txt"]);
+    }
+
+    #[test]
+    fn qualifier_sort_slice_and_prefix() {
+        let (dir, mut session, fds) = fixture();
+        fs::write(dir.path().join(".note"), b"").unwrap();
+        session
+            .shell
+            .evaluate(br#"key() { REPLY=${REPLY#?} }"#, "test", &fds)
+            .unwrap();
+        // Keys are note, op.txt, ub. Slice the sorted names before adding words.
+        assert_eq!(
+            glob_names(&mut session, &fds, "*(DNo+key[-2,-1]P:one two:P:--:)"),
+            ["one two", "--", "top.txt", "one two", "--", "Sub"]
+        );
+        assert_glob(&mut session, &fds, "*(DN[1,-2])", &[".note", "Sub"]);
+        assert_glob(&mut session, &fds, "missing*(DNP:--:)", &[]);
+    }
+
+    #[test]
+    fn qualifier_limit_stops_directory_reads() {
+        let (_dir, mut session, fds) = fixture();
+        let mut group = Group::default();
+        // Allow the root, one directory entry and its match, and a continuation.
+        group.budget.visits = 4;
+        let mut out = vec![];
+        let raw = b"*(DY1)".to_vec();
+        session
+            .shell
+            .generate(raw.clone(), raw, &mut group, &mut out, &fds)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn qualifier_short_circuit() {
+        let (dir, mut session, fds) = fixture();
+        fs::write(dir.path().join(".note"), b"").unwrap();
+        let first: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .take(2)
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        session
+            .shell
+            .evaluate(
+                br#"seen=()
+                record() { seen+=("$REPLY"); REPLY=$((4 - ${#seen})) }"#,
+                "test",
+                &fds,
+            )
+            .unwrap();
+        let names = glob_names(&mut session, &fds, "*(DNY2e:record:)");
+        assert_eq!(
+            session.shell.get("seen").unwrap().fields(),
+            first.iter().map(String::as_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(names, ["3", "2"]);
+        session.shell.evaluate(b"seen=()", "test", &fds).unwrap();
+        assert_glob(&mut session, &fds, "*(DNY2one:record:)", &["2", "3"]);
+    }
 
     fn fixture() -> (tempfile::TempDir, crate::Interactive, Descriptors) {
         let dir = tempfile::tempdir().unwrap();
