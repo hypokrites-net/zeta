@@ -1821,7 +1821,14 @@ impl Shell<'_> {
                             idx += 1;
                             next
                         } else {
-                            return Err(fail(format!("missing argument for -{}", char::from(f))));
+                            return Err(fail(
+                                match f {
+                                    b'F' => "missing time format",
+                                    b'f' => "missing file descriptor",
+                                    _ => "missing parameter name",
+                                }
+                                .into(),
+                            ));
                         };
                         match f {
                             b'A' => {
@@ -1837,11 +1844,12 @@ impl Shell<'_> {
                             b'F' => time_format = Some(val),
                             b'f' => {
                                 let s = std::str::from_utf8(val)
-                                    .map_err(|_| fail("invalid file descriptor".into()))?;
-                                let n =
-                                    s.parse::<i32>().ok().filter(|&n| n >= 0).ok_or_else(|| {
-                                        fail(format!("invalid file descriptor: {s}"))
-                                    })?;
+                                    .map_err(|_| fail("bad file descriptor".into()))?;
+                                let n = s
+                                    .parse::<i32>()
+                                    .ok()
+                                    .filter(|&n| n >= 0)
+                                    .ok_or_else(|| fail("bad file descriptor".into()))?;
                                 fd_arg = Some(n);
                             }
                             _ => unreachable!(),
@@ -1870,14 +1878,14 @@ impl Shell<'_> {
         }
 
         if array_dest.is_some() && hash_dest.is_some() {
-            return Err(fail("cannot specify both -A and -H".into()));
+            return Err(fail("both array and hash requested".into()));
         }
         let files = &args[idx..];
         if fd_arg.is_some() && !files.is_empty() {
             return Err(fail("cannot specify files with -f".into()));
         }
         if fd_arg.is_none() && files.is_empty() {
-            return Err(fail("not enough arguments".into()));
+            return Err(fail("no files given".into()));
         }
         if hash_dest.is_some() && files.len() > 1 {
             return Err(fail("only one file may be given with -H".into()));
@@ -1932,7 +1940,11 @@ impl Shell<'_> {
                         Err(e) => {
                             let err = Fault {
                                 builtin,
-                                ..Fault::path(&String::from_utf8_lossy(label), e)
+                                ..Fault::error(format!(
+                                    "{}: {}",
+                                    String::from_utf8_lossy(label),
+                                    system_text(&e)
+                                ))
                             };
                             status = self.report_at(err, fds, self.line);
                             continue;
@@ -1943,15 +1955,20 @@ impl Shell<'_> {
                     let fd = fd_arg.unwrap();
                     let file = match platform::file(fds, fd) {
                         Ok(f) => f,
-                        Err(e) => {
-                            status = self.report_at(fail(e.to_string()), fds, self.line);
+                        Err(_) => {
+                            let text = format!("{fd}: Bad file descriptor");
+                            status = self.report_at(fail(text), fds, self.line);
                             continue;
                         }
                     };
                     match file.metadata() {
                         Ok(meta) => stat_from_metadata(None, &meta, true),
                         Err(e) => {
-                            status = self.report_at(fail(format!("{fd}: {e}")), fds, self.line);
+                            status = self.report_at(
+                                fail(format!("{fd}: {}", system_text(&e))),
+                                fds,
+                                self.line,
+                            );
                             continue;
                         }
                     }
@@ -2060,7 +2077,7 @@ struct StatFormat<'a> {
 
 fn resolve_stat_element(name: &str) -> std::result::Result<usize, String> {
     if name.is_empty() {
-        return Err("no such element: ".into());
+        return Err(": no such stat element".into());
     }
     if let Some(i) = STAT_ELEMENTS.iter().position(|&e| e == name) {
         return Ok(i);
@@ -2071,8 +2088,8 @@ fn resolve_stat_element(name: &str) -> std::result::Result<usize, String> {
         .filter(|(_, e)| e.starts_with(name));
     match (matches.next(), matches.next()) {
         (Some((i, _)), None) => Ok(i),
-        (Some(_), Some(_)) => Err(format!("ambiguous element: {name}")),
-        (None, _) => Err(format!("no such element: {name}")),
+        (Some(_), Some(_)) => Err(format!("{name}: ambiguous stat element")),
+        (None, _) => Err(format!("{name}: no such stat element")),
     }
 }
 

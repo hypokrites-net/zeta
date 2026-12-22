@@ -221,7 +221,7 @@ macro_rules! builtin_ids {
                     _ => None,
                 }
             }
-            fn name(self) -> &'static str {
+            pub(super) fn name(self) -> &'static str {
                 match self {
                     $($(#[$attr])* Self::$id => $name,)*
                     $($(#[$cfg])* Self::$mid => $mname,)*
@@ -3680,6 +3680,11 @@ impl Shell<'_> {
         default_path: bool,
         command: bool,
     ) -> Result<i32> {
+        let builtin = BuiltinId::lookup(name).map(BuiltinId::name);
+        let fail = |message: &str| Fault {
+            builtin,
+            ..Fault::error(message)
+        };
         let mut verbose = name == "type";
         let mut csh = matches!(name, "which" | "where");
         let mut all = name == "where";
@@ -3688,6 +3693,7 @@ impl Shell<'_> {
         let mut external = false;
         let mut symlinks = None;
         let mut status = 0;
+        let mut named = false;
         let mut indent = "\t".to_string();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -3698,11 +3704,10 @@ impl Shell<'_> {
             }
             if options && let Some(mut width) = arg.strip_prefix(b"-x") {
                 if width.is_empty() {
-                    width = args
-                        .next()
-                        .ok_or_else(|| Fault::error("missing tab width"))?;
+                    width = args.next().ok_or_else(|| fail("argument expected: -x"))?;
                 }
-                indent = functions::function_indent(width)?;
+                indent = functions::function_indent(width)
+                    .map_err(|_| fail("number expected after -x"))?;
                 continue;
             }
             if options && n.starts_with('-') && n != "-" {
@@ -3721,6 +3726,7 @@ impl Shell<'_> {
                 continue;
             }
             options = false;
+            named = true;
             let mut matches = Vec::new();
             if !external
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
@@ -3899,7 +3905,8 @@ impl Shell<'_> {
                 }
             }
         }
-        Ok(status)
+        // Nothing asked for is nothing found.
+        Ok(if named { status } else { 1 })
     }
     pub(super) fn default_aliases() -> SharedMap<Vec<u8>, Vec<u8>> {
         static TABLE: std::sync::LazyLock<SharedMap<Vec<u8>, Vec<u8>>> =
@@ -6103,6 +6110,12 @@ impl Shell<'_> {
             return Ok(0);
         }
 
+        let command = if enable { "enable" } else { "disable" };
+        let (patterns, mut status) = if flags.contains(&b'm') && kind != b'p' {
+            self.operand_patterns(command, names, fds)
+        } else {
+            (vec![], 0)
+        };
         let ascii = self.ascii_locale();
         let elements = |enable: bool| {
             let mut list = std::collections::BTreeSet::<&[u8]>::new();
@@ -6192,25 +6205,9 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
-        let command = if enable { "enable" } else { "disable" };
-        let mut status = 0;
         let selected;
         if flags.contains(&b'm') && kind != b'p' {
             // Both states count toward success, even for an idempotent toggle.
-            let mut patterns = Vec::new();
-            for arg in names {
-                match self.compile_pattern(arg) {
-                    Ok(pattern) => patterns.push(pattern),
-                    Err(_) => {
-                        writeln!(
-                            platform::file(fds, 2)?,
-                            "{command}: bad pattern : {}",
-                            String::from_utf8_lossy(arg)
-                        )?;
-                        status = 1;
-                    }
-                }
-            }
             let matches = |name: &&[u8]| patterns.iter().any(|p| p.matches(name));
             selected = elements(!enable)
                 .into_iter()
@@ -6307,10 +6304,12 @@ impl Shell<'_> {
             };
             if !found {
                 status = 1;
-                writeln!(
-                    platform::file(fds, 2)?,
-                    "{command}: no such hash table element: {name}"
-                )?;
+                let message = if kind == b'p' {
+                    format!("invalid pattern: {name}")
+                } else {
+                    format!("no such hash table element: {name}")
+                };
+                self.warn_builtin(command, message, fds);
             }
         }
         Ok(status)

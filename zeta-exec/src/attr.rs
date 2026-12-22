@@ -26,7 +26,7 @@ fn usage(cmd: &str) -> &'static str {
     match cmd {
         "zgetattr" => "usage: zgetattr [-h] filename attribute [parameter]",
         "zsetattr" => "usage: zsetattr [-h] filename attribute value",
-        "zdelattr" => "usage: zdelattr [-h] filename attribute",
+        "zdelattr" => "usage: zdelattr [-h] filename attribute ...",
         _ => "usage: zlistattr [-h] filename [parameter]",
     }
 }
@@ -111,7 +111,9 @@ impl Shell<'_> {
                 _ => Err(named(cmd, usage(cmd))),
             },
             "zdelattr" => match rest {
-                [file, attr] => self.attr_delete(cmd, file, attr, follow),
+                [file, attrs @ ..] if !attrs.is_empty() => {
+                    self.attr_delete(cmd, file, attrs, follow)
+                }
                 _ => Err(named(cmd, usage(cmd))),
             },
             _ => match rest {
@@ -164,13 +166,15 @@ impl Shell<'_> {
         &self,
         cmd: &'static str,
         file: &[u8],
-        attr: &[u8],
+        attrs: &[Vec<u8>],
         follow: bool,
     ) -> Result<i32> {
         let path = self.attr_path(cmd, file)?;
-        let key = attribute_key(cmd, attr)?;
-        platform::xattr_remove(&path, &key, follow)
-            .map_err(|e| named_io(cmd, &String::from_utf8_lossy(file), e))?;
+        for attr in attrs {
+            let key = attribute_key(cmd, attr)?;
+            platform::xattr_remove(&path, &key, follow)
+                .map_err(|e| named_io(cmd, &String::from_utf8_lossy(file), e))?;
+        }
         Ok(0)
     }
 

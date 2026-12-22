@@ -5,6 +5,7 @@ use std::{
 };
 use tempfile::tempdir;
 
+mod builtins_differential;
 mod empty_command_words;
 mod option_errors;
 mod special_types;
@@ -9854,10 +9855,10 @@ fn toggle_matching_status() {
     let (status, out, err) = eval("disable -m '[a' 'ec?o'; print $?; disable -m");
     assert_eq!(status.last, 0);
     assert_eq!(out, "1\necho\n");
-    assert_eq!(err, "disable: bad pattern : [a\n");
+    assert_eq!(err, "zsh:disable:1: bad pattern : [a\n");
     let (status, _, err) = eval("enable -s missing");
     assert_eq!(status.last, 1);
-    assert_eq!(err, "enable: no such hash table element: missing\n");
+    assert_eq!(err, "zsh:enable:1: no such hash table element: missing\n");
 }
 
 #[test]

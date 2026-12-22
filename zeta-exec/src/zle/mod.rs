@@ -2268,6 +2268,75 @@ impl Interactive {
     }
 }
 
+/// The elements of an array as vared shows them: a backslash stands before
+/// each separator and each backslash, and before nothing else.
+fn join_fields<'a>(fields: impl Iterator<Item = &'a Vec<u8>>, separators: &[u8]) -> Vec<u8> {
+    let mut text = Vec::new();
+    for (i, field) in fields.enumerate() {
+        if i > 0 {
+            text.extend(separators.first());
+        }
+        for &c in field {
+            if c == b'\\' || separators.contains(&c) {
+                text.push(b'\\');
+            }
+            text.push(c);
+        }
+    }
+    text
+}
+
+/// The fields of an edited array. White space separates in runs, any other
+/// character of IFS by itself. A backslash is only special before a
+/// separator or another backslash, or as the first character of the text.
+fn split_fields(text: &[u8], separators: &[u8]) -> Vec<Vec<u8>> {
+    let space = |c: &u8| c.is_ascii_whitespace() && separators.contains(c);
+    let skip = |at: usize| at + text[at..].iter().take_while(|c| space(c)).count();
+    let mut fields = Vec::new();
+    let mut at = skip(0);
+    if text.get(at).is_some_and(|c| separators.contains(c)) {
+        fields.push(Vec::new());
+    }
+    while let Some(&c) = text.get(at) {
+        if separators.contains(&c) || c == b'\\' {
+            at = skip(at + 1);
+        }
+        let mut field = Vec::new();
+        while let Some(&c) = text.get(at) {
+            if separators.contains(&c) {
+                break;
+            }
+            let next = text.get(at + 1);
+            if c == b'\\' && next.is_some_and(|n| *n == b'\\' || separators.contains(n)) {
+                at += 1;
+            }
+            field.push(text[at]);
+            at += 1;
+        }
+        fields.push(field);
+        at = skip(at);
+    }
+    fields
+}
+
+#[test]
+fn edited_arrays_keep_backslashes_before_ordinary_characters() {
+    let split = |text: &str, separators: &str| -> Vec<String> {
+        split_fields(text.as_bytes(), separators.as_bytes())
+            .into_iter()
+            .map(|f| String::from_utf8(f).unwrap())
+            .collect()
+    };
+    assert_eq!(split("a x\\C 'b c'", " \t\n"), ["a", "x\\C", "'b", "c'"]);
+    assert_eq!(split("  a\\ b\\\\c  d ", " \t\n"), ["a b\\c", "d"]);
+    assert_eq!(split("a::b: c", ": "), ["a", "", "b", "c"]);
+    assert_eq!(split(":a", ":"), ["", "a"]);
+    let fields = [b"a b".to_vec(), b"$x\\".to_vec(), b"c".to_vec()];
+    let joined = join_fields(fields.iter(), b" \t\n");
+    assert_eq!(joined, b"a\\ b $x\\\\ c");
+    assert_eq!(split_fields(&joined, b" \t\n"), fields);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VaredKind {
     Scalar,
@@ -2403,6 +2472,7 @@ impl Shell<'_> {
         }
         let existing = self.get(base);
         let is_new = existing.is_none();
+        let separators = self.ifs();
         let (kind, initial) = match existing {
             None => {
                 if !create {
@@ -2430,20 +2500,11 @@ impl Shell<'_> {
                     match data {
                         crate::Data::Scalar(bytes) => (VaredKind::Scalar, bytes),
                         crate::Data::Array(elems) => {
-                            let joined = elems
-                                .iter()
-                                .map(|e| expansion::quote_bytes(e))
-                                .collect::<Vec<_>>()
-                                .join(&b' ');
-                            (VaredKind::Array, joined)
+                            (VaredKind::Array, join_fields(elems.iter(), &separators))
                         }
                         crate::Data::Association(map) => {
-                            let mut parts = Vec::with_capacity(map.len() * 2);
-                            for (k, v) in map.iter() {
-                                parts.push(expansion::quote_bytes(k));
-                                parts.push(expansion::quote_bytes(v));
-                            }
-                            (VaredKind::Association, parts.join(&b' '))
+                            let parts = map.iter().flat_map(|(k, v)| [k, v]);
+                            (VaredKind::Association, join_fields(parts, &separators))
                         }
                     }
                 }
@@ -2475,12 +2536,7 @@ impl Shell<'_> {
                 self.assign(&target, crate::Data::Scalar(edited), false, fds)?;
             }
             VaredKind::Array | VaredKind::Association => {
-                let decoded = zeta_parse::decode_source(&edited);
-                let mut words = Vec::new();
-                for token in zeta_parse::parameter_words(&decoded, "n") {
-                    let raw = crate::word::bytes(token, decoded.encoding());
-                    words.push(expansion::unquote(&raw, false)?);
-                }
+                let words = split_fields(&edited, &separators);
                 if kind == VaredKind::Association {
                     if !words.len().is_multiple_of(2) {
                         return Err(Fault::error(

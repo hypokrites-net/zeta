@@ -3308,7 +3308,12 @@ impl<'a> Shell<'a> {
         let code = match args {
             [] => self.last,
             [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
-            _ => return Err(Fault::error(format!("{name}: too many arguments"))),
+            _ => {
+                return Err(Fault {
+                    builtin: builtins::BuiltinId::lookup(name).map(|id| id.name()),
+                    ..Fault::error("too many arguments")
+                });
+            }
         };
         self.jump = Some(if is_exit {
             self.explicit_exit_status = Some(code);
