@@ -292,6 +292,26 @@ mod tests {
     }
 
     #[test]
+    fn attribute_name_tables() {
+        for (name, stored) in [
+            ("color", "user.color"),
+            ("other.key", "other.key"),
+            ("", "user."),
+        ] {
+            assert_eq!(storage_name(name), stored);
+        }
+        for (stored, shown) in [
+            ("user.color", "color"),
+            ("other.key", "other.key"),
+            ("", ""),
+        ] {
+            assert_eq!(display_name(stored), shown);
+        }
+        assert!(attribute_key("zgetattr", b"").is_err());
+        assert!(attribute_key("zgetattr", b"unknown.key").is_ok());
+    }
+
+    #[test]
     fn option_parsing_stops_at_operands_and_double_dash() {
         let args = words(&["-hh", "--", "-file", "key"]);
         let (nofollow, rest) = options("zgetattr", &args).unwrap();
@@ -306,6 +326,18 @@ mod tests {
         assert_eq!(error.builtin, Some("zdelattr"));
         assert_eq!(error.message, "bad option: x");
         assert!(options("zsetattr", &[]).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn option_empty_input_and_single_flags() {
+        assert_eq!(options("zgetattr", &[]).unwrap(), (false, &[][..]));
+        for flag in ["-h", "-hh"] {
+            let args = words(&[flag, "file"]);
+            let (nofollow, rest) = options("zgetattr", &args).unwrap();
+            assert!(nofollow);
+            assert_eq!(rest, &args[1..]);
+        }
+        assert!(options("zsetattr", &words(&["-z"])).is_err());
     }
 
     #[test]
