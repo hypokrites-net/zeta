@@ -80,7 +80,7 @@ fn a_dump_file_that_cannot_be_read_is_not_there() {
     write(dir.path(), "f", "echo hi\n");
     prepare(dir.path(), "zcompile f; mv f g");
     let dump = dir.path().join("f.zwc");
-    fs::set_permissions(&dump, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&dump, fs::Permissions::from_mode(0o000)).unwrap();
     if File::open(&dump).is_ok() {
         return; // root reads everything
     }
