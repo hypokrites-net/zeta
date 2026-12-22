@@ -782,7 +782,7 @@ impl Description {
             return Err(Damage::Foreign);
         }
         let mut bytes = read_at(file, base + self.start, self.len).ok_or(Damage::Foreign)?;
-        if self.code_len > self.len || self.code_len % 4 != 0 {
+        if self.code_len > self.len || !self.code_len.is_multiple_of(4) {
             return Err(implausible());
         }
         let strings = bytes.split_off(self.code_len);
