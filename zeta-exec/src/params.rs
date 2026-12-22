@@ -1737,8 +1737,10 @@ impl Shell<'_> {
 
     // WARN_CREATE_GLOBAL: setting `name` now would create it inside a function.
     pub(super) fn creates_global(&mut self, name: &str) -> bool {
+        // An unset local keeps its scope slot until the function returns.
         self.options.contains_id(opt!("warncreateglobal"))
             && self.calls > self.fork_calls
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
             && self.get(name).is_none()
     }
 
@@ -3123,3 +3125,7 @@ fn numeric_indices_read_before_evaluating_the_index() {
         "4 2\n3 second third third\n4 猫b b missing\nfirst second third\n"
     );
 }
+
+#[cfg(test)]
+#[path = "tests/e01_warn_posix.rs"]
+mod e01_warn_posix;
