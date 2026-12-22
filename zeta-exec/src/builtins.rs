@@ -1475,7 +1475,14 @@ impl Shell<'_> {
                 }
                 line.push(b' ');
             }
-            self.initialize(name, data, append, fds)?;
+            self.initialize(name, data, append, fds).inspect_err(|_| {
+                if self.options.contains_id(opt!("posixbuiltins"))
+                    && !self.options.contains_id(opt!("interactive"))
+                    && self.special_builtin(&words, precommand, exec.is_some())
+                {
+                    self.jump = Some(Jump::Exit);
+                }
+            })?;
             if !declaring && !words.is_empty()
                 || self.options.contains_id(opt!("allexport"))
                     && !self
@@ -3776,15 +3783,23 @@ impl Shell<'_> {
         Ok(status)
     }
     pub(super) fn is_special_builtin(&self, cmd: &Prepared) -> bool {
-        if cmd.exec.is_some() {
+        self.special_builtin(&cmd.words, cmd.precommand, cmd.exec.is_some())
+    }
+    fn special_builtin(
+        &self,
+        words: &[Vec<u8>],
+        precommand: Option<&str>,
+        replacing: bool,
+    ) -> bool {
+        if replacing {
             return true;
         }
-        let Some(name) = cmd.words.first() else {
+        let Some(name) = words.first() else {
             return false;
         };
-        if cmd.precommand == Some("command")
+        if precommand == Some("command")
             || self.disabled.builtins.contains(name)
-            || (cmd.precommand != Some("builtin") && self.functions.contains_key(name))
+            || (precommand != Some("builtin") && self.functions.contains_key(name))
         {
             return false;
         }

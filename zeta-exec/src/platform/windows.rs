@@ -1123,13 +1123,6 @@ impl Child {
         }
         Ok(dest as usize)
     }
-    pub(crate) fn wait(self) -> io::Result<i32> {
-        match self.event(true)? {
-            Some(JobState::Done(code)) => Ok(code),
-            _ => Err(io::Error::other("invalid process wait result")),
-        }
-    }
-
     pub(crate) fn wait_usage(
         &self,
         block: bool,
