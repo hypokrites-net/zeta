@@ -3216,8 +3216,8 @@ impl<'a> Shell<'a> {
                 let name = String::from_utf8_lossy(name);
                 self.leave_shell(&name, args, fds)
             }
-            Some(b"cd") => self.change_directory("cd", args, fds).map_err(|e| Fault {
-                builtin: Some("cd"),
+            Some(b"cd" | b"chdir") => self.change_directory("cd", args, fds).map_err(|e| Fault {
+                builtin: Some(if name == b"cd" { "cd" } else { "chdir" }),
                 ..e
             }),
             _ if precommand == Some("builtin") => Err(Fault::error(format!(
@@ -3400,7 +3400,11 @@ impl<'a> Shell<'a> {
                 search.extend(env::split_paths(word::native(&value.scalar())?));
             }
         }
-        if !search
+        // POSIX looks in the working directory after CDPATH.
+        let posix = self.options.contains_id(opt!("posixcd"));
+        if posix {
+            search.push(PathBuf::new());
+        } else if !search
             .iter()
             .any(|p| p.as_os_str().is_empty() || p == std::path::Path::new("."))
         {
@@ -3432,7 +3436,7 @@ impl<'a> Shell<'a> {
                 Ok(path) => {
                     selected = Some((
                         path,
-                        !dir.as_os_str().is_empty() && dir != std::path::Path::new("."),
+                        !dir.as_os_str().is_empty() && (posix || dir != std::path::Path::new(".")),
                     ));
                     break;
                 }
@@ -3451,7 +3455,7 @@ impl<'a> Shell<'a> {
         {
             let path = self.cwd.join(word::native(&bytes)?).join(parts.as_path());
             if let Ok(path) = resolve(&path) {
-                selected = Some((path, self.options.contains_id(opt!("interactive"))));
+                selected = Some((path, true));
             }
         }
         selected.ok_or_else(|| {

@@ -3276,6 +3276,48 @@ fn posixcd_treats_signed_numbers_as_directory_names() {
 }
 
 #[test]
+fn cd_and_chdir_replace_a_part_of_the_directory() {
+    // Checked against zsh 5.9.3.
+    let dir = tempdir().unwrap();
+    for entry in ["zz1/x", "zz2/x", "zz2/zz1"] {
+        fs::create_dir_all(dir.path().join(entry)).unwrap();
+    }
+    let (status, out, err) = eval_at(
+        r#"HOME=$PWD
+        cd zz1/x; cd 1 2; dirs; chdir zz2 zz1; dirs; pushd 1/ 2/; dirs
+        chdir nosuch other; print $?; chdir a b c; print $?; popd a b; print $?
+        whence -w chdir; disable chdir; whence -w chdir"#,
+        dir.path(),
+    );
+    assert_eq!(
+        out,
+        "~/zz2/x\n~/zz1/x\n~/zz2/x ~/zz1/x\n1\n1\n1\nchdir: builtin\nchdir: none\n"
+    );
+    assert_eq!(
+        err,
+        "zsh:chdir:3: string not in pwd: nosuch\nzsh:chdir:3: too many arguments\n\
+         zsh:popd:3: too many arguments\n"
+    );
+    assert_eq!(status.last, 1);
+}
+
+#[test]
+fn cd_prints_the_directory_for_a_person_or_posix_cd_only() {
+    // Checked against zsh 5.9.3. A script reads nothing from `cd -`.
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("zz1/x")).unwrap();
+    let (status, out, err) = eval_at(
+        r#"HOME=$PWD; CDPATH=$PWD/zz1
+        cd zz1; cd -; cd x; cd 1/x 1; print quiet
+        setopt posixcd; cd -; cd -q -; cd x; cd /x /; setopt cdsilent; cd -; print end
+        popd word; print $?"#,
+        dir.path(),
+    );
+    assert_eq!(out, "quiet\n~/zz1/x\n~/zz1\n~/zz1/x\n~/zz1\nend\n0\n");
+    assert_eq!((status.last, err.as_str()), (0, ""));
+}
+
+#[test]
 fn directory_stack_rotation_and_indexed_cd() {
     // zsh 5.9 counts PWD as +0. Only pushd rotates the skipped entries.
     expect(

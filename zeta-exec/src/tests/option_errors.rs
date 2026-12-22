@@ -22,7 +22,7 @@ fn every_builtin_has_an_option_policy() {
     // just to check whether the common option scanner leaves them alone.
     let delegated = "
         - builtin command exec noglob : true false echo printf pushln test [ let eval source .
-        popd pushd cd exit bye logout return break continue trap wait fg bg kill
+        popd pushd cd chdir exit bye logout return break continue trap wait fg bg kill
         cap getcap setcap clone echotc echoti rmdir zf_rmdir";
     let bad_q = "
         alias autoload bindkey declare dirs disable disown emulate enable export fc float

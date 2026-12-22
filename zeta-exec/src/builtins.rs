@@ -162,6 +162,7 @@ pub(super) const BUILTINS: &[&str] = &[
     "history",
     "r",
     "cd",
+    "chdir",
     "exit",
     "bye",
     "logout",
@@ -275,6 +276,7 @@ builtin_ids! {
         History => "history",
         R => "r",
         Cd => "cd",
+        Chdir => "chdir",
         Exit => "exit",
         Bye => "bye",
         Logout => "logout",
@@ -662,7 +664,6 @@ pub(super) struct Prepared {
 enum DirectoryOutput {
     None,
     Stack,
-    Path,
     AbbreviatedPath,
 }
 
@@ -2984,7 +2985,7 @@ impl Shell<'_> {
             stack.insert(0, word::directory_bytes(&self.cwd));
         }
         let output = if searched && !self.options.contains_id(opt!("cdsilent")) {
-            DirectoryOutput::Path
+            DirectoryOutput::AbbreviatedPath
         } else {
             DirectoryOutput::None
         };
@@ -3056,11 +3057,25 @@ impl Shell<'_> {
         } else {
             self.directory_flags(args, true)
         };
-        if args.len() > 1 {
-            return Err(Fault::error("too many arguments"));
-        }
+        // `cd old new` goes to $PWD with the first `old` replaced by `new`.
+        let replaced = match args {
+            [old, new] if name != "popd" => {
+                let pwd = word::directory_bytes(&self.cwd);
+                let at = (0..=pwd.len())
+                    .find(|&i| pwd[i..].starts_with(old))
+                    .ok_or_else(|| {
+                        let old = String::from_utf8_lossy(old);
+                        Fault::error(format!("string not in pwd: {old}"))
+                    })?;
+                Some([[&pwd[..at], new, &pwd[at + old.len()..]].concat()])
+            }
+            [_, _, ..] => return Err(Fault::error("too many arguments")),
+            _ => None,
+        };
+        let args = replaced.as_ref().map_or(args, |dest| dest);
         let mut stack = self.dir_stack.to_vec();
         let index = match args {
+            _ if replaced.is_some() => None,
             [arg] => self.directory_index(arg, stack.len())?,
             _ => None,
         };
@@ -3068,14 +3083,13 @@ impl Shell<'_> {
         let mut searched = false;
         let path = if name == "popd" {
             let n = match (args, index) {
-                ([], _) => 0,
-                (_, Some(n)) => n,
-                _ => return Err(Fault::error("expected a directory stack index")),
+                ([], _) => Some(0),
+                (_, index) => index,
             };
-            if stack.is_empty() {
+            if stack.is_empty() && n.is_some() {
                 return Err(Fault::error("directory stack empty"));
             }
-            if n == 0 {
+            if n == Some(0) {
                 let dest = PathBuf::from(word::native(&stack.remove(0))?);
                 match self.resolve_directory_operand(dest, physical, no_symlinks) {
                     Ok((path, _)) => path,
@@ -3086,7 +3100,10 @@ impl Shell<'_> {
                     }
                 }
             } else {
-                stack.remove(n - 1);
+                // zsh pushes an operand that is no index and pops it again.
+                if let Some(n) = n {
+                    stack.remove(n - 1);
+                }
                 self.cwd.clone()
             }
         } else {
@@ -3133,20 +3150,22 @@ impl Shell<'_> {
             result.0
         };
         let interactive = self.options.contains_id(opt!("interactive"));
-        let output = if quiet {
-            DirectoryOutput::None
-        } else if name != "cd" {
-            if interactive && !self.options.contains_id(opt!("pushdsilent")) {
+        // A script sees neither the stack nor the directory unless it asked
+        // for POSIX_CD. -q silences the stack and the hooks, not `cd -`.
+        let output = if name != "cd" {
+            if interactive && !quiet && !self.options.contains_id(opt!("pushdsilent")) {
                 DirectoryOutput::Stack
             } else {
                 DirectoryOutput::None
             }
-        } else if self.options.contains_id(opt!("cdsilent")) {
-            DirectoryOutput::None
-        } else if index.is_some() && interactive {
+        } else if (interactive || self.options.contains_id(opt!("posixcd")))
+            && !self.options.contains_id(opt!("cdsilent"))
+            && (searched
+                || replaced.is_some()
+                || index.is_some()
+                || args.first().is_some_and(|s| s == b"-"))
+        {
             DirectoryOutput::AbbreviatedPath
-        } else if searched || args.first().is_some_and(|s| s == b"-") {
-            DirectoryOutput::Path
         } else {
             DirectoryOutput::None
         };
@@ -3179,7 +3198,7 @@ impl Shell<'_> {
             DirectoryOutput::Stack => {
                 self.dirs(&[], fds)?;
             }
-            DirectoryOutput::Path => writeln!(platform::file(fds, 1)?, "{}", self.cwd.display())?,
+
             DirectoryOutput::AbbreviatedPath => {
                 let mut entries = [pwd];
                 self.abbreviate_home(&mut entries);
@@ -3245,7 +3264,14 @@ impl Shell<'_> {
         }
         if matches!(
             id,
-            Id::Colon | Id::True | Id::False | Id::Exit | Id::Return | Id::Cd | Id::Echo
+            Id::Colon
+                | Id::True
+                | Id::False
+                | Id::Exit
+                | Id::Return
+                | Id::Cd
+                | Id::Chdir
+                | Id::Echo
         ) {
             return None;
         }
@@ -3264,7 +3290,13 @@ impl Shell<'_> {
         let name = id.name();
         Some((|| match id {
             Id::Dirs => self.dirs(args, fds),
-            Id::Pushd | Id::Popd => self.change_directory(name, args, fds),
+            Id::Pushd | Id::Popd => self
+                .change_directory(name, args, fds)
+                .map_err(|error| Fault {
+                    builtin: Some(id.name()),
+                    ..error
+                }),
+
             #[cfg(any(windows, target_os = "linux"))]
             Id::Umask => self.umask(args, fds),
             Id::Zmodload => self.zmodload(args, fds).map_err(|e| Fault {
