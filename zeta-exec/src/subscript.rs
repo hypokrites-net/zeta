@@ -659,7 +659,11 @@ impl Shell<'_> {
             }));
         }
         let key = self.search_pattern(sub, flags.exact, fds)?;
-        let pattern = self.compile_pattern(&key)?;
+        let Ok(pattern) = self.compile_pattern(&key) else {
+            // zsh falls back to the first value without an error.
+            let first = map.values().next().cloned().unwrap_or_default();
+            return Ok(Some(Data::Scalar(first)));
+        };
         let map = Arc::unwrap_or_clone(map).into_iter();
         let by_value = matches!(search, 'r' | 'R');
         let selected: BTreeMap<_, _> = map

@@ -22,86 +22,6 @@ fn differences(cases: &[Case], mut run: impl FnMut(&str) -> (i32, String, String
     found
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{Descriptors, platform, run, runtime_from_environment};
-    use std::{
-        io::{Read, Seek},
-        sync::Arc,
-    };
-
-    /// Run the cases as `zsh -c` does, or as a script file named `s`.
-    fn check(cases: &[Case], file: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let name = if file { "s" } else { "zsh" };
-        let found = differences(cases, |script| {
-            let mut env = platform::Environment::default();
-            env.set("ZETA_NO_CACHE", "1".as_ref());
-            env.set("TERM", "xterm".as_ref());
-            let mut state = runtime_from_environment(name, dir.path().to_owned(), &[], env);
-            state.file_input = file;
-            let fds: Descriptors = (0..3)
-                .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
-                .collect();
-            let ast = match zeta_parse::parse(script) {
-                Ok(ast) => ast,
-                Err(error) => {
-                    let line = script[..error.offset].matches('\n').count() + 1;
-                    let message = format!("{name}:{line}: {}\n", error.message);
-                    return (1, String::new(), message);
-                }
-            };
-            let status = run(&ast, script, name, &mut state, fds.clone());
-            let read = |fd| {
-                let mut file = platform::file(&fds, fd).unwrap();
-                file.rewind().unwrap();
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).unwrap();
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
-            (status.last, read(1), read(2))
-        });
-        assert!(
-            found.is_empty(),
-            "{}/{} differed\n{}",
-            found.len(),
-            cases.len(),
-            found.join("\n")
-        );
-    }
-
-    #[test]
-    fn single_quotes_in_the_word_of_a_quoted_expansion() {
-        check(QUOTES, false);
-    }
-
-    #[test]
-    fn words_of_an_array_are_no_aliases() {
-        check(ALIASES, false);
-    }
-
-    #[test]
-    fn assignments_to_read_only_parameters() {
-        check(READ_ONLY, false);
-    }
-
-    #[test]
-    fn read_only_errors_end_a_script_with_status_1() {
-        check(READ_ONLY_IN_A_FILE, true);
-    }
-
-    #[test]
-    fn declarations_with_a_value_of_the_other_type() {
-        check(TYPES, false);
-    }
-
-    #[test]
-    fn err_return_after_an_error_in_eval() {
-        check(ERR_RETURN, false);
-    }
-}
-
 #[cfg(not(test))]
 fn main() {
     use std::{env, fs, process::Command};
@@ -120,6 +40,7 @@ fn main() {
         (READ_ONLY_IN_A_FILE, true),
         (TYPES, false),
         (ERR_RETURN, false),
+        (BAD_PATTERNS, false),
     ] {
         total += cases.len();
         found.extend(differences(cases, |script| {
@@ -1006,3 +927,100 @@ const ERR_RETURN: &[Case] = &[
     ("setopt errreturn; f() { ! [[ a = a ]]; echo inf; }; f; echo after", 0, "inf\nafter\n", ""),
     ("setopt errreturn; f() { if ! eval 'false; echo i'; then echo t; fi; echo inf; }; f; echo after", 0, "i\ninf\nafter\n", ""),
 ];
+
+/// A search of an association with a pattern that does not compile gives the
+/// first value and no error, which would end the list.
+#[rustfmt::skip]
+const BAD_PATTERNS: &[Case] = &[
+    ("typeset -A h=(a 1 b 2); w='['; echo \"<${h[(i)$w*]}><${h[(I)$w*]}><${h[(r)$w*]}><${h[(R)$w*]}><${h[(k)$w*]}><${h[(K)$w*]}>\"; echo $?", 0, "<1><1><1><1><><>\n0\n", ""),
+    ("typeset -A h=(a 1 b 2); w='['; echo ${#h[(I)$w*]} ${#h[(i)$w*]} ${#h[(R)$w*]} ${#h[(r)$w*]} ${#h[(K)$w*]}", 0, "1 1 1 1 0\n", ""),
+    ("typeset -A h=(a 1 b 2); w='['; print -rl -- \"${(@)h[(I)$w*]}\" - \"${(@kv)h[(I)$w*]}\" - \"${(@k)h[(R)$w*]}\"", 0, "1\n-\n1\n-\n1\n", ""),
+    ("typeset -A h=(a 1 b 2); w='['; echo $+h[(I)$w*] ${h[(I)$w*]:-none}", 0, "1 1\n", ""),
+    ("typeset -A h; w='['; echo \"<${h[(I)$w*]}>\" ${#h[(I)$w*]}", 0, "<> 0\n", ""),
+    ("typeset -A h; w='['; [[ ( a = a && ${#h[(I)$w*]}+${#h[(I)$w*]} -gt 1 ) ]]; echo $?", 0, "1\n", ""),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Descriptors, platform, run, runtime_from_environment};
+    use std::{
+        io::{Read, Seek},
+        sync::Arc,
+    };
+
+    /// Run the cases as `zsh -c` does, or as a script file named `s`.
+    fn check(cases: &[Case], file: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if file { "s" } else { "zsh" };
+        let found = differences(cases, |script| {
+            let mut env = platform::Environment::default();
+            env.set("ZETA_NO_CACHE", "1".as_ref());
+            env.set("TERM", "xterm".as_ref());
+            let mut state = runtime_from_environment(name, dir.path().to_owned(), &[], env);
+            state.file_input = file;
+            let fds: Descriptors = (0..3)
+                .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+                .collect();
+            let ast = match zeta_parse::parse(script) {
+                Ok(ast) => ast,
+                Err(error) => {
+                    let line = script[..error.offset].matches('\n').count() + 1;
+                    let message = format!("{name}:{line}: {}\n", error.message);
+                    return (1, String::new(), message);
+                }
+            };
+            let status = run(&ast, script, name, &mut state, fds.clone());
+            let read = |fd| {
+                let mut file = platform::file(&fds, fd).unwrap();
+                file.rewind().unwrap();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            (status.last, read(1), read(2))
+        });
+        assert!(
+            found.is_empty(),
+            "{}/{} differed\n{}",
+            found.len(),
+            cases.len(),
+            found.join("\n")
+        );
+    }
+
+    #[test]
+    fn single_quotes_in_the_word_of_a_quoted_expansion() {
+        check(QUOTES, false);
+    }
+
+    #[test]
+    fn words_of_an_array_are_no_aliases() {
+        check(ALIASES, false);
+    }
+
+    #[test]
+    fn assignments_to_read_only_parameters() {
+        check(READ_ONLY, false);
+    }
+
+    #[test]
+    fn read_only_errors_end_a_script_with_status_1() {
+        check(READ_ONLY_IN_A_FILE, true);
+    }
+
+    #[test]
+    fn declarations_with_a_value_of_the_other_type() {
+        check(TYPES, false);
+    }
+
+    #[test]
+    fn err_return_after_an_error_in_eval() {
+        check(ERR_RETURN, false);
+    }
+
+    #[test]
+    fn searches_with_a_bad_pattern_are_no_error() {
+        check(BAD_PATTERNS, false);
+    }
+}
