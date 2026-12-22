@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{Read, Seek},
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {
@@ -3878,12 +3878,51 @@ fn command_default_path_and_lookup_options_compose_after_expansion() {
     );
 }
 
+/// Windows denies access when a random name belongs to a directory, and the
+/// tempfile crate only tries again when a name exists. A temporary folder
+/// with thousands of leftover directories makes that happen now and then.
+fn another_name<T>(mut create: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let denied = std::io::ErrorKind::PermissionDenied;
+    let mut result = create();
+    for _ in 0..4 {
+        if !cfg!(windows) || !result.as_ref().is_err_and(|e| e.kind() == denied) {
+            break;
+        }
+        result = create();
+    }
+    result
+}
+
+fn tempfile() -> std::io::Result<std::fs::File> {
+    another_name(tempfile::tempfile)
+}
+
+#[cfg(windows)]
+#[test]
+fn a_directory_with_the_random_name_is_not_an_error() {
+    let dir = tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("taken")).unwrap();
+    let mut names = ["taken", "free"].into_iter();
+    let file = another_name(|| {
+        let name = names.next().unwrap();
+        std::fs::File::create_new(dir.path().join(name))
+    });
+    assert!(file.is_ok(), "{file:?}");
+}
+
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
     eval_in(source, new_runtime("zsh", cwd.to_owned(), &[]))
 }
 pub(super) fn eval_in(source: &str, mut state: Runtime) -> (Status, String, String) {
     let fds: Descriptors = (0..3)
-        .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+        .map(|fd| {
+            let file = tempfile().unwrap_or_else(|e| {
+                let os = e.raw_os_error();
+                let dir = std::env::temp_dir();
+                panic!("temporary file in {}: {e} ({os:?})", dir.display())
+            });
+            (fd, Some(Arc::new(file)))
+        })
         .collect();
     let script = zeta_parse::parse(source).unwrap();
     let status = run(&script, source, "zsh", &mut state, fds.clone());
