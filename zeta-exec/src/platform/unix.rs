@@ -1338,6 +1338,11 @@ extern "C" fn record(sig: i32) {
     crate::signals::queue(sig);
 }
 impl SignalHandlers {
+    pub(crate) fn has_watches(&self) -> bool {
+        let recorder = record as *const () as usize;
+        self.0.values().any(|&(_, current)| current == recorder)
+    }
+
     pub(crate) fn unwatch(&mut self, sig: i32) {
         if let Some((old, _)) = self.0.remove(&sig) {
             unsafe {
