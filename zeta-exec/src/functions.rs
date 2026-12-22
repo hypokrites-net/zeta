@@ -1039,12 +1039,6 @@ pub(super) fn function_indent(width: &[u8]) -> Result<String> {
     Ok(" ".repeat(usize::from(width)))
 }
 
-enum Compiled {
-    Use(PathBuf, std::fs::File),
-    Stop,
-    Next,
-}
-
 impl Shell<'_> {
     pub(super) fn define_function(
         &mut self,
@@ -1098,38 +1092,52 @@ impl Shell<'_> {
         }
         Ok(())
     }
-    pub(super) fn function_file(&mut self, name: &[u8]) -> Result<(PathBuf, std::fs::File)> {
+    pub(super) fn function_file(
+        &mut self,
+        name: &[u8],
+        fds: &Descriptors,
+    ) -> Result<(PathBuf, zwc::Code)> {
         let native = word::native(name)?;
         let path = std::path::Path::new(native);
         if path.components().count() > 1 || path.is_absolute() {
             let path = self.cwd.join(path);
             let file = fpath::open(&path, &self.automatic_fpath)?;
-            return Ok((path, file));
+            return Ok((path, zwc::Code::Plain(file)));
         }
         let dirs = self.get("fpath").unwrap_or_default().fields();
         let mut refused = None;
-        for dir in dirs {
+        'dirs: for dir in dirs {
             let base = zwc::normalize_dir(&self.cwd, std::path::Path::new(word::native(&dir)?));
             let plain = base.join(path);
             let mut zwc_name = name.to_vec();
             zwc_name.extend_from_slice(b".zwc");
             let name_zwc = base.join(word::native(&zwc_name)?);
-            match self.take_compiled(&name_zwc, &plain, name, &mut refused)? {
-                Compiled::Use(path, file) => return Ok((path, file)),
-                Compiled::Stop => continue,
-                Compiled::Next => {}
-            }
-            if let Some(digest) = zwc::directory_digest(&base) {
-                match self.take_compiled(&digest, &plain, name, &mut refused)? {
-                    Compiled::Use(path, file) => return Ok((path, file)),
-                    Compiled::Stop => continue,
-                    Compiled::Next => {}
+            let shown = String::from_utf8_lossy(&dir);
+            for dump in zwc::candidates(name_zwc.clone(), zwc::directory_digest(&base)) {
+                // Messages name the file by the fpath entry as written.
+                let label = if dump == name_zwc {
+                    let slash = if shown.is_empty() { "" } else { "/" };
+                    format!("{shown}{slash}{}.zwc", path.display())
+                } else if shown.ends_with(".zwc") {
+                    shown.to_string()
+                } else {
+                    format!("{shown}.zwc")
+                };
+                match self.prefer(&dump, &label, &plain, name, fds) {
+                    zwc::Hit::Use(source, ksh) => {
+                        return Ok((dump, zwc::Code::Compiled(source, ksh)));
+                    }
+                    zwc::Hit::Refuse(message) => {
+                        refused.get_or_insert(message);
+                        continue 'dirs;
+                    }
+                    zwc::Hit::Miss => {}
                 }
             }
             if plain.is_file()
                 && let Ok(file) = fpath::open(&plain, &self.automatic_fpath)
             {
-                return Ok((plain, file));
+                return Ok((plain, zwc::Code::Plain(file)));
             }
         }
         if let Some(message) = refused {
@@ -1141,36 +1149,26 @@ impl Shell<'_> {
         )))
     }
 
-    fn take_compiled(
-        &self,
-        zwc_path: &std::path::Path,
-        plain: &std::path::Path,
+    pub(super) fn load_function(
+        &mut self,
         name: &[u8],
-        refused: &mut Option<String>,
-    ) -> Result<Compiled> {
-        match zwc::prefer(zwc_path, plain, name, &self.automatic_fpath)? {
-            zwc::Hit::File(path, file) => Ok(Compiled::Use(path, file)),
-            zwc::Hit::Refuse(message) => {
-                if refused.is_none() {
-                    *refused = Some(message);
-                }
-                Ok(Compiled::Stop)
-            }
-            zwc::Hit::Miss => Ok(Compiled::Next),
-        }
-    }
-
-    fn load_function(&mut self, name: &[u8]) -> Result<Arc<Function>> {
+        fds: &Descriptors,
+    ) -> Result<Arc<Function>> {
         let Some(entry) = self.functions.get(name).cloned() else {
             return Err(Fault::error(format!(
                 "no such function: {}",
                 String::from_utf8_lossy(name)
             )));
         };
-        self.resolve_function(name, entry)
+        self.resolve_function(name, entry, fds)
     }
 
-    fn resolve_function(&mut self, name: &[u8], entry: Arc<Function>) -> Result<Arc<Function>> {
+    fn resolve_function(
+        &mut self,
+        name: &[u8],
+        entry: Arc<Function>,
+        fds: &Descriptors,
+    ) -> Result<Arc<Function>> {
         let FunctionKind::Pending {
             path,
             ksh,
@@ -1180,17 +1178,13 @@ impl Shell<'_> {
             return Ok(entry);
         };
         let (ksh, no_alias) = (*ksh, *no_alias);
-        let (path, file) = self.autoload_file(
+        let (path, code) = self.autoload_file(
             name,
             path.as_deref(),
             self.functions.fallback.contains(name),
+            fds,
         )?;
-        let raw = if zwc::is_digest(&path) {
-            zwc::entry_source(file, &path, name)?
-        } else {
-            zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)
-                .map_err(|e| Fault::path(&path.to_string_lossy(), e))?
-        };
+        let (raw, ksh) = code.read(&path, ksh)?;
         let compiled = self.compile_file(raw, &path.to_string_lossy(), no_alias)?;
         let bytes = compiled.bytes;
         let options = self.parser_options();
@@ -1283,30 +1277,32 @@ impl Shell<'_> {
         // zsh runs the body of a function file it has just loaded in the
         // loadautofunc context (execautofn_basic); later calls are shfunc only.
         let loading = matches!(entry.kind, FunctionKind::Pending { .. });
-        let result = self.resolve_function(handler, entry).and_then(|loaded| {
-            let loading = loading && matches!(loaded.kind, FunctionKind::Body { .. });
-            let (no_alias, location) = match &loaded.kind {
-                FunctionKind::Defined(d) => (d.no_alias, d.location.clone()),
-                FunctionKind::Body {
-                    no_alias, location, ..
-                } => (*no_alias, location.clone()),
-                FunctionKind::Pending { .. } => unreachable!(),
-            };
-            let previous = std::mem::replace(&mut self.no_alias, no_alias);
-            let result = self.with_completion_parameters(|sh| {
-                sh.function_scope(Some(name), location, args, fds, loaded.trace, |sh| {
-                    if !loading {
-                        return sh.run_function(name, &loaded, fds);
-                    }
-                    sh.eval_context.push("loadautofunc".into());
-                    let result = sh.run_function(name, &loaded, fds);
-                    sh.eval_context.pop();
-                    result
-                })
+        let result = self
+            .resolve_function(handler, entry, fds)
+            .and_then(|loaded| {
+                let loading = loading && matches!(loaded.kind, FunctionKind::Body { .. });
+                let (no_alias, location) = match &loaded.kind {
+                    FunctionKind::Defined(d) => (d.no_alias, d.location.clone()),
+                    FunctionKind::Body {
+                        no_alias, location, ..
+                    } => (*no_alias, location.clone()),
+                    FunctionKind::Pending { .. } => unreachable!(),
+                };
+                let previous = std::mem::replace(&mut self.no_alias, no_alias);
+                let result = self.with_completion_parameters(|sh| {
+                    sh.function_scope(Some(name), location, args, fds, loaded.trace, |sh| {
+                        if !loading {
+                            return sh.run_function(name, &loaded, fds);
+                        }
+                        sh.eval_context.push("loadautofunc".into());
+                        let result = sh.run_function(name, &loaded, fds);
+                        sh.eval_context.pop();
+                        result
+                    })
+                });
+                self.no_alias = previous;
+                result
             });
-            self.no_alias = previous;
-            result
-        });
         if let Some(start) = started {
             self.profile_leave(name, start);
         }
@@ -1383,7 +1379,7 @@ impl Shell<'_> {
 
     pub(super) fn function_builtin(
         &mut self,
-        command: &str,
+        command: &'static str,
         mut args: &[Vec<u8>],
         fds: &Descriptors,
     ) -> Result<i32> {
@@ -1472,7 +1468,7 @@ impl Shell<'_> {
             let [source, destination] = args else {
                 return Err(Fault::error("-c: requires two arguments"));
             };
-            let function = self.load_function(source)?;
+            let function = self.load_function(source, fds)?;
             self.define_function(destination.clone(), function)?;
             return Ok(0);
         }
@@ -1538,18 +1534,17 @@ impl Shell<'_> {
                 [dir] => Some(self.cwd.join(word::native(dir)?).join(word::native(&name)?)),
                 _ => return Err(Fault::error("too many arguments")),
             };
-            self.register_autoload(&name, path, &flags)?;
-            let f = self.load_function(&name)?;
+            self.register_autoload(&name, path, &flags, fds)?;
+            let f = self.load_function(&name, fds)?;
             let previous = std::mem::replace(&mut self.no_alias, flags.contains('U'));
             let result = self.run_function(&name, &f, fds);
             self.no_alias = previous;
             return result;
         }
-        if flags.contains('w') {
-            self.autoload_wordcode(args, &flags)?;
-            return Ok(0);
-        }
         let preload = flags.contains('X') && plus;
+        if flags.contains('w') {
+            return Ok(self.autoload_wordcode(args, &flags, preload, command, fds));
+        }
         let mut status = 0;
         for arg in args {
             let file = std::path::Path::new(word::native(arg)?);
@@ -1565,8 +1560,8 @@ impl Shell<'_> {
                 continue;
             }
             let path = (file.components().count() > 1).then(|| self.cwd.join(file));
-            self.register_autoload(name, path, &flags)?;
-            if preload && let Err(error) = self.load_function(name) {
+            self.register_autoload(name, path, &flags, fds)?;
+            if preload && let Err(error) = self.load_function(name, fds) {
                 // +X tries every name and leaves unsuccessful entries pending.
                 status = self.report_at(error, fds, self.line);
                 if self.jump.is_some() {
@@ -1582,6 +1577,7 @@ impl Shell<'_> {
         name: &[u8],
         mut path: Option<PathBuf>,
         flags: &str,
+        fds: &Descriptors,
     ) -> Result<()> {
         let mut ksh = flags.contains('k')
             || !flags.contains('z') && self.options.contains_id(opt!("kshautoload"));
@@ -1609,7 +1605,7 @@ impl Shell<'_> {
             }
         }
         if flags.contains(['r', 'R']) {
-            match self.autoload_file(name, path.as_deref(), fallback) {
+            match self.autoload_file(name, path.as_deref(), fallback, fds) {
                 Ok((resolved, _)) => path = Some(resolved),
                 Err(e) if flags.contains('R') => {
                     // A required lookup aborts this input even in an OR list.

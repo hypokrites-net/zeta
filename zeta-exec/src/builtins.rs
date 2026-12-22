@@ -2974,13 +2974,8 @@ impl Shell<'_> {
                 } else {
                     path.to_string_lossy()
                 };
-                if zwc::damaged_sidecar(&path) {
-                    let base = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.report_at(
-                        Fault::error(format!("{label}.zwc: invalid description: {base}")),
-                        fds,
-                        self.line,
-                    );
+                if let Some(message) = zwc::damaged_sidecar(&path, &label) {
+                    self.report_at(Fault::error(message), fds, self.line);
                 }
                 let result = self.evaluate_file(code, &label, file, fds);
                 if let Some(old) = old {
