@@ -441,4 +441,8 @@ demo ab@	compadd -E 2 -- abc; probe="$compstate[unambiguous_positions]"	2:abc:3	
 demo a@	compadd -E 2 -- abc; probe="$compstate[unambiguous_positions]"	2:abc:3	demo abc@	abc|
 demo @	args=('=arg' 'a b'); compquote -p args; probe="${(j.,.)args}"	0::=arg,a\ b	demo @	|
 demo '@	args=('=arg' 'a b'); compquote -p args; probe="${(j.,.)args}"	0::=arg,a b	demo '@	|
+demo b@	compadd -M 'm:{a-cx}={A-CX}' -- Xfoo	0::	demo b@	|
+demo x@	compadd -M 'm:{a-cx}={A-CX}' -- Xfoo	1:Xfoo:	demo Xfoo @	Xfoo|
+demo a@	compadd -M 'r:|=*x' -- abc; probe=$?	0::1	demo a@	|
+demo a@	compadd -M 'b:=*x' -- abc; probe=$?	0::1	demo a@	|
 "###;
