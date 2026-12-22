@@ -79,11 +79,7 @@ impl Console {
     /// The size of the shell's terminal, found as init_io (Src/init.c) does:
     /// standard input, standard output, then the controlling terminal.
     pub(crate) fn window() -> Option<(usize, usize)> {
-        use std::os::fd::AsRawFd;
-        dimensions_of(0)
-            .or_else(|_| dimensions_of(1))
-            .or_else(|_| dimensions_of(std::fs::File::open("/dev/tty")?.as_raw_fd()))
-            .ok()
+        window_of([0, 1], "/dev/tty")
     }
     pub(super) fn input(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         let start = Instant::now();
@@ -266,6 +262,49 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
     assert_eq!(modes(fd).c_lflag & libc::ICANON, libc::ICANON);
     assert_eq!(modes(fd).c_iflag & libc::IXON, libc::IXON);
+}
+
+fn window_of(streams: [libc::c_int; 2], terminal: &str) -> Option<(usize, usize)> {
+    use std::os::fd::AsRawFd;
+    streams
+        .into_iter()
+        .find_map(|fd| dimensions_of(fd).ok())
+        .or_else(|| dimensions_of(std::fs::File::open(terminal).ok()?.as_raw_fd()).ok())
+}
+
+#[cfg(test)]
+#[test]
+fn the_window_comes_from_input_then_output_then_the_terminal() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let (mut master, mut slave) = (-1, -1);
+    let mut name = [0; 128];
+    let ws = libc::winsize {
+        ws_row: 33,
+        ws_col: 111,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // openpty returns two owned descriptors; no process uses this tty.
+    let (_master, slave) = unsafe {
+        check(libc::openpty(
+            &mut master,
+            &mut slave,
+            name.as_mut_ptr(),
+            std::ptr::null(),
+            &ws,
+        ))
+        .unwrap();
+        (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+    };
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let name = name.to_str().unwrap();
+    let null = std::fs::File::open("/dev/null").unwrap();
+    let (null, tty) = (null.as_raw_fd(), slave.as_raw_fd());
+    let size = Some((111, 33));
+    assert_eq!(window_of([tty, null], "/dev/null"), size);
+    assert_eq!(window_of([null, tty], "/dev/null"), size);
+    assert_eq!(window_of([null, null], name), size);
+    assert_eq!(window_of([null, null], "/dev/null"), None);
 }
 
 fn dimensions_of(fd: libc::c_int) -> io::Result<(usize, usize)> {
