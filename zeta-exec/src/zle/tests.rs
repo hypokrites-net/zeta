@@ -714,6 +714,17 @@ fn a_local_terminal_dimension_is_an_integer_with_the_outer_value() {
 }
 
 #[test]
+fn terminfo_gives_the_size_of_the_terminal() {
+    let mut s = session();
+    s.shell.editor_dimensions((101, 33));
+    eval(
+        &mut s,
+        "zmodload zsh/terminfo; TERM=xterm; print $terminfo[cols] $terminfo[lines]",
+    );
+    assert_eq!(output(&s, 1), "101 33\n");
+}
+
+#[test]
 fn precmd_sees_the_terminal_size_at_the_first_prompt() {
     let mut s = session();
     eval(&mut s, "precmd() { print $((COLUMNS-1)) $((LINES-1)) }");

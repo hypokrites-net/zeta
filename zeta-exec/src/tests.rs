@@ -9286,6 +9286,47 @@ fn termcap_parameter_reads_strings_and_colours_from_terminfo() {
 }
 
 #[test]
+fn terminfo_parameter_gives_flags_and_numbers() {
+    // Legacy magic, one flag short of am's neighbours, 14 numbers, no strings.
+    let mut entry = Vec::new();
+    for v in [0x11au16, 3, 2, 14, 0, 0] {
+        entry.extend(v.to_le_bytes());
+    }
+    entry.extend(b"qq\0\0\x01\0");
+    for i in 0..14u16 {
+        entry.extend(if i == 13 { 88u16 } else { 0xffff }.to_le_bytes());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("q")).unwrap();
+    std::fs::write(dir.path().join("q").join("qq"), entry).unwrap();
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let (_, out, err) = eval(&format!(
+        "zmodload zsh/terminfo; export TERMINFO='{root}' TERM=qq; \
+         print $terminfo[colors] $((terminfo[colors]+1)) $terminfo[am] $terminfo[bw] \
+         $terminfo[lines] ${{+terminfo[it]}} ${{+terminfo[clear]}} ${{terminfo[(I)colo*]}}; \
+         echoti colors; echoti am; echoti it; print $?; \
+         TERM=qr; print ${{+terminfo[colors]}}; echoti colors; print $?"
+    ));
+    assert_eq!(out, "88 89 yes no 24 0 0 colors\n88\nyes\n1\n0\n1\n");
+    assert_eq!(err, "zsh:echoti:1: no such terminfo capability: it\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn terminfo_describes_the_console_without_a_database() {
+    let (_, out, err) = eval(
+        "unset TERMINFO TERMINFO_DIRS TERM; zmodload zsh/terminfo; \
+         print $terminfo[colors] $terminfo[am] ${(V)terminfo[kRIT5]}; \
+         TERM=xterm; print $terminfo[colors]; TERM=dumb; print $#terminfo; \
+         TERM=; print $#terminfo",
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        ("256 yes ^[[1;5C\n8\n0\n0\n", "")
+    );
+}
+
+#[test]
 fn diagnostic_tables_and_patterns() {
     let (_, out, err) = eval("alias probe=yes; hashinfo; mem -v; patdebug 'a*' '[a-z]?'");
     assert!(err.is_empty(), "{err}");

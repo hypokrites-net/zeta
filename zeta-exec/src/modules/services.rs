@@ -375,8 +375,6 @@ fn assoc<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Data {
     )
 }
 
-// The compiled terminfo header has six little-endian 16-bit fields.
-// The wide-number format changes only the width of numeric capabilities.
 /// Termcap names of the terminfo strings zeta reads (Src/Modules/termcap.c).
 const TERMCAP_NAMES: &[(&str, &str)] = &[
     ("bl", "bel"),
@@ -411,94 +409,6 @@ const TERMCAP_NAMES: &[(&str, &str)] = &[
     ("us", "smul"),
     ("ue", "rmul"),
 ];
-
-fn compiled_caps(data: &[u8]) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
-    let short = |i: usize| Some(u16::from_le_bytes(data.get(i..i + 2)?.try_into().ok()?));
-    let width = match short(0)? {
-        0x11a => 2,
-        0x21e => 4,
-        _ => return None,
-    };
-    let names = usize::from(short(2)?);
-    let booleans = usize::from(short(4)?);
-    let numbers = usize::from(short(6)?);
-    let strings = usize::from(short(8)?);
-    let table_len = usize::from(short(10)?);
-    let start = (12 + names + booleans).next_multiple_of(2);
-    let offsets = start + numbers * width;
-    let base = offsets + 2 * strings;
-    let table = data.get(base..base + table_len)?;
-    let mut caps = BTreeMap::new();
-    for (i, name) in [
-        (1, "bel"),
-        (2, "cr"),
-        (5, "clear"),
-        (6, "el"),
-        (7, "ed"),
-        (11, "cud1"),
-        (12, "home"),
-        (13, "civis"),
-        (14, "cub1"),
-        (16, "cnorm"),
-        (17, "cuf1"),
-        (19, "cuu1"),
-        (20, "cvvis"),
-        (59, "kdch1"),
-        (61, "kcud1"),
-        (76, "khome"),
-        (77, "kich1"),
-        (79, "kcub1"),
-        (81, "knp"),
-        (82, "kpp"),
-        (83, "kcuf1"),
-        (87, "kcuu1"),
-        (164, "kend"),
-        (26, "blink"),
-        (27, "bold"),
-        (34, "smso"),
-        (35, "smul"),
-        (39, "sgr0"),
-        (43, "rmso"),
-        (44, "rmul"),
-    ] {
-        if i >= strings {
-            continue;
-        }
-        let offset = short(offsets + 2 * i)?;
-        if offset >= 0xfffe {
-            continue;
-        }
-        let bytes = table.get(usize::from(offset)..)?;
-        let end = bytes.iter().position(|c| *c == 0)?;
-        caps.insert(name.as_bytes().into(), bytes[..end].into());
-    }
-    Some(caps)
-}
-
-fn compiled_colors(data: &[u8]) -> Option<u32> {
-    let short = |i: usize| Some(u16::from_le_bytes(data.get(i..i + 2)?.try_into().ok()?));
-    let width = match short(0)? {
-        0x11a => 2,
-        0x21e => 4,
-        _ => return None,
-    };
-    let names = usize::from(short(2)?);
-    let booleans = usize::from(short(4)?);
-    let numbers = usize::from(short(6)?);
-    // max_colors is numeric capability index 13 in the terminfo header layout.
-    if numbers <= 13 {
-        return None;
-    }
-    let start = (12 + names + booleans).next_multiple_of(2);
-    let at = start + 13 * width;
-    if width == 2 {
-        let value = short(at)?;
-        (value < 0xfffe).then_some(u32::from(value))
-    } else {
-        let value = u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?);
-        (value < 0xffff_fffe).then_some(value)
-    }
-}
 
 const SPECIAL_PARAMETERS: &[&str] = &[
     "PWD",
@@ -818,7 +728,7 @@ impl Shell<'_> {
                 ),
             ])),
             "langinfo" => self.locale_info(),
-            "terminfo" => Data::association(self.terminal_caps()),
+            "terminfo" => Data::association(self.terminal_entry().values),
             "termcap" => Data::association(self.termcap_caps()),
             "ZCURSES_WINDOWS" | "zcurses_windows" => self.modules.curses.names(),
             "ZCURSES_ATTRS" | "zcurses_attrs" => curses::attributes(),
@@ -998,38 +908,6 @@ impl Shell<'_> {
         }
         caps
     }
-    fn terminal_colors(&self, term: &[u8]) -> Option<u32> {
-        if term.is_empty()
-            || term == b"dumb"
-            || term.contains(&b'/')
-            || term.contains(&b'\\')
-            || term.starts_with(b".")
-        {
-            return None;
-        }
-        let name = std::str::from_utf8(term).ok()?;
-        let mut dirs = Vec::new();
-        if let Some(p) = self.environment.get("TERMINFO") {
-            dirs.push(PathBuf::from(p));
-        }
-        if let Some(p) = self.environment.get("HOME") {
-            dirs.push(PathBuf::from(p).join(".terminfo"));
-        }
-        if let Some(p) = self.environment.get("TERMINFO_DIRS") {
-            dirs.extend(env::split_paths(p));
-        }
-        dirs.extend(["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo"].map(PathBuf::from));
-        for dir in dirs {
-            for sub in [char::from(term[0]).to_string(), format!("{:x}", term[0])] {
-                if let Ok(data) = std::fs::read(self.cwd.join(&dir).join(sub).join(name))
-                    && let Some(colors) = compiled_colors(&data)
-                {
-                    return Some(colors);
-                }
-            }
-        }
-        None
-    }
     pub(crate) fn hlgroup_sgr(&self, key: &[u8]) -> Option<Vec<u8>> {
         let spec = match self.hlgroups.get(key) {
             Some(value) => std::str::from_utf8(value).ok()?,
@@ -1055,83 +933,6 @@ impl Shell<'_> {
         {
             assoc([("CODESET", "UTF-8")].into_iter())
         }
-    }
-    fn terminal_caps(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let term = self.current("TERM").data.scalar();
-        if term.is_empty()
-            || term == b"dumb"
-            || term.contains(&b'/')
-            || term.contains(&b'\\')
-            || term.starts_with(b".")
-        {
-            return BTreeMap::new();
-        }
-        let mut dirs = Vec::new();
-        if let Some(p) = self.environment.get("TERMINFO") {
-            dirs.push(PathBuf::from(p));
-        }
-        if let Some(p) = self.environment.get("HOME") {
-            dirs.push(PathBuf::from(p).join(".terminfo"));
-        }
-        if let Some(p) = self.environment.get("TERMINFO_DIRS") {
-            dirs.extend(env::split_paths(p));
-        }
-        dirs.extend(["/etc/terminfo", "/lib/terminfo", "/usr/share/terminfo"].map(PathBuf::from));
-        if let Ok(name) = std::str::from_utf8(&term) {
-            for dir in dirs {
-                for sub in [char::from(term[0]).to_string(), format!("{:x}", term[0])] {
-                    if let Ok(data) = std::fs::read(self.cwd.join(&dir).join(sub).join(name))
-                        && let Some(caps) = compiled_caps(&data)
-                    {
-                        return caps;
-                    }
-                }
-            }
-        }
-        if ![
-            b"xterm".as_slice(),
-            b"screen",
-            b"tmux",
-            b"linux",
-            b"vt",
-            b"ansi",
-        ]
-        .iter()
-        .any(|n| term.starts_with(n))
-        {
-            return BTreeMap::new();
-        }
-        [
-            ("bel", "\x07"),
-            ("cr", "\r"),
-            ("home", "\x1b[H"),
-            ("smul", "\x1b[4m"),
-            ("rmul", "\x1b[24m"),
-            ("smso", "\x1b[7m"),
-            ("rmso", "\x1b[27m"),
-            ("clear", "\x1b[H\x1b[2J"),
-            ("el", "\x1b[K"),
-            ("ed", "\x1b[J"),
-            ("cuu1", "\x1b[A"),
-            ("cud1", "\n"),
-            ("cub1", "\x08"),
-            ("cuf1", "\x1b[C"),
-            ("kcuu1", "\x1bOA"),
-            ("kcud1", "\x1bOB"),
-            ("kcuf1", "\x1bOC"),
-            ("kcub1", "\x1bOD"),
-            ("khome", "\x1bOH"),
-            ("kend", "\x1bOF"),
-            ("kich1", "\x1b[2~"),
-            ("kdch1", "\x1b[3~"),
-            ("kpp", "\x1b[5~"),
-            ("knp", "\x1b[6~"),
-            ("bold", "\x1b[1m"),
-            ("sgr0", "\x1b[0m"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.as_bytes().into(), v.as_bytes().into()))
-        .collect()
     }
     pub(crate) fn rand48(&mut self, name: &str) -> Result<Number> {
         if !self.modules.resolve('f', "rand48") {
@@ -1319,8 +1120,18 @@ impl Shell<'_> {
                 let [cap] = args else {
                     return Err(Fault::error("capability name required"));
                 };
-                let Some(value) = self.terminal_caps().remove(cap) else {
+                let entry = self.terminal_entry();
+                if entry.values.is_empty() {
                     return Ok(1);
+                }
+                let Some(value) = entry.output(cap) else {
+                    return Err(Fault {
+                        builtin: Some("echoti"),
+                        ..Fault::error(format!(
+                            "no such terminfo capability: {}",
+                            String::from_utf8_lossy(cap)
+                        ))
+                    });
                 };
                 platform::file(fds, 1)?.write_all(&value)?;
                 Ok(0)

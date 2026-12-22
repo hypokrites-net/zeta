@@ -2543,6 +2543,7 @@ impl Shell<'_> {
                 | "widgets"
                 | "options"
                 | "mapfile"
+                | "terminfo"
                 | ".zle.hlgroups"
                 | ".zle.sgr"
                 | ".zle.esc"
@@ -2619,6 +2620,7 @@ impl Shell<'_> {
                             self.mapfile_read(&key)
                         }
                     }
+                    "terminfo" => self.terminal_entry().get(&key).cloned(),
                     ".zle.hlgroups" => self.hlgroups.get(&key).cloned(),
                     ".zle.sgr" => self.hlgroup_sgr(&key),
                     ".zle.esc" => self.hlgroup_esc(&key),

@@ -1035,6 +1035,7 @@ mod services;
 mod sleep;
 mod stat;
 mod system;
+mod terminfo;
 pub(super) use services::{fixed_zone, format_time};
 
 fn write_feature_listing(
