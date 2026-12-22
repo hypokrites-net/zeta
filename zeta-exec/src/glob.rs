@@ -157,7 +157,7 @@ enum SortKey {
 }
 
 enum Modifier {
-    Path(u8),
+    Path(u8, usize),
     Substitute(super::modifiers::Substitution),
 }
 
@@ -585,9 +585,20 @@ impl Qualifiers {
                     };
                     q.modifiers.push(Modifier::Substitute(sub));
                 }
-                b':' if s.first().is_some_and(|c| b"threP".contains(c)) => {
-                    q.modifiers.push(Modifier::Path(s[0]));
+                b':' if s.first().is_some_and(|c| b"threPaA".contains(c)) => {
+                    let m = s[0];
                     s = &s[1..];
+                    let mut count = 0usize;
+                    if matches!(m, b'h' | b't') {
+                        while let Some(digit @ b'0'..=b'9') = s.first() {
+                            count = count
+                                .checked_mul(10)
+                                .and_then(|n| n.checked_add(usize::from(digit - b'0')))
+                                .ok_or_else(|| Fault::error("invalid component count"))?;
+                            s = &s[1..];
+                        }
+                    }
+                    q.modifiers.push(Modifier::Path(m, count));
                 }
                 _ => {
                     return Err(Fault::error(format!(
@@ -702,14 +713,12 @@ fn modify(
     fds: &Descriptors,
 ) -> Result<Vec<u8>> {
     for modifier in mods {
-        let m = match modifier {
-            Modifier::Path(m) => m,
+        match modifier {
+            Modifier::Path(m, count) => path_modifier(&mut name, *m, *count, shell)?,
             Modifier::Substitute(sub) => {
                 sub.apply(shell, std::slice::from_mut(&mut name), fds, true)?;
-                continue;
             }
-        };
-        path_modifier(&mut name, *m, 0, shell)?;
+        }
     }
     Ok(name)
 }
@@ -721,6 +730,10 @@ pub(crate) fn path_modifier(
     components: usize,
     shell: &Shell<'_>,
 ) -> Result<()> {
+    if matches!(m, b'a' | b'A' | b'P') {
+        *name = super::modifiers::absolute_path(&shell.cwd, name, m)?;
+        return Ok(());
+    }
     while name.len() > 1 && name.ends_with(b"/") {
         name.pop();
     }
@@ -752,28 +765,6 @@ pub(crate) fn path_modifier(
         .rposition(|&b| b == b'.')
         .map(|i| i + tail);
     match m {
-        b'P' | b'A' => {
-            *name = word::directory_bytes(&super::platform::physical_path(
-                &shell.cwd.join(word::native(name)?),
-            )?)
-        }
-        b'a' => {
-            let full = word::directory_bytes(&shell.cwd.join(word::native(name)?));
-            let root = full.iter().position(|&b| b == b'/').map_or(0, |i| i + 1);
-            let mut parts: Vec<&[u8]> = Vec::new();
-            for part in full[root..].split(|&b| b == b'/') {
-                match part {
-                    b"" | b"." => {}
-                    b".." => {
-                        parts.pop();
-                    }
-                    _ => parts.push(part),
-                }
-            }
-            let mut out = full[..root].to_vec();
-            out.extend(parts.join(&b'/'));
-            *name = out;
-        }
         b'r' => {
             if let Some(i) = dot {
                 name.truncate(i);
