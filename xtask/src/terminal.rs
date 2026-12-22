@@ -701,8 +701,12 @@ fn driver_must_finish_to_claim_a_pass_or_skip() {
 fn xpassed_suite_is_counted_separately_and_reported() {
     assert_eq!(
         outcome(
-            Some(0),
-            b"XPassed: known expected failure\ns.ztst: all tests successful.\n",
+            Some(1),
+            b"s.ztst: starting.\n\
+Test s.ztst was expected to fail, but passed.\n\
+Was testing: known expected failure\n\
+s.ztst: test XPassed.\n\
+ZTST_test: 1 test(s) failed\n",
             "s.ztst"
         ),
         Outcome::XPassed
