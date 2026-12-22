@@ -58,7 +58,8 @@ fn listings_and_menus_show_controls_without_changing_candidates() {
         line: false,
         add_space: true,
         auto_slash: false,
-        removable_suffix: 0,
+        ending: Ending::default(),
+        raw: Raw::default(),
         keep_quote: false,
     };
     let mut matches = Matches::default();
@@ -73,6 +74,9 @@ fn listings_and_menus_show_controls_without_changing_candidates() {
         endings: Endings {
             remove_slash: true,
             parameter_keys: true,
+            subscripts: true,
+            remove_chars: String::new(),
+            space_chars: String::new(),
             removable: true,
         },
         values,
@@ -107,73 +111,189 @@ pub(super) fn widget(w: &str) -> bool {
             | "menu-select"
     )
 }
-/// The end of a completed word that the next key may take back, as
-/// makesuffix and makeparamsuffix (Src/Zle/zle_misc.c) arrange.
-#[derive(Clone)]
+/// What compadd or compctl says about the end of its matches.
+#[derive(Clone, Default)]
+pub(super) struct Ending {
+    /// The characters -S put behind the match.
+    pub explicit: Option<usize>,
+    /// -q, -r or -R: the next key may take them back.
+    pub remove: bool,
+    /// -r: the characters that do.
+    pub keys: Option<std::sync::Arc<str>>,
+    /// -R: the function that decides.
+    pub function: Option<std::sync::Arc<[u8]>>,
+}
+
+/// The parts of a match that are inserted as they are, without quoting, in
+/// bytes of its word.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Raw {
+    /// Where -i and -P begin, behind IPREFIX, and their length.
+    start: usize,
+    before: usize,
+    /// -S, and -I behind it.
+    suffix: usize,
+    ignored: usize,
+    /// ISUFFIX, the end of the word.
+    rest: usize,
+}
+
+/// The characters before the cursor that the next key may take back, as
+/// makesuffixstr and iremovesuffix (Src/Zle/zle_misc.c) keep them.
+#[derive(Clone, Default)]
 pub(super) struct Suffix {
-    /// Where the suffix ends.
-    end: usize,
-    text: char,
+    /// The first rule from the end that speaks of a character decides.
+    rules: Vec<SuffixRule>,
+    pub length: usize,
+    /// A key that inserts nothing takes it back.
+    without_text: bool,
+}
+#[derive(Clone)]
+struct SuffixRule {
+    range: (char, char),
+    /// Every other character removes the suffix.
+    inverted: bool,
+    /// A space takes the place of the suffix.
+    space: bool,
     length: usize,
-    /// AUTO_PARAM_KEYS: the word names a parameter, in braces or not.
-    parameter: Option<bool>,
-    /// The suffix goes before a space or the end of a command.
-    removable: bool,
 }
 impl Suffix {
-    /// How much of the suffix the typed character removes.
-    fn removed_by(&self, c: char) -> usize {
-        match self.parameter {
-            Some(true) if ":[#%?-+=".contains(c) => return 2,
-            Some(false) if ":[".contains(c) => return 1,
-            _ => {}
+    fn rule(&mut self, chars: &str, space: bool, length: usize) {
+        self.rules.extend(chars.chars().map(|c| SuffixRule {
+            range: (c, c),
+            inverted: false,
+            space,
+            length,
+        }));
+    }
+
+    /// `keys` as -r takes it: a list or ranges, inverted by ^ or !, with \-
+    /// for the keys that insert nothing.
+    fn from_keys(keys: &str, length: usize) -> Self {
+        let (inverted, keys) = match keys.strip_prefix(['^', '!']) {
+            Some(rest) => (true, rest),
+            None => (false, keys),
+        };
+        let (keys, minus) = super::keymap::suffix_keys(keys);
+        let mut rules = vec![];
+        let mut rest = keys.as_slice();
+        while let Some((&first, tail)) = rest.split_first() {
+            let (last, tail) = match tail {
+                ['-', last, tail @ ..] => (*last, tail),
+                _ => (first, tail),
+            };
+            rules.push(SuffixRule {
+                range: (first, last),
+                inverted,
+                space: false,
+                length,
+            });
+            rest = tail;
         }
-        if self.removable && (" \t\n;&|".contains(c) || self.length == 1 && self.text == c) {
-            self.length
-        } else {
-            0
+        Self {
+            rules,
+            length,
+            without_text: minus != inverted,
         }
+    }
+
+    /// How much `key` removes, and whether a space replaces it. None stands
+    /// for a widget that inserts nothing.
+    fn removed_by(&self, key: Option<char>) -> (usize, bool) {
+        let Some(key) = key else {
+            return (self.length * usize::from(self.without_text), false);
+        };
+        let mut otherwise = 0;
+        for rule in self.rules.iter().rev() {
+            if (rule.range.0..=rule.range.1).contains(&key) {
+                return if rule.inverted {
+                    (0, false)
+                } else {
+                    (rule.length, rule.space)
+                };
+            }
+            if rule.inverted {
+                otherwise = rule.length;
+            }
+        }
+        (otherwise, false)
     }
 }
 
 /// How the options shape the end of an inserted match.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Endings {
     remove_slash: bool,
     parameter_keys: bool,
+    subscripts: bool,
+    /// ZLE_REMOVE_SUFFIX_CHARS and ZLE_SPACE_SUFFIX_CHARS.
+    remove_chars: String,
+    space_chars: String,
     /// False while a menu runs from inside a word: its matches keep their
     /// suffix unless ALWAYS_TO_END is set.
     removable: bool,
 }
 impl Endings {
-    /// The suffix of `candidate`, whose text ends at `end`.
-    fn suffix(self, candidate: &Candidate, space: bool, end: usize) -> Option<Suffix> {
-        if candidate.removable_suffix > 0 {
-            return Some(Suffix {
-                end,
-                text: candidate.word.chars().next_back()?,
-                length: candidate.removable_suffix,
-                parameter: None,
-                removable: true,
-            });
+    fn made_by(&self, ending: &Ending, length: usize) -> Suffix {
+        if ending.function.is_some() {
+            return Suffix {
+                length,
+                ..Default::default()
+            };
         }
-        let text = if space {
-            ' '
-        } else if candidate.auto_slash {
-            '/'
-        } else {
-            return None;
+        if let Some(keys) = &ending.keys {
+            return Suffix::from_keys(keys, length);
+        }
+        let mut suffix = Suffix {
+            length,
+            without_text: true,
+            ..Default::default()
         };
-        let name = candidate.word.as_str();
-        let parameter =
-            (self.parameter_keys && parameter_word(name).is_some()).then(|| name.starts_with("${"));
-        Some(Suffix {
-            end,
-            text,
-            length: 1,
-            parameter,
-            removable: self.removable && (text == ' ' || self.remove_slash),
-        })
+        suffix.rule(&self.remove_chars, false, length);
+        suffix.rule(&self.space_chars, true, length);
+        suffix
+    }
+
+    /// What `candidate`, just inserted, leaves for the next key (do_single
+    /// in Src/Zle/compresult.c).
+    fn suffix(&self, candidate: &Candidate, space: bool) -> Option<Suffix> {
+        if !self.removable {
+            return None;
+        }
+        let ending = &candidate.ending;
+        if let Some(length) = ending.explicit {
+            if !ending.remove {
+                return None;
+            }
+            let mut suffix = self.made_by(ending, length);
+            if length == 1 {
+                let text = candidate.word.strip_suffix(&candidate.ignored_suffix);
+                let last = text.unwrap_or(&candidate.word).chars().next_back()?;
+                suffix.rule(last.encode_utf8(&mut [0; 4]), false, 1);
+            }
+            return Some(suffix);
+        }
+        let mut suffix = if space {
+            self.made_by(ending, 1)
+        } else if !candidate.auto_slash {
+            return None;
+        } else if ending.keys.is_some() || ending.function.is_some() {
+            self.made_by(ending, 1)
+        } else if self.remove_slash {
+            let mut suffix = self.made_by(ending, 1);
+            suffix.rule("/", false, 1);
+            suffix
+        } else {
+            Suffix::default()
+        };
+        if self.parameter_keys && parameter_word(&candidate.word).is_some() {
+            if candidate.word.starts_with("${") {
+                suffix.rule(":[#%?-+=", false, 2);
+            } else if self.subscripts {
+                suffix.rule(":[", false, 1);
+            }
+        }
+        Some(suffix)
     }
 }
 
@@ -216,9 +336,6 @@ impl Menu {
         self.line = line.text.clone();
         self.cursor = line.cursor;
     }
-    fn suffix(&self, end: usize) -> Option<Suffix> {
-        self.endings.suffix(&self.values[self.index], false, end)
-    }
     fn listing(&self) -> String {
         self.values
             .iter()
@@ -235,41 +352,19 @@ impl Menu {
     }
 }
 impl super::Editor {
-    /// Take back what completion added to the word when widget `w` or the
-    /// key it inserts ends the word there.
-    pub(super) fn remove_suffix(&mut self, w: &str, user: bool) {
-        let ends = (super::finishes_completion(w) && w != "auto-suffix-retain")
-            || matches!(
-                w,
-                "accept-line"
-                    | "backward-word"
-                    | "forward-word"
-                    | "backward-char"
-                    | "forward-char"
-                    | "beginning-of-line"
-                    | "end-of-line"
-                    | "backward-kill-word"
-                    | "kill-word"
-            );
-        if user && !ends && w != "self-insert" {
-            return;
-        }
-        let Some(suffix) = self.auto_suffix.take() else {
-            return;
-        };
-        let end = suffix.end;
-        if end != self.line.cursor || end == 0 || self.line.text.get(end - 1) != Some(&suffix.text)
+    /// Note what `candidate` leaves behind it for the next key.
+    fn leave_suffix(&mut self, endings: &Endings, candidate: &Candidate, space: bool) {
+        self.auto_suffix = endings.suffix(candidate, space);
+        if self.auto_suffix.is_some()
+            && (candidate.ending.explicit.is_some() || space || candidate.auto_slash)
+            && let Some(function) = &candidate.ending.function
         {
-            return;
+            self.suffix_function = Some(function.clone());
         }
-        let count = match w {
-            "self-insert" => match self.keys.as_slice() {
-                [key] => suffix.removed_by(char::from(*key)),
-                _ => 0,
-            },
-            _ => suffix.length * usize::from(ends && suffix.removable),
-        };
-        self.line.splice(end - count.min(end)..end, &[]);
+    }
+
+    fn leave_menu_suffix(&mut self, menu: &Menu) {
+        self.leave_suffix(&menu.endings, &menu.values[menu.index], false);
     }
 
     // The listing owns the next keystroke while its question or pager is up.
@@ -302,30 +397,13 @@ impl super::Editor {
         }
     }
 
-    pub(super) fn accept_menu(&mut self) -> bool {
-        let Some(menu) = self.menu.as_mut().filter(|m| {
+    fn can_accept_menu(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| {
             !m.pending
                 && !m.values.is_empty()
                 && m.line == self.line.text
                 && m.cursor == self.line.cursor
-        }) else {
-            return false;
-        };
-        let at = menu.range.end;
-        self.line.cursor = at;
-        self.line.splice(at..at, &[' ']);
-        menu.range = at + 1..at + 1;
-        let count = menu.values.len() as i64;
-        let steps = self.numeric.unwrap_or(1);
-        menu.index = (menu.index as i64 + i64::from(steps) - 1).rem_euclid(count) as usize;
-        menu.advance(&mut self.line, true);
-        self.numeric = self.numeric.map(|_| 0);
-        self.visual = None;
-        self.auto_suffix = menu.suffix(self.line.cursor);
-        if menu.selecting() {
-            self.message = menu.listing();
-        }
-        true
+        })
     }
 
     pub(super) fn menu_key(&mut self, widget: &str) -> bool {
@@ -355,7 +433,7 @@ impl super::Editor {
                     "backward-char" | "up-line-or-history" | "up-line" | "reverse-menu-complete"
                 );
                 menu.advance(&mut self.line, forward);
-                self.auto_suffix = menu.suffix(self.line.cursor);
+                self.leave_menu_suffix(&menu);
                 self.message = menu.listing();
                 self.menu = Some(menu);
                 true
@@ -402,6 +480,26 @@ enum Atom {
 enum Member {
     Range(char, char),
     Named(String, pattern::Pattern),
+}
+
+/// The argument of compadd -o: names of orders, each cut short at will.
+fn parse_order(names: &[u8]) -> Option<Group> {
+    let mut found = Group::default();
+    for name in names.split(|&b| b == b',') {
+        let is = |full: &str, least| name.len() >= least && full.as_bytes().starts_with(name);
+        if is("reverse", 3) {
+            found.reverse = true;
+        } else if is("numeric", 3) {
+            found.numeric = true;
+        } else if is("match", 3) {
+            found.sort_match = true;
+        } else if is("nosort", 2) {
+            found.unsorted = true;
+        } else {
+            return None;
+        }
+    }
+    Some(found)
 }
 
 fn ordinal(members: &[Member], c: char) -> Option<(usize, &str)> {
@@ -1026,7 +1124,8 @@ fn display_candidate(display: String, line: bool) -> Candidate {
         line,
         add_space: false,
         auto_slash: false,
-        removable_suffix: 0,
+        ending: Ending::default(),
+        raw: Raw::default(),
         keep_quote: false,
     }
 }
@@ -1366,25 +1465,54 @@ impl Context {
         self.range.end
     }
     fn render(&self, s: &str, prequoted: bool, finished: bool) -> String {
-        if let Some(q) = self.quote {
-            let value = if prequoted {
-                s.to_owned()
-            } else if q == '\'' {
-                s.replace('\'', "'\\''")
-            } else {
-                s.replace('\\', "\\\\")
+        let value = if prequoted {
+            s.to_owned()
+        } else {
+            self.escape(s)
+        };
+        self.enclose(value, finished)
+    }
+
+    fn enclose(&self, value: String, finished: bool) -> String {
+        match self.quote {
+            Some(q) if finished => format!("{q}{value}{q}"),
+            Some(q) => format!("{q}{value}"),
+            None => value,
+        }
+    }
+
+    /// The word of a match as it goes into the line.
+    fn render_match(&self, m: &Candidate, finished: bool) -> String {
+        let raw = m.raw;
+        if m.quoted || raw.before + raw.suffix + raw.ignored == 0 {
+            return self.render(&m.word, m.quoted, finished);
+        }
+        let (start, rest) = m.word.split_at(raw.start);
+        let (before, rest) = rest.split_at(raw.before);
+        let (rest, end) = rest.split_at(rest.len() - raw.rest);
+        let (word, after) = rest.split_at(rest.len() - raw.suffix - raw.ignored);
+        let value = [
+            &self.escape(start),
+            before,
+            &self.escape(word),
+            after,
+            &self.escape(end),
+        ]
+        .concat();
+        self.enclose(value, finished)
+    }
+
+    fn escape(&self, s: &str) -> String {
+        match self.quote {
+            Some('\'') => return s.replace('\'', "'\\''"),
+            Some(_) => {
+                return s
+                    .replace('\\', "\\\\")
                     .replace('"', "\\\"")
                     .replace('$', "\\$")
-                    .replace('`', "\\`")
-            };
-            let mut word = format!("{q}{value}");
-            if finished {
-                word.push(q);
+                    .replace('`', "\\`");
             }
-            return word;
-        }
-        if prequoted {
-            return s.to_owned();
+            None => {}
         }
         let parameter = self.prefix.starts_with('$');
         let braced = parameter && s.starts_with("${") && parameter_word(s).is_some();
@@ -1642,6 +1770,57 @@ impl Shell<'_> {
         Ok(0)
     }
 
+    /// iremovesuffix: take back the end of the last completed word before
+    /// `key` is inserted, or before a widget that inserts nothing. The
+    /// function of compadd -R does what it likes instead.
+    pub(super) fn remove_suffix(&mut self, key: Option<char>, fds: &Descriptors) -> Result<()> {
+        let e = self.editor.as_mut().unwrap();
+        if let Some(function) = e.suffix_function.take() {
+            let length = e.auto_suffix.as_ref().map_or(0, |s| s.length);
+            if self.functions.contains_key(&*function) {
+                self.call_function(&function, &[length.to_string().into_bytes()], fds)?;
+            }
+        } else if let Some(suffix) = &e.auto_suffix {
+            let (count, space) = suffix.removed_by(key);
+            if count > 0 {
+                let end = e.line.cursor;
+                let blank: &[char] = if space { &[' '] } else { &[] };
+                e.line.splice(end - count.min(end)..end, blank);
+            }
+        }
+        self.editor.as_mut().unwrap().auto_suffix = None;
+        Ok(())
+    }
+
+    pub(super) fn accept_menu(&mut self, fds: &Descriptors) -> Result<bool> {
+        let e = self.editor.as_mut().unwrap();
+        if !e.can_accept_menu() {
+            return Ok(false);
+        }
+        e.line.cursor = e.menu.as_ref().unwrap().range.end;
+        self.remove_suffix(Some(' '), fds)?;
+        let e = self.editor.as_deref_mut().unwrap();
+        let at = e.line.cursor;
+        e.line.splice(at..at, &[' ']);
+        // The suffix function ends the menu when it changes the line.
+        let Some(mut menu) = e.menu.take() else {
+            return Ok(self.complete("menu-complete", None, fds)? == 0);
+        };
+        menu.range = at + 1..at + 1;
+        let count = menu.values.len() as i64;
+        let steps = e.numeric.unwrap_or(1);
+        menu.index = (menu.index as i64 + i64::from(steps) - 1).rem_euclid(count) as usize;
+        menu.advance(&mut e.line, true);
+        e.numeric = e.numeric.map(|_| 0);
+        e.visual = None;
+        e.leave_menu_suffix(&menu);
+        if menu.selecting() {
+            e.message = menu.listing();
+        }
+        e.menu = Some(menu);
+        Ok(true)
+    }
+
     pub(super) fn complete(
         &mut self,
         base: &str,
@@ -1748,10 +1927,13 @@ impl Shell<'_> {
         Ok(status)
     }
 
-    fn endings(&self, removable: bool) -> Endings {
+    fn endings(&mut self, removable: bool) -> Endings {
         Endings {
             remove_slash: self.options.contains("autoremoveslash"),
             parameter_keys: self.options.contains("autoparamkeys"),
+            subscripts: !self.options.contains("ksharrays"),
+            remove_chars: self.setting("ZLE_REMOVE_SUFFIX_CHARS", " \t\n;&|"),
+            space_chars: self.setting("ZLE_SPACE_SUFFIX_CHARS", ""),
             removable,
         }
     }
@@ -1860,7 +2042,7 @@ impl Shell<'_> {
                 if menu.selecting() {
                     editor.message = menu.listing();
                 }
-                editor.auto_suffix = menu.suffix(editor.line.cursor);
+                editor.leave_menu_suffix(&menu);
                 editor.menu = Some(menu);
                 return Ok(0);
             }
@@ -1917,6 +2099,10 @@ impl Shell<'_> {
                     parameter = Some(key.to_owned());
                     context = "value";
                     ctx.range.start += key.chars().count() + 1;
+                    let word = &mut ctx.words[ctx.current];
+                    if let Some((_, value)) = word.split_once('=') {
+                        *word = value.to_owned();
+                    }
                     ctx.prefix = part.to_owned();
                 } else if let Some((key, part)) = ctx.prefix.split_once('[')
                     && params::identifier(key)
@@ -1995,7 +2181,10 @@ impl Shell<'_> {
                 (b"ignored".to_vec(), b"0".to_vec()),
                 (b"list_lines".to_vec(), b"0".to_vec()),
                 (b"pattern_insert".to_vec(), b"menu".to_vec()),
-                (b"vared".to_vec(), vec![]),
+                (
+                    b"vared".to_vec(),
+                    self.editor.as_ref().unwrap().vared_name.clone(),
+                ),
                 (b"context".to_vec(), context.as_bytes().to_vec()),
                 (
                     b"insert".to_vec(),
@@ -2179,6 +2368,11 @@ impl Shell<'_> {
                     }
                 }
             }
+            if self.options.contains("numericglobsort") {
+                for group in &mut matches.groups {
+                    group.numeric = true;
+                }
+            }
             parameters = std::mem::take(&mut self.editor.as_mut().unwrap().computil.parameters);
             let has_dummies = self.editor.as_ref().unwrap().computil.has_dummies;
             let all_match = self.editor.as_mut().unwrap().computil.all_match.take();
@@ -2205,7 +2399,7 @@ impl Shell<'_> {
                     let joined = result
                         .0
                         .iter()
-                        .map(|m| ctx.render(&m.word, m.quoted, true))
+                        .map(|m| ctx.render_match(m, true))
                         .collect::<Vec<_>>()
                         .join(" ");
                     let line = display.is_none();
@@ -2300,6 +2494,7 @@ impl Shell<'_> {
             ctx.range.end = ctx.cursor;
             for m in &mut matches {
                 m.word.truncate(m.word.len() - m.ignored_suffix.len());
+                (m.raw.ignored, m.raw.rest) = (0, 0);
             }
         }
         if insert.contains("tab") {
@@ -2310,13 +2505,22 @@ impl Shell<'_> {
         }
         if insert == "all" && !matches.is_empty() {
             let mut value = Vec::new();
-            for m in &matches {
-                value.extend(ctx.render(&m.word, m.quoted, true).chars());
+            for m in &mut matches {
+                if m.auto_slash && m.word.ends_with('/') {
+                    m.word.pop();
+                }
+                value.extend(ctx.render_match(m, true).chars());
                 value.push(' ');
+            }
+            if matches.last().is_some_and(|m| m.ending.explicit.is_some()) {
+                value.pop();
             }
             editor.line.splice(ctx.range.clone(), &value);
             editor.line.cursor = ctx.range.start + value.len();
             return Ok(0);
+        }
+        if stats.single {
+            matches.truncate(1);
         }
         if matches.is_empty() {
             if list {
@@ -2381,6 +2585,8 @@ impl Shell<'_> {
                 }
                 let close = m.word.starts_with("${") && !m.word.ends_with('}') && !closed;
                 let slash = param_slash && self.names_directory(&m.word);
+                // Both stand behind every part of the match.
+                m.raw.rest += usize::from(close) + usize::from(slash);
                 if close {
                     m.word.push('}');
                 }
@@ -2398,7 +2604,7 @@ impl Shell<'_> {
         let editor = self.editor.as_mut().unwrap();
         let menu_values = |matches: &mut Vec<Candidate>| {
             for m in matches.iter_mut() {
-                m.word = ctx.render(&m.word, m.quoted, m.add_space);
+                m.word = ctx.render_match(m, m.add_space);
             }
             std::mem::take(matches)
         };
@@ -2450,7 +2656,27 @@ impl Shell<'_> {
         } else {
             unique
         }) && matches[index].add_space;
-        let mut value = ctx.render(&word, matches[index].quoted, add_space);
+        // What all matches begin with keeps the text of -P as it is, too.
+        let mut shown = matches[index].clone();
+        if !unique && !cycling && selected.is_none() {
+            let head = shown.raw.start + shown.raw.before;
+            let common = word.len() >= head
+                && matches.iter().all(|m| {
+                    m.raw.start == shown.raw.start
+                        && m.raw.before == shown.raw.before
+                        && m.word.as_bytes()[..head] == word.as_bytes()[..head]
+                });
+            shown.raw = Raw {
+                start: shown.raw.start,
+                before: shown.raw.before,
+                ..Raw::default()
+            };
+            if !common {
+                shown.raw = Raw::default();
+            }
+        }
+        shown.word = word;
+        let mut value = ctx.render_match(&shown, add_space);
         if add_space {
             value.push(' ');
         }
@@ -2461,9 +2687,10 @@ impl Shell<'_> {
         editor.line.splice(ctx.range.clone(), &chars);
         let end = ctx.range.start + chars.len();
         let whole = unique || cycling || selected.is_some();
-        editor.auto_suffix = whole
-            .then(|| endings.suffix(&matches[index], add_space, end))
-            .flatten();
+        editor.auto_suffix = None;
+        if whole {
+            editor.leave_suffix(&endings, &matches[index], add_space);
+        }
         editor.completed = (!whole).then(|| editor.line.text.clone());
         if !whole && !split && !always_list && !force_list {
             editor.computil.previous = None;
@@ -2484,7 +2711,7 @@ impl Shell<'_> {
             let mut next_ctx = ctx.clone();
             next_ctx.range.end = end;
             editor.menu = Some(Menu {
-                endings,
+                endings: endings.clone(),
                 original: None,
                 pending: true,
                 replay: Some(next_ctx),
@@ -2800,7 +3027,9 @@ impl Shell<'_> {
         let mut displays = vec![];
         let mut filters = vec![];
         let mut ignored_patterns = vec![];
-        let mut explicit_suffix = false;
+        let mut ending = Ending::default();
+        let mut taken = std::collections::BTreeSet::new();
+        let mut order: Option<Vec<u8>> = None;
         let mut matching = true;
         let mut matchers = Matchers::default();
         let mut match_prefix = String::new();
@@ -2813,6 +3042,12 @@ impl Shell<'_> {
         let quoted_context = qleft.starts_with(['\'', '"']);
         before.insert_str(0, if quoted_context { &qleft[1..] } else { &qleft });
         ignored_suffix.push_str(&qright);
+        let mut raw = Raw {
+            start: before.len(),
+            rest: ignored_suffix.len(),
+            ..Raw::default()
+        };
+        let mut match_before = String::new();
         let mut after = String::new();
         let mut outputs = vec![];
         let mut generated = vec![];
@@ -2839,13 +3074,53 @@ impl Shell<'_> {
                     b'n' => hidden = true,
                     b'l' => display_line = true,
                     b'e' => parameter_names = true,
-                    b'q' | b'1' | b'2' => {}
-                    b'o' | b'M' | b'P' | b'S' | b'p' | b's' | b'i' | b'I' | b'J' | b'V' | b'X'
-                    | b'x' | b'd' | b'D' | b'O' | b'A' | b'F' | b'W' | b'r' | b'R' | b'E' => {
+                    b'q' => ending.remove = true,
+                    b'1' | b'2' => {
+                        group.duplicates.get_or_insert(if f == b'1' {
+                            Duplicates::Consecutive
+                        } else {
+                            Duplicates::Keep
+                        });
+                    }
+                    b'o' => {
+                        // The argument is optional. Without a valid one, zsh
+                        // sorts by match and forgets the flags before it.
+                        let pasted: Vec<u8> = flags.clone().collect();
+                        let given = if pasted.is_empty() {
+                            args.first().map(Vec::as_slice)
+                        } else {
+                            Some(pasted.as_slice())
+                        };
+                        let Some(given) = given else { continue };
+                        let first = order.is_none();
+                        let parsed = parse_order(order.get_or_insert_with(|| given.to_vec()));
+                        match &parsed {
+                            Some(found) if first => {
+                                group.unsorted |= found.unsorted;
+                                group.sort_match |= found.sort_match;
+                                group.numeric |= found.numeric;
+                                group.reverse |= found.reverse;
+                            }
+                            None if first => {
+                                (arrays, keys, prequoted, all, matching) =
+                                    (false, false, false, false, false);
+                                group.unsorted = false;
+                                group.duplicates = None;
+                                group.sort_match = true;
+                            }
+                            _ => {}
+                        }
+                        if parsed.is_some() {
+                            if pasted.is_empty() {
+                                args = &args[1..];
+                            }
+                            break;
+                        }
+                    }
+                    b'M' | b'P' | b'S' | b'p' | b's' | b'i' | b'I' | b'J' | b'V' | b'X' | b'x'
+                    | b'd' | b'D' | b'O' | b'A' | b'F' | b'W' | b'r' | b'R' | b'E' => {
                         let value: Vec<u8> = if flags.len() > 0 {
                             flags.by_ref().collect()
-                        } else if f == b'o' && args.first().is_none_or(|a| a.starts_with(b"-")) {
-                            b"match".to_vec()
                         } else {
                             let (v, rest) = args
                                 .split_first()
@@ -2853,6 +3128,13 @@ impl Shell<'_> {
                             args = rest;
                             v.clone()
                         };
+                        ending.remove |= matches!(f, b'r' | b'R');
+                        group.unsorted |= f == b'V' && !named;
+                        // The first of each option counts.
+                        let slot = if f == b'V' { b'J' } else { f };
+                        if !matches!(f, b'M' | b'D' | b'E') && !taken.insert(slot) {
+                            continue;
+                        }
                         let s = String::from_utf8_lossy(&value);
                         match f {
                             b'M' => {
@@ -2863,34 +3145,23 @@ impl Shell<'_> {
                             }
                             b'p' => {
                                 match_prefix.push_str(&s);
-                                before.push_str(&s);
                             }
                             b's' => {
                                 match_suffix.insert_str(0, &s);
                             }
-                            b'P' | b'i' => before.push_str(&s),
+                            b'P' => match_before.push_str(&s),
+                            b'i' => before.push_str(&s),
                             b'I' => ignored_suffix.insert_str(0, &s),
                             b'S' => {
-                                explicit_suffix = true;
-                                after.insert_str(0, &s);
+                                ending.explicit = Some(s.chars().count());
+                                after.push_str(&s);
                             }
                             b'J' | b'V' => {
                                 named = true;
                                 group.name = s.into_owned();
-                                group.unsorted |= f == b'V';
                             }
-                            b'o' => {
-                                group.unsorted |= s == "nosort";
-                                group.reverse |= s
-                                    .split(',')
-                                    .any(|v| !v.is_empty() && "reverse".starts_with(v));
-                                group.numeric |= s
-                                    .split(',')
-                                    .any(|v| !v.is_empty() && "numeric".starts_with(v));
-                                group.sort_match |= s
-                                    .split(',')
-                                    .any(|v| !v.is_empty() && "match".starts_with(v));
-                            }
+                            b'r' => ending.keys = Some(s.as_ref().into()),
+                            b'R' => ending.function = Some(value.as_slice().into()),
                             b'd' => displays = self.get(&s).unwrap_or_default().fields(),
                             b'W' => file_prefix = Some(s.into_owned()),
                             b'E' => dummies = s.parse::<usize>().unwrap_or(0).min(CANDIDATE_LIMIT),
@@ -2923,15 +3194,20 @@ impl Shell<'_> {
                 }
             }
         }
-        // Anonymous lists share the default display order. An explicit
-        // match order sorts by the insertion even for repeated labels.
-        if !named && !group.sort_match {
-            group.reverse = false;
-            group.numeric = false;
-            group.sort_match = false;
-            group.unsorted = false;
+        before.push_str(&match_before);
+        raw.before = before.len() - raw.start;
+        raw.suffix = after.len();
+        raw.ignored = ignored_suffix.len() - raw.rest;
+        before.push_str(&match_prefix);
+        // Matches without a group are in the default one, which is sorted.
+        if !named {
+            group = Group {
+                name: "default".into(),
+                ..Group::default()
+            };
         } else if dummies > 0 {
             group.unsorted = true;
+            group.duplicates = Some(Duplicates::Keep);
         }
         let mut values = vec![];
         for v in args {
@@ -3033,7 +3309,7 @@ impl Shell<'_> {
                         target = target_kind(&path);
                     }
                 }
-                if !explicit_suffix && path.is_dir() && !word.ends_with('/') {
+                if ending.explicit.is_none() && path.is_dir() && !word.ends_with('/') {
                     word.push('/');
                     auto_slash = true;
                 }
@@ -3042,8 +3318,18 @@ impl Shell<'_> {
             let display = displays
                 .get(i)
                 .map_or_else(|| core.clone(), |s| String::from_utf8_lossy(s).into_owned());
-            let quoted_display = (prequoted && displays.get(i).is_none() && insertion != display)
-                .then(|| insertion.to_owned());
+            // The list shows a match as it is inserted.
+            let quoted_display = if displays.get(i).is_some() {
+                None
+            } else if prequoted {
+                (insertion != display).then(|| insertion.to_owned())
+            } else if quoted_context {
+                None
+            } else {
+                let quoted = super::listing::quote_filename(core.as_bytes());
+                let quoted = String::from_utf8_lossy(&quoted).into_owned();
+                (quoted != core).then_some(quoted)
+            };
             let alignment = (before.is_empty()
                 && after.is_empty()
                 && ignored_suffix.is_empty()
@@ -3055,9 +3341,13 @@ impl Shell<'_> {
                 alignment,
                 quoted: prequoted,
                 ignored_suffix: ignored_suffix.clone(),
-                add_space: allow_space && !explicit_suffix && !auto_slash && !quoted_context,
+                add_space: allow_space
+                    && ending.explicit.is_none()
+                    && !auto_slash
+                    && !quoted_context,
                 auto_slash,
-                removable_suffix: 0,
+                ending: ending.clone(),
+                raw,
                 keep_quote: false,
                 word,
                 display,
@@ -3158,7 +3448,7 @@ impl Shell<'_> {
         let types = self.options.contains("listtypes");
         let editor = self.editor.as_ref().unwrap();
         let m = editor.matches.as_ref().unwrap();
-        let n = m.words().count() + usize::from(editor.computil.all_match.is_some());
+        let n = m.count() + usize::from(editor.computil.all_match.is_some());
         let lines = m.list_lines(columns, types);
         if n > 0 {
             let context = Context::new(&editor.line);

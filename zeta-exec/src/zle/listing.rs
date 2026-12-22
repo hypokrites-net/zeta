@@ -27,7 +27,8 @@ pub(super) struct Candidate {
     pub line: bool,
     pub add_space: bool,
     pub auto_slash: bool,
-    pub removable_suffix: usize,
+    pub ending: super::completion::Ending,
+    pub raw: super::completion::Raw,
     pub keep_quote: bool,
 }
 
@@ -113,6 +114,8 @@ pub(super) struct Group {
     pub numeric: bool,
     pub sort_match: bool,
     pub legacy_duplicates: Option<Duplicates>,
+    /// compadd -1 and -2. Without them a match is kept once.
+    pub duplicates: Option<Duplicates>,
     pub explanations: Vec<(String, Option<usize>)>,
     pub packed: bool,
     pub rows_first: bool,
@@ -127,6 +130,8 @@ pub(super) struct Matches {
 #[derive(Default)]
 pub(super) struct Listing {
     pub text: String,
+    /// Several groups hold the same single match, so there is no choice.
+    pub single: bool,
     lines: Vec<(usize, usize)>,
 }
 impl Listing {
@@ -166,11 +171,8 @@ struct Grid<'a> {
 
 impl<'a> Grid<'a> {
     fn new(group: &'a Group, columns: usize, follow_links: bool) -> Self {
-        let mut candidates: Vec<_> = visible_entries(group).collect();
-        if !group.unsorted {
-            candidates.sort_by(|a, b| group.compare(a, b));
-        }
-        let entries: Vec<_> = candidates
+        let entries: Vec<_> = group
+            .visible()
             .into_iter()
             .map(|candidate| {
                 let display = super::display::visible(
@@ -288,15 +290,50 @@ impl Group {
         };
         if self.reverse { order.reverse() } else { order }
     }
-}
 
-fn visible_entries(group: &Group) -> impl Iterator<Item = &Candidate> {
-    let mut seen = HashSet::new();
-    group.entries.iter().filter(move |m| {
-        !m.hidden
-            && (group.legacy_duplicates.is_some()
-                || seen.insert((&m.display, m.explicit_display.then_some(&m.word))))
-    })
+    /// The matches in their order, repeated ones left out as makearray
+    /// (Src/Zle/compcore.c) does. compctl's groups drop theirs on their own.
+    fn ordered(&self) -> Vec<&Candidate> {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        let same =
+            |a: &Candidate, b: &Candidate| a.word == b.word && !display_only(a) && !display_only(b);
+        let once = self.legacy_duplicates.is_none() && self.duplicates != Some(Duplicates::Keep);
+        if !self.unsorted {
+            entries.sort_by(|a, b| self.compare(a, b));
+        } else if once && self.duplicates.is_none() {
+            let mut sorted: Vec<_> = self.entries.iter().enumerate().collect();
+            sorted.sort_by(|(_, a), (_, b)| self.compare(a, b));
+            let repeated: HashSet<_> = sorted
+                .windows(2)
+                .filter(|pair| same(pair[0].1, pair[1].1))
+                .map(|pair| pair[1].0)
+                .collect();
+            let mut index = 0..;
+            entries.retain(|_| !repeated.contains(&index.next().unwrap()));
+        }
+        if once {
+            entries.dedup_by(|a, b| same(a, b));
+        }
+        entries
+    }
+
+    /// The matches a list shows: those that would look alike appear once.
+    fn visible(&self) -> Vec<&Candidate> {
+        let mut seen = HashSet::new();
+        let mut entries = self.ordered();
+        entries.retain(|m| !m.hidden);
+        match self.duplicates {
+            _ if self.legacy_duplicates.is_some() => {}
+            Some(Duplicates::Keep) => {}
+            Some(_) => entries.dedup_by(|a, b| {
+                !a.explicit_display && !b.explicit_display && a.display == b.display
+            }),
+            None => {
+                entries.retain(|m| seen.insert((&m.display, m.explicit_display.then_some(&m.word))))
+            }
+        }
+        entries
+    }
 }
 
 impl Matches {
@@ -308,6 +345,7 @@ impl Matches {
                 && g.numeric == group.numeric
                 && g.sort_match == group.sort_match
                 && g.legacy_duplicates == group.legacy_duplicates
+                && g.duplicates == group.duplicates
         }) {
             if !group.entries.is_empty() {
                 if existing.entries.is_empty() {
@@ -329,10 +367,17 @@ impl Matches {
             }
             existing.entries.append(&mut group.entries);
         } else if !group.entries.is_empty() || !group.explanations.is_empty() {
-            self.groups.push(group);
+            // The default group is there before the function runs.
+            let default = group.name == "default"
+                && !(group.unsorted || group.reverse || group.numeric || group.sort_match)
+                && group.duplicates.is_none()
+                && group.legacy_duplicates.is_none();
+            let at = if default { 0 } else { self.groups.len() };
+            self.groups.insert(at, group);
         }
     }
 
+    #[cfg(test)]
     pub fn words(&self) -> impl Iterator<Item = &str> {
         self.groups.iter().flat_map(|group| {
             group
@@ -341,6 +386,19 @@ impl Matches {
                 .filter(|entry| group.legacy_duplicates.is_none() || !display_only(entry))
                 .map(|entry| entry.word.as_str())
         })
+    }
+
+    /// How many matches there are.
+    pub fn count(&self) -> usize {
+        let count = |g: &Group| {
+            let entries = g.ordered();
+            if g.legacy_duplicates.is_none() {
+                entries.len()
+            } else {
+                entries.iter().filter(|e| !display_only(e)).count()
+            }
+        };
+        self.groups.iter().map(count).sum()
     }
 
     fn sort(&mut self) {
@@ -363,18 +421,17 @@ impl Matches {
         prompt: &super::display::Prompt<'_>,
     ) -> (Vec<Candidate>, Listing) {
         self.sort();
-        let mut words = vec![];
-        let mut seen = HashSet::new();
+        let mut words: Vec<Candidate> = vec![];
+        let mut single = true;
         for group in &mut self.groups {
             match group.legacy_duplicates {
-                None => words.extend(
-                    group
-                        .entries
-                        .iter()
-                        .filter(|entry| seen.insert(entry.word.clone()))
-                        .cloned(),
-                ),
+                None => {
+                    let entries = group.ordered();
+                    single &= entries.len() <= 1;
+                    words.extend(entries.into_iter().cloned());
+                }
                 Some(duplicates) => {
+                    single = false;
                     match duplicates {
                         Duplicates::Remove => {
                             let mut seen = HashSet::new();
@@ -391,7 +448,9 @@ impl Matches {
                 }
             }
         }
-        (words, self.render(columns, types, complist, colors, prompt))
+        let mut listing = self.render(columns, types, complist, colors, prompt);
+        listing.single = single && words.windows(2).all(|pair| pair[0].word == pair[1].word);
+        (words, listing)
     }
 
     pub fn list_lines(&self, columns: usize, types: bool) -> usize {
@@ -1047,7 +1106,8 @@ fn display_strings_sort_before_plain_matches() {
         line,
         add_space: true,
         auto_slash: false,
-        removable_suffix: 0,
+        ending: Default::default(),
+        raw: Default::default(),
         keep_quote: false,
     };
     let words = |sort_match| -> String {

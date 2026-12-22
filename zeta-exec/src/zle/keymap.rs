@@ -631,7 +631,19 @@ pub(super) fn quote(s: &[u8]) -> String {
     out.push('"');
     out
 }
-pub(super) fn parse_key(mut s: &[u8]) -> Vec<u8> {
+pub(super) fn parse_key(s: &[u8]) -> Vec<u8> {
+    parse_escapes(s, None)
+}
+
+/// The argument of compadd -r, and whether it holds `\-`, which stands for
+/// the keys that insert nothing.
+pub(super) fn suffix_keys(s: &str) -> (Vec<char>, bool) {
+    let mut minus = false;
+    let bytes = parse_escapes(s.as_bytes(), Some(&mut minus));
+    (String::from_utf8_lossy(&bytes).chars().collect(), minus)
+}
+
+fn parse_escapes(mut s: &[u8], mut minus: Option<&mut bool>) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some((&mut_b, rest)) = s.split_first() {
         let mut b = mut_b;
@@ -660,6 +672,12 @@ pub(super) fn parse_key(mut s: &[u8]) -> Vec<u8> {
             && let Some((&c, rest)) = s.split_first()
         {
             s = rest;
+            if c == b'-'
+                && let Some(minus) = minus.as_deref_mut()
+            {
+                *minus = true;
+                continue;
+            }
             b = match c {
                 b'e' | b'E' => 27,
                 b'n' => 10,
