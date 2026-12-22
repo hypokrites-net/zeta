@@ -588,6 +588,12 @@ fn timeout_fails_run_and_next_suite_still_runs() {
     );
 }
 
+/// The cases ztst reports as `<suite>: test <result>.`
+fn cases(output: &str, test: &str, result: &str) -> usize {
+    let line = format!("{test}: test {result}.");
+    output.lines().filter(|l| *l == line).count()
+}
+
 fn outcome(status: Option<i32>, stdout: &[u8], test: &str) -> Outcome {
     let output = String::from_utf8_lossy(stdout);
     let last = output
@@ -595,15 +601,16 @@ fn outcome(status: Option<i32>, stdout: &[u8], test: &str) -> Outcome {
         .last()
         .and_then(|line| line.strip_prefix(test));
     match (status, last) {
-        (Some(0), Some(": all tests successful.")) => {
-            if output.lines().any(|line| line.contains("XPassed")) {
-                Outcome::XPassed
-            } else {
-                Outcome::Passed
-            }
-        }
+        (Some(0), Some(": all tests successful.")) => Outcome::Passed,
         (Some(2), Some(msg)) if msg.starts_with(": skipped (") && msg.ends_with(')') => {
             Outcome::Skipped
+        }
+        // ztst exits with 1 for a case that was expected to fail and passed
+        // (ZTST_testxpassed). One real failure beside it keeps the suite failed.
+        (Some(1), _)
+            if cases(&output, test, "XPassed") > 0 && cases(&output, test, "failed") == 0 =>
+        {
+            Outcome::XPassed
         }
         _ => Outcome::Failed,
     }
@@ -699,17 +706,21 @@ fn driver_must_finish_to_claim_a_pass_or_skip() {
 
 #[test]
 fn xpassed_suite_is_counted_separately_and_reported() {
+    // As ZTST_testxpassed and ZTST_testfailed in the fork's Test/ztst.zsh print them.
+    let xpassed = "s.ztst: starting.\nTest s.ztst was expected to fail, but passed.\n\
+                   Was testing: a known failure\ns.ztst: test XPassed.\n";
+    let failed = "Test s.ztst failed: bad status 1, expected 0 from:\n  false\n\
+                  s.ztst: test failed.\n";
+    let both = format!("{xpassed}{failed}");
+    let result = |status, text: &str| outcome(status, text.as_bytes(), "s.ztst");
+    assert_eq!(result(Some(1), xpassed), Outcome::XPassed);
+    assert_eq!(result(Some(1), &both), Outcome::Failed);
+    assert_eq!(result(Some(1), failed), Outcome::Failed);
+    assert_eq!(result(Some(139), xpassed), Outcome::Failed);
+    assert_eq!(result(None, xpassed), Outcome::Failed);
     assert_eq!(
-        outcome(
-            Some(1),
-            b"s.ztst: starting.\n\
-Test s.ztst was expected to fail, but passed.\n\
-Was testing: known expected failure\n\
-s.ztst: test XPassed.\n\
-ZTST_test: 1 test(s) failed\n",
-            "s.ztst"
-        ),
-        Outcome::XPassed
+        outcome(Some(1), xpassed.as_bytes(), "t.ztst"),
+        Outcome::Failed
     );
     let mut lines = vec![];
     let success = run_suites(
