@@ -24,6 +24,13 @@ impl Lexer<'_> {
         }
         Ok(self.pos)
     }
+    /// Advance over a parameter expansion as the lexer reads it inside double
+    /// quotes: a single quote is an ordinary character there.
+    pub fn quoted_part_end(mut self) -> Result<usize> {
+        self.bump();
+        self.dollar(0, DollarContext::DoubleQuote)?;
+        Ok(self.pos)
+    }
     fn quote(&mut self, quote: char, ansi: bool, depth: usize) -> Result<()> {
         self.check_depth(depth)?;
         while let Some(c) = self.bump() {

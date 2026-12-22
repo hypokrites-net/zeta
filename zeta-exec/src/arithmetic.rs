@@ -395,6 +395,9 @@ impl<'a> Parser<'a, '_, '_> {
                 }
             {
                 let mut p = self.shell.current(name);
+                if p.readonly {
+                    return Err(Fault::read_only(name));
+                }
                 p.data = Data::default();
                 p.number = match n {
                     Int(_) => params::Numeric::Integer(self.format.base.unwrap_or(10)),

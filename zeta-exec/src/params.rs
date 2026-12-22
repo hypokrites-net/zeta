@@ -2022,7 +2022,7 @@ impl Shell<'_> {
         {
             let slot = if i == 0 {
                 if self.options.contains_id(opt!("posixargzero")) {
-                    return Err(Fault::error("read-only variable: 0"));
+                    return Err(Fault::read_only("0"));
                 }
                 &mut self.argzero
             } else if i <= 1_000_000 {
@@ -2060,7 +2060,7 @@ impl Shell<'_> {
         ) && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
         {
-            return Err(Fault::error(format!("read-only variable: {name}")));
+            return Err(Fault::read_only(name));
         }
         if matches!(name, "mapfile" | ".zle.hlgroups")
             && !self.variables.contains_key(name)
@@ -2210,18 +2210,14 @@ impl Shell<'_> {
         param.exported |= self.options.contains_id(opt!("allexport")) && !is_private;
         if param.readonly && param.unset {
             if self.options.contains_id(opt!("posixbuiltins")) {
-                return Err(Fault::error(format!("read-only variable: {name}")));
+                return Err(Fault::read_only(name));
             }
             return Err(Fault::error(format!(
                 "{name}: can't modify read-only parameter"
             )));
         }
         if param.readonly {
-            // Arithmetic commands handle the fault themselves (status 2).
-            if readonly_special(name) && self.math_depth == self.math_calls {
-                self.abort_expansion();
-            }
-            return Err(Fault::error(format!("read-only variable: {name}")));
+            return Err(Fault::read_only(name));
         }
         // Private bindings retain their declared type on whole-value writes.
         if is_private

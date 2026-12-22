@@ -216,7 +216,7 @@ impl Shell<'_> {
                 }
                 "zuntie" if options.is_empty() || matches!(options, [opt] if opt == b"-u") => {
                     if p.readonly && options.is_empty() {
-                        return Err(Fault::error(format!("read-only variable: {name}")));
+                        return Err(Fault::read_only(name));
                     }
                     self.variables.remove(name);
                 }

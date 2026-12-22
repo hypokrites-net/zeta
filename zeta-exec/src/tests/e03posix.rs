@@ -39,8 +39,10 @@ fn ppid_writes_abort_except_in_arithmetic_commands() {
         ] {
             let script = format!("{mode}; {command}; print continued:$?");
             let (status, out, err) = eval(&script);
-            let expected = if command.starts_with("((") || command.starts_with("let ") {
+            let expected = if command.starts_with("((") {
                 (0, "continued:2\n")
+            } else if command.starts_with("let ") {
+                (0, "continued:1\n")
             } else {
                 (1, "")
             };

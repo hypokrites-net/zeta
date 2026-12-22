@@ -12,6 +12,7 @@ mod builtin_differential;
 mod builtins_differential;
 mod empty_command_words;
 mod option_errors;
+mod quotes_alias_readonly_differential;
 mod special_types;
 
 #[test]
@@ -2119,12 +2120,12 @@ fn anonymous_function_supplies_argzero_to_nested_calls() {
 #[test]
 fn tied_declaration_arity_and_local_subscript_errors_name_the_builtin() {
     let (_, out, err) = eval(
-        "typeset -T x y : extra\ntypeset -T only\nf() { local items[2]=a; print $?; local -a items; typeset items[2]=b; print $items[2]; }; f",
+        "typeset -T x y : extra\ntypeset -T only\nf() { local -a items; typeset items[2]=b; print $items[2]; local more[2]=a; print bad; }; f",
     );
-    assert_eq!(out, "1\nb\n");
+    assert_eq!(out, "b\n");
     assert_eq!(
         err,
-        "zsh:typeset:1: too many arguments for -T\nzsh:typeset:2: -T requires names of scalar and array\nf:local: items[2]: can't create local array elements\n"
+        "zsh:typeset:1: too many arguments for -T\nzsh:typeset:2: -T requires names of scalar and array\nf:local: more[2]: can't create local array elements\n"
     );
 }
 

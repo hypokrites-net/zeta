@@ -1343,7 +1343,7 @@ impl Shell<'_> {
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
         {
-            return Err(Fault::error(format!("read-only variable: {name}")));
+            return Err(Fault::read_only(name));
         }
         if name == "mapfile"
             && !self.variables.contains_key(name)
@@ -1369,8 +1369,11 @@ impl Shell<'_> {
         }
         let mut p = self.for_update(name)?;
         if p.readonly {
-            self.abort_expansion();
-            return Err(Fault::error(format!("read-only variable: {name}")));
+            // Only unset of the whole parameter ends the list.
+            return Err(Fault {
+                ends_list: index.is_none(),
+                ..Fault::read_only(name)
+            });
         }
         if let Some(index) = index {
             if !matches!(p.number, params::Numeric::None) {
@@ -1488,7 +1491,7 @@ impl Shell<'_> {
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
         {
-            return Err(Fault::error(format!("read-only variable: {name}")));
+            return Err(Fault::read_only(name));
         }
         if matches!(name, "mapfile" | ".zle.hlgroups")
             && !self.variables.contains_key(name)
@@ -1529,7 +1532,7 @@ impl Shell<'_> {
             return Err(Fault::error("invalid use of [key]=value assignment syntax"));
         }
         if p.readonly {
-            return Err(Fault::error(format!("read-only variable: {name}")));
+            return Err(Fault::read_only(name));
         }
         if let Data::Association(map) = &mut p.data {
             let map = Arc::make_mut(map);
@@ -1843,12 +1846,24 @@ impl Shell<'_> {
                 .is_some_and(|name| self.functions.contains_key(name));
         let persistent = special || function;
         let temporary = !persistent && (!words.is_empty() || exec.is_some() && has_redirects);
+        // An external command's assignments are made in the child: an error
+        // there fails this command alone.
+        let in_child =
+            temporary && !declaring && exec.is_none() && self.runs_child(&words, precommand);
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
                     self.glob_assignment(raw, fds)?
                 }
-                _ => self.assignment_value(name, value, append, fds)?.data,
+                _ => {
+                    self.assignment_value(name, value, append, fds)
+                        .map_err(|error| Fault {
+                            keep_command_list: error.keep_command_list || in_child,
+                            ends_list: error.ends_list && !in_child,
+                            ..error
+                        })?
+                        .data
+                }
             };
             let base = name.split('[').next().unwrap();
             if temporary {
@@ -1913,6 +1928,11 @@ impl Shell<'_> {
             self.initialize(name, data, append, fds, temporary)
                 .map_err(|mut error| {
                     error.keep_command_list &= !words.is_empty();
+                    error.keep_command_list |= in_child;
+                    error.ends_list &= !in_child;
+                    if exec.is_some() && !words.is_empty() {
+                        self.jump = Some(Jump::Exit);
+                    }
                     if special && !self.options.contains_id(opt!("interactive")) {
                         self.jump = Some(Jump::Exit);
                     }
@@ -1946,6 +1966,27 @@ impl Shell<'_> {
             login,
             alias,
         })
+    }
+    /// Whether the command name stands for an external command.
+    pub(super) fn runs_child(&self, words: &[Vec<u8>], precommand: Option<&str>) -> bool {
+        let Some(name) = words
+            .first()
+            .and_then(|name| std::str::from_utf8(name).ok())
+        else {
+            return true;
+        };
+        match precommand {
+            Some("builtin") => false,
+            Some("command") if !self.options.contains_id(opt!("posixbuiltins")) => {
+                !name.starts_with('-')
+            }
+            _ => {
+                !self.functions.contains_key(name.as_bytes())
+                    && !DECLARATIONS.contains(&name)
+                    && (self.disabled.builtins.contains(name.as_bytes())
+                        || !is_core_builtin(name) && !self.modules.available('b', name))
+            }
+        }
     }
     pub(super) fn trace_simple(&mut self, cmd: &Prepared, fds: &Descriptors) -> Result<()> {
         if cmd.words.is_empty() && cmd.declaration.is_empty() {
@@ -2591,6 +2632,39 @@ impl Shell<'_> {
                     });
                 }
             }
+            if let Some((initializer, false)) = &value
+                && tie.is_none()
+                && target == name
+                && table.is_none()
+                && !params::readonly_special(name)
+                && !flags.contains(['n', 'm'])
+            {
+                let array = !matches!(initializer, Initializer::Value(Data::Scalar(_)));
+                let numeric =
+                    flags.contains(['i', 'F', 'E']) || matches!(kind, "integer" | "float");
+                let was_array = !new_local
+                    && !numeric
+                    && (matches!(p.data, Data::Array(_)) && !remove.contains('a')
+                        || matches!(p.data, Data::Association(_)) && !remove.contains('A'));
+                let reason = if array && numeric {
+                    Some(if new_local || p.unset || self.get(name).is_none() {
+                        "inconsistent type for assignment"
+                    } else {
+                        "can't assign array value to non-array"
+                    })
+                } else if !array && (flags.contains(['a', 'A']) || was_array) {
+                    Some("inconsistent type for assignment")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(Fault {
+                        ends_list: true,
+                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        ..Fault::error(format!("{name}: {reason}"))
+                    });
+                }
+            }
             let hide_local = new_local && (flags.contains('h') || kind == "private");
             let unhidden = !p.hide_special && !hide_local;
             let special = unhidden && params::readonly_special(name);
@@ -2653,7 +2727,7 @@ impl Shell<'_> {
                     // even though its initializer aborts the command list.
                     return Err(Fault {
                         code: i32::from(!new_local || posix),
-                        ..Fault::error(format!("read-only variable: {name}"))
+                        ..Fault::read_only(name)
                     });
                 }
             }
@@ -2706,10 +2780,11 @@ impl Shell<'_> {
                     && !flags.contains('h')
                 {
                     self.abort_expansion();
-                    return Err(Fault::error(format!("read-only variable: {name}")));
+                    return Err(Fault::read_only(name));
                 }
                 if target != name && !self.scopes.last().unwrap().contains_key(name) {
                     return Err(Fault {
+                        ends_list: true,
                         builtin: DECLARATIONS
                             .iter()
                             .copied()
@@ -2750,7 +2825,7 @@ impl Shell<'_> {
                     || numeric_declaration
                     || flags.contains(['a', 'A', 'n']))
             {
-                return Err(Fault::error(format!("read-only variable: {name}")));
+                return Err(Fault::read_only(name));
             }
             if remove.contains('T') && p.tied_to.is_some() {
                 return Err(Fault {
@@ -2840,6 +2915,12 @@ impl Shell<'_> {
             }
             if let Some((scalar, array, sep)) = &tie {
                 let peer = if name == array { scalar } else { array };
+                if name == scalar && p.readonly && p.tied_to.is_none() {
+                    return Err(Fault {
+                        code: 0,
+                        ..Fault::read_only(name)
+                    });
+                }
                 if let Some((previous, separator)) = &p.tied_to {
                     if name == scalar && !matches!(p.data, Data::Scalar(_)) {
                         return Err(Fault {
@@ -2855,13 +2936,13 @@ impl Shell<'_> {
                         });
                     }
                     if p.readonly && separator != sep {
-                        return Err(Fault::error(format!("read-only variable: {name}")));
+                        return Err(Fault::read_only(name));
                     }
                 }
                 if name == array {
                     if readonly && value.is_some() {
                         self.abort_expansion();
-                        return Err(Fault::error(format!("read-only variable: {name}")));
+                        return Err(Fault::read_only(name));
                     }
                     // A multi-element array keeps its fields when the join character
                     // changes. A scalar with no old separator can be split anew.
@@ -3348,7 +3429,7 @@ impl Shell<'_> {
             (id, args)
         };
         let name = id.name();
-        Some((|| match id {
+        let result = (|| match id {
             Id::Dirs => self.dirs(args, fds),
             Id::Pushd | Id::Popd => self
                 .change_directory(name, args, fds)
@@ -3557,7 +3638,11 @@ impl Shell<'_> {
                 for arg in args {
                     truth = self
                         .math(&String::from_utf8_lossy(arg))
-                        .map_err(|e| Fault { code: 2, ..e })?
+                        .map_err(|e| Fault {
+                            code: if e.ends_list { 1 } else { 2 },
+                            ends_list: false,
+                            ..e
+                        })?
                         .truth();
                 }
                 Ok(i32::from(!truth))
@@ -3598,11 +3683,34 @@ impl Shell<'_> {
                 self.in_eval = outer;
                 if self.jump == Some(Jump::EndEval) {
                     self.jump = None;
+                    // The error counts even when its command returned 0.
+                    return result.map(|status| status.max(1));
                 }
                 result
             }
             _ => self.source_or_lookup(name, args, fds),
-        })())
+        })();
+        Some(result.map_err(|error| {
+            if !error.ends_list {
+                return error;
+            }
+            // Most builtins do not look at the result of an assignment: the
+            // error ends the list although the builtin returns 0.
+            let checked = match id {
+                Id::Read => !args
+                    .iter()
+                    .any(|arg| arg.starts_with(b"-") && arg.contains(&b'A')),
+                Id::Let | Id::Unset => true,
+                // A special builtin fails with the assignment.
+                Id::Set => self.options.contains_id(opt!("posixbuiltins")),
+                _ => matches!(name, "zstat" | "stat"),
+            };
+            Fault {
+                code: i32::from(checked),
+                builtin: None,
+                ..error
+            }
+        }))
     }
 
     fn source_or_lookup(
@@ -3681,8 +3789,15 @@ impl Shell<'_> {
                 if let Some(old) = old {
                     self.positional = old;
                 }
-                if matches!(self.jump, Some(Jump::Return | Jump::ErrReturn { .. })) {
-                    self.jump = None;
+                match self.jump {
+                    Some(Jump::Return) => self.jump = None,
+                    Some(Jump::ErrReturn { trapped }) => {
+                        // The failure of the file is one of its caller too,
+                        // unless a ZERR trap has handled it.
+                        self.error_handled = trapped;
+                        self.jump = None;
+                    }
+                    _ => {}
                 }
                 result
             }

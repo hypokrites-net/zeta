@@ -128,6 +128,15 @@ pub(crate) struct Redirections {
     #[cfg(windows)]
     pub relay_append: bool,
 }
+/// An error in the text of a redirection ends the list, which a file that
+/// does not open does not.
+fn text_fault(error: Fault) -> Fault {
+    Fault {
+        ends_list: true,
+        ..error
+    }
+}
+
 fn open_exclusive(
     path: &std::path::Path,
     allow_empty: bool,
@@ -431,7 +440,8 @@ impl Redirections {
                 word::bytes(&doc.text, shell.encoding)
             } else {
                 shell
-                    .fields(&doc.text, &self.fds, crate::expansion::Mode::HereDoc)?
+                    .fields(&doc.text, &self.fds, crate::expansion::Mode::HereDoc)
+                    .map_err(text_fault)?
                     .into_iter()
                     .map(|f| f.bytes)
                     .collect::<Vec<_>>()
@@ -441,15 +451,17 @@ impl Redirections {
         } else {
             if !matches!(redir.operator, "<<<" | ">&" | "<&") {
                 let names = if shell.options.contains_id(opt!("multios")) {
-                    shell.expand_words(&[redir.target], &self.fds)?
+                    shell
+                        .expand_words(&[redir.target], &self.fds)
+                        .map_err(text_fault)?
                 } else {
-                    vec![shell.scalar(redir.target, &self.fds)?]
+                    vec![shell.scalar(redir.target, &self.fds).map_err(text_fault)?]
                 };
                 if names.is_empty() {
-                    return Err(Fault::error(format!(
+                    return Err(text_fault(Fault::error(format!(
                         "redirection failed (no match): {}",
                         redir.target
-                    )));
+                    ))));
                 }
                 for bytes in names {
                     let file = open_target(shell, redir.operator, &bytes)?;
@@ -466,7 +478,7 @@ impl Redirections {
                 }
                 return Ok(());
             }
-            let bytes = shell.scalar(redir.target, &self.fds)?;
+            let bytes = shell.scalar(redir.target, &self.fds).map_err(text_fault)?;
             let name = String::from_utf8_lossy(&bytes);
             match redir.operator {
                 "<<<" => {

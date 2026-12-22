@@ -46,6 +46,9 @@ struct Case {
 
 struct Cursor {
     command: bool,
+    /// Between the parentheses of `name=(...)`, whose words and newlines
+    /// start no command.
+    array: bool,
     function_names: bool,
     taking_target: bool,
     saved_command: bool,
@@ -99,6 +102,7 @@ fn scan(
     let options = shell.parser_options();
     let mut cursor = Cursor {
         command: true,
+        array: false,
         function_names: false,
         taking_target: false,
         saved_command: true,
@@ -243,6 +247,7 @@ fn scan(
             }
             if seen.kind == Kind::Operator {
                 match seen.raw.as_str() {
+                    ")" if cursor.array => {}
                     "(" => parens += 1,
                     ")" if parens > 0 => parens -= 1,
                     ")" if cursor.case_stack.is_empty() => {
@@ -343,7 +348,16 @@ fn scan(
         }
         let root_before = frames[0].pos;
         consume(&mut frames, seen.raw.len());
-        if !(context == Context::Command && options.assignment(&seen.raw).is_some()) {
+        if seen.kind == Kind::Array {
+            cursor.array = true;
+            cursor.command = false;
+        } else if cursor.array {
+            if seen.kind == Kind::Operator && seen.raw == ")" {
+                // More assignments or the command itself can follow.
+                cursor.array = false;
+                cursor.command = true;
+            }
+        } else if !(context == Context::Command && options.assignment(&seen.raw).is_some()) {
             cursor.note(&seen);
         }
         if seen.kind == Kind::Newline {
