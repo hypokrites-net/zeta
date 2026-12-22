@@ -303,6 +303,8 @@ struct Runtime {
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     hlgroups: SharedMap<Vec<u8>, Vec<u8>>,
     ptys: Shared<BTreeMap<Vec<u8>, Arc<zpty::Session>>>,
+    #[cfg(windows)]
+    zpty_worker: bool,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
     in_pipeline: bool,
@@ -393,6 +395,7 @@ struct Runtime {
     startup_path_ties: bool,
     sticky: Option<Arc<functions::Emulation>>,
     local_trace: bool,
+    local_warn_nested: bool,
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
@@ -979,6 +982,8 @@ fn runtime_from_environment(
         source_trace_fd: None,
         cond_trace: None,
         ptys: Default::default(),
+        #[cfg(windows)]
+        zpty_worker: false,
         pipeline_result: None,
         coprocess: None,
         in_pipeline: false,
@@ -1054,6 +1059,7 @@ fn runtime_from_environment(
         startup_path_ties: true,
         sticky: None,
         local_trace: false,
+        local_warn_nested: false,
         variables,
         scopes: vec![],
         hidden_privates: vec![],
@@ -2400,7 +2406,7 @@ impl<'a> Shell<'a> {
             } => {
                 let trace = functions::Trace {
                     local: *traced,
-                    nested: false,
+                    ..Default::default()
                 };
                 let location = self.file_location(self.source_line(definition).unwrap_or(1));
                 if names.is_empty() {
@@ -2463,7 +2469,7 @@ impl<'a> Shell<'a> {
                         .map_or(trace, |f| f.trace);
                     attrs.local |= trace.local;
                     let mut function = shared.clone();
-                    if attrs.local != trace.local || attrs.nested != trace.nested {
+                    if attrs != trace {
                         Arc::make_mut(&mut function).trace = attrs;
                     }
                     self.define_function(key, function)?;
@@ -2787,6 +2793,14 @@ impl<'a> Shell<'a> {
         } else if parent_trace {
             self.options.remove_id(opt!("xtrace"));
         }
+        // Like -T, functions -W extends into anonymous bodies only.
+        let parent_warn = self.local_warn_nested;
+        self.local_warn_nested = trace.warn_nested || (name.is_none() && parent_warn);
+        if self.local_warn_nested {
+            self.options.insert_id(opt!("warnnestedvar"));
+        } else if parent_warn {
+            self.options.remove_id(opt!("warnnestedvar"));
+        }
         let emulation = self.emulation;
         self.push_frame(name.unwrap_or(b"(anon)"), location, true);
         let optind = (self.variables.contains_key("OPTIND")
@@ -2918,6 +2932,7 @@ impl<'a> Shell<'a> {
             self.jump = None;
         }
         self.local_trace = parent_trace;
+        self.local_warn_nested = parent_warn;
         if self.options.contains_id(opt!("localpatterns")) {
             self.disabled.patterns = patterns;
         }
@@ -2925,7 +2940,12 @@ impl<'a> Shell<'a> {
             self.options = opts;
             self.emulation = emulation;
         } else {
-            for id in [opt!("xtrace"), opt!("printexitvalue"), opt!("localoptions")] {
+            for id in [
+                opt!("xtrace"),
+                opt!("printexitvalue"),
+                opt!("localoptions"),
+                opt!("warnnestedvar"),
+            ] {
                 if opts.contains_id(id) {
                     self.options.insert_id(id);
                 } else {
@@ -3043,7 +3063,10 @@ impl<'a> Shell<'a> {
             let result = self.call_function(name, args, fds)?;
             return Ok(Stage::Finished(result));
         }
-        let disabled = self.disabled.builtins.contains(name);
+        // Outside POSIX mode, command queries still describe builtins, but
+        // command execution searches only for external programs.
+        let disabled =
+            self.disabled.builtins.contains(name) || self.command_external_only(precommand);
         if !disabled && precommand.is_none() && name == b"command" && !args.is_empty() {
             return self.simple(args, fds, Some("command"), None, external, context);
         }

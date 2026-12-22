@@ -1179,8 +1179,14 @@ impl Shell<'_> {
         data: Initializer,
         append: bool,
         fds: &Descriptors,
+        temporary: bool,
     ) -> Result<()> {
         let items = match data {
+            // Restored prefixes neither modify an enclosing binding permanently
+            // nor belong in the pipeline's write-back records.
+            Initializer::Value(data) if temporary => {
+                return self.assign_as(name, data, append, fds, None);
+            }
             Initializer::Value(data) if !append => return self.pipeline_assign(name, data, fds),
             Initializer::Value(data) => return self.assign(name, data, append, fds),
             Initializer::Globbed(data) => {
@@ -1188,7 +1194,11 @@ impl Shell<'_> {
                     if !target.contains('[') {
                         shell.unset_parameter(target, None, fds)?;
                     }
-                    shell.assign(target, data, append, fds)
+                    if temporary {
+                        shell.assign_as(target, data, append, fds, None)
+                    } else {
+                        shell.assign(target, data, append, fds)
+                    }
                 });
             }
             Initializer::Indexed(items) => items,
@@ -1379,7 +1389,7 @@ impl Shell<'_> {
                     if declaring {
                         operands.extend(fields.into_iter().map(Operand::Word));
                     } else {
-                        if pending.is_empty() {
+                        if pending.is_empty() && !self.command_external_only(precommand) {
                             reserved_declaration = precommand.is_none()
                                 && DECLARATIONS.contains(w)
                                 && zeta_lex::keyword_bit(w) & !self.disabled.words != 0;
@@ -1550,8 +1560,18 @@ impl Shell<'_> {
         // A redirect-only exec keeps its descriptors but normally restores
         // prefix assignments. A bare exec has assignment-only semantics.
         let mut assign_trace = vec![];
-        let temporary = !words.is_empty()
-            || exec.is_some() && has_redirects && !self.options.contains_id(opt!("posixbuiltins"));
+        // POSIX_BUILTINS keeps an assignment before a special builtin or a function;
+        // before a function it is exported too.
+        let posix_prefix = !prefix.is_empty() && self.options.contains_id(opt!("posixbuiltins"));
+        let special = posix_prefix && self.special_builtin(&words, precommand, exec.is_some());
+        let function = posix_prefix
+            && !special
+            && !matches!(precommand, Some("command" | "builtin" | "exec"))
+            && words
+                .first()
+                .is_some_and(|name| self.functions.contains_key(name));
+        let persistent = special || function;
+        let temporary = !persistent && (!words.is_empty() || exec.is_some() && has_redirects);
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
@@ -1619,18 +1639,15 @@ impl Shell<'_> {
                 }
                 line.push(b' ');
             }
-            self.initialize(name, data, append, fds)
+            self.initialize(name, data, append, fds, temporary)
                 .map_err(|mut error| {
                     error.keep_command_list &= !words.is_empty();
-                    if self.options.contains_id(opt!("posixbuiltins"))
-                        && !self.options.contains_id(opt!("interactive"))
-                        && self.special_builtin(&words, precommand, exec.is_some())
-                    {
+                    if special && !self.options.contains_id(opt!("interactive")) {
                         self.jump = Some(Jump::Exit);
                     }
                     error
                 })?;
-            if !declaring && !words.is_empty()
+            if !declaring && !words.is_empty() && (temporary || function || exec.is_some())
                 || self.options.contains_id(opt!("allexport"))
                     && !self
                         .scopes
@@ -1725,6 +1742,7 @@ impl Shell<'_> {
         // assignment inherits the status of a substitution in its operands.
         self.substitution_status = None;
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
+            && !self.command_external_only(cmd.precommand)
             && (cmd.reserved_declaration || !self.disabled.builtins.contains(name.as_bytes()))
             && (DECLARATIONS.contains(&name)
                 || name == "private"
@@ -1886,8 +1904,8 @@ impl Shell<'_> {
         }
         if remove.contains('f') || flags.contains('f') {
             let mut selected = std::collections::BTreeSet::new();
-            let changing_trace =
-                !keys.is_empty() && (flags.contains(['T', 't']) || remove.contains(['T', 't']));
+            let changing_trace = !keys.is_empty()
+                && (flags.contains(['T', 't', 'W']) || remove.contains(['T', 't', 'W']));
             if keys.is_empty() {
                 selected.extend(self.functions.keys().cloned());
             }
@@ -2645,7 +2663,7 @@ impl Shell<'_> {
             }
             let declaring = std::mem::replace(&mut self.declaring, true);
             let set = if let Some((v, append)) = value {
-                self.initialize(&target, v, append, fds)
+                self.initialize(&target, v, append, fds, false)
             } else if let Some(default) = default {
                 self.assign(name, default, false, fds)
             } else {
@@ -4061,6 +4079,10 @@ impl Shell<'_> {
         }
         Ok(status)
     }
+    pub(super) fn command_external_only(&self, precommand: Option<&str>) -> bool {
+        precommand == Some("command") && !self.options.contains_id(opt!("posixbuiltins"))
+    }
+
     pub(super) fn is_special_builtin(&self, cmd: &Prepared) -> bool {
         self.special_builtin(&cmd.words, cmd.precommand, cmd.exec.is_some())
     }
@@ -5191,9 +5213,17 @@ impl Shell<'_> {
         let mut chars = 0;
         let mut char_start = 0;
         #[cfg(windows)]
-        let cooked = input.is_some_and(platform::cooked_input);
+        let mode = input.and_then(platform::cooked_input);
+        #[cfg(windows)]
+        let cooked = mode.is_some();
         #[cfg(not(windows))]
         let cooked = false;
+        #[cfg(windows)]
+        let mut silent_line = mode.and_then(|mode| {
+            (self.zpty_worker && count.is_none() && delim == b"\n")
+                .then(|| zpty::SilentLine::for_mode(mode))
+                .flatten()
+        });
         let mut buffered_line = false;
         while count.is_none_or(|n| chars < n) {
             let mut b = [0];
@@ -5219,6 +5249,30 @@ impl Shell<'_> {
                 }
             }
             let result = if let Some(mut file) = input {
+                #[cfg(windows)]
+                if let Some(line) = &mut silent_line {
+                    match line.read_byte(file) {
+                        Ok(Some(byte)) => {
+                            b[0] = byte;
+                            Ok(1)
+                        }
+                        Ok(None) => {
+                            buffered_line = true;
+                            timeout = None;
+                            if self.signal_ready() {
+                                self.pending_signals(fds);
+                                if self.jump.is_some() {
+                                    return Ok(self.last);
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    file.read(&mut b)
+                }
+                #[cfg(not(windows))]
                 file.read(&mut b)
             } else {
                 stack_input.read(&mut b)

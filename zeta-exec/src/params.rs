@@ -1837,8 +1837,8 @@ impl Shell<'_> {
         self.assign_as(target, data, append, fds, Some(kind))
     }
 
-    // `kind` names the assignment for WARN_NESTED_VAR (zsh check_warn_pm);
-    // None when the caller has already checked.
+    // None skips scope warnings for temporary prefixes and arithmetic
+    // assignments that have already checked the original binding.
     pub(super) fn assign_as(
         &mut self,
         target: &str,
@@ -1889,7 +1889,7 @@ impl Shell<'_> {
                 s.assign_direct(&format!("{n}{}", &target[base.len()..]), data, append, fds)
             });
         }
-        let created = self.creates_global(base);
+        let created = kind.is_some() && self.creates_global(base);
         if let Some(kind) = kind
             && !created
             && base == target

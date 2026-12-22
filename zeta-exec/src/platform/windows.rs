@@ -1618,11 +1618,48 @@ pub(crate) struct Pty {
     pub stop_reader: Arc<File>,
     pub stop_writer: Option<File>,
 }
-pub(crate) fn cooked_input(file: &File) -> bool {
+pub(crate) fn cooked_input(file: &File) -> Option<u32> {
     use windows_sys::Win32::System::Console::{ENABLE_LINE_INPUT, GetConsoleMode};
     let mut mode = 0;
     // SAFETY: the file owns the handle and mode is writable.
     unsafe { GetConsoleMode(file.as_raw_handle(), &mut mode) != 0 && mode & ENABLE_LINE_INPUT != 0 }
+        .then_some(mode)
+}
+
+pub(crate) fn console_key(file: &File) -> io::Result<Option<(u16, u16, u16, u32)>> {
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT,
+        System::Console::{INPUT_RECORD, KEY_EVENT, ReadConsoleInputW},
+    };
+    let handle = file.as_raw_handle();
+    // Wait in short intervals so the caller can handle the worker's stop signal.
+    // SAFETY: file owns a console input handle.
+    match unsafe { WaitForSingleObject(handle, 25) } {
+        WAIT_TIMEOUT => return Ok(None),
+        WAIT_OBJECT_0 => {}
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let mut record = INPUT_RECORD::default();
+    let mut count = 0;
+    // SAFETY: both output pointers refer to writable storage.
+    if unsafe { ReadConsoleInputW(handle, &mut record, 1, &mut count) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count == 0 || u32::from(record.EventType) != KEY_EVENT {
+        return Ok(None);
+    }
+    // SAFETY: only key records have been accepted.
+    let key = unsafe { record.Event.KeyEvent };
+    let unit = unsafe { key.uChar.UnicodeChar };
+    // Alt+numpad text arrives on the Alt release.
+    Ok(
+        (key.bKeyDown != 0 || key.wVirtualKeyCode == 0x12 && unit != 0).then_some((
+            key.wVirtualKeyCode,
+            unit,
+            key.wRepeatCount.max(1),
+            key.dwControlKeyState,
+        )),
+    )
 }
 
 pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {

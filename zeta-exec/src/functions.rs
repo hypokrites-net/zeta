@@ -308,10 +308,11 @@ pub(super) struct Function {
     pub trace: Trace,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Trace {
     pub nested: bool,
     pub local: bool,
+    pub warn_nested: bool,
 }
 
 impl Trace {
@@ -321,6 +322,9 @@ impl Trace {
         }
         if flags.contains('T') {
             self.local = on;
+        }
+        if flags.contains('W') {
+            self.warn_nested = on;
         }
     }
 }
@@ -1479,7 +1483,7 @@ impl Shell<'_> {
         if command == "functions"
             && !args.is_empty()
             && !flags.is_empty()
-            && flags.chars().all(|c| matches!(c, 't' | 'T'))
+            && flags.chars().all(|c| matches!(c, 't' | 'T' | 'W'))
         {
             let mut missing = false;
             for name in args {
@@ -1491,7 +1495,7 @@ impl Shell<'_> {
             }
             return Ok(i32::from(missing));
         }
-        if flags.chars().any(|c| !"UzkXwrRudtT".contains(c)) {
+        if flags.chars().any(|c| !"UzkXwrRudtTW".contains(c)) {
             return Err(Fault::error("invalid function option"));
         }
         let registering = command == "autoload" || flags.contains(['u', 'U']);
@@ -1512,6 +1516,7 @@ impl Shell<'_> {
                 if registering && !matches!(f.kind, FunctionKind::Pending { .. })
                     || flags.contains('t') && !f.trace.nested
                     || flags.contains('T') && !f.trace.local
+                    || flags.contains('W') && !f.trace.warn_nested
                 {
                     continue;
                 }
