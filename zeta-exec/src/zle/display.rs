@@ -1576,6 +1576,75 @@ fn glyph_attributes(
     }
     attr
 }
+pub(super) fn mark(c: char) -> bool {
+    c != '\0' && c.width() == Some(0)
+}
+
+pub(super) fn base_char(c: char) -> bool {
+    !c.is_whitespace() && c.width().is_some_and(|w| w > 0)
+}
+
+#[derive(Default)]
+struct View {
+    combining: bool,
+    single_line: bool,
+    offset: usize,
+}
+
+// Keep a column window between paints. Reserve the auto-margin cell, and
+// recenter only when the cursor would cross an edge (singlerefresh).
+fn single_row(
+    row: &str,
+    columns: usize,
+    cursor: usize,
+    width: usize,
+    offset: &mut usize,
+) -> String {
+    let span = width.saturating_sub(1).max(1);
+    if (*offset != 0 && cursor <= *offset) || cursor >= *offset + span {
+        *offset = cursor.saturating_sub(span / 2);
+    }
+    let start = *offset + usize::from(*offset != 0);
+    let more = columns > *offset + span;
+    let stop = *offset + span - usize::from(more);
+    let mut output = String::new();
+    if *offset != 0 {
+        output.push('<');
+    }
+    let mut col = 0;
+    let mut rest = row;
+    let mut visible = false;
+    while let Some(ch) = rest.chars().next() {
+        if let Some(csi) = rest.strip_prefix("\x1b[")
+            && let Some(end) = csi.find(|c: char| ('@'..='~').contains(&c))
+        {
+            output.push_str(&rest[..end + 3]);
+            rest = &rest[end + 3..];
+            continue;
+        }
+        let n = ch.width().unwrap_or(0);
+        if n > 0 {
+            if col >= stop {
+                break;
+            }
+            visible = col >= start && col + n <= stop;
+            if !visible && col + n > start {
+                // Do not show half of a wide character.
+                output.push(' ');
+            }
+            col += n;
+        }
+        if visible {
+            output.push(ch);
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    if more && stop >= start {
+        output.push('>');
+    }
+    output
+}
+
 impl Frame {
     fn build(
         left: &str,
@@ -1584,10 +1653,10 @@ impl Frame {
         cursor: usize,
         status: &str,
         (width, height): (usize, usize),
-        (regions, palette): (&[Region], &Palette),
+        (regions, palette, view): (&[Region], &Palette, &mut View),
     ) -> Self {
         let width = width.max(1);
-        let mut grid = Layout::new(width);
+        let mut grid = Layout::new(if view.single_line { usize::MAX } else { width });
         grid.prompt(left);
         let mut pos = grid.pos();
         // Unhighlighted text keeps what the prompt left in force; a token
@@ -1596,10 +1665,16 @@ impl Frame {
         let base = attributes_after(0, left);
         let layers = region_layers(regions);
         let mut pen = base;
+        let mut attach = false;
         for (i, c) in buf.iter().enumerate() {
             if i == cursor {
                 pos = grid.pos();
             }
+            if attach && mark(*c) {
+                grid.glyph(*c);
+                continue;
+            }
+            attach = view.combining && base_char(*c);
             let attr = if regions.is_empty() {
                 base
             } else {
@@ -1609,11 +1684,34 @@ impl Frame {
                 grid.rows.last_mut().unwrap().push_str(&token(attr));
                 pen = attr;
             }
-            grid.glyph(*c);
+            if mark(*c) {
+                let digits = if *c as u32 > 0xffff { 8 } else { 4 };
+                grid.prompt(&format!("<{:0digits$x}>", *c as u32));
+            } else if view.single_line && *c == '\n' {
+                grid.prompt("\\n");
+            } else {
+                grid.glyph(*c);
+            }
         }
         if cursor >= buf.len() {
             pos = grid.pos();
         }
+        if view.single_line {
+            let row = single_row(
+                grid.rows.last().unwrap(),
+                grid.col,
+                pos.1,
+                width,
+                &mut view.offset,
+            );
+            return Self {
+                width,
+                right: None,
+                rows: vec![row],
+                cursor: (0, pos.1 - view.offset),
+            };
+        }
+        view.offset = 0;
         let mut right_span = None;
         if !right.is_empty() && !right.contains('\t') {
             let mut r = Layout::new(width);
@@ -1670,6 +1768,7 @@ pub(super) struct Display {
     pub(super) mark_right: bool,
     /// A message about ^D is still on the screen under the prompt.
     pub message_below: bool,
+    view: View,
     last: Frame,
     regions: Vec<Region>,
     pub(super) at: (usize, usize),
@@ -1685,6 +1784,11 @@ pub(super) struct Display {
     reset: bool,
 }
 impl Display {
+    pub(super) fn set_view(&mut self, combining: bool, single_line: bool) {
+        self.view.combining = combining;
+        self.view.single_line = single_line;
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_regions(&mut self, regions: &[Vec<u8>]) {
         self.set_regions_with(regions, None, &Palette::default());
@@ -1819,7 +1923,7 @@ impl Display {
             cursor,
             status,
             term.size()?,
-            (&self.regions, &self.palette),
+            (&self.regions, &self.palette, &mut self.view),
         );
         if self.margin != next.width {
             self.wrap_pending = false;
@@ -1926,6 +2030,19 @@ impl Display {
                         }
                         end -= a.len_utf8();
                         end_col -= a.width().unwrap_or(0);
+                    }
+                }
+            }
+            // A changed accent must repaint its base even when the base
+            // itself was in the common prefix.
+            if self.last.rows.get(i).is_some_and(|old| {
+                old[prefix..].starts_with(mark) || line[prefix..].starts_with(mark)
+            }) {
+                for c in line[..prefix].chars().rev() {
+                    prefix -= c.len_utf8();
+                    if !mark(c) {
+                        col = col.saturating_sub(c.width().unwrap_or(0));
+                        break;
                     }
                 }
             }
@@ -2051,7 +2168,16 @@ impl Display {
 fn default_highlight_preserves_cells_and_resets_an_active_prompt() {
     let palette = Palette::default();
     let plain = |left, regions: &[Region]| {
-        Frame::build(left, "", &['a', 'b'], 2, "", (20, 2), (regions, &palette)).rows
+        Frame::build(
+            left,
+            "",
+            &['a', 'b'],
+            2,
+            "",
+            (20, 2),
+            (regions, &palette, &mut View::default()),
+        )
+        .rows
     };
     let red = || Region::parse(b"0 1 fg=red", None, &palette).unwrap();
     let none = || Region::parse(b"1 2 none", None, &palette).unwrap();

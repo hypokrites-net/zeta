@@ -73,16 +73,17 @@ no mark because zeta shows no prompt there either.
 `autonamedirs` registers global scalar paths in interactive shells, and
 `pathdirs` searches PATH for relative command and source paths with a slash (T1645).
 
-These 4 names remain state only. Scripts can inspect their values, but
-setting them does not activate the corresponding shell behavior.
+T1771 added four consumers checked against zsh 5.9.3.
 
-```text
-combiningchars globcomplete mailwarning singlelinezle
-```
+- With `globcomplete`, Tab cycles through pattern matches. With
+  `completeinword` the extra wildcard goes at the cursor. Without
+  `globcomplete`, expand-or-complete inserts the expanded filenames together.
+- `singlelinezle` scrolls the buffer horizontally and marks the hidden
+  parts with `<` and `>`.
+- `combiningchars` joins a base character and its marks for display,
+  character motion and deletion. Otherwise a mark appears as e.g. `<0301>`.
+- Before a prompt, `MAILCHECK` controls checks of `MAILPATH` or, if empty,
+  `MAIL`. New mail is reported with either setting of `mailwarning`.
+  Enabling it also reports mail accessed since the last check.
 
-| Name | zsh 5.9.3 | Why it is left |
-|---|---|---|
-| `mailwarning` | Reports mail that was read since the last check | Zeta checks no mail (`MAIL`, `MAILPATH`, `MAILCHECK`) |
-| `globcomplete` | Completes a pattern to its matches through a menu | Zeta's completion does not match patterns |
-| `combiningchars` | Off, a combining character is shown as `<0301>` | Zeta always combines; the display has no such form |
-| `singlelinezle` | Edits on one line that scrolls sideways | Needs a second layout in `zle/display.rs` |
+No option name is state only any more.

@@ -33,6 +33,43 @@ impl Line {
             mark: 0,
         }
     }
+    // Indices in BUFFER still count code points. Only editor operations
+    // on characters cross a whole base and its following marks.
+    fn backward(&self, mut p: usize, count: usize, combining: bool) -> usize {
+        if !combining {
+            return p.saturating_sub(count);
+        }
+        for _ in 0..count {
+            if p == 0 {
+                break;
+            }
+            p -= 1;
+            let mut start = p;
+            while start > 0 && super::display::mark(self.text[start]) {
+                start -= 1;
+            }
+            if super::display::base_char(self.text[start]) {
+                p = start;
+            }
+        }
+        p
+    }
+    fn forward(&self, mut p: usize, count: usize, combining: bool) -> usize {
+        if !combining {
+            return p.saturating_add(count).min(self.text.len());
+        }
+        for _ in 0..count {
+            if p >= self.text.len() {
+                break;
+            }
+            let base = super::display::base_char(self.text[p]);
+            p += 1;
+            while base && p < self.text.len() && super::display::mark(self.text[p]) {
+                p += 1;
+            }
+        }
+        p
+    }
     fn bol(&self, p: usize) -> usize {
         self.text[..p]
             .iter()
@@ -117,6 +154,7 @@ pub(crate) struct Editor {
     pub(super) prebuffer: String,
     pub(super) numeric: Option<i32>,
     pub(super) result: Outcome,
+    pub(super) combining: bool,
     pub(super) ignore_eof: bool,
     /// IGNORE_EOF answered the end-of-file key with its message.
     pub(super) eof_refused: bool,
@@ -235,6 +273,7 @@ impl Editor {
             pushed_keys: vec![],
             numeric: None,
             result: Outcome::Editing,
+            combining: false,
             ignore_eof: false,
             eof_refused: false,
             memory,
