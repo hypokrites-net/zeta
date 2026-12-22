@@ -7400,10 +7400,39 @@ fn highlight_unknown_groups_leave_other_attributes_intact() {
     );
 }
 
+/// A terminfo database whose entries give a colour count and nothing else.
+fn terminfo_database(terminals: &[(&str, u16)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, colors) in terminals {
+        let mut names = name.as_bytes().to_vec();
+        names.push(0);
+        let mut entry = Vec::new();
+        for v in [0x11a, names.len() as u16, 0, 14, 0, 0] {
+            entry.extend(v.to_le_bytes());
+        }
+        entry.extend(names);
+        if entry.len() % 2 == 1 {
+            entry.push(0);
+        }
+        for i in 0..14 {
+            entry.extend(if i == 13 { *colors } else { 0xffff }.to_le_bytes());
+        }
+        let sub = dir.path().join(&name[..1]);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(name), entry).unwrap();
+    }
+    dir
+}
+
 #[test]
 fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
-    expect(
-        r#"unset COLORTERM
+    let dir = terminfo_database(&[
+        ("xterm-256color", 256),
+        ("xterm-88color", 88),
+        ("xterm-direct", 32767),
+    ]);
+    let root = dir.path().to_string_lossy().replace('\\', "/");
+    let script = r#"unset COLORTERM
         TERM=xterm-256color
         typeset -a .term.extensions=(truecolor)
         print -r -- ${(%):-'%F{#ff0000}r%f %K{#01ab03}g%k'}
@@ -7420,7 +7449,9 @@ fn nearcolor_maps_hex_colors_to_nearest_palette_entry_without_truecolor() {
         print -r -- ${(%):-'%F{#ff0000}r%f'}
         TERM=xterm-256color
         zmodload -u zsh/nearcolor
-        print -r -- ${(%):-'%F{#ff0000}r%f'}"#,
+        print -r -- ${(%):-'%F{#ff0000}r%f'}"#;
+    expect(
+        &format!("export TERMINFO='{root}'; {script}"),
         0,
         concat!(
             "\x1b[38;2;255;0;0mr\x1b[39m \x1b[48;2;1;171;3mg\x1b[49m\n",
@@ -9313,18 +9344,8 @@ fn echoti_fills_in_parameters() {
 
 #[test]
 fn a_hex_colour_loads_nearcolor_unless_the_terminal_has_truecolor() {
-    // 256 colours in a compiled entry, so that every host knows the terminal.
-    let mut entry = Vec::new();
-    for v in [0x11au16, 3, 0, 14, 0, 0] {
-        entry.extend(v.to_le_bytes());
-    }
-    entry.extend(b"qq\0\0");
-    for i in 0..14u16 {
-        entry.extend(if i == 13 { 256u16 } else { 0xffff }.to_le_bytes());
-    }
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("q")).unwrap();
-    std::fs::write(dir.path().join("q").join("qq"), entry).unwrap();
+    // A compiled entry, so that every host knows the terminal.
+    let dir = terminfo_database(&[("qq", 256)]);
     let root = dir.path().to_string_lossy().replace('\\', "/");
     expect(
         &format!(
