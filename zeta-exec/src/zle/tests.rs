@@ -719,7 +719,7 @@ fn a_local_terminal_dimension_is_an_integer_with_the_outer_value() {
     );
     assert_eq!(
         output(&s, 1),
-        "7 24 integer-local-special\n80\nq scalar-local\n80\n"
+        "7 24 integer-local-special\n80\nq scalar-local-hide\n80\n"
     );
 }
 
