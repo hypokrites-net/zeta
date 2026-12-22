@@ -1507,6 +1507,17 @@ impl Shell<'_> {
             precommand = precommand.or(Some("-"));
         }
         for field in pending {
+            // Check the expanded word while quoted and active stars are still distinct.
+            if generate
+                && words.first().is_some_and(|name: &Vec<u8>| name == b"rm")
+                && self.options.contains_id(opt!("interactive"))
+                && self.options.contains_id(opt!("shinstdin"))
+                && !self.options.contains_id(opt!("rmstarsilent"))
+                && let Some(dir) = field.rm_star_directory()
+                && !self.confirm_rm_star(dir, fds)?
+            {
+                return Err(Fault::error(""));
+            }
             let jobspec = field.bytes.starts_with(b"%")
                 && words.first().is_none_or(|first: &Vec<u8>| {
                     first.starts_with(b"%")

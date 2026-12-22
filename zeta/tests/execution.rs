@@ -179,6 +179,20 @@ fn script_parse_only_and_execution_use_the_same_source() {
 }
 
 #[test]
+fn nested_compound_commands_fit_the_main_stack() {
+    let code = r#"f() {
+        if (( $1 )); then
+            { while true; do eval "f $(( $1 - 1 ))"; return; done } always { : }
+        else
+            print bottom
+        fi
+    }
+    f 60"#;
+    let out = shell_command().args(["-f", "-c", code]).output().unwrap();
+    check(out, 0, b"bottom\n");
+}
+
+#[test]
 fn funcnest_stops_command_script_stdin_and_sh_emulation() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("recursion");
