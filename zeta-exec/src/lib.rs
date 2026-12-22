@@ -1279,8 +1279,10 @@ impl<'a> Shell<'a> {
             match file.tree {
                 Ok(tree) => self.run_tree(&tree, self.parser_options(), path, fds, Some(1)),
                 Err(e) => {
-                    writeln!(platform::file(fds, 2)?, "{path}:{}: {}", e.line, e.message)?;
-                    Ok(1)
+                    if let Ok(mut err) = platform::file(fds, 2) {
+                        let _ = writeln!(err, "{path}:{}: {}", e.line, e.message);
+                    }
+                    Ok(126)
                 }
             }
         })();
@@ -3100,6 +3102,9 @@ impl<'a> Shell<'a> {
                         && !self.options.contains_id(opt!("interactive"))
                     {
                         self.jump = Some(Jump::Exit);
+                    } else {
+                        // Only a fatal POSIX lookup failure exits with status 1.
+                        error.code = 127;
                     }
                 }
                 error
