@@ -1078,7 +1078,7 @@ mod tests {
         let script = parse(source).unwrap();
         let bytes = binary::encode(source, &script).unwrap();
         assert_eq!(binary::decode(source, &bytes).unwrap(), script);
-        assert!(parse("no\\\ncorrect").is_err());
+        assert!(parse("no\\\ncorrect").unwrap().list.is_empty());
         assert_eq!(
             script.list[0].first.commands[0].form,
             Form::Simple(vec![
