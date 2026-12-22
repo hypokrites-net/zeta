@@ -2555,21 +2555,30 @@ impl<'a> Shell<'a> {
                 .and_then(|v| v.to_str()?.parse().ok())
         };
         if self.calls >= limit.unwrap_or(500).min(500) {
-            if self.math_calls != 0 {
-                self.last_math = arithmetic::Number::Int(0);
-            } else if self
+            let sourced_or_trapped = self
                 .eval_context
                 .iter()
                 .rev()
                 .find(|context| matches!(context.as_ref(), "file" | "trap" | "eval"))
-                .is_some_and(|context| context.as_ref() != "eval")
-            {
+                .is_some_and(|context| context.as_ref() != "eval");
+            if self.math_calls != 0 {
+                self.last_math = arithmetic::Number::Int(0);
+            } else if sourced_or_trapped {
                 // A sourced file or trap consumes its own execution error.
                 self.jump = Some(Jump::Funcnest);
             } else {
                 self.abort_expansion();
             }
-            return Err(Fault::error("maximum nested function level reached"));
+            let mut fault = Fault::error("maximum nested function level reached");
+            if self.math_calls == 0
+                && !sourced_or_trapped
+                && let Some(name) = name
+            {
+                fault.message.push_str("; increase FUNCNEST?");
+                fault.location =
+                    Some((String::from_utf8_lossy(name).into_owned().into(), self.line));
+            }
+            return Err(fault);
         }
         self.calls += 1;
         let argv = std::mem::replace(&mut self.positional, Arc::new(args.to_vec()));
@@ -3227,3 +3236,7 @@ fn line_source<'a>(definition: &'a str, body: &List<'_>) -> &'a str {
 #[cfg(test)]
 #[path = "tests/e01options_local_options.rs"]
 mod e01options_local_options;
+
+#[cfg(test)]
+#[path = "tests/c04funcdef.rs"]
+mod c04funcdef;

@@ -3113,7 +3113,7 @@ impl Shell<'_> {
                         FunctionKind::Defined(Definition { location, .. })
                         | FunctionKind::Body { location, .. } => {
                             write!(out, "{n} is a shell function")?;
-                            if command && !location.0.is_empty() {
+                            if !location.0.is_empty() {
                                 out.write_all(b" from ")?;
                                 out.write_all(&expansion::display_quoted(
                                     location.0.as_bytes(),
