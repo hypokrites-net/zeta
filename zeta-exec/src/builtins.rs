@@ -3185,15 +3185,22 @@ impl Shell<'_> {
     fn alias_command(&mut self, cmd: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut flags = String::new();
         while let Some((flag, tail)) = args.split_first() {
-            if !flag.starts_with(b"-") {
+            if !flag.starts_with(b"-") && !flag.starts_with(b"+") {
                 break;
             }
             args = tail;
             if flag == b"--" {
                 break;
             }
-            if flag[1..].iter().any(|b| !b"Lmgasr".contains(b)) {
-                return Err(Fault::error("invalid alias option"));
+            if let Some(&bad) = flag[1..].iter().find(|b| !b"Lmgasr".contains(b)) {
+                return Err(Fault {
+                    builtin: Some(if cmd == "alias" { "alias" } else { "unalias" }),
+                    ..Fault::error(format!(
+                        "bad option: {}{}",
+                        char::from(flag[0]),
+                        char::from(bad)
+                    ))
+                });
             }
             flags.push_str(&String::from_utf8_lossy(&flag[1..]));
         }
@@ -5806,3 +5813,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/a02alias.rs"]
+mod a02alias;
