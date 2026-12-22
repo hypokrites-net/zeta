@@ -141,6 +141,8 @@ struct Fault {
     fatal: bool,
     keep_command_list: bool,
     builtin: Option<&'static str>,
+    /// A warning zsh prints before the error itself.
+    notice: Option<String>,
 }
 type Result<T> = std::result::Result<T, Fault>;
 impl Fault {
@@ -153,6 +155,7 @@ impl Fault {
             fatal: false,
             keep_command_list: false,
             builtin: None,
+            notice: None,
         }
     }
     fn unsupported(what: impl fmt::Display) -> Self {
@@ -1329,7 +1332,15 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
         start: usize,
     ) -> Result<i32> {
-        let bytes = self.alias_input(bytes)?;
+        let bytes = match self.alias_input(bytes) {
+            Ok(bytes) => bytes,
+            // An alias that breaks the syntax is an error of this input.
+            Err(mut error) if error.notice.is_some() => {
+                error.location = Some((name.into(), start));
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let decoded = zeta_parse::decode_source(&bytes);
         let source = &decoded;
         let options = self.parser_options();
@@ -1459,7 +1470,14 @@ impl<'a> Shell<'a> {
         let line = token.and_then(|w| self.source_line(w)).unwrap_or(1);
         self.report_at(e, fds, line)
     }
-    fn report_at(&mut self, e: Fault, fds: &Descriptors, line: usize) -> i32 {
+    fn report_at(&mut self, mut e: Fault, fds: &Descriptors, line: usize) -> i32 {
+        if let Some(message) = e.notice.take() {
+            let notice = Fault {
+                location: e.location.clone(),
+                ..Fault::error(message)
+            };
+            self.report_at(notice, fds, line);
+        }
         // A declined interactive query already supplied its own output.
         if e.message.is_empty() {
             return e.code;
@@ -2949,7 +2967,13 @@ impl<'a> Shell<'a> {
             self.disabled.patterns = patterns;
         }
         if self.options.contains_id(opt!("localoptions")) {
+            let privileged = self.options.contains_id(opt!("privileged"));
             self.options = opts;
+            if privileged {
+                self.options.insert_id(opt!("privileged"));
+            } else {
+                self.options.remove_id(opt!("privileged"));
+            }
             self.emulation = emulation;
         } else {
             for id in [
@@ -3063,6 +3087,23 @@ impl<'a> Shell<'a> {
             io::copy(&mut platform::file(fds, 0)?, &mut platform::file(fds, 1)?)?;
             return Ok(Stage::Finished(0));
         };
+        // AUTO_RESUME: one plain word that starts a job's text continues it.
+        if args.is_empty()
+            && precommand.is_none()
+            && exec.is_none()
+            && self.options.contains_id(opt!("autoresume"))
+            && !self.in_pipeline
+            && context.is_some_and(|command| {
+                // A quoted or expanded word starts the command anew.
+                command.redirections.is_empty()
+                    && !command
+                        .source
+                        .contains(['\\', '\'', '"', '$', '`', '*', '?', '[', '~'])
+            })
+            && self.jobs.named(name)
+        {
+            return self.job_builtin("fg", words, fds).map(Stage::Finished);
+        }
         if let Some(options) = exec
             && self.options.contains_id(opt!("posixbuiltins"))
         {

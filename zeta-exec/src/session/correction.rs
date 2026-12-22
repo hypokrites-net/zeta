@@ -17,24 +17,102 @@ fn literal(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-fn single_edit(a: &str, b: &str) -> bool {
-    let mut a = a.chars();
-    let mut b = b.chars();
-    loop {
-        match (a.next(), b.next()) {
-            (Some(x), Some(y)) if x == y => continue,
-            (Some(x), Some(y)) => {
-                // Substitution, deletion, insertion or adjacent swap.
-                return a.as_str() == b.as_str()
-                    || a.as_str().strip_prefix(y) == Some(b.as_str())
-                    || b.as_str().strip_prefix(x) == Some(a.as_str())
-                    || (a.next() == Some(y) && b.next() == Some(x) && a.as_str() == b.as_str());
-            }
-            (Some(_), None) => return a.next().is_none(),
-            (None, Some(_)) => return b.next().is_none(),
-            (None, None) => return false,
-        }
+// Keyboard layouts in rows of fourteen keys, so that a key's neighbours are
+// at fixed offsets (Src/utils.c, spdist). NUL stands for a place without a key.
+const EDGE: &str = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+const QWERTY: [&str; 8] = [
+    "\x001234567890-=\0",
+    "\0qwertyuiop[]\0",
+    "\0asdfghjkl;'\0\0",
+    "\0zxcvbnm,./\0\0\0",
+    "\0!@#$%^&*()_+\0",
+    "\0QWERTYUIOP{}\0",
+    "\0ASDFGHJKL:\"\0\0",
+    "\0ZXCVBNM<>?\0\0\0",
+];
+const DVORAK: [&str; 8] = [
+    "\x001234567890[]\0",
+    "\0',.pyfgcrl/=\0",
+    "\0aoeuidhtns-\0\0",
+    "\0;qjkxbmwvz\0\0\0",
+    "\0!@#$%^&*(){}\0",
+    "\0\"<>PYFGCRL?+\0",
+    "\0AOEUIDHTNS_\0\0",
+    "\0:QJKXBMWVZ\0\0\0",
+];
+const TOO_FAR: usize = 200;
+
+fn neighbours(key: char, typed: char, dvorak: bool) -> Option<bool> {
+    let rows = if dvorak { &DVORAK } else { &QWERTY };
+    // The two halves of the layout have a blank row around them.
+    let keys: Vec<char> = [&[EDGE][..], &rows[..4], &[EDGE], &rows[4..], &[EDGE]]
+        .concat()
+        .concat()
+        .chars()
+        .collect();
+    let at = keys.iter().position(|&k| k == key)?;
+    Some(
+        [-15, -14, -13, -1, 1, 13, 14, 15]
+            .iter()
+            .any(|step| keys.get(at.wrapping_add_signed(*step)) == Some(&typed)),
+    )
+}
+
+/// How many mistakes separate a name from what was typed, as zsh's spdist
+/// counts them. DVORAK says which keys are next to each other.
+fn distance(name: &[char], typed: &[char], threshold: usize, dvorak: bool) -> usize {
+    if name == typed {
+        return 0;
     }
+    let lower = |s: &[char]| s.iter().flat_map(|c| c.to_lowercase()).collect::<Vec<_>>();
+    if lower(name) == lower(typed) {
+        return 1;
+    }
+    if threshold == 0 {
+        return TOO_FAR;
+    }
+    let same = name.iter().zip(typed).take_while(|(a, b)| a == b).count();
+    let (name, typed) = (&name[same..], &typed[same..]);
+    let rest = |name: &[char], typed: &[char]| distance(name, typed, threshold - 1, dvorak);
+    let (&[a, ref after @ ..], &[b, ref left @ ..]) = (name, typed) else {
+        // One word ends where the other has a letter more.
+        return if name.len() + typed.len() == 1 {
+            2
+        } else {
+            TOO_FAR
+        };
+    };
+    if after.first() == Some(&b) && left.first() == Some(&a) {
+        return rest(&after[1..], &left[1..]) + 1;
+    }
+    if after.first() == Some(&b) {
+        return rest(after, typed) + 2;
+    }
+    if left.first() == Some(&a) {
+        return rest(name, left) + 2;
+    }
+    if after.first() == left.first() {
+        return match neighbours(a, b, dvorak) {
+            None => rest(after, left) + 1,
+            Some(true) => rest(after, left) + 2,
+            Some(false) => TOO_FAR,
+        };
+    }
+    TOO_FAR
+}
+
+fn nearest<'n>(names: &'n BTreeSet<String>, typed: &str, dvorak: bool) -> Option<&'n String> {
+    let letters: Vec<_> = typed.chars().collect();
+    let threshold = typed.len() / 4 + 1;
+    names
+        .iter()
+        .map(|name| {
+            let name_letters: Vec<_> = name.chars().collect();
+            (distance(&name_letters, &letters, threshold, dvorak), name)
+        })
+        .filter(|(far, _)| *far <= 100)
+        .min_by_key(|(far, _)| *far)
+        .map(|(_, name)| name)
 }
 
 fn confirm(fds: &Descriptors, old: &str, new: &str) -> io::Result<bool> {
@@ -123,7 +201,8 @@ impl Candidates {
                             self.files(sh)
                         };
                         if !names.contains(*word)
-                            && let Some(new) = names.iter().find(|name| single_edit(word, name))
+                            && let Some(new) =
+                                nearest(names, word, sh.options.contains_id(opt!("dvorak")))
                             && confirm(fds, word, new)?
                         {
                             *word = new;
@@ -177,5 +256,30 @@ fn push_list<'a, 's>(pending: &mut Vec<&'a mut Command<'s>>, list: &'a mut List<
             pending.extend(pipe.commands.iter_mut().rev());
         }
         pending.extend(item.first.commands.iter_mut().rev());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // As zsh 5.9.3 offers with CORRECT for these commands, DVORAK off and on.
+    #[test]
+    fn the_keyboard_layout_decides_which_letters_are_easily_mistaken() {
+        let names = BTreeSet::from(["print".to_owned(), "true".to_owned()]);
+        for (typed, qwerty, dvorak) in [
+            ("pront", true, false),
+            ("prlnt", true, false),
+            ("prunt", true, true),
+            ("prdnt", false, true),
+            ("prgnt", false, false),
+            ("prinr", true, true),
+            ("prnit", true, true),
+        ] {
+            for (layout, found) in [(false, qwerty), (true, dvorak)] {
+                let got = nearest(&names, typed, layout).map(String::as_str);
+                assert_eq!(got, found.then_some("print"), "{typed} {layout}");
+            }
+        }
     }
 }

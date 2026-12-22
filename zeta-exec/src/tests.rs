@@ -3155,8 +3155,13 @@ fn equals_uses_the_shell_path_only_for_unquoted_words() {
 
 #[test]
 fn autocd_changes_directory_for_a_bare_command() {
-    let (status, out, err) = eval(
-        r#"start=$PWD; path=(); cdpath=(); setopt SHIN_STDIN
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let mut state = new_runtime("zsh", dir.path().to_owned(), &[]);
+    // Only a shell that reads its standard input can have the option.
+    state.options.insert_id(opt!("shinstdin"));
+    let (status, out, err) = eval_in(
+        r#"start=$PWD; path=(); cdpath=()
         sub 2>/dev/null; print $?
         setopt AUTO_CD AUTO_PUSHD
         sub() { print function; }
@@ -3166,6 +3171,7 @@ fn autocd_changes_directory_for_a_bare_command() {
         absent; print $?
         chpwd() { print changed; }
         sub && [[ $PWD = $start/sub && $OLDPWD = $start && $dirstack[1] = $start ]]"#,
+        state,
     );
     assert_eq!(status.last, 0, "{err}");
     assert_eq!(out, "127\nfunction\n127\nmissing:absent\n23\nchanged\n");

@@ -77,6 +77,10 @@ pub struct History {
     save_no_dups: bool,
     no_functions: bool,
     rewrite_in_place: bool,
+    /// CSH_JUNKIE_HISTORY: `!:1` is always about the previous event.
+    junkie: bool,
+    /// HIST_FCNTL_LOCK
+    fcntl_lock: bool,
     entries: std::sync::Arc<Vec<Entry>>,
     pub(crate) number: usize,
     pub(crate) substitution: Option<(Vec<u8>, Vec<u8>)>,
@@ -99,6 +103,8 @@ impl History {
         self.save_no_dups = enabled("histsavenodups");
         self.no_functions = enabled("histnofunctions");
         self.rewrite_in_place = !enabled("histsavebycopy");
+        self.junkie = enabled("cshjunkiehistory");
+        self.fcntl_lock = enabled("histfcntllock");
     }
 
     // A spawned subshell inherits the history list, including event numbers
@@ -464,6 +470,64 @@ fn history_builtin(command: &[u8]) -> bool {
                 .is_some_and(|a| a.starts_with(b"-") && a.contains(&b'l'))
 }
 
+/// The line as HIST_ALLOW_CLOBBER keeps it: every `>` and `>>` becomes `>|`
+/// and `>>|`, so the event overwrites files under NO_CLOBBER when it is
+/// recalled (Src/lex.c, gettok).
+pub(crate) fn allow_clobber(line: &[u8]) -> Vec<u8> {
+    match std::str::from_utf8(line) {
+        Ok(text) => clobber_text(text, 0).into_bytes(),
+        Err(_) => line.to_vec(),
+    }
+}
+fn clobber_text(text: &str, depth: usize) -> String {
+    let mut out = String::with_capacity(text.len() + 1);
+    let mut from = 0;
+    let mut condition = false;
+    for range in words(text.as_bytes()) {
+        out.push_str(&text[from..range.start]);
+        let word = &text[range.clone()];
+        from = range.end;
+        match word {
+            "[[" => condition = true,
+            "]]" => condition = false,
+            _ => {}
+        }
+        let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        if operator == ">>" || operator == ">" && !condition {
+            out.push_str(word);
+            out.push('|');
+        } else {
+            clobber_substitutions(word, depth, &mut out);
+        }
+    }
+    out.push_str(&text[from..]);
+    out
+}
+/// Copy a word. Commands inside `$(...)`, `<(...)`, `>(...)` and `=(...)`
+/// are read, and kept, like the line itself.
+fn clobber_substitutions(word: &str, depth: usize, out: &mut String) {
+    let mut starts = Vec::new();
+    if ["<(", ">(", "=("].iter().any(|open| word.starts_with(open)) {
+        starts.push(2);
+    }
+    starts.extend(zeta_lex::substitution_starts(word));
+    let mut from = 0;
+    for start in starts {
+        if start < from || depth >= 16 || word[start..].starts_with('(') {
+            continue;
+        }
+        let Ok(length) =
+            zeta_parse::command_sub_end(&word[start..], zeta_lex::SourceEncoding::Utf8)
+        else {
+            break;
+        };
+        let end = start + length.saturating_sub(1);
+        out.push_str(&word[from..start]);
+        out.push_str(&clobber_text(&word[start..end], depth + 1));
+        from = end;
+    }
+    out.push_str(&word[from..]);
+}
 // Word references keep quote and escape spelling, including nested substitutions.
 fn words(line: &[u8]) -> Vec<Range<usize>> {
     zeta_parse::history_tokens(&zeta_parse::decode_source(line), false).words

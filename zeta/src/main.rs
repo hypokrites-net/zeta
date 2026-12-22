@@ -185,8 +185,18 @@ fn run(
             Some(s)
                 if s.starts_with('-')
                     && s.len() > 1
-                    && s[1..].bytes().all(|b| b"cdfgilmnsVx".contains(&b)) =>
+                    && s[1..].chars().all(|c| {
+                        "cdfgilmnsx".contains(c)
+                            || zeta_exec::compat::option_for_letter(c, startup.emulation).is_some()
+                    }) =>
             {
+                options.extend(
+                    s[1..]
+                        .chars()
+                        .filter(|c| !"cdfgilmnsx".contains(*c))
+                        .filter_map(|c| zeta_exec::compat::option_for_letter(c, startup.emulation))
+                        .map(|name| (name.to_owned(), true)),
+                );
                 startup.xtrace |= s.contains('x');
                 startup.monitor |= s.contains('m');
                 interactive |= s.contains('i');
@@ -283,7 +293,13 @@ fn run(
                     break;
                 }
             }
+            let start = buffer.len();
             let count = reader.read_until(b'\n', &mut buffer).map_err(io_error)?;
+            if terminal {
+                let mut line = buffer.split_off(start);
+                session.keyboard_hack(&mut line);
+                buffer.append(&mut line);
+            }
             if count == 0 && buffer.is_empty() {
                 if io::stdin().is_terminal() && !session.confirm_eof().map_err(io_error)? {
                     continue;

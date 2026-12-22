@@ -1143,6 +1143,9 @@ impl Table {
             .ok_or_else(|| Fault::error(format!("job not found: {name}"))),
         }
     }
+    pub(super) fn named(&self, name: &[u8]) -> bool {
+        !name.is_empty() && std::str::from_utf8(name).is_ok_and(|n| self.find_name(n).is_some())
+    }
     // Src/jobs.c findjobnam: the newest job whose first process starts so.
     fn find_name(&self, name: &str) -> Option<usize> {
         self.entries
@@ -2098,7 +2101,14 @@ impl Shell<'_> {
         self.inherit_substitution_pipes(&mut child_fds)?;
         WorkerLaunch::capture(self, false)?.spawn(source, child_fds, launch, pipeline_result)
     }
+    /// Start a background job. BG_NICE lowers the priority of its processes.
     pub(super) fn background(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
+        self.environment.lower_priority = self.options.contains_id(opt!("bgnice"));
+        let result = self.background_job(item, fds);
+        self.environment.lower_priority = false;
+        result
+    }
+    fn background_job(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
         if item.rest.is_empty()
             && item.first.prefix.is_none()
             && let [cmd] = item.first.commands.as_slice()
@@ -2236,7 +2246,7 @@ impl Shell<'_> {
                         break Ok(code);
                     }
                     if self.signal_ready() {
-                        self.pending_signals(fds);
+                        self.foreground_signals(fds);
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -2298,7 +2308,7 @@ impl Shell<'_> {
                 }
                 if let Some(fds) = trap_fds {
                     if self.signal_ready() {
-                        self.pending_signals(fds);
+                        self.foreground_signals(fds);
                     }
                     thread::sleep(Duration::from_millis(5));
                 }

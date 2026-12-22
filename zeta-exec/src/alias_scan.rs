@@ -102,6 +102,8 @@ fn scan(
     let mut parens = 0usize;
     let mut alias_start = (0, 0);
     let mut probe_bytes = 0usize;
+    // The first alias of the simple command being read, for ALIAS_FUNC_DEF.
+    let mut command_alias: Option<Vec<u8>> = None;
     // Preserve ordinary aliases for execution, even between two replacements
     // that each consume a delimiter from the caller.
     let mut committed = String::new();
@@ -284,6 +286,30 @@ fn scan(
             changed = true;
             continue;
         }
+        let from = frames.iter().rev().find_map(|f| f.alias.clone());
+        match seen.kind {
+            Kind::Word => command_alias = command_alias.take().or(from),
+            Kind::Operator if seen.raw == "(" || seen.raw == "()" => {
+                // A name taken from an alias, with the parentheses outside it.
+                if boundary.is_none()
+                    && let Some(alias) =
+                        command_alias.take_if(|alias| Some(&*alias) != from.as_ref())
+                    && !shell.options.contains("aliasfuncdef")
+                    && shell.options.contains("exec")
+                    && empty_parentheses(&frames)
+                {
+                    return Err(Fault {
+                        notice: Some(format!(
+                            "defining function based on alias `{}'",
+                            String::from_utf8_lossy(&alias)
+                        )),
+                        ..Fault::error("parse error near `()'")
+                    });
+                }
+            }
+            Kind::Operator | Kind::Newline => command_alias = None,
+            _ => {}
+        }
         output.push_str(&seen.gap);
         output.push_str(&seen.raw);
         consume(&mut frames, seen.raw.len());
@@ -331,6 +357,14 @@ fn expand_substitution(
         }
     }
     Ok(None)
+}
+
+/// Whether the rest of the input starts with `()`.
+fn empty_parentheses(frames: &[Frame]) -> bool {
+    let rest = joined(frames);
+    rest.trim_start_matches([' ', '\t'])
+        .strip_prefix('(')
+        .is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with(')'))
 }
 
 impl Shell<'_> {

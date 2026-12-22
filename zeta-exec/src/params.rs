@@ -1566,22 +1566,15 @@ impl Shell<'_> {
             "$" => self.signal_pid(self.shell_pid).to_string(),
             "!" => self.last_pid.to_string(),
             "-" => {
-                let mut flags = String::from("569F");
-                if self.options.contains_id(opt!("ignorebraces")) {
-                    flags.push('I');
-                }
-                flags.push('X');
-                for (id, f) in [
-                    (opt!("allexport"), 'a'),
-                    (opt!("norcs"), 'f'),
-                    (opt!("nounset"), 'u'),
-                    (opt!("shwordsplit"), 'y'),
-                ] {
-                    if self.options.contains_id(id) {
-                        flags.push(f);
-                    }
-                }
-                flags
+                let sh = self.options.contains_id(opt!("shoptionletters"));
+                ('0'..='y')
+                    .filter(|&letter| {
+                        builtins::option_letter(letter, sh).is_some_and(|name| {
+                            let (key, invert) = builtins::option_key(name);
+                            self.options.contains(key) != invert
+                        })
+                    })
+                    .collect()
             }
             "HISTCMD" => self
                 .active_event

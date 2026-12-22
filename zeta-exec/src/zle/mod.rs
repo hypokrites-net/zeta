@@ -1891,7 +1891,9 @@ impl Interactive {
                     continue;
                 }
                 Outcome::Accept => {
-                    pre.extend(e.line.text);
+                    let mut line = e.line.text.iter().collect::<String>().into_bytes();
+                    self.keyboard_hack(&mut line);
+                    pre.push_str(&String::from_utf8_lossy(&line));
                     pre.push('\n');
                 }
                 _ => {}

@@ -1146,6 +1146,8 @@ impl Shell<'_> {
         native_flags.ksh = self.options.contains_id(opt!("kshglob"));
         native_flags.posix_identifiers = self.options.contains_id(opt!("posixidentifiers"));
         let nocase = !self.options.contains_id(opt!("caseglob"));
+        // CASE_PATHS: only components with glob characters ignore case.
+        let exact_literals = nocase && self.options.contains_id(opt!("casepaths"));
         let glob_flags = if nocase {
             Pattern::compile(b"(#i)", true, native_flags)?.flags
         } else {
@@ -1164,7 +1166,11 @@ impl Shell<'_> {
         };
         // zsh consumes one flag group before splitting the path. A leading
         // (#I) therefore still governs literal components under NO_CASE_GLOB.
-        let mut flags = glob_flags;
+        let mut flags = if exact_literals {
+            native_flags
+        } else {
+            glob_flags
+        };
         if let Some(end) = flag_end(source)
             && end + 1 < source.len()
         {
@@ -1225,7 +1231,15 @@ impl Shell<'_> {
             }
             let segment = if magic(part, ext) {
                 let pat = compile(part, flags).map_err(ScanError::Pattern)?;
-                flags = pat.flags;
+                flags = if !exact_literals {
+                    pat.flags
+                } else if let Some(end) = flag_end(part) {
+                    Pattern::compile_in(&part[..=end], ext, flags, Some(self))
+                        .map_err(ScanError::Pattern)?
+                        .flags
+                } else {
+                    flags
+                };
                 Segment::Wild(pat)
             } else if (flags.scan_literals() || cfg!(windows) && flags != native_flags)
                 && !matches!(part, b"." | b"..")

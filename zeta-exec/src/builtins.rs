@@ -891,6 +891,97 @@ pub(super) fn option_name(key: &str) -> (&str, bool) {
     }
 }
 
+/// Options by their single letters, for `set`, the command line and `$-`
+/// (Src/options.c, zshletters and kshletters). `no` marks a letter that is
+/// on while its option is off.
+const LETTERS: &[(char, &str)] = &[
+    ('0', "correct"),
+    ('1', "printexitvalue"),
+    ('2', "nobadpattern"),
+    ('3', "nonomatch"),
+    ('4', "globdots"),
+    ('5', "notify"),
+    ('6', "bgnice"),
+    ('7', "ignoreeof"),
+    ('8', "markdirs"),
+    ('9', "autolist"),
+    ('B', "nobeep"),
+    ('C', "noclobber"),
+    ('D', "pushdtohome"),
+    ('E', "pushdsilent"),
+    ('F', "noglob"),
+    ('G', "nullglob"),
+    ('H', "rmstarsilent"),
+    ('I', "ignorebraces"),
+    ('J', "autocd"),
+    ('K', "nobanghist"),
+    ('L', "sunkeyboardhack"),
+    ('M', "singlelinezle"),
+    ('N', "autopushd"),
+    ('O', "correctall"),
+    ('P', "rcexpandparam"),
+    ('Q', "pathdirs"),
+    ('R', "longlistjobs"),
+    ('S', "recexact"),
+    ('T', "cdablevars"),
+    ('U', "mailwarning"),
+    ('V', "nopromptcr"),
+    ('W', "autoresume"),
+    ('X', "listtypes"),
+    ('Y', "menucomplete"),
+    ('Z', "zle"),
+    ('a', "allexport"),
+    ('d', "noglobalrcs"),
+    ('e', "errexit"),
+    ('f', "norcs"),
+    ('g', "histignorespace"),
+    ('h', "histignoredups"),
+    ('i', "interactive"),
+    ('k', "interactivecomments"),
+    ('l', "login"),
+    ('m', "monitor"),
+    ('n', "noexec"),
+    ('p', "privileged"),
+    ('r', "restricted"),
+    ('s', "shinstdin"),
+    ('t', "singlecommand"),
+    ('u', "nounset"),
+    ('v', "verbose"),
+    ('w', "chaselinks"),
+    ('x', "xtrace"),
+    ('y', "shwordsplit"),
+];
+/// The letters under SH_OPTION_LETTERS.
+const SH_LETTERS: &[(char, &str)] = &[
+    ('C', "noclobber"),
+    ('T', "trapsasync"),
+    ('X', "markdirs"),
+    ('a', "allexport"),
+    ('b', "notify"),
+    ('e', "errexit"),
+    ('f', "noglob"),
+    ('i', "interactive"),
+    ('l', "login"),
+    ('m', "monitor"),
+    ('n', "noexec"),
+    ('p', "privileged"),
+    ('r', "restricted"),
+    ('s', "shinstdin"),
+    ('t', "singlecommand"),
+    ('u', "nounset"),
+    ('v', "verbose"),
+    ('x', "xtrace"),
+];
+
+/// The option a letter names, spelled with `no` when the letter negates it.
+pub(super) fn option_letter(letter: char, sh: bool) -> Option<&'static str> {
+    let letters = if sh { SH_LETTERS } else { LETTERS };
+    letters
+        .iter()
+        .find(|(c, _)| *c == letter)
+        .map(|(_, name)| *name)
+}
+
 pub(super) fn option_key(name: &str) -> (&str, bool) {
     let (name, negative) = match name {
         "nomatch" | "notify" => (name, false),
@@ -3565,10 +3656,11 @@ impl Shell<'_> {
             out.write_all(b"-- ")?;
         }
         let quote = |word| {
-            expansion::display_quoted(
+            expansion::display_quoted_bits(
                 word,
                 options.contains("extendedglob"),
                 options.contains("rcquotes"),
+                options.contains("printeightbit"),
             )
         };
         out.write_all(&quote(name))?;
@@ -4045,21 +4137,20 @@ impl Shell<'_> {
                     (String::from_utf8_lossy(n).into_owned(), yes)
                 } else {
                     for f in s[1..].chars() {
-                        self.option(
-                            match f {
-                                'x' => "xtrace",
-                                'u' => "nounset",
-                                'e' => "errexit",
-                                'm' => "monitor",
-                                'F' => "noglob",
-                                'I' => "ignorebraces",
-                                'y' => "shwordsplit",
-                                'f' => "norcs",
-                                'a' => "allexport",
-                                _ => return Err(Fault::error(format!("bad option: {f}"))),
-                            },
-                            yes,
-                        )?;
+                        let sh = self.options.contains_id(opt!("shoptionletters"));
+                        let named = option_letter(f, sh)
+                            .ok_or_else(|| format!("bad option: -{f}"))
+                            .and_then(|name| {
+                                self.option(name, yes)
+                                    .map_err(|_| format!("can't change option: -{f}"))
+                            });
+                        if let Err(message) = named {
+                            self.abort_expansion();
+                            return Err(Fault {
+                                builtin: Some("set"),
+                                ..Fault::error(message)
+                            });
+                        }
                     }
                     continue;
                 }
@@ -4143,8 +4234,8 @@ impl Shell<'_> {
         if key == "monitor" && enable && !self.options.contains_id(opt!("monitor")) && !has_tty() {
             return Err(Fault::error(format!("can't change option: {name}")));
         }
-        if key == "interactive" {
-            return if enable == self.options.contains_id(opt!("interactive")) {
+        if matches!(key, "interactive" | "shinstdin" | "singlecommand") {
+            return if enable == self.options.contains(key) {
                 Ok(())
             } else {
                 Err(Fault::error(format!("can't change option: {name}")))
@@ -4157,12 +4248,34 @@ impl Shell<'_> {
         if key == "hup" {
             self.update_job_hup(enable);
         }
+        if matches!(key, "emacs" | "vi") && enable {
+            // A function with sticky emulation cannot change the keymap.
+            if self.sticky.is_some() {
+                return Err(Fault::error(format!("can't change option: {name}")));
+            }
+            self.set_line_mode(key == "vi");
+            return Ok(());
+        }
+        if key == "privileged" && !enable {
+            platform::drop_privileges().map_err(|error| {
+                Fault::error(format!("PRIVILEGED: can't drop privileges; {error}"))
+            })?;
+        }
         if enable {
             self.options.insert(key);
         } else {
             self.options.remove(key);
         }
         Ok(())
+    }
+    /// EMACS or VI: link `main` to that keymap. The other option turns off
+    /// (Src/options.c, dosetopt).
+    pub(super) fn set_line_mode(&mut self, vi: bool) {
+        self.keymaps.select(vi);
+        self.options.remove_id(opt!("emacs"));
+        self.options.remove_id(opt!("vi"));
+        self.options
+            .insert_id(if vi { opt!("vi") } else { opt!("emacs") });
     }
     pub(super) fn condition(&mut self, cond: &Condition<'_>, fds: &Descriptors) -> Result<bool> {
         match cond {

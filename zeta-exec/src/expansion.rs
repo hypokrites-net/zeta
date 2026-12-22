@@ -1146,11 +1146,21 @@ pub(crate) fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
 // quotedzputs quotes all nonempty runs between apostrophes once the
 // word needs quoting. RC_QUOTES instead quotes the word in one piece.
 pub(super) fn display_quoted(word: &[u8], extended: bool, rc_quotes: bool) -> Vec<u8> {
+    display_quoted_bits(word, extended, rc_quotes, false)
+}
+
+/// With PRINT_EIGHT_BIT (`eight_bit`) characters above 127 count as printable.
+pub(super) fn display_quoted_bits(
+    word: &[u8],
+    extended: bool,
+    rc_quotes: bool,
+    eight_bit: bool,
+) -> Vec<u8> {
     if word.is_empty() {
         return b"''".to_vec();
     }
-    if word.iter().any(u8::is_ascii_control) || std::str::from_utf8(word).is_err() {
-        return dollar_quote(word, true);
+    if word.iter().any(u8::is_ascii_control) || !eight_bit && std::str::from_utf8(word).is_err() {
+        return dollar_quote_bits(word, true, eight_bit);
     }
     // hasspecial: SPECCHARS marks = # ^ ~ special anywhere in the word.
     if !word
@@ -1229,13 +1239,16 @@ fn quote_word(s: &[u8], extended_glob: bool) -> Vec<u8> {
 }
 
 pub(super) fn dollar_quote(s: &[u8], display_control_nul: bool) -> Vec<u8> {
+    dollar_quote_bits(s, display_control_nul, false)
+}
+fn dollar_quote_bits(s: &[u8], display_control_nul: bool, eight_bit: bool) -> Vec<u8> {
     let mut out = b"$'".to_vec();
     for chunk in s.utf8_chunks() {
         let valid = chunk.valid().as_bytes();
         for (i, c) in chunk.valid().char_indices() {
             if !c.is_ascii() {
                 let bytes = &valid[i..i + c.len_utf8()];
-                if c.is_control() {
+                if c.is_control() && !eight_bit {
                     // Keep the original encoding so the quoted word round-trips.
                     for b in bytes {
                         out.extend(format!("\\{b:03o}").bytes());
@@ -1270,8 +1283,12 @@ pub(super) fn dollar_quote(s: &[u8], display_control_nul: bool) -> Vec<u8> {
                 _ => out.push(b),
             }
         }
-        for b in chunk.invalid() {
-            out.extend(format!("\\{b:03o}").bytes());
+        for &b in chunk.invalid() {
+            if eight_bit {
+                out.push(b);
+            } else {
+                out.extend(format!("\\{b:03o}").bytes());
+            }
         }
     }
     out.push(b'\'');
@@ -3818,10 +3835,16 @@ impl Shell<'_> {
                     }
                     let mut b = ch[0];
                     if b >= 128 {
+                        if self.options.contains_id(opt!("printeightbit")) {
+                            visible.push(b);
+                            continue;
+                        }
                         visible.extend(b"\\M-");
                         b -= 128;
                     }
-                    if b < 32 || b == 127 {
+                    if b == b'\n' || b == b'\t' {
+                        visible.extend([b'\\', if b == b'\n' { b'n' } else { b't' }]);
+                    } else if b < 32 || b == 127 {
                         visible.extend([b'^', if b == 127 { b'?' } else { b + 64 }]);
                     } else {
                         visible.push(b);
@@ -3830,10 +3853,11 @@ impl Shell<'_> {
                 *field = visible;
             }
             if flags.contains("q+") {
-                *field = display_quoted(
+                *field = display_quoted_bits(
                     field,
                     self.options.contains_id(opt!("extendedglob")),
                     self.options.contains_id(opt!("rcquotes")),
+                    self.options.contains_id(opt!("printeightbit")),
                 );
             } else if flags.contains("qqqq") {
                 *field = dollar_quote(field, false);

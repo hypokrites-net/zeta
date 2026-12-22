@@ -549,6 +549,7 @@ fn spawn_child(
             .or_else(|| CHILD_DEFAULT_SIGNALS.contains(&sig).then_some(false)),
     };
     let replace_process = environment.replace_process;
+    let lower_priority = environment.lower_priority;
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
         .entries()
@@ -638,6 +639,7 @@ fn spawn_child(
     }
     #[cfg(target_os = "linux")]
     if _fallback_mask.is_some()
+        || lower_priority
         || (1..32)
             .any(|sig| disposition(sig) == Some(true) && !signal_is_ignored(sig).unwrap_or(false))
     {
@@ -652,7 +654,13 @@ fn spawn_child(
             launch,
             _fallback_mask,
             disposition,
-            exec,
+            || {
+                // Like zsh, start the job at its old priority if this fails.
+                if lower_priority {
+                    unsafe { libc::nice(5) };
+                }
+                exec();
+            },
         );
     }
     // SAFETY: each opaque object is initialized before use and destroyed by its
@@ -980,6 +988,69 @@ pub(crate) fn identity(name: &str) -> u32 {
             "GID" => libc::getgid(),
             _ => libc::getegid(),
         }
+    }
+}
+/// Try to take fcntl's write lock on a whole file, false while another
+/// process holds one. The lock belongs to the open file, so closing another
+/// descriptor of the same file does not drop it.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_whole_file(file: &File) -> io::Result<bool> {
+    // SAFETY: a zeroed flock is valid and the descriptor is open.
+    unsafe {
+        let mut lock: libc::flock = std::mem::zeroed();
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) == 0 {
+            return Ok(true);
+        }
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EAGAIN | libc::EACCES) => Ok(false),
+        _ => Err(error),
+    }
+}
+/// Whether the shell runs with another user's or group's rights (setuid).
+pub(crate) fn privileged() -> bool {
+    identity("UID") != identity("EUID") || identity("GID") != identity("EGID")
+}
+/// Give up the rights of a setuid or setgid program for good, group first
+/// (Src/options.c, dosetopt for PRIVILEGED).
+pub(crate) fn drop_privileges() -> io::Result<()> {
+    if !privileged() {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    return Err(io::Error::other("setresuid() and friends not available"));
+    #[cfg(target_os = "linux")]
+    {
+        let (uid, gid) = (identity("UID"), identity("GID"));
+        let failed =
+            |what: &str| io::Error::other(format!("{what}: {}", io::Error::last_os_error()));
+        // SAFETY: these calls change only this process's credentials. The
+        // password entry is read before anything else can replace it.
+        unsafe {
+            if libc::setresgid(gid, gid, gid) != 0 {
+                return Err(failed("failed to change group ID"));
+            }
+            if libc::geteuid() == 0 {
+                let entry = libc::getpwuid(uid);
+                if entry.is_null() {
+                    return Err(failed("failed to get user information"));
+                }
+                if libc::initgroups((*entry).pw_name, gid) != 0 {
+                    return Err(failed("failed to set supplementary group list"));
+                }
+            }
+            if libc::setresuid(uid, uid, uid) != 0 {
+                return Err(failed("failed to change user ID"));
+            }
+            // The old rights must be out of reach.
+            if privileged() || uid != 0 && (libc::setuid(0) == 0 || libc::seteuid(0) == 0) {
+                return Err(io::Error::other("was able to restore the euid"));
+            }
+        }
+        Ok(())
     }
 }
 pub(crate) fn set_user_id(uid: u32) -> io::Result<()> {

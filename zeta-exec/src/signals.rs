@@ -478,6 +478,28 @@ impl Shell<'_> {
             self.run_trap("CHLD", fds, true);
         }
     }
+    /// Signals that arrive while the shell waits for a foreground job. Their
+    /// traps run after the job, or at once with TRAPS_ASYNC (Src/signals.c,
+    /// queue_traps).
+    pub(super) fn foreground_signals(&mut self, fds: &Descriptors) {
+        if self.options.contains_id(opt!("trapsasync")) {
+            self.pending_signals(fds);
+            return;
+        }
+        #[cfg(windows)]
+        if self.signal_target.is_some() {
+            self.pending_signals(fds);
+            return;
+        }
+        let trapped = NAMES.iter().enumerate().skip(1).fold(0, |bits, (n, sig)| {
+            let trapped = self.traps.get(sig).is_some_and(|body| !body.is_empty())
+                || self.has_trap_function(sig);
+            bits | u32::from(trapped) << n
+        });
+        let held = PENDING.fetch_and(!trapped, Ordering::Relaxed) & trapped;
+        self.pending_signals(fds);
+        PENDING.fetch_or(held, Ordering::Relaxed);
+    }
     pub(super) fn pending_signals(&mut self, fds: &Descriptors) -> Option<i32> {
         #[cfg(windows)]
         if let Some(target) = self.signal_target.clone() {

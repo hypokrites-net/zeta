@@ -68,6 +68,12 @@ pub fn module_known(name: &str) -> bool {
     crate::modules::module_id(name).is_some()
 }
 
+/// The option that a single letter on the command line turns on, spelled with
+/// `no` when the letter turns it off. sh and ksh have their own letters.
+pub fn option_for_letter(letter: char, emulation: Option<&str>) -> Option<&'static str> {
+    crate::builtins::option_letter(letter, matches!(emulation, Some("sh" | "ksh")))
+}
+
 /// Classifies an option name the way zsh spells it: case and underscores
 /// ignored, a `no` prefix negates, aliases map to their canonical name.
 pub fn option_support(name: &str) -> OptionSupport {
