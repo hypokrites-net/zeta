@@ -214,6 +214,13 @@ fn system_text(e: &io::Error) -> String {
         None => text,
     }
 }
+/// End the process, but not in the middle of a launch on another thread.
+pub fn exit(status: i32) -> ! {
+    #[cfg(windows)]
+    let _launch_guard = platform::hold_launches();
+    std::process::exit(status)
+}
+
 /// Windows reports both ERROR_NO_DATA (closing) and ERROR_BROKEN_PIPE
 /// (closed) when the other end of a pipe goes away.
 pub fn closed_windows_pipe(e: &io::Error) -> bool {

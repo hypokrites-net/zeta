@@ -257,7 +257,7 @@ pub(crate) fn get_limit(_: u32) -> io::Result<[u64; 2]> {
 #[cfg(target_os = "linux")]
 pub(crate) use unix::locale_info;
 #[cfg(windows)]
-pub(crate) use windows::{end_programs, protect_programs, validate_limit};
+pub(crate) use windows::{end_programs, hold_launches, protect_programs, validate_limit};
 
 pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
     let t = calendar_time(start, false)?;
