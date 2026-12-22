@@ -178,6 +178,7 @@ fn run(
             Some("-n") => check = true,
             Some("--dump-ast") => dump = true,
             Some("+Z") => edit = false,
+            Some("+m") => options.push(("monitor".into(), false)),
             Some("+i") => {
                 interactive = false;
                 script_input = true;
@@ -188,7 +189,9 @@ fn run(
                     && s[1..].bytes().all(|b| b"cdfgilmnsVx".contains(&b)) =>
             {
                 startup.xtrace |= s.contains('x');
-                startup.monitor |= s.contains('m');
+                if s.contains('m') {
+                    options.push(("monitor".into(), true));
+                }
                 interactive |= s.contains('i');
                 if s.contains('i') {
                     script_input = false;
@@ -495,6 +498,10 @@ mod tests {
             check(&["--emulate", mode, "-fxn", "-c", "emulate"], b"").unwrap();
         }
         assert!(check(&["--emulate", "bad", "-n"], b"").is_err());
+    }
+    #[test]
+    fn plus_m_is_accepted_before_an_interactive_command() {
+        assert_eq!(check(&["-fn", "+m", "-ic", ":"], b""), Ok(String::new()));
     }
     #[test]
     fn no_cache_is_accepted_before_the_command() {

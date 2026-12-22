@@ -34,6 +34,10 @@ pub trait Terminal {
     }
     fn restore(&mut self) -> io::Result<()>;
     fn size(&self) -> io::Result<(usize, usize)>;
+    /// Size reported by the terminal. A zero axis has no reported size.
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
+        self.size()
+    }
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input>;
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
 }
@@ -88,6 +92,9 @@ impl Terminal for Console {
         self.cooked().and(paste)
     }
     fn size(&self) -> io::Result<(usize, usize)> {
+        self.reported_size().map(drawing_size)
+    }
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
         self.dimensions()
     }
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
@@ -110,6 +117,11 @@ impl Terminal for Console {
         self.record_write();
         Ok(())
     }
+}
+
+pub(crate) fn drawing_size((cols, rows): (usize, usize)) -> (usize, usize) {
+    let or = |size, default| if size == 0 { default } else { size };
+    (or(cols, 80), or(rows, 24))
 }
 impl Drop for Console {
     fn drop(&mut self) {

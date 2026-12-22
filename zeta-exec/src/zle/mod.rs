@@ -37,6 +37,7 @@ use std::{
     io::{self, Write},
     time::Duration,
 };
+pub(crate) use terminal::drawing_size;
 pub use terminal::{Console, Input, Terminal};
 
 pub(super) fn confirm_removal(
@@ -154,6 +155,9 @@ impl Terminal for Lent<'_> {
     }
     fn size(&self) -> io::Result<(usize, usize)> {
         self.0.size()
+    }
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
+        self.0.reported_size()
     }
     fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         self.0.read(timeout)
@@ -322,15 +326,24 @@ impl Shell<'_> {
             return;
         }
         let kept = self.window_kept;
-        for (name, size, kept) in [("COLUMNS", size.0, kept[0]), ("LINES", size.1, kept[1])] {
+        // adjustwinsize uses the reported dimensions when the terminal knows
+        // its width. Otherwise both parameters keep their current sizes.
+        let reported = if size.0 == 0 { (0, 0) } else { size };
+        let fallback = drawing_size(reported);
+        for (name, size, fallback, kept) in [
+            ("COLUMNS", reported.0, fallback.0, kept[0]),
+            ("LINES", reported.1, fallback.1, kept[1]),
+        ] {
             let mut p = self.current(name);
             if p.unset || p.hide_special || p.reference_depth.is_some() {
                 continue;
             }
-            if kept && matches!(p.numeric_value, Some(crate::arithmetic::Number::Int(1..))) {
+            if (kept || size == 0)
+                && matches!(p.numeric_value, Some(crate::arithmetic::Number::Int(1..)))
+            {
                 continue;
             }
-            let value = size as i64;
+            let value = if size == 0 { fallback } else { size } as i64;
             let text = match p.number {
                 crate::params::Numeric::Integer(base) => {
                     p.numeric_value = Some(crate::arithmetic::Number::Int(value));
@@ -1276,7 +1289,7 @@ fn perform<T: Terminal>(
                         decoder.push(&[byte]);
                         break;
                     }
-                    Input::Resize => shell.editor_dimensions(t.size()?),
+                    Input::Resize => shell.editor_dimensions(t.reported_size()?),
                     _ => {
                         return Err(io::Error::other("keybench preparation probe timed out"));
                     }
@@ -1412,7 +1425,7 @@ fn perform<T: Terminal>(
             return Ok(dispatched || signal);
         }
         Key::Resize => {
-            shell.editor_dimensions(t.size()?);
+            shell.editor_dimensions(t.reported_size()?);
             return Ok(true);
         }
         Key::Eof => {
@@ -1696,7 +1709,7 @@ impl Interactive {
         self.shell.modules.resolve('b', "zle");
         while self.shell.jump != Some(Jump::Exit) {
             if pre.is_empty() {
-                self.shell.editor_dimensions(term.size()?);
+                self.shell.editor_dimensions(term.reported_size()?);
                 self.shell.notify_jobs(&self.fds);
                 let revision = self.shell.fd_revision;
                 self.shell.run_hook("precmd", &[], &self.fds);
@@ -1764,8 +1777,9 @@ impl Interactive {
                 if std::mem::take(&mut query) {
                     terminal::query(term, &mut self.shell, &self.fds, &mut decoder, extensions)?;
                 }
-                let size = term.size()?;
-                self.shell.editor_dimensions(size);
+                let reported = term.reported_size()?;
+                self.shell.editor_dimensions(reported);
+                let size = drawing_size(reported);
                 let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
                 integration.begin_prompt(term, !pre.is_empty())?;
                 // On a terminal without clear-to-EOL, blank the initial cell
@@ -2251,8 +2265,7 @@ impl Shell<'_> {
         let run = (|| -> io::Result<()> {
             term.enter()?;
             term.start_input()?;
-            let size = term.size()?;
-            self.editor_dimensions(size);
+            self.editor_dimensions(term.reported_size()?);
             let left = edit
                 .prompt
                 .map(|p| self.expand_prompt(String::from_utf8_lossy(p).into_owned(), fds))

@@ -1326,23 +1326,61 @@ impl Drop for BlockedSignals {
         }
     }
 }
-pub(crate) fn start_monitor() -> io::Result<bool> {
+/// Keeps the process group that owned the terminal when the shell took it.
+pub(crate) struct ShellTerminal {
+    tty: File,
+    previous: libc::pid_t,
+    owner: libc::pid_t,
+}
+
+pub(crate) fn start_monitor() -> io::Result<Option<ShellTerminal>> {
     let Ok(tty) = File::open("/dev/tty") else {
-        return Ok(false);
+        return Ok(None);
     };
     let fd = tty.as_raw_fd();
-    unsafe {
-        let group = libc::getpgrp();
-        if libc::tcgetpgrp(fd) != group {
-            return Ok(false);
+    let (previous, owner) = unsafe {
+        let previous = libc::getpgrp();
+        let foreground = libc::tcgetpgrp(fd);
+        if foreground < 0 {
+            return Ok(None);
+        }
+        // Leave SIGTTOU unblocked until the launching shell foregrounds us.
+        if foreground != previous && libc::tcsetpgrp(fd, previous) < 0 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::EIO | libc::ENOTTY)) {
+                return Ok(None);
+            }
+            return Err(error);
         }
         let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
-        let pid = libc::getpid();
-        if (group != pid && libc::setpgid(0, 0) < 0) || libc::tcsetpgrp(fd, pid) < 0 {
+        let owner = libc::getpid();
+        if previous != owner && (libc::setpgid(0, 0) < 0 || libc::tcsetpgrp(fd, owner) < 0) {
             return Err(io::Error::last_os_error());
         }
+        (previous, owner)
+    };
+    Ok(Some(ShellTerminal {
+        tty,
+        previous,
+        owner,
+    }))
+}
+
+impl Drop for ShellTerminal {
+    fn drop(&mut self) {
+        let fd = self.tty.as_raw_fd();
+        if self.previous == self.owner || unsafe { libc::getpid() } != self.owner {
+            return;
+        }
+        let Ok(_mask) = BlockedSignals::new(&[libc::SIGTTOU]) else {
+            return;
+        };
+        unsafe {
+            if libc::tcgetpgrp(fd) == self.owner {
+                libc::tcsetpgrp(fd, self.previous);
+            }
+        }
     }
-    Ok(true)
 }
 #[derive(Default)]
 pub(crate) struct SignalHandlers(BTreeMap<i32, (libc::sigaction, usize)>);

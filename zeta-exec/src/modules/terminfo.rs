@@ -766,9 +766,10 @@ impl Shell<'_> {
         if entry.values.is_empty() {
             return entry;
         }
+        let window = self.window.map(crate::zle::drawing_size);
         for (name, size, usual) in [
-            ("cols", self.window.map(|w| w.0), 80),
-            ("lines", self.window.map(|w| w.1), 24),
+            ("cols", window.map(|w| w.0), 80),
+            ("lines", window.map(|w| w.1), 24),
         ] {
             if let Some(size) = size {
                 entry.values.insert(name.into(), size.to_string().into());
