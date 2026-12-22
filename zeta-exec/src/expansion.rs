@@ -2287,6 +2287,7 @@ impl Shell<'_> {
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
         let mut flags = String::new();
+        let mut extended_match = false;
         let mut signed_sort = false;
         let mut join = None;
         let mut pattern_args = false;
@@ -2407,6 +2408,8 @@ impl Shell<'_> {
                 } else if c == 'F' {
                     join = Some(vec![b'\n']);
                     pattern_join = false;
+                } else if c == '*' {
+                    extended_match = true;
                 } else if c == '~' {
                     // Inside (...) tilde toggles pattern syntax only for
                     // subsequent flag arguments, never for the array items.
@@ -2426,6 +2429,14 @@ impl Shell<'_> {
                 }
             }
         }
+        let compile_match = |shell: &mut Self, pattern: &[u8]| {
+            let restore = extended_match && shell.options.insert_id(opt!("extendedglob"));
+            let compiled = shell.compile_pattern(pattern);
+            if restore {
+                shell.options.remove_id(opt!("extendedglob"));
+            }
+            compiled
+        };
         if let Some(name) = expr.strip_prefix("~~") {
             syntax.glob = Some(false);
             expr = name;
@@ -3014,7 +3025,7 @@ impl Shell<'_> {
             };
         } else if let Some(raw) = rest.strip_prefix(":/") {
             let (pattern, repl) = self.parameter_pattern(raw, fds, PatternUse::Replacement)?;
-            let pattern = self.compile_pattern(&pattern)?;
+            let pattern = compile_match(self, &pattern)?;
             let array = matches!(data, Data::Array(_));
             let mut fields = data.fields();
             for value in &mut fields {
@@ -3033,7 +3044,7 @@ impl Shell<'_> {
             };
         } else if let Some(pat) = rest.strip_prefix(":#") {
             let p = self.pattern_argument(pat, fds)?;
-            let p = self.compile_pattern(&p)?;
+            let p = compile_match(self, &p)?;
             let array = matches!(data, Data::Array(_));
             let mut selected = Vec::new();
             for value in data.fields() {
@@ -3137,7 +3148,7 @@ impl Shell<'_> {
                     PatternUse::Word
                 },
             )?;
-            let pat = self.compile_pattern(&pat)?;
+            let pat = compile_match(self, &pat)?;
             // zsh tries an empty match before scanning forward for the
             // shortest substring. The regular scan still starts at zero.
             // Global replacement visits each boundary only once.
