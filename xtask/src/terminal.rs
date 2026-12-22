@@ -53,7 +53,12 @@ fn driver(source: &str) -> io::Result<String> {
     // checkout's completions and Test/comptest. Keep run directories private.
     let mut code = source.replace("\r\n", "\n");
     for (old, new) in [
-        ("ZTST_testfile=$1:a", "ZTST_testfile=$1"),
+        (
+            "ZTST_testfile=$1:a",
+            // Resolve fpath and comptest against the checkout before switching
+            // to the candidate's private module descriptors for %prep.
+            "ZTST_testfile=$1 ZTST_srcroot=${ZETA_TEST_MODULE_ROOT:-$ZTST_srcroot}",
+        ),
         ("ZTST_srcroot=$0:a:h:h", "ZTST_srcroot=$ZETA_TEST_ROOT"),
         (
             "ZTST_objroot=$ZSH_EXEPATH:a:h:h",
@@ -225,6 +230,85 @@ fn configure_driver(cmd: &mut Command, work: &Path) {
     cmd.env("ZTST_verbose", "1").env("ZTST_continue", "1");
 }
 
+const COLOUR_TERM: &str = "xterm-256color";
+
+// Look beside the utilities on PATH, including Git for Windows' MSYS
+// installation. ncurses uses either a letter or its hex code as the bucket.
+fn colour_database(path: &OsStr) -> Option<std::path::PathBuf> {
+    for bin in env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        let Some(prefix) = bin.parent() else { continue };
+        for relative in ["share/terminfo", "lib/terminfo"] {
+            let dir = prefix.join(relative);
+            for bucket in ["x", "78"] {
+                let file = dir.join(bucket).join(COLOUR_TERM);
+                if let Ok(info) = file.metadata()
+                    && info.is_file()
+                    && info.len() <= 64 * 1024
+                    && let Ok(data) = fs::read(file)
+                    && zeta_exec::terminfo_colors(&data) == Some(256)
+                {
+                    return Some(dir);
+                }
+            }
+        }
+    }
+    None
+}
+
+// V01 reads config.modules from the object tree and each moddeps assignment
+// from the source tree. Describe the actual statically linked candidate,
+// including modules with no matching descriptor in the fork.
+fn write_modules(work: &Path) -> io::Result<()> {
+    let mut config = String::new();
+    // List standalone modules first. The prep loop returns the status of
+    // its final dependency registration (false for an empty moddeps).
+    let mut modules: Vec<_> = zeta_exec::module_catalog().collect();
+    modules.sort_by_key(|&(_, dep, _)| dep.is_some());
+    for (name, dependency, autoload) in modules {
+        let file = format!("Src/{name}.mdd");
+        let path = work.join(&file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(
+            path,
+            format!("moddeps={}\n", dependency.unwrap_or_default()),
+        )?;
+        let load = if autoload { "yes" } else { "no" };
+        config.push_str(&format!(
+            "name={name} modfile={file} link=static auto=yes load={load}\n"
+        ));
+    }
+    fs::write(work.join("config.modules"), config)
+}
+
+fn suite_environment(
+    cmd: &mut Command,
+    suite: &str,
+    candidate: bool,
+    work: &Path,
+    source: &Path,
+    objroot: &Path,
+    path: &OsStr,
+) -> io::Result<()> {
+    configure_driver(cmd, work);
+    if matches!(suite, "X04zlehighlight" | "V15nearcolor") {
+        let db = colour_database(path)
+            .ok_or_else(|| io::Error::other("missing xterm-256color terminfo database"))?;
+        // On Windows TERMINFO conflicts with the module parameter 'terminfo'.
+        cmd.env("TERM", COLOUR_TERM)
+            .env("TERMINFO_DIRS", shell_path(&db));
+    }
+    let objroot = if candidate && suite == "V01zmodload" {
+        write_modules(work)?;
+        cmd.env("ZETA_TEST_MODULE_ROOT", shell_path(work));
+        work
+    } else {
+        objroot
+    };
+    cmd.env("ZETA_TEST_ROOT", shell_path(source))
+        .env("ZETA_TEST_OBJROOT", shell_path(objroot));
+    Ok(())
+}
+
 pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let limit = timeout(env::var_os("ZETA_SUITE_TIMEOUT_SECS").as_deref())?;
     let dir = fs::canonicalize(xtask::test_dir())?;
@@ -310,14 +394,20 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                 };
                 #[cfg(unix)]
                 let mut cmd = Command::new(interpreter);
-                configure_driver(&mut cmd, work.path());
+                suite_environment(
+                    &mut cmd,
+                    suite,
+                    label == "zeta",
+                    work.path(),
+                    dir.parent().unwrap(),
+                    objroot,
+                    &env::var_os("PATH").unwrap_or_default(),
+                )?;
                 cmd.arg("-f")
                     .arg(&script)
                     .arg(shell_path(&test))
                     .env("ZETA_ZSH_TEST_DIR", &dir)
                     .env("ZETA_TEST_XTASK", shell_path(&env::current_exe()?))
-                    .env("ZETA_TEST_ROOT", shell_path(dir.parent().unwrap()))
-                    .env("ZETA_TEST_OBJROOT", shell_path(objroot))
                     .env("ZETA_TEST_WORK", shell_path(work.path()))
                     .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                     .stdin(Stdio::null());
@@ -539,6 +629,131 @@ fn driver_preserves_shell_expanded_arguments_for_msys() {
     assert!(cmd.get_envs().any(|(key, value)| {
         key == "MSYS" && value == Some(OsStr::new("winsymlinks:nativestrict noglob"))
     }));
+}
+
+#[test]
+fn colour_suites_start_with_the_same_terminal_on_both_targets() {
+    let tools = tempfile::tempdir().unwrap();
+    let bin = tools.path().join("bin");
+    let db = tools.path().join("share/terminfo");
+    for (suite, bucket) in [("X04zlehighlight", "78"), ("V15nearcolor", "x")] {
+        let entry = db.join(bucket).join("xterm-256color");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        // A term(5) header, padded name and fourteen numeric capabilities.
+        let mut data = [0x11au16, 2, 0, 14, 0, 0, b'x' as u16]
+            .map(u16::to_le_bytes)
+            .concat();
+        data.extend([0xff; 26]);
+        for colors in [8u16, 256] {
+            let bytes = [data.as_slice(), &colors.to_le_bytes()].concat();
+            fs::write(&entry, bytes).unwrap();
+            assert_eq!(colour_database(bin.as_os_str()).is_some(), colors == 256);
+        }
+        for candidate in [true, false] {
+            let work = tempfile::tempdir().unwrap();
+            let mut cmd = Command::new("driver");
+            suite_environment(
+                &mut cmd,
+                suite,
+                candidate,
+                work.path(),
+                Path::new("source"),
+                Path::new("build"),
+                bin.as_os_str(),
+            )
+            .unwrap();
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == "TERM" && v == Some("xterm-256color".as_ref()))
+            );
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == "TERMINFO_DIRS" && v == Some(OsStr::new(&shell_path(&db))))
+            );
+            assert!(!cmd.get_envs().any(|(k, _)| k == "TERMINFO"));
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&entry)
+            .unwrap()
+            .set_len(65537)
+            .unwrap();
+        assert!(colour_database(bin.as_os_str()).is_none());
+        fs::remove_file(entry).unwrap();
+    }
+}
+
+#[test]
+fn module_suite_uses_private_candidate_metadata_only() {
+    for (suite, candidate) in [
+        ("V01zmodload", true),
+        ("V01zmodload", false),
+        ("P01privileged", true),
+        ("D03procsubst", true),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("driver");
+        suite_environment(
+            &mut cmd,
+            suite,
+            candidate,
+            work.path(),
+            Path::new("source"),
+            Path::new("build"),
+            OsStr::new(""),
+        )
+        .unwrap();
+        let vars: std::collections::BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect();
+        for key in [
+            "TERM",
+            "TERMINFO",
+            "TERMINFO_DIRS",
+            "ZSH_TEST_UNPRIVILEGED_UID",
+            "ZSH_TEST_UNPRIVILEGED_GID",
+        ] {
+            assert!(!vars.contains_key(key));
+        }
+        let config = work.path().join("config.modules");
+        assert_eq!(vars["ZETA_TEST_ROOT"], "source");
+        if suite != "V01zmodload" || !candidate {
+            assert!(!vars.contains_key("ZETA_TEST_MODULE_ROOT"));
+            assert_eq!(vars["ZETA_TEST_OBJROOT"], "build");
+            assert!(!config.exists());
+            continue;
+        }
+        assert_eq!(vars["ZETA_TEST_OBJROOT"], shell_path(work.path()));
+        assert_eq!(vars["ZETA_TEST_MODULE_ROOT"], shell_path(work.path()));
+        let config = fs::read_to_string(config).unwrap();
+        assert_eq!(config.lines().count(), zeta_exec::module_catalog().count());
+        let mut names = std::collections::BTreeSet::new();
+        let mut ends_with_dependency = false;
+        for line in config.lines() {
+            let mut fields = line.split_whitespace();
+            let name = fields.next().unwrap().strip_prefix("name=").unwrap();
+            assert!(zeta_exec::compat::module_known(name));
+            assert!(names.insert(name));
+            let file = fields.next().unwrap().strip_prefix("modfile=").unwrap();
+            let descriptor =
+                fs::read_to_string(Path::new(vars["ZETA_TEST_MODULE_ROOT"]).join(file)).unwrap();
+            if name == "zsh/zftp" {
+                assert!(descriptor.contains("moddeps=zsh/net/tcp"));
+            }
+            ends_with_dependency = !descriptor
+                .trim()
+                .strip_prefix("moddeps=")
+                .unwrap()
+                .is_empty();
+            assert_eq!(fields.next(), Some("link=static"));
+            assert_eq!(fields.next(), Some("auto=yes"));
+            if name == "zsh/files" {
+                assert_eq!(fields.next(), Some("load=no"));
+            }
+        }
+        assert!(ends_with_dependency);
+    }
 }
 
 #[test]

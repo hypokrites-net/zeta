@@ -55,6 +55,8 @@ mod netsig;
 mod params;
 mod pattern;
 mod platform;
+#[cfg(feature = "pty-driver")]
+pub use modules::{module_catalog, terminfo_colors};
 pub use netsig::start as start_signals;
 #[cfg(feature = "pty-driver")]
 pub use platform::suite::SuiteTree;
