@@ -85,17 +85,43 @@ impl Shell<'_> {
         if self.jump.is_some() {
             return Ok(());
         }
-        let Ok(file) = std::fs::File::open(self.cwd.join(&path)) else {
-            return Ok(());
-        };
-        let bytes =
-            zeta_lex::normalize_script(zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)?);
+        let native = self.cwd.join(&path);
         let path = word::directory_bytes(&path);
         let label = String::from_utf8_lossy(&path);
+        let compiled = match self.sourced(&native, &label, fds) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                self.report(error, fds, None);
+                return Ok(());
+            }
+        };
+        let bytes = if compiled.is_some() {
+            Vec::new()
+        } else {
+            let Ok(file) = std::fs::File::open(native) else {
+                return Ok(());
+            };
+            zeta_lex::normalize_script(zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)?)
+        };
         let outer = std::mem::take(&mut self.eval_context);
         let line = self.line;
-        let result = self.with_file_context(&label, None, |shell| {
-            shell.read_rc_events(&bytes, &label, fds)
+        let context = if compiled.is_some() {
+            "filecode"
+        } else {
+            "file"
+        };
+        let (result, _) = self.with_file_context(context, &label, None, |shell| {
+            let Some(tree) = compiled else {
+                return shell.read_rc_events(&bytes, &label, fds);
+            };
+            let revision = shell.fd_revision;
+            let options = shell.parser_options();
+            match shell.run_tree(&tree, options, &label, fds, Some(1)) {
+                Ok(status) => shell.last = status,
+                Err(error) => shell.last = shell.report(error, fds, None),
+            }
+            shell.update_descriptors(revision, fds);
+            Ok(())
         });
         self.line = line;
         self.eval_context = outer;

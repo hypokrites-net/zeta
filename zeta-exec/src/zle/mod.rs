@@ -20,7 +20,7 @@ mod undo;
 use crate::{
     Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
 };
-pub(crate) use display::{Abilities, NearColor, Palette, parse_highlight_sgr};
+pub(crate) use display::{Abilities, Attributes, NearColor, Palette, parse_highlight_sgr};
 use display::{Display, Prompt};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
@@ -715,16 +715,31 @@ impl Shell<'_> {
             return text;
         }
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-        self.with_prompt(false, columns, fds, |prompt| prompt.expand(&text))
+        self.expand_keeping_attributes(columns, fds, |prompt| prompt.expand(&text))
     }
     pub(super) fn expand_prompt_percent(&mut self, text: &str, fds: &Descriptors) -> String {
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
-        self.with_prompt(false, columns, fds, |prompt| {
+        self.expand_keeping_attributes(columns, fds, |prompt| {
             // The single (%) parameter flag forces only percent escapes.
             prompt.bang = false;
             prompt.literal_percent = false;
             prompt.expand(text)
         })
+    }
+    /// The attributes that one expansion leaves on belong to the next one too.
+    fn expand_keeping_attributes(
+        &mut self,
+        columns: usize,
+        fds: &Descriptors,
+        expand: impl FnOnce(&mut Prompt<'_>) -> String,
+    ) -> String {
+        let attributes = std::mem::take(&mut self.prompt_attributes);
+        let (text, attributes) = self.with_prompt(false, columns, fds, |prompt| {
+            prompt.attributes = attributes.into();
+            (expand(prompt), prompt.attributes.take())
+        });
+        self.prompt_attributes = attributes;
+        text
     }
     fn with_prompt<T>(
         &mut self,
@@ -808,6 +823,7 @@ impl Shell<'_> {
             elapsed: self.elapsed_seconds(),
             continuation,
             columns,
+            attributes: Default::default(),
         };
         let multibyte = self.options.contains("multibyte");
         let shell = std::cell::RefCell::new(self);

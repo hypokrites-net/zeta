@@ -186,6 +186,28 @@ impl Code {
     }
 }
 
+/// A dump file holds each program twice, once for each byte order. Only a
+/// damaged one has two different programs. zsh reads its own copy and would
+/// run whatever that says.
+fn same_copies(file: &mut File, name: &[u8]) -> std::result::Result<(), Damage> {
+    let digest = read_directory(file)?;
+    let entry = digest.find(name)?;
+    let ours = entry.program(file, digest.base, u32::from_le_bytes)?;
+    let theirs = entry.program(file, digest.other, u32::from_be_bytes)?;
+    if ours.code != theirs.code || ours.strings != theirs.strings {
+        let name = String::from_utf8_lossy(name).into_owned();
+        return Err(Damage::Description(name));
+    }
+    Ok(())
+}
+
+fn refusal(label: &str, name: &[u8]) -> String {
+    format!(
+        "{label}: invalid or unsupported wordcode: {}",
+        String::from_utf8_lossy(name)
+    )
+}
+
 pub(super) enum Hit {
     Use(Vec<u8>, Option<bool>),
     /// The wordcode is intact as far as its description goes, but it is
@@ -204,6 +226,46 @@ pub(super) fn candidates(single: PathBuf, digest: Option<PathBuf>) -> Vec<PathBu
 }
 
 impl Shell<'_> {
+    /// The compiled form of a file to source: `path.zwc` when it is not older
+    /// than the file, or `path` itself when that is a dump file with an entry
+    /// of its own name.
+    pub(super) fn sourced(
+        &mut self,
+        path: &Path,
+        label: &str,
+        fds: &Descriptors,
+    ) -> Result<Option<Arc<functions::FunctionTree>>> {
+        let Some(name) = path.file_name() else {
+            return Ok(None);
+        };
+        let name = name.as_encoded_bytes();
+        let (dump, label) = if is_digest(path) {
+            (path.to_owned(), label.to_owned())
+        } else {
+            (with_suffix(path), format!("{label}.zwc"))
+        };
+        if preferred(&dump, path)
+            && let Ok(mut file) = open(&dump, &self.automatic_fpath)
+            && let Err(damage) = same_copies(&mut file, name)
+        {
+            if let Some(notice) = damage.notice(&label) {
+                self.report_at(Fault::error(notice), fds, self.line);
+            }
+            return Ok(None);
+        }
+        let text = match self.prefer(&dump, &label, path, name, false, fds) {
+            Hit::Use(text, _) => text,
+            Hit::Refuse(message) => return Err(Fault::error(message)),
+            Hit::Miss => return Ok(None),
+        };
+        // Aliases were expanded when the file was compiled.
+        match self.compile_file(text, &label, true)?.tree {
+            Ok(tree) => Ok(Some(tree)),
+            Err(_) if path.is_file() => Ok(None),
+            Err(_) => Err(Fault::error(refusal(&label, name))),
+        }
+    }
+
     /// Use `zwc` for `name` when it is a current digest and not older than
     /// `plain`. A damaged one is reported as `label` and passed over, as in
     /// zsh.
@@ -213,6 +275,7 @@ impl Shell<'_> {
         label: &str,
         plain: &Path,
         name: &[u8],
+        protect: bool,
         fds: &Descriptors,
     ) -> Hit {
         if !preferred(zwc, plain) {
@@ -220,8 +283,8 @@ impl Shell<'_> {
         }
         let mut file = match open(zwc, &self.automatic_fpath) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Hit::Miss,
-            Err(e) => return Hit::Refuse(Fault::path(&zwc.to_string_lossy(), e).message),
+            // What cannot be read is not there.
+            Err(_) => return Hit::Miss,
         };
         let program = read_directory(&mut file).and_then(|digest| {
             let entry = digest.find(name)?;
@@ -237,13 +300,10 @@ impl Shell<'_> {
                 return Hit::Miss;
             }
         };
-        match program.source() {
+        match program.decode(protect) {
             Some(source) => Hit::Use(source, style.ksh()),
             None if plain.is_file() => Hit::Miss,
-            None => Hit::Refuse(format!(
-                "{label}: invalid or unsupported wordcode: {}",
-                String::from_utf8_lossy(name)
-            )),
+            None => Hit::Refuse(refusal(label, name)),
         }
     }
 }
@@ -803,32 +863,6 @@ impl Description {
     }
 }
 
-/// Sourcing still reads the requested script, so a writable sibling cannot
-/// replace its contents. Say what zsh would about a damaged one, and also
-/// when its two copies of the program differ.
-pub(super) fn damaged_sidecar(plain: &Path, label: &str) -> Option<String> {
-    let mut name = plain.as_os_str().to_owned();
-    name.push(".zwc");
-    let path = Path::new(&name);
-    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) || !preferred(path, plain) {
-        return None;
-    }
-    let mut file = open(path, &HashSet::new()).ok()?;
-    let base = plain.file_name()?.as_encoded_bytes();
-    let compare = |file: &mut File| {
-        let digest = read_directory(file)?;
-        let entry = digest.find(base)?;
-        let ours = entry.program(file, digest.base, u32::from_le_bytes)?;
-        let theirs = entry.program(file, digest.other, u32::from_be_bytes)?;
-        if ours.code != theirs.code || ours.strings != theirs.strings {
-            let name = String::from_utf8_lossy(base).into_owned();
-            return Err(Damage::Description(name));
-        }
-        Ok(())
-    };
-    compare(&mut file).err()?.notice(&format!("{label}.zwc"))
-}
-
 fn preferred(zwc: &Path, plain: &Path) -> bool {
     let Ok(zwc_meta) = fs::metadata(zwc) else {
         return false;
@@ -932,13 +966,30 @@ fn encode(entries: &[Entry], mapped: Option<bool>) -> Result<Vec<u8>> {
 const LIST: u32 = 1;
 const SUBLIST: u32 = 2;
 const PIPE: u32 = 3;
+const REDIRECTION: u32 = 4;
 const ASSIGN: u32 = 5;
 const SIMPLE: u32 = 6;
 const TYPESET: u32 = 7;
+const SUBSHELL: u32 = 8;
+const GROUP: u32 = 9;
+const TIMED: u32 = 10;
 const FUNCTION: u32 = 11;
+const FOR: u32 = 12;
+const SELECT: u32 = 13;
+const WHILE: u32 = 14;
+const REPEAT: u32 = 15;
+const CASE: u32 = 16;
 const IF: u32 = 17;
 const CONDITION: u32 = 18;
 const ARITHMETIC: u32 = 19;
+const TRY: u32 = 21;
+/// `builtin eval TEXT`, as `compile` writes what has no encoder.
+const EVAL: [u32; 4] = [0x241, 0x1402, 0x83, 0x66];
+/// Follows the strings of such a program. zsh looks at no byte after them.
+const WHOLE_TEXT: &[u8] = b"zeta: whole text\0";
+const MAX_DEPTH: usize = 64;
+/// The most lines without a command that decoded text keeps empty.
+const MAX_GAP: i64 = 100_000;
 const META: u8 = 0x83;
 const SQUOTE: u8 = 0x9d;
 const DQUOTE: u8 = 0x9e;
@@ -970,7 +1021,9 @@ impl Program {
             &script.list
         };
         let mut program = Self::default();
-        if !script.documents.is_empty() || !program.list(list, encoding, defined) {
+        if !script.documents.is_empty()
+            || !program.list(list, &Lines::new(text), encoding, defined.then_some(0))
+        {
             // For syntax without a native encoder, compile an ordinary
             // builtin eval command. Its one quoted argument holds the
             // already alias-expanded text, including any here-documents.
@@ -996,10 +1049,11 @@ impl Program {
             }
             arg.push(SQUOTE);
             program = Self::default();
-            program.code.extend([0x241, 0x1402, 0x83, 0x66]);
+            program.code.extend(EVAL);
             program.string(b"builtin");
             program.string(b"eval");
             program.string(&arg);
+            program.strings.extend(WHOLE_TEXT);
         }
         program.code.push(0);
         Ok(program)
@@ -1024,7 +1078,19 @@ impl Program {
         self.code.push(reference | tokens);
     }
 
-    fn list(&mut self, list: &[ListItem<'_>], encoding: SourceEncoding, defined: bool) -> bool {
+    /// `function` is the line where the function around `list` begins.
+    fn list(
+        &mut self,
+        list: &[ListItem<'_>],
+        lines: &Lines<'_>,
+        encoding: SourceEncoding,
+        function: Option<u32>,
+    ) -> bool {
+        // Lines count from the function, or from one. The code adds one more.
+        let number = |command: &Command<'_>| {
+            let line = lines.find(command.source);
+            function.map_or(line + 2, |start| line.saturating_sub(start) + 1)
+        };
         for (index, item) in list.iter().enumerate() {
             if self.len() > MAX_HALF || item.end != Terminator::Sync {
                 return false;
@@ -1054,7 +1120,7 @@ impl Program {
                     return false;
                 }
                 let mut inner = Self::default();
-                if !inner.list(body, encoding, true) {
+                if !inner.list(body, lines, encoding, Some(lines.find(cmd.source))) {
                     return false;
                 }
                 inner.code.push(0);
@@ -1064,7 +1130,7 @@ impl Program {
                 }
                 self.code.extend([
                     header | 0x400 | ((words + 2) << 11),
-                    0, // line number
+                    number(cmd),
                     FUNCTION | (words << 5),
                     1,
                 ]);
@@ -1120,7 +1186,7 @@ impl Program {
                 };
                 self.code.extend([
                     SUBLIST | join | (((count + 2) as u32) << 10),
-                    PIPE | if defined { 0x40 } else { 0x80 },
+                    PIPE | number(cmd) << 6,
                     (if declaration { TYPESET } else { SIMPLE }) | ((nwords as u32) << 5),
                 ]);
                 for part in words {
@@ -1157,6 +1223,29 @@ impl Program {
             }
         }
         true
+    }
+}
+
+/// Finds the lines of parts of a text.
+struct Lines<'t> {
+    text: &'t str,
+    newlines: Vec<usize>,
+}
+
+impl<'t> Lines<'t> {
+    fn new(text: &'t str) -> Self {
+        let newlines = text.match_indices('\n').map(|(at, _)| at).collect();
+        Self { text, newlines }
+    }
+
+    /// The line where `part` begins, counted from zero. A part of another
+    /// text has the first one.
+    fn find(&self, part: &str) -> u32 {
+        let at = (part.as_ptr() as usize).wrapping_sub(self.text.as_ptr() as usize);
+        if at > self.text.len() {
+            return 0;
+        }
+        self.newlines.partition_point(|&newline| newline < at) as u32
     }
 }
 
@@ -1224,93 +1313,235 @@ fn tokenize(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl Program {
-    fn source(&self) -> Option<Vec<u8>> {
+    /// The text of the program, each command on its line. `protect` keeps
+    /// the names of commands from becoming aliases once more.
+    fn decode(&self, protect: bool) -> Option<Vec<u8>> {
+        if let Some(text) = self.whole_text() {
+            return Some(text);
+        }
         let mut reader = Decoder {
             code: &self.code,
             strings: &self.strings,
+            base: -2,
+            protect,
         };
-        let mut out = Vec::new();
+        let mut out = Text::default();
         reader.list(&mut out, 0)?;
-        if reader.code != [0] || out.len() > MAX_SOURCE {
+        reader.end(0);
+        if !reader.code.is_empty() || out.bytes.len() > MAX_SOURCE {
             return None;
         }
+        out.bytes.push(b'\n');
+        Some(out.bytes)
+    }
+
+    /// The text that `compile` kept whole.
+    fn whole_text(&self) -> Option<Vec<u8>> {
+        if !self.strings.ends_with(WHOLE_TEXT) || !self.code.starts_with(&EVAL) {
+            return None;
+        }
+        let &[_, _, reference, 0] = self.code.get(EVAL.len()..)? else {
+            return None;
+        };
+        let mut out = Vec::new();
+        let mut bytes = string_at(self.strings.get((reference >> 2) as usize..)?)?.iter();
+        while let Some(&byte) = bytes.next() {
+            match byte {
+                META => out.push(bytes.next()? ^ 32),
+                SQUOTE | ESCAPE => {}
+                byte => out.push(byte),
+            }
+        }
         Some(out)
+    }
+}
+
+/// The bytes before the NUL that ends a string.
+fn string_at(bytes: &[u8]) -> Option<&[u8]> {
+    Some(&bytes[..bytes.iter().position(|&byte| byte == 0)?])
+}
+
+/// Decoded text and the line it has reached, counted from zero.
+#[derive(Default)]
+struct Text {
+    bytes: Vec<u8>,
+    line: i64,
+}
+
+impl Text {
+    fn push(&mut self, byte: u8) {
+        self.line += i64::from(byte == b'\n');
+        self.bytes.push(byte);
+    }
+
+    fn add(&mut self, text: &str) {
+        self.bytes.extend(text.bytes());
+    }
+
+    /// Go on at `line`, unless that is behind or cannot be right.
+    fn move_to(&mut self, line: i64) {
+        if line - self.line <= MAX_GAP {
+            while self.line < line {
+                self.push(b'\n');
+            }
+        }
     }
 }
 
 struct Decoder<'a> {
     code: &'a [u32],
     strings: &'a [u8],
+    /// Add this to a line number of the code for the line counted from zero.
+    base: i64,
+    protect: bool,
 }
 
-impl Decoder<'_> {
+/// What encloses a character of a word.
+#[derive(PartialEq)]
+enum Quote {
+    None,
+    Single,
+    /// `$'...'`, where a backslash quotes.
+    Ansi,
+    Double,
+    /// `((...))`, where nothing needs a quote.
+    Math,
+}
+
+impl<'a> Decoder<'a> {
     fn next(&mut self) -> Option<u32> {
         let (&word, rest) = self.code.split_first()?;
         self.code = rest;
         Some(word)
     }
 
-    fn word(&mut self, out: &mut Vec<u8>) -> Option<()> {
-        if out.len() > MAX_SOURCE {
-            return None;
+    /// Step over the end marker when only `left` words follow it.
+    fn end(&mut self, left: usize) {
+        if self.code.len() == left + 1 && self.code[0] == 0 {
+            self.code = &self.code[1..];
         }
-        let reference = self.next()?;
-        let inline = (reference >> 3).to_le_bytes();
-        let mut bytes = if reference & 2 != 0 {
-            &inline[..3]
-        } else {
-            self.strings.get((reference >> 2) as usize..)?
-        };
-        if reference == 6 {
-            return Some(());
-        }
-        while let Some((&byte, tail)) = bytes.split_first() {
-            bytes = tail;
-            if byte == 0 {
-                return Some(());
-            }
-            out.push(match byte {
-                META => {
-                    let (&value, tail) = bytes.split_first()?;
-                    bytes = tail;
-                    value ^ 32
-                }
-                0x84 => b'#',
-                0x85 | 0x8c => b'$',
-                0x86 => b'^',
-                0x87 => b'*',
-                0x88 | 0x89 => b'(',
-                0x8a | 0x8b => b')',
-                0x8d => b'=',
-                0x8f => b'{',
-                0x90 => b'}',
-                0x91 => b'[',
-                0x92 => b']',
-                0x97 => b'?',
-                0x98 => b'~',
-                0x9b => b'-',
-                SQUOTE => b'\'',
-                DQUOTE => b'"',
-                ESCAPE => b'\\',
-                other if (0x84..=0xa2).contains(&other) => return None,
-                other => other,
-            });
-        }
-        (reference & 2 != 0).then_some(())
     }
 
-    fn assignment(&mut self, out: &mut Vec<u8>) -> Option<()> {
-        if self.next()? != ASSIGN {
+    /// The code left when `skip` more words are read.
+    fn left_after(&self, skip: u32) -> Option<usize> {
+        self.code.len().checked_sub(skip as usize)
+    }
+
+    fn string(&mut self) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let reference = self.next()?;
+        if reference & 2 == 0 {
+            let bytes = self.strings.get((reference >> 2) as usize..)?;
+            return string_at(bytes).map(Into::into);
+        }
+        // The third bit marks an empty string.
+        let inline = if reference & 4 == 0 {
+            reference >> 3
+        } else {
+            0
+        };
+        let inline = &inline.to_le_bytes()[..3];
+        let end = inline.iter().position(|&b| b == 0).unwrap_or(3);
+        Some(inline[..end].to_vec().into())
+    }
+
+    /// A string for `out`. Many words may name one long string.
+    fn string_for(&mut self, out: &Text) -> Option<std::borrow::Cow<'a, [u8]>> {
+        if out.bytes.len() > MAX_SOURCE {
+            return None;
+        }
+        self.string()
+    }
+
+    fn word(&mut self, out: &mut Text) -> Option<()> {
+        let string = self.string_for(out)?;
+        word_text(&string, out)
+    }
+
+    /// The text between `((` and `))`.
+    fn expression(&mut self, out: &mut Text) -> Option<()> {
+        let string = self.string_for(out)?;
+        quoted_text(&string, Quote::Math, out)
+    }
+
+    fn words(&mut self, count: u32, out: &mut Text) -> Option<()> {
+        for _ in 0..count {
+            out.push(b' ');
+            self.word(out)?;
+        }
+        Some(())
+    }
+
+    /// An assignment, or only a name as a declaration takes it.
+    fn assignment(&mut self, out: &mut Text, declaration: bool) -> Option<()> {
+        let code = self.next()?;
+        if code & 31 != ASSIGN {
             return None;
         }
         self.word(out)?;
+        if code & 0x40 != 0 {
+            if declaration {
+                self.string()?;
+                return Some(());
+            }
+            out.push(b'+');
+        }
         out.push(b'=');
-        self.word(out)
+        if code & 0x20 == 0 {
+            return self.word(out);
+        }
+        out.push(b'(');
+        self.words(code >> 7, out)?;
+        out.add(" )");
+        Some(())
     }
 
-    fn command(&mut self, out: &mut Vec<u8>) -> Option<()> {
-        while self.code.first() == Some(&ASSIGN) {
-            self.assignment(out)?;
+    fn redirection(&mut self, out: &mut Text) -> Option<()> {
+        const OPERATORS: [&str; 18] = [
+            ">", ">|", ">>", ">>|", "&>", "&>|", "&>>", "&>>|", "<>", "<", "", "", "<<<", "<&",
+            ">&", "", "<", ">",
+        ];
+        let code = self.next()? >> 5;
+        let kind = (code & 31) as usize;
+        let operator = *OPERATORS.get(kind).filter(|text| !text.is_empty())?;
+        let fd = self.next()?;
+        let name = self.string()?;
+        let document = code & 0x40 != 0;
+        if document {
+            self.string()?;
+            self.string()?;
+        }
+        out.push(b' ');
+        if code & 0x20 != 0 {
+            out.push(b'{');
+            self.word(out)?;
+            out.push(b'}');
+        } else if fd != u32::from(!matches!(kind, 8..=13 | 16)) {
+            out.add(&fd.to_string());
+        }
+        if !document {
+            out.add(operator);
+            if !matches!(kind, 13 | 14) {
+                out.push(b' ');
+            }
+            return word_text(&name, out);
+        }
+        // The text of a here-document has its last newline, which a
+        // here-string adds.
+        match name.strip_suffix(b"\n") {
+            Some(text) => {
+                out.add("<<< \"");
+                quoted_text(text, Quote::Double, out)?;
+                out.push(b'"');
+            }
+            None if name.is_empty() => out.add("< /dev/null"),
+            None => return None,
+        }
+        Some(())
+    }
+
+    fn command(&mut self, out: &mut Text) -> Option<()> {
+        while self.code.first().is_some_and(|code| code & 31 == ASSIGN) {
+            self.assignment(out, false)?;
             out.push(b' ');
         }
         let command = self.next()?;
@@ -1322,191 +1553,558 @@ impl Decoder<'_> {
             if i > 0 {
                 out.push(b' ');
             }
-            let start = out.len();
+            let start = out.bytes.len();
             self.word(out)?;
             // fpath callers may expand aliases again while parsing. Protect
             // literal command names without quoting parameter expansions.
+            let name = &out.bytes[start..];
             if i == 0
+                && self.protect
                 && op == SIMPLE
-                && simple_name(&out[start..])
-                && !matches!(&out[start..], b"builtin" | b"command" | b"exec" | b"noglob")
+                && simple_name(name)
+                && !matches!(name, b"builtin" | b"command" | b"exec" | b"noglob")
             {
-                out.insert(start, b'\\');
+                out.bytes.insert(start, b'\\');
             }
         }
         if op == TYPESET {
             for _ in 0..self.next()? {
                 out.push(b' ');
-                self.assignment(out)?;
+                self.assignment(out, true)?;
             }
         }
         Some(())
     }
 
-    fn conditional(&mut self, out: &mut Vec<u8>, depth: usize) -> Option<()> {
-        let size = (self.next()? >> 7) as usize;
-        let end = self.code.len().checked_sub(size)?;
+    /// A list that ends where `end` words are left, and what follows it.
+    fn block(&mut self, out: &mut Text, depth: usize, close: &str) -> Option<()> {
+        out.push(b' ');
+        self.list(out, depth + 1)?;
+        out.add(close);
+        Some(())
+    }
+
+    fn branches(&mut self, out: &mut Text, depth: usize, end: usize) -> Option<()> {
         while self.code.len() > end {
             let branch = self.next()?;
-            let remaining = self.code.len().checked_sub((branch >> 7) as usize)?;
+            let after = self.left_after(branch >> 7)?;
             match branch & 0x7f {
                 0x31 | 0x51 => {
-                    if branch & 0x40 != 0 {
-                        out.extend(b"el");
-                    }
-                    out.extend(b"if ");
-                    self.list(out, depth + 1)?;
-                    out.extend(b"then\n");
+                    out.add(if branch & 0x40 != 0 { "elif" } else { "if" });
+                    self.block(out, depth, "then")?;
                 }
-                0x71 => out.extend(b"else\n"),
+                0x71 => out.add("else"),
                 _ => return None,
             }
-            self.list(out, depth + 1)?;
-            if self.code.len() != remaining {
+            self.block(out, depth, "")?;
+            if self.code.len() != after {
                 return None;
             }
         }
-        out.extend(b"fi");
-        (self.code.len() == end).then_some(())
+        out.add("fi");
+        Some(())
     }
 
-    fn test_expression(&mut self, out: &mut Vec<u8>) -> Option<()> {
-        let op = self.next()? >> 5;
-        out.extend(b"[[ ");
-        match op {
-            3..=5 => {
-                self.word(out)?;
-                out.extend(if op == 5 { b" != " } else { b" == " });
-                self.word(out)?;
+    fn arms(&mut self, out: &mut Text, depth: usize, end: usize) -> Option<()> {
+        out.add("case ");
+        self.word(out)?;
+        out.add(" in");
+        while self.code.len() > end {
+            let arm = self.next()?;
+            let after = self.left_after(arm >> 8)?;
+            if arm & 31 != CASE {
+                return None;
+            }
+            // Alternatives in parentheses are one pattern.
+            let count = self.next()?;
+            out.add(if count == 1 { " (" } else { " " });
+            for i in 0..count {
+                if i > 0 {
+                    out.push(b'|');
+                }
+                let pattern = self.string_for(out)?;
+                quoted_text(&pattern, Quote::None, out)?;
                 self.next()?; // pattern slot
             }
-            _ => {
+            out.push(b')');
+            self.block(
+                out,
+                depth,
+                match arm >> 5 & 7 {
+                    1 => ";;",
+                    2 => ";&",
+                    3 => ";|",
+                    _ => return None,
+                },
+            )?;
+            if self.code.len() != after {
+                return None;
+            }
+        }
+        out.add(" esac");
+        Some(())
+    }
+
+    fn test_expression(&mut self, out: &mut Text, depth: usize) -> Option<()> {
+        const OPERATORS: [&str; 15] = [
+            "=", "==", "!=", "<", ">", "-nt", "-ot", "-ef", "-eq", "-ne", "-lt", "-gt", "-le",
+            "-ge", "=~",
+        ];
+        if depth > 4 * MAX_DEPTH {
+            return None;
+        }
+        let code = self.next()?;
+        if code & 31 != CONDITION {
+            return None;
+        }
+        let count = code >> 12;
+        match code >> 5 & 127 {
+            0 => {
+                out.add("! ( ");
+                self.test_expression(out, depth + 1)?;
+                out.add(" )");
+            }
+            op @ (1 | 2) => {
+                out.add("( ");
+                self.test_expression(out, depth + 1)?;
+                out.add(if op == 1 { " ) && ( " } else { " ) || ( " });
+                self.test_expression(out, depth + 1)?;
+                out.add(" )");
+            }
+            op @ 3..=17 => {
+                self.word(out)?;
+                out.push(b' ');
+                out.add(OPERATORS[op as usize - 3]);
+                out.push(b' ');
+                self.word(out)?;
+                if op <= 5 {
+                    self.next()?; // pattern slot
+                }
+            }
+            18 => {
+                self.word(out)?;
+                self.words(count, out)?;
+            }
+            19 => {
+                let name = self.string()?;
+                self.word(out)?;
+                out.push(b' ');
+                word_text(&name, out)?;
+                out.push(b' ');
+                self.word(out)?;
+            }
+            op => {
                 let letter = u8::try_from(op).ok()?;
                 if !letter.is_ascii_alphabetic() {
                     return None;
                 }
-                out.extend([b'-', letter, b' ']);
+                out.push(b'-');
+                out.push(letter);
+                out.push(b' ');
                 self.word(out)?;
             }
         }
-        out.extend(b" ]]");
         Some(())
     }
 
-    fn statement(&mut self, out: &mut Vec<u8>, depth: usize, simple: bool) -> Option<()> {
-        let op = self.code.first()? & 31;
-        if op == CONDITION {
-            self.test_expression(out)?;
-        } else if op == ARITHMETIC {
-            self.next()?;
-            out.extend(b"(( ");
-            self.word(out)?;
-            out.extend(b" ))");
-        } else if op == FUNCTION {
-            let size = (self.next()? >> 5) as usize;
-            if self.next()? != 1 {
-                return None;
+    fn function(&mut self, out: &mut Text, depth: usize, size: u32) -> Option<()> {
+        let start = out.line;
+        let end = self.left_after(size)?;
+        let names = self.next()?;
+        let mut text = Text::default();
+        self.words(names, &mut text)?;
+        let offset = self.next()? as usize;
+        let len = self.next()? as usize;
+        self.next()?; // number of patterns
+        let traced = self.next()? != 0;
+        match names {
+            1 if !traced => out.bytes.extend(&text.bytes[1..]),
+            0 if !traced => {}
+            _ => {
+                out.add(if traced { "function -T" } else { "function" });
+                out.bytes.extend(&text.bytes);
             }
-            self.word(out)?;
-            out.extend(b"() {\n");
-            let offset = self.next()? as usize;
-            let len = self.next()? as usize;
+        }
+        out.line += text.line;
+        out.add(if names < 2 && !traced { "() {" } else { " {" });
+        let (code, rest) = self.code.split_at(self.code.len().checked_sub(end)?);
+        let mut body = Decoder {
+            code,
+            strings: self.strings.get(offset..offset.checked_add(len)?)?,
+            base: start - 1,
+            protect: self.protect,
+        };
+        body.block(out, depth, "}")?;
+        body.end(0);
+        if !body.code.is_empty() {
+            return None;
+        }
+        self.code = rest;
+        if names == 0 {
+            // A function without a name runs at once.
+            let end = self.left_after(self.code.first().copied()?)?;
             self.next()?;
-            self.next()?;
-            let (code, rest) = self.code.split_at_checked(size.checked_sub(6)?)?;
-            let strings = self.strings.get(offset..offset.checked_add(len)?)?;
-            let mut body = Decoder { code, strings };
-            body.list(out, depth + 1)?;
-            if body.code != [0] {
+            let count = self.next()?;
+            self.words(count, out)?;
+            if self.code.len() != end {
                 return None;
-            }
-            self.code = rest;
-            out.push(b'}');
-            return Some(());
-        } else if simple || op == ASSIGN {
-            self.command(out)?;
-        } else {
-            loop {
-                let pipe = self.next()?;
-                if pipe & 31 != PIPE {
-                    return None;
-                }
-                let next = if pipe & 0x20 != 0 {
-                    let skip = (self.next()? as usize).checked_sub(1)?;
-                    Some(self.code.len().checked_sub(skip)?)
-                } else {
-                    None
-                };
-                if self.code.first()? & 31 == IF {
-                    self.conditional(out, depth)?;
-                } else {
-                    self.command(out)?;
-                }
-                let Some(next) = next else {
-                    break;
-                };
-                if self.code.len() != next {
-                    return None;
-                }
-                out.extend(b" | ");
             }
         }
         Some(())
     }
 
-    fn list(&mut self, out: &mut Vec<u8>, depth: usize) -> Option<()> {
-        if depth > 64 {
+    /// `for`, `select`, `while` and `repeat`.
+    fn iteration(&mut self, out: &mut Text, depth: usize, code: u32) -> Option<()> {
+        let data = code >> 5;
+        let (kind, skip) = match code & 31 {
+            FOR => (data & 3, data >> 2),
+            REPEAT => (0, data),
+            _ => (data & 1, data >> 1),
+        };
+        let end = self.left_after(skip)?;
+        let mut close = "; do";
+        match (code & 31, kind) {
+            (FOR, 2) => {
+                for open in ["for ((", ";", ";"] {
+                    out.add(open);
+                    self.expression(out)?;
+                }
+                close = ")); do";
+            }
+            (FOR, 0 | 1) => {
+                out.add("for");
+                let names = self.next()?;
+                self.words(names, out)?;
+            }
+            (SELECT, _) => {
+                out.add("select");
+                self.words(1, out)?;
+            }
+            (WHILE, _) => {
+                out.add(if kind == 0 { "while" } else { "until" });
+                self.block(out, depth, "")?;
+                close = "do";
+            }
+            (REPEAT, _) => {
+                out.add("repeat");
+                self.words(1, out)?;
+            }
+            _ => return None,
+        }
+        if kind == 1 && matches!(code & 31, FOR | SELECT) {
+            out.add(" in");
+            let count = self.next()?;
+            self.words(count, out)?;
+        }
+        out.add(close);
+        self.block(out, depth, "done")?;
+        (self.code.len() == end).then_some(())
+    }
+
+    /// A subshell, a group or a group with `always`.
+    fn group(&mut self, out: &mut Text, depth: usize, code: u32) -> Option<()> {
+        let end = self.left_after(code >> 5)?;
+        let first = self.next()?;
+        // Only `always` fills the second word.
+        let half = if code & 31 == TRY {
+            self.left_after(first >> 5)?
+        } else {
+            end
+        };
+        let (open, close) = if code & 31 == SUBSHELL {
+            ("(", ")")
+        } else {
+            ("{", "}")
+        };
+        out.add(open);
+        self.block(out, depth, close)?;
+        self.end(half);
+        if code & 31 == TRY {
+            if self.code.len() != half {
+                return None;
+            }
+            out.add(" always {");
+            self.block(out, depth, "}")?;
+            self.end(end);
+        }
+        (self.code.len() == end).then_some(())
+    }
+
+    /// One command with its redirections.
+    fn element(&mut self, out: &mut Text, depth: usize) -> Option<()> {
+        let mut redirections = Text {
+            line: out.line,
+            ..Text::default()
+        };
+        while self.code.first()? & 31 == REDIRECTION {
+            self.redirection(&mut redirections)?;
+            if redirections.bytes.len() > MAX_SOURCE {
+                return None;
+            }
+        }
+        let code = *self.code.first()?;
+        let op = code & 31;
+        if matches!(op, ASSIGN | SIMPLE | TYPESET) {
+            self.command(out)?;
+        } else {
+            if op != CONDITION {
+                self.next()?;
+            }
+            match op {
+                SUBSHELL | GROUP | TRY => self.group(out, depth, code)?,
+                TIMED => {
+                    if let Some(&[_, next, ..]) = self.code.get(..2).filter(|_| code >> 5 == 1) {
+                        self.move_to(out, if next & 31 == PIPE { next >> 6 } else { next });
+                    }
+                    out.add("time");
+                    if code >> 5 == 1 {
+                        out.push(b' ');
+                        self.prefixed(out, depth + 1)?;
+                    }
+                }
+                FUNCTION => self.function(out, depth, code >> 5)?,
+                FOR | SELECT | WHILE | REPEAT => self.iteration(out, depth, code)?,
+                CASE => {
+                    let end = self.left_after(code >> 8)?;
+                    self.arms(out, depth, end)?;
+                }
+                IF => {
+                    let end = self.left_after(code >> 7)?;
+                    self.branches(out, depth, end)?;
+                }
+                CONDITION => {
+                    out.add("[[ ");
+                    self.test_expression(out, 0)?;
+                    out.add(" ]]");
+                }
+                ARITHMETIC => {
+                    out.add("((");
+                    self.expression(out)?;
+                    out.add("))");
+                }
+                _ => return None,
+            }
+        }
+        // The redirections stand after the command, on its last line.
+        out.line += redirections.bytes.iter().filter(|&&b| b == b'\n').count() as i64;
+        out.bytes.extend(redirections.bytes);
+        Some(())
+    }
+
+    fn move_to(&self, out: &mut Text, number: u32) {
+        // Zero stands for no line.
+        if number != 0 {
+            out.move_to(self.base + i64::from(number));
+        }
+    }
+
+    /// A pipeline, or the single command of a simple list.
+    fn sublist(&mut self, out: &mut Text, depth: usize, line: u32) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        self.move_to(out, line);
+        if self.code.first()? & 31 != PIPE {
+            return self.element(out, depth);
+        }
+        loop {
+            let pipe = self.next()?;
+            if pipe & 31 != PIPE {
+                return None;
+            }
+            let next = if pipe & 0x20 != 0 {
+                let skip = self.next()?.checked_sub(1)?;
+                Some(self.left_after(skip)?)
+            } else {
+                None
+            };
+            self.move_to(out, pipe >> 6);
+            self.element(out, depth)?;
+            let Some(next) = next else {
+                return Some(());
+            };
+            if self.code.len() != next {
+                return None;
+            }
+            out.add(" | ");
+        }
+    }
+
+    /// A pipeline with `!` or `coproc`. Returns what joins it to the next.
+    fn prefixed(&mut self, out: &mut Text, depth: usize) -> Option<u32> {
+        let sub = self.next()?;
+        if sub & 31 != SUBLIST {
+            return None;
+        }
+        let end = self.left_after(sub >> 10)?;
+        let simple = sub & 0x200 != 0 && sub >> 10 != 0;
+        let line = if simple { self.next()? } else { 0 };
+        // No newline may stand between the prefix and its command.
+        match self.code.first() {
+            _ if simple => self.move_to(out, line),
+            Some(pipe) if pipe & 31 == PIPE => self.move_to(out, pipe >> 6),
+            _ => {}
+        }
+        if sub & 0x80 != 0 {
+            out.add("coproc ");
+        }
+        if sub & 0x100 != 0 {
+            out.add("! ");
+        }
+        if sub >> 10 != 0 {
+            self.sublist(out, depth, line)?;
+        }
+        (self.code.len() == end).then_some(sub & 0x60)
+    }
+
+    fn list(&mut self, out: &mut Text, depth: usize) -> Option<()> {
+        if depth > MAX_DEPTH {
             return None;
         }
         if self.code.first() == Some(&0) {
+            self.next();
             return Some(());
         }
         loop {
             let list = self.next()?;
-            if list & 31 != LIST || out.len() >= MAX_SOURCE {
+            if list & 31 != LIST || out.bytes.len() >= MAX_SOURCE {
                 return None;
             }
             // Decode forward, using jump lengths only to check the boundaries
             // reached by consumption. No offset can rewind the decoder.
             if list & 0x400 != 0 {
-                let end = self.code.len().checked_sub((list >> 11) as usize)?;
-                self.next()?; // line number
-                self.statement(out, depth, true)?;
+                let end = self.left_after(list >> 11)?;
+                let line = self.next()?;
+                self.sublist(out, depth, line)?;
                 if self.code.len() != end {
                     return None;
                 }
             } else {
                 loop {
-                    let sub = self.next()?;
-                    if sub & 31 != SUBLIST {
-                        return None;
-                    }
-                    let end = self.code.len().checked_sub((sub >> 10) as usize)?;
-                    if sub & 0x100 != 0 {
-                        out.extend(b"! ");
-                    }
-                    let simple = sub & 0x200 != 0;
-                    if simple {
-                        self.next()?; // line number
-                    }
-                    self.statement(out, depth, simple)?;
-                    if self.code.len() != end {
-                        return None;
-                    }
-                    match sub & 0x60 {
+                    match self.prefixed(out, depth)? {
                         0 => break,
-                        0x20 => out.extend(b" && "),
-                        0x40 => out.extend(b" || "),
+                        0x20 => out.add(" && "),
+                        0x40 => out.add(" || "),
                         _ => return None,
                     }
                 }
             }
-            out.push(b'\n');
+            out.add(match list & 0x180 {
+                0 => "; ",
+                0x80 => " & ",
+                0x180 => " &| ",
+                _ => return None,
+            });
             if list & 0x200 != 0 {
                 return Some(());
             }
         }
     }
+}
+
+/// Write a word of the lexer as text. Characters that a token replaces are
+/// syntax. The others stand for themselves and are quoted where they would
+/// be syntax.
+fn word_text(string: &[u8], out: &mut Text) -> Option<()> {
+    if matches!(string.first(), Some(&(0x84 | b'#'))) {
+        out.push(b'\\');
+        out.push(b'#');
+        return quoted_text(&string[1..], Quote::None, out);
+    }
+    quoted_text(string, Quote::None, out)
+}
+
+fn quoted_text(string: &[u8], mut quote: Quote, out: &mut Text) -> Option<()> {
+    const TOKENS: &[u8] = b"#$^*(())$=|{}[]`<>>?~`,-!";
+    let whole = quote == Quote::Double;
+    let mut bytes = string.iter().copied();
+    // Inside $(...), ${...} and `...` the text is as it was typed.
+    let mut nested = 0usize;
+    let mut command = false;
+    let mut last = 0;
+    while let Some(byte) = bytes.next() {
+        let previous = std::mem::replace(&mut last, byte);
+        match byte {
+            SQUOTE => {
+                quote = match quote {
+                    Quote::None if matches!(previous, 0x85 | 0x8c) => Quote::Ansi,
+                    Quote::None => Quote::Single,
+                    Quote::Single | Quote::Ansi => Quote::None,
+                    Quote::Double | Quote::Math => quote,
+                };
+                out.push(b'\'');
+            }
+            DQUOTE => {
+                if nested == 0 && !whole && quote != Quote::Math {
+                    quote = if quote == Quote::Double {
+                        Quote::None
+                    } else {
+                        Quote::Double
+                    };
+                }
+                out.push(b'"');
+            }
+            ESCAPE | 0xa0 => {
+                out.push(b'\\');
+                let byte = bytes.next()?;
+                out.push(match byte {
+                    META => bytes.next()? ^ 32,
+                    0x84..=0x9c => TOKENS[usize::from(byte - 0x84)],
+                    0x9d..=0xa2 => return None,
+                    byte => byte,
+                });
+            }
+            0x84..=0x9c => {
+                let text = TOKENS[usize::from(byte - 0x84)];
+                match byte {
+                    0x88 | 0x89 | 0x8f | 0x91 => nested += 1,
+                    0x8a | 0x8b | 0x90 | 0x92 => nested = nested.saturating_sub(1),
+                    0x93 | 0x99 => {
+                        command = !command;
+                        nested = if command {
+                            nested + 1
+                        } else {
+                            nested.saturating_sub(1)
+                        };
+                    }
+                    _ => {}
+                }
+                out.push(text);
+            }
+            0xa1 | 0xa2 => return None,
+            byte => {
+                let byte = if byte == META {
+                    bytes.next()? ^ 32
+                } else {
+                    byte
+                };
+                let special: &[u8] = match quote {
+                    // `$$`
+                    _ if byte == b'$' && matches!(previous, 0x85 | 0x8c) => b"",
+                    Quote::None if nested == 0 => b" \t;&|<>()$`\"'\\*?[]{}~^=",
+                    Quote::Double if nested == 0 && byte == b'\\' => match bytes.clone().next() {
+                        Some(b'$' | b'`' | b'"' | b'\\' | b'\n' | 0x84..=0xa2) | None => b"\\",
+                        _ => b"",
+                    },
+                    Quote::Double if nested == 0 => b"\"$`",
+                    _ => b"",
+                };
+                if quote == Quote::Single && byte == b'\'' {
+                    out.add("'\\''");
+                } else if quote == Quote::None && nested == 0 && byte == b'\n' {
+                    out.push(b'\'');
+                    out.push(byte);
+                    out.push(b'\'');
+                } else {
+                    if special.contains(&byte) {
+                        out.push(b'\\');
+                    }
+                    out.push(byte);
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1654,7 +2252,7 @@ mod tests {
             let entry = sh.compile_defined_one(name, &opts, &fds).unwrap();
             assert_eq!(entry.name(), name);
             assert!(entry.style == style);
-            let source = entry.program.source().unwrap();
+            let source = entry.program.decode(true).unwrap();
             assert!(String::from_utf8_lossy(&source).contains(expected));
             assert!(std::sync::Arc::ptr_eq(&before[name], &sh.functions[name]));
         }
@@ -2068,6 +2666,9 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "tests/sourced_wordcode.rs"]
+mod sourced_wordcode;
 #[cfg(test)]
 #[path = "tests/zwc_corrupt.rs"]
 mod zwc_corrupt;

@@ -1373,6 +1373,13 @@ impl Shell<'_> {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
         if let Some(index) = index {
+            if !matches!(p.number, params::Numeric::None) {
+                self.abort_expansion();
+                return Err(Fault {
+                    builtin: Some("unset"),
+                    ..Fault::error(format!("{name}: invalid element for unset"))
+                });
+            }
             match &mut p.data {
                 Data::Association(map) => {
                     Arc::make_mut(map).remove(&self.scalar(index, fds)?);
@@ -1381,25 +1388,13 @@ impl Shell<'_> {
                     if self.get(name).is_none() {
                         return Ok(());
                     }
-                    let scalar = matches!(data, Data::Scalar(_));
-                    let mut values = match data {
-                        Data::Scalar(bytes) => params::characters(bytes),
-                        Data::Array(values) => std::mem::take(values),
-                        Data::Association(_) => unreachable!(),
-                    };
-                    let (start, end) = self.indices(index, values.len())?;
-                    let start = start.max(0) as usize;
-                    if start < values.len() {
-                        let stop = end
-                            .saturating_add(1)
-                            .clamp(start as i64, values.len() as i64);
-                        values.splice(start..stop as usize, (!scalar).then(Vec::new));
+                    let reach = self.reach(data, index, Default::default(), fds)?;
+                    // An element leaves its place empty. One after the end of
+                    // an array adds nothing.
+                    if matches!(data, Data::Scalar(_)) || reach.begins_within(data.length()) {
+                        let ksh = self.options.contains_id(opt!("ksharrays"));
+                        reach.write(name, data, Data::default(), false, ksh)?;
                     }
-                    *data = if scalar {
-                        Data::Scalar(values.concat())
-                    } else {
-                        Data::Array(values)
-                    };
                 }
             }
             self.store_param(name, p, fds)?;
@@ -3634,22 +3629,42 @@ impl Shell<'_> {
                         operand.components().next(),
                         Some(std::path::Component::Normal(_) | std::path::Component::CurDir)
                     );
-                let path = if explicit && (!search || direct.is_file())
+                let nested = operand.components().count() > 1;
+                let label = |path: &std::path::Path| {
+                    if nested { native } else { path.as_os_str() }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                // A name with a slash finds the compiled form alone too.
+                let mut compiled = None;
+                if explicit || name == "source" && direct.is_file() {
+                    compiled = self.sourced(&direct, &label(&direct), fds)?;
+                }
+                let path = if compiled.is_some()
+                    || explicit && (!search || direct.is_file())
                     || name == "source" && direct.is_file()
                 {
                     direct
                 } else {
-                    self.environment
+                    let found = self
+                        .environment
                         .search_path()
                         .map(|p| self.cwd.join(p).join(native))
                         .find(|p| p.is_file())
                         .ok_or_else(|| {
                             Fault::path(&native.to_string_lossy(), io::ErrorKind::NotFound.into())
-                        })?
+                        })?;
+                    compiled = self.sourced(&found, &label(&found), fds)?;
+                    found
                 };
-                let code = std::fs::File::open(&path)
-                    .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
-                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                let label = label(&path);
+                let code = if compiled.is_some() {
+                    Vec::new()
+                } else {
+                    std::fs::File::open(&path)
+                        .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
+                        .map_err(|e| Fault::path(&path.to_string_lossy(), e))?
+                };
                 let old = if argv.is_empty() {
                     None
                 } else {
@@ -3658,15 +3673,10 @@ impl Shell<'_> {
                         Arc::new(argv.to_vec()),
                     ))
                 };
-                let label = if std::path::Path::new(native).components().count() > 1 {
-                    native.to_string_lossy()
-                } else {
-                    path.to_string_lossy()
+                let result = match &compiled {
+                    Some(tree) => self.evaluate_compiled(tree, &label, file, fds),
+                    None => self.evaluate_file(code, &label, file, fds),
                 };
-                if let Some(message) = zwc::damaged_sidecar(&path, &label) {
-                    self.report_at(Fault::error(message), fds, self.line);
-                }
-                let result = self.evaluate_file(code, &label, file, fds);
                 if let Some(old) = old {
                     self.positional = old;
                 }
@@ -5401,15 +5411,16 @@ impl Shell<'_> {
                 };
                 match (data, sub) {
                     (_, "*") => Ok(true),
+                    (Data::Association(map), key) if subscript::searches(key) => {
+                        self.finds_entry(map, key, fds)
+                    }
                     (data @ Data::Association(_), key) => {
                         Ok(self.subscript(data, key, fds)?.is_some())
                     }
-                    (data @ Data::Array(_), index) if params::search_subscript(index) => {
+                    (data @ Data::Array(_), index) if subscript::searches(index) => {
                         // A search yields an element number; it must name one.
-                        let len = data.length() as i64;
-                        let (_, end) =
-                            self.resolve_indices(index, data.length(), None, Some((&data, fds)))?;
-                        Ok((0..len).contains(&end))
+                        let reach = self.reach(&data, index, Default::default(), fds)?;
+                        Ok(reach.element(data.length()).is_some())
                     }
                     (Data::Array(values), index) if index != "@" => {
                         let len = values.len() as i64;

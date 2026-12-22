@@ -45,6 +45,18 @@ impl Default for Case<'_> {
     }
 }
 
+/// Leave `plain` as it is, but older than its compiled form, which has `code`.
+fn compile_beside(root: &std::path::Path, plain: &str, code: &str) {
+    let path = root.join(plain);
+    let before = fs::read(&path).unwrap();
+    fs::write(&path, code).unwrap();
+    let (status, _, err) = crate::tests::eval_at(&format!("zcompile {plain}"), root);
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    fs::write(&path, before).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+}
+
 fn check(case: Case<'_>, expected: Outcome) {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -60,7 +72,14 @@ fn check(case: Case<'_>, expected: Outcome) {
     fs::write(root.join("home/.profile"), "echo home/.profile\n").unwrap();
     fs::write(root.join("envrc"), "echo envrc\n").unwrap();
     for (file, code) in case.edits {
-        fs::write(root.join(file), code).unwrap();
+        if let Some(plain) = file.strip_suffix(".zwc").filter(|_| !file.starts_with('=')) {
+            compile_beside(root, plain, code);
+        } else if let Some(file) = file.strip_prefix('-') {
+            fs::remove_file(root.join(file)).unwrap();
+        } else {
+            let file = file.strip_prefix('=').unwrap_or(file);
+            fs::write(root.join(file), code).unwrap();
+        }
     }
 
     let (emulation, login) = crate::compat::invocation_name(case.argv0.as_ref());
@@ -491,5 +510,41 @@ fn startup_reads_aliases_and_parser_options_between_events() {
             "alias continued over lines\n}\nline:8\nhome/.zprofile\nhome/.zshrc\nhome/.zlogin\nbody:0\nglobal\nhome/.zlogout\n",
             "home/.zshenv:9: parse error near `)'\n",
         ),
+    );
+}
+
+#[test]
+fn compiled_startup_files_are_read() {
+    let code = "echo compiled $ZSH_EVAL_CONTEXT $LINENO\nfalse\n";
+    check(
+        Case {
+            edits: &[
+                ("home/.zshenv.zwc", code),
+                ("-home/.zshenv", ""),
+                ("home/.zshrc.zwc", code),
+                ("home/.zlogin.zwc", "alias no=echo\nno\n"),
+                ("-home/.zlogin", ""),
+                ("home/.zlogout.zwc", "echo out; echo *none*; echo no"),
+            ],
+            ..Case::default()
+        },
+        (
+            7,
+            "compiled filecode 1\nhome/.zprofile\ncompiled filecode 1\nbody:127\nglobal\nout\n",
+            "home/.zlogin:2: command not found: no\nhome/.zlogout:1: no matches found: *none*\n",
+        ),
+    );
+    // One that is no dump file leaves the plain file, or nothing.
+    check(
+        Case {
+            flags: &["-l"],
+            edits: &[
+                ("=home/.zshenv.zwc", "echo no"),
+                ("=home/.zprofile.zwc", "echo no"),
+                ("-home/.zprofile", ""),
+            ],
+            ..Case::default()
+        },
+        (7, "home/.zshenv\nhome/.zlogin\nbody:0\nglobal\n", ""),
     );
 }

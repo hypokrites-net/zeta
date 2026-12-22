@@ -1,6 +1,6 @@
 // Follows zsh Src/params.c (parameter tables, local levels and getindex).
 // Paul Falstad's zsh notice applies. See LICENSE.md.
-use super::*;
+use super::{subscript::Want, *};
 use std::ffi::OsString;
 
 /// A path-compressed binary trie. Each branch records the first distinct bit
@@ -646,11 +646,11 @@ fn word_subscript_custom_separator() {
     let dir = tempfile::tempdir().unwrap();
     let (_, out, err) = tests::eval_at(
         r#"v='a:b::two words::last'
-           print -r -- "$v[(s[::])2]" "$v[(s[::])-1]" "$v[(s[::])1,(s[::])2]""#,
+           print -r -- "$v[(ws[::])2]" "$v[(ws[::])-1]" "$v[(ws[::])1,(ws[::])2]" "$v[(s[::])2]""#,
         dir.path(),
     );
     assert_eq!(err, "");
-    assert_eq!(out, "two words last a:b::two words\n");
+    assert_eq!(out, "two words last a:b::two words :\n");
 }
 
 #[test]
@@ -658,137 +658,11 @@ fn word_subscript_escaped_separator() {
     let dir = tempfile::tempdir().unwrap();
     let (_, out, err) = tests::eval_at(
         r#"v=$'one\ttwo words\tthree'
-           print -r -- "$v[(ps:\t:)2]""#,
+           print -r -- "$v[(pws:\t:)2]""#,
         dir.path(),
     );
     assert_eq!(err, "");
     assert_eq!(out, "two words\n");
-}
-
-enum WordSplit {
-    Ifs,
-    Lines,
-    Separator(Vec<u8>),
-}
-
-impl WordSplit {
-    fn ranges(&self, value: &[u8], ifs: &[u8]) -> Vec<std::ops::Range<usize>> {
-        let sep = match self {
-            Self::Ifs => return expansion::field_ranges(value, ifs, &[]),
-            Self::Lines => return expansion::field_ranges(value, b"\n", &[]),
-            Self::Separator(sep) => sep,
-        };
-        let mut ranges = Vec::new();
-        let mut start = 0;
-        while start < value.len() {
-            let end = value[start..]
-                .windows(sep.len())
-                .position(|w| w == sep)
-                .map_or(value.len(), |i| start + i);
-            if start < end {
-                ranges.push(start..end);
-            }
-            start = end + sep.len();
-        }
-        ranges
-    }
-}
-
-#[derive(Default)]
-struct SearchFlags<'a> {
-    words: Option<WordSplit>,
-    mode: &'a str,
-    exact: bool,
-    count: Option<&'a str>,
-    begin: Option<&'a str>,
-}
-
-impl<'a> SearchFlags<'a> {
-    fn prefix(sub: &'a str) -> Result<(Self, &'a str)> {
-        if !sub.starts_with('(') {
-            return Ok((Self::default(), sub));
-        }
-        let end = expansion::balanced(sub, '(', ')')?;
-        let flags =
-            Self::parse(&sub[1..end - 1]).ok_or_else(|| Fault::error("invalid subscript flags"))?;
-        Ok((flags, &sub[end..]))
-    }
-
-    fn parse(mut flags: &'a str) -> Option<Self> {
-        let mut search = Self::default();
-        let mut word_mode = false;
-        let mut escapes = false;
-        while !flags.is_empty() {
-            let (letter, rest) = flags.split_at_checked(1)?;
-            flags = rest;
-            match letter {
-                "e" => search.exact = true,
-                "r" | "R" | "i" | "I" | "K" | "k" => search.mode = letter,
-                "w" => {
-                    word_mode = true;
-                    search.words.get_or_insert(WordSplit::Ifs);
-                }
-                "f" => search.words = Some(WordSplit::Lines),
-                "p" => escapes = true,
-                "n" | "b" | "s" => {
-                    let open = flags.chars().next()?;
-                    let close = match open {
-                        '(' => ')',
-                        '[' => ']',
-                        '{' => '}',
-                        '<' => '>',
-                        other => other,
-                    };
-                    let (expr, tail) = flags[open.len_utf8()..].split_once(close)?;
-                    if letter == "s" {
-                        let mut sep = Vec::new();
-                        if escapes {
-                            output::escapes(expr.as_bytes(), &mut sep, false);
-                        } else {
-                            sep.extend_from_slice(expr.as_bytes());
-                        }
-                        if sep.is_empty() {
-                            return None;
-                        }
-                        search.words = Some(WordSplit::Separator(sep));
-                    } else if letter == "n" {
-                        search.count = Some(expr);
-                    } else {
-                        search.begin = Some(expr);
-                    }
-                    flags = tail;
-                }
-                _ => return None,
-            }
-        }
-        if escapes && !matches!(search.words, Some(WordSplit::Separator(_))) {
-            return None;
-        }
-        if search.words.is_some()
-            && (matches!(search.mode, "k" | "K")
-                || search.mode.is_empty() && (search.count.is_some() || search.begin.is_some()))
-        {
-            return None;
-        }
-        // A separator alone splits numeric subscripts, but pattern searches
-        // still operate on characters unless (w) selects word mode.
-        if !word_mode
-            && !search.mode.is_empty()
-            && matches!(search.words, Some(WordSplit::Separator(_)))
-        {
-            search.words = None;
-        }
-        Some(search)
-    }
-}
-
-/// A subscript led by a search flag such as (i) or (r).
-pub(super) fn search_subscript(sub: &str) -> bool {
-    SearchFlags::prefix(sub).is_ok_and(|(f, _)| !f.mode.is_empty())
-}
-
-pub(super) fn subscript_flag(flag: &str) -> bool {
-    SearchFlags::parse(flag).is_some()
 }
 
 pub(super) fn prompt_names(name: &str) -> &'static [&'static str] {
@@ -2377,7 +2251,7 @@ impl Shell<'_> {
         let index = match (&param.data, index) {
             // Numeric setters evaluate the entire expression. The subscript
             // still has to be evaluated and validated before the write.
-            (Data::Scalar(value), Some(sub)) if !matches!(param.number, Numeric::None) => {
+            (Data::Scalar(_), Some(sub)) if !matches!(param.number, Numeric::None) => {
                 if matches!(data, Data::Array(_)) {
                     return Err(Fault::error(format!(
                         "{name}: attempt to assign array value to non-array"
@@ -2388,7 +2262,8 @@ impl Shell<'_> {
                         "attempt to add to slice of a numeric variable",
                     ));
                 }
-                self.resolve_indices(sub, value.len(), Some(name), None)?;
+                self.reach(&param.data, sub, Want::Default, fds)?
+                    .check(name)?;
                 None
             }
             (Data::Array(_), Some("@" | "*")) => {
@@ -2406,22 +2281,23 @@ impl Shell<'_> {
         if let Some(index) = index {
             match &mut param.data {
                 Data::Association(map) => {
-                    let map = Arc::make_mut(map);
                     if matches!(index, "*" | "@")
                         || matches!(data, Data::Array(_))
-                        || index
-                            .strip_prefix('(')
-                            .and_then(|s| s.split_once(')'))
-                            .is_some_and(|(flags, _)| {
-                                flags.contains(['i', 'I', 'r', 'R', 'k', 'K'])
-                            })
+                        || subscript::searches(index)
                     {
-                        return Err(Fault::error(format!(
-                            "{name}: attempt to set slice of associative array"
-                        )));
+                        // A search for one entry has nothing to set without it.
+                        let found = matches!(index, "*" | "@")
+                            || matches!(data, Data::Array(_))
+                            || subscript::matches_many(index)
+                            || self.finds_entry(map.clone(), index, fds)?;
+                        return Err(Fault::error(if found {
+                            format!("{name}: attempt to set slice of associative array")
+                        } else {
+                            format!("{name}: attempt to set associative array to scalar")
+                        }));
                     }
-                    let key =
-                        self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
+                    let map = Arc::make_mut(map);
+                    let key = self.association_key(subscript::without_flags(index), fds)?;
                     if param.live && !param.hide_special {
                         let mut value = if append {
                             map.remove(&key).unwrap_or_default()
@@ -2445,62 +2321,12 @@ impl Shell<'_> {
                             "{name}: attempt to assign array value to non-array"
                         )));
                     }
-                    let mut values = if scalar {
-                        characters(&current.clone().scalar())
-                    } else if matches!(current, Data::Array(_)) {
-                        current.clone().fields()
-                    } else {
-                        vec![]
-                    };
-                    let (mut start, end) = self.resolve_indices(
-                        index,
-                        values.len(),
-                        Some(name),
-                        Some((current, fds)),
-                    )?;
-                    if start < 0 && end < 0 && index.trim_start().starts_with('-') {
-                        values.splice(0..0, data.fields());
-                        *current = if scalar {
-                            Data::Scalar(values.concat())
-                        } else {
-                            Data::Array(values)
-                        };
-                        return self.store_param(name, param, fds);
+                    if !scalar && !matches!(current, Data::Array(_)) {
+                        *current = Data::Array(Vec::new());
                     }
-                    if append {
-                        // += addresses the end of the slice even if its start follows its end.
-                        start = end.max(0);
-                    }
-                    if index.contains(',') && end >= 0 {
-                        start = start.max(0);
-                    }
-                    if !(0..=1_000_000).contains(&start) {
-                        return Err(Fault::error(format!(
-                            "{name}: assignment to invalid subscript range"
-                        )));
-                    }
-                    let start = start as usize;
-                    if start > values.len() {
-                        values.resize(start, vec![]);
-                    }
-                    let stop = end
-                        .saturating_add(1)
-                        .clamp(start as i64, values.len() as i64)
-                        as usize;
-                    let mut replacement = data.fields();
-                    if append && array_rhs {
-                        values.splice(stop..stop, replacement);
-                    } else {
-                        if append && let Some(first) = replacement.first_mut() {
-                            first.splice(0..0, values[start..stop].concat());
-                        }
-                        values.splice(start..stop, replacement);
-                    }
-                    *current = if scalar {
-                        Data::Scalar(values.concat())
-                    } else {
-                        Data::Array(values)
-                    };
+                    let ksh = self.options.contains_id(opt!("ksharrays"));
+                    self.reach(current, index, Want::Default, fds)?
+                        .write(name, current, data, append, ksh)?;
                 }
             }
         } else {
@@ -2660,69 +2486,25 @@ impl Shell<'_> {
         })
     }
 
+    /// The bounds of a plain numeric subscript, counted from zero.
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
-        self.resolve_indices(sub, len, None, None)
-    }
-
-    pub(super) fn resolve_indices(
-        &mut self,
-        sub: &str,
-        len: usize,
-        assignment: Option<&str>,
-        search: Option<(&Data, &Descriptors)>,
-    ) -> Result<(i64, i64)> {
         let (first, last) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
         if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
             return Err(Fault::error("invalid subscript"));
         }
         let ksh = self.options.contains_id(opt!("ksharrays"));
-        let zero = self.options.contains_id(opt!("kshzerosubscript"));
-        // Keep searches one-based until both endpoints are known. Zero is
-        // before the first element, even when KSH_ARRAYS numbers it zero.
-        let mut position = |expr: &str, endpoint| -> Result<i64> {
-            if let Some((data, fds)) = search
-                && expr.starts_with('(')
-                && SearchFlags::prefix(expr).is_ok_and(|(f, _)| !f.mode.is_empty())
-            {
-                let value = self
-                    .subscript_part(data.clone(), expr, fds, endpoint, true)?
-                    .unwrap_or_default()
-                    .scalar();
-                return String::from_utf8_lossy(&value)
-                    .parse()
-                    .map_err(|_| Fault::error("invalid subscript"));
-            }
-            let n = if let Some((_, fds)) = search
-                && assignment.is_none()
-            {
-                let text = self.scalar(expr, fds)?;
-                self.math(&String::from_utf8_lossy(&text))?.integer()
-            } else {
-                self.math(expr)?.integer()
-            };
+        let mut position = |expr: &str| -> Result<i64> {
+            let n = self.math(expr)?.integer();
             Ok(if ksh && n >= 0 {
                 n.saturating_add(1)
             } else {
                 n
             })
         };
-        let start = position(first, false)?;
-        let end = if let Some(s) = last {
-            position(s, true)?
-        } else {
-            start
-        };
-        // KSH_ZERO_SUBSCRIPT aliases [0,0] to [1,1], but [1,0] stays
-        // empty. A reverse miss at the end must not consume element one.
-        if start == 0 && end == 0 {
-            if zero {
-                return Ok((0, 0));
-            }
-            if let Some(name) = assignment {
-                return Err(Fault::error(format!(
-                    "{name}: assignment to invalid subscript range"
-                )));
-            }
+        let start = position(first)?;
+        let end = last.map_or(Ok(start), position)?;
+        if (start, end) == (0, 0) && self.options.contains_id(opt!("kshzerosubscript")) {
+            return Ok((0, 0));
         }
         let index = |n: i64| if n < 0 { len as i64 + n } else { n - 1 };
         Ok((index(start), index(end)))
@@ -2753,331 +2535,6 @@ impl Shell<'_> {
             }
         }
         self.scalar(&spelling, fds)
-    }
-
-    // Plain numeric indices need only the requested span. As in characters(),
-    // invalid UTF-8 makes each byte a separate element for subscripting.
-    pub(super) fn numeric_subscript(
-        &mut self,
-        data: &Data,
-        sub: &str,
-        fds: &Descriptors,
-    ) -> Result<Option<Data>> {
-        let key = self.scalar(sub, fds)?;
-        let len = data.length();
-        let (first, last) = self.indices(&String::from_utf8_lossy(&key), len)?;
-        let single = subscript_range(sub).is_none();
-        Ok(Self::subscript_slice(data, len, first, last, single))
-    }
-
-    fn subscript_slice(
-        data: &Data,
-        len: usize,
-        first: i64,
-        last: i64,
-        single: bool,
-    ) -> Option<Data> {
-        if single && !(0..len as i64).contains(&first) {
-            return None;
-        }
-        let start = first.clamp(0, len as i64) as usize;
-        let end = if single {
-            start + 1
-        } else {
-            last.saturating_add(1).clamp(start as i64, len as i64) as usize
-        };
-        Some(match data {
-            Data::Array(values) if single => Data::Scalar(values[start].clone()),
-            Data::Array(values) => Data::Array(values[start..end].to_vec()),
-            Data::Scalar(bytes) => {
-                let span = if len == bytes.len() {
-                    &bytes[start..end]
-                } else {
-                    let text = std::str::from_utf8(bytes).unwrap();
-                    let offset = |i| text.char_indices().nth(i).map_or(bytes.len(), |(at, _)| at);
-                    &bytes[offset(start)..offset(end)]
-                };
-                Data::Scalar(span.to_vec())
-            }
-            Data::Association(_) => unreachable!(),
-        })
-    }
-
-    pub fn subscript(&mut self, data: Data, sub: &str, fds: &Descriptors) -> Result<Option<Data>> {
-        if matches!(sub, "@" | "*") {
-            return Ok(Some(data));
-        }
-        self.subscript_part(data, sub, fds, false, false)
-    }
-
-    fn subscript_part(
-        &mut self,
-        data: Data,
-        sub: &str,
-        fds: &Descriptors,
-        endpoint: bool,
-        index_only: bool,
-    ) -> Result<Option<Data>> {
-        let whole = sub;
-        let (flags, sub) = SearchFlags::prefix(sub)?;
-        let flag = flags.mode;
-        let range = subscript_range(sub);
-        let (end_flags, end) = match range {
-            Some((_, right)) if !matches!(data, Data::Association(_)) => {
-                SearchFlags::prefix(right)?
-            }
-            _ => (SearchFlags::default(), ""),
-        };
-        if (flags.words.is_some() || end_flags.words.is_some())
-            && flag.is_empty()
-            && end_flags.mode.is_empty()
-        {
-            let first = range.map_or(sub, |(left, _)| left);
-            let end = range.map(|_| end);
-            if let Data::Scalar(value) = &data {
-                let mut locate = |expr: &str,
-                                  split: Option<&WordSplit>|
-                 -> Result<Option<std::ops::Range<usize>>> {
-                    let ranges = if let Some(split) = split {
-                        split.ranges(value, &self.ifs())
-                    } else {
-                        let mut offset = 0;
-                        characters(value)
-                            .iter()
-                            .map(|c| {
-                                let start = offset;
-                                offset += c.len();
-                                start..offset
-                            })
-                            .collect()
-                    };
-                    let text = self.scalar(expr, fds)?;
-                    let (index, _) = self.indices(&String::from_utf8_lossy(&text), ranges.len())?;
-                    Ok(usize::try_from(index)
-                        .ok()
-                        .and_then(|i| ranges.get(i))
-                        .cloned())
-                };
-                let Some(start) = locate(first, flags.words.as_ref())? else {
-                    return Ok(None);
-                };
-                let last = if let Some(end) = end {
-                    locate(end, end_flags.words.as_ref())?.map_or(value.len(), |r| r.end)
-                } else {
-                    start.end
-                };
-                return Ok(Some(Data::Scalar(
-                    value.get(start.start..last).unwrap_or_default().to_vec(),
-                )));
-            }
-            let subscript = match end {
-                Some(end) => format!("{first},{end}"),
-                None => first.to_owned(),
-            };
-            return self.subscript(data, &subscript, fds);
-        }
-        if !index_only
-            && !matches!(data, Data::Association(_))
-            && range.is_some()
-            && (!flag.is_empty() || !end_flags.mode.is_empty())
-        {
-            let len = data.length();
-            let (first, last) = self.resolve_indices(whole, len, None, Some((&data, fds)))?;
-            return Ok(Self::subscript_slice(&data, len, first, last, false));
-        }
-        let key = if flags.exact && !flag.is_empty() {
-            let mut key = Vec::new();
-            for c in self.scalar(sub, fds)? {
-                key.push(b'\\');
-                key.push(c);
-            }
-            key
-        } else if matches!(flag, "" | "k" | "K") && matches!(data, Data::Association(_)) {
-            self.association_key(sub, fds)?
-        } else if flag.is_empty() {
-            self.scalar(sub, fds)?
-        } else {
-            self.parameter_pattern(sub, fds, expansion::PatternUse::Subscript)?
-                .0
-        };
-        if let Data::Association(map) = data {
-            if flag.is_empty() {
-                return Ok(map.get(&key).cloned().map(Data::Scalar));
-            }
-            if matches!(flag, "k" | "K") {
-                let mut selected = BTreeMap::new();
-                for (k, v) in map.iter() {
-                    let hit = if pattern::plain(k) {
-                        k == &key
-                    } else {
-                        self.compile_pattern(k).is_ok_and(|pat| pat.matches(&key))
-                    };
-                    if hit {
-                        selected.insert(k.clone(), v.clone());
-                        if flag == "k" {
-                            break;
-                        }
-                    }
-                }
-                return Ok(Some(Data::association(selected)));
-            }
-            let pattern = self.compile_pattern(&key)?;
-            if flag.eq_ignore_ascii_case("r") {
-                let mut selected = BTreeMap::new();
-                for (k, v) in Arc::unwrap_or_clone(map) {
-                    if pattern.matches(&v) {
-                        selected.insert(k, v);
-                        if flag == "r" {
-                            break;
-                        }
-                    }
-                }
-                // Uppercase searches return a collection even for zero hits.
-                // RC_EXPAND_PARAM distinguishes that from a missing scalar.
-                return Ok(
-                    (flag == "R" || !selected.is_empty()).then_some(Data::association(selected))
-                );
-            }
-            let mut found = vec![];
-            for (field, _) in Arc::unwrap_or_clone(map) {
-                if pattern.matches(&field) {
-                    found.push(field);
-                    if matches!(flag, "i" | "r") {
-                        break;
-                    }
-                }
-            }
-            return Ok((flag == "I" || !found.is_empty()).then_some(Data::Array(found)));
-        }
-        // Match whole words like array elements, retaining their source
-        // offsets for (wi)/(wI) and range endpoints.
-        let mut words = None;
-        let scalar = matches!(&data, Data::Scalar(_)) && flags.words.is_none();
-        let mut fields = match (data, &flags.words) {
-            (Data::Scalar(value), Some(split)) => {
-                let ranges = split.ranges(&value, &self.ifs());
-                let fields = ranges.iter().map(|r| value[r.clone()].to_vec()).collect();
-                words = Some((value, ranges));
-                fields
-            }
-            (Data::Scalar(value), None) => characters(&value),
-            (other, _) => other.fields(),
-        };
-        if !flag.is_empty() {
-            let mut key = key;
-            if scalar && endpoint {
-                key.insert(0, b'*');
-            } else if scalar {
-                key.push(b'*');
-            }
-            // Invalid search patterns have the same index and range semantics
-            // as a valid pattern with no hits.
-            let pattern = self.compile_pattern(&key).ok();
-            let count = match flags.count {
-                Some(expr) => self.math(expr)?.integer(),
-                None => 1,
-            };
-            let reverse = matches!(flag, "I" | "R") ^ (count < 0);
-            let skip = count.unsigned_abs().max(1) - 1;
-            let len = fields.len() as i64;
-            let start = match flags.begin {
-                Some(expr) => match self.math(expr)?.integer() {
-                    n if n < 0 => len.saturating_add(n),
-                    n => (n - 1).max(0),
-                },
-                None if reverse => len - 1,
-                None => 0,
-            };
-            // Decode the scalar once; each candidate is then a slice rather than a new
-            // concatenation. Invalid UTF-8 decodes per slice, so it keeps the copying path.
-            let joined = if scalar { fields.concat() } else { Vec::new() };
-            let decoded = std::str::from_utf8(&joined).is_ok().then(|| {
-                let mut ends = Vec::with_capacity(fields.len());
-                fields.iter().fold(0, |at, f| {
-                    let at = at + std::str::from_utf8(f).map_or(0, |f| f.chars().count());
-                    ends.push(at);
-                    at
-                });
-                (pattern::chars(&joined), ends)
-            });
-            let test = |&i: &usize| {
-                let Some(pattern) = &pattern else {
-                    return false;
-                };
-                if let (true, Some((all, ends))) = (scalar, &decoded) {
-                    let start = if i == 0 { 0 } else { ends[i - 1] };
-                    pattern.matches_chars(if endpoint {
-                        &all[..ends[i]]
-                    } else {
-                        &all[start..]
-                    })
-                } else if scalar && endpoint {
-                    pattern.matches(&fields[..=i].concat())
-                } else if scalar {
-                    pattern.matches(&fields[i..].concat())
-                } else {
-                    pattern.matches(&fields[i])
-                }
-            };
-            let found = if reverse {
-                (0..start.saturating_add(1).clamp(0, len) as usize)
-                    .rev()
-                    .filter(test)
-                    .nth(skip as usize)
-            } else {
-                (start.clamp(0, len) as usize..fields.len())
-                    .filter(test)
-                    .nth(skip as usize)
-            };
-            let found = found.or_else(|| {
-                (!index_only
-                    && flag == "R"
-                    && self.options.contains_id(opt!("kshzerosubscript"))
-                    && !fields.is_empty())
-                .then_some(0)
-            });
-            return Ok(if index_only || flag.eq_ignore_ascii_case("i") {
-                let index = if let Some((value, ranges)) = words {
-                    found.map_or(0, |i| {
-                        let range = &ranges[i];
-                        let end = endpoint && index_only;
-                        let offset = if end { range.end } else { range.start };
-                        std::str::from_utf8(&value[..offset]).map_or(offset, |s| s.chars().count())
-                            + usize::from(!end)
-                    })
-                } else {
-                    found.map_or(if reverse { 0 } else { fields.len() + 1 }, |i| i + 1)
-                };
-                let index = if !index_only && self.options.contains_id(opt!("ksharrays")) {
-                    index.saturating_sub(1)
-                } else {
-                    index
-                };
-                Some(Data::Scalar(index.to_string().into_bytes()))
-            } else {
-                found.map(|i| Data::Scalar(fields[i].clone()))
-            });
-        }
-        let (first, last) = self.indices(&String::from_utf8_lossy(&key), fields.len())?;
-        if subscript_range(sub).is_none() {
-            return Ok(usize::try_from(first)
-                .ok()
-                .and_then(|i| fields.get_mut(i))
-                .map(std::mem::take)
-                .map(Data::Scalar));
-        }
-        let slice = fields
-            .get(
-                first.max(0) as usize
-                    ..last.saturating_add(1).clamp(0, fields.len() as i64) as usize,
-            )
-            .unwrap_or_default()
-            .to_vec();
-        Ok(Some(if scalar {
-            Data::Scalar(slice.concat())
-        } else {
-            Data::Array(slice)
-        }))
     }
 }
 

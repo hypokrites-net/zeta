@@ -1153,7 +1153,7 @@ impl Shell<'_> {
                 } else {
                     format!("{shown}.zwc")
                 };
-                match self.prefer(&dump, &label, &plain, name, fds) {
+                match self.prefer(&dump, &label, &plain, name, true, fds) {
                     zwc::Hit::Use(source, ksh) => {
                         return Ok((dump, zwc::Code::Compiled(source, ksh)));
                     }

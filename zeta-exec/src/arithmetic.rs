@@ -346,8 +346,9 @@ impl<'a> Parser<'a, '_, '_> {
                 let (name, index) = name
                     .split_once('[')
                     .map_or((name.as_ref(), None), |(n, i)| (n, i.strip_suffix(']')));
-                if index.is_none()
-                    && let Some(n) = self.shell.current(name).numeric_value
+                // A number has no parts here. Only a search looks into it.
+                if let Some(n) = self.shell.current(name).numeric_value
+                    && !index.is_some_and(subscript::yields_number)
                 {
                     return Ok(n);
                 }
@@ -616,10 +617,8 @@ impl<'a> Parser<'a, '_, '_> {
                 let name = &text[..end];
                 if active
                     && let Some((base, index)) = name.split_once('[')
-                    && !index
-                        .strip_prefix('(')
-                        .and_then(|s| s.split_once(')'))
-                        .is_some_and(|(flag, _)| params::subscript_flag(flag))
+                    && !subscript::has_flags(index)
+                    && params::subscript_range(index).is_none()
                     && !matches!(self.shell.get(base), Some(Data::Association(_)))
                 {
                     let index = self.shell.math(&index[..index.len() - 1])?.integer();
@@ -876,13 +875,14 @@ impl Shell<'_> {
                 return Err(e);
             }
             if !p.rest.trim().is_empty() {
-                return Err(bad(if p.rest.starts_with(':') {
-                    "':' without '?'"
-                } else if p.rest.starts_with(')') {
-                    "unexpected ')'"
+                let rest = p.rest.trim_start();
+                return Err(if rest.starts_with(':') {
+                    bad("':' without '?'")
+                } else if rest.starts_with(')') {
+                    bad("unexpected ')'")
                 } else {
-                    "unexpected token"
-                }));
+                    bad(&format!("operator expected at `{rest}'"))
+                });
             }
             Ok((p.value(&v, true)?, p.format))
         })();

@@ -22,6 +22,7 @@ mod cache;
 mod clock;
 mod pcre;
 mod sched;
+mod subscript;
 mod watch;
 mod zprof;
 pub use cache::{clear_cache, file_parse_count};
@@ -483,6 +484,7 @@ struct Runtime {
     last_math: arithmetic::Number,
     expand_depth: usize,
     random: u32,
+    prompt_attributes: zle::Attributes,
     substitution_status: Option<i32>,
     environment: platform::Environment,
     last: i32,
@@ -1158,6 +1160,7 @@ fn runtime_from_environment(
         math_fds: Descriptors::new(),
         last_math: arithmetic::Number::Int(0),
         expand_depth: 0,
+        prompt_attributes: Default::default(),
         random: std::process::id()
             ^ std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1337,7 +1340,7 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
     ) -> Result<i32> {
         key_span!(Source);
-        let result = self.with_file_context(path, Some(argzero), |shell| {
+        let (result, failed) = self.with_file_context("file", path, Some(argzero), |shell| {
             let file = shell.compile_file(source, path, false)?;
             match file.tree {
                 Ok(tree) => shell.run_tree(&tree, shell.parser_options(), path, fds, Some(1)),
@@ -1349,26 +1352,43 @@ impl<'a> Shell<'a> {
                 }
             }
         });
-        if self.jump == Some(Jump::Funcnest) {
-            self.jump = None;
-            return Ok(126);
-        }
-        result
+        if failed { Ok(126) } else { result }
     }
+    /// Run a file from its compiled form.
+    fn evaluate_compiled(
+        &mut self,
+        tree: &functions::FunctionTree,
+        path: &str,
+        argzero: &[u8],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let (result, failed) = self.with_file_context("filecode", path, Some(argzero), |shell| {
+            shell.run_tree(tree, shell.parser_options(), path, fds, Some(1))
+        });
+        if failed { Ok(126) } else { result }
+    }
+    /// The result of `run`, and whether an error ended the file. That error
+    /// goes no further than the file.
     fn with_file_context<T>(
         &mut self,
+        context: &'static str,
         path: &str,
         argzero: Option<&[u8]>,
         run: impl FnOnce(&mut Self) -> T,
-    ) -> T {
+    ) -> (T, bool) {
         let saved = self.argzero.clone();
+        // An error ends the file as it ends eval's text, and a file is in no
+        // loop of its caller.
+        let in_eval = std::mem::replace(&mut self.in_eval, true);
+        let loops = std::mem::take(&mut self.loops);
+        let ancestor_loops = std::mem::take(&mut self.ancestor_loops);
         if let Some(argzero) = argzero
             && self.options.contains_id(opt!("functionargzero"))
         {
             self.argzero = argzero.into();
         }
         self.push_frame(path.as_bytes(), (path.into(), 0), false);
-        self.eval_context.push("file".into());
+        self.eval_context.push(context.into());
         // zsh source(): the file is not standard input for its duration.
         let stdin = self.options.remove_id(opt!("shinstdin"));
         // The file's own shell reports it, so PS4's %N names the file.
@@ -1381,7 +1401,14 @@ impl<'a> Shell<'a> {
         self.eval_context.pop();
         self.callstack.pop();
         self.argzero = saved;
-        result
+        self.in_eval = in_eval;
+        self.loops = loops;
+        self.ancestor_loops = ancestor_loops;
+        let failed = matches!(self.jump, Some(Jump::Funcnest | Jump::EndEval));
+        if failed {
+            self.jump = None;
+        }
+        (result, failed)
     }
     fn evaluate(&mut self, bytes: &[u8], name: &str, fds: &Descriptors) -> Result<i32> {
         let start =
@@ -1802,7 +1829,10 @@ impl<'a> Shell<'a> {
                         self.error_handled = !funcnest || trapped;
                         if allow_exit
                             && self.options.contains_id(opt!("errexit"))
-                            && matches!(self.jump, None | Some(Jump::Return | Jump::Funcnest))
+                            && matches!(
+                                self.jump,
+                                None | Some(Jump::Return | Jump::Funcnest | Jump::EndEval)
+                            )
                         {
                             if funcnest && let Some(status) = self.explicit_exit_status {
                                 self.last = status;
