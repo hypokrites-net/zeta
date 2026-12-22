@@ -28,7 +28,7 @@ On Windows, `zpty -d` waits up to two seconds for graceful shutdown. A timeout l
 
 ## Loading zsh plugins
 
-Source the plugin's original entry point from your `.zshrc`. Scripts see `ZSH_NAME=zsh`, the fork's `ZSH_VERSION` and `ZSH_PATCHLEVEL`, and zeta's own four-field `ZETA_VERSION`.
+Source the plugin's original entry point from your `.zshrc`. Scripts see `ZSH_NAME=zsh`, the `ZSH_VERSION` and `ZSH_PATCHLEVEL` of zsh 5.9.3, and zeta's own four-field `ZETA_VERSION`.
 
 At startup, an inherited `FPATH` takes precedence, including an explicitly empty value. A lowercase `fpath` also supplies the initial list. `ZETA_FPATH` is the fallback override. Use semicolons on Windows and colons on Unix. Both settings feed the normal tied `FPATH` scalar and `fpath` array, so a plugin can append its own completion directory.
 

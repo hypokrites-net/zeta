@@ -126,13 +126,13 @@ fn run(
                 writeln!(stdout, "{}", path.display()).map_err(|e| (1, e.to_string()))?;
                 return Ok(0);
             }
+            // Like zsh, a release shows no patch level here.
             Some("--version") => {
                 let class = zeta_exec::parity_label(zeta_exec::parity_policy());
                 writeln!(
                     stdout,
-                    "zsh {} [{}] (zeta {} {} {}-{})",
+                    "zsh {} (zeta {} {} {}-{})",
                     zeta_exec::ZSH_VERSION,
-                    zeta_exec::ZSH_PATCHLEVEL,
                     zeta_exec::PUBLIC_BUILD,
                     class,
                     env::consts::ARCH,
@@ -411,9 +411,8 @@ mod tests {
         assert_eq!(
             banner,
             format!(
-                "zsh {} [{}] (zeta {} {} {}-{})\n",
+                "zsh {} (zeta {} {} {}-{})\n",
                 zeta_exec::ZSH_VERSION,
-                zeta_exec::ZSH_PATCHLEVEL,
                 zeta_exec::PUBLIC_BUILD,
                 class,
                 env::consts::ARCH,
@@ -425,8 +424,8 @@ mod tests {
             zeta_exec::parity_policy(),
             zeta_exec::ReleaseClass::Development
         );
-        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.999.3-test");
-        assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.3");
+        assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
     }
     #[test]
     fn login_flag_combines_with_fast_start_and_command() {

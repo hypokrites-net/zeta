@@ -2,14 +2,15 @@
 //!
 //! `MAJOR.MINOR.SUB.REVISION`: even SUB is releasable, odd SUB is development.
 //! Cargo's package version stays three-field semver. Compatibility parameters
-//! stay on the fork's zsh identity and do not read this string.
+//! name the zsh release zeta follows and do not read this string.
 
 /// Development build while 1.0 is open. SUB is odd.
 pub const PUBLIC_BUILD: &str = "0.1.1.0";
 
-/// Plugin and script compatibility. Not the public build.
-pub const ZSH_VERSION: &str = "5.9.999.3-test";
-pub const ZSH_PATCHLEVEL: &str = "zsh-5.9.0.3-test-534-ga37653f";
+/// The zsh release zeta follows, for plugins and scripts. Not the public build.
+pub const ZSH_VERSION: &str = "5.9.3";
+/// What `git describe --tags --long` gives for the release.
+pub const ZSH_PATCHLEVEL: &str = "zsh-5.9.3-0-gb028730";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReleaseClass {
@@ -69,8 +70,8 @@ mod tests {
         assert_eq!(release_class("1.0.0.1.2"), None);
         assert_eq!(release_class("1.0.x.0"), None);
         assert_ne!(PUBLIC_BUILD, env!("CARGO_PKG_VERSION"));
-        assert_eq!(ZSH_VERSION, "5.9.999.3-test");
-        assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+        assert_eq!(ZSH_VERSION, "5.9.3");
+        assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
     }
 
     #[test]

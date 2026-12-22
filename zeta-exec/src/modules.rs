@@ -1089,7 +1089,7 @@ impl Shell<'_> {
         }
         if opt('A') || opt('R') {
             if opts.contains(['b', 'c', 'p', 'f', 'a', 'u', 'd']) || opt('R') && opt('e') {
-                return Err(Fault::error("invalid flags combined with -A or -R"));
+                return Err(Fault::error("illegal flags combined with -A or -R"));
             }
             if !opt('e') {
                 return self.module_aliases(rest, opt('R'), opt('L'), fds);
@@ -2102,7 +2102,7 @@ mod tests {
             ("-R a=b", "bad syntax for removing module alias: a"),
             ("-A zsh/zutil=foo", "module is not an alias: zsh/zutil"),
             ("-A a=", "invalid module name `'"),
-            ("-Ab x", "invalid flags combined with -A or -R"),
+            ("-Ad x", "illegal flags combined with -A or -R"),
         ] {
             check(&format!("zmodload {args}"), 1, "", &[message]);
         }

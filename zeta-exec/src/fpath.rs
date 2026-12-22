@@ -145,12 +145,17 @@ fn installed(share: &Path) -> Vec<PathBuf> {
     // Some distributions omit the version component or flatten all functions.
     // Packaged trees hold both autoloadable functions and Completion.
     let mut candidates = vec![vec![share.join("functions"), share.join("Completion")]];
-    for version in children(share).into_iter().rev().filter(|dir| {
+    let mut versions = children(share);
+    versions.reverse();
+    versions.retain(|dir| {
         trusted_dir(dir)
             && dir
                 .file_name()
                 .is_some_and(|n| n.as_encoded_bytes().first().is_some_and(u8::is_ascii_digit))
-    }) {
+    });
+    // An upgrade can leave the library of another version beside ours.
+    versions.sort_by_key(|dir| !dir.ends_with(crate::ZSH_VERSION));
+    for version in versions {
         candidates.push(vec![version.join("functions"), version.join("Completion")]);
     }
     for roots in candidates {
@@ -577,6 +582,21 @@ mod tests {
             let dir = tmp.path().join(right);
             crate::platform::fixture_directory_acl(&dir, &format!("(A;;{right};;;AU)"));
             assert!(!directory_trust(&dir, true), "{right}");
+        }
+    }
+    #[test]
+    fn the_library_of_this_version_comes_before_a_higher_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        #[cfg(windows)]
+        crate::platform::fixture_directory(&share, "FR");
+        #[cfg(unix)]
+        fs::create_dir(&share).unwrap();
+        for version in ["5.9", "5.9.999.3-test", crate::ZSH_VERSION] {
+            let library = share.join(version).join("functions");
+            fs::create_dir_all(&library).unwrap();
+            fs::write(library.join("is-at-least"), []).unwrap();
+            assert_eq!(installed(&share), [library]);
         }
     }
     #[test]

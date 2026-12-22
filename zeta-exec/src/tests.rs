@@ -3878,36 +3878,8 @@ fn command_default_path_and_lookup_options_compose_after_expansion() {
     );
 }
 
-/// Windows denies access when a random name belongs to a directory, and the
-/// tempfile crate only tries again when a name exists. A temporary folder
-/// with thousands of leftover directories makes that happen now and then.
-fn another_name<T>(mut create: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let denied = std::io::ErrorKind::PermissionDenied;
-    let mut result = create();
-    for _ in 0..4 {
-        if !cfg!(windows) || !result.as_ref().is_err_and(|e| e.kind() == denied) {
-            break;
-        }
-        result = create();
-    }
-    result
-}
-
 fn tempfile() -> std::io::Result<std::fs::File> {
-    another_name(tempfile::tempfile)
-}
-
-#[cfg(windows)]
-#[test]
-fn a_directory_with_the_random_name_is_not_an_error() {
-    let dir = tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("taken")).unwrap();
-    let mut names = ["taken", "free"].into_iter();
-    let file = another_name(|| {
-        let name = names.next().unwrap();
-        std::fs::File::create_new(dir.path().join(name))
-    });
-    assert!(file.is_ok(), "{file:?}");
+    crate::temp::another_name(tempfile::tempfile)
 }
 
 pub(super) fn eval_at(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
@@ -5371,6 +5343,23 @@ fn plugin_identity_and_evaluation_frames_follow_the_execution_scope() {
 }
 
 #[test]
+fn conflicting_options_are_reported_as_in_zsh_5_9_3() {
+    for (script, message) in [
+        ("alias -gs x", "alias:1: illegal combination of options"),
+        ("alias -r -g x", "alias:1: illegal combination of options"),
+        (
+            "zcompile -MR x",
+            "zcompile:1: illegal combination of options",
+        ),
+        ("zpty -rw x", "zpty:1: illegal option combination"),
+    ] {
+        let (status, out, err) = eval(script);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{script}");
+        assert_eq!(err, format!("zsh:{message}\n"));
+    }
+}
+
+#[test]
 fn zeta_version_is_the_one_public_build() {
     let (status, out, err) =
         eval("print -r -- $ZSH_NAME $ZETA_VERSION $ZSH_VERSION $ZSH_PATCHLEVEL");
@@ -5383,8 +5372,8 @@ fn zeta_version_is_the_one_public_build() {
     assert_eq!(PUBLIC_BUILD, "0.1.1.0");
     assert_ne!(PUBLIC_BUILD, env!("CARGO_PKG_VERSION"));
     assert_eq!(parity_policy(), ReleaseClass::Development);
-    assert_eq!(ZSH_VERSION, "5.9.999.3-test");
-    assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.0.3-test-534-ga37653f");
+    assert_eq!(ZSH_VERSION, "5.9.3");
+    assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
 }
 
 #[test]

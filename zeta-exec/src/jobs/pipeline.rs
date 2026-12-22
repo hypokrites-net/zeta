@@ -273,6 +273,13 @@ impl<'a> Shell<'a> {
         Ok((platform::process_status(code), child.jump))
     }
 }
+/// The file through which the last stage of a pipeline hands its variables back.
+fn state_file() -> io::Result<std::fs::File> {
+    let mut file = temp::unnamed()?;
+    file.write_all(&[1])?;
+    Ok(file)
+}
+
 impl Shell<'_> {
     pub(crate) fn foreground_relay_child(
         &mut self,
@@ -650,9 +657,7 @@ impl Shell<'_> {
             .is_some_and(|cmd| self.copy_back_tail(cmd, true) == Some(true))
             && !self.last_stage_in_subshell(p);
         let file = if capture {
-            let mut file = tempfile::tempfile()?;
-            file.write_all(&[1])?;
-            Some(Arc::new(file))
+            Some(Arc::new(state_file()?))
         } else {
             None
         };
@@ -818,6 +823,14 @@ mod tests {
         file.rewind().unwrap();
         Superjob::wait_subjob(file);
         assert_eq!(job.event(false).unwrap(), Some(Done(33)));
+    }
+
+    #[test]
+    fn the_state_file_gets_over_a_denied_name() {
+        crate::temp::tests::check_denials(&std::env::temp_dir(), || match state_file() {
+            Ok(_) => String::new(),
+            Err(e) => e.to_string(),
+        });
     }
 
     #[test]

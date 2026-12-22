@@ -177,7 +177,10 @@ impl Shell<'_> {
                         }
                         break;
                     }
-                    _ => return Err(Fault::error("invalid flock option")),
+                    _ => {
+                        let flag = char::from(flag);
+                        return Err(flock_error(format!("unknown option: {flag}")));
+                    }
                 }
             }
         }
@@ -522,6 +525,8 @@ mod tests {
             ("-i -3 file", "invalid interval value: '-3'"),
             ("-i0 file", "invalid interval value: '0'"),
             ("-i 1e14 file", "invalid interval value: '1e14'"),
+            ("-z file", "unknown option: z"),
+            ("-uq file", "unknown option: q"),
             ("-t", "option t requires a numeric timeout"),
             ("-i", "option i requires a numeric retry interval"),
         ] {
