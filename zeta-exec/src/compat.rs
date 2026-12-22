@@ -1,6 +1,79 @@
 //! Read-only lookups for the install-time compatibility scan (T1312): which
 //! `zmodload` modules zeta's catalog holds and how far zeta acts on an option.
 
+use crate::{StartupOptions, session::SessionOptions};
+use std::{ffi::OsStr, path::Path};
+
+/// Select the initial emulation and login state from the process name.
+pub fn invocation_name(argv0: &OsStr) -> (Option<&'static str>, bool) {
+    let name = Path::new(argv0)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    #[cfg(windows)]
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let name = name.strip_prefix('-').unwrap_or(name);
+    let emulation = match name {
+        "sh" | "bash" => Some("sh"),
+        "ksh" => Some("ksh"),
+        _ => None,
+    };
+    (emulation, argv0.as_encoded_bytes().starts_with(b"-"))
+}
+
+/// Startup switches applied in command-line order.
+pub struct InvocationFlags {
+    login: bool,
+    rcs: bool,
+    global_rcs: bool,
+    pub interactive: Option<bool>,
+    pub stdin: bool,
+}
+
+impl InvocationFlags {
+    pub fn new(login: bool) -> Self {
+        Self {
+            login,
+            rcs: true,
+            global_rcs: true,
+            interactive: None,
+            stdin: false,
+        }
+    }
+
+    pub fn set_named(&mut self, name: &str, enabled: bool) -> bool {
+        match name {
+            "login" => self.login = enabled,
+            "rcs" => self.rcs = enabled,
+            "globalrcs" => self.global_rcs = enabled,
+            "interactive" => self.interactive = Some(enabled),
+            "shinstdin" => self.stdin = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn set_short(&mut self, flag: char, enabled: bool) -> bool {
+        match flag {
+            'l' => self.login = enabled,
+            'f' => self.rcs = !enabled,
+            'd' => self.global_rcs = !enabled,
+            'i' => self.interactive = Some(enabled),
+            's' => self.stdin = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn session(&self, startup: StartupOptions, argv0: &OsStr) -> SessionOptions {
+        let mut session = startup
+            .session(self.login, self.rcs, self.global_rcs)
+            .with_process_name(argv0);
+        session.command_stdin = self.stdin;
+        session
+    }
+}
+
 /// How zeta treats an option name given to `setopt`, `unsetopt` or `set -o`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptionSupport {

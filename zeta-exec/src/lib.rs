@@ -454,6 +454,7 @@ struct Runtime {
     exit_trap_posix: bool,
     // The exit builtin's chosen status survives execution of an EXIT trap.
     explicit_exit_status: Option<i32>,
+    exit_previous_status: Option<i32>,
     // A return or exit suspended while an always block runs.
     cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
@@ -1121,6 +1122,7 @@ fn runtime_from_environment(
         defer_exit: false,
         exit_trap_posix: false,
         explicit_exit_status: None,
+        exit_previous_status: None,
         cleanup_status: None,
         in_eval: false,
         eval_line: None,
@@ -1160,6 +1162,7 @@ impl<'a> Shell<'a> {
         child.fork_calls = child.calls;
         child.defer_exit = false;
         child.explicit_exit_status = None;
+        child.exit_previous_status = None;
         // entersubsh resets exit_val to zero but inherits exit_pending.
         child.cleanup_status = match self.cleanup_status {
             Some(CleanupStatus::Exit(_)) => Some(CleanupStatus::Exit(0)),
@@ -1279,8 +1282,34 @@ impl<'a> Shell<'a> {
         fds: &Descriptors,
     ) -> Result<i32> {
         key_span!(Source);
+        let result = self.with_file_context(path, Some(argzero), |shell| {
+            let file = shell.compile_file(source, path, false)?;
+            match file.tree {
+                Ok(tree) => shell.run_tree(&tree, shell.parser_options(), path, fds, Some(1)),
+                Err(e) => {
+                    if let Ok(mut err) = platform::file(fds, 2) {
+                        let _ = writeln!(err, "{path}:{}: {}", e.line, e.message);
+                    }
+                    Ok(126)
+                }
+            }
+        });
+        if self.jump == Some(Jump::Funcnest) {
+            self.jump = None;
+            return Ok(126);
+        }
+        result
+    }
+    fn with_file_context<T>(
+        &mut self,
+        path: &str,
+        argzero: Option<&[u8]>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let saved = self.argzero.clone();
-        if self.options.contains_id(opt!("functionargzero")) {
+        if let Some(argzero) = argzero
+            && self.options.contains_id(opt!("functionargzero"))
+        {
             self.argzero = argzero.into();
         }
         self.push_frame(path.as_bytes(), (path.into(), 0), false);
@@ -1289,18 +1318,7 @@ impl<'a> Shell<'a> {
         let stdin = self.options.remove_id(opt!("shinstdin"));
         // The file's own shell reports it, so PS4's %N names the file.
         self.source_trace_pending = self.options.contains_id(opt!("sourcetrace"));
-        let result = (|| {
-            let file = self.compile_file(source, path, false)?;
-            match file.tree {
-                Ok(tree) => self.run_tree(&tree, self.parser_options(), path, fds, Some(1)),
-                Err(e) => {
-                    if let Ok(mut err) = platform::file(fds, 2) {
-                        let _ = writeln!(err, "{path}:{}: {}", e.line, e.message);
-                    }
-                    Ok(126)
-                }
-            }
-        })();
+        let result = run(self);
         self.source_trace_pending = false;
         if stdin {
             self.options.insert_id(opt!("shinstdin"));
@@ -1308,10 +1326,6 @@ impl<'a> Shell<'a> {
         self.eval_context.pop();
         self.callstack.pop();
         self.argzero = saved;
-        if self.jump == Some(Jump::Funcnest) {
-            self.jump = None;
-            return Ok(126);
-        }
         result
     }
     fn evaluate(&mut self, bytes: &[u8], name: &str, fds: &Descriptors) -> Result<i32> {
@@ -1385,7 +1399,7 @@ impl<'a> Shell<'a> {
         // Multiline evals (including worker preludes) look up a line for every
         // command. Index the source once, as for compiled functions.
         let offsets;
-        let newlines = if newlines.is_none() && script.list.len() > 1 && source.len() >= 1024 {
+        let newlines = if newlines.is_none() && source.len() >= 1024 {
             offsets = source
                 .match_indices('\n')
                 .map(|(i, _)| i)
@@ -3255,6 +3269,7 @@ impl<'a> Shell<'a> {
         };
         self.jump = Some(if is_exit {
             self.explicit_exit_status = Some(code);
+            self.exit_previous_status = Some(self.last);
             if self.defer_exit {
                 Jump::DeferredExit(code)
             } else {
