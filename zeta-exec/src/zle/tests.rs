@@ -3031,6 +3031,18 @@ fn called_widget_becomes_lastwidget_unless_nolast() {
     assert!(err.contains("'nolast' expected after -f"), "{err:?}");
     assert!(err.contains("3:g\n"), "{err:?}");
 }
+
+#[test]
+fn a_widget_can_repeat_the_last_vi_change() {
+    let mut session = session();
+    eval(
+        &mut session,
+        "w() { zle vi-repeat-change }; zle -N w; bindkey -v; bindkey -a Q w",
+    );
+    let mut terminal = Scripted::default();
+    terminal.keys(b"abcdef\x1b0xQ");
+    assert_eq!(play(&mut session, &mut terminal, false).0, "cdef");
+}
 mod options;
 
 #[path = "../tests/compctl_differential.rs"]
