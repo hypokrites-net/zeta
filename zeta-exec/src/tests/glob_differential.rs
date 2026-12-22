@@ -9,51 +9,34 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-fn fixture(root: &Path) {
-    let now = SystemTime::now();
-    for dir in ["d", "d/sub", "empty", "modes"] {
-        let path = root.join(dir);
-        fs::create_dir(&path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-    }
-    // Path, bytes, mode, mtime and atime in minutes before setup. Keep
-    // distances from age boundaries large compared with the test run.
-    let files = [
-        ("f1", 0, 0o600, 30, 150),
-        ("f2", 1, 0o644, 90, 30),
-        ("f10", 513, 0o755, 150, 90),
-        ("f20", 1024, 0o640, 210, 210),
-        ("f30", 1025, 0o664, 270, 270),
-        ("f42", 1, 0o644, 330, 330),
-        (".f0", 0, 0o600, 30, 30),
-        ("Alpha.txt", 5, 0o644, 30, 30),
-        ("beta.txt", 6, 0o644, 30, 30),
-        ("d/a.txt", 7, 0o644, 30, 30),
-        ("d/b.rs", 8, 0o644, 30, 30),
-        ("d/.dot", 0, 0o644, 30, 30),
-        ("d/sub/c.txt", 9, 0o644, 30, 30),
-        ("modes/a", 1, 0o640, 30, 30),
-        ("modes/b", 2, 0o755, 30, 30),
-        ("modes/c", 3, 0o6671, 30, 30),
-        ("modes/d", 4, 0o1777, 30, 30),
-    ];
-    for (name, size, _mode, _, _) in files {
-        let file = fs::File::create(root.join(name)).unwrap();
-        file.set_len(size).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(_mode))
-                .unwrap();
-        }
-    }
+// Path, bytes, mode, mtime and atime in minutes before setup. Keep
+// distances from age boundaries large compared with the test run.
+const FILES: [(&str, u64, u32, u64, u64); 17] = [
+    ("f1", 0, 0o600, 30, 150),
+    ("f2", 1, 0o644, 90, 30),
+    ("f10", 513, 0o755, 150, 90),
+    ("f20", 1024, 0o640, 210, 210),
+    ("f30", 1025, 0o664, 270, 270),
+    ("f42", 1, 0o644, 330, 330),
+    (".f0", 0, 0o600, 30, 30),
+    ("Alpha.txt", 5, 0o644, 30, 30),
+    ("beta.txt", 6, 0o644, 30, 30),
+    ("d/a.txt", 7, 0o644, 30, 30),
+    ("d/b.rs", 8, 0o644, 30, 30),
+    ("d/.dot", 0, 0o644, 30, 30),
+    ("d/sub/c.txt", 9, 0o644, 30, 30),
+    ("modes/a", 1, 0o640, 30, 30),
+    ("modes/b", 2, 0o755, 30, 30),
+    ("modes/c", 3, 0o6671, 30, 30),
+    ("modes/d", 4, 0o1777, 30, 30),
+];
+
+// On Windows a virus scanner reads new files and so moves their access times:
+// the test sets the times again before each case there.
+fn stamp(root: &Path, now: SystemTime) {
     // Set timestamps after closing the content handles. On Windows a
     // pending write can otherwise update the timestamps on close.
-    for (name, _, _, modified, accessed) in files {
+    for (name, _, _, modified, accessed) in FILES {
         let file = fs::OpenOptions::new()
             .write(true)
             .open(root.join(name))
@@ -65,6 +48,30 @@ fn fixture(root: &Path) {
         )
         .unwrap();
     }
+}
+
+fn fixture(root: &Path) {
+    let now = SystemTime::now();
+    for dir in ["d", "d/sub", "empty", "modes"] {
+        let path = root.join(dir);
+        fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    for (name, size, _mode, _, _) in FILES {
+        let file = fs::File::create(root.join(name)).unwrap();
+        file.set_len(size).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(_mode))
+                .unwrap();
+        }
+    }
+    stamp(root, now);
     // POSIX modes, numeric IDs and device numbers have no exact Windows
     // equivalent. The Unix fixture also exercises hard links and symlinks
     // without requiring Windows developer mode or symlink privileges.
@@ -87,6 +94,8 @@ fn filename_generation() {
     fixture(dir.path());
     let mut errors = Vec::new();
     for &(script, status, out, err) in CASES {
+        #[cfg(windows)]
+        stamp(dir.path(), SystemTime::now());
         let (actual, stdout, stderr) = crate::tests::eval_at(script, dir.path());
         if (actual.last, stdout.as_str(), stderr.as_str()) != (status, out, err) {
             errors.push(format!(
