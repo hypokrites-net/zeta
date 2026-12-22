@@ -1,5 +1,7 @@
 ## Unreleased
 
+- T1781: glob qualifiers and patterns checked against zsh 5.9.3 in 460 cases, 104 differences fixed: size units, ages cut down to whole units (they were rounded up), mode specifications, `T`, `n`, `p`, `=`, `%`, `l`, `d`, sorting by every key, `:u` and `:l`, and the error messages.
+
 - On Windows, `usergroups` lists the groups of the user's token, `$GID` is the primary group's relative ID, a database tied with `ztie` is replaced while others read it, and `>(...)` works in every stage of a pipeline.
 
 - `GLOB_COMPLETE`, `SINGLE_LINE_ZLE`, `COMBINING_CHARS` and `MAIL_WARNING` act as in zsh, so every option name has its effect. With `COMBINING_CHARS` off, as by default, a combining mark is shown as `<0301>`. New mail in `MAIL` or `MAILPATH` is reported before a prompt.
