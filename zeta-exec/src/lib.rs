@@ -2441,14 +2441,13 @@ impl<'a> Shell<'a> {
                     local: *traced,
                     ..Default::default()
                 };
-                let location = self.file_location(self.source_line(definition).unwrap_or(1));
+                let line = self.source_line(definition).unwrap_or(1);
+                let location = self.file_location(line);
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
+                    self.line = line;
                     if self.options.contains_id(opt!("xtrace")) {
                         // exec.c traces the call like a command named (anon).
-                        if let Some(line) = self.source_line(definition) {
-                            self.line = line;
-                        }
                         let mut line = b"'(anon)'".to_vec();
                         for arg in &args {
                             line.push(b' ');
@@ -2465,6 +2464,7 @@ impl<'a> Shell<'a> {
                         sh.source = source;
                         sh.name = name;
                         sh.first_line = first_line;
+                        sh.line = line;
                         Ok(result)
                     });
                     self.previous_arg = args.last().cloned().unwrap_or_default();
@@ -2961,11 +2961,6 @@ impl<'a> Shell<'a> {
             self.optchar = optchar;
         }
         self.callstack.pop();
-        if self.options.contains_id(opt!("localloops"))
-            && matches!(self.jump, Some(Jump::Continue(_) | Jump::Break(_)))
-        {
-            self.jump = None;
-        }
         self.local_trace = parent_trace;
         self.local_warn_nested = parent_warn;
         if self.options.contains_id(opt!("localpatterns")) {
@@ -2979,6 +2974,7 @@ impl<'a> Shell<'a> {
                 opt!("xtrace"),
                 opt!("printexitvalue"),
                 opt!("localoptions"),
+                opt!("localloops"),
                 opt!("warnnestedvar"),
             ] {
                 if opts.contains_id(id) {
@@ -2987,6 +2983,25 @@ impl<'a> Shell<'a> {
                     self.options.remove_id(id);
                 }
             }
+        }
+        // The caller's LOCAL_LOOPS controls jumps across the function boundary.
+        // A continue also has a pending break out of the current iteration.
+        if self.options.contains_id(opt!("localloops"))
+            && matches!(self.jump, Some(Jump::Continue(_) | Jump::Break(_)))
+        {
+            if matches!(self.jump, Some(Jump::Continue(_))) {
+                self.report_at(
+                    Fault::error("`continue' active at end of function scope"),
+                    fds,
+                    self.line,
+                );
+            }
+            self.report_at(
+                Fault::error("`break' active at end of function scope"),
+                fds,
+                self.line,
+            );
+            self.jump = None;
         }
         self.leave_parameter_scope();
         self.positional = argv;
