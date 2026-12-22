@@ -157,7 +157,7 @@ enum SortKey {
 }
 
 enum Modifier {
-    Path(u8),
+    Path(u8, usize),
     Substitute(super::modifiers::Substitution),
 }
 
@@ -283,17 +283,17 @@ fn change_epoch(meta: &fs::Metadata) -> Option<i64> {
     meta.created().ok().and_then(system_epoch)
 }
 
-fn unquote(s: &[u8]) -> Vec<u8> {
+fn pattern_bytes(s: &[u8]) -> impl Iterator<Item = (u8, bool)> + '_ {
     let mut iter = s.iter().copied();
-    let mut out = vec![];
-    while let Some(c) = iter.next() {
-        out.push(if c == b'\\' {
-            iter.next().unwrap_or(c)
-        } else {
-            c
-        });
-    }
-    out
+    std::iter::from_fn(move || {
+        let c = iter.next()?;
+        let escaped = if c == b'\\' { iter.next() } else { None };
+        Some((escaped.unwrap_or(c), escaped.is_some()))
+    })
+}
+
+fn unquote(s: &[u8]) -> Vec<u8> {
+    pattern_bytes(s).map(|(byte, _)| byte).collect()
 }
 
 // Only a final, unescaped parenthesis pair without alternation or nested
@@ -348,8 +348,43 @@ fn qualifier_command(s: &mut &[u8], missing: &'static str) -> Result<Vec<u8>> {
     Ok(command.to_vec())
 }
 
+fn qualifier_script(s: &[u8], quoted: &[bool]) -> Result<(Vec<u8>, usize)> {
+    let Some(&open) = s.first() else {
+        return Err(Fault::error("missing end of string"));
+    };
+    let width = s
+        .utf8_chunks()
+        .next()
+        .and_then(|chunk| chunk.valid().chars().next())
+        .map_or(1, char::len_utf8);
+    let close: &[u8] = match open {
+        b'(' => b")",
+        b'[' => b"]",
+        b'{' => b"}",
+        b'<' => b">",
+        _ => &s[..width],
+    };
+    // A glob token and the same quoted byte are distinct delimiters.
+    // Ordinary characters such as ':' keep their identity inside quotes.
+    let token = quoted
+        .first()
+        .copied()
+        .filter(|_| b"*?[]()|^~#".contains(&open));
+    let end = s[width..]
+        .windows(close.len())
+        .enumerate()
+        .find_map(|(i, candidate)| {
+            (candidate == close && token.is_none_or(|q| quoted[width + i] == q))
+                .then_some(width + i)
+        })
+        .ok_or_else(|| Fault::error("missing end of string"))?;
+    Ok((s[width..end].to_vec(), end + close.len()))
+}
+
 impl Qualifiers {
-    fn parse(mut s: &[u8], mut dots: bool, mut null: bool, mut mark_dirs: bool) -> Result<Self> {
+    fn parse(source: &[u8], mut dots: bool, mut null: bool, mut mark_dirs: bool) -> Result<Self> {
+        let (spec, quoted): (Vec<_>, Vec<_>) = pattern_bytes(source).unzip();
+        let mut s = spec.as_slice();
         let mut q = Self::default();
         let mut negate = false;
         let mut alternatives = vec![];
@@ -386,21 +421,11 @@ impl Qualifiers {
                     negate,
                 )),
                 b'e' | b'P' => {
-                    let (&open, tail) = s
-                        .split_first()
-                        .ok_or_else(|| Fault::error("missing end of string"))?;
-                    let close = match open {
-                        b'(' => b')',
-                        b'[' => b']',
-                        b'{' => b'}',
-                        b'<' => b'>',
-                        b => b,
+                    let (word, used) = if b == b'e' {
+                        qualifier_script(s, &quoted[spec.len() - s.len()..])?
+                    } else {
+                        qualifier_script(s, &[])?
                     };
-                    let end = tail
-                        .iter()
-                        .position(|&b| b == close)
-                        .ok_or_else(|| Fault::error("missing end of string"))?;
-                    let word = tail[..end].to_vec();
                     if b == b'e' {
                         q.tests.push((word, negate));
                     } else if negate {
@@ -408,7 +433,7 @@ impl Qualifiers {
                     } else {
                         q.before.push(word);
                     }
-                    s = &tail[end + 1..];
+                    s = &s[used..];
                 }
                 b'^' => negate = !negate,
                 b'o' if s.starts_with(b"N") => s = &s[1..],
@@ -560,9 +585,20 @@ impl Qualifiers {
                     };
                     q.modifiers.push(Modifier::Substitute(sub));
                 }
-                b':' if s.first().is_some_and(|c| b"threP".contains(c)) => {
-                    q.modifiers.push(Modifier::Path(s[0]));
+                b':' if s.first().is_some_and(|c| b"threPaA".contains(c)) => {
+                    let m = s[0];
                     s = &s[1..];
+                    let mut count = 0usize;
+                    if matches!(m, b'h' | b't') {
+                        while let Some(digit @ b'0'..=b'9') = s.first() {
+                            count = count
+                                .checked_mul(10)
+                                .and_then(|n| n.checked_add(usize::from(digit - b'0')))
+                                .ok_or_else(|| Fault::error("invalid component count"))?;
+                            s = &s[1..];
+                        }
+                    }
+                    q.modifiers.push(Modifier::Path(m, count));
                 }
                 _ => {
                     return Err(Fault::error(format!(
@@ -661,6 +697,14 @@ impl Qualifiers {
                 }) != negate
             }))
     }
+
+    fn needs_metadata(&self) -> bool {
+        !self.types.is_empty()
+            || !self.access.is_empty()
+            || !self.ages.is_empty()
+            || !self.sizes.is_empty()
+            || !self.tests.is_empty()
+    }
 }
 fn modify(
     mut name: Vec<u8>,
@@ -669,14 +713,12 @@ fn modify(
     fds: &Descriptors,
 ) -> Result<Vec<u8>> {
     for modifier in mods {
-        let m = match modifier {
-            Modifier::Path(m) => m,
+        match modifier {
+            Modifier::Path(m, count) => path_modifier(&mut name, *m, *count, shell)?,
             Modifier::Substitute(sub) => {
                 sub.apply(shell, std::slice::from_mut(&mut name), fds, true)?;
-                continue;
             }
-        };
-        path_modifier(&mut name, *m, 0, shell)?;
+        }
     }
     Ok(name)
 }
@@ -688,6 +730,10 @@ pub(crate) fn path_modifier(
     components: usize,
     shell: &Shell<'_>,
 ) -> Result<()> {
+    if matches!(m, b'a' | b'A' | b'P') {
+        *name = super::modifiers::absolute_path(&shell.cwd, name, m)?;
+        return Ok(());
+    }
     while name.len() > 1 && name.ends_with(b"/") {
         name.pop();
     }
@@ -719,28 +765,6 @@ pub(crate) fn path_modifier(
         .rposition(|&b| b == b'.')
         .map(|i| i + tail);
     match m {
-        b'P' | b'A' => {
-            *name = word::directory_bytes(&super::platform::physical_path(
-                &shell.cwd.join(word::native(name)?),
-            )?)
-        }
-        b'a' => {
-            let full = word::directory_bytes(&shell.cwd.join(word::native(name)?));
-            let root = full.iter().position(|&b| b == b'/').map_or(0, |i| i + 1);
-            let mut parts: Vec<&[u8]> = Vec::new();
-            for part in full[root..].split(|&b| b == b'/') {
-                match part {
-                    b"" | b"." => {}
-                    b".." => {
-                        parts.pop();
-                    }
-                    _ => parts.push(part),
-                }
-            }
-            let mut out = full[..root].to_vec();
-            out.extend(parts.join(&b'/'));
-            *name = out;
-        }
         b'r' => {
             if let Some(i) = dot {
                 name.truncate(i);
@@ -930,7 +954,7 @@ impl Shell<'_> {
         let q = if let Some(start) = start {
             let spec = &source[start + 1..source.len() - 1];
             let q = Qualifiers::parse(
-                &unquote(spec.strip_prefix(b"#q").unwrap_or(spec)),
+                spec.strip_prefix(b"#q").unwrap_or(spec),
                 dots,
                 null,
                 mark_dirs,
@@ -1231,6 +1255,17 @@ impl Shell<'_> {
             .order
             .iter()
             .any(|(key, _)| matches!(key, SortKey::Modified));
+        let groups = if q.alternatives.is_empty() {
+            std::slice::from_ref(q)
+        } else {
+            &q.alternatives
+        };
+        // A directory entry proves that a name matched even if we lack
+        // search permission to stat it. Literal components need a lookup.
+        let needs_metadata = q.mark_dirs
+            || trailing
+            || !matches!(segments.last(), Some(Segment::Wild(_)))
+            || groups.iter().any(Qualifiers::needs_metadata);
         let mut matches = vec![];
         let mut names = HashSet::new();
         let now = self.wall_secs();
@@ -1238,15 +1273,19 @@ impl Shell<'_> {
             budget.pending += here.size();
             let Some(segment) = segments.get(here.segment) else {
                 #[cfg(windows)]
-                let metadata = here
-                    .metadata
-                    .take()
-                    .map_or_else(|| fs::symlink_metadata(&here.path), Ok);
+                let meta = here.metadata.take();
                 #[cfg(unix)]
-                let metadata = fs::symlink_metadata(&here.path);
-                let Ok(meta) = metadata else {
+                let meta = None;
+                let meta = meta.or_else(|| {
+                    if needs_metadata || by_time {
+                        fs::symlink_metadata(&here.path).ok()
+                    } else {
+                        None
+                    }
+                });
+                if needs_metadata && meta.is_none() {
                     continue;
-                };
+                }
                 let is_dir = (trailing || q.mark_dirs) && here.path.is_dir();
                 if trailing && !is_dir {
                     continue;
@@ -1279,14 +1318,17 @@ impl Shell<'_> {
                 }
                 charge(&mut budget.retained, here.name.len() + size_of::<Vec<u8>>())?;
                 names.insert(here.name.clone());
-                let groups = if q.alternatives.is_empty() {
-                    std::slice::from_ref(q)
-                } else {
-                    &q.alternatives
-                };
                 let mut access = [None; 2];
                 for group in groups {
-                    if group.accepts(&here.path, &meta, self, &mut access, now)? {
+                    if !group.needs_metadata()
+                        || group.accepts(
+                            &here.path,
+                            meta.as_ref().expect("glob qualifiers require metadata"),
+                            self,
+                            &mut access,
+                            now,
+                        )?
+                    {
                         let values = self.qualified_names(group, &here.name, fds)?;
                         if values.is_empty() {
                             // A user qualifier may have changed the candidate's permissions.
@@ -1302,7 +1344,11 @@ impl Shell<'_> {
                             )?;
                             matches.push(GlobMatch {
                                 name,
-                                modified: if by_time { meta.modified().ok() } else { None },
+                                modified: if by_time {
+                                    meta.as_ref().and_then(|m| m.modified().ok())
+                                } else {
+                                    None
+                                },
                                 keys: Vec::new(),
                             });
                             if q.limit != 0 && matches.len() >= q.limit {
@@ -2095,3 +2141,7 @@ fn glob_age_follow_reads_the_target_modification_time() {
     assert_glob(&mut session, &fds, "*(mh1N)", &["target"]);
     assert_glob(&mut session, &fds, "*(-mh1N)", &["link", "target"]);
 }
+
+#[cfg(test)]
+#[path = "tests/d02_unreadable.rs"]
+mod d02_unreadable;

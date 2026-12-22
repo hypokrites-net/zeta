@@ -3341,7 +3341,7 @@ fn string_predicates_accept_non_unicode_bytes() {
     expect(r#"[[ -n $'\xff' && ! -z $'\xff' ]]"#, 0, "");
 }
 
-fn eval(source: &str) -> (Status, String, String) {
+pub(crate) fn eval(source: &str) -> (Status, String, String) {
     let dir = tempdir().unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
     eval_at(source, dir.path())
