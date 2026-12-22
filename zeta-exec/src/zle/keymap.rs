@@ -609,7 +609,7 @@ fn shell_quote(s: &str) -> std::borrow::Cow<'_, str> {
     let quoted = crate::expansion::display_quoted(s.as_bytes(), true, false);
     String::from_utf8_lossy(&quoted).into_owned().into()
 }
-fn quote(s: &[u8]) -> String {
+pub(super) fn quote(s: &[u8]) -> String {
     let mut out = String::from("\"");
     for &b in s {
         if b >= 128 {

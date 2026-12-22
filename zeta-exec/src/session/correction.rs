@@ -130,6 +130,85 @@ fn confirm(fds: &Descriptors, old: &str, new: &str) -> io::Result<bool> {
     Ok(yes)
 }
 
+impl Shell<'_> {
+    /// ZLE applies the correction without the interactive shell's confirmation.
+    pub(crate) fn spelling_candidate(&self, typed: &str, command: bool) -> Option<String> {
+        if typed.len() > 256 {
+            return None;
+        }
+        let dvorak = self.options.contains("dvorak");
+        if let Some(parameter) = typed.strip_prefix('$') {
+            if !literal(parameter) {
+                return None;
+            }
+            let names = self
+                .parameter_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            return nearest(&names, parameter, dvorak)
+                .filter(|n| *n != parameter)
+                .map(|n| format!("${n}"));
+        }
+        // Correct each path component against the directory resolved so
+        // far. Never insert shell syntax from an unquoted directory entry.
+        if typed.contains('/') {
+            let mut dir = self.cwd.clone();
+            let mut result = Vec::new();
+            let mut parts = typed.split('/').peekable();
+            while let Some(part) = parts.next() {
+                if part.is_empty() {
+                    if result.is_empty() {
+                        dir = std::path::PathBuf::from(std::path::MAIN_SEPARATOR_STR);
+                    }
+                    result.push(String::new());
+                    continue;
+                }
+                if !literal(part) {
+                    return None;
+                }
+                let next = if dir.join(part).exists() {
+                    part.to_owned()
+                } else {
+                    let names = dir
+                        .read_dir()
+                        .ok()?
+                        .take(16384)
+                        .flatten()
+                        .filter(|e| parts.peek().is_none() || e.path().is_dir())
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .filter(|s| literal(s) && s != "." && s != "..")
+                        .collect();
+                    nearest(&names, part, dvorak)?.clone()
+                };
+                dir.push(&next);
+                result.push(next);
+            }
+            let corrected = result.join("/");
+            return (corrected != typed).then_some(corrected);
+        }
+        if !literal(typed) {
+            return None;
+        }
+        let candidates = Candidates::default();
+        let mut names = candidates.files(self).clone();
+        if command {
+            names.extend(candidates.commands(self).iter().cloned());
+            names.extend(
+                self.aliases
+                    .keys()
+                    .chain(self.global_aliases.keys())
+                    .filter_map(|s| std::str::from_utf8(s).ok())
+                    .filter(|s| literal(s))
+                    .map(str::to_owned),
+            );
+        }
+        nearest(&names, typed, dvorak)
+            .filter(|s| *s != typed)
+            .cloned()
+    }
+}
+
 impl Candidates {
     fn commands(&self, sh: &Shell<'_>) -> &BTreeSet<String> {
         self.commands.get_or_init(|| {

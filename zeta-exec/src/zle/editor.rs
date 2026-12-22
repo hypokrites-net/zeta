@@ -111,6 +111,7 @@ pub(super) struct Memory {
     pub stack: Vec<(Vec<u8>, usize)>,
     vi_search: Option<(String, bool)>,
     pub last_search: String,
+    pub local_history: bool,
     registers: BTreeMap<char, (Vec<char>, bool)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -153,6 +154,16 @@ pub(crate) struct Editor {
     pub(super) pushed_keys: Vec<Vec<u8>>,
     pub(super) prebuffer: String,
     pub(super) numeric: Option<i32>,
+    pub(super) radix: u32,
+    // argument-base resets the accumulator even inside a wrapper widget.
+    pub(super) first_digit: bool,
+    pub(super) prefix: bool,
+    pub(super) recursion: usize,
+    pub(super) prompts: Option<(String, String)>,
+    pub(super) prompt_status: i32,
+    pub(super) vared_prompts: Option<(String, String)>,
+    pub(super) shown_list: String,
+    pub(super) end_list: bool,
     pub(super) result: Outcome,
     pub(super) combining: bool,
     pub(super) ignore_eof: bool,
@@ -206,7 +217,7 @@ pub(crate) struct Editor {
     goal_col: Option<usize>,
     remaining_lines: i32,
     dispatch: Dispatch,
-    bell_requested: bool,
+    pub(super) bell_requested: bool,
 }
 #[derive(Clone)]
 struct ViChange {
@@ -272,6 +283,15 @@ impl Editor {
             queued: 0,
             pushed_keys: vec![],
             numeric: None,
+            radix: 10,
+            first_digit: false,
+            prefix: false,
+            recursion: 0,
+            prompts: None,
+            prompt_status: 0,
+            vared_prompts: None,
+            shown_list: String::new(),
+            end_list: false,
             result: Outcome::Editing,
             combining: false,
             ignore_eof: false,
@@ -445,6 +465,17 @@ impl Editor {
             "MARK" => l.mark.to_string(),
             "HISTNO" => l.event.to_string(),
             "NUMERIC" => self.numeric?.to_string(),
+            "REGION_ACTIVE" => self
+                .visual
+                .map_or(0, |line| if line { 2 } else { 1 })
+                .to_string(),
+            "ZLE_RECURSIVE" => self.recursion.to_string(),
+            "CUTBUFFER" => self
+                .memory
+                .ring
+                .front()
+                .map(|(text, _)| text.iter().collect())
+                .unwrap_or_default(),
             "UNDO_CHANGE_NO" => (self.undo.len()
                 + usize::from(self.base.as_ref().is_some_and(|b| b.text != l.text)))
             .to_string(),
@@ -463,7 +494,13 @@ impl Editor {
         };
         let num = matches!(
             name,
-            "CURSOR" | "MARK" | "HISTNO" | "NUMERIC" | "UNDO_CHANGE_NO"
+            "CURSOR"
+                | "MARK"
+                | "HISTNO"
+                | "NUMERIC"
+                | "REGION_ACTIVE"
+                | "ZLE_RECURSIVE"
+                | "UNDO_CHANGE_NO"
         );
         Some(Parameter {
             numeric_value: if num {
@@ -474,7 +511,12 @@ impl Editor {
             data: Data::Scalar(s.into_bytes()),
             readonly: matches!(
                 name,
-                "WIDGET" | "LASTWIDGET" | "PREBUFFER" | "KEYMAP" | "UNDO_CHANGE_NO"
+                "WIDGET"
+                    | "LASTWIDGET"
+                    | "PREBUFFER"
+                    | "KEYMAP"
+                    | "ZLE_RECURSIVE"
+                    | "UNDO_CHANGE_NO"
             ),
             number: if num {
                 Numeric::Integer(10)
@@ -500,7 +542,15 @@ impl Editor {
         }
         if !matches!(
             name,
-            "BUFFER" | "LBUFFER" | "RBUFFER" | "CURSOR" | "MARK" | "NUMERIC" | "HISTNO"
+            "BUFFER"
+                | "LBUFFER"
+                | "RBUFFER"
+                | "CURSOR"
+                | "MARK"
+                | "NUMERIC"
+                | "HISTNO"
+                | "REGION_ACTIVE"
+                | "CUTBUFFER"
         ) {
             return None;
         }
@@ -524,6 +574,11 @@ impl Editor {
             "CURSOR" => l.cursor = p.min(l.text.len()),
             "MARK" => l.mark = p.min(l.text.len()),
             "NUMERIC" => self.numeric = Some(n),
+            "REGION_ACTIVE" => self.visual = (n != 0).then_some(n == 2),
+            "CUTBUFFER" => {
+                self.memory.ring.pop_front();
+                self.memory.ring.push_front((s.chars().collect(), false));
+            }
             "HISTNO" => {
                 if !self.visit(h, p) {
                     return Some(Err(Fault::error("no such history event")));

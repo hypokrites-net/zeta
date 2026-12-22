@@ -33,6 +33,10 @@ impl Editor {
         let mut skipped = false;
         loop {
             at = match h.search(Some(at), b"", dir) {
+                Some(e) if self.memory.local_history && e.foreign => {
+                    at = e.number;
+                    continue;
+                }
                 Some(e) => e.number,
                 None if forward && at != self.current => self.current,
                 None => return skipped.then_some(!h.beep),
@@ -59,6 +63,9 @@ impl Editor {
         let mut at = self.line.event;
         while let Some(e) = h.search(Some(at), prefix.unwrap_or("").as_bytes(), dir) {
             at = e.number;
+            if self.memory.local_history && e.foreign {
+                continue;
+            }
             if prefix.is_none_or(|p| e.command.starts_with(p.as_bytes())) {
                 return self.visit(h, at);
             }
@@ -98,6 +105,7 @@ impl Editor {
         let mut candidates: Vec<_> =
             h.entries()
                 .iter()
+                .filter(|e| !self.memory.local_history || !e.foreign)
                 .map(|e| {
                     self.drafts.get(&e.number).cloned().unwrap_or_else(|| {
                         Line::new(&String::from_utf8_lossy(&e.command), e.number)
@@ -218,6 +226,9 @@ impl Editor {
         let mut n = self.count();
         while let Some(e) = h.search(Some(at), q, dir) {
             at = e.number;
+            if self.memory.local_history && e.foreign {
+                continue;
+            }
             if !anchored || e.command.starts_with(q) {
                 n = n.saturating_sub(1);
                 if n == 0 {
