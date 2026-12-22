@@ -321,9 +321,13 @@ impl Shell<'_> {
         if !std::mem::take(&mut self.window_stale) && !changed {
             return;
         }
-        for (name, size) in [("COLUMNS", size.0), ("LINES", size.1)] {
+        let kept = self.window_kept;
+        for (name, size, kept) in [("COLUMNS", size.0, kept[0]), ("LINES", size.1, kept[1])] {
             let mut p = self.current(name);
             if p.unset || p.hide_special || p.reference_depth.is_some() {
+                continue;
+            }
+            if kept && matches!(p.numeric_value, Some(crate::arithmetic::Number::Int(1..))) {
                 continue;
             }
             let value = size as i64;
@@ -337,6 +341,39 @@ impl Shell<'_> {
             p.data = crate::Data::Scalar(text.into_bytes());
             // Digits hold no NUL, the only text an export refuses.
             let _ = self.store_single(name, p);
+        }
+    }
+    /// Take the terminal's size at startup (Src/init.c, setupvals). A size in
+    /// the environment of a noninteractive shell stays.
+    pub(crate) fn start_window(&mut self, size: Option<(usize, usize)>) {
+        if !self.options.contains("interactive") {
+            self.window_kept = ["COLUMNS", "LINES"].map(|name| {
+                self.environment
+                    .get(name)
+                    .and_then(|v| v.to_str()?.trim_start().parse::<i64>().ok())
+                    .is_some_and(|n| n > 0)
+            });
+        }
+        if let Some(size) = size {
+            self.editor_dimensions(size);
+        }
+    }
+    /// A foreground job ended: the terminal's size applies at once, also over
+    /// a value the user assigned (Src/signals.c and Src/jobs.c call
+    /// adjustwinsize(0) when the shell takes the terminal back). A shell in
+    /// another program leaves it to the next prompt's own terminal.
+    pub(crate) fn refresh_window(&mut self) {
+        self.window_stale = true;
+        if let Some(size) = self.window_source.and_then(|read| read()) {
+            self.editor_dimensions(size);
+        }
+    }
+    /// The same for a job that ran without a process group of its own: every
+    /// job on Windows, and those of a noninteractive shell with MONITOR. The
+    /// stages of a pipeline are one job. A subshell runs without MONITOR.
+    pub(crate) fn ungrouped_job_ended(&mut self) {
+        if self.options.contains("monitor") && !self.in_pipeline {
+            self.refresh_window();
         }
     }
     fn setting(&mut self, name: &str, default: &str) -> String {

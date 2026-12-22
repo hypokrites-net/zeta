@@ -74,12 +74,16 @@ impl Console {
         Ok(())
     }
     pub(super) fn dimensions(&self) -> io::Result<(usize, usize)> {
-        let mut ws = MaybeUninit::<libc::winsize>::uninit();
-        let size = unsafe {
-            check(libc::ioctl(0, libc::TIOCGWINSZ, ws.as_mut_ptr()))?;
-            ws.assume_init()
-        };
-        Ok(window_size(size.ws_col, size.ws_row))
+        dimensions_of(0)
+    }
+    /// The size of the shell's terminal, found as init_io (Src/init.c) does:
+    /// standard input, standard output, then the controlling terminal.
+    pub(crate) fn window() -> Option<(usize, usize)> {
+        use std::os::fd::AsRawFd;
+        dimensions_of(0)
+            .or_else(|_| dimensions_of(1))
+            .or_else(|_| dimensions_of(std::fs::File::open("/dev/tty")?.as_raw_fd()))
+            .ok()
     }
     pub(super) fn input(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         let start = Instant::now();
@@ -262,6 +266,16 @@ fn suspend_character_typed_between_prompts_stays_input_until_a_child_starts() {
     assert_eq!(modes(fd).c_cc[libc::VSUSP], 0x1a);
     assert_eq!(modes(fd).c_lflag & libc::ICANON, libc::ICANON);
     assert_eq!(modes(fd).c_iflag & libc::IXON, libc::IXON);
+}
+
+fn dimensions_of(fd: libc::c_int) -> io::Result<(usize, usize)> {
+    let mut ws = MaybeUninit::<libc::winsize>::uninit();
+    // SAFETY: ws is writable for a winsize and read only after success.
+    let size = unsafe {
+        check(libc::ioctl(fd, libc::TIOCGWINSZ, ws.as_mut_ptr()))?;
+        ws.assume_init()
+    };
+    Ok(window_size(size.ws_col, size.ws_row))
 }
 
 /// A pty that was never sized reports 0x0. Like zsh, which keeps its
