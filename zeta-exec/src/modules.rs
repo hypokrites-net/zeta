@@ -218,32 +218,7 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
         &["b:log", "p:watch", "p:WATCH", "p:WATCHFMT", "p:LOGCHECK"],
         true,
     ),
-    (
-        "zsh/zftp",
-        &[
-            "b:zftp",
-            "p:ZFTP_HOST",
-            "p:ZFTP_PORT",
-            "p:ZFTP_IP",
-            "p:ZFTP_SYSTEM",
-            "p:ZFTP_USER",
-            "p:ZFTP_ACCOUNT",
-            "p:ZFTP_PWD",
-            "p:ZFTP_TYPE",
-            "p:ZFTP_MODE",
-            "p:ZFTP_SESSION",
-            "p:ZFTP_CODE",
-            "p:ZFTP_REPLY",
-            "p:ZFTP_TMOUT",
-            "p:ZFTP_VERBOSE",
-            "p:ZFTP_PREFS",
-            "p:ZFTP_FILE",
-            "p:ZFTP_TRANSFER",
-            "p:ZFTP_COUNT",
-            "p:ZFTP_SIZE",
-        ],
-        true,
-    ),
+    ("zsh/zftp", &["b:zftp"], true),
     ("zsh/zle", &["b:bindkey", "b:vared", "b:zle"], true),
     ("zsh/zleparameter", &["p:widgets", "p:keymaps"], true),
     ("zsh/zprof", &["b:zprof"], true),
@@ -1694,6 +1669,8 @@ impl Shell<'_> {
     fn note_module_loaded(&mut self, module: &str) {
         if module == "zsh/watch" {
             self.install_watch_defaults();
+        } else if module == "zsh/zftp" {
+            self.install_ftp_defaults();
         }
     }
 

@@ -9136,7 +9136,7 @@ fn network_ftp_responder() {
     assert_eq!(
         out,
         format!(
-            "127.0.0.1:{port}\nguest\n********\ncwd=/\n127.0.0.1 {port} guest I /\ncwd=/sub\n/sub\nother\nI\nS\nlong a\na\n6 20260405121314\ndata\r\na 6\ndata\r\na 6\ncwd=\n221 221 bye\nclosed\n"
+            "127.0.0.1:{port}\nguest\n\ncwd=/\n127.0.0.1 {port} guest I /\ncwd=/sub\n/sub\nother\nI\nS\nlong a\na\n6 20260405121314\ndata\r\na 6\ndata\r\na 6\ncwd=\n221 221 bye\nclosed\n"
         ),
         "{commands:?}"
     );

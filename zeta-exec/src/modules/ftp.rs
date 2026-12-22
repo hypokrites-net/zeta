@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, IsTerminal, Read},
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     sync::Mutex,
     time::Duration,
@@ -19,7 +19,8 @@ pub(super) struct Sessions {
     names: Vec<String>,
     sessions: BTreeMap<String, Session>,
     code: String,
-    reply: String,
+    reply: Option<String>,
+    initialized: bool,
 }
 impl Default for Sessions {
     fn default() -> Self {
@@ -28,7 +29,8 @@ impl Default for Sessions {
             names: vec!["default".into()],
             sessions: BTreeMap::from([("default".into(), Session::default())]),
             code: String::new(),
-            reply: String::new(),
+            reply: None,
+            initialized: false,
         }
     }
 }
@@ -36,11 +38,8 @@ impl Sessions {
     pub(super) fn parameter(&self, n: &str) -> Option<Data> {
         let value = match n {
             "ZFTP_SESSION" => &self.current,
-            "ZFTP_CODE" => &self.code,
-            "ZFTP_REPLY" => &self.reply,
-            "ZFTP_VERBOSE" => "450",
-            "ZFTP_PREFS" => "PS",
-            "ZFTP_TMOUT" => "60",
+            "ZFTP_CODE" if !self.code.is_empty() => &self.code,
+            "ZFTP_REPLY" => self.reply.as_ref()?,
             _ => self
                 .sessions
                 .get(&self.current)?
@@ -72,17 +71,92 @@ struct Progress<'a> {
     size: Option<u64>,
 }
 struct Client<'a> {
+    name: &'static str,
+    notices: Vec<Fault>,
     progress: &'a mut dyn FnMut(&Progress<'_>),
     session: &'a mut Session,
     code: &'a mut String,
-    reply: &'a mut String,
+    reply: &'a mut Option<String>,
     fds: &'a Descriptors,
     timeout: Option<Duration>,
     prefs: String,
     verbose: String,
 }
+fn error(name: &'static str, message: impl Into<String>) -> Fault {
+    Fault {
+        builtin: Some(name),
+        ..Fault::error(message.into())
+    }
+}
+
+// Validate before looking at connection state. Keep the diagnostic name
+// with the arity so aliases report the spelling used by the caller.
+fn subcommand(cmd: &str, count: usize) -> Result<(&'static str, bool)> {
+    macro_rules! commands {
+        ($($word:literal => $range:expr, $connected:expr;)*) => {
+            match cmd {
+                $($word => {
+                    if !($range).contains(&count) {
+                        return Err(error("zftp", format!("wrong no. of arguments for {cmd}")));
+                    }
+                    Ok((concat!("zftp ", $word), $connected))
+                })*
+                _ => Err(error("zftp", format!("no such subcommand: {cmd}"))),
+            }
+        };
+    }
+    commands! {
+        "open" => 0..=4, false;
+        "params" => 0..=4, false;
+        "test" => 0..=0, false;
+        "session" => 0..=1, false;
+        "rmsession" => 0..=1, false;
+        "local" => 0.., false;
+        "login" => 0..=3, true;
+        "user" => 0..=3, true;
+        "cd" => 1..=1, true;
+        "cdup" => 0..=0, true;
+        "dir" => 0.., true;
+        "ls" => 0.., true;
+        "type" => 0..=1, true;
+        "ascii" => 0..=0, true;
+        "binary" => 0..=0, true;
+        "mode" => 0..=1, true;
+        "remote" => 1.., true;
+        "get" => 1.., true;
+        "getat" => 2..=2, true;
+        "put" => 1.., true;
+        "putat" => 2..=2, true;
+        "append" => 1.., true;
+        "appendat" => 2..=2, true;
+        "delete" => 1.., true;
+        "mkdir" => 1..=1, true;
+        "rmdir" => 1..=1, true;
+        "rename" => 2..=2, true;
+        "quote" => 1.., true;
+        "site" => 1.., true;
+        "close" => 0..=0, true;
+        "quit" => 0..=0, true;
+    }
+}
 fn invalid() -> Fault {
     Fault::error("zftp: invalid arguments")
+}
+fn address_parts(address: &str) -> Result<(&str, Option<&str>)> {
+    if let Some(rest) = address.strip_prefix('[') {
+        if let Some((host, suffix)) = rest.split_once(']') {
+            if suffix.is_empty() {
+                return Ok((host, None));
+            }
+            if let Some(port) = suffix.strip_prefix(':') {
+                return Ok((host, Some(port)));
+            }
+        }
+        return Err(error("zftp open", format!("Invalid host format: {rest}")));
+    }
+    Ok(address
+        .split_once(':')
+        .map_or((address, None), |(h, p)| (h, Some(p))))
 }
 fn connect(addr: SocketAddr, timeout: Option<Duration>) -> io::Result<TcpStream> {
     let s = if let Some(t) = timeout {
@@ -94,13 +168,46 @@ fn connect(addr: SocketAddr, timeout: Option<Duration>) -> io::Result<TcpStream>
     s.set_write_timeout(timeout)?;
     Ok(s)
 }
+// The fork retains at most 255 bytes of each control line. Drain the
+// remainder so that a long line cannot become the next command's reply.
+// Bound total work as well as retained bytes for unterminated messages.
+fn reply_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<(String, bool)> {
+    let mut line = Vec::with_capacity(255);
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok((String::from_utf8_lossy(&line).into_owned(), true));
+        }
+        let end = buf.iter().position(|&b| b == b'\n');
+        let len = end.unwrap_or(buf.len());
+        let used = len + usize::from(end.is_some());
+        *budget = budget
+            .checked_sub(used)
+            .ok_or_else(|| error("zftp", "FTP reply too long"))?;
+        line.extend_from_slice(&buf[..len.min(255 - line.len())]);
+        reader.consume(used);
+        if end.is_some() {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok((String::from_utf8_lossy(&line).into_owned(), false));
+        }
+    }
+}
+
+// Outside the wire range of three digit codes.
+const DISCONNECTED: u16 = 1000;
+
 impl Client<'_> {
+    fn reply(&self) -> &str {
+        self.reply.as_deref().unwrap_or_default()
+    }
     fn command(&mut self, line: &str) -> Result<u16> {
         if line.contains(['\r', '\n', '\0']) {
             return Err(invalid());
         }
         let result = self.exchange(line);
-        if result.is_err() || matches!(result, Ok(421)) {
+        if result.is_err() || matches!(result, Ok(DISCONNECTED)) {
             self.session.clear();
         }
         result
@@ -120,43 +227,58 @@ impl Client<'_> {
                 .get_mut()
                 .write_all(format!("{line}\r\n").as_bytes())?;
         }
-        let mut prefix = String::new();
+        let mut multiline = false;
+        let mut budget = 1024 * 1024;
         for _ in 0..1024 {
-            let mut bytes = Vec::new();
-            (&mut *reader).take(8192).read_until(b'\n', &mut bytes)?;
-            if bytes.last() != Some(&b'\n') {
-                return Err(Fault::error("invalid or incomplete FTP reply"));
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            let text = text.trim_end_matches(['\r', '\n']);
-            if prefix.is_empty() {
-                prefix = text
+            let (text, eof) = reply_line(&mut *reader, &mut budget)?;
+            let last = if multiline {
+                text.strip_prefix(self.code.as_str())
+                    .is_some_and(|s| s.starts_with(' '))
+            } else {
+                let Some(code) = text
                     .get(..3)
                     .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-                    .ok_or_else(|| Fault::error("invalid FTP reply"))?
-                    .into();
-            }
-            let last = text
-                .strip_prefix(&prefix)
-                .is_some_and(|s| s.is_empty() || s.starts_with(' '));
-            if self.verbose.contains(&prefix[..1]) {
+                else {
+                    *self.reply = Some(String::new());
+                    return Ok(DISCONNECTED);
+                };
+                code.clone_into(self.code);
+                text.as_bytes().get(3) != Some(&b'-')
+            };
+            if self.verbose.contains(&self.code[..1]) {
                 writeln!(platform::file(self.fds, 2)?, "{text}")?;
             } else if !last && self.verbose.contains('0') {
-                writeln!(
-                    platform::file(self.fds, 2)?,
-                    "{}",
-                    text.strip_prefix(&prefix)
-                        .and_then(|s| s.strip_prefix('-'))
-                        .unwrap_or(text)
-                )?;
+                let body = text
+                    .strip_prefix(self.code.as_str())
+                    .and_then(|s| s.strip_prefix('-'))
+                    .or_else(|| text.strip_prefix("    "))
+                    .unwrap_or(&text);
+                writeln!(platform::file(self.fds, 2)?, "{body}")?;
             }
-            if last {
-                *self.reply = text.into();
-                *self.code = prefix;
-                return self.code.parse().map_err(|_| invalid());
+            multiline = !last;
+            if last || eof {
+                let code = self.code.parse().map_err(|_| invalid())?;
+                *self.reply = Some(text);
+                if eof || code == 421 {
+                    if line != "QUIT" {
+                        self.notices
+                            .push(error("zftp", "remote server has closed connection"));
+                    }
+                    return Ok(DISCONNECTED);
+                }
+                if code != 120 {
+                    return Ok(code);
+                }
+                let message = self
+                    .reply
+                    .as_deref()
+                    .and_then(|s| s.get(4..))
+                    .unwrap_or_default();
+                self.notices
+                    .push(error("zftp", format!("delay expected, waiting: {message}")));
             }
         }
-        Err(Fault::error("FTP reply too long"))
+        Err(error("zftp", "FTP reply too long"))
     }
     fn ok(&mut self, line: &str) -> Result<bool> {
         Ok(self.command(line)? / 100 == 2)
@@ -164,28 +286,25 @@ impl Client<'_> {
     fn set(&mut self, key: &str, val: impl ToString) {
         self.session.vars.insert(key.into(), val.to_string());
     }
-    fn pwd(&mut self) -> Result<()> {
-        if !self.prefs.contains('D') && self.ok("PWD")? {
-            let text = self.reply.get(4..).unwrap_or("");
-            let path = if let Some(rest) = text.strip_prefix('"') {
-                let mut path = String::new();
-                let mut chars = rest.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '"' {
-                        if chars.peek() != Some(&'"') {
-                            break;
-                        }
-                        chars.next();
-                    }
-                    path.push(c);
-                }
-                path
-            } else {
-                text.into()
-            };
-            self.set("PWD", path);
+    fn pwd(&mut self) -> Result<bool> {
+        if self.prefs.contains('D') {
+            return Ok(false);
         }
-        Ok(())
+        if self.command("PWD")? >= 300 {
+            self.session.vars.remove("PWD");
+            return Ok(false);
+        }
+        let text = self.reply().get(4..).unwrap_or("").trim_start_matches(' ');
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let path = if let Some(rest) = text.strip_prefix('"') {
+            rest.split('"').next().unwrap_or_default()
+        } else {
+            text.split(' ').next().unwrap_or_default()
+        };
+        self.set("PWD", path.to_owned());
+        Ok(true)
     }
     fn login(&mut self, args: &[String]) -> Result<i32> {
         let [user, ..] = args else {
@@ -239,7 +358,9 @@ impl Client<'_> {
         };
         for _ in 0..8192 {
             let mut b = [0];
-            input.read_exact(&mut b)?;
+            if input.read(&mut b)? == 0 {
+                return String::from_utf8(buf).map_err(|_| invalid());
+            }
             if b[0] == b'\n' {
                 return String::from_utf8(buf).map_err(|_| invalid());
             }
@@ -250,31 +371,23 @@ impl Client<'_> {
         Err(invalid())
     }
     fn open(&mut self, args: &[String]) -> Result<i32> {
-        let mut values = if args.is_empty() {
+        let values = if args.is_empty() {
             self.session.params.clone()
         } else {
             args.to_vec()
         };
-        if values.is_empty() || values.len() > 4 {
-            return Err(invalid());
-        }
-        for (index, v) in values.iter_mut().enumerate() {
-            if let Some(prompt) = v.strip_prefix('?') {
-                write!(platform::file(self.fds, 2)?, "{prompt}")?;
-                *v = self.input(index == 2)?
-            } else if v.starts_with('\\') {
-                v.remove(0);
-            }
-        }
-        let address = &values[0];
-        let (host, port) = match address.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h, net::port(p)?),
-            _ => (address.as_str(), 21),
+        let Some(address) = values.first() else {
+            return Err(error(self.name, "no host specified"));
         };
-        let host = host.trim_matches(['[', ']']);
         if self.session.control.is_some() {
             self.close()?;
         }
+        let (host, service) = address_parts(address)?;
+        let port = match service {
+            Some(p) => net::port(p)
+                .map_err(|_| error(self.name, format!("Can't find port for service `{p}'")))?,
+            None => 21,
+        };
         let mut connected = Err(io::Error::from(io::ErrorKind::AddrNotAvailable));
         for addr in (host, port).to_socket_addrs()? {
             connected = connect(addr, self.timeout);
@@ -287,42 +400,37 @@ impl Client<'_> {
         self.set("HOST", host);
         self.set("PORT", port);
         self.set("MODE", "S");
-        self.set("TYPE", "A");
         self.session.control = Some(Arc::new(Mutex::new(BufReader::new(stream))));
-        let mut greeting = self.command("")?;
-        if greeting == 120 {
-            greeting = self.command("")?
-        }
-        if greeting != 220 {
+        if self.command("")? >= 400 {
             self.session.clear();
             return Ok(1);
         }
+        if values.len() == 1 {
+            return Ok(0);
+        }
+        self.set("TYPE", "A");
         if !self.prefs.contains('D') && self.ok("SYST")? {
-            let system = self.reply.get(4..).unwrap_or("").to_string();
+            let system = self.reply().get(4..).unwrap_or("").to_string();
             if system.to_ascii_uppercase().starts_with("UNIX TYPE: L8") {
                 self.set("TYPE", "I")
             }
             self.set("SYSTEM", system);
         }
-        if values.len() > 1 {
-            self.login(&values[1..])
-        } else {
-            Ok(0)
-        }
+        self.login(&values[1..])
     }
     fn close(&mut self) -> Result<i32> {
         if self.session.control.is_none() {
             return Ok(0);
         }
-        let r = self.ok("QUIT");
+        let _ = self.command("QUIT");
         self.session.clear();
-        Ok(i32::from(!r?))
+        Ok(0)
     }
     fn test(&mut self) -> Result<i32> {
         let Some(control) = &self.session.control else {
             return Ok(1);
         };
-        let closed = {
+        let readable = {
             let reader = control.lock().map_err(|_| invalid())?;
             let s = reader.get_ref();
             s.set_nonblocking(true)?;
@@ -333,10 +441,11 @@ impl Client<'_> {
                 _ => true,
             }
         };
-        if closed {
-            let _ = self.command("");
-            self.session.clear();
-            return Ok(2);
+        if readable {
+            self.command("")?;
+            if self.session.control.is_none() {
+                return Ok(2);
+            }
         }
         Ok(0)
     }
@@ -344,7 +453,7 @@ impl Client<'_> {
     fn passive(&mut self, mut peer: SocketAddr) -> Result<Option<TcpStream>> {
         let port = if peer.is_ipv4() && self.command("PASV")? == 227 {
             let fields = self
-                .reply
+                .reply()
                 .split_once('(')
                 .and_then(|(_, s)| s.split_once(')'))
                 .ok_or_else(invalid)?
@@ -358,7 +467,7 @@ impl Client<'_> {
             };
             u16::from_be_bytes([hi, lo])
         } else if self.command("EPSV")? == 229 {
-            let field = self.reply.split_once('(').ok_or_else(invalid)?.1;
+            let field = self.reply().split_once('(').ok_or_else(invalid)?.1;
             field
                 .split(field.chars().next().ok_or_else(invalid)?)
                 .nth(3)
@@ -373,7 +482,7 @@ impl Client<'_> {
     }
     fn transfer(&mut self, verb: &str, arg: &str, restart: Option<u64>) -> Result<i32> {
         let listing = matches!(verb, "LIST" | "NLST");
-        let ascii = listing || self.session.vars["TYPE"] == "A";
+        let ascii = listing || self.session.vars.get("TYPE").is_none_or(|t| t == "A");
         if !self.ok(if ascii { "TYPE A" } else { "TYPE I" })? {
             return Ok(1);
         }
@@ -466,7 +575,7 @@ impl Client<'_> {
                 .filter(|m| m.is_file())
                 .map(|m| m.len())
         } else {
-            self.reply
+            self.reply()
                 .split_once('(')
                 .and_then(|(_, s)| s.split_whitespace().next()?.parse().ok())
         };
@@ -516,52 +625,91 @@ impl Client<'_> {
         Ok(i32::from(!done))
     }
     fn run(&mut self, cmd: &str, args: &[String]) -> Result<i32> {
+        if cmd != "test"
+            && self.session.control.is_some()
+            && self.test()? == 2
+            && !matches!(cmd, "open" | "params")
+        {
+            return Ok(1);
+        }
         match cmd {
-            "params" if args.len() <= 4 => {
+            "params" => {
                 if args.is_empty() {
+                    let mut out = platform::file(self.fds, 1)?;
                     for (i, v) in self.session.params.iter().enumerate() {
-                        writeln!(
-                            platform::file(self.fds, 1)?,
-                            "{}",
-                            if i == 2 { "********" } else { v }
-                        )?;
+                        if i == 2 {
+                            writeln!(out, "{}", "*".repeat(v.len()))?;
+                        } else {
+                            writeln!(out, "{v}")?;
+                        }
                     }
                     return Ok(i32::from(self.session.params.is_empty()));
                 }
-                self.session.params = if args == ["-"] { vec![] } else { args.to_vec() };
+                let mut values = Vec::new();
+                if args[0] != "-" {
+                    let prompts = ["Host: ", "User: ", "Password: ", "Account: "];
+                    for (i, arg) in args.iter().enumerate() {
+                        let value = if let Some(prompt) = arg.strip_prefix('?') {
+                            if platform::file(self.fds, 0)?.is_terminal() {
+                                write!(
+                                    platform::file(self.fds, 2)?,
+                                    "{}",
+                                    if prompt.is_empty() {
+                                        prompts[i]
+                                    } else {
+                                        prompt
+                                    }
+                                )?;
+                            }
+                            self.input(i == 2)?
+                        } else {
+                            arg.strip_prefix('\\').unwrap_or(arg).to_owned()
+                        };
+                        values.push(value);
+                    }
+                }
+                self.session.params = values;
                 return Ok(0);
             }
             "open" => return self.open(args),
-            "close" if args.is_empty() => return self.close(),
-            "test" if args.is_empty() => return self.test(),
+            "close" | "quit" => return self.close(),
+            "test" => return self.test(),
             _ if self.session.control.is_none() => return Ok(1),
-            "site" if !args.is_empty() => {
-                return Ok(i32::from(!self.ok(&format!("SITE {}", args.join(" ")))?));
+            "site" => {
+                return Ok(i32::from(
+                    self.command(&format!("SITE {}", args.join(" ")))? >= 300,
+                ));
             }
-            "remote" if !args.is_empty() => {
-                for path in args {
+            "remote" => {
+                let mut status = 0;
+                'files: for path in args {
                     let mut fields = Vec::new();
                     for verb in ["SIZE", "MDTM"] {
                         let code = self.command(&format!("{verb} {path}"))?;
-                        if code != 213 {
-                            return Ok(if matches!(code, 500 | 502 | 504) {
-                                2
+                        match code {
+                            500..=504 => return Ok(2),
+                            DISCONNECTED | 530 => return Ok(1),
+                            550 => {
+                                status = 1;
+                                continue 'files;
+                            }
+                            _ => {}
+                        }
+                        let text = self.reply().get(4..).unwrap_or_default();
+                        fields.push(if code >= 300 {
+                            if verb == "SIZE" {
+                                "-1".into()
                             } else {
-                                1
-                            });
-                        }
-                        let field = self
-                            .reply
-                            .get(4..)
-                            .and_then(|s| s.split('.').next())
-                            .ok_or_else(invalid)?;
-                        if field.is_empty()
-                            || !field.bytes().all(|b| b.is_ascii_digit())
-                            || verb == "MDTM" && field.len() != 14
-                        {
-                            return Err(invalid());
-                        }
-                        fields.push(field.to_owned());
+                                String::new()
+                            }
+                        } else if verb == "SIZE" {
+                            text.split_ascii_whitespace()
+                                .next()
+                                .unwrap_or("0")
+                                .to_owned()
+                        } else {
+                            text.to_owned()
+                        });
                     }
                     let mut out = platform::file(self.fds, 1)?;
                     if args.len() > 1 {
@@ -569,8 +717,9 @@ impl Client<'_> {
                     }
                     writeln!(out, "{}", fields.join(" "))?;
                 }
+                return Ok(status);
             }
-            "getat" | "putat" | "appendat" if args.len() == 2 => {
+            "getat" | "putat" | "appendat" => {
                 let verb = match cmd {
                     "getat" => "RETR",
                     "putat" => "STOR",
@@ -584,21 +733,20 @@ impl Client<'_> {
             }
             "login" | "user" if args.is_empty() => return self.login(&[self.input(false)?]),
             "login" | "user" => return self.login(args),
-            "cd" | "cdup" if args.len() == usize::from(cmd == "cd") => {
-                let line = if cmd == "cdup" {
+            "cd" | "cdup" => {
+                let line = if cmd == "cdup" || matches!(args[0].as_str(), ".." | "../") {
                     "CDUP".into()
                 } else {
                     format!("CWD {}", args[0])
                 };
-                if !self.ok(&line)? {
-                    return Ok(1);
-                }
-                self.pwd()?;
+                return Ok(i32::from(self.command(&line)? >= 300 || !self.pwd()?));
             }
-            "type" | "mode" if args.len() <= 1 => {
+            "type" | "mode" => {
                 let key = cmd.to_ascii_uppercase();
                 let Some(arg) = args.first() else {
-                    writeln!(platform::file(self.fds, 1)?, "{}", self.session.vars[&key])?;
+                    let default = if cmd == "type" { "A" } else { "S" };
+                    let value = self.session.vars.get(&key).map_or(default, String::as_str);
+                    writeln!(platform::file(self.fds, 1)?, "{value}")?;
                     return Ok(0);
                 };
                 let value = arg.to_ascii_uppercase();
@@ -606,17 +754,26 @@ impl Client<'_> {
                     ("type", "A" | "I") => self.set("TYPE", value),
                     ("type", "B") => self.set("TYPE", "I"),
                     ("mode", "S" | "B") => {
-                        if !self.ok(&format!("MODE {value}"))? {
+                        if self.command(&format!("MODE {value}"))? >= 300 {
                             return Ok(1);
                         }
                         self.set("MODE", value)
                     }
-                    _ => return Err(invalid()),
+                    _ => {
+                        let mut bad = arg.clone();
+                        if cmd == "mode"
+                            && let Some(first) = bad.get_mut(..1)
+                        {
+                            first.make_ascii_uppercase();
+                        }
+                        return Err(error(
+                            self.name,
+                            format!("transfer {cmd} {bad} not recognised"),
+                        ));
+                    }
                 }
             }
-            "ascii" | "binary" if args.is_empty() => {
-                self.set("TYPE", if cmd == "ascii" { "A" } else { "I" })
-            }
+            "ascii" | "binary" => self.set("TYPE", if cmd == "ascii" { "A" } else { "I" }),
             "dir" | "ls" => {
                 return self.transfer(
                     if cmd == "dir" { "LIST" } else { "NLST" },
@@ -624,7 +781,7 @@ impl Client<'_> {
                     None,
                 );
             }
-            "get" | "put" | "append" if !args.is_empty() => {
+            "get" | "put" | "append" => {
                 let verb = match cmd {
                     "get" => "RETR",
                     "put" => "STOR",
@@ -636,28 +793,31 @@ impl Client<'_> {
                     }
                 }
             }
-            "rename" if args.len() == 2 => {
-                if self.command(&format!("RNFR {}", args[0]))? != 350
+            "rename" => {
+                if self.command(&format!("RNFR {}", args[0]))? / 100 != 3
                     || !self.ok(&format!("RNTO {}", args[1]))?
                 {
                     return Ok(1);
                 }
             }
-            "delete" | "mkdir" | "rmdir"
-                if args.len() == 1 || cmd == "delete" && !args.is_empty() =>
-            {
+            "delete" | "mkdir" | "rmdir" => {
                 let verb = match cmd {
                     "delete" => "DELE",
                     "mkdir" => "MKD",
                     _ => "RMD",
                 };
+                let mut failed = false;
                 for arg in args {
-                    if !self.ok(&format!("{verb} {arg}"))? {
-                        return Ok(1);
+                    failed |= self.command(&format!("{verb} {arg}"))? >= 300;
+                    if self.session.control.is_none() {
+                        break;
                     }
                 }
+                return Ok(i32::from(failed));
             }
-            "quote" if !args.is_empty() => return Ok(i32::from(!self.ok(&args.join(" "))?)),
+            "quote" => {
+                return Ok(i32::from(self.command(&args.join(" "))? >= 300));
+            }
             _ => return Err(invalid()),
         }
         Ok(0)
@@ -751,20 +911,87 @@ fn download(
 }
 
 impl Shell<'_> {
+    pub(super) fn install_ftp_defaults(&mut self) {
+        if self.modules.ftp.initialized {
+            return;
+        }
+        Arc::make_mut(&mut self.modules.ftp).initialized = true;
+        for (name, value) in [
+            ("ZFTP_VERBOSE", "450"),
+            ("ZFTP_PREFS", "PS"),
+            ("ZFTP_TMOUT", "60"),
+        ] {
+            if !self.variables.contains_key(name) && self.environment.get(name).is_none() {
+                let mut p = Parameter {
+                    data: Data::Scalar(value.as_bytes().to_vec()),
+                    ..Parameter::default()
+                };
+                if name == "ZFTP_TMOUT" {
+                    p.number = params::Numeric::Integer(10);
+                    p.numeric_value = Some(arithmetic::Number::Int(60));
+                }
+                self.variables.insert(name.into(), p);
+            }
+        }
+    }
+
     pub(super) fn zftp(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let words = args
             .iter()
             .map(|a| String::from_utf8(a.clone()).map_err(|_| invalid()))
             .collect::<Result<Vec<_>>>()?;
-        let [cmd, args @ ..] = words.as_slice() else {
-            return Err(invalid());
+        self.install_ftp_defaults();
+        let words = words.as_slice();
+        let words = if words.first().is_some_and(|w| w == "--") {
+            &words[1..]
+        } else {
+            words
         };
+        let [cmd, args @ ..] = words else {
+            return Err(error("zftp", "not enough arguments"));
+        };
+        let (fullname, needs_connection) = subcommand(cmd, args.len())?;
+        let sessions = &self.modules.ftp;
+        if needs_connection && sessions.sessions[&sessions.current].control.is_none() {
+            return Err(error(fullname, "not connected."));
+        }
+        let mut option = |name: &str| {
+            self.get(name)
+                .map(|d| String::from_utf8_lossy(&d.scalar()).into_owned())
+        };
+        let seconds = option("ZFTP_TMOUT")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_default();
+        let verbose = option("ZFTP_VERBOSE").unwrap_or_default();
+        let mut prefs = String::new();
+        for c in option("ZFTP_PREFS").as_deref().unwrap_or("PS").chars() {
+            match c.to_ascii_uppercase() {
+                'P' if prefs.contains('S') => (),
+                letter @ ('P' | 'S' | 'D') => {
+                    if !prefs.contains(letter) {
+                        prefs.push(letter);
+                    }
+                }
+                _ => {
+                    self.report_at(
+                        error("zftp", format!("preference {c} not recognized")),
+                        fds,
+                        self.line,
+                    );
+                }
+            }
+        }
         if cmd == "local" {
+            let mut status = 0;
             for i in 0..args.len().max(1) {
                 let info = if let Some(path) = args.get(i) {
-                    std::fs::metadata(self.cwd.join(path))?
+                    std::fs::metadata(self.cwd.join(path))
                 } else {
-                    platform::file(fds, 0)?.metadata()?
+                    platform::file(fds, 0)?.metadata()
+                };
+                let Ok(info) = info else {
+                    status = 1;
+                    continue;
                 };
                 let time = info
                     .modified()?
@@ -778,19 +1005,11 @@ impl Shell<'_> {
                 }
                 writeln!(out, "{} {stamp}", info.len())?;
             }
-            return Ok(0);
+            return Ok(status);
         }
-        let mut option = |name: &str| {
-            self.get(name)
-                .map(|d| String::from_utf8_lossy(&d.scalar()).into_owned())
-                .unwrap_or_default()
-        };
-        let seconds = option("ZFTP_TMOUT").parse::<u32>().map_err(|_| invalid())?;
-        let prefs = option("ZFTP_PREFS");
-        let verbose = option("ZFTP_VERBOSE");
         let mut state = self.modules.ftp.clone();
         let ftp = Arc::make_mut(&mut state);
-        if cmd == "session" && args.len() <= 1 {
+        if cmd == "session" {
             if let Some(name) = args.first() {
                 if !ftp.sessions.contains_key(name) {
                     ftp.names.push(name.clone());
@@ -806,9 +1025,6 @@ impl Shell<'_> {
             return Ok(0);
         }
         let remove = cmd == "rmsession";
-        if remove && args.len() > 1 {
-            return Err(invalid());
-        }
         let name = if remove {
             args.first().unwrap_or(&ftp.current)
         } else {
@@ -837,6 +1053,8 @@ impl Shell<'_> {
             self.run_hook("zftp_progress", &[], fds);
         };
         let mut client = Client {
+            name: fullname,
+            notices: Vec::new(),
             progress: &mut progress,
             session,
             code: &mut ftp.code,
@@ -851,6 +1069,9 @@ impl Shell<'_> {
         } else {
             client.run(cmd, args)
         };
+        for notice in client.notices {
+            self.report_at(notice, fds, self.line);
+        }
         let changed_dir = name == ftp.current
             && ((matches!(result, Ok(0))
                 && matches!(cmd.as_str(), "open" | "login" | "user" | "cd" | "cdup")
@@ -913,3 +1134,7 @@ mod tests {
         assert!(download(&b"\0\0\x02a"[..], io::sink(), false, true, |_| {}).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/ftp_net_differential.rs"]
+mod ftp_net_differential;
