@@ -2514,8 +2514,15 @@ impl Shell<'_> {
             let lines = m.list_lines(columns, types);
             if n > 0 {
                 let start = Context::new(&editor.line).range.start;
-                let (common, positions, _) =
-                    merged_match(m.groups.iter().flat_map(|g| g.entries.iter()));
+                let entries = m.groups.iter().flat_map(|g| g.entries.iter());
+                let (mut common, positions, _) = merged_match(entries.clone());
+                // Text the function set aside belongs to every match alike.
+                let ignored = entries.clone().map(|m| m.ignored_suffix.as_str());
+                let ignored = common_prefix(ignored);
+                if !ignored.is_empty() {
+                    let words = entries.map(|m| m.word.strip_suffix(ignored).unwrap_or(&m.word));
+                    common = common_prefix(words).to_owned() + ignored;
+                }
                 let pos = positions
                     .iter()
                     .map(|i| (start + i).to_string())
