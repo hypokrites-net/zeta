@@ -3888,7 +3888,9 @@ impl Shell<'_> {
                     );
                     return self.pcre_condition(&left, &pattern, fds);
                 }
-                if matches!(*operator, "=~" | "-regex-match")
+                if (*operator == "=~"
+                    || (*operator == "-regex-match"
+                        && self.modules.loaded.contains_key("zsh/regex")))
                     && self.modules.resolve('C', "regex-match")
                 {
                     let pattern = self.scalar(right, fds)?;
@@ -3971,84 +3973,19 @@ impl Shell<'_> {
         let left = params::declaration_word(left);
         self.cond_note(&[b" ", &left, b" ", operator.as_bytes(), b" ", right]);
     }
-    fn regex_condition(&mut self, text: &[u8], pattern: &[u8], fds: &Descriptors) -> Result<bool> {
-        use onig::{
-            EncodedBytes, EncodedChars, MatchParam, Regex, RegexOptions, Region, SearchOptions,
-            Syntax,
-        };
-        let mut options =
-            RegexOptions::REGEX_OPTION_MULTILINE | RegexOptions::REGEX_OPTION_SINGLELINE;
-        if !self.options.contains_id(opt!("casematch")) {
-            options |= RegexOptions::REGEX_OPTION_IGNORECASE;
-        }
-        let encoding = if self.options.contains_id(opt!("multibyte"))
-            && std::str::from_utf8(pattern).is_ok()
-            && std::str::from_utf8(text).is_ok()
-        {
-            "".encoding()
-        } else {
-            EncodedBytes::ascii(b"").encoding()
-        };
-        let re = match Regex::with_options_and_encoding(
-            EncodedBytes::from_parts(pattern, encoding),
-            options,
-            Syntax::posix_extended(),
-        ) {
-            Ok(re) => re,
-            Err(err) => {
-                self.report_at(
-                    Fault::error(format!("failed to compile regex: {err}")),
-                    fds,
-                    self.line,
-                );
-                return Ok(false);
-            }
-        };
-        let haystack = || EncodedBytes::from_parts(text, encoding);
-        let Some(start) = re
-            .search_with_param(
-                haystack(),
-                0,
-                text.len(),
-                SearchOptions::empty(),
-                None,
-                MatchParam::default(),
-            )
-            .map_err(|e| Fault::error(e.to_string()))?
-        else {
-            return Ok(false);
-        };
-        // POSIX ERE chooses the longest match at the earliest starting point.
-        let mut captures = Region::new();
-        let longest =
-            SearchOptions::from_bits_retain(RegexOptions::REGEX_OPTION_FIND_LONGEST.bits());
-        re.match_with_param(
-            haystack(),
-            start,
-            longest,
-            Some(&mut captures),
-            MatchParam::default(),
-        )
-        .map_err(|e| Fault::error(e.to_string()))?;
-
-        let spans: Vec<_> = (0..captures.len()).map(|i| captures.pos(i)).collect();
-        self.publish_captures(text, &spans, None, fds)?;
-        Ok(true)
-    }
     pub(super) fn publish_captures(
         &mut self,
         text: &[u8],
         spans: &[platform::pcre::Span],
-        output: Option<(&str, &str, bool)>,
+        pcre: bool,
         fds: &Descriptors,
     ) -> Result<()> {
-        let (scalar, array, positions) = output.unwrap_or(("MATCH", "match", true));
         let mut groups = vec![];
         let mut starts = vec![];
         let mut ends = vec![];
         let origin = i64::from(!self.options.contains_id(opt!("ksharrays")));
-        let bash = output.is_none() && self.options.contains_id(opt!("bashrematch"));
-        let multibyte = self.options.contains_id(opt!("multibyte"));
+        let bash = self.options.contains_id(opt!("bashrematch"));
+        let multibyte = self.options.contains_id(opt!("multibyte")) && !self.ascii_locale();
         let offset = |i| {
             (if multibyte {
                 String::from_utf8_lossy(&text[..i]).chars().count()
@@ -4057,19 +3994,25 @@ impl Shell<'_> {
             }) as i64
                 + origin
         };
+        // PCRE counts an unset group like an empty match at the
+        // beginning of the subject. POSIX uses -1 for both indices.
+        let missing = if pcre { (origin, origin - 1) } else { (-1, -1) };
         for (i, span) in spans.iter().enumerate() {
-            let (value, begin, end) = span.map_or((vec![], -1, -1), |(start, end)| {
-                (text[start..end].to_vec(), offset(start), offset(end) - 1)
-            });
+            let (value, begin, end) = span
+                .map_or((vec![], missing.0, missing.1), |(start, end)| {
+                    (text[start..end].to_vec(), offset(start), offset(end) - 1)
+                });
             if bash {
                 groups.push(value);
             } else if i == 0 {
-                self.assign(scalar, Data::Scalar(value), false, fds)?;
-                if !positions {
-                    continue;
+                self.assign("MATCH", Data::Scalar(value), false, fds)?;
+                for (name, position) in [("MBEGIN", begin), ("MEND", end)] {
+                    self.assign(name, Data::Scalar(position.to_string().into()), false, fds)?;
+                    if let Some(param) = self.variables.get_mut(name) {
+                        param.number = Numeric::Integer(10);
+                        param.numeric_value = Some(arithmetic::Number::Int(position));
+                    }
                 }
-                self.assign("MBEGIN", Data::Scalar(begin.to_string().into()), false, fds)?;
-                self.assign("MEND", Data::Scalar(end.to_string().into()), false, fds)?;
             } else {
                 groups.push(value);
                 starts.push(begin.to_string().into());
@@ -4079,10 +4022,7 @@ impl Shell<'_> {
         if bash {
             self.assign("BASH_REMATCH", Data::Array(groups), false, fds)?;
         } else if !groups.is_empty() {
-            self.assign(array, Data::Array(groups), false, fds)?;
-            if !positions {
-                return Ok(());
-            }
+            self.assign("match", Data::Array(groups), false, fds)?;
             self.assign("mbegin", Data::Array(starts), false, fds)?;
             self.assign("mend", Data::Array(ends), false, fds)?;
         }
