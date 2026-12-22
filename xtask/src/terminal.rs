@@ -216,6 +216,10 @@ fn object_root<'a>(native: &'a Path, source: &'a Path) -> io::Result<&'a Path> {
 
 fn configure_driver(cmd: &mut Command, work: &Path) {
     runner::isolate(cmd, work);
+    // Request native symlinks and leave globbing to the shell. A second
+    // MSYS expansion can consume backslashes in patterns passed to grep.
+    #[cfg(windows)]
+    cmd.env("MSYS", "winsymlinks:nativestrict noglob");
     // Let ztst report later cases after a mismatch. Its final status and
     // completion record still decide the suite verdict.
     cmd.env("ZTST_verbose", "1").env("ZTST_continue", "1");
@@ -317,10 +321,6 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     .env("ZETA_TEST_WORK", shell_path(work.path()))
                     .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                     .stdin(Stdio::null());
-                // MSYS `ln -s` copies by default; ask it for a real symbolic
-                // link, as `ln -s` makes on Unix (T986: C02cond -h/-L/-ef).
-                #[cfg(windows)]
-                cmd.env("MSYS", "winsymlinks:nativestrict");
                 let Some(output) = runner::suite_output(&mut cmd, start, limit)? else {
                     return Ok(Outcome::TimedOut(start.elapsed()));
                 };
@@ -523,6 +523,16 @@ fn installed_shell_does_not_require_a_build_tree() {
     for native in [Path::new("zsh"), &dir.path().join("bin/zsh")] {
         assert_eq!(object_root(native, dir.path()).unwrap(), dir.path());
     }
+}
+
+#[test]
+#[cfg(windows)]
+fn driver_preserves_shell_expanded_arguments_for_msys() {
+    let mut cmd = Command::new("driver");
+    configure_driver(&mut cmd, Path::new("work"));
+    assert!(cmd.get_envs().any(|(key, value)| {
+        key == "MSYS" && value == Some(OsStr::new("winsymlinks:nativestrict noglob"))
+    }));
 }
 
 #[test]

@@ -1291,21 +1291,22 @@ impl Shell<'_> {
                     }
                     return Ok(1);
                 }
-                if self.modules.load(module, false) && !was_loaded {
-                    self.note_module_loaded(module);
-                }
+                let loaded = self.modules.load(module, false);
                 let mut status = 0;
                 for w in wanted {
                     let f = w.trim_start_matches(['+', '-']);
                     let enable = !w.starts_with('-');
                     if enable
                         && !self.modules.enabled_in(module, f)
-                        && self.local_blocks_module_parameter(module, f, fds)
+                        && self.module_parameter_conflicts(module, f, fds)
                     {
                         status = 2;
                         continue;
                     }
                     self.modules.set_feature_enabled(module, f, enable);
+                }
+                if loaded && !was_loaded {
+                    self.note_module_loaded(module);
                 }
                 return Ok(status);
             }
@@ -1376,18 +1377,27 @@ impl Shell<'_> {
                 }
             } else {
                 let was_loaded = self.modules.loaded.contains_key(module);
-                if self.modules.load(module, true) {
+                if self.modules.load(module, false)
+                    && let Some(m) = module_id(module)
+                {
                     if opt('s') {
                         self.modules.take_notices();
                     }
+                    // A plain load also retries disabled features of a loaded module.
+                    // Already enabled parameters may be hidden by a local binding.
+                    for (offset, f) in CATALOG[m].1.iter().enumerate() {
+                        let id = INDEX.offsets[m] + offset;
+                        if self.modules.enabled.has(id) {
+                            continue;
+                        }
+                        if self.module_parameter_conflicts(module, f, fds) {
+                            status = 2;
+                            continue;
+                        }
+                        self.modules.enable(id);
+                    }
                     if !was_loaded {
                         self.note_module_loaded(module);
-                        for f in features(module).into_iter().flatten() {
-                            if self.local_blocks_module_parameter(module, f, fds) {
-                                self.modules.set_feature_enabled(module, f, false);
-                                status = 2;
-                            }
-                        }
                     }
                 } else if !opt('s') {
                     return Err(Fault::error(format!("failed to load module: {module}")));
@@ -1649,8 +1659,8 @@ impl Shell<'_> {
         }
     }
 
-    /// zsh's checkaddparam: a module parameter is not added over a local of that name.
-    fn local_blocks_module_parameter(
+    /// Check actual bindings without resolving a parameter autoload stub.
+    fn module_parameter_conflicts(
         &mut self,
         module: &str,
         feature: &str,
@@ -1659,14 +1669,18 @@ impl Shell<'_> {
         let Some(name) = feature.strip_prefix("p:") else {
             return false;
         };
-        if !self.scopes.iter().any(|scope| scope.contains_key(name)) {
+        let reason = if self.scopes.iter().any(|scope| scope.contains_key(name)) {
+            "local parameter exists"
+        } else if self.variables.contains_key(name) || self.environment.get(name).is_some() {
+            "parameter already exists"
+        } else {
             return false;
-        }
+        };
         let owner = module_id(module).map(|m| CATALOG[m].0);
         for (builtin, message) in [
             (
                 None,
-                format!("Can't add module parameter `{name}': local parameter exists"),
+                format!("Can't add module parameter `{name}': {reason}"),
             ),
             (owner, format!("error when adding parameter `{name}'")),
         ] {
@@ -2826,3 +2840,7 @@ mod tests {
         assert!(!modules.unload("zsh/nosuchmodule"));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/b07emulate_v04features.rs"]
+mod b07emulate_v04features;
