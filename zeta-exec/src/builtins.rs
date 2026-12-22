@@ -5137,6 +5137,10 @@ impl Shell<'_> {
                     }
                     b"-L" | b"-h" => file.is_symlink(),
                     b"-r" | b"-w" => file.can_access(op == b"-w"),
+                    #[cfg(windows)]
+                    b"-x" if platform::posix_program(word::native(v)?).is_some() => {
+                        self.find_command(word::native(v)?, false).is_some()
+                    }
                     b"-x" => file.is_executable(&self.environment),
                     b"-o" => {
                         let key = text(v).to_ascii_lowercase().replace('_', "");

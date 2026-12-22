@@ -5,6 +5,8 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[cfg(windows)]
+mod a01_precommands;
 mod empty_command_words;
 mod option_errors;
 mod special_types;

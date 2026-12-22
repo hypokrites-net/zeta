@@ -366,9 +366,63 @@ pub(super) fn candidates(path: PathBuf, environment: &Environment) -> Vec<PathBu
     paths
 }
 
+pub(crate) fn posix_program(name: &OsStr) -> Option<&'static str> {
+    match name.as_encoded_bytes() {
+        b"/bin/sh" | b"/usr/bin/sh" => Some("sh"),
+        b"/bin/bash" | b"/usr/bin/bash" => Some("bash"),
+        b"/usr/bin/env" => Some("env"),
+        _ => None,
+    }
+}
+
+// Carry the interpreter name through a script launch, whose command name
+// may itself be a bare word. It is the interpreter that was not found.
+#[derive(Debug)]
+pub(crate) struct MissingInterpreter(pub String);
+
+impl std::fmt::Display for MissingInterpreter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no such file or directory: {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingInterpreter {}
+
+// As for a script without a shebang, try the shell's PATH first, then
+// the native executable on the host's PATH even after PATH was changed.
+fn script_program(program: &str, cwd: &Path, env: &Environment) -> Option<PathBuf> {
+    find_executable(OsStr::new(program), cwd, env).or_else(|| {
+        let mut host = env.clone();
+        host.use_default_path = true;
+        find_executable(OsStr::new(&format!("{program}.exe")), cwd, &host)
+    })
+}
+
+pub(super) fn interpreter_candidate(
+    path: PathBuf,
+    program: &str,
+    cwd: &Path,
+    env: &Environment,
+) -> PathBuf {
+    // Do not bypass an existing file, even if it cannot be executed.
+    if !matches!(path.try_exists(), Ok(false)) {
+        return path;
+    }
+    candidates(path.clone(), env)
+        .into_iter()
+        .skip(1)
+        .find(|p| p.is_file())
+        .or_else(|| script_program(program, cwd, env))
+        .unwrap_or(path)
+}
+
 // For a bare command, a single directory query can rule out every PATHEXT
 // suffix. A possible match still goes through the ordinary ranked lookup.
 pub(crate) fn find_executable(name: &OsStr, cwd: &Path, env: &Environment) -> Option<PathBuf> {
+    if let Some(program) = posix_program(name) {
+        let path = interpreter_candidate(cwd.join(name), program, cwd, env);
+        return (path.is_file() && executable(&path, env)).then_some(path);
+    }
     let bare = bare_command(name, env);
     command_directories(name, cwd, env)
         .iter()
@@ -818,7 +872,11 @@ pub(crate) fn end_programs(owner: Option<u32>, sig: i32) -> impl Drop {
 
 // A Windows interpreter path can itself contain spaces. Prefer a complete
 // absolute filename before splitting off the optional shebang argument.
-fn script_command(path: &Path, cwd: &Path, env: &Environment) -> Option<(PathBuf, Option<String>)> {
+fn script_command(
+    path: &Path,
+    cwd: &Path,
+    env: &Environment,
+) -> Option<io::Result<(PathBuf, Option<String>)>> {
     if !marked(path) {
         return None;
     }
@@ -828,18 +886,16 @@ fn script_command(path: &Path, cwd: &Path, env: &Environment) -> Option<(PathBuf
         .take(4096)
         .read_to_end(&mut bytes)
         .ok()?;
-    let header = script_header(&bytes)?;
-    let implied = matches!(header, ScriptHeader::Shell);
-    let (name, arg) = match header {
+    let (name, arg) = match script_header(&bytes)? {
         // zsh runs a script without a shebang with /bin/sh whatever PATH says.
-        ScriptHeader::Shell => ("sh", None),
+        ScriptHeader::Shell => return Some(Ok((script_program("sh", cwd, env)?, None))),
         ScriptHeader::Interpreter(name, arg) => {
             let line = std::str::from_utf8(bytes[2..].split(|b| *b == b'\n').next()?)
                 .ok()?
                 .trim();
             let full = Path::new(line);
             if full.is_absolute() && full.is_file() {
-                return Some((full.to_owned(), None));
+                return Some(Ok((full.to_owned(), None)));
             }
             (
                 std::str::from_utf8(name).ok()?.trim_end_matches('\r'),
@@ -850,17 +906,19 @@ fn script_command(path: &Path, cwd: &Path, env: &Environment) -> Option<(PathBuf
             )
         }
     };
-    let interpreter = find_executable(OsStr::new(name), cwd, env).or_else(|| {
-        if name != "/bin/sh" && !implied {
-            return None;
+    let native = OsStr::new(name);
+    match find_executable(native, cwd, env) {
+        Some(exe) => Some(Ok((exe, arg))),
+        None if posix_program(native).is_some()
+            && matches!(cwd.join(native).try_exists(), Ok(false)) =>
+        {
+            Some(Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                MissingInterpreter(name.into()),
+            )))
         }
-        // An absolute POSIX sh shebang should still work after the shell's
-        // PATH changes. Find the native sh installed on the host's PATH.
-        let mut host = env.clone();
-        host.use_default_path = true;
-        find_executable(OsStr::new("sh.exe"), cwd, &host)
-    })?;
-    Some((interpreter, arg))
+        None => None,
+    }
 }
 
 #[test]
@@ -887,12 +945,56 @@ fn script_retry_resolves_interpreters_and_preserves_one_argument() {
         assert!(script_command(&script, tmp.path(), &env).is_none());
         exec_mark::set_mark(&script, true).unwrap();
         assert_eq!(
-            script_command(&script, tmp.path(), &env),
+            script_command(&script, tmp.path(), &env)
+                .transpose()
+                .unwrap(),
             Some((interpreter, arg.map(String::from)))
         );
     }
     std::fs::write(&script, b"MZ\0binary").unwrap();
     assert!(script_command(&script, tmp.path(), &env).is_none());
+}
+
+#[test]
+fn posix_interpreter_shebang_uses_shell_path_and_preserves_argument() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().ancestors().last().unwrap().join("usr/bin/env");
+    if local.exists() || local.with_extension("exe").exists() {
+        return;
+    }
+    let mut env = Environment::default();
+    env.set("PATH", tmp.path().as_os_str());
+    env.set("PATHEXT", OsStr::new(".EXE"));
+    let script = tmp.path().join("run");
+    let interpreter = tmp.path().join("env.EXE");
+    std::fs::write(&interpreter, []).unwrap();
+    std::fs::write(&script, "#!/usr/bin/env -S bash -e\r\n").unwrap();
+    exec_mark::set_mark(&script, true).unwrap();
+    assert_eq!(
+        script_command(&script, tmp.path(), &env)
+            .transpose()
+            .unwrap(),
+        Some((interpreter, Some("-S bash -e".into())))
+    );
+    env.set("PATHEXT", OsStr::new(".ZETAMISSING"));
+    let err = script_command(&script, tmp.path(), &env)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(err.to_string(), "no such file or directory: /usr/bin/env");
+}
+
+#[test]
+fn posix_interpreter_never_bypasses_an_existing_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let mut env = Environment::default();
+    env.set("PATH", cwd.as_os_str());
+    env.set("PATHEXT", OsStr::new(".EXE"));
+    let path = cwd.join("sh");
+    std::fs::write(cwd.join("sh.EXE"), []).unwrap();
+    std::fs::write(&path, []).unwrap();
+    assert_eq!(interpreter_candidate(path.clone(), "sh", cwd, &env), path);
 }
 
 #[test]
@@ -907,10 +1009,13 @@ fn script_without_a_shebang_runs_with_sh_whatever_path_says() {
     let script = tmp.path().join("run");
     std::fs::write(&script, "echo hello\n").unwrap();
     exec_mark::set_mark(&script, true).unwrap();
-    let found = script_command(&script, tmp.path(), &env);
+    let found = script_command(&script, tmp.path(), &env)
+        .transpose()
+        .unwrap();
     assert_eq!(found, host.map(|sh| (sh, None)));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     path: &Path,
     name: &OsStr,
@@ -918,12 +1023,16 @@ pub(super) fn spawn(
     cwd: &Path,
     fds: &Descriptors,
     environment: &Environment,
+    search: &Environment,
     launch: Launch<'_>,
 ) -> io::Result<Child> {
     use windows_sys::Win32::Foundation::ERROR_BAD_EXE_FORMAT;
     match spawn_native(path, name, args, cwd, fds, environment, launch) {
         Err(error) if error.raw_os_error() == Some(ERROR_BAD_EXE_FORMAT as i32) => {
-            let (exe, arg) = script_command(path, cwd, environment).ok_or(error)?;
+            // exec -c clears the child's environment, not interpreter lookup.
+            let (exe, arg) = script_command(path, cwd, search)
+                .transpose()?
+                .ok_or(error)?;
             let script = path.to_string_lossy().replace('\\', "/");
             let mut argv = Vec::with_capacity(args.len() + 2);
             if let Some(arg) = &arg {
