@@ -2467,7 +2467,8 @@ impl Shell<'_> {
                         ..Fault::error(format!("not valid in this context: {name}"))
                     });
                 }
-                return Err(Fault::error(format!("not an identifier: {name}")));
+                let builtin = DECLARATIONS.iter().copied().find(|&cmd| cmd == kind);
+                return Err(self.abort_builtin(builtin, format!("not an identifier: {name}")));
             }
             // A module's clock special lives outside `variables`; its hide flag
             // is all `typeset [+-]h` may change.
@@ -3389,9 +3390,9 @@ impl Shell<'_> {
                 builtin: Some("vared"),
                 ..e
             }),
-            Id::Fc | Id::History | Id::R => self.fc(name, args, fds).map_err(|e| Fault {
-                builtin: Some("fc"),
-                ..e
+            Id::Fc | Id::History | Id::R => self.fc(name, args, fds).map_err(|mut error| {
+                error.location = Some(self.builtin_location(error.builtin.or(Some(name))));
+                error
             }),
             Id::Functions | Id::Autoload => self.function_builtin(name, args, fds),
             Id::Emulate => self.emulate(args, fds),
@@ -4008,6 +4009,36 @@ impl Shell<'_> {
         writeln!(out)?;
         Ok(())
     }
+    pub(super) fn builtin_location(&self, builtin: Option<&str>) -> SourceLocation {
+        let function = self.callstack.last().is_some_and(|frame| frame.function);
+        let stdin = self.options.contains_id(opt!("shinstdin")) && !function;
+        let mut name = self.name.to_owned();
+        if let Some(builtin) = builtin {
+            if stdin {
+                name = builtin.into();
+            } else {
+                name.push(':');
+                name.push_str(builtin);
+            }
+        } else if stdin {
+            name = "zsh".into();
+        }
+        let line = if stdin { 0 } else { self.line };
+        (name.into(), line)
+    }
+
+    pub(super) fn abort_builtin(
+        &mut self,
+        builtin: Option<&str>,
+        message: impl Into<String>,
+    ) -> Fault {
+        self.abort_expansion();
+        Fault {
+            location: Some(self.builtin_location(builtin)),
+            ..Fault::error(message)
+        }
+    }
+
     pub(super) fn warn_builtin(
         &mut self,
         builtin: &'static str,
@@ -5710,6 +5741,16 @@ impl Shell<'_> {
         Ok(0)
     }
 
+    fn read_assign(&mut self, name: &str, value: Data, fds: &Descriptors) -> Result<()> {
+        self.pipeline_assign(name, value, fds).map_err(|mut error| {
+            if error.message.starts_with("not an identifier: ") {
+                self.abort_expansion();
+                error.location = Some(self.builtin_location(None));
+            }
+            error
+        })
+    }
+
     fn read_builtin(
         &mut self,
         cmd: &'static str,
@@ -5878,11 +5919,11 @@ impl Shell<'_> {
                 }
                 if assign {
                     if array {
-                        self.pipeline_assign(&names[0], Data::Array(vec![text]), fds)?;
+                        self.read_assign(&names[0], Data::Array(vec![text]), fds)?;
                     } else {
                         for (i, name) in names.iter().enumerate() {
                             let val = if i == 0 { text.clone() } else { Vec::new() };
-                            self.pipeline_assign(name, Data::Scalar(val), fds)?;
+                            self.read_assign(name, Data::Scalar(val), fds)?;
                         }
                     }
                 }
@@ -5899,7 +5940,7 @@ impl Shell<'_> {
                         }
                     }
                     if assign {
-                        self.pipeline_assign(&names[0], Data::Array(words), fds)?;
+                        self.read_assign(&names[0], Data::Array(words), fds)?;
                     }
                 } else {
                     for (i, name) in names.iter().enumerate() {
@@ -5916,7 +5957,7 @@ impl Shell<'_> {
                             writeln!(out)?;
                         }
                         if assign {
-                            self.pipeline_assign(name, Data::Scalar(v), fds)?;
+                            self.read_assign(name, Data::Scalar(v), fds)?;
                         }
                     }
                 }
@@ -5930,11 +5971,11 @@ impl Shell<'_> {
             }
             if assign {
                 if array {
-                    self.pipeline_assign(&names[0], Data::Array(vec![line]), fds)?;
+                    self.read_assign(&names[0], Data::Array(vec![line]), fds)?;
                 } else {
                     for (i, name) in names.iter().enumerate() {
                         let val = if i == 0 { line.clone() } else { Vec::new() };
-                        self.pipeline_assign(name, Data::Scalar(val), fds)?;
+                        self.read_assign(name, Data::Scalar(val), fds)?;
                     }
                 }
             }
@@ -5971,10 +6012,10 @@ impl Shell<'_> {
                         .collect()
                 };
                 if array {
-                    self.pipeline_assign(&names[0], Data::Array(vec![]), fds)?;
+                    self.read_assign(&names[0], Data::Array(vec![]), fds)?;
                 } else {
                     for name in &names {
-                        self.pipeline_assign(name, Data::Scalar(vec![]), fds)?;
+                        self.read_assign(name, Data::Scalar(vec![]), fds)?;
                     }
                 }
             }
@@ -6146,7 +6187,7 @@ impl Shell<'_> {
                 }
             }
             if assign {
-                self.pipeline_assign(
+                self.read_assign(
                     &names[0],
                     Data::Array(parts.into_iter().map(|r| bytes[r].to_vec()).collect()),
                     fds,
@@ -6178,7 +6219,7 @@ impl Shell<'_> {
                     writeln!(out)?;
                 }
                 if assign {
-                    self.pipeline_assign(name, Data::Scalar(v), fds)?;
+                    self.read_assign(name, Data::Scalar(v), fds)?;
                 }
             }
         }
@@ -6380,6 +6421,7 @@ impl Shell<'_> {
             }
             names = &selected;
         }
+        let mut invalid_pattern = None;
         for key in names {
             let name = String::from_utf8_lossy(key);
             let sh: &mut Runtime = &mut self.state;
@@ -6465,13 +6507,15 @@ impl Shell<'_> {
             };
             if !found {
                 status = 1;
-                let message = if kind == b'p' {
-                    format!("invalid pattern: {name}")
+                if kind == b'p' {
+                    invalid_pattern.get_or_insert_with(|| format!("invalid pattern: {name}"));
                 } else {
-                    format!("no such hash table element: {name}")
-                };
-                self.warn_builtin(command, message, fds);
+                    self.warn_builtin(command, format!("no such hash table element: {name}"), fds);
+                }
             }
+        }
+        if let Some(message) = invalid_pattern {
+            return Err(self.abort_builtin(Some(command), message));
         }
         Ok(status)
     }

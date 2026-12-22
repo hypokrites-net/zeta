@@ -3032,3 +3032,6 @@ fn called_widget_becomes_lastwidget_unless_nolast() {
     assert!(err.contains("3:g\n"), "{err:?}");
 }
 mod options;
+
+#[path = "../tests/compctl_differential.rs"]
+mod compctl_differential;

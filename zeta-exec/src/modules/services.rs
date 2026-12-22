@@ -1928,7 +1928,7 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<()> {
         if !params::identifier(name) {
-            return Err(Fault::error(format!("not an identifier: {name}")));
+            return Err(self.abort_builtin(None, format!("not an identifier: {name}")));
         }
         self.with_reference(name, |sh, target| {
             let mut p = sh.current(target);
