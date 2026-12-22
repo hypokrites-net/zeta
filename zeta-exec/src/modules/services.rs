@@ -2168,8 +2168,9 @@ impl Shell<'_> {
             return Ok(1);
         }
         if cap == b"cm" {
-            let [x, y] = params else {
-                return Err(Fault::error("cm requires column and row"));
+            // Lines before columns, as echoti cup and zsh have it.
+            let [y, x] = params else {
+                return Err(Fault::error("cm requires row and column"));
             };
             let coord = |v: &[u8]| {
                 String::from_utf8_lossy(v)

@@ -9517,7 +9517,7 @@ fn echotc_maps_terminal_names() {
     expect(
         "TERM=xterm; echotc ce; echotc cm 3 5; echotc ZZ; print $?",
         0,
-        "\x1b[K\x1b[6;4H1\n",
+        "\x1b[K\x1b[4;6H1\n",
     );
 }
 
