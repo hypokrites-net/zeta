@@ -396,13 +396,16 @@ impl WorkerState {
                 literal(&mut src, &definition);
             }
             src.push(b'\n');
-            if func.trace.local || func.trace.nested {
+            if func.trace != functions::Trace::default() {
                 src.extend(b"functions -");
                 if func.trace.local {
                     src.push(b'T');
                 }
                 if func.trace.nested {
                     src.push(b't');
+                }
+                if func.trace.warn_nested {
+                    src.push(b'W');
                 }
                 src.extend(b" -- ");
                 literal(&mut src, name);
@@ -575,7 +578,7 @@ mod worker_associations {
         let fds = Descriptors::new();
         let mut parent = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         parent.shell.evaluate(
-            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -t sticky; fpath=(second first)",
+            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -tW sticky; fpath=(second first)",
             "setup", &fds
         ).unwrap();
         let mut packet = vec![];
@@ -596,6 +599,7 @@ mod worker_associations {
             } if path == &dir.path().join("first").join(name) && *k == ksh && *u == no_alias));
             if name == "sticky" {
                 assert!(f.trace.nested && f.sticky.as_ref().unwrap().overrides["extendedglob"]);
+                assert!(f.trace.warn_nested);
             }
         }
         for name in ["explicit", "resolved"] {
@@ -1590,8 +1594,7 @@ fn write_worker_function(
             if d.plain_worker_definition()
                 && !name.starts_with(b"TRAP")
                 && function.sticky.is_none()
-                && !function.trace.local
-                && !function.trace.nested =>
+                && function.trace == functions::Trace::default() =>
         {
             out.push(u8::from(d.no_alias));
             write_field(out, name)?;
@@ -1610,7 +1613,14 @@ fn write_worker_function(
             out.push(2);
             write_field(out, name)?;
             out.extend(
-                [*no_alias, *ksh, function.trace.local, function.trace.nested].map(u8::from),
+                [
+                    *no_alias,
+                    *ksh,
+                    function.trace.local,
+                    function.trace.nested,
+                    function.trace.warn_nested,
+                ]
+                .map(u8::from),
             );
             write_field(
                 out,
@@ -1678,10 +1688,14 @@ pub(super) fn restore_worker_functions(shell: &mut Shell<'_>, mut input: &[u8]) 
                 })
             }
             2 => {
-                let mut flags = [0; 4];
+                let mut flags = [0; 5];
                 input.read_exact(&mut flags)?;
-                let [no_alias, ksh, local, nested] = flags.map(|v| v != 0);
-                trace = functions::Trace { local, nested };
+                let [no_alias, ksh, local, nested, warn_nested] = flags.map(|v| v != 0);
+                trace = functions::Trace {
+                    local,
+                    nested,
+                    warn_nested,
+                };
                 let path = read_field(&mut input)?;
                 let path = if path.is_empty() {
                     None
