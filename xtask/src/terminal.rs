@@ -235,14 +235,15 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     // Several upstream cases inspect the basename of argv[0]. Invoke the
     // candidate through the same name that ztst uses in a built zsh tree.
-    #[cfg(unix)]
     let shell_dir = tempfile::tempdir()?;
+    let shell_parent = shell_dir.path().join("Src");
+    fs::create_dir(&shell_parent)?;
+    let shell_link = shell_parent.join(format!("zsh{}", env::consts::EXE_SUFFIX));
     #[cfg(unix)]
-    let port = {
-        let link = shell_dir.path().join("zsh");
-        std::os::unix::fs::symlink(&port, &link)?;
-        link
-    };
+    std::os::unix::fs::symlink(&port, &shell_link)?;
+    #[cfg(windows)]
+    fs::copy(&port, &shell_link)?;
+    let port = shell_link;
     // The host interpreter drives zpty. The executable in that pty is
     // selected separately, so a native-only pass cannot count for zeta.
     let host = if cfg!(windows) && !compare {
@@ -361,11 +362,13 @@ fn run_suites(
     mut report: impl FnMut(String),
 ) -> io::Result<bool> {
     let mut passed = 0;
+    let mut xpassed = 0;
     let mut skipped = 0;
     let mut na = 0;
     for suite in suites {
         match run(suite)? {
             Outcome::Passed => passed += 1,
+            Outcome::XPassed => xpassed += 1,
             Outcome::Skipped => skipped += 1,
             Outcome::NotApplicable(_) => na += 1,
             Outcome::Failed => (),
@@ -381,17 +384,18 @@ fn run_suites(
         String::new()
     };
     report(format!(
-        "{passed}/{} suites passed, {skipped} skipped{na_note}, {} failed",
+        "{passed}/{} suites passed, {xpassed} xpassed, {skipped} skipped{na_note}, {} failed",
         suites.len(),
-        suites.len() - passed - skipped - na
+        suites.len() - passed - xpassed - skipped - na
     ));
-    Ok(passed + skipped + na == suites.len())
+    Ok(passed + xpassed + skipped + na == suites.len())
 }
 
 #[derive(PartialEq, Eq, Debug)]
 enum Outcome {
     TimedOut(Duration),
     Passed,
+    XPassed,
     Skipped,
     /// Every failed case is "not applicable on Windows" (the count of them).
     /// Not a pass: it is reported apart from passed and failed suites.
@@ -499,7 +503,7 @@ fn not_applicable_cases_are_reported_apart_and_never_hide_a_failure() {
     assert!(ok);
     assert_eq!(
         lines,
-        ["1/2 suites passed, 0 skipped, 1 n/a (windows), 0 failed"]
+        ["1/2 suites passed, 0 xpassed, 0 skipped, 1 n/a (windows), 0 failed"]
     );
 }
 
@@ -579,7 +583,7 @@ fn timeout_fails_run_and_next_suite_still_runs() {
         lines,
         [
             "A01slow FAILED (timeout) after 1.250s",
-            "1/2 suites passed, 0 skipped, 1 failed"
+            "1/2 suites passed, 0 xpassed, 0 skipped, 1 failed"
         ]
     );
 }
@@ -591,7 +595,13 @@ fn outcome(status: Option<i32>, stdout: &[u8], test: &str) -> Outcome {
         .last()
         .and_then(|line| line.strip_prefix(test));
     match (status, last) {
-        (Some(0), Some(": all tests successful.")) => Outcome::Passed,
+        (Some(0), Some(": all tests successful.")) => {
+            if output.lines().any(|line| line.contains("XPassed")) {
+                Outcome::XPassed
+            } else {
+                Outcome::Passed
+            }
+        }
         (Some(2), Some(msg)) if msg.starts_with(": skipped (") && msg.ends_with(')') => {
             Outcome::Skipped
         }
@@ -685,4 +695,29 @@ fn driver_must_finish_to_claim_a_pass_or_skip() {
     );
     assert_eq!(outcome(Some(0), ok, "other.ztst"), Outcome::Failed);
     assert_eq!(outcome(None, ok, "s.ztst"), Outcome::Failed);
+}
+
+#[test]
+fn xpassed_suite_is_counted_separately_and_reported() {
+    assert_eq!(
+        outcome(
+            Some(1),
+            b"s.ztst: starting.\n\
+Test s.ztst was expected to fail, but passed.\n\
+Was testing: known expected failure\n\
+s.ztst: test XPassed.\n\
+ZTST_test: 1 test(s) failed\n",
+            "s.ztst"
+        ),
+        Outcome::XPassed
+    );
+    let mut lines = vec![];
+    let success = run_suites(
+        &["s".into()],
+        |_| Ok(Outcome::XPassed),
+        |line| lines.push(line),
+    )
+    .unwrap();
+    assert!(success);
+    assert_eq!(lines, ["0/1 suites passed, 1 xpassed, 0 skipped, 0 failed"]);
 }
