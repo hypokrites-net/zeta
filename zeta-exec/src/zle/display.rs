@@ -11,6 +11,19 @@ pub(crate) enum NearColor {
     Colors88,
 }
 
+/// What a terminal can show of a prompt's visual effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Abilities {
+    pub styles: bool,
+    pub colours: bool,
+}
+impl Abilities {
+    pub(crate) const ALL: Self = Self {
+        styles: true,
+        colours: true,
+    };
+}
+
 /// The components of `rrggbb`, or of `rgb` with each digit doubled.
 fn hex_colour(digits: &str) -> Option<(u8, u8, u8)> {
     if !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -172,6 +185,8 @@ pub(super) struct Prompt<'a> {
     pub zone: Option<(i64, String)>,
     pub highlights: Option<&'a std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
     pub nearcolor: Option<NearColor>,
+    /// Whether the terminal shows styles and colours, asked at the first one.
+    pub terminal: Option<&'a dyn Fn() -> Abilities>,
     /// Loads zsh/nearcolor for a hex colour, where the terminal needs it.
     pub autoload_nearcolor: Option<&'a dyn Fn() -> Option<NearColor>>,
     pub ids: Option<(u32, u32)>,
@@ -182,6 +197,9 @@ pub(super) struct Prompt<'a> {
     pub columns: usize,
 }
 impl Prompt<'_> {
+    fn abilities(&self) -> Abilities {
+        self.terminal.map_or(Abilities::ALL, |read| read())
+    }
     fn near(&self) -> Option<NearColor> {
         self.nearcolor
             .or_else(|| self.autoload_nearcolor.and_then(|load| load()))
@@ -241,7 +259,9 @@ impl Prompt<'_> {
                         .saturating_add(d as usize),
                 );
             }
-            match it.next() {
+            let escape = it.next();
+            let before = s.len();
+            match escape {
                 Some(c @ ('%' | ')')) => s.push(c),
                 Some('h' | '!') => {
                     let _ = write!(s, "{}", self.event);
@@ -545,6 +565,14 @@ impl Prompt<'_> {
                     s.push(c);
                 }
                 None => s.push('%'),
+            }
+            let shown = match escape {
+                Some('B' | 'b' | 'S' | 's' | 'U' | 'u' | 'E' | 'H') => self.abilities().styles,
+                Some('F' | 'f' | 'K' | 'k') => self.abilities().colours,
+                _ => true,
+            };
+            if !shown {
+                s.truncate(before);
             }
         }
         if let Some(t) = truncation {

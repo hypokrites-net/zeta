@@ -9287,6 +9287,31 @@ fn termcap_parameter_reads_strings_and_colours_from_terminfo() {
 }
 
 #[test]
+fn prompt_styles_need_a_terminal_that_shows_them() {
+    // zz9 stands in no database and belongs to no family.
+    expect(
+        "for TERM in dumb zz9; do print -rP '%B%S%U%F{red}%K{4}x%f%k%u%s%b%E%F{#ff0000}y'; done; \
+         TERM=xterm; print -rP '%B%F{red}x%f%b'",
+        0,
+        "xy\nxy\n\x1b[1m\x1b[31mx\x1b[39m\x1b[22m\n",
+    );
+}
+
+#[test]
+fn echoti_fills_in_parameters() {
+    let (_, out, err) = eval(
+        "zmodload zsh/terminfo; TERM=xterm; echoti cup 3 4; echoti setaf 2; echoti colors 3; \
+         [[ $(echoti setaf 2) == ${(%):-%2F} ]]; print $?; echoti; print $?; \
+         echoti cup 1 2 3 4 5 6 7 8 9 10; print $?",
+    );
+    assert_eq!(out, "\x1b[4;5H\x1b[32m8\n0\n1\n1\n");
+    assert_eq!(
+        err,
+        "zsh:echoti:1: not enough arguments\nzsh:echoti:1: too many arguments\n"
+    );
+}
+
+#[test]
 fn a_hex_colour_loads_nearcolor_unless_the_terminal_has_truecolor() {
     // 256 colours in a compiled entry, so that every host knows the terminal.
     let mut entry = Vec::new();

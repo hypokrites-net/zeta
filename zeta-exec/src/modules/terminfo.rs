@@ -59,17 +59,22 @@ impl Entry {
     pub fn get(&self, name: &[u8]) -> Option<&Vec<u8>> {
         self.values.get(name).or_else(|| self.extended.get(name))
     }
+    pub fn is_string(&self, name: &[u8]) -> bool {
+        match self.values.contains_key(name) {
+            true => self.strings.contains(name),
+            false => self
+                .extended
+                .get(name)
+                .is_some_and(|v| !matches!(v.as_slice(), b"yes" | b"no") && !is_number(v)),
+        }
+    }
     /// What echoti writes: a string without its padding, anything else as a line.
     pub fn output(&self, name: &[u8]) -> Option<Vec<u8>> {
         let value = self.get(name)?;
-        let line = match self.values.contains_key(name) {
-            true => !self.strings.contains(name),
-            false => matches!(value.as_slice(), b"yes" | b"no") || is_number(value),
-        };
-        Some(if line {
-            [value.as_slice(), b"\n"].concat()
-        } else {
+        Some(if self.is_string(name) {
             without_padding(value)
+        } else {
+            [value.as_slice(), b"\n"].concat()
         })
     }
     /// The string capabilities alone.
@@ -106,6 +111,285 @@ fn without_padding(mut value: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// An argument of a parameterized capability.
+#[derive(Clone, Debug)]
+pub(super) enum Argument {
+    Number(i32),
+    Text(Vec<u8>),
+}
+
+impl Argument {
+    fn number(&self) -> i32 {
+        match self {
+            Self::Number(n) => *n,
+            Self::Text(_) => 0,
+        }
+    }
+}
+
+/// echoti's arguments: numbers, but text after the first one of the
+/// capabilities that program a key or print.
+pub(super) fn parameters(cap: &[u8], args: &[Vec<u8>]) -> Vec<Argument> {
+    let text = [&b"pfkey"[..], b"pfloc", b"pfx", b"pln", b"pfxl"].contains(&cap);
+    args.iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            if text && i > 0 {
+                return Argument::Text(arg.clone());
+            }
+            // atoi: a leading decimal number, else 0.
+            let arg = arg.trim_ascii_start();
+            let (sign, digits) = match arg {
+                [b'-', rest @ ..] => (-1, rest),
+                [b'+', rest @ ..] => (1, rest),
+                _ => (1, arg),
+            };
+            let value = digits
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .fold(0i32, |n, c| {
+                    n.saturating_mul(10).saturating_add(i32::from(c - b'0'))
+                });
+            Argument::Number(sign * value)
+        })
+        .collect()
+}
+
+/// Expand a parameterized string: the stack language of terminfo(5).
+pub(super) fn parameterize(template: &[u8], params: &[Argument]) -> Vec<u8> {
+    let mut params = params.to_vec();
+    params.resize(9, Argument::Number(0));
+    let mut stack = Vec::new();
+    let mut variables = [0i32; 52];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(&c) = template.get(at) {
+        at += 1;
+        if c != b'%' {
+            out.push(c);
+            continue;
+        }
+        let Some(&op) = template.get(at) else { break };
+        at += 1;
+        let mut pop = || stack.pop().unwrap_or(Argument::Number(0));
+        match op {
+            b'%' => out.push(b'%'),
+            b'i' => {
+                for param in &mut params[..2] {
+                    if let Argument::Number(n) = param {
+                        *n = n.wrapping_add(1);
+                    }
+                }
+            }
+            b'p' => {
+                let index = template.get(at).map_or(0, |c| c.wrapping_sub(b'1'));
+                at += 1;
+                let value = params.get(usize::from(index)).cloned();
+                stack.push(value.unwrap_or(Argument::Number(0)));
+            }
+            b'{' => {
+                let digits = &template[at..];
+                let end = digits
+                    .iter()
+                    .position(|&c| c == b'}')
+                    .unwrap_or(digits.len());
+                let value = std::str::from_utf8(&digits[..end]).ok();
+                stack.push(Argument::Number(
+                    value.and_then(|v| v.parse().ok()).unwrap_or(0),
+                ));
+                at += end + 1;
+            }
+            b'\'' => {
+                let value = template.get(at).copied().unwrap_or(0);
+                stack.push(Argument::Number(value.into()));
+                at += 2;
+            }
+            b'P' | b'g' => {
+                let slot = template.get(at).and_then(|&c| match c {
+                    b'a'..=b'z' => Some(usize::from(c - b'a')),
+                    b'A'..=b'Z' => Some(usize::from(c - b'A') + 26),
+                    _ => None,
+                });
+                at += 1;
+                match (op, slot) {
+                    (b'P', Some(slot)) => variables[slot] = pop().number(),
+                    (_, slot) => {
+                        stack.push(Argument::Number(slot.map_or(0, |slot| variables[slot])));
+                    }
+                }
+            }
+            b'l' => {
+                let length = match pop() {
+                    Argument::Text(text) => text.len() as i32,
+                    Argument::Number(_) => 0,
+                };
+                stack.push(Argument::Number(length));
+            }
+            b'c' => out.push(pop().number() as u8),
+            b'!' | b'~' => {
+                let n = pop().number();
+                stack.push(Argument::Number(if op == b'!' {
+                    i32::from(n == 0)
+                } else {
+                    !n
+                }));
+            }
+            b'+' | b'-' | b'*' | b'/' | b'm' | b'&' | b'|' | b'^' | b'=' | b'<' | b'>' | b'A'
+            | b'O' => {
+                let b = pop().number();
+                let a = pop().number();
+                stack.push(Argument::Number(match op {
+                    b'+' => a.wrapping_add(b),
+                    b'-' => a.wrapping_sub(b),
+                    b'*' => a.wrapping_mul(b),
+                    b'/' => a.checked_div(b).unwrap_or(0),
+                    b'm' => a.checked_rem(b).unwrap_or(0),
+                    b'&' => a & b,
+                    b'|' => a | b,
+                    b'^' => a ^ b,
+                    b'=' => i32::from(a == b),
+                    b'<' => i32::from(a < b),
+                    b'>' => i32::from(a > b),
+                    b'A' => i32::from(a != 0 && b != 0),
+                    _ => i32::from(a != 0 || b != 0),
+                }));
+            }
+            b'?' | b';' => {}
+            b't' => {
+                if pop().number() == 0 {
+                    at = branch_end(template, at, true);
+                }
+            }
+            // The end of a branch that was taken.
+            b'e' => at = branch_end(template, at, false),
+            _ => {
+                let spec = &template[at - 1..];
+                let Some((len, field)) = Field::parse(spec) else {
+                    continue;
+                };
+                at += len - 1;
+                field.write(&pop(), &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Where a conditional goes on: past its `%;`, or past the `%e` of the same
+/// level when the other branch is wanted.
+fn branch_end(template: &[u8], mut at: usize, other: bool) -> usize {
+    let mut depth = 0;
+    while at + 1 < template.len() {
+        if template[at] != b'%' {
+            at += 1;
+            continue;
+        }
+        let op = template[at + 1];
+        at += 2;
+        match op {
+            // A character constant can hold any byte.
+            b'\'' => at += 2,
+            b'?' => depth += 1,
+            b';' if depth == 0 => return at,
+            b';' => depth -= 1,
+            b'e' if other && depth == 0 => return at,
+            _ => {}
+        }
+    }
+    template.len()
+}
+
+/// `%[[:]flags][width[.precision]][doxXs]`, as printf formats it.
+#[derive(Default)]
+struct Field {
+    left: bool,
+    plus: bool,
+    space: bool,
+    alternate: bool,
+    zero: bool,
+    width: usize,
+    precision: Option<usize>,
+    kind: u8,
+}
+
+impl Field {
+    /// The field and its length after the percent sign.
+    fn parse(spec: &[u8]) -> Option<(usize, Self)> {
+        // Wider than any screen. A damaged entry cannot ask for more.
+        const LIMIT: usize = 1000;
+        let mut field = Self::default();
+        let mut at = usize::from(spec.first() == Some(&b':'));
+        loop {
+            match spec.get(at)? {
+                b'-' => field.left = true,
+                b'+' => field.plus = true,
+                b' ' => field.space = true,
+                b'#' => field.alternate = true,
+                b'0' => field.zero = true,
+                _ => break,
+            }
+            at += 1;
+        }
+        let number = |at: &mut usize| {
+            let mut n = 0usize;
+            while let Some(c) = spec.get(*at).filter(|c| c.is_ascii_digit()) {
+                n = (n * 10 + usize::from(c - b'0')).min(LIMIT);
+                *at += 1;
+            }
+            n
+        };
+        field.width = number(&mut at);
+        if spec.get(at) == Some(&b'.') {
+            at += 1;
+            field.precision = Some(number(&mut at));
+        }
+        field.kind = *spec.get(at)?;
+        matches!(field.kind, b'd' | b'o' | b'x' | b'X' | b's').then_some((at + 1, field))
+    }
+    fn write(&self, value: &Argument, out: &mut Vec<u8>) {
+        let (sign, mut body) = match value {
+            Argument::Text(text) => ("", text.clone()),
+            Argument::Number(n) => {
+                let (sign, digits) = match self.kind {
+                    b'o' => (if self.alternate { "0" } else { "" }, format!("{n:o}")),
+                    b'x' => (if self.alternate { "0x" } else { "" }, format!("{n:x}")),
+                    b'X' => (if self.alternate { "0X" } else { "" }, format!("{n:X}")),
+                    _ => {
+                        let sign = match (*n < 0, self.plus, self.space) {
+                            (true, ..) => "-",
+                            (_, true, _) => "+",
+                            (_, _, true) => " ",
+                            _ => "",
+                        };
+                        (sign, n.unsigned_abs().to_string())
+                    }
+                };
+                let digits = match self.precision {
+                    Some(least) => format!("{digits:0>least$}"),
+                    None if self.zero && !self.left => {
+                        let least = self.width.saturating_sub(sign.len());
+                        format!("{digits:0>least$}")
+                    }
+                    None => digits,
+                };
+                (sign, digits.into_bytes())
+            }
+        };
+        if let (Argument::Text(_), Some(most)) = (value, self.precision) {
+            body.truncate(most);
+        }
+        let fill = vec![b' '; self.width.saturating_sub(sign.len() + body.len())];
+        if !self.left {
+            out.extend(&fill);
+        }
+        out.extend(sign.as_bytes());
+        out.extend(body);
+        if self.left {
+            out.extend(fill);
+        }
+    }
 }
 
 /// One block of a compiled entry: the standard capabilities, or the extended
@@ -253,21 +537,51 @@ pub(super) fn colors(data: &[u8]) -> Option<u32> {
 /// control sequences zeta itself writes and reads, which xterm and the
 /// Windows console document.
 pub(super) fn builtin(term: &str) -> Option<Entry> {
-    let family = ["xterm", "screen", "tmux", "linux", "vt", "ansi"];
+    let family = [
+        "xterm",
+        "screen",
+        "tmux",
+        "linux",
+        "vt",
+        "ansi",
+        "alacritty",
+        "cygwin",
+        "foot",
+        "ghostty",
+        "kitty",
+        "konsole",
+        "mintty",
+        "msys",
+        "putty",
+        "rxvt",
+        "wezterm",
+    ];
+    // Terminals that have 256 colours without saying so in the name.
+    let rich = [
+        "xterm-kitty",
+        "xterm-ghostty",
+        "alacritty",
+        "foot",
+        "ghostty",
+        "kitty",
+        "mintty",
+        "wezterm",
+    ];
     if !family.iter().any(|name| term.starts_with(name)) {
         return None;
     }
-    let colors: Option<u32> = if term.contains("256color") || term.starts_with("xterm-kitty") {
-        Some(256)
-    } else if term.contains("88color") {
-        Some(88)
-    } else if term.ends_with("-direct") {
-        Some(0x100_0000)
-    } else if term.starts_with("vt") {
-        None
-    } else {
-        Some(8)
-    };
+    let colors: Option<u32> =
+        if term.contains("256color") || rich.iter().any(|name| term.starts_with(name)) {
+            Some(256)
+        } else if term.contains("88color") || term == "rxvt-unicode" {
+            Some(88)
+        } else if term.ends_with("-direct") {
+            Some(0x100_0000)
+        } else if term.starts_with("vt") {
+            None
+        } else {
+            Some(8)
+        };
     let mut entry = Entry::default();
     for name in BOOLEANS.split_ascii_whitespace() {
         let set = matches!(name, "am" | "km" | "mir" | "msgr" | "npc" | "xenl")
@@ -289,7 +603,11 @@ pub(super) fn builtin(term: &str) -> Option<Entry> {
     let (setaf, setab) = match colors {
         None => ("", ""),
         Some(8) => ("\x1b[3%p1%dm", "\x1b[4%p1%dm"),
-        Some(_) => ("\x1b[38;5;%p1%dm", "\x1b[48;5;%p1%dm"),
+        // The short codes for the first 16, as zeta's own prompts write them.
+        Some(_) => (
+            "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m",
+            "\x1b[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m",
+        ),
     };
     for (name, value) in [
         ("bel", "\x07"),
@@ -413,6 +731,28 @@ impl Shell<'_> {
             }
         }
         (None, database)
+    }
+    /// Whether prompts can show styles and colours. zsh writes neither to a
+    /// terminal it does not know. Without a TERM, assume a capable one.
+    pub(crate) fn terminal_abilities(&self) -> zle::Abilities {
+        let term = self.current("TERM").data.scalar();
+        if term.is_empty() {
+            return zle::Abilities::ALL;
+        }
+        if let (Some(data), _) = self.compiled_terminal(&term)
+            && let Some((block, _)) = Block::standard(&data)
+        {
+            // enter_bold_mode, enter_underline_mode and enter_standout_mode.
+            return zle::Abilities {
+                styles: [27, 36, 35].iter().any(|&i| block.string(i).is_some()),
+                colours: block.number(COLORS).is_some(),
+            };
+        }
+        let entry = self.described_terminal();
+        zle::Abilities {
+            styles: !entry.values.is_empty(),
+            colours: entry.values.contains_key(b"colors".as_slice()),
+        }
     }
     pub(super) fn terminal_colors(&self, term: &[u8]) -> Option<u32> {
         colors(&self.compiled_terminal(term).0?)
@@ -561,6 +901,41 @@ mod tests {
             let mut data = data.clone();
             data[i] = 0xff;
             let _ = parse(&data);
+        }
+    }
+
+    #[test]
+    fn parameterized_strings_follow_the_stack_language() {
+        let run = |template: &str, args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
+            let out = parameterize(template.as_bytes(), &parameters(b"cup", &args));
+            String::from_utf8(out).unwrap()
+        };
+        let setaf = "\x1b[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m";
+        for (template, args, expected) in [
+            ("\x1b[%i%p1%d;%p2%dH", &["3", "4"][..], "\x1b[4;5H"),
+            (setaf, &["2"], "\x1b[32m"),
+            (setaf, &["12"], "\x1b[94m"),
+            (setaf, &["200"], "\x1b[38;5;200m"),
+            (
+                "%p1%2.2X/%p1%4d/%p1%:-4d/%p1%04d/%p1%:+d",
+                &["10"],
+                "0A/  10/10  /0010/+10",
+            ),
+            ("%p1%'a'%+%c%%", &["1"], "b%"),
+            ("%p1%Pa%ga%ga%*%d", &["7"], "49"),
+            ("%?%p1%t%?%p2%tb%ea%;%ec%;.", &["1", "0"], "a."),
+            ("%?%p1%t%?%p2%tb%ea%;%ec%;.", &["0", "1"], "c."),
+            ("%p1%{0}%/%d%p1%d", &["-5x"], "0-5"),
+            ("%p1%d%", &["x"], "0"),
+        ] {
+            assert_eq!(run(template, args), expected, "{template:?}");
+        }
+        let args = [b"1".to_vec(), b"ab".to_vec()];
+        let args = parameters(b"pfkey", &args);
+        assert_eq!(parameterize(b"%p1%d%p2%l%d%p2%s", &args), b"12ab");
+        for template in ["%", "%p", "%{", "%'", "%99999999999d", "%?%t%e", "%P", "%g"] {
+            assert!(run(template, &[]).len() <= 1000, "{template}");
         }
     }
 

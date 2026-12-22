@@ -19,8 +19,8 @@ mod undo;
 use crate::{
     Descriptors, Fault, InputResult, Interactive, Jump, Result, Shell, expansion, platform,
 };
+pub(crate) use display::{Abilities, NearColor, Palette, parse_highlight_sgr};
 use display::{Display, Prompt};
-pub(crate) use display::{NearColor, Palette, parse_highlight_sgr};
 pub(crate) use editor::Editor;
 use editor::{Memory, Outcome};
 
@@ -412,6 +412,7 @@ impl Shell<'_> {
             highlights: highlights.as_deref(),
             nearcolor,
             autoload_nearcolor: None,
+            terminal: None,
             context: &context,
             line: self.line,
             event: self.history.number,
@@ -459,6 +460,9 @@ impl Shell<'_> {
         prompt.dynamic = Some(&lookup);
         let near = || shell.borrow_mut().autoload_nearcolor();
         prompt.autoload_nearcolor = Some(&near);
+        let abilities = std::cell::OnceCell::new();
+        let terminal = || *abilities.get_or_init(|| shell.borrow().terminal_abilities());
+        prompt.terminal = Some(&terminal);
         run(&prompt)
     }
     /// Paint whatever the editor has staged. `zle -R` redraws the line. `zle -I`

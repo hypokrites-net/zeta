@@ -1149,21 +1149,30 @@ impl Shell<'_> {
             }
             Id::Clone => self.clone_builtin(args, fds),
             Id::Echoti => {
-                let [cap] = args else {
-                    return Err(Fault::error("capability name required"));
+                let fault = |text: String| Fault {
+                    builtin: Some("echoti"),
+                    ..Fault::error(text)
+                };
+                let Some((cap, params)) = args.split_first() else {
+                    return Err(fault("not enough arguments".into()));
                 };
                 let entry = self.terminal_entry();
                 if entry.values.is_empty() {
                     return Ok(1);
                 }
                 let Some(value) = entry.output(cap) else {
-                    return Err(Fault {
-                        builtin: Some("echoti"),
-                        ..Fault::error(format!(
-                            "no such terminfo capability: {}",
-                            String::from_utf8_lossy(cap)
-                        ))
-                    });
+                    return Err(fault(format!(
+                        "no such terminfo capability: {}",
+                        String::from_utf8_lossy(cap)
+                    )));
+                };
+                if params.len() > 9 {
+                    return Err(fault("too many arguments".into()));
+                }
+                let value = if params.is_empty() || !entry.is_string(cap) {
+                    value
+                } else {
+                    terminfo::parameterize(&value, &terminfo::parameters(cap, params))
                 };
                 platform::file(fds, 1)?.write_all(&value)?;
                 Ok(0)
