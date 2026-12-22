@@ -1333,31 +1333,51 @@ pub(crate) struct ShellTerminal {
     owner: libc::pid_t,
 }
 
-pub(crate) fn start_monitor() -> io::Result<Option<ShellTerminal>> {
+/// Make the shell the foreground process group, as acquire_pgrp does. A job of
+/// another shell waits here (SIGTTOU, SIGTTIN) until that shell foregrounds it.
+/// A shell that merely runs in a background group, say below `timeout`, takes
+/// the terminal without being stopped.
+pub(crate) fn start_monitor(interactive: bool) -> io::Result<Option<ShellTerminal>> {
     let Ok(tty) = File::open("/dev/tty") else {
         return Ok(None);
     };
     let fd = tty.as_raw_fd();
     let (previous, owner) = unsafe {
-        let previous = libc::getpgrp();
-        let foreground = libc::tcgetpgrp(fd);
-        if foreground < 0 {
-            return Ok(None);
+        let owner = libc::getpid();
+        let mut group = libc::getpgrp();
+        let mut last = group;
+        // The terminal can take a moment to follow the launching shell.
+        for _ in 0..100 {
+            let foreground = libc::tcgetpgrp(fd);
+            if foreground < 0 || foreground == group {
+                break;
+            }
+            group = libc::getpgrp();
+            if group == owner {
+                if !interactive {
+                    break;
+                }
+                libc::tcsetpgrp(fd, group);
+            }
+            if group == libc::tcgetpgrp(fd) {
+                break;
+            }
+            // An empty read stops a background job that reads the terminal.
+            libc::read(0, ptr::null_mut(), 0);
+            group = libc::getpgrp();
+            if group == last && !interactive {
+                break;
+            }
+            last = group;
         }
-        // Leave SIGTTOU unblocked until the launching shell foregrounds us.
-        if foreground != previous && libc::tcsetpgrp(fd, previous) < 0 {
-            let error = io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(libc::EIO | libc::ENOTTY)) {
+        let _mask = BlockedSignals::new(&[libc::SIGTTIN, libc::SIGTTOU, libc::SIGTSTP])?;
+        if group != owner {
+            if libc::setpgid(0, 0) < 0 {
                 return Ok(None);
             }
-            return Err(error);
+            libc::tcsetpgrp(fd, owner);
         }
-        let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
-        let owner = libc::getpid();
-        if previous != owner && (libc::setpgid(0, 0) < 0 || libc::tcsetpgrp(fd, owner) < 0) {
-            return Err(io::Error::last_os_error());
-        }
-        (previous, owner)
+        (group, owner)
     };
     Ok(Some(ShellTerminal {
         tty,
