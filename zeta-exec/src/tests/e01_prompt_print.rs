@@ -72,6 +72,7 @@ fn rm_star_counts_visible_entries_and_requires_a_fresh_answer() {
     struct Query {
         key: u8,
         queued: usize,
+        before_read: Vec<u8>,
         output: Vec<u8>,
         raw: bool,
     }
@@ -92,6 +93,7 @@ fn rm_star_counts_visible_entries_and_requires_a_fresh_answer() {
         }
         fn read(&mut self, timeout: Option<std::time::Duration>) -> io::Result<zle::Input> {
             assert!(self.raw);
+            assert_eq!(self.output, self.before_read);
             if self.queued > 0 {
                 assert!(timeout.is_some_and(|d| !d.is_zero()));
                 self.queued -= 1;
@@ -120,6 +122,7 @@ fn rm_star_counts_visible_entries_and_requires_a_fresh_answer() {
         let mut term = Query {
             key,
             queued,
+            before_read: format!("{question} [yn]? \x07").into_bytes(),
             output: vec![],
             raw: false,
         };

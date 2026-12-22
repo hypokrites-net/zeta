@@ -35,8 +35,13 @@ fn set(info: &mut Info, id: u32, value: u64) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn settings(env: &Environment) -> io::Result<Option<Info>> {
+pub(super) fn settings(env: &Environment, pty: bool) -> io::Result<Option<Info>> {
     let mut info = Info::default();
+    if pty {
+        // If the owner disappears during shutdown, the last job handle still
+        // ends the worker and its descendants.
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    }
     for (&id, &[soft, _]) in &env.limits {
         set(&mut info, id, soft)?;
     }
@@ -63,7 +68,7 @@ fn job_limits_use_native_units() {
     env.limits.insert(Id::RLIMIT_CPU as u32, [2, 4]);
     env.limits.insert(Id::RLIMIT_NPROC as u32, [3, 5]);
     env.limits.insert(Id::RLIMIT_AS as u32, [8192, 16384]);
-    let info = settings(&env).unwrap().unwrap();
+    let info = settings(&env, true).unwrap().unwrap();
     assert_eq!(
         info.BasicLimitInformation.PerProcessUserTimeLimit,
         20_000_000
@@ -75,6 +80,7 @@ fn job_limits_use_native_units() {
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_PROCESS_TIME
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     );
     let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
     assert!(!raw.is_null());

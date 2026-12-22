@@ -1182,7 +1182,7 @@ fn spawn_native(
     // SAFETY: all pointers refer to live NUL-terminated buffers or the
     // initialized startup structures above. Returned handles are newly owned.
     unsafe {
-        let limits = limits::settings(environment)?;
+        let limits = limits::settings(environment, pty.is_some())?;
         let job = {
             let raw = CreateJobObjectW(ptr::null(), ptr::null());
             if raw.is_null() {
