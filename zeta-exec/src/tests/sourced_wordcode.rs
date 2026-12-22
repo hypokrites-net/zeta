@@ -72,6 +72,26 @@ fn sourcing_prefers_the_newer_of_file_and_wordcode() {
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_dump_file_that_cannot_be_read_is_not_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "f", "echo hi\n");
+    prepare(dir.path(), "zcompile f; mv f g");
+    let dump = dir.path().join("f.zwc");
+    fs::set_permissions(&dump, fs::Permissions::from_mode(0)).unwrap();
+    if File::open(&dump).is_ok() {
+        return; // root reads everything
+    }
+    let (status, out, err) = eval_at(". ./f", dir.path());
+    let missing = "zsh:.:1: No such file or directory: ./f\n";
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (127, "", missing)
+    );
+}
+
 /// The dump file is zsh 5.9.3's own.
 #[test]
 fn wordcode_of_zsh_runs_as_its_source_does() {
@@ -248,6 +268,9 @@ const CASES: &[Case] = &[
     (&[("e", ""), ("g", "echo plain\n")], "mv e f.zwc; mv g f", "f f.zwc",
         ". ./f",
         0, "plain\n", ""),
+    (&[("f", "break; echo no\n")], "", "f",
+        "for i in 1 2; do . ./f 2>/dev/null; echo $i $?; done",
+        0, "1 126\n2 126\n", ""),
 ];
 
 const EVERY_COMMAND: &str = r##"print -r -- top $LINENO $ZSH_EVAL_CONTEXT $0
@@ -316,7 +339,7 @@ u() {
   print $$ "$$ a$" $'\\n' "\\" ${x:-\ y}
   (( 2 <= 3 && x[1] ))
   for (( x = 1; x < 2; x++ )); do q; done
-  case $x in ("a b"|c\ d) r;; (|s) ;; esac
+  case $x in ("a b"|c\ d) r;; (|s) ;; p | q) ;; esac
   [[ ! ( -f a || b < c ) && $d -nt 'e f' ]]
   local a=(1 2) b= c
   x[1]=a x[$i]+=b
@@ -421,6 +444,7 @@ u () {
 	case $x in
 		("a b"|c\ d) r ;;
 		(|s)  ;;
+		(p | q)  ;;
 	esac
 	[[ ! ( -f a || b < c ) && $d -nt 'e f' ]]
 	local a=(1 2) b= c 
