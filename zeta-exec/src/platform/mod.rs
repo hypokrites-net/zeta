@@ -108,7 +108,7 @@ pub(crate) use windows::{
     check_history_replacement, create_private_history, private_history, same_history_file,
 };
 #[cfg(windows)]
-pub(crate) use windows::{cooked_input, pty_stdio, receive_fd, system_directory};
+pub(crate) use windows::{console_key, cooked_input, pty_stdio, receive_fd, system_directory};
 #[cfg(windows)]
 pub(crate) use windows::{
     create_cache_dir, create_cache_file, private_acl, private_cache_directory,

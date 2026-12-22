@@ -5188,9 +5188,17 @@ impl Shell<'_> {
         let mut chars = 0;
         let mut char_start = 0;
         #[cfg(windows)]
-        let cooked = input.is_some_and(platform::cooked_input);
+        let mode = input.and_then(platform::cooked_input);
+        #[cfg(windows)]
+        let cooked = mode.is_some();
         #[cfg(not(windows))]
         let cooked = false;
+        #[cfg(windows)]
+        let mut silent_line = mode.and_then(|mode| {
+            (self.zpty_worker && count.is_none() && delim == b"\n")
+                .then(|| zpty::SilentLine::for_mode(mode))
+                .flatten()
+        });
         let mut buffered_line = false;
         while count.is_none_or(|n| chars < n) {
             let mut b = [0];
@@ -5216,6 +5224,30 @@ impl Shell<'_> {
                 }
             }
             let result = if let Some(mut file) = input {
+                #[cfg(windows)]
+                if let Some(line) = &mut silent_line {
+                    match line.read_byte(file) {
+                        Ok(Some(byte)) => {
+                            b[0] = byte;
+                            Ok(1)
+                        }
+                        Ok(None) => {
+                            buffered_line = true;
+                            timeout = None;
+                            if self.signal_ready() {
+                                self.pending_signals(fds);
+                                if self.jump.is_some() {
+                                    return Ok(self.last);
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    file.read(&mut b)
+                }
+                #[cfg(not(windows))]
                 file.read(&mut b)
             } else {
                 stack_input.read(&mut b)

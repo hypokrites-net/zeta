@@ -302,6 +302,8 @@ struct Runtime {
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     hlgroups: SharedMap<Vec<u8>, Vec<u8>>,
     ptys: Shared<BTreeMap<Vec<u8>, Arc<zpty::Session>>>,
+    #[cfg(windows)]
+    zpty_worker: bool,
     pipeline_result: Option<Arc<std::fs::File>>,
     coprocess: Option<[Arc<std::fs::File>; 2]>,
     in_pipeline: bool,
@@ -978,6 +980,8 @@ fn runtime_from_environment(
         source_trace_fd: None,
         cond_trace: None,
         ptys: Default::default(),
+        #[cfg(windows)]
+        zpty_worker: false,
         pipeline_result: None,
         coprocess: None,
         in_pipeline: false,
