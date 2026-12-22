@@ -440,6 +440,20 @@ pub(crate) fn module_id(name: &str) -> Option<usize> {
     CATALOG.binary_search_by_key(&name, |m| m.0).ok()
 }
 
+/// Linked modules and their direct dependencies for the suite driver.
+#[cfg(feature = "pty-driver")]
+pub fn module_catalog() -> impl Iterator<Item = (&'static str, Option<&'static str>, bool)> {
+    CATALOG
+        .iter()
+        .map(|&(name, _, auto)| (name, dependency(name), auto))
+}
+
+/// Read max_colors from a compiled terminal entry using the shell's decoder.
+#[cfg(feature = "pty-driver")]
+pub fn terminfo_colors(data: &[u8]) -> Option<u32> {
+    terminfo::colors(data)
+}
+
 fn features(name: &str) -> Option<impl Iterator<Item = &'static str> + Clone> {
     Some(CATALOG[module_id(name)?].1.iter().copied())
 }
