@@ -3556,6 +3556,9 @@ impl Shell<'_> {
             if param.exported {
                 text.push_str("-export");
             }
+            if param.readonly {
+                text.push_str("-readonly");
+            }
             if param.database.is_some() {
                 text.push_str("-special");
             }

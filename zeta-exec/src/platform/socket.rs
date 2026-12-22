@@ -222,13 +222,102 @@ pub(crate) fn accept(listener: &File, poll: bool) -> io::Result<File> {
     }
 }
 
+pub(crate) fn listen_tcp(
+    ip: std::net::Ipv4Addr,
+    port: u16,
+    reuse: bool,
+    interface: Option<&str>,
+) -> io::Result<std::net::TcpStream> {
+    #[cfg(target_os = "linux")]
+    if reuse || interface.is_some() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // These options must be applied before bind. Keep the socket owned
+        // through all failure paths, including an unknown interface.
+        // SAFETY: socket returns a new descriptor on success.
+        let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: raw is a new descriptor with no other owner.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let option = |key, bytes: &[u8]| {
+            // SAFETY: the value points to a live slice of the specified length.
+            if unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    key,
+                    bytes.as_ptr().cast(),
+                    bytes.len() as _,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        if reuse {
+            option(libc::SO_REUSEADDR, &1i32.to_ne_bytes())?;
+        }
+        if let Some(name) = interface {
+            option(libc::SO_BINDTODEVICE, name.as_bytes()).map_err(|e| {
+                io::Error::new(e.kind(), format!("could not bind to interface {name}: {e}"))
+            })?;
+        }
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as _,
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(ip.octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: addr is initialized for AF_INET and fd stays open.
+        if unsafe {
+            libc::bind(
+                raw,
+                std::ptr::from_ref(&addr).cast(),
+                std::mem::size_of_val(&addr) as _,
+            )
+        } < 0
+            || unsafe { libc::listen(raw, 128) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(fd.into());
+    }
+    #[cfg(not(target_os = "linux"))]
+    if interface.is_some() || reuse {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            if interface.is_some() {
+                "SO_BINDTODEVICE not available"
+            } else {
+                "SO_REUSEADDR not available"
+            },
+        ));
+    }
+    tcp(&ip.to_string(), port, true)
+}
+
+pub(crate) fn shutdown_write(f: &File) -> io::Result<()> {
+    socket_ref(f)?.shutdown(std::net::Shutdown::Write)
+}
+
+#[cfg(unix)]
+fn socket_ref(f: &File) -> io::Result<std::net::TcpStream> {
+    Ok(std::os::fd::OwnedFd::from(f.try_clone()?).into())
+}
+#[cfg(windows)]
+fn socket_ref(f: &File) -> io::Result<std::mem::ManuallyDrop<std::net::TcpStream>> {
+    // SAFETY: callers borrow a live socket and must not close its handle.
+    Ok(unsafe {
+        std::mem::ManuallyDrop::new(std::net::TcpStream::from_raw_socket(f.as_raw_handle() as _))
+    })
+}
+
 pub(crate) fn addresses(f: &File) -> io::Result<(std::net::SocketAddr, std::net::SocketAddr)> {
-    use std::net::TcpStream;
-    #[cfg(unix)]
-    let stream = TcpStream::from(std::os::fd::OwnedFd::from(f.try_clone()?));
-    #[cfg(windows)]
-    let stream =
-        unsafe { std::mem::ManuallyDrop::new(TcpStream::from_raw_socket(f.as_raw_handle() as _)) };
+    let stream = socket_ref(f)?;
     Ok((stream.local_addr()?, stream.peer_addr()?))
 }
 
