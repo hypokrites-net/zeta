@@ -55,6 +55,9 @@ impl Terminal for Scripted {
         Ok(())
     }
     fn size(&self) -> io::Result<(usize, usize)> {
+        self.reported_size().map(drawing_size)
+    }
+    fn reported_size(&self) -> io::Result<(usize, usize)> {
         Ok(self.size.unwrap_or((40, 8)))
     }
     fn write(&mut self, b: &[u8]) -> io::Result<()> {
@@ -733,6 +736,23 @@ fn precmd_sees_the_terminal_size_at_the_first_prompt() {
     t.keys(b"\x04");
     s.edit(&mut t).unwrap();
     assert_eq!(output(&s, 1), "39 7\n");
+}
+
+#[test]
+fn an_unsized_editor_preserves_the_shell_dimensions() {
+    let mut s = session();
+    eval(
+        &mut s,
+        "COLUMNS=100 LINES=50; precmd() { print $COLUMNS $LINES }",
+    );
+    let mut t = Scripted {
+        size: Some((0, 0)),
+        ..Default::default()
+    };
+    t.events.push_back(Input::Resize);
+    t.keys(b"print $COLUMNS $LINES; exit\r");
+    s.edit(&mut t).unwrap();
+    assert_eq!(output(&s, 1), "100 50\n100 50\n");
 }
 
 #[test]
