@@ -24,6 +24,12 @@ pub fn parse(source: &(impl ParseSource + ?Sized)) -> Result<Script<'_>> {
 /// keeps the previous status, but negation and short-circuiting still apply.
 pub fn parse_noexec<'a>(source: &'a DecodedSource<'_>) -> Result<(Script<'a>, i32)> {
     let script = parse(source)?;
+    let status = noexec_status(&script, source)?;
+    Ok((script, status))
+}
+
+/// The status of a parsed script in no-execution mode.
+pub fn noexec_status(script: &Script<'_>, source: &DecodedSource<'_>) -> Result<i32> {
     let mut failed = false;
     for item in &script.list {
         if item.end != Terminator::Sync {
@@ -49,7 +55,7 @@ pub fn parse_noexec<'a>(source: &'a DecodedSource<'_>) -> Result<(Script<'a>, i3
             }
         }
     }
-    Ok((script, i32::from(failed)))
+    Ok(i32::from(failed))
 }
 
 // An expanded command substitution is parsed again as standalone input.

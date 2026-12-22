@@ -400,7 +400,13 @@ impl Matches {
                 grid.entries.iter().partition(|e| e.candidate.line);
             for entry in lines {
                 for (i, line) in entry.candidate.display.split('\n').enumerate() {
-                    let line = prompt.expand(&super::display::visible(line));
+                    // Only the plain list expands prompt escapes here.
+                    let line = super::display::visible(line);
+                    let line = if complist {
+                        line.into_owned()
+                    } else {
+                        prompt.expand(&line)
+                    };
                     let mut styled = String::new();
                     colors.paint(&mut styled, "no", &line);
                     colors.end(&mut styled);

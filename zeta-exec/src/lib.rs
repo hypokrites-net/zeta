@@ -55,6 +55,8 @@ mod netsig;
 mod params;
 mod pattern;
 mod platform;
+#[cfg(feature = "pty-driver")]
+pub use modules::{module_catalog, terminfo_colors};
 pub use netsig::start as start_signals;
 #[cfg(feature = "pty-driver")]
 pub use platform::suite::SuiteTree;
@@ -121,6 +123,8 @@ impl Jump {
 struct PipelineInfo {
     checked_in_body: bool,
     shell_only: bool,
+    foreground_process: bool,
+    stage_usage: Vec<Option<timing::ProcessUsage>>,
 }
 
 enum Stage {
@@ -362,6 +366,8 @@ struct Runtime {
     // zle -T tc: the function that rewrites each terminal capability.
     tc_transform: Option<Vec<u8>>,
     editor: Option<Shared<zle::Editor>>,
+    // Some while vared owns the editor. An interrupt also ends its caller's input.
+    vared_interrupted: Option<bool>,
     buffer_stack: Vec<(Vec<u8>, usize)>,
     tty_frozen: bool,
     saved_tty: Option<platform::TerminalModes>,
@@ -432,6 +438,7 @@ struct Runtime {
     eval_line: Option<usize>,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
     stdin_event: bool,
+    file_input: bool,
     subshell_level: u32,
     loops: usize,
     ancestor_loops: bool,
@@ -440,6 +447,7 @@ struct Runtime {
     sched_events: Vec<sched::Event>,
     watch_seen: Vec<platform::LoginRecord>,
     watch_checked: Option<i64>,
+    watch_booted: bool,
     profile: BTreeMap<Vec<u8>, zprof::Entry>,
     profile_stack: Vec<u128>,
     in_before_prompt: bool,
@@ -678,6 +686,7 @@ pub fn execute_cli_input(
     if input == CliInput::Stdin {
         shell.options.insert_id(opt!("shinstdin"));
     }
+    shell.file_input = input == CliInput::Script;
     shell.worker = Some(env::current_exe()?);
     shell.host = Some(Default::default());
     shell.owns_process = owns_process;
@@ -1014,6 +1023,7 @@ fn runtime_from_environment(
         controls: Default::default(),
         tc_transform: None,
         editor: None,
+        vared_interrupted: None,
         buffer_stack: vec![],
         tty_frozen: false,
         saved_tty: None,
@@ -1087,6 +1097,7 @@ fn runtime_from_environment(
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
         stdin_event: false,
+        file_input: false,
         loops: 0,
         ancestor_loops: false,
         clock: clock::HostClock::host(),
@@ -1094,6 +1105,7 @@ fn runtime_from_environment(
         sched_events: Vec::new(),
         watch_seen: Vec::new(),
         watch_checked: None,
+        watch_booted: false,
         profile: BTreeMap::new(),
         profile_stack: Vec::new(),
         in_before_prompt: false,
@@ -1191,8 +1203,6 @@ impl<'a> Shell<'a> {
         }
         Ok(())
     }
-    // zsh execcmd_exec and the anonymous function call: PRINT_EXIT_VALUE
-    // reports a builtin's or function's failure on input read from stdin.
     // Math functions and zsh/system systell run commands, and WARN_CREATE_GLOBAL/WARN_NESTED_VAR
     // report arithmetic assignments, on the command's own descriptors.
     fn math_needs_fds(&self) -> bool {
@@ -1201,14 +1211,34 @@ impl<'a> Shell<'a> {
             || self.options.contains_id(opt!("warncreateglobal"))
             || self.options.contains_id(opt!("warnnestedvar"))
     }
-    fn print_exit_value(&self, code: i32, fds: &Descriptors) {
-        if code != 0
-            && self.subshell_level == 0
+    fn reports_exit_values(&self) -> bool {
+        self.subshell_level == 0
             && self.options.contains_id(opt!("printexitvalue"))
             && self.options.contains_id(opt!("shinstdin"))
-            && let Ok(mut err) = platform::file(fds, 2)
+    }
+    fn print_exit_value(&self, code: i32, fds: &Descriptors) {
+        if self.reports_exit_values() {
+            report_exit_value(code, platform::file(fds, 2).ok());
+        }
+    }
+    #[cfg(windows)]
+    fn external_exit_diagnostic(&self, fds: &Descriptors) -> Option<Arc<std::fs::File>> {
+        if !self.in_pipeline && self.reports_exit_values() {
+            fds.get(&2).cloned().flatten()
+        } else {
+            None
+        }
+    }
+    #[cfg(windows)]
+    fn report_external_exit(
+        &self,
+        result: &io::Result<(i32, Option<timing::ProcessUsage>)>,
+        stderr: Option<&std::fs::File>,
+    ) {
+        if !self.replaced
+            && let Ok((code, _)) = result
         {
-            let _ = writeln!(err, "zsh: exit {code}");
+            report_exit_value(*code, stderr);
         }
     }
     fn evaluate_file(
@@ -1302,7 +1332,7 @@ impl<'a> Shell<'a> {
     fn evaluate_script(
         &mut self,
         script: &Script<'_>,
-        source: &impl ParseSource,
+        source: &(impl ParseSource + ?Sized),
         name: &str,
         fds: &Descriptors,
         start_line: Option<usize>,
@@ -1378,7 +1408,7 @@ impl<'a> Shell<'a> {
                 Ok(nested.list(&script.list, fds))
             }
         })();
-        if stdin_event && nested.jump == Some(Jump::EndInput) {
+        if stdin_event && (nested.jump == Some(Jump::EndInput) || nested.can_resume_input()) {
             nested.jump = None;
         }
         nested.stdin_event = outer_stdin_event;
@@ -1542,10 +1572,15 @@ impl<'a> Shell<'a> {
         // Keep the quoting mode fixed within each input event, including
         // multiline compound commands and commands separated by semicolons.
         let top_level = std::ptr::eq(list, &self.script.list);
+        let file_input = top_level
+            && self.depth == 1
+            && self.file_input
+            && self.subshell_level == 0
+            && self.eval_context.as_slice() == ["toplevel"];
         // Lines of script, stdin and sourced-file input are read as the
         // commands on them run; eval strings and -c strings are not.
         let read_input = top_level
-            && self.script_aliases.is_some()
+            && (self.script_aliases.is_some() || file_input)
             && match self.eval_context.last().map(AsRef::as_ref) {
                 Some("file") => true,
                 Some("toplevel") => self.subshell_level == 0,
@@ -1553,6 +1588,7 @@ impl<'a> Shell<'a> {
             };
         let mut previous_end = 0;
         let mut read_end = 0;
+        let mut discard_event = false;
         for item in list {
             if top_level
                 && let Some(start) =
@@ -1563,11 +1599,16 @@ impl<'a> Shell<'a> {
                     self.parse_options.rc_quotes = self.options.contains_id(opt!("rcquotes"));
                 }
                 previous_end = start + item.source.len();
+                if discard_event && start < read_end {
+                    if previous_end >= read_end {
+                        read_end = input_event_end(self.source, previous_end);
+                    }
+                    continue;
+                }
+                discard_event = false;
                 if read_input && start >= read_end {
                     let begin = self.source[..start].rfind('\n').map_or(0, |i| i + 1);
-                    read_end = self.source[previous_end..]
-                        .find('\n')
-                        .map_or(self.source.len(), |i| previous_end + i + 1);
+                    read_end = input_event_end(self.source, previous_end);
                     if self.options.contains_id(opt!("verbose"))
                         && let Ok(mut err) = platform::file(effective, 2)
                     {
@@ -1694,7 +1735,11 @@ impl<'a> Shell<'a> {
                 }
             }
             if self.jump.is_some() {
-                break;
+                if !file_input || !self.can_resume_input() {
+                    break;
+                }
+                self.jump = None;
+                discard_event = true;
             }
         }
         self.last
@@ -1714,6 +1759,29 @@ impl<'a> Shell<'a> {
     }
 
     fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
+        // Every command passes here: look before resolving a parameter.
+        let limited = ["REPORTTIME", "REPORTMEMORY"]
+            .iter()
+            .any(|n| self.variables.contains_key(n) || self.environment.get(n).is_some());
+        let eligible = limited
+            && self.widget_refresh.is_none()
+            && !matches!(pipe.prefix, Some(Prefix::Coproc))
+            && !pipe
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd.form, Form::Time(_)));
+        let report = eligible.then(|| self.start_timing().ok()).flatten();
+        let info = self.eval_pipeline_inner(pipe, fds);
+        if let Some(start) = report
+            && (!info.shell_only || pipe.commands.len() > 1)
+            && let Some(limits) = self.report_limits()
+        {
+            let _ = self.finish_timing(pipe, &info, start, Some(limits), fds);
+        }
+        info
+    }
+
+    fn eval_pipeline_inner(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
         let mut info = PipelineInfo::default();
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
             (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
@@ -1734,7 +1802,7 @@ impl<'a> Shell<'a> {
             }
             _ => {
                 let nested = std::mem::replace(&mut self.in_pipeline, true);
-                let result = self.stages(pipe, fds);
+                let result = self.stages(pipe, fds, &mut info);
                 self.in_pipeline = nested;
                 result
             }
@@ -1772,7 +1840,12 @@ impl<'a> Shell<'a> {
         info
     }
 
-    fn stages(&mut self, pipe: &'a Pipeline<'a>, inherited: &Descriptors) -> Result<Vec<i32>> {
+    fn stages(
+        &mut self,
+        pipe: &'a Pipeline<'a>,
+        inherited: &Descriptors,
+        info: &mut PipelineInfo,
+    ) -> Result<Vec<i32>> {
         thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut input = None;
@@ -1792,12 +1865,16 @@ impl<'a> Shell<'a> {
                     let mut child = self.subshell(true);
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let exit_fds = fds.clone();
-                        let (code, _) =
+                        let (code, mut stage) =
                             child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
                         child.last = code;
                         child.dispatch_trap("EXIT", &exit_fds);
                         child.close_redirections()?;
-                        Ok::<_, io::Error>((platform::process_status(code), child.jump))
+                        Ok::<_, io::Error>((
+                            platform::process_status(code),
+                            child.jump,
+                            stage.stage_usage.pop().flatten(),
+                        ))
                     })?);
                 } else if self.last_stage_in_subshell(pipe) {
                     let (code, jump) = self.subshell_stage(cmd, fds, connected)?;
@@ -1806,18 +1883,22 @@ impl<'a> Shell<'a> {
                     }
                     last = code;
                 } else {
-                    (last, _) = self.command(cmd, fds, connected, false);
+                    (last, *info) = self.command(cmd, fds, connected, false);
+                    info.checked_in_body = false;
                 }
             }
             let mut statuses = Vec::with_capacity(pipe.commands.len());
+            let last_usage = info.stage_usage.pop().flatten();
             for worker in workers {
-                let (code, jump) = worker.join().expect("pipeline stage panicked")?;
+                let (code, jump, usage) = worker.join().expect("pipeline stage panicked")?;
                 if jump == Some(Jump::Unsupported) {
                     self.jump = jump;
                 }
                 statuses.push(code);
+                info.stage_usage.push(usage);
             }
             statuses.push(last);
+            info.stage_usage.push(last_usage);
             Ok(statuses)
         })
     }
@@ -1834,8 +1915,19 @@ impl<'a> Shell<'a> {
         });
     }
 
+    fn missing_parameter(&mut self, name: &str) -> Fault {
+        if self.jump.is_none() {
+            self.abort_expansion();
+        }
+        Fault::error(format!("{name}: parameter not set"))
+    }
+
     fn is_stdin_event(&self) -> bool {
         self.stdin_event && self.eval_context.last().is_some_and(|s| s == "toplevel")
+    }
+
+    fn can_resume_input(&self) -> bool {
+        self.jump == Some(Jump::ExpansionExit) && self.options.contains_id(opt!("continueonerror"))
     }
 
     fn command(
@@ -1877,6 +1969,8 @@ impl<'a> Shell<'a> {
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
         let trap_fds = self.polls_signals().then(|| fds.clone());
+        #[cfg(windows)]
+        let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
         let token = match &cmd.form {
@@ -1916,18 +2010,9 @@ impl<'a> Shell<'a> {
                         &mut temporary_hash,
                     )
                     .inspect_err(|e| {
+                        unnumbered = self.is_stdin_event();
                         if !e.fatal && self.jump.is_none() {
-                            unnumbered = self.is_stdin_event();
                             self.abort_expansion();
-                            // Discard the rest of this stdin event. The reader
-                            // can resume at the next complete event.
-                            if self.jump == Some(Jump::ExpansionExit)
-                                && unnumbered
-                                && self.options.contains_id(opt!("continueonerror"))
-                                && !self.options.contains_id(opt!("posixbuiltins"))
-                            {
-                                self.jump = Some(Jump::EndInput);
-                            }
                         }
                     })?,
                 ),
@@ -2096,16 +2181,19 @@ impl<'a> Shell<'a> {
                     | Form::Repeat { .. }
             );
         let stage = result.unwrap_or_else(|e| {
-            Stage::Finished(if unnumbered {
-                self.report_at(e, &io.fds, 0)
-            } else {
-                self.report(e, &io.fds, token)
-            })
+            Stage::Finished(
+                if unnumbered || self.is_stdin_event() && self.can_resume_input() {
+                    self.report_at(e, &io.fds, 0)
+                } else {
+                    self.report(e, &io.fds, token)
+                },
+            )
         });
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
         io.fds.clear();
-        let status = match stage {
+        let foreground_process = matches!(stage, Stage::Running(_));
+        let (status, usage) = match stage {
             Stage::Running(child) => {
                 if self.monitor_foreground() && io.has_relays() {
                     return (
@@ -2116,17 +2204,22 @@ impl<'a> Shell<'a> {
                             io.into_relays(),
                         )
                         .unwrap_or(1),
-                        PipelineInfo::default(),
+                        PipelineInfo {
+                            foreground_process,
+                            ..PipelineInfo::default()
+                        },
                     );
                 }
-                self.foreground_child(
+                let result = self.foreground_child(
                     child,
                     &functions::job_command_text(cmd, &self.script.documents),
                     trap_fds.as_ref(),
-                )
-                .unwrap_or(1)
+                );
+                #[cfg(windows)]
+                self.report_external_exit(&result, exit_diagnostic.as_deref());
+                result.unwrap_or((1, None))
             }
-            Stage::Finished(code) => code,
+            Stage::Finished(code) => (code, None),
         };
         let finished = io.finish().is_ok();
         // Use dispatch after expansion. A substitution can supply the command
@@ -2134,6 +2227,8 @@ impl<'a> Shell<'a> {
         let info = PipelineInfo {
             checked_in_body: finished && checked_in_body,
             shell_only: !external && !matches!(cmd.form, Form::Subshell(_)),
+            foreground_process,
+            stage_usage: usage.into_iter().map(Some).collect(),
         };
         (if finished { status } else { 1 }, info)
     }
@@ -3330,3 +3425,30 @@ mod e01options_local_options;
 #[cfg(test)]
 #[path = "tests/c04funcdef.rs"]
 mod c04funcdef;
+
+fn report_exit_value(code: i32, stderr: Option<&std::fs::File>) {
+    if code != 0
+        && let Some(mut stderr) = stderr
+    {
+        let _ = writeln!(stderr, "zsh: exit {code}");
+    }
+}
+
+fn input_event_end(source: &str, start: usize) -> usize {
+    for (offset, _) in source[start..].match_indices('\n') {
+        let end = start + offset;
+        let escapes = source.as_bytes()[..end]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count();
+        if escapes.is_multiple_of(2) {
+            return end + 1;
+        }
+    }
+    source.len()
+}
+
+#[cfg(test)]
+#[path = "tests/continueonerror_pathscript_printexitvalue.rs"]
+mod continueonerror_pathscript_printexitvalue;
