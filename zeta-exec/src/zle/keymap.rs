@@ -619,3 +619,42 @@ pub(super) fn parse_key(mut s: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_listings_distinguish_escape_sequences_from_high_bytes() {
+        let mut maps = Keymaps::default();
+        for name in ["emacs", "viins", "vicmd"] {
+            let mut out = Vec::new();
+            let args = [b"-M".to_vec(), name.as_bytes().to_vec()];
+            assert_eq!(maps.command(&args, &mut out).unwrap(), 0);
+            let listing = String::from_utf8(out).unwrap();
+            assert!(!listing.is_empty());
+            let high: Vec<_> = listing.lines().filter(|s| s.contains(r"\M-")).collect();
+            if name == "vicmd" {
+                assert!(high.is_empty());
+            } else {
+                assert_eq!(high, [r#""\M-^@"-"\M-^?" self-insert"#], "{name}");
+            }
+            let unmeta: Vec<_> = listing
+                .lines()
+                .filter(|s| s.ends_with(" self-insert-unmeta"))
+                .collect();
+            if name == "emacs" {
+                assert_eq!(
+                    unmeta,
+                    [
+                        r#""^[^I" self-insert-unmeta"#,
+                        r#""^[^J" self-insert-unmeta"#,
+                        r#""^[^M" self-insert-unmeta"#,
+                    ]
+                );
+            } else {
+                assert!(unmeta.is_empty(), "{name}");
+            }
+        }
+    }
+}
