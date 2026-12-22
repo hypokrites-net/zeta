@@ -212,14 +212,20 @@ impl Shell<'_> {
             .transpose()?;
         let options = self.options;
         let opt = |s: &str| options.contains(s);
+        let timed = options.contains_id(opt!("incappendhistorytime"));
         let settings = Settings {
             size: size_limit,
             save,
             file,
             extended: self.options.contains_id(opt!("extendedhistory")),
-            append: self.options.contains_id(opt!("appendhistory")),
-            incremental: self.options.contains_id(opt!("incappendhistory")),
+            append: options.contains_id(opt!("appendhistory")) || timed,
+            // A pushed history may be popped during execution. Save its
+            // event at acceptance, even for INC_APPEND_HISTORY_TIME.
+            incremental: options.contains_id(opt!("incappendhistory"))
+                || (timed && !self.history_stack.is_empty()),
             share: self.options.contains_id(opt!("sharehistory")),
+            lex_words: options.contains_id(opt!("histlexwords")),
+            subst_pattern: options.contains_id(opt!("histsubstpattern")),
             ignore_dups: self.options.contains_id(opt!("histignoredups")),
             ignore_all_dups: self.options.contains_id(opt!("histignorealldups")),
             ignore_space: self.options.contains_id(opt!("histignorespace")),
@@ -235,6 +241,18 @@ impl Shell<'_> {
         self.history.configure_save_options(opt);
         self.history.resize();
         Ok(())
+    }
+
+    // INC_APPEND_HISTORY_TIME normally writes when returning to the prompt.
+    // Incremental or shared histories have already written at acceptance.
+    fn append_timed_history(&mut self, fds: &Descriptors) {
+        if self.options.contains_id(opt!("incappendhistorytime"))
+            && !self.history.settings.incremental
+            && !self.history.settings.share
+            && let Err(e) = self.history.append_finished()
+        {
+            self.report(Fault::error(format!("saving history: {e}")), fds, None);
+        }
     }
 }
 impl Interactive {
@@ -488,19 +506,26 @@ impl Interactive {
     /// Submit the accumulated input, including physical newlines. On Continue,
     /// append the next physical line and resubmit. Recall returns editable bytes.
     pub fn submit(&mut self, input: &[u8], eof: bool) -> io::Result<InputResult> {
-        self.submit_with(input, eof, |_| Ok(()))
+        self.submit_interactive(input, eof, |_| Ok(()))
     }
-    /// Report a completed history expansion to the caller before executing it.
+    /// Submit cooked input. Print-only expansions use the same terminal
+    /// display as executed expansions. There is no editor to receive recalls.
     pub fn submit_with(
         &mut self,
         input: &[u8],
         eof: bool,
         mut display: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<InputResult> {
-        self.submit_interactive(input, eof, |event| match event {
+        let result = self.submit_interactive(input, eof, |event| match event {
             Some(line) => display(line),
             None => Ok(()),
-        })
+        })?;
+        match result {
+            InputResult::Print(line) => display(&line)?,
+            InputResult::Recall(_) => {}
+            other => return Ok(other),
+        }
+        Ok(InputResult::Complete)
     }
 
     // A history expansion can be displayed before the command starts. Only
@@ -529,7 +554,9 @@ impl Interactive {
             match sh.history.expand_input(line, verify, &cwd, comments) {
                 Ok(v) => v,
                 Err(e) => {
-                    sh.last = sh.report(Fault::error(e), &self.fds, None);
+                    sh.last = e.map_or(1, |message| {
+                        sh.report(Fault::error(message), &self.fds, None)
+                    });
                     return Ok(InputResult::Complete);
                 }
             }
@@ -595,6 +622,7 @@ impl Interactive {
             }
         };
         if action == Action::Print {
+            sh.append_timed_history(&self.fds);
             return Ok(InputResult::Print(line.clone()));
         }
         if changed {
@@ -637,18 +665,25 @@ impl Interactive {
         if matches!(sh.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             return Ok(InputResult::Exit);
         }
+        sh.append_timed_history(&self.fds);
         sh.jump = None;
         Ok(InputResult::Complete)
     }
     pub fn close(mut self) -> io::Result<i32> {
         self.shell.exit_files(&mut self.fds, Path::new("/etc"))?;
         self.shell.hangup_jobs(&self.fds);
-        while !self.shell.history_stack.is_empty() {
-            self.shell
-                .pop_history()
-                .map_err(|e| io::Error::other(e.message))?;
+        // With -f the fork keeps incremental writes as-is at EOF. An
+        // explicit fc -P still saves and compacts its history normally.
+        if self.shell.options.contains_id(opt!("interactive"))
+            && !self.shell.options.contains_id(opt!("norcs"))
+        {
+            while !self.shell.history_stack.is_empty() {
+                self.shell
+                    .pop_history()
+                    .map_err(|e| io::Error::other(e.message))?;
+            }
+            self.shell.history.save()?;
         }
-        self.shell.history.save()?;
         self.fds.clear();
         self.shell.close_redirections()?;
         Ok(self.shell.last)
