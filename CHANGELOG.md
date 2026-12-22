@@ -1,5 +1,7 @@
 ## Unreleased
 
+- T1782: `strftime`, `sysopen` and the other `sys` builtins, `zselect`, `zsystem`, `echotc`, `echoti`, `zformat`, `zstyle` and `zparseopts` checked against zsh 5.9.3 in 362 cases, 148 differences fixed.
+- T1783: match specifications of completion read in full: several in one string and their order, anchors, ranges and classes, `x:`. With `compadd`, `compset` and `compstate` 271 cases agree with zsh 5.9.3.
 - T1642: on Windows `/bin/sh`, `/bin/bash`, `/usr/bin/sh`, `/usr/bin/bash` and `/usr/bin/env` run the program of that name found on the path when no such file exists, also in a shebang line. `whence -p`, `type` and `[ -x ]` agree.
 - T1772: `print`, `source`, `functions`, `autoload`, `unfunction`, `test`, `let`, `set`, `setopt` and `emulate` checked against zsh 5.9.3 in 372 cases: `set -s` and `-A`, patterns with `-m`, `functions -M`, listings of functions not loaded yet, options of `emulate`, and the messages of `test`.
 - T1780: parameter expansion checked against zsh 5.9.3 in 697 cases, 110 differences fixed: errors in flags with their position, nested and indirect names, joining, splitting, quoting, sorting, padding, `(AA)=` and history modifiers.
