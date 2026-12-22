@@ -1615,11 +1615,14 @@ pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
     Ok(())
 }
 impl Pty {
+    pub(crate) const COLUMNS: usize = 80;
+    pub(crate) const ROWS: usize = 24;
+
     pub(crate) fn echo(&self) -> bool {
         self.echo
     }
     pub(crate) fn open(echo: bool) -> io::Result<(Self, File, File)> {
-        Self::open_sized(echo, 80, 24)
+        Self::open_sized(echo, Self::COLUMNS as u16, Self::ROWS as u16)
     }
     pub(super) fn open_sized(echo: bool, cols: u16, rows: u16) -> io::Result<(Self, File, File)> {
         use windows_sys::Win32::System::Console::{COORD, CreatePseudoConsole};

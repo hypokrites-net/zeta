@@ -2,6 +2,8 @@
 // See LICENSE.md.
 use super::*;
 use platform::{JobBackend, JobState};
+#[cfg(windows)]
+use std::collections::VecDeque;
 use std::{
     fs::File,
     io::Read,
@@ -31,13 +33,12 @@ struct Reader {
     // delivers the last bytes still counts as a live command in zsh.
     finished: bool,
     #[cfg(windows)]
-    startup: ConsoleStartup,
+    console_output: ConsoleOutput,
 }
 
 // ConPTY paints a blank screen before the worker's first output. The
-// initial title and cursor restore can arrive *inside* that output. Only
-// recognize the startup frame at stream offset zero, never strip ordinary
-// terminal escapes from the worker's transcript.
+// initial title and cursor restore can arrive *inside* that output. The
+// startup frame is recognized only at stream offset zero.
 #[cfg(windows)]
 #[derive(Default)]
 enum StartupPhase {
@@ -50,21 +51,24 @@ enum StartupPhase {
 
 #[cfg(windows)]
 #[derive(Default)]
-struct ConsoleStartup {
+struct ConsoleOutput {
     phase: StartupPhase,
     held: Vec<u8>,
-    ready: std::collections::VecDeque<u8>,
+    ready: VecDeque<u8>,
+    cursor: ConsoleCursor,
 }
 
 #[cfg(windows)]
-impl ConsoleStartup {
+impl ConsoleOutput {
     fn done(&self) -> bool {
         matches!(self.phase, StartupPhase::Done)
     }
 
     fn finish(&mut self) {
         self.phase = StartupPhase::Done;
-        self.ready.extend(self.held.drain(..));
+        for byte in self.held.drain(..) {
+            self.cursor.push(byte, &mut self.ready);
+        }
     }
 
     fn push(&mut self, byte: u8) {
@@ -72,6 +76,10 @@ impl ConsoleStartup {
         const TITLE: &[u8] = b"\x1b]0;";
         const HIDE: &[u8] = b"\x1b[?25l";
         const SHOW: &[u8] = b"\x1b[?25h";
+        if self.done() {
+            self.cursor.push(byte, &mut self.ready);
+            return;
+        }
         self.held.push(byte);
         if self.held.len() > 4096 {
             self.finish();
@@ -87,6 +95,7 @@ impl ConsoleStartup {
                         return;
                     }
                     if byte == b'H' {
+                        self.cursor.csi(&self.held[SCREEN.len()..]);
                         self.phase = StartupPhase::Title;
                         self.held.clear();
                         return;
@@ -101,18 +110,29 @@ impl ConsoleStartup {
                 } else if !TITLE.starts_with(&self.held) && !self.held.starts_with(TITLE) {
                     // A worker escape may itself be followed by the title.
                     let end = self.held.len() - usize::from(byte == 0x1b);
-                    self.ready.extend(self.held.drain(..end));
+                    for byte in self.held.drain(..end) {
+                        self.cursor.push(byte, &mut self.ready);
+                    }
                 }
             }
             StartupPhase::Paint => {
                 if self.held.ends_with(SHOW) {
-                    if let Some(lines) = self
+                    if let Some(body) = self
                         .held
                         .strip_prefix(HIDE)
                         .and_then(|body| body.strip_suffix(SHOW))
-                        .and_then(Self::painted_lines)
+                        .filter(|body| body.ends_with(b"\r\n"))
                     {
-                        self.held = lines;
+                        let mut cursor = self.cursor.clone();
+                        let mut lines = VecDeque::new();
+                        for &byte in body {
+                            cursor.push(byte, &mut lines);
+                        }
+                        if !lines.contains(&0x1b) {
+                            self.cursor = cursor;
+                            self.ready.extend(lines);
+                            self.held.clear();
+                        }
                     }
                     self.finish();
                 } else if !HIDE.starts_with(&self.held) && !self.held.starts_with(HIDE) {
@@ -123,31 +143,170 @@ impl ConsoleStartup {
         }
     }
 
-    // The first repaint can batch lines using absolute positions instead
-    // of newlines. Accept only a complete, forward, first-column redraw.
-    fn painted_lines(mut body: &[u8]) -> Option<Vec<u8>> {
-        if !body.ends_with(b"\r\n") {
+    fn eof(&mut self) {
+        self.finish();
+        self.ready.extend(self.cursor.escape.drain(..));
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Default)]
+struct ConsoleCursor {
+    row: usize,
+    col: usize,
+    escape: Vec<u8>,
+    gap: Option<(usize, usize)>, // CRLFs and tabs pending the next painted byte
+    string: Option<u8>,
+    string_esc: bool,
+    utf8: Vec<u8>,
+}
+
+#[cfg(windows)]
+impl ConsoleCursor {
+    const TAB_WIDTH: usize = 8;
+
+    fn push(&mut self, byte: u8, out: &mut VecDeque<u8>) {
+        if let Some(kind) = self.string {
+            if self.string_esc && byte == b'\\' || kind == b']' && byte == 7 {
+                self.string = None;
+            }
+            self.string_esc = byte == 0x1b;
+            out.push_back(byte);
+            return;
+        }
+        if let Some((lines, tabs)) = self.gap.take() {
+            // A move followed by paint can encode whitespace. A cursor
+            // restore (followed by a control) remains a terminal sequence.
+            if byte >= b' ' && byte != 0x7f {
+                for _ in 0..lines {
+                    out.extend(b"\r\n");
+                }
+                out.extend(std::iter::repeat_n(b'\t', tabs));
+                self.escape.clear();
+            } else {
+                out.extend(self.escape.drain(..));
+            }
+        }
+        if !self.escape.is_empty() {
+            let is_csi = self.escape.get(1) == Some(&b'[');
+            if is_csi && (0x20..=0x3f).contains(&byte) && self.escape.len() < 32 {
+                self.escape.push(byte);
+                return;
+            }
+            if is_csi && (0x40..=0x7e).contains(&byte) {
+                let mut escape = std::mem::take(&mut self.escape);
+                escape.push(byte);
+                self.gap = self.csi(&escape[2..]);
+                if self.gap.is_none() {
+                    out.extend(escape.drain(..));
+                }
+                self.escape = escape;
+                return;
+            }
+            if self.escape.len() == 1 && byte != 0x1b {
+                if byte == b'[' {
+                    self.escape.push(byte);
+                    return;
+                }
+                if matches!(byte, b']' | b'P' | b'X' | b'^' | b'_') {
+                    self.string = Some(byte);
+                    self.string_esc = false;
+                }
+                out.extend(self.escape.drain(..));
+                out.push_back(byte);
+                return;
+            }
+            out.extend(self.escape.drain(..));
+        }
+        if byte == 0x1b {
+            self.utf8.clear();
+            self.escape.push(byte);
+        } else {
+            self.text(byte);
+            out.push_back(byte);
+        }
+    }
+
+    fn text(&mut self, byte: u8) {
+        use unicode_width::UnicodeWidthChar;
+
+        let width = if byte.is_ascii() {
+            self.utf8.clear();
+            match byte {
+                b'\r' => self.col = 0,
+                b'\n' => self.row = (self.row + 1).min(platform::Pty::ROWS - 1),
+                8 => self.col = self.col.saturating_sub(1),
+                b'\t' => {
+                    self.col = ((self.col / Self::TAB_WIDTH + 1) * Self::TAB_WIDTH)
+                        .min(platform::Pty::COLUMNS - 1)
+                }
+                b' '..=b'~' => {}
+                _ => return,
+            }
+            usize::from((b' '..=b'~').contains(&byte))
+        } else {
+            self.utf8.push(byte);
+            let width = match std::str::from_utf8(&self.utf8) {
+                Ok(text) => text.chars().filter_map(UnicodeWidthChar::width).sum(),
+                Err(e) if e.error_len().is_none() => return,
+                Err(_) => 1,
+            };
+            self.utf8.clear();
+            width
+        };
+        if width > 0 && self.col + width > platform::Pty::COLUMNS {
+            self.row = (self.row + 1).min(platform::Pty::ROWS - 1);
+            self.col = 0;
+        }
+        self.col += width;
+    }
+
+    fn csi(&mut self, sequence: &[u8]) -> Option<(usize, usize)> {
+        let (&command, params) = sequence.split_last()?;
+        if !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
             return None;
         }
-        let mut lines = Vec::new();
-        let mut row = 0;
-        while let Some(pos) = body.iter().position(|&b| b == 0x1b) {
-            lines.extend_from_slice(&body[..pos]);
-            body = body[pos..].strip_prefix(b"\x1b[")?;
-            let sep = body.iter().position(|&b| b == b';')?;
-            let next = std::str::from_utf8(&body[..sep])
-                .ok()?
-                .parse::<u16>()
-                .ok()?;
-            if next <= row {
-                return None;
+        let mut params = std::str::from_utf8(params).ok()?.split(';');
+        let count = |s: &str| {
+            if s.is_empty() {
+                Some(1)
+            } else {
+                s.parse::<u16>().ok().map(|n| usize::from(n.max(1)))
             }
-            row = next;
-            body = body[sep..].strip_prefix(b";1H")?;
-            lines.extend_from_slice(b"\r\n");
+        };
+        let n = count(params.next()?)?;
+        let max_row = platform::Pty::ROWS - 1;
+        let max_col = platform::Pty::COLUMNS - 1;
+        match command {
+            b'H' | b'f' => {
+                let row = (n - 1).min(max_row);
+                let col = (count(params.next().unwrap_or(""))? - 1).min(max_col);
+                if params.next().is_some() {
+                    return None;
+                }
+                let lines = row.saturating_sub(self.row);
+                let gap = (lines > 0 && col.is_multiple_of(Self::TAB_WIDTH))
+                    .then_some((lines, col / Self::TAB_WIDTH));
+                (self.row, self.col) = (row, col);
+                return gap;
+            }
+            b'A' | b'F' => self.row = self.row.saturating_sub(n),
+            b'B' | b'E' => self.row = (self.row + n).min(max_row),
+            b'C' => {
+                let from = self.col;
+                self.col = (self.col + n).min(max_col);
+                return (self.col > from && self.col.is_multiple_of(Self::TAB_WIDTH))
+                    .then(|| (0, self.col / Self::TAB_WIDTH - from / Self::TAB_WIDTH));
+            }
+            b'D' => self.col = self.col.min(max_col).saturating_sub(n),
+            b'G' => self.col = (n - 1).min(max_col),
+            b'd' => self.row = (n - 1).min(max_row),
+            _ => {}
         }
-        lines.extend_from_slice(body);
-        Some(lines)
+        if matches!(command, b'E' | b'F') {
+            self.col = 0;
+        }
+        None
     }
 }
 
@@ -171,22 +330,25 @@ static NEXT_ORDER: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn write_input(mut input: impl Write, data: &[u8]) -> io::Result<()> {
     #[cfg(windows)]
     {
-        // ConPTY holds an unfinished CSI in its input parser and can drop it
-        // when the next key arrives. Send its ESC as a Win32 key-down event
-        // so the child receives the prefix and can apply its own key timeout.
+        // Use a Win32 key event when ConPTY could hold Escape pending or
+        // consume the keys after it as a control string (e.g. ESC P).
+        // Leave ordinary Alt keys and complete CSI input to its key decoder.
         const ESC_KEY_DOWN: &[u8] = b"\x1b[0;0;27;1;0;1_";
         let mut encoded = Vec::new();
         let mut copied = 0;
-        for (index, _) in data
-            .windows(2)
-            .enumerate()
-            .filter(|(_, pair)| *pair == b"\x1b[")
-        {
-            let end = data[index + 2..]
-                .iter()
-                .copied()
-                .find(|byte| !(0x20..=0x3f).contains(byte));
-            if matches!(end, Some(0x40..=0x7e)) {
+        for (index, _) in data.iter().enumerate().filter(|(_, byte)| **byte == 0x1b) {
+            let needs_event = match &data[index + 1..] {
+                [b'[', params @ ..] => !matches!(
+                    params
+                        .iter()
+                        .copied()
+                        .find(|byte| !(0x20..=0x3f).contains(byte)),
+                    Some(0x40..=0x7e)
+                ),
+                [] | [b'P' | b'X' | b']' | b'^' | b'_' | 0x1b | 0x80..=0xff, ..] => true,
+                _ => false,
+            };
+            if !needs_event {
                 continue;
             }
             encoded.extend_from_slice(&data[copied..index]);
@@ -276,9 +438,12 @@ impl Session {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             #[cfg(windows)]
-            if let Some(byte) = reader.startup.ready.pop_front() {
-                buf[0] = byte;
-                return Ok(1);
+            if !reader.console_output.ready.is_empty() {
+                let n = buf.len().min(reader.console_output.ready.len());
+                for (dest, byte) in buf.iter_mut().zip(reader.console_output.ready.drain(..n)) {
+                    *dest = byte;
+                }
+                return Ok(n);
             }
             if !platform::ready(&self.output, timeout)? {
                 // Reaping triggers ConPTY's final flush.
@@ -290,12 +455,14 @@ impl Session {
                 continue;
             }
             #[cfg(windows)]
-            let buf = if reader.startup.done() {
+            let source = if reader.console_output.done() {
                 &mut *buf
             } else {
                 &mut buf[..1]
             };
-            let n = match self.output.as_ref().read(buf) {
+            #[cfg(unix)]
+            let source = &mut *buf;
+            let n = match self.output.as_ref().read(source) {
                 Err(e) if pty_eof(&e) => 0,
                 result => result?,
             };
@@ -303,22 +470,28 @@ impl Session {
                 self.pid()?;
             }
             #[cfg(windows)]
-            if !reader.startup.done() {
+            {
                 if n == 0 {
-                    reader.startup.finish();
+                    reader.console_output.eof();
+                    if reader.console_output.ready.is_empty() {
+                        return Ok(0);
+                    }
                 } else {
-                    reader.startup.push(buf[0]);
+                    for &byte in &source[..n] {
+                        reader.console_output.push(byte);
+                    }
                     // Do not wait for a cursor restore from an interactive
                     // application that is waiting for input with it hidden.
-                    if matches!(reader.startup.phase, StartupPhase::Paint)
-                        && !reader.startup.held.is_empty()
+                    if matches!(reader.console_output.phase, StartupPhase::Paint)
+                        && !reader.console_output.held.is_empty()
                         && !platform::ready(&self.output, Duration::ZERO)?
                     {
-                        reader.startup.finish();
+                        reader.console_output.finish();
                     }
                 }
                 continue;
             }
+            #[cfg(unix)]
             return Ok(n);
         }
         Ok(0)
@@ -1076,7 +1249,7 @@ mod driver_tests {
         let (runtime, _, mut output) = driver();
         // The first paint can contain several rows in one cursor update.
         #[cfg(windows)]
-        output.write_all(b"\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[2;1H\x1b]0;worker.exe\x07\x1b[?25h\x1b[?25lhello\x1b[4;1Hhello\r\n\x1b[?25h").unwrap();
+        output.write_all(b"\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[2;1H\x1b]0;worker.exe\x07\x1b[?25h\x1b[?25lhello\x1b[3;1Hhello\r\n\x1b[?25h").unwrap();
         #[cfg(unix)]
         output.write_all(b"hello\r\nhello\r\n").unwrap();
         let (status, out, err) = tests::eval_in(
@@ -1094,6 +1267,58 @@ mod driver_tests {
         let (status, out, err) = tests::eval_in("zmodload zsh/zpty; zpty -rt p", runtime);
         assert_eq!((status.last, err.as_str()), (0, ""));
         assert_eq!(out, "\x1b[31mred\x1b[m\r\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_cursor_moves_recover_blank_lines_and_tabs() {
+        let (runtime, _, mut output) = driver();
+        output
+            .write_all(b"\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[5;1H\x1b]0;worker\x07\x1b[?25hready\r\n\x1b[?25lBUFFER: \x1b[8Cif\x1b[8;9Hfi\r\nCURSOR: 1\r\n\x1b[?25h")
+            .unwrap();
+        drop(output);
+        let (status, out, err) = tests::eval_in("zmodload zsh/zpty; zpty -r p", runtime);
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            "ready\r\n\x1b[?25lBUFFER: \tif\r\n\r\n\tfi\r\nCURSOR: 1\r\n\x1b[?25h"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_tracks_cursor_through_controls_and_wide_text() {
+        let mut output = ConsoleOutput::default();
+        let wire =
+            "\x1b[4;1H\x1b[31m界\x1b[m\x1b[6Ctab\x1b[2;1Hup\x1b[4;1H\x1b[?25h\x1b]0;title\x07\x1b[";
+        for byte in wire.bytes() {
+            output.push(byte);
+        }
+        output.eof();
+        assert_eq!(
+            Vec::from(output.ready),
+            "\x1b[4;1H\x1b[31m界\x1b[m\ttab\x1b[2;1Hup\x1b[4;1H\x1b[?25h\x1b]0;title\x07\x1b["
+                .as_bytes()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_writes_escape_without_swallowing_the_next_key() {
+        let mut wire = Vec::new();
+        for keys in [
+            b"SE\x1bP\x10".as_slice(),
+            b"\x1bX\"ap..",
+            b"\x1b",
+            b"P\x1b[A\x1bh",
+            "\x1bé".as_bytes(),
+        ] {
+            write_input(&mut wire, keys).unwrap();
+        }
+        assert_eq!(
+            wire,
+            "SE\x1b[0;0;27;1;0;1_P\x10\x1b[0;0;27;1;0;1_X\"ap..\x1b[0;0;27;1;0;1_P\x1b[A\x1bh\x1b[0;0;27;1;0;1_é".as_bytes()
+        );
     }
 
     #[test]
