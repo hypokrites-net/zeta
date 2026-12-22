@@ -550,10 +550,16 @@ fn command_lookup_sees_new_files_and_preserves_search_order() {
     }
 }
 
-// Quote every argv[1..] element. MSYS also treats unquoted control
-// whitespace as separators and unquoted glob characters as patterns.
-// Backslashes double before a quote, including the closing delimiter.
+// Quote one argv[1..] element, unless it is a plain word that every parser
+// reads alike: programs that read their command line themselves may expect
+// a bare switch. MSYS also treats unquoted control whitespace as separators
+// and unquoted glob characters as patterns. Backslashes double before a
+// quote, including the closing delimiter.
 fn quote(s: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./:=,+%".contains(&b);
+    if !s.is_empty() && s.bytes().all(plain) {
+        return s.to_owned();
+    }
     let mut out = String::from("\"");
     let mut slashes = 0;
     for c in s.chars() {

@@ -23,8 +23,11 @@ pub(crate) fn check_native_arguments(command_line: impl Fn(&str, &[&OsStr]) -> S
         ("[ab]?", r#""[ab]?""#),
     ] {
         assert_eq!(
-            command_line("actual.exe", &[OsStr::new(argument), OsStr::new("next")]),
-            format!(r#""tool" {encoded} "next""#),
+            command_line(
+                "actual.exe",
+                &[OsStr::new(argument), OsStr::new("--next=1")]
+            ),
+            format!(r#""tool" {encoded} --next=1"#),
             "{argument:?}"
         );
     }
