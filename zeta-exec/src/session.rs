@@ -323,12 +323,21 @@ impl Interactive {
             {
                 return Ok(InputResult::Continue);
             }
+            // Blank lines and comments leave the previous status intact.
+            Ok(ast) if ast.list.is_empty() => return Ok(InputResult::Complete),
             Ok(ast) => ast,
             Err(e) => {
-                let line = first_line + source[..e.offset].bytes().filter(|&b| b == b'\n').count();
-                writeln!(platform::file(&self.fds, 2)?, "zsh:{line}: {}", e.message)?;
-                self.shell.last = 1;
-                return Ok(InputResult::Exit);
+                // On stdin zsh discards the failed input event, then reads the
+                // next one with a nonzero status, preserving an earlier failure.
+                writeln!(platform::file(&self.fds, 2)?, "zsh: {}", e.message)?;
+                if self.shell.last == 0 {
+                    self.shell.last = 1;
+                }
+                return Ok(if eof {
+                    InputResult::Exit
+                } else {
+                    InputResult::Complete
+                });
             }
         };
         let revision = self.shell.fd_revision;
@@ -785,3 +794,7 @@ impl SessionOptions {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/stdin_parse_error.rs"]
+mod stdin_parse_error_tests;
