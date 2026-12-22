@@ -304,7 +304,25 @@ noglob print *
 [[ 3 -gt 2 && a < b && -d . ]] && print tests
 nosuch-command; print $? $LINENO
 print -r -- é ü\ x "ñ"
-functions f g
+u() {
+  a &&
+    ! b
+  time c | d; time
+  time ! e
+  coproc g; h & i &!
+  j |& k
+  ( l; m ) 2> o
+  { n } always { o } > p
+  print $$ "$$ a$" $'\\n' "\\" ${x:-\ y}
+  (( 2 <= 3 && x[1] ))
+  for (( x = 1; x < 2; x++ )); do q; done
+  case $x in ("a b"|c\ d) r;; (|s) ;; esac
+  [[ ! ( -f a || b < c ) && $d -nt 'e f' ]]
+  local a=(1 2) b= c
+  x[1]=a x[$i]+=b
+  exec {fd}>&- 3<&1 4<> q >| r >>| s &> t
+}
+functions f g u
 return 5
 "##;
 
@@ -376,6 +394,38 @@ f () {
 }
 g () {
 	print $0 $LINENO
+}
+u () {
+	a && ! b
+	time c | d
+	time
+	time ! e
+	coproc g
+	h &
+	i &|
+	j 2>&1 | k
+	(
+		l
+		m
+	) 2> o
+	{
+		n
+	} always {
+		o
+	} > p
+	print $$ "$$ a$" $'\\n' "\\" ${x:-\ y}
+	(( 2 <= 3 && x[1] ))
+	for ((x = 1; x < 2; x++ )) do
+		q
+	done
+	case $x in
+		("a b"|c\ d) r ;;
+		(|s)  ;;
+	esac
+	[[ ! ( -f a || b < c ) && $d -nt 'e f' ]]
+	local a=(1 2) b= c 
+	x[1]=a x[$i]+=b 
+	exec {fd}>&- 3<&1 4<> q >| r >>| s &> t
 }
 5
 "##;

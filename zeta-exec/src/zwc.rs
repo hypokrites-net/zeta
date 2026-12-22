@@ -1444,17 +1444,22 @@ impl<'a> Decoder<'a> {
         Some(inline[..end].to_vec().into())
     }
 
-    fn word(&mut self, out: &mut Text) -> Option<()> {
+    /// A string for `out`. Many words may name one long string.
+    fn string_for(&mut self, out: &Text) -> Option<std::borrow::Cow<'a, [u8]>> {
         if out.bytes.len() > MAX_SOURCE {
             return None;
         }
-        let string = self.string()?;
+        self.string()
+    }
+
+    fn word(&mut self, out: &mut Text) -> Option<()> {
+        let string = self.string_for(out)?;
         word_text(&string, out)
     }
 
     /// The text between `((` and `))`.
     fn expression(&mut self, out: &mut Text) -> Option<()> {
-        let string = self.string()?;
+        let string = self.string_for(out)?;
         quoted_text(&string, Quote::Math, out)
     }
 
@@ -1617,7 +1622,7 @@ impl<'a> Decoder<'a> {
                 if i > 0 {
                     out.push(b'|');
                 }
-                let pattern = self.string()?;
+                let pattern = self.string_for(out)?;
                 quoted_text(&pattern, Quote::None, out)?;
                 self.next()?; // pattern slot
             }
