@@ -434,6 +434,9 @@ struct Runtime {
     old_cwd: Option<PathBuf>,
     // pushd's saved directories, nearest first, without the current one.
     dir_stack: Shared<Vec<Vec<u8>>>,
+    /// The shell was started without HOME, so `cd` alone is an error. After
+    /// `unset HOME` it stays where it is.
+    started_homeless: bool,
     disabled: builtins::Disabled,
     functions: functions::Functions,
     callstack: Shared<Vec<CallFrame>>,
@@ -902,6 +905,7 @@ fn runtime_from_environment(
     {
         environment.set("HOME", home.to_string_lossy().replace('\\', "/").as_ref());
     }
+    let started_homeless = environment.get("HOME").is_none();
     #[cfg(windows)]
     if let Some(user) = environment.get("USERNAME").map(std::ffi::OsStr::to_owned) {
         for key in ["USER", "LOGNAME"] {
@@ -1104,6 +1108,7 @@ fn runtime_from_environment(
         cwd_anchor: None,
         old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
         dir_stack: Default::default(),
+        started_homeless,
         disabled: Default::default(),
         functions: Default::default(),
         callstack: Default::default(),

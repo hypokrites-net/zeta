@@ -7643,7 +7643,11 @@ fn linux_capability_commands() {
     let dir = tempfile::tempdir().unwrap();
     let (status, _, err) = eval_at("zmodload zsh/cap; getcap missing another", dir.path());
     assert_eq!(status.last, 1);
-    assert!(err.contains("missing") && err.contains("another"));
+    assert_eq!(
+        err,
+        "zsh:getcap:1: missing: No such file or directory\n\
+         zsh:getcap:1: another: No such file or directory\n"
+    );
     assert_eq!(eval("zmodload zsh/cap; setcap invalid missing").0.last, 1);
 }
 
@@ -7669,6 +7673,18 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
 
 fn names(section: &str) -> std::collections::BTreeSet<&str> {
     section.lines().filter(|line| !line.is_empty()).collect()
+}
+
+#[test]
+fn cd_alone_needs_a_home_only_if_the_shell_started_without_one() {
+    let dir = tempdir().unwrap();
+    for (homeless, want) in [(true, "1\n"), (false, "0\n")] {
+        let mut state = new_runtime("zsh", dir.path().into(), &[]);
+        state.started_homeless = homeless;
+        let (_, out, err) = eval_in("unset HOME; cd; print $?", state);
+        assert_eq!(out, want);
+        assert_eq!(err.contains("zsh:cd:1: HOME not set"), homeless, "{err}");
+    }
 }
 
 #[test]

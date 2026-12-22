@@ -3185,7 +3185,13 @@ impl Shell<'_> {
                     {
                         PathBuf::from(word::native(&stack.remove(0))?)
                     }
-                    // Without HOME the directory stays, as for `cd ''`.
+                    [] if self.started_homeless && self.get("HOME").is_none() => {
+                        return Err(Fault {
+                            builtin: Some(if push { "pushd" } else { "cd" }),
+                            ..Fault::error("HOME not set")
+                        });
+                    }
+                    // After `unset HOME` the directory stays, as for `cd ''`.
                     [] => PathBuf::from(word::native(
                         &self.get("HOME").unwrap_or_default().scalar(),
                     )?),
