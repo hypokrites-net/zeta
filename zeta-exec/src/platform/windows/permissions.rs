@@ -1029,7 +1029,7 @@ mod mode_tests {
     fn windows_umask_creation() {
         let dir = tempfile::tempdir().unwrap();
         let (status, out, err) = eval_at(
-            "umask 077; (umask 022; umask); umask; print ok > new; zmodload zsh/mapfile; mapfile[mapped]=data; sysopen -w -u 8 -o creat created; umask 777; print more >> new; print locked > locked",
+            "umask 077; (umask 022; umask); umask; print ok > new; zmodload zsh/mapfile zsh/system; mapfile[mapped]=data; sysopen -w -u 8 -o creat created; umask 777; print more >> new; print locked > locked",
             dir.path(),
         );
         assert_eq!((status.last, err.as_str()), (0, ""));

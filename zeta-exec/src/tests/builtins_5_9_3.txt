@@ -116,7 +116,7 @@
 = 0
 1|1
 2|zsh:umask:1: bad umask
-### umask u+; umask -S;echo $?
+### umask 022; umask u+; umask -S; echo $?
 = 0
 1|u=rwx,g=rx,o=rx
 1|0
@@ -1655,6 +1655,7 @@
 2|zsh:sysseek:1: integer expected: x
 2|zsh:sysseek:1: unknown argument to -w: foo
 ### zmodload zsh/system; syserror 2; echo $?; syserror ENOENT; echo $?; syserror foo; echo $?; syserror -e x -p 'a: ' 13; echo $x; syserror -e 1a 2; echo $?; syserror 9999; echo $?
+@unix
 = 0
 1|0
 1|0
@@ -1985,6 +1986,7 @@
 1|1
 2|zsh:cd:1: no such file or directory: /nosuch
 ### zmodload zsh/attr; : > f; zgetattr f nosuch; echo $?; zgetattr nosuch user.x; echo $?; zlistattr nosuch; echo $?; zsetattr f user.x hi; zsetattr f user.y ho; zlistattr f; zgetattr f user.x; zdelattr f user.z; echo $?; zdelattr f user.x user.y; echo $?; zlistattr f; echo $?
+@unix
 = 0
 1|1
 1|1
@@ -2011,6 +2013,7 @@
 2|zsh:sysopen:1: not an identifier: 1a
 2|zsh:sysopen:1: invalid mode 9
 ### zmodload zsh/net/socket; : > g; zsocket; echo $?; zsocket nosuch; echo $?; zsocket -l; echo $?; zsocket -a; echo $?; zsocket -a 77; echo $?; zsocket -d x nosuch; echo $?; zsocket -a x; echo $?; zsocket -l g; echo $?; zsocket g; echo $?; zsocket -l nodir/x; echo $?
+@unix
 = 0
 1|1
 1|1

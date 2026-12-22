@@ -584,7 +584,7 @@ pub(super) fn builtin(term: &str) -> Option<Entry> {
         };
     let mut entry = Entry::default();
     for name in BOOLEANS.split_ascii_whitespace() {
-        let set = matches!(name, "am" | "km" | "mir" | "msgr" | "npc" | "xenl")
+        let set = matches!(name, "OTbs" | "am" | "km" | "mir" | "msgr" | "npc" | "xenl")
             || name == "bce" && colors.is_some();
         entry.values.insert(name.into(), flag_text(set));
     }
