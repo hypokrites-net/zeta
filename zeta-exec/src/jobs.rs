@@ -119,6 +119,8 @@ impl WorkerLaunch {
     ) -> Result<platform::Child> {
         let async_substitution = self.mode == ASYNC_SUBSTITUTION;
         let mut file = Vec::new();
+        #[cfg(windows)]
+        let mut pty_ready = None;
         if let Some(result) = pipeline_result {
             let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
             child_fds.insert(fd, Some(result.clone()));
@@ -151,6 +153,11 @@ impl WorkerLaunch {
                 let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
                 child_fds.insert(fd, Some(pty.stop_reader.clone()));
                 file.write_all(&fd.to_le_bytes())?;
+                let (input, output) = platform::pipe()?;
+                let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
+                child_fds.insert(fd, Some(Arc::new(output)));
+                file.write_all(&fd.to_le_bytes())?;
+                pty_ready = Some(input);
             }
         }
         self.state.write(&mut file, async_substitution)?;
@@ -158,7 +165,7 @@ impl WorkerLaunch {
         if file.len() as u64 > MAX_PACKET {
             return Err(Fault::error("worker state too large"));
         }
-        spawn_with_packet(file, move |input| {
+        let child = spawn_with_packet(file, move |input| {
             let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
             child_fds.insert(fd, Some(Arc::new(input)));
             let num = fd.to_string();
@@ -184,7 +191,15 @@ impl WorkerLaunch {
             )?)
             // child_fds drops here: the parent's read end closes, so a child
             // that exits unread ends the sender with a broken pipe.
-        })
+        })?;
+        #[cfg(windows)]
+        if let Some(ready) = pty_ready {
+            // zpty returns once its child has set up the terminal. Synchronize
+            // out of band because ConPTY renders console output as screen data.
+            // EOF is also possible if the worker exited during initialization.
+            platform::ready(&ready, std::time::Duration::from_secs(2))?;
+        }
+        Ok(child)
     }
 }
 
@@ -1339,7 +1354,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         fds = requested;
     }
     #[cfg(windows)]
-    if matches!(mode, 1 | 2) {
+    let pty_ready = if matches!(mode, 1 | 2) {
         let stop = fds
             .remove(&(read_number(&mut bytes)? as i32))
             .flatten()
@@ -1351,7 +1366,14 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
             signals::queue(1);
         });
         platform::pty_stdio(&mut fds, mode == 2)?;
-    }
+        Some(
+            fds.remove(&(read_number(&mut bytes)? as i32))
+                .flatten()
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )
+    } else {
+        None
+    };
     #[cfg(any(windows, target_os = "linux"))]
     let control = if matches!(mode, STANDBY | ASYNC_STANDBY) {
         let mut take_fd = || -> io::Result<_> {
@@ -1398,6 +1420,10 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     #[cfg(any(windows, target_os = "linux"))]
     let cwd = control.as_ref().map_or(cwd, |(_, _, cwd)| cwd.clone());
     let mut state = new_runtime("zsh", cwd, &[]);
+    #[cfg(windows)]
+    {
+        state.zpty_worker = matches!(mode, 1 | 2);
+    }
     state.no_cache = no_cache;
     if !automatic_fpath.is_empty() {
         let paths = word::native(automatic_fpath).map_err(|e| io::Error::other(e.message))?;
@@ -1470,6 +1496,11 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     shell.last = status;
     shell.shell_pid = shell_pid;
     shell.last_pid = last_pid;
+    #[cfg(windows)]
+    if let Some(ready) = pty_ready {
+        // The parent may have stopped waiting on a slow startup.
+        let _ = ready.as_ref().write_all(&[1]);
+    }
     let reparse = worker_expands_aliases(mode);
     Ok(crate::run_with(&script, &source, "zsh", &mut shell.state, fds, reparse).last)
 }
