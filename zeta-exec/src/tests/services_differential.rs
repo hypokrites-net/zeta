@@ -239,6 +239,8 @@ const GROUPS: &[Group] = &[
         ("TZ=EST5; strftime '%F %T %Z %z %s' 0", 0, "1969-12-31 19:00:00 EST -0500 0\n", ""),
         ("TZ='UTC-5:30'; strftime '%F %T %Z %z' 0", 0, "1970-01-01 05:30:00 UTC +0530\n", ""),
         ("strftime -r %F", 1, "", "zsh:strftime:1: timestring expected\n"),
+        ("strftime %G-%V-%g 1609459200; strftime %G-%V-%g 1735603200", 0, "2020-53-20\n2025-01-25\n", ""),
+        ("strftime -r %D 01/02/70; strftime -r %D 01/02/68", 0, "86400\n3092688000\n", ""),
         ("strftime -r %F invalid", 1, "", "zsh:strftime:1: format not matched\n"),
         ("strftime -qr %F invalid", 1, "", ""),
         ("strftime -q %F bad", 1, "", "zsh:strftime:1: bad: invalid decimal number\n"),
@@ -255,6 +257,8 @@ const GROUPS: &[Group] = &[
     ]),
     ("system", &[
         ("sysopen", 1, "", "zsh:sysopen:1: not enough arguments\n"),
+        ("sysopen -a -o trunc -u fd input; syswrite -o $fd new; exec {fd}>&-; print -r -- $(<input)", 0, "new\n", ""),
+        ("sysopen -r -o trunc -u fd input; exec {fd}>&-; print -r -- \"[$(<input)]\"", 0, "[]\n", ""),
         ("sysopen -u", 1, "", "zsh:sysopen:1: argument expected: -u\n"),
         ("sysopen -Q", 1, "", "zsh:sysopen:1: bad option: -Q\n"),
         ("sysopen input", 1, "", "zsh:sysopen:1: file descriptor not specified\n"),

@@ -343,15 +343,14 @@ fn system_open(
     if truncate {
         opts.truncate = false;
     }
-    let file = open_with_flags(&opts, path, env, flags)?;
-    if truncate {
-        file.set_len(0)?;
-    }
-    Ok(file)
+    let flags = SystemOpenFlags { truncate, ..flags };
+    open_with_flags(&opts, path, env, flags)
 }
 
 #[derive(Clone, Copy, Default)]
 struct SystemOpenFlags {
+    // Truncation that std refuses: with append, or for reading only.
+    truncate: bool,
     nofollow: bool,
     sync: bool,
     noatime: bool,
@@ -367,6 +366,9 @@ fn open_with_flags(
     #[cfg(unix)]
     {
         let mut custom = libc::O_NOCTTY;
+        if flags.truncate {
+            custom |= libc::O_TRUNC;
+        }
         if flags.nofollow {
             custom |= libc::O_NOFOLLOW;
         }
@@ -404,6 +406,13 @@ fn open_with_flags(
                 != 0
         {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        if flags.truncate {
+            // Neither handle may set the length: that needs write access.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_len(0)?;
         }
         Ok(file)
     }
