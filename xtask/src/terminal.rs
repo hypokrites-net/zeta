@@ -1328,3 +1328,15 @@ fn screen_comparison_preserves_colour_attribute_and_column() {
     assert_ne!(make("31", 1), want);
     assert_ne!(make("1;31", 2), want);
 }
+
+#[test]
+fn screen_replay_scrolls_erases_lines_and_ends_a_style() {
+    let show = |body: &str, styled| {
+        let stream = format!("\x1b[2J{SCREEN_MARKER}{body}{SCREEN_MARKER}");
+        zeta_exec::zle::replay_screen(stream.as_bytes(), SCREEN_MARKER, styled).unwrap()
+    };
+    let scrolled = "\x1b[24;1Hlast\r\nnext\x1b[23;1H\x1b[2KL\x1b[24;1H\r\n";
+    assert_eq!(show(scrolled, false), "L\nnext\n");
+    let coloured = "\x1b[2;1H\x1b[31ma\x1b[0mb\r\n";
+    assert_eq!(show(coloured, true), "0mCDE|31|a0mb\n");
+}
