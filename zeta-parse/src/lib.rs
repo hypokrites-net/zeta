@@ -92,19 +92,53 @@ pub fn parse_with(source: &(impl ParseSource + ?Sized), options: Options) -> Res
 }
 
 fn parse_encoded(source: &str, encoding: SourceEncoding, options: Options) -> Result<Script<'_>> {
+    parse_with_alias_spans(source, encoding, options, &[])
+}
+
+/// The extent of an outermost alias expansion in the expanded input.
+pub struct AliasSpan {
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+}
+
+const ALIAS_FUNCTION_ERROR: &str = "defining function based on alias";
+
+/// Check alias provenance at the grammar's parenthesized function headers.
+/// Other syntax errors are reported by the caller's usual parser entry point.
+pub fn alias_function_error(
+    source: &str,
+    encoding: SourceEncoding,
+    options: Options,
+    aliases: &[AliasSpan],
+) -> Option<Error> {
+    parse_with_alias_spans(source, encoding, options, aliases)
+        .err()
+        .filter(|error| error.message.starts_with(ALIAS_FUNCTION_ERROR))
+}
+
+fn parse_with_alias_spans<'a>(
+    source: &'a str,
+    encoding: SourceEncoding,
+    options: Options,
+    aliases: &'a [AliasSpan],
+) -> Result<Script<'a>> {
     // Ordinary scripts use the caller's stack. Retry deep input on a stack
     // sized for the full recursive grammar, including unoptimized builds.
     let parse_at_limit = |depth_limit| {
         zeta_lex::memo_scope(|| {
-            parse_script(Lexer {
-                source,
-                pos: 0,
-                options,
-                depth: 0,
-                depth_limit,
-                encoding,
-                substitution,
-            })
+            parse_script(
+                Lexer {
+                    source,
+                    pos: 0,
+                    options,
+                    depth: 0,
+                    depth_limit,
+                    encoding,
+                    substitution,
+                },
+                aliases,
+            )
         })
     };
     match parse_at_limit(16) {
@@ -125,8 +159,9 @@ fn deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
 
 pub const MAX_NESTING: usize = 1024;
 
-fn parse_script(lex: Lexer<'_>) -> Result<Script<'_>> {
+fn parse_script<'a>(lex: Lexer<'a>, aliases: &'a [AliasSpan]) -> Result<Script<'a>> {
     let mut p = Parser::new(lex);
+    p.aliases = aliases;
     let list = p.list_items(&[], true)?;
     let t = p.peek(Command)?;
     if t.kind != Kind::End {
@@ -414,6 +449,7 @@ fn substitution(lex: Lexer<'_>) -> Result<usize> {
 
 struct Parser<'a> {
     lex: Lexer<'a>,
+    aliases: &'a [AliasSpan],
     last: Option<Token<'a>>,
     cache: Option<(Context, Token<'a>)>,
     in_time: bool,
@@ -424,6 +460,7 @@ impl<'a> Parser<'a> {
     fn new(lex: Lexer<'a>) -> Self {
         Self {
             lex,
+            aliases: &[],
             cache: None,
             last: None,
             in_time: false,
@@ -571,8 +608,15 @@ impl<'a> Parser<'a> {
                     }
                     return Err(self.unexpected(next));
                 }
-                if stops == ["}"] && matches!(next.raw, ";" | "\n") {
-                    return Err(self.unexpected(next));
+                if matches!(next.raw, ";" | "\n") {
+                    match stops {
+                        ["elif", "else", "fi", ..] => {
+                            self.separators()?;
+                            return Err(self.command_error()?);
+                        }
+                        ["}" | "fi" | "done"] => return Err(self.unexpected(next)),
+                        _ => {}
+                    }
                 }
                 self.separators()?;
                 break;
@@ -908,6 +952,10 @@ impl<'a> Parser<'a> {
     fn closing_brace(&self, s: &str) -> bool {
         s == "}" && !self.lex.options.ignore_close_braces && !self.lex.options.ignore_braces
     }
+    fn alias_at(&self, offset: usize) -> Option<&AliasSpan> {
+        let i = self.aliases.partition_point(|span| span.end <= offset);
+        self.aliases.get(i).filter(|span| span.start <= offset)
+    }
     fn simple(&mut self, redirections: &mut Vec<Redirect<'a>>) -> Result<Form<'a>> {
         let mut parts = vec![];
         let mut head = true;
@@ -932,6 +980,23 @@ impl<'a> Parser<'a> {
                     || (!self.lex.options.multi_func_def && parts.len() > 1)
                 {
                     return Err(self.unexpected(t));
+                }
+                if !self.aliases.is_empty() {
+                    let alias = parts.iter().find_map(|part| match part {
+                        Part::Word(word) | Part::Precommand(word) => self
+                            .alias_at(word.as_ptr() as usize - self.lex.source.as_ptr() as usize),
+                        _ => None,
+                    });
+                    if let Some(alias) = alias
+                        && !self
+                            .alias_at(t.start)
+                            .is_some_and(|current| current.start == alias.start)
+                    {
+                        return Err(Error::new(
+                            t.start,
+                            format!("{ALIAS_FUNCTION_ERROR} `{}'", alias.name),
+                        ));
+                    }
                 }
                 self.pop(c)?;
                 return self.function(Some(
