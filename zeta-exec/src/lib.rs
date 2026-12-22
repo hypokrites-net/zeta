@@ -2743,7 +2743,13 @@ impl<'a> Shell<'a> {
             self.options = opts;
             self.emulation = emulation;
         } else {
-            for id in [opt!("xtrace"), opt!("printexitvalue"), opt!("localoptions")] {
+            for id in [
+                opt!("xtrace"),
+                opt!("printexitvalue"),
+                opt!("localoptions"),
+                opt!("localloops"),
+                opt!("warnnestedvar"),
+            ] {
                 if opts.contains_id(id) {
                     self.options.insert_id(id);
                 } else {
