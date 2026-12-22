@@ -380,7 +380,10 @@ struct Runtime {
     keymaps: zle::Keymaps,
     widgets: Shared<BTreeMap<String, Vec<u8>>>,
     completion_widgets: Shared<BTreeMap<String, (String, Vec<u8>)>>,
-    controls: Shared<BTreeMap<String, Arc<zle::Control>>>,
+    // Names zle -A gave to builtin widgets, and builtin names zle -D or a
+    // user's widget took away (None).
+    widget_links: Shared<BTreeMap<String, Option<String>>>,
+    controls: Shared<zle::Controls>,
     // zle -T tc: the function that rewrites each terminal capability.
     tc_transform: Option<Vec<u8>>,
     editor: Option<Shared<zle::Editor>>,
@@ -1050,6 +1053,7 @@ fn runtime_from_environment(
         keymaps: zle::Keymaps::default(),
         widgets: Default::default(),
         completion_widgets: Default::default(),
+        widget_links: Default::default(),
         controls: Default::default(),
         tc_transform: None,
         editor: None,

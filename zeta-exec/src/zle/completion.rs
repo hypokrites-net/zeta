@@ -10,7 +10,7 @@ use crate::*;
 use std::ops::Range;
 mod commands;
 mod legacy;
-pub(crate) use legacy::Control;
+pub(crate) use legacy::Controls;
 
 // Decline the whole request at the limit. A truncated list can look like a
 // unique match and insert a different filename.
@@ -502,18 +502,16 @@ impl Matchers {
     }
     fn add(&mut self, shell: &Shell<'_>, spec: &str) -> Result<()> {
         let invalid = || Fault::error(format!("unsupported match specification: {spec}"));
-        let Some((kind, patterns)) = spec.split_once(':') else {
-            return Err(invalid());
-        };
-        if !matches!(
-            kind,
-            "m" | "M" | "r" | "R" | "l" | "L" | "b" | "B" | "e" | "E"
-        ) {
-            let c = kind.chars().next().unwrap_or(':');
+        let kind = spec.chars().next().unwrap_or(':');
+        if !"mMrRlLbBeE".contains(kind) {
             return Err(Fault::error(format!(
-                "unknown match specification character `{c}'"
+                "unknown match specification character `{kind}'"
             )));
         }
+        let Some(patterns) = spec[1..].strip_prefix(':') else {
+            return Err(Fault::error("missing `:'"));
+        };
+        let kind = &spec[..1];
         if patterns.is_empty() {
             return Err(Fault::error("missing patterns"));
         }

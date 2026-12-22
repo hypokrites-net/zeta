@@ -9526,7 +9526,7 @@ fn compctl_replays_quoted_rules() {
     compctl -T -k colors
     saved=$(compctl -L)
     compctl + paint
-    compctl -L paint; print $?
+    compctl -L paint 2>/dev/null; print $?
     eval "$saved"
     [[ $(compctl -L) = "$saved" ]] && print restored
     compctl -L paint"#,
@@ -9690,7 +9690,7 @@ fn compctl_selects_multiple_special_rules() {
     expect(
         "compctl -T -k colors; compctl -D -f; compctl -C -c; compctl -LCDT; compctl -f",
         0,
-        "compctl -C -c\ncompctl -D -f\ncompctl -T -k colors\n-D -f\n",
+        "compctl -C -c\ncompctl -D -f\ncompctl -T -k colors\nDEFAULT -f\n",
     );
 }
 

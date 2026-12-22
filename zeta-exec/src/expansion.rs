@@ -2825,10 +2825,7 @@ impl Shell<'_> {
                         } else if let Some(func) = self.widgets.get(name) {
                             Some([b"user:".as_slice(), func].concat())
                         } else {
-                            (crate::zle::builtin_widgets().any(|w| w == name)
-                                || self.modules.loaded.contains_key("zsh/deltochar")
-                                    && crate::zle::DELTOCHAR_WIDGETS.contains(&name))
-                            .then(|| b"builtin".to_vec())
+                            self.builtin_widget(name).map(|_| b"builtin".to_vec())
                         }
                     }),
                 };

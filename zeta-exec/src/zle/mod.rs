@@ -1,7 +1,7 @@
 //! ZLE read loop and widgets, following Src/Zle/zle_{main,thingy,params,hist}.c.
 //! Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
 mod completion;
-pub(crate) use completion::Control;
+pub(crate) use completion::Controls;
 mod computil;
 mod cursor;
 mod defaults;
@@ -294,22 +294,260 @@ impl Redisplay {
 
 pub(crate) const DELTOCHAR_WIDGETS: [&str; 2] = ["delete-to-char", "zap-to-char"];
 
-pub(super) fn builtin_widgets() -> impl Iterator<Item = &'static str> {
-    defaults::EMACSBIND
-        .into_iter()
-        .chain(defaults::METABIND)
-        .chain(defaults::VICMDBIND)
-        .chain(defaults::VIINSBIND)
-        .chain([
-            "complete-word",
-            "expand-or-complete-prefix",
-            "menu-complete",
-            "menu-expand-or-complete",
-            "reverse-menu-complete",
-            "list-choices",
-        ])
+/// The widgets zsh/zle itself defines, sorted. Each also has a protected
+/// name with a dot in front.
+const WIDGETS: [&str; 193] = [
+    "accept-and-hold",
+    "accept-and-infer-next-history",
+    "accept-and-menu-complete",
+    "accept-line",
+    "accept-line-and-down-history",
+    "accept-search",
+    "argument-base",
+    "auto-suffix-remove",
+    "auto-suffix-retain",
+    "backward-char",
+    "backward-delete-char",
+    "backward-delete-word",
+    "backward-kill-line",
+    "backward-kill-word",
+    "backward-word",
+    "beep",
+    "beginning-of-buffer-or-history",
+    "beginning-of-history",
+    "beginning-of-line",
+    "beginning-of-line-hist",
+    "bracketed-paste",
+    "capitalize-word",
+    "clear-screen",
+    "complete-word",
+    "copy-prev-shell-word",
+    "copy-prev-word",
+    "copy-region-as-kill",
+    "deactivate-region",
+    "delete-char",
+    "delete-char-or-list",
+    "delete-word",
+    "describe-key-briefly",
+    "digit-argument",
+    "down-case-word",
+    "down-history",
+    "down-line",
+    "down-line-or-history",
+    "down-line-or-search",
+    "emacs-backward-word",
+    "emacs-forward-word",
+    "end-of-buffer-or-history",
+    "end-of-history",
+    "end-of-line",
+    "end-of-line-hist",
+    "end-of-list",
+    "exchange-point-and-mark",
+    "execute-last-named-cmd",
+    "execute-named-cmd",
+    "expand-cmd-path",
+    "expand-history",
+    "expand-or-complete",
+    "expand-or-complete-prefix",
+    "expand-word",
+    "forward-char",
+    "forward-word",
+    "get-line",
+    "gosmacs-transpose-chars",
+    "history-beginning-search-backward",
+    "history-beginning-search-forward",
+    "history-incremental-pattern-search-backward",
+    "history-incremental-pattern-search-forward",
+    "history-incremental-search-backward",
+    "history-incremental-search-forward",
+    "history-search-backward",
+    "history-search-forward",
+    "infer-next-history",
+    "insert-last-word",
+    "kill-buffer",
+    "kill-line",
+    "kill-region",
+    "kill-whole-line",
+    "kill-word",
+    "list-choices",
+    "list-expand",
+    "magic-space",
+    "menu-complete",
+    "menu-expand-or-complete",
+    "neg-argument",
+    "overwrite-mode",
+    "pound-insert",
+    "push-input",
+    "push-line",
+    "push-line-or-edit",
+    "put-replace-selection",
+    "quote-line",
+    "quote-region",
+    "quoted-insert",
+    "read-command",
+    "recursive-edit",
+    "redisplay",
+    "redo",
+    "reset-prompt",
+    "reverse-menu-complete",
+    "run-help",
+    "select-a-blank-word",
+    "select-a-shell-word",
+    "select-a-word",
+    "select-in-blank-word",
+    "select-in-shell-word",
+    "select-in-word",
+    "self-insert",
+    "self-insert-unmeta",
+    "send-break",
+    "set-local-history",
+    "set-mark-command",
+    "spell-word",
+    "split-undo",
+    "transpose-chars",
+    "transpose-words",
+    "undefined-key",
+    "undo",
+    "universal-argument",
+    "up-case-word",
+    "up-history",
+    "up-line",
+    "up-line-or-history",
+    "up-line-or-search",
+    "vi-add-eol",
+    "vi-add-next",
+    "vi-backward-blank-word",
+    "vi-backward-blank-word-end",
+    "vi-backward-char",
+    "vi-backward-delete-char",
+    "vi-backward-kill-word",
+    "vi-backward-word",
+    "vi-backward-word-end",
+    "vi-beginning-of-line",
+    "vi-caps-lock-panic",
+    "vi-change",
+    "vi-change-eol",
+    "vi-change-whole-line",
+    "vi-cmd-mode",
+    "vi-delete",
+    "vi-delete-char",
+    "vi-digit-or-beginning-of-line",
+    "vi-down-case",
+    "vi-down-line-or-history",
+    "vi-end-of-line",
+    "vi-fetch-history",
+    "vi-find-next-char",
+    "vi-find-next-char-skip",
+    "vi-find-prev-char",
+    "vi-find-prev-char-skip",
+    "vi-first-non-blank",
+    "vi-forward-blank-word",
+    "vi-forward-blank-word-end",
+    "vi-forward-char",
+    "vi-forward-word",
+    "vi-forward-word-end",
+    "vi-goto-column",
+    "vi-goto-mark",
+    "vi-goto-mark-line",
+    "vi-history-search-backward",
+    "vi-history-search-forward",
+    "vi-indent",
+    "vi-insert",
+    "vi-insert-bol",
+    "vi-join",
+    "vi-kill-eol",
+    "vi-kill-line",
+    "vi-match-bracket",
+    "vi-open-line-above",
+    "vi-open-line-below",
+    "vi-oper-swap-case",
+    "vi-pound-insert",
+    "vi-put-after",
+    "vi-put-before",
+    "vi-quoted-insert",
+    "vi-repeat-change",
+    "vi-repeat-find",
+    "vi-repeat-search",
+    "vi-replace",
+    "vi-replace-chars",
+    "vi-rev-repeat-find",
+    "vi-rev-repeat-search",
+    "vi-set-buffer",
+    "vi-set-mark",
+    "vi-substitute",
+    "vi-swap-case",
+    "vi-undo-change",
+    "vi-unindent",
+    "vi-up-case",
+    "vi-up-line-or-history",
+    "vi-yank",
+    "vi-yank-eol",
+    "vi-yank-whole-line",
+    "visual-line-mode",
+    "visual-mode",
+    "what-cursor-position",
+    "where-is",
+    "which-command",
+    "yank",
+    "yank-pop",
+];
+
+/// Whether an option word of zle, as the builtin's tables read them. A digit
+/// after the dash makes it an operand.
+fn option_word(word: &[u8]) -> bool {
+    word.starts_with(b"-") && !word.get(1).is_some_and(u8::is_ascii_digit)
 }
+
 impl Shell<'_> {
+    /// The widget of zsh's own that a name runs, unless the user gave the name
+    /// another meaning in `widgets` or `completion_widgets`.
+    pub(crate) fn builtin_widget<'n>(&'n self, name: &'n str) -> Option<&'n str> {
+        if let Some(link) = self.widget_links.get(name) {
+            return link.as_deref();
+        }
+        let base = name.strip_prefix('.').unwrap_or(name);
+        let known = WIDGETS.binary_search(&base).is_ok()
+            || DELTOCHAR_WIDGETS.contains(&base)
+                && self.modules.loaded.contains_key("zsh/deltochar")
+            || base == "menu-select" && self.modules.loaded.contains_key("zsh/complist");
+        known.then_some(base)
+    }
+
+    /// `.name` of a builtin widget always runs that widget.
+    fn protected_widget(&self, name: &str) -> bool {
+        name.starts_with('.') && self.builtin_widget(name).is_some()
+    }
+
+    pub(crate) fn widget_exists(&self, name: &str) -> bool {
+        self.widgets.contains_key(name)
+            || self.completion_widgets.contains_key(name)
+            || self.builtin_widget(name).is_some()
+    }
+
+    /// Every name `zle` can call.
+    pub(crate) fn widget_names(&self) -> std::collections::BTreeSet<String> {
+        let own = WIDGETS
+            .iter()
+            .chain(&DELTOCHAR_WIDGETS)
+            .chain(&["menu-select"]);
+        own.flat_map(|name| [name.to_string(), format!(".{name}")])
+            .chain(self.widget_links.keys().cloned())
+            .chain(self.widgets.keys().cloned())
+            .chain(self.completion_widgets.keys().cloned())
+            .filter(|name| self.widget_exists(name))
+            .collect()
+    }
+
+    /// Take a name away from whatever it runs now.
+    fn unbind_widget(&mut self, name: &str) {
+        self.widgets.remove(name);
+        self.completion_widgets.remove(name);
+        self.widget_links.remove(name);
+        if self.builtin_widget(name).is_some() {
+            self.widget_links.insert(name.into(), None);
+        }
+    }
+
     /// The palette for this frame's regions. A frame without any needs none,
     /// so the terminal database is not read on every key.
     fn region_palette(&self) -> Palette {
@@ -663,213 +901,203 @@ impl Shell<'_> {
         Ok(())
     }
     pub(crate) fn zle_command(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let Some((name, args)) = args.split_first() else {
-            return Ok(i32::from(self.editor.is_none()));
+        let mut flags = Vec::new();
+        let mut rest = args;
+        while let Some((word, tail)) = rest.split_first().filter(|(word, _)| option_word(word)) {
+            rest = tail;
+            if matches!(word.as_slice(), b"-" | b"--") {
+                break;
+            }
+            flags.extend_from_slice(&word[1..]);
+        }
+        let has = |flag| flags.contains(&flag);
+        let mut ops = b"lDANCRMUKIfFT".iter().copied().filter(|&op| has(op));
+        let op = ops.next();
+        if ops.next().is_some() {
+            return Err(Fault::error("incompatible operation selection options"));
+        }
+        let (least, most) = match op {
+            Some(b'D' | b'f') => (1, usize::MAX),
+            Some(b'A') => (2, 2),
+            Some(b'N') => (1, 2),
+            Some(b'C') => (3, 3),
+            Some(b'M' | b'U' | b'K') => (1, 1),
+            Some(b'I') => (0, 0),
+            Some(b'F' | b'T') => (0, 2),
+            _ => (0, usize::MAX),
         };
-        let args = if matches!(name.as_slice(), b"-C" | b"-N")
-            && args.first().is_some_and(|v| v == b"--")
-        {
-            &args[1..]
-        } else {
-            args
+        let amount = match rest.len() {
+            n if n < least => "not enough",
+            n if n > most => "too many",
+            _ => "",
         };
-        match name.as_slice() {
-            b"-F" | b"-Fw" | b"-wF" | b"-FL" | b"-LF" => {
-                if args.is_empty() || name.contains(&b'L') {
-                    let selected = match args {
-                        [] => None,
-                        [s] => Some(
-                            std::str::from_utf8(s)
-                                .ok()
-                                .and_then(|v| v.parse::<i32>().ok())
-                                .ok_or_else(|| Fault::error("invalid file descriptor"))?,
-                        ),
-                        _ => return Err(Fault::error("zle -FL expects at most one descriptor")),
-                    };
-                    for (fd, (handler, widget)) in self.fd_handlers.iter() {
-                        if selected.is_some_and(|n| n != *fd) {
-                            continue;
-                        }
-                        writeln!(
-                            platform::file(fds, 1)?,
-                            "zle -F{} {fd} {}",
-                            if *widget { "w" } else { "" },
-                            String::from_utf8_lossy(&expansion::quote_bytes(handler))
-                        )?;
+        if !amount.is_empty() {
+            let op = char::from(op.unwrap_or_default());
+            return Err(Fault::error(format!("{amount} arguments for -{op}")));
+        }
+        let args = rest;
+        let text = |word: &[u8]| String::from_utf8_lossy(word).into_owned();
+        let protected = |name: &str| Fault::error(format!("widget name `{name}' is protected"));
+        let Some(op) = op else {
+            let Some((name, args)) = args.split_first() else {
+                return Ok(i32::from(self.editor.is_none()));
+            };
+            if self.editor.is_none() {
+                return Err(Fault::error(
+                    "widgets can only be called when ZLE is active",
+                ));
+            }
+            return self.call_widget(&text(name), args, fds);
+        };
+        match op {
+            b'F' => {
+                let fd = match args.first() {
+                    None => None,
+                    Some(word) => {
+                        let word = text(word);
+                        let number = word.parse::<i32>().ok().filter(|n| *n >= 0);
+                        Some(number.ok_or_else(|| {
+                            Fault::error(format!("Bad file descriptor number for -F: {word}"))
+                        })?)
                     }
-                } else {
-                    let fd = std::str::from_utf8(&args[0])
-                        .ok()
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .filter(|n| *n >= 0)
-                        .ok_or_else(|| Fault::error("invalid file descriptor"))?;
-                    match &args[1..] {
-                        [] => return Ok(i32::from(self.fd_handlers.remove(&fd).is_none())),
-                        [handler] => {
-                            platform::file(fds, fd)?;
-                            self.fd_handlers
-                                .insert(fd, (handler.clone(), name.contains(&b'w')));
-                        }
-                        _ => {
-                            return Err(Fault::error(
-                                "zle -F expects a descriptor and optional handler",
-                            ));
+                };
+                let Some(fd) = fd.filter(|_| !has(b'L')) else {
+                    if args.len() > 1 {
+                        return Err(Fault::error("too many arguments for -FL"));
+                    }
+                    let mut found = false;
+                    let mut out = platform::file(fds, 1)?;
+                    for (n, (handler, widget)) in self.fd_handlers.iter() {
+                        if fd.is_none_or(|fd| fd == *n) {
+                            found = true;
+                            write!(out, "zle -F {}{n} ", if *widget { "-w " } else { "" })?;
+                            out.write_all(handler)?;
+                            writeln!(out)?;
                         }
                     }
+                    return Ok(i32::from(fd.is_some() && !found));
+                };
+                if let Some(handler) = args.get(1) {
+                    self.fd_handlers.insert(fd, (handler.clone(), has(b'w')));
+                } else if self.fd_handlers.remove(&fd).is_none() {
+                    return Err(Fault::error(format!("No handler installed for fd {fd}")));
                 }
                 Ok(0)
             }
-            b"-C" => {
-                let [widget, base, func] = args else {
-                    return Err(Fault::error("zle -C requires a widget, base and function"));
-                };
-                let base = String::from_utf8_lossy(base);
-                let base = base.trim_start_matches('.');
-                if !completion::widget(base) || widget.starts_with(b".") {
-                    return Err(Fault::error("invalid completion widget"));
-                }
+            b'C' => {
                 self.modules.resolve('b', "compadd");
-                let name = String::from_utf8_lossy(widget).into_owned();
-                self.widgets.remove(&name);
-                self.completion_widgets
-                    .insert(name, (base.into(), func.clone()));
+                let [name, base, func] = args else {
+                    unreachable!("counted above")
+                };
+                let (name, base) = (text(name), text(base));
+                let dotted = format!(".{}", base.strip_prefix('.').unwrap_or(&base));
+                if !self.builtin_widget(&dotted).is_some_and(completion::widget) {
+                    return Err(Fault::error(format!("invalid widget `{base}'")));
+                }
+                if self.protected_widget(&name) {
+                    return Err(protected(&name));
+                }
+                self.unbind_widget(&name);
+                self.completion_widgets.insert(name, (base, func.clone()));
                 Ok(0)
             }
-            b"-la" | b"-al" => {
-                let mut names: std::collections::BTreeSet<String> =
-                    builtin_widgets().map(str::to_string).collect();
-                if self.modules.loaded.contains_key("zsh/deltochar") {
-                    names.extend(DELTOCHAR_WIDGETS.into_iter().map(str::to_string));
+            b'N' => {
+                let name = text(&args[0]);
+                if self.protected_widget(&name) {
+                    return Err(protected(&name));
                 }
-                names.extend(self.widgets.keys().cloned());
-                names.extend(self.completion_widgets.keys().cloned());
-                if args.is_empty() {
-                    for n in names {
-                        writeln!(platform::file(fds, 1)?, "{n}")?;
-                    }
-                    return Ok(0);
-                }
-                Ok(i32::from(!args.iter().all(|n| {
-                    names.contains(String::from_utf8_lossy(n).as_ref())
-                })))
-            }
-            b"-N" => {
-                let Some((name, rest)) = args.split_first() else {
-                    return Err(Fault::error("widget name required"));
-                };
-                if rest.len() > 1 || name.starts_with(b".") {
-                    return Err(Fault::error("invalid widget definition"));
-                }
-                self.completion_widgets
-                    .remove(String::from_utf8_lossy(name).as_ref());
-                self.widgets.insert(
-                    String::from_utf8_lossy(name).into_owned(),
-                    rest.first().unwrap_or(name).clone(),
-                );
+                self.unbind_widget(&name);
+                self.widgets
+                    .insert(name, args.last().unwrap_or(&args[0]).clone());
                 Ok(0)
             }
             // zle -A old new: new names the same widget as old (bin_zle_link).
-            b"-A" => {
-                let [old, new] = args else {
-                    return Err(Fault::error("zle -A requires two widget names"));
-                };
-                let old = String::from_utf8_lossy(old).into_owned();
-                let new = String::from_utf8_lossy(new).into_owned();
-                if new.starts_with('.') {
-                    return Err(Fault::error(format!("can't link to `{new}'")));
+            b'A' => {
+                let (old, new) = (text(&args[0]), text(&args[1]));
+                let func = self.widgets.get(&old).cloned();
+                let completion = self.completion_widgets.get(&old).cloned();
+                let builtin = self.builtin_widget(&old).map(str::to_owned);
+                if func.is_none() && completion.is_none() && builtin.is_none() {
+                    return Err(Fault::error(format!("no such widget `{old}'")));
                 }
-                let user = if old.starts_with('.') {
-                    None
+                if self.protected_widget(&new) {
+                    return Err(protected(&new));
+                }
+                self.unbind_widget(&new);
+                if let Some(func) = func {
+                    self.widgets.insert(new, func);
+                } else if let Some(completion) = completion {
+                    self.completion_widgets.insert(new, completion);
+                } else if builtin.as_ref() == Some(&new) {
+                    // Linked back under its own name.
+                    self.widget_links.remove(&new);
                 } else {
-                    self.widgets
-                        .get(&old)
-                        .cloned()
-                        .map(Ok)
-                        .or_else(|| self.completion_widgets.get(&old).cloned().map(Err))
-                };
-                let base = old.trim_start_matches('.');
-                match user {
-                    Some(Ok(func)) => {
-                        self.completion_widgets.remove(&new);
-                        self.widgets.insert(new, func);
-                    }
-                    Some(Err(completion)) => {
-                        self.widgets.remove(&new);
-                        self.completion_widgets.insert(new, completion);
-                    }
-                    // A builtin linked back under its own name restores it.
-                    None if base == new
-                        && (old.starts_with('.') || builtin_widgets().any(|w| w == base)) =>
-                    {
-                        self.widgets.remove(&new);
-                        self.completion_widgets.remove(&new);
-                    }
-                    None => return Err(Fault::error(format!("no such widget `{old}'"))),
+                    self.widget_links.insert(new, builtin);
                 }
                 Ok(0)
             }
-            b"-l" | b"-L" | b"-lL" | b"-Ll" => {
-                let mut definitions = name.contains(&b'L');
-                let mut args = args;
-                while let Some((flag, tail)) = args.split_first() {
-                    match flag.as_slice() {
-                        b"-L" => definitions = true,
-                        b"-l" => {}
-                        b"--" => {
-                            args = tail;
-                            break;
-                        }
-                        _ => break,
+            b'D' => {
+                let mut status = 0;
+                for name in args {
+                    let name = text(name);
+                    let refused = if !self.widget_exists(&name) {
+                        format!("no such widget `{name}'")
+                    } else if self.protected_widget(&name) {
+                        protected(&name).message
+                    } else {
+                        self.unbind_widget(&name);
+                        continue;
+                    };
+                    self.warn_builtin("zle", refused, fds);
+                    status = 1;
+                }
+                Ok(status)
+            }
+            b'l' => {
+                let mut out = platform::file(fds, 1)?;
+                if args.is_empty() && has(b'a') {
+                    for name in self.widget_names() {
+                        writeln!(out, "{name}")?;
                     }
-                    args = tail;
+                    return Ok(0);
                 }
                 let listed: Vec<_> = if args.is_empty() {
-                    self.widgets
-                        .keys()
-                        .chain(self.completion_widgets.keys())
-                        .map(String::as_str)
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
+                    let user = self.widgets.keys().chain(self.completion_widgets.keys());
+                    let names: std::collections::BTreeSet<_> = user.cloned().collect();
+                    names.into_iter().collect()
                 } else {
-                    args.iter()
-                        .map(|n| std::str::from_utf8(n).unwrap_or(""))
-                        .collect()
+                    args.iter().map(|name| text(name)).collect()
                 };
-                let mut out = platform::file(fds, 1)?;
                 for widget in listed {
-                    let function = self.widgets.get(widget);
-                    let completion = self.completion_widgets.get(widget);
-                    if function.is_none() && completion.is_none() {
+                    let function = self.widgets.get(&widget);
+                    let completion = self.completion_widgets.get(&widget);
+                    if function.is_none()
+                        && completion.is_none()
+                        && !(has(b'a') && self.builtin_widget(&widget).is_some())
+                    {
                         return Ok(1);
                     }
-                    if definitions {
-                        write!(
-                            out,
-                            "zle -{} ",
-                            if completion.is_some() { 'C' } else { 'N' }
-                        )?;
+                    let own = function.filter(|f| f.as_slice() != widget.as_bytes());
+                    if has(b'L') && (function.is_some() || completion.is_some()) {
+                        let kind = if completion.is_some() { 'C' } else { 'N' };
+                        write!(out, "zle -{kind} ")?;
                         if widget.starts_with('-') {
                             out.write_all(b"-- ")?;
                         }
-                        out.write_all(&expansion::quote_bytes(widget.as_bytes()))?;
+                        out.write_all(&expansion::display_quoted(widget.as_bytes(), true, false))?;
                         if let Some((base, func)) = completion {
-                            write!(out, " .{base} ")?;
-                            out.write_all(&expansion::quote_bytes(func))?;
-                        } else if let Some(func) =
-                            function.filter(|f| f.as_slice() != widget.as_bytes())
-                        {
+                            write!(out, " {base} ")?;
+                            out.write_all(&expansion::display_quoted(func, true, false))?;
+                        } else if let Some(func) = own {
                             out.write_all(b" ")?;
-                            out.write_all(&expansion::quote_bytes(func))?;
+                            out.write_all(&expansion::display_quoted(func, true, false))?;
                         }
                         writeln!(out)?;
                     } else if args.is_empty() {
                         write!(out, "{widget}")?;
                         if let Some((base, func)) = completion {
-                            write!(out, " -C .{base} {}", String::from_utf8_lossy(func))?;
-                        } else if let Some(func) =
-                            function.filter(|f| f.as_slice() != widget.as_bytes())
-                        {
+                            write!(out, " -C {base} {}", String::from_utf8_lossy(func))?;
+                        } else if let Some(func) = own {
                             write!(out, " ({})", String::from_utf8_lossy(func))?;
                         }
                         writeln!(out)?;
@@ -879,67 +1107,71 @@ impl Shell<'_> {
             }
             // zle -T tc func installs, zle -Tr tc removes and zle -LT lists
             // the capability transformation (Src/Zle/zle_thingy.c).
-            b"-T" | b"-Tr" | b"-LT" | b"-TL" => {
-                if name != b"-T" && name != b"-Tr" {
+            b'T' => {
+                let transformation = |known: usize| match args {
+                    _ if args.len() > known => {
+                        Err(Fault::error("too many arguments for option -T"))
+                    }
+                    [kind, ..] if kind != b"tc" => Err(Fault::error(format!(
+                        "-T: no such transformation '{}'",
+                        String::from_utf8_lossy(kind)
+                    ))),
+                    _ => Ok(()),
+                };
+                if has(b'L') {
+                    transformation(1)?;
                     if let Some(func) = &self.tc_transform {
                         let mut out = platform::file(fds, 1)?;
                         out.write_all(b"zle -T tc ")?;
-                        out.write_all(&expansion::quote_bytes(func))?;
+                        out.write_all(&expansion::display_quoted(func, true, false))?;
                         writeln!(out)?;
                     }
                     return Ok(0);
                 }
-                match (name == b"-Tr", args) {
-                    (false, [kind, func]) if kind == b"tc" => {
-                        self.tc_transform = Some(func.clone());
-                        Ok(0)
-                    }
-                    (true, [kind]) if kind == b"tc" => {
-                        self.tc_transform = None;
-                        Ok(0)
-                    }
-                    (_, [kind, ..]) if kind != b"tc" => Err(Fault::error(format!(
-                        "invalid transformation type: {}",
-                        String::from_utf8_lossy(kind)
-                    ))),
-                    _ => Err(Fault::error("wrong number of arguments")),
+                if args.len() < if has(b'r') { 1 } else { 2 } {
+                    return Err(Fault::error("too few arguments for option -T"));
                 }
-            }
-            _ if self.editor.is_none() => Err(Fault::error(
-                "widgets can only be called when ZLE is active",
-            )),
-            b"-U" => {
-                // As zsh's option parser, a lone `-` also ends the options.
-                let args = match args {
-                    [first, rest @ ..] if first == b"--" || first == b"-" => rest,
-                    _ => args,
-                };
-                let [keys] = args else {
-                    return Err(Fault::error("zle -U expects one string"));
-                };
-                self.editor.as_mut().unwrap().pushed_keys.push(keys.clone());
+                if has(b'r') {
+                    // zsh removes the one transformation whatever its name.
+                    if args.len() > 1 {
+                        transformation(1)?;
+                    }
+                    self.tc_transform = None;
+                } else {
+                    transformation(2)?;
+                    self.tc_transform = Some(args[1].clone());
+                }
                 Ok(0)
             }
-            b"-K" => {
-                let key = args
-                    .first()
-                    .ok_or_else(|| Fault::error("keymap name required"))?;
-                let key = String::from_utf8_lossy(key);
-                if self.keymaps.get(&key).is_none() {
-                    return Err(Fault::error("no such keymap"));
-                }
-                self.editor.as_mut().unwrap().map = key.into_owned();
+            b'R' | b'I' if self.editor.is_none() => Ok(1),
+            b'f' if self.editor.is_none() => Err(Fault::error("can only set flags from a widget")),
+            _ if self.editor.is_none() => {
+                Err(Fault::error("can only be called from widget function"))
+            }
+            b'U' => {
+                let keys = args[0].clone();
+                self.editor.as_mut().unwrap().pushed_keys.push(keys);
                 Ok(0)
             }
-            b"-R" => self.paint_pending_redisplay().map(|()| 0),
+            b'K' => {
+                let name = text(&args[0]);
+                let known = self.keymaps.get(&name).is_some();
+                let editor = self.editor.as_mut().unwrap();
+                if known {
+                    editor.map = name;
+                } else {
+                    // As zsh, below the line and not as an error.
+                    editor.message = format!("No such keymap `{name}'");
+                }
+                Ok(i32::from(!known))
+            }
+            b'R' => self.paint_pending_redisplay().map(|()| 0),
             // Invalidate the display before the widget prints. The refresh
             // shows the line as it is now; the following redraw makes the next
             // paint start from a blank model instead of patching over output
             // the widget is about to write.
-            b"-I" => {
-                let Some(editor) = self.editor.as_mut() else {
-                    return Ok(1);
-                };
+            b'I' => {
+                let editor = self.editor.as_mut().unwrap();
                 let redraw = editor.redraw;
                 let clear_screen = editor.clear_screen;
                 editor.trash = true;
@@ -950,63 +1182,60 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            b"-f" => {
-                let Some(editor) = self.editor.as_mut() else {
-                    return Err(Fault::error(
-                        "widgets can only be called when ZLE is active",
-                    ));
-                };
-                if args.is_empty() {
-                    return Err(Fault::error("zle -f expects a flag"));
-                }
+            b'f' => {
+                let mut status = 0;
                 for flag in args {
                     match flag.as_slice() {
-                        b"vichange" => editor.vichange = true,
-                        b"yank" | b"yankbefore" | b"keepsuffix" => {}
-                        _ => return Err(Fault::error("invalid zle flag")),
+                        b"vichange" => self.editor.as_mut().unwrap().vichange = true,
+                        b"yank" | b"yankbefore" | b"kill" => {}
+                        _ => {
+                            let flag = text(flag);
+                            let message = format!("invalid flag `{flag}' given to zle -f");
+                            self.warn_builtin("zle", message, fds);
+                            status = 1;
+                        }
                     }
                 }
-                Ok(0)
-            }
-            b"-M" if args.len() == 1 => {
-                self.editor.as_mut().unwrap().message =
-                    String::from_utf8_lossy(&args[0]).into_owned();
-                Ok(0)
+                Ok(status)
             }
             _ => {
-                let mut args = args;
-                let mut nolast = false;
-                while let Some((flag, tail)) = args.split_first() {
-                    match flag.as_slice() {
-                        b"--" => {
-                            args = tail;
-                            break;
-                        }
-                        b"-fnolast" => {
-                            nolast = true;
-                            args = tail;
-                        }
-                        b"-f" => match tail.split_first() {
-                            Some((f, rest)) if f == b"nolast" => {
-                                nolast = true;
-                                args = rest;
-                            }
-                            _ => return Err(Fault::error("'nolast' expected after -f")),
-                        },
-                        b"-N" | b"-w" | b"-Nw" => args = tail,
-                        _ => break,
-                    }
-                }
-                let name = String::from_utf8_lossy(name).into_owned();
-                let result = self.invoke(&name, args, fds);
-                // A called widget becomes $LASTWIDGET unless -f nolast
-                // (execzlefunc's lbindk).
-                if !nolast && let Some(editor) = self.editor.as_mut() {
-                    editor.last = name;
-                }
-                result
+                self.editor.as_mut().unwrap().message = text(&args[0]);
+                Ok(0)
             }
         }
+    }
+
+    /// `zle widget [options] [args]`.
+    fn call_widget(&mut self, name: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut nolast = false;
+        while let Some((flag, tail)) = args.split_first() {
+            match flag.as_slice() {
+                b"--" => {
+                    args = tail;
+                    break;
+                }
+                b"-fnolast" => {
+                    nolast = true;
+                    args = tail;
+                }
+                b"-f" => match tail.split_first() {
+                    Some((f, rest)) if f == b"nolast" => {
+                        nolast = true;
+                        args = rest;
+                    }
+                    _ => return Err(Fault::error("'nolast' expected after -f")),
+                },
+                b"-N" | b"-w" | b"-Nw" => args = tail,
+                _ => break,
+            }
+        }
+        let result = self.invoke(name, args, fds);
+        // A called widget becomes $LASTWIDGET unless -f nolast
+        // (execzlefunc's lbindk).
+        if !nolast && let Some(editor) = self.editor.as_mut() {
+            editor.last = name.into();
+        }
+        result
     }
     /// Paint a frame. With zle -T tc, each terminal capability in the
     /// output is replaced by $REPLY from the transformation function, called
@@ -1183,10 +1412,22 @@ impl Shell<'_> {
         let result = if let Some(f) = self.widgets.get(w).cloned() {
             self.call_function(&f, args, fds)
         } else if let Some((base, func)) = self.completion_widgets.get(w).cloned() {
-            self.complete(&base, Some(&func), fds)
-        } else if completion::widget(w.trim_start_matches('.')) {
-            self.complete(w.trim_start_matches('.'), None, fds)
-        } else if w.trim_start_matches('.') == "read-command" {
+            self.complete(base.trim_start_matches('.'), Some(&func), fds)
+        } else if let Some(base) = self.builtin_widget(w).map(str::to_owned) {
+            self.invoke_builtin(&base, args, fds)
+        } else {
+            // zsh says so below the line and rings the bell.
+            self.editor.as_mut().unwrap().message = format!("No such widget `{w}'");
+            Ok(1)
+        };
+        self.editor.as_mut().unwrap().widget = previous;
+        result
+    }
+
+    fn invoke_builtin(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        if completion::widget(w) {
+            self.complete(w, None, fds)
+        } else if w == "read-command" {
             // zsh's read-command: read one key sequence, put its widget in
             // REPLY and the keys in KEYS.
             let map = self
@@ -1206,7 +1447,7 @@ impl Shell<'_> {
                 }
                 _ => Ok(1),
             }
-        } else if w.trim_start_matches('.') == "bracketed-paste" {
+        } else if w == "bracketed-paste" {
             // zsh's bracketed-paste: read the paste, then assign it to a
             // named parameter or insert it, quoted as ${(q-)} under a numeric
             // argument other than 1 (zle_misc.c bracketedpaste).
@@ -1227,7 +1468,7 @@ impl Shell<'_> {
                 }
             }
             Ok(0)
-        } else if matches!(w.trim_start_matches('.'), "magic-space" | "expand-history") {
+        } else if matches!(w, "magic-space" | "expand-history") {
             let magic = w.ends_with("magic-space");
             let comments = self.options.contains("interactivecomments");
             let state = &mut *self.state;
@@ -1249,23 +1490,17 @@ impl Shell<'_> {
                 }
                 _ => Ok(i32::from(!magic)),
             }
-        } else if DELTOCHAR_WIDGETS.contains(&w.trim_start_matches('.'))
-            && !self.modules.loaded.contains_key("zsh/deltochar")
-        {
-            Ok(1)
         } else {
             let words = self.setting("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>");
             let s = &mut *self.state;
             Ok(i32::from(!s.editor.as_mut().unwrap().builtin(
-                w.trim_start_matches('.'),
+                w,
                 args,
                 &s.history,
                 &words,
                 s.options.contains("extendedglob"),
             )))
-        };
-        self.editor.as_mut().unwrap().widget = previous;
-        result
+        }
     }
 }
 pub(super) fn host_name(fallback: &str) -> String {
@@ -1476,6 +1711,13 @@ fn perform<T: Terminal>(
             return Ok(true);
         }
     };
+    // zle -A gave the name to a builtin widget, or zle -D took it away.
+    if !shell.widgets.contains_key(&w)
+        && !shell.completion_widgets.contains_key(&w)
+        && let Some(link) = shell.widget_links.get(&w)
+    {
+        w = link.clone().unwrap_or_else(|| "undefined-key".into());
+    }
     let e = shell.editor.as_deref_mut().unwrap();
     e.terminal_pending = t.pending_input();
     e.queued = decoder.queued();

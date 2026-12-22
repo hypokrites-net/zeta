@@ -669,14 +669,11 @@ impl Shell<'_> {
             }
             "modules" => assoc(self.modules.loaded.keys().map(|n| (n, "loaded"))),
             "widgets" => {
-                let mut map: BTreeMap<_, _> = zle::builtin_widgets()
-                    .map(|n| (n.as_bytes().to_vec(), b"builtin".to_vec()))
+                let mut map: BTreeMap<_, _> = self
+                    .widget_names()
+                    .into_iter()
+                    .map(|n| (n.into_bytes(), b"builtin".to_vec()))
                     .collect();
-                if self.modules.loaded.contains_key("zsh/deltochar") {
-                    for n in zle::DELTOCHAR_WIDGETS {
-                        map.insert(n.as_bytes().to_vec(), b"builtin".to_vec());
-                    }
-                }
                 for (n, f) in self.widgets.iter() {
                     map.insert(n.as_bytes().into(), [b"user:".as_slice(), f].concat());
                 }
