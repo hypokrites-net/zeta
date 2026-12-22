@@ -102,6 +102,10 @@ fn run(
     let mut ignore_space = false;
     while let Some((arg, tail)) = args.split_first() {
         match arg.to_str() {
+            Some("-" | "+" | "--") => {
+                args = tail;
+                break;
+            }
             Some("--emulate") => {
                 let Some((mode, rest)) = tail.split_first() else {
                     return Err((1, "zeta: --emulate: argument required".into()));
@@ -198,27 +202,18 @@ fn run(
                 rcs &= !s.contains('f');
                 ignore_space |= s.contains('g');
                 check |= s.contains('n');
-                command = s.contains('c');
+                command |= s.contains('c');
             }
             _ => break,
         }
         saw_option = true;
         args = tail;
-        if command {
-            break;
-        }
     }
     let mut startup = startup.session(login, rcs, global_rcs);
     startup.no_cache = no_cache;
     startup.posix_builtins = posix_builtins;
     startup.sh_word_split = sh_word_split;
     startup.options = options;
-    let usage = || {
-        (
-            2,
-            "usage: zeta [-ilfdn] [--no-cache] [--dump-ast] [FILE | -c STRING] | zeta --clear-cache | zeta --install-default|--revert-default [--dry-run] [--import-psreadline]".to_owned(),
-        )
-    };
     let io_error = |e: io::Error| (1, e.to_string());
     let mut inspect =
         |ast: &zeta_parse::ast::Script<'_>, source: &zeta_parse::DecodedSource<'_>, name: &str| {
@@ -325,7 +320,7 @@ fn run(
                 zeta_parse::read_bounded(stdin, zeta_parse::MAX_SOURCE_BYTES).map_err(io_error)?;
             ("zsh".into(), bytes, &[][..])
         }
-        (true, []) => return Err(usage()),
+        (true, []) => return Err((1, "zsh: string expected after -c".into())),
         (false, [_, ..]) => unreachable!("script operands were handled above"),
     };
     let source = decode_source(&bytes);
@@ -403,6 +398,37 @@ mod tests {
         let args: Vec<_> = args.iter().map(OsString::from).collect();
         run("zeta".as_ref(), &args, input, &mut output)?;
         Ok(String::from_utf8(output).unwrap())
+    }
+    #[test]
+    fn command_option_requires_a_string_after_the_option_terminator() {
+        for flag in ["-fc", "-fnc"] {
+            assert_eq!(
+                check(&[flag, "-"], b""),
+                Err((1, "zsh: string expected after -c".into()))
+            );
+        }
+        assert_eq!(check(&["-fnc", "--", "true"], b""), Ok(String::new()));
+        assert_eq!(check(&["-fnc", ""], b""), Ok(String::new()));
+        assert_eq!(
+            check(&["-fc", "-n"], b""),
+            Err((1, "zsh: string expected after -c".into()))
+        );
+        assert_eq!(
+            check(&["-fc", "-n", "missing_command"], b""),
+            Ok(String::new())
+        );
+        assert_eq!(
+            check(&["-c", "-fn", "missing_command"], b""),
+            Ok(String::new())
+        );
+    }
+    #[test]
+    fn bracket_condition_rejects_a_lone_unquoted_dash() {
+        assert_eq!(
+            check(&["-fnc", "[[ - ]]"], b""),
+            Err((1, "zsh:1: condition expected: -".into()))
+        );
+        assert_eq!(check(&["-fnc", "[[ '-' ]]"], b""), Ok(String::new()));
     }
     #[test]
     fn version_banner_uses_the_public_build_and_keeps_compatibility_names() {
@@ -546,7 +572,10 @@ mod tests {
             check(&["-n"], b"'").unwrap_err(),
             (1, "zsh: unmatched '".into())
         );
-        assert_eq!(check(&["-n", "-c"], b"").unwrap_err().0, 2);
+        assert_eq!(
+            check(&["-n", "-c"], b"").unwrap_err(),
+            (1, "zsh: string expected after -c".into())
+        );
         assert_eq!(check(&["-finc", "echo )"], b"").unwrap_err().0, 1);
     }
     #[test]

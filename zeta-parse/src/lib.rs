@@ -560,8 +560,19 @@ impl<'a> Parser<'a> {
                 break;
             }
             let Some(mut item) = self.sublist()? else {
+                let next = self.peek(Command)?;
                 if event {
-                    return Err(self.unexpected(t));
+                    if next.kind == Kind::End
+                        && !self.lex.source[self.lex.pos..next.start]
+                            .trim_start()
+                            .starts_with('#')
+                    {
+                        break;
+                    }
+                    return Err(self.unexpected(next));
+                }
+                if stops == ["}"] && matches!(next.raw, ";" | "\n") {
+                    return Err(self.unexpected(next));
                 }
                 self.separators()?;
                 break;
@@ -1067,7 +1078,7 @@ mod tests {
         let script = parse(source).unwrap();
         let bytes = binary::encode(source, &script).unwrap();
         assert_eq!(binary::decode(source, &bytes).unwrap(), script);
-        assert!(parse("no\\\ncorrect").is_err());
+        assert!(parse("no\\\ncorrect").unwrap().list.is_empty());
         assert_eq!(
             script.list[0].first.commands[0].form,
             Form::Simple(vec![

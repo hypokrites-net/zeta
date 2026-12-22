@@ -68,9 +68,11 @@ fn always_consumes_separators_before_cleanup() {
 #[test]
 fn nocorrect_alone_has_no_command() {
     for bad in [
-        "nocorrect",
+        "nocorrect\n",
         "nocorrect;",
-        "nocorrect nocorrect",
+        "nocorrect # comment",
+        "f() { nocorrect; }; f",
+        "f() { nocorrect\n}; f",
         "a | nocorrect",
         "nocorrect | cat",
         "nocorrect && true",
@@ -78,6 +80,9 @@ fn nocorrect_alone_has_no_command() {
         "echo $(nocorrect)",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
+    }
+    for empty in ["nocorrect", "nocorrect nocorrect"] {
+        assert!(parse(empty).unwrap().list.is_empty(), "{empty}");
     }
     for ok in ["nocorrect x=1", "nocorrect >f", "if nocorrect; then :; fi"] {
         parse(ok).unwrap();
