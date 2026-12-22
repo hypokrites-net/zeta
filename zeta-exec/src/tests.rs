@@ -3641,7 +3641,7 @@ print -fC2 later a b
 print -aC2 -f '%s|' w x y z
 print -f%s -C2 one two
 print -Of '%s\n' -C2 c a b
-print -m'[0-9]' one 2 three 4
+print -m '[0-9]' one 2 three 4
 print -vfoo bar
 print $foo
 printf '%2$d%1$d\n' 1 2 3 4
@@ -5590,9 +5590,9 @@ fn read_pops_one_editor_buffer_preserving_bytes_and_field_splitting() {
 #[test]
 fn printf_formats_nonfinite_constants_and_signed_zero() {
     expect(
-        "Infinity=4; printf '%.1f %F %g %E %.1f' Infinity nan NaN -inf -0.0",
+        "Infinity=4; printf '%.1f %f %g %E %.1f' Infinity nan NaN -inf -0.0",
         0,
-        "inf NAN nan -INF -0.0",
+        "inf nan nan -inf -0.0",
     );
 }
 

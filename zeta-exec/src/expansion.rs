@@ -660,6 +660,7 @@ impl Field {
                     &self.bytes[start..at],
                     extended,
                     start == 0,
+                    "",
                 ));
             }
             if at < self.bytes.len() {
@@ -1167,21 +1168,23 @@ pub(super) fn display_quoted(word: &[u8], extended: bool, rc_quotes: bool) -> Ve
     out
 }
 
-fn quote_parameter(word: &[u8], extended: bool) -> Vec<u8> {
+pub(super) fn quote_parameter(word: &[u8], extended: bool, extra: &str) -> Vec<u8> {
     if word.is_empty() {
         return b"''".to_vec();
     }
-    quote_parameter_run(word, extended, true)
+    quote_parameter_run(word, extended, true, extra)
 }
 
-fn quote_parameter_run(word: &[u8], extended: bool, initial: bool) -> Vec<u8> {
+fn quote_parameter_run(word: &[u8], extended: bool, initial: bool, extra: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for chunk in word.utf8_chunks() {
         for c in chunk.valid().chars() {
             if c.is_control() {
                 out.extend(dollar_quote(c.encode_utf8(&mut [0; 4]).as_bytes(), false));
             } else {
-                if c.is_ascii() && needs_backslash(c as u8, initial && out.is_empty(), extended) {
+                if extra.contains(c)
+                    || c.is_ascii() && needs_backslash(c as u8, initial && out.is_empty(), extended)
+                {
                     out.push(b'\\');
                 }
                 out.extend(c.encode_utf8(&mut [0; 4]).bytes());
@@ -3834,7 +3837,7 @@ impl Shell<'_> {
                 single.push(b'\'');
                 *field = single;
             } else if flags.contains('q') {
-                *field = quote_parameter(field, self.options.contains_id(opt!("extendedglob")));
+                *field = quote_parameter(field, self.options.contains_id(opt!("extendedglob")), "");
             }
         }
         if flags.contains('z') {
