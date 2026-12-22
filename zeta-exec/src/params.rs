@@ -573,6 +573,7 @@ pub(crate) struct Saved {
 
 #[derive(Clone)]
 enum Special {
+    HiddenPath,
     Seconds(std::time::Instant, f64),
     Random(u32),
     OldPwd(Option<PathBuf>),
@@ -1050,7 +1051,76 @@ impl Shell<'_> {
         computed(Data::Scalar(scalar.into_bytes()))
     }
 
+    // The private module skips caller-private bindings during function
+    // lookup. Expose the previous binding, preserving writes to it on return.
+    pub(super) fn hide_privates(&mut self) -> usize {
+        let depth = self.hidden_privates.len();
+        for i in (0..self.scopes.len()).rev() {
+            let names: Vec<String> = self.scopes[i]
+                .iter()
+                .filter(|&(_, v)| v.private)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in names {
+                let current = self.snapshot(&name);
+                let outer = self.scopes[i].remove(&name).unwrap();
+                self.restore_one(&name, outer);
+                self.hidden_privates.push((i, name, current));
+            }
+        }
+        depth
+    }
+
+    pub(super) fn restore_privates(&mut self, depth: usize) {
+        while self.hidden_privates.len() > depth {
+            let (i, name, current) = self.hidden_privates.pop().unwrap();
+            let mut outer = self.snapshot(&name);
+            outer.private = true;
+            self.scopes[i].insert(name.clone(), outer);
+            self.restore_one(&name, current);
+        }
+    }
+
+    pub(super) fn export_hidden_privates(&self, environment: &mut platform::Environment) {
+        for (i, name, saved) in &self.hidden_privates {
+            if let Some(value) = &saved.environment
+                && saved.parameter.as_ref().is_some_and(|p| p.exported)
+                && !self.scopes.iter().skip(i + 1).any(|s| s.contains_key(name))
+            {
+                environment.set(name, value);
+            }
+        }
+    }
+
+    pub(super) fn check_private_write(&mut self, name: &str) -> Result<()> {
+        // A private with no predecessor is invisible in callees, but its
+        // name is reserved. A callee may still declare its own local.
+        if self.hidden_privates.iter().any(|(_, n, _)| n == name)
+            && !self.variables.contains_key(name)
+            && !self.scopes.iter().any(|s| s.contains_key(name))
+            && self.get(name).is_none()
+        {
+            self.abort_expansion();
+            return Err(Fault::error(format!(
+                "{name}: can't modify read-only parameter"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self, name: &str) -> Saved {
+        // A -h binding is independent of the special's scalar partner.
+        // Save the actual local when hiding it for a function call.
+        if path_scalar(name).is_some()
+            && let Some(p) = self.variables.shared(name).filter(|p| p.hide_special)
+        {
+            return Saved {
+                parameter: Some(p.clone()),
+                environment: self.environment.get(name).map(OsString::from),
+                special: Some(Special::HiddenPath),
+                private: false,
+            };
+        }
         let storage = path_scalar(name).unwrap_or(name);
         // A path array and its scalar share one value: once either half is
         // saved in this scope, the other half saves the same outer value.
@@ -1095,14 +1165,13 @@ impl Shell<'_> {
         }
     }
     fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, entry: Saved) {
-        // A hidden local path array lives under its own name; the saved
-        // value belongs to the scalar.
-        if path_scalar(&name).is_some() {
+        let storage = if let Some(storage) = path_scalar(&name)
+            && !matches!(entry.special, Some(Special::HiddenPath))
+        {
             self.variables.remove(&name);
-        }
-        let storage = match path_scalar(&name) {
-            Some(storage) => std::borrow::Cow::Borrowed(storage),
-            None => name,
+            std::borrow::Cow::Borrowed(storage)
+        } else {
+            name
         };
         match entry.special {
             Some(Special::Seconds(start, offset)) => {
@@ -1112,7 +1181,7 @@ impl Shell<'_> {
             Some(Special::Random(seed)) => self.random = seed,
             Some(Special::OldPwd(path)) => self.old_cwd = path,
             Some(Special::Argv(args)) => self.positional = args,
-            None => {}
+            Some(Special::HiddenPath) | None => {}
         }
         if let Some(v) = entry.environment {
             self.environment.set(&storage, &v);
@@ -2146,6 +2215,17 @@ impl Shell<'_> {
             .scopes
             .last()
             .is_some_and(|s| s.get(name).is_some_and(|e| e.private));
+        self.check_private_write(name)?;
+        if is_private
+            && !self.declaring
+            && matches!(param.data, Data::Scalar(_))
+            && matches!(data, Data::Array(_))
+        {
+            self.abort_expansion();
+            return Err(Fault::error(format!(
+                "{name}: attempt to assign array value to non-array"
+            )));
+        }
         param.exported |= self.options.contains_id(opt!("allexport")) && !is_private;
         if param.readonly && param.unset {
             return Err(Fault::error(format!(
@@ -2159,12 +2239,25 @@ impl Shell<'_> {
             }
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
+        // Private bindings retain their declared type on whole-value writes.
+        if is_private
+            && index.is_none()
+            && !append
+            && matches!(param.data, Data::Array(_))
+            && matches!(data, Data::Scalar(_))
+            && !self.options.contains_id(opt!("ksharrays"))
+        {
+            data = Data::Array(data.fields());
+        }
         if index.is_none()
             && matches!(param.data, Data::Association(_))
             && matches!(data, Data::Scalar(_))
             && !self.options.contains_id(opt!("ksharrays"))
         {
-            if param.live && !param.hide_special {
+            if is_private || param.live && !param.hide_special {
+                if is_private {
+                    self.abort_expansion();
+                }
                 return Err(Fault::error(format!(
                     "{name}: attempt to set slice of associative array"
                 )));
@@ -2389,7 +2482,7 @@ impl Shell<'_> {
                         data = Data::Scalar(self.integer_text(n, base, true).into_bytes());
                     }
                 }
-                "SECONDS" => {
+                "SECONDS" if !param.hide_special => {
                     let n = self.math(&String::from_utf8_lossy(&data.clone().scalar()))?;
                     self.seconds_offset = match param.number {
                         Numeric::Fixed(_) | Numeric::Scientific(_) => n.float(),
@@ -2398,7 +2491,7 @@ impl Shell<'_> {
                     self.seconds = std::time::Instant::now();
                     param.numeric_value = None;
                 }
-                "RANDOM" => {
+                "RANDOM" if !param.hide_special => {
                     self.random = self
                         .math(&String::from_utf8_lossy(&data.scalar()))?
                         .integer() as u32;

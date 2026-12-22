@@ -1118,7 +1118,18 @@ impl Shell<'_> {
         if !self.variables.contains_key(name) {
             self.modules.revive_parameter(name);
         }
+        self.check_private_write(name)?;
         let mut p = self.for_update(name)?;
+        if !self.declaring
+            && matches!(p.data, Data::Scalar(_))
+            && self
+                .scopes
+                .last()
+                .is_some_and(|s| s.get(name).is_some_and(|e| e.private))
+        {
+            self.abort_expansion();
+            return Err(Fault::error("invalid use of [key]=value assignment syntax"));
+        }
         if p.readonly {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
@@ -1676,7 +1687,7 @@ impl Shell<'_> {
                     }
                     for f in s[1..end].chars() {
                         if !"aAixrFgEulpfmhHUTtnLRZ-".contains(f)
-                            || (kind == "private" && matches!(f, 'g' | 'f' | 'x'))
+                            || (kind == "private" && matches!(f, 'g' | 'f'))
                         {
                             return Err(Fault {
                                 builtin: (kind == "private").then_some("private"),
@@ -2020,6 +2031,31 @@ impl Shell<'_> {
                     && !remove.contains('g')
                     && self.options.contains_id(opt!("globalexport"));
             let new_local = !global && self.scopes.last().is_some_and(|s| !s.contains_key(name));
+            if let Some(scope) = self.scopes.last() {
+                // private creates a new binding. An ordinary local at this
+                // level cannot be promoted, and specials require explicit -h.
+                if kind == "private"
+                    && (scope.get(name).is_some_and(|s| !s.private)
+                        || new_local && !flags.contains('h') && self.private_needs_hide(name, &p))
+                {
+                    self.abort_expansion();
+                    return Err(Fault {
+                        builtin: Some("private"),
+                        ..Fault::error(format!("can't change scope of existing param: {name}"))
+                    });
+                }
+                if matches!(kind, "local" | "typeset")
+                    && scope.get(name).is_some_and(|s| s.private)
+                    && !matches!(p.data, Data::Scalar(_))
+                    && matches!(value, Some((Initializer::Value(Data::Scalar(_)), _)))
+                {
+                    self.abort_expansion();
+                    return Err(Fault {
+                        builtin: Some(if kind == "local" { "local" } else { "typeset" }),
+                        ..Fault::error(format!("{name}: inconsistent type for assignment"))
+                    });
+                }
+            }
             let hide_local = new_local && (flags.contains('h') || kind == "private");
             let special = params::readonly_special(name) && !p.hide_special && !hide_local;
             if special {
@@ -2122,38 +2158,34 @@ impl Shell<'_> {
                         ..Fault::error(format!("{target}: can't create local array elements"))
                     });
                 }
-                let mut saved = self.snapshot(name);
-                match self.scopes.last_mut().unwrap().entry(name.to_owned()) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        saved.private = kind == "private";
-                        entry.insert(saved);
-                        // A local terminal dimension stays an integer and
-                        // starts with the outer value.
-                        let dimension = params::terminal_dimension(name)
-                            && kind != "private"
-                            && !p.unset
-                            && !flags.contains(['h', 'a', 'A', 'T', 'n'])
-                            && matches!(p.number, params::Numeric::Integer(_));
-                        p = if dimension {
-                            Parameter {
-                                data: p.data,
-                                number: p.number,
-                                numeric_value: p.numeric_value,
-                                ..Default::default()
-                            }
-                        } else if special {
-                            p
-                        } else {
-                            Parameter::default()
-                        };
-                        declare_unset =
-                            value.is_none() && self.options.contains_id(opt!("typesettounset"));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        if kind == "private" {
-                            entry.get_mut().private = true;
+                if new_local {
+                    let mut saved = self.snapshot(name);
+                    saved.private = kind == "private";
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .insert(name.to_owned(), saved);
+                    // A local terminal dimension stays an integer and
+                    // starts with the outer value.
+                    let dimension = params::terminal_dimension(name)
+                        && kind != "private"
+                        && !p.unset
+                        && !flags.contains(['h', 'a', 'A', 'T', 'n'])
+                        && matches!(p.number, params::Numeric::Integer(_));
+                    p = if dimension {
+                        Parameter {
+                            data: p.data,
+                            number: p.number,
+                            numeric_value: p.numeric_value,
+                            ..Default::default()
                         }
-                    }
+                    } else if special {
+                        p
+                    } else {
+                        Parameter::default()
+                    };
+                    declare_unset =
+                        value.is_none() && self.options.contains_id(opt!("typesettounset"));
                 }
             }
             let numeric_declaration =
@@ -2319,15 +2351,9 @@ impl Shell<'_> {
                 p.case = Some(false);
             }
             if flags.contains('x') || kind == "export" {
-                let is_private = self
-                    .scopes
-                    .last()
-                    .is_some_and(|s| s.get(name).is_some_and(|e| e.private));
-                if !is_private {
-                    p.exported = !matches!((&p.data, &p.tied_to), (Data::Array(_), Some(_)));
-                }
+                p.exported = !matches!((&p.data, &p.tied_to), (Data::Array(_), Some(_)));
             }
-            if remove.contains('x') || kind == "private" {
+            if remove.contains('x') {
                 p.exported = false;
             }
             let readonly = kind == "readonly" || flags.contains('r');

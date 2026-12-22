@@ -7865,7 +7865,8 @@ fn private_hides_function_local_parameters_from_called_functions() {
         callee() {
             print "callee:$x:${+only_priv}:${(t)x}"
             x=from_callee
-            only_priv=global_from_callee
+            local only_priv=local_from_callee
+            print "shadow:$only_priv"
         }
         caller() {
             private x=inner only_priv=secret
@@ -7901,14 +7902,6 @@ fn private_hides_function_local_parameters_from_called_functions() {
         unset_holder
         print "unset_top:$u"
 
-        promo() {
-            local p=promoted
-            private p
-            () { print "promo_callee:${+p}"; }
-            print "promo_owner:$p"
-        }
-        promo
-
         zmodload -u zsh/param/private
         zmodload -e zsh/param/private || print unloaded"#,
         0,
@@ -7918,12 +7911,13 @@ fn private_hides_function_local_parameters_from_called_functions() {
             "private: builtin\n",
             "before:inner:secret:scalar-local\n",
             "callee:outer:0:scalar\n",
+            "shadow:local_from_callee\n",
             "after:inner:secret\n",
             "eval:inner\n",
             "sub:inner\n",
             "nofork:inner\n",
-            "anon:from_callee:1\n",
-            "top:from_callee:global_from_callee\n",
+            "anon:from_callee:0\n",
+            "top:from_callee:\n",
             "enter:3:0\n",
             "enter:2:0\n",
             "enter:1:0\n",
@@ -7935,8 +7929,6 @@ fn private_hides_function_local_parameters_from_called_functions() {
             "unset_callee:outer_u\n",
             "unset_after:0\n",
             "unset_top:outer_u\n",
-            "promo_callee:0\n",
-            "promo_owner:promoted\n",
             "unloaded\n",
         ),
     );
@@ -7950,6 +7942,11 @@ fn private_hides_function_local_parameters_from_called_functions() {
     assert_eq!(status.last, 0);
     assert_eq!(out, "rc:1\n");
     assert!(err.contains("module in use: zsh/param/private"), "{err}");
+    let (status, _, err) = eval(
+        "zmodload zsh/param/private; () { private active=yes; () { zmodload -u zsh/param/private } }",
+    );
+    assert_eq!(status.last, 1);
+    assert!(err.contains("module in use: zsh/param/private"), "{err}");
 
     // Without zsh/param/private loaded, a user function named `private` receives `k=v` words.
     expect(
@@ -7960,7 +7957,155 @@ fn private_hides_function_local_parameters_from_called_functions() {
 }
 
 #[test]
-fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
+fn private_rejects_scope_changes_and_incompatible_values() {
+    for (body, diagnostic) in [
+        (
+            "private label; label=(red blue)",
+            "label: attempt to assign array value to non-array",
+        ),
+        (
+            "private -i count=4; count+=(5 6)",
+            "count: attempt to assign array value to non-array",
+        ),
+        (
+            "private item=red; item=([2]=blue)",
+            "invalid use of [key]=value assignment syntax",
+        ),
+        (
+            "private -A colors; colors=blue",
+            "colors: attempt to set slice of associative array",
+        ),
+        (
+            "local word=initial; private word",
+            "private: can't change scope of existing param: word",
+        ),
+        (
+            "local entry=text; private -A entry",
+            "private: can't change scope of existing param: entry",
+        ),
+        (
+            "private -a items; local items=text",
+            "local: items: inconsistent type for assignment",
+        ),
+        (
+            "private path",
+            "private: can't change scope of existing param: path",
+        ),
+        (
+            "local -P FPATH",
+            "private: can't change scope of existing param: FPATH",
+        ),
+        (
+            "private SECONDS",
+            "private: can't change scope of existing param: SECONDS",
+        ),
+        (
+            "private RANDOM",
+            "private: can't change scope of existing param: RANDOM",
+        ),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "zmodload zsh/param/private; setopt typesettounset; () {{ {body}; print unreachable }}"
+        ));
+        assert_eq!((status.last, out.as_str()), (1, ""), "{body}: {err}");
+        assert!(err.trim_end().ends_with(diagnostic), "{body}: {err}");
+    }
+    expect(
+        "zmodload zsh/param/private; () {
+            private -h SECONDS=paused RANDOM=fixed path=away
+            () { print ${+path} }
+            print $SECONDS $RANDOM $path
+            private -a list; list=alpha; list+=(beta); print $list
+        }",
+        0,
+        "1\npaused fixed away\nalpha beta\n",
+    );
+}
+
+#[test]
+fn hidden_private_only_allows_writes_to_an_existing_outer_binding() {
+    for (decl, write) in [
+        ("private token=one", "token=two"),
+        ("local -Pa token=(abc)", "token+=(xyz)"),
+        ("private -a token", "token=([3]=new)"),
+    ] {
+        let (status, out, err) = eval(&format!(
+            "zmodload zsh/param/private; inner() {{ {{ {write} }} always {{ print ${{token-missing}} }} }}; () {{ {decl}; inner; print unreachable }}"
+        ));
+        assert_eq!(
+            (status.last, out.as_str()),
+            (1, "missing\n"),
+            "{write}: {err}"
+        );
+        assert!(
+            err.contains("token: can't modify read-only parameter"),
+            "{err}"
+        );
+    }
+    expect(
+        "zmodload zsh/param/private; setopt typesettounset; typeset -a events; () { private -a events=(inside); () { events+=(outside) }; print $events }; print $events",
+        0,
+        "inside\noutside\n",
+    );
+}
+
+#[test]
+fn private_export_keeps_the_binding_local() {
+    for declaration in ["private -x value=pear", "local -P value=pear; export value"] {
+        expect(
+            &format!(
+                "zmodload zsh/param/private; value=plum; () {{ {declaration}; print $value; () {{ print $value }}; print $value }}; print $value"
+            ),
+            0,
+            "pear\nplum\npear\nplum\n",
+        );
+    }
+    expect(
+        "zmodload zsh/param/private; () { local -Pax names=(one two); print $names; () { print ${+names} } }",
+        0,
+        "one two\n0\n",
+    );
+}
+
+#[test]
+fn private_exports_survive_function_lookup_but_end_with_their_owner() {
+    let dir = tempdir().unwrap();
+    for (declaration, expected) in [
+        ("private -x sample=jade", Some("jade")),
+        ("private sample=blue; export sample", Some("blue")),
+        ("local -Pax sample=(red white)", None),
+    ] {
+        let fds = (1..=2)
+            .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
+            .collect::<Descriptors>();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.environment.remove("sample");
+        sh.scopes.push(empty_scope());
+        let code = format!("zmodload zsh/param/private; {declaration}");
+        assert_eq!(
+            sh.evaluate(code.as_bytes(), "test", &fds).unwrap(),
+            0,
+            "{declaration}"
+        );
+        let child_value = |sh: &Shell<'_>| {
+            sh.external_environment(None, false)
+                .get("sample")
+                .map(|v| v.to_owned())
+        };
+        assert_eq!(child_value(sh), expected.map(Into::into));
+        let depth = sh.hide_privates();
+        assert!(sh.get("sample").is_none());
+        assert_eq!(child_value(sh), expected.map(Into::into));
+        sh.restore_privates(depth);
+        assert!(sh.get("sample").is_some());
+        sh.leave_parameter_scope();
+        assert_eq!(child_value(sh), None);
+    }
+}
+
+#[test]
+fn private_accepts_typeset_options_and_rejects_global_and_function() {
     expect(
         r#"zmodload zsh/param/private
         check() {
@@ -8002,7 +8147,6 @@ fn private_accepts_typeset_options_and_rejects_global_function_and_export() {
         "zmodload zsh/param/private; () { private -g x=1; }",
         "zmodload zsh/param/private; () { private +g x; }",
         "zmodload zsh/param/private; () { private -f f; }",
-        "zmodload zsh/param/private; () { private -x x=1; }",
         "zmodload zsh/param/private; () { private -r ro=1; ro=2; }",
     ] {
         let (status, _, err) = eval(bad);

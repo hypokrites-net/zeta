@@ -1303,10 +1303,11 @@ impl Shell<'_> {
             } else if opt('u') {
                 if module == "zsh/main"
                     || module == "zsh/param/private"
-                        && self
-                            .scopes
-                            .iter()
-                            .any(|scope| scope.values().any(|saved| saved.private))
+                        && (!self.hidden_privates.is_empty()
+                            || self
+                                .scopes
+                                .iter()
+                                .any(|scope| scope.values().any(|saved| saved.private)))
                     || self.modules.loaded.keys().any(|n| {
                         dependency(n) == Some(module)
                             || self
