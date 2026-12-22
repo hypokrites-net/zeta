@@ -446,6 +446,9 @@ impl Interactive {
     pub fn editor_enabled(&self) -> bool {
         self.shell.options.contains_id(opt!("zle"))
     }
+    pub fn cooked_precmd(&mut self) {
+        self.shell.run_hook("precmd", &[], &self.fds);
+    }
     pub fn cooked_prompt(&mut self, continuation: bool) -> io::Result<()> {
         self.shell.notify_jobs(&self.fds);
         let prompt = self.shell.prompts(continuation, 80, &self.fds).0;

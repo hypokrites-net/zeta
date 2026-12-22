@@ -240,11 +240,18 @@ fn run(
         let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
         let mut buffer = vec![];
         while !session.exited() {
-            if io::stdin().is_terminal() {
-                if session.editor_enabled() && buffer.is_empty() {
-                    let edited = session.edit(&mut zeta_exec::zle::Console::default());
-                    return edited.and(session.close()).map_err(io_error);
+            let terminal = io::stdin().is_terminal();
+            if buffer.is_empty() {
+                if terminal && session.editor_enabled() {
+                    let result = session.edit(&mut zeta_exec::zle::Console::default());
+                    return result.and(session.close()).map_err(io_error);
                 }
+                session.cooked_precmd();
+                if session.exited() {
+                    break;
+                }
+            }
+            if terminal {
                 session
                     .cooked_prompt(!buffer.is_empty())
                     .map_err(io_error)?;

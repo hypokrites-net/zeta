@@ -121,6 +121,8 @@ impl Jump {
 struct PipelineInfo {
     checked_in_body: bool,
     shell_only: bool,
+    foreground_process: bool,
+    stage_usage: Vec<Option<timing::ProcessUsage>>,
 }
 
 enum Stage {
@@ -440,6 +442,7 @@ struct Runtime {
     sched_events: Vec<sched::Event>,
     watch_seen: Vec<platform::LoginRecord>,
     watch_checked: Option<i64>,
+    watch_booted: bool,
     profile: BTreeMap<Vec<u8>, zprof::Entry>,
     profile_stack: Vec<u128>,
     in_before_prompt: bool,
@@ -1094,6 +1097,7 @@ fn runtime_from_environment(
         sched_events: Vec::new(),
         watch_seen: Vec::new(),
         watch_checked: None,
+        watch_booted: false,
         profile: BTreeMap::new(),
         profile_stack: Vec::new(),
         in_before_prompt: false,
@@ -1714,6 +1718,27 @@ impl<'a> Shell<'a> {
     }
 
     fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
+        let eligible = self.widget_refresh.is_none()
+            && !matches!(pipe.prefix, Some(Prefix::Coproc))
+            && !pipe
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd.form, Form::Time(_)));
+        let report = (eligible
+            && (self.get("REPORTTIME").is_some() || self.get("REPORTMEMORY").is_some()))
+        .then(|| self.start_timing().ok())
+        .flatten();
+        let info = self.eval_pipeline_inner(pipe, fds);
+        if let Some(start) = report
+            && (!info.shell_only || pipe.commands.len() > 1)
+            && let Some(limits) = self.report_limits()
+        {
+            let _ = self.finish_timing(pipe, &info, start, Some(limits), fds);
+        }
+        info
+    }
+
+    fn eval_pipeline_inner(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
         let mut info = PipelineInfo::default();
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
             (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
@@ -1734,7 +1759,7 @@ impl<'a> Shell<'a> {
             }
             _ => {
                 let nested = std::mem::replace(&mut self.in_pipeline, true);
-                let result = self.stages(pipe, fds);
+                let result = self.stages(pipe, fds, &mut info);
                 self.in_pipeline = nested;
                 result
             }
@@ -1772,7 +1797,12 @@ impl<'a> Shell<'a> {
         info
     }
 
-    fn stages(&mut self, pipe: &'a Pipeline<'a>, inherited: &Descriptors) -> Result<Vec<i32>> {
+    fn stages(
+        &mut self,
+        pipe: &'a Pipeline<'a>,
+        inherited: &Descriptors,
+        info: &mut PipelineInfo,
+    ) -> Result<Vec<i32>> {
         thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut input = None;
@@ -1792,12 +1822,16 @@ impl<'a> Shell<'a> {
                     let mut child = self.subshell(true);
                     workers.push(thread::Builder::new().spawn_scoped(scope, move || {
                         let exit_fds = fds.clone();
-                        let (code, _) =
+                        let (code, mut stage) =
                             child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
                         child.last = code;
                         child.dispatch_trap("EXIT", &exit_fds);
                         child.close_redirections()?;
-                        Ok::<_, io::Error>((platform::process_status(code), child.jump))
+                        Ok::<_, io::Error>((
+                            platform::process_status(code),
+                            child.jump,
+                            stage.stage_usage.pop().flatten(),
+                        ))
                     })?);
                 } else if self.last_stage_in_subshell(pipe) {
                     let (code, jump) = self.subshell_stage(cmd, fds, connected)?;
@@ -1806,18 +1840,22 @@ impl<'a> Shell<'a> {
                     }
                     last = code;
                 } else {
-                    (last, _) = self.command(cmd, fds, connected, false);
+                    (last, *info) = self.command(cmd, fds, connected, false);
+                    info.checked_in_body = false;
                 }
             }
             let mut statuses = Vec::with_capacity(pipe.commands.len());
+            let last_usage = info.stage_usage.pop().flatten();
             for worker in workers {
-                let (code, jump) = worker.join().expect("pipeline stage panicked")?;
+                let (code, jump, usage) = worker.join().expect("pipeline stage panicked")?;
                 if jump == Some(Jump::Unsupported) {
                     self.jump = jump;
                 }
                 statuses.push(code);
+                info.stage_usage.push(usage);
             }
             statuses.push(last);
+            info.stage_usage.push(last_usage);
             Ok(statuses)
         })
     }
@@ -2105,7 +2143,8 @@ impl<'a> Shell<'a> {
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
         io.fds.clear();
-        let status = match stage {
+        let foreground_process = matches!(stage, Stage::Running(_));
+        let (status, usage) = match stage {
             Stage::Running(child) => {
                 if self.monitor_foreground() && io.has_relays() {
                     return (
@@ -2116,7 +2155,10 @@ impl<'a> Shell<'a> {
                             io.into_relays(),
                         )
                         .unwrap_or(1),
-                        PipelineInfo::default(),
+                        PipelineInfo {
+                            foreground_process,
+                            ..PipelineInfo::default()
+                        },
                     );
                 }
                 self.foreground_child(
@@ -2124,9 +2166,9 @@ impl<'a> Shell<'a> {
                     &functions::job_command_text(cmd, &self.script.documents),
                     trap_fds.as_ref(),
                 )
-                .unwrap_or(1)
+                .unwrap_or((1, None))
             }
-            Stage::Finished(code) => code,
+            Stage::Finished(code) => (code, None),
         };
         let finished = io.finish().is_ok();
         // Use dispatch after expansion. A substitution can supply the command
@@ -2134,6 +2176,8 @@ impl<'a> Shell<'a> {
         let info = PipelineInfo {
             checked_in_body: finished && checked_in_body,
             shell_only: !external && !matches!(cmd.form, Form::Subshell(_)),
+            foreground_process,
+            stage_usage: usage.into_iter().map(Some).collect(),
         };
         (if finished { status } else { 1 }, info)
     }

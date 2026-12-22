@@ -933,11 +933,6 @@ impl Shell<'_> {
         if let Some(db) = self.variables.get(name).and_then(|p| p.database.as_ref()) {
             return db.read().ok().map(Value::Computed);
         }
-        // Reading the watch defaults autoloads zsh/watch and installs the real parameters.
-        if matches!(name, "LOGCHECK" | "WATCHFMT") && !self.variables.contains_key(name) {
-            self.modules.resolve('p', name);
-            self.install_watch_defaults();
-        }
         if !prompt_names(name).is_empty() {
             let p = self.current(name);
             return (!p.unset).then(|| Value::Computed(p.expanded_value()));
@@ -961,6 +956,12 @@ impl Shell<'_> {
         }
         if path_scalar(name).is_some() {
             return computed(self.current(name).data);
+        }
+        if name == "zsh_scheduled_events"
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            return computed(self.scheduled_events());
         }
         if !self.variables.contains_key(name)
             && (name.starts_with("ZFTP_") && self.modules.loaded.contains_key("zsh/zftp")
@@ -1570,6 +1571,15 @@ impl Shell<'_> {
                     data: self
                         .module_parameter(name)
                         .unwrap_or_else(|| Data::association(BTreeMap::new())),
+                    readonly: true,
+                    ..Default::default()
+                };
+            }
+            "zsh_scheduled_events"
+                if !self.variables.contains_key(name) && self.modules.available('p', name) =>
+            {
+                return Parameter {
+                    data: self.scheduled_events(),
                     readonly: true,
                     ..Default::default()
                 };

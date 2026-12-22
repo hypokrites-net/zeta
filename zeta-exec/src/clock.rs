@@ -11,6 +11,9 @@ use super::*;
 pub(crate) trait Clock: Send + Sync {
     fn wall_secs(&self) -> i64;
     fn mono_ns(&self) -> u128;
+    fn usage(&self) -> std::io::Result<timing::Usage> {
+        timing::Usage::read()
+    }
 }
 
 pub(crate) struct HostClock {
@@ -45,6 +48,7 @@ pub(crate) struct ManualClock {
     wall: AtomicI64,
     mono: AtomicU64,
     step: AtomicU64,
+    usage: std::sync::OnceLock<timing::Usage>,
 }
 
 #[cfg(test)]
@@ -54,6 +58,7 @@ impl ManualClock {
             wall: AtomicI64::new(wall),
             mono: AtomicU64::new(0),
             step: AtomicU64::new(0),
+            usage: std::sync::OnceLock::new(),
         })
     }
 
@@ -63,6 +68,10 @@ impl ManualClock {
 
     pub(crate) fn set_step_ns(&self, step: u64) {
         self.step.store(step, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_usage(&self, usage: timing::Usage) {
+        self.usage.set(usage).unwrap();
     }
 }
 
@@ -75,6 +84,13 @@ impl Clock for ManualClock {
     fn mono_ns(&self) -> u128 {
         let step = self.step.load(Ordering::Relaxed);
         u128::from(self.mono.fetch_add(step, Ordering::Relaxed))
+    }
+
+    fn usage(&self) -> std::io::Result<timing::Usage> {
+        self.usage
+            .get()
+            .cloned()
+            .map_or_else(timing::Usage::read, Ok)
     }
 }
 
