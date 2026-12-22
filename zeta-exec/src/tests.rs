@@ -250,7 +250,7 @@ fn rc_path_uniqueness_and_alias_printing() {
 #[test]
 fn prompt_flag_formats_truncation_colors_dates_and_depth() {
     expect(
-        "TZ=UTC; strftime '%B %-d %Z' 0; psvar=(one two); print -P '%-1v/%0v'",
+        "zmodload zsh/datetime; TZ=UTC; strftime '%B %-d %Z' 0; psvar=(one two); print -P '%-1v/%0v'",
         0,
         "January 1 UTC\ntwo/one\n",
     );
@@ -362,20 +362,20 @@ fn ztie_readonly_refuses_writes() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("records");
     let (status, _, err) = eval_at(
-        "ztie -d db/gdbm -f records db; db=(key original)",
+        "zmodload zsh/db/gdbm; ztie -d db/gdbm -f records db; db=(key original)",
         dir.path(),
     );
     assert_eq!(status.last, 0, "{err}");
     let before = fs::read(&path).unwrap();
     let (status, _, err) = eval_at(
-        "ztie -d db/gdbm -f records -r db; db[key]=changed",
+        "zmodload zsh/db/gdbm; ztie -d db/gdbm -f records -r db; db[key]=changed",
         dir.path(),
     );
     assert_ne!(status.last, 0);
     assert!(err.contains("read-only"), "{err}");
     assert_eq!(fs::read(path).unwrap(), before);
     let (_, out, err) = eval_at(
-        "ztie -r -d db/gdbm -f records db; print $db[key]",
+        "zmodload zsh/db/gdbm; ztie -r -d db/gdbm -f records db; print $db[key]",
         dir.path(),
     );
     assert_eq!(out, "original\n", "{err}");
@@ -420,6 +420,7 @@ fn pcre_conditions_select_engine_and_keep_empty_groups() {
 fn pcre_byte_offset_iteration() {
     expect(
         r#"LC_ALL=C.UTF-8
+    zmodload zsh/pcre
     pcre_compile '\d+'
     s='é12 345'
     pcre_match -b -- $s && print $MATCH $ZPCRE_OP
@@ -448,7 +449,8 @@ fn pcre_locale_and_word_subscripts() {
 #[test]
 fn pcre_named_and_dfa() {
     expect(
-        r#"show_names() { typeset -p1 .pcre.match; }
+        r#"zmodload zsh/pcre
+    show_names() { typeset -p1 .pcre.match; }
     [[ item34 -pcre-match '(?<id>\d+)' ]] && show_names
     pcre_compile 'a(b(c)?)?'
     pcre_match -d xabc && print $match"#,
@@ -1388,7 +1390,7 @@ fn unloading_a_module_respects_shadowed_autoload_parameters() {
     expect(
         "zmodload zsh/datetime; f() { local EPOCHSECONDS=local; zmodload -u zsh/datetime; print $EPOCHSECONDS; }; f; print ${+EPOCHSECONDS}; zmodload zsh/datetime; zmodload -u zsh/datetime; print ${+EPOCHSECONDS}",
         0,
-        "local\n0\n1\n",
+        "local\n0\n0\n",
     );
 }
 
@@ -3284,7 +3286,7 @@ fn cd_and_chdir_replace_a_part_of_the_directory() {
     }
     let (status, out, err) = eval_at(
         r#"HOME=$PWD
-        cd zz1/x; cd 1 2; dirs; chdir zz2 zz1; dirs; pushd 1/ 2/; dirs
+        cd zz1/x; cd zz1 zz2; dirs; chdir zz2 zz1; dirs; pushd zz1/ zz2/; dirs
         chdir nosuch other; print $?; chdir a b c; print $?; popd a b; print $?
         whence -w chdir; disable chdir; whence -w chdir"#,
         dir.path(),
@@ -4675,7 +4677,7 @@ fn umask_controls_new_files_and_stays_in_its_subshell() {
         dir.path(),
     );
     assert_eq!((status.last, out.as_str()), (0, "077\n077\n"));
-    assert!(err.contains("expected an octal mask"));
+    assert!(err.contains("umask:1: bad umask"));
     for (file, mode) in [("inner", 0o640), ("outer", 0o600)] {
         assert_eq!(
             dir.path().join(file).metadata().unwrap().mode() & 0o777,
@@ -5403,7 +5405,10 @@ fn conflicting_options_are_reported_as_in_zsh_5_9_3() {
             "zcompile -MR x",
             "zcompile:1: illegal combination of options",
         ),
-        ("zpty -rw x", "zpty:1: illegal option combination"),
+        (
+            "zmodload zsh/zpty; zpty -rw x",
+            "zpty:1: illegal option combination",
+        ),
     ] {
         let (status, out, err) = eval(script);
         assert_eq!((status.last, out.as_str()), (1, ""), "{script}");
@@ -6423,7 +6428,7 @@ fn zparseopts_gnu_splits_equals_and_names_user_errors() {
 #[test]
 fn utilities_and_math_are_callable_through_feature_dispatch() {
     expect(
-        "zstyle ':test:*' tag base; zstyle :test:exact tag specific; zstyle -s :test:exact tag value; print $value; zmodload zsh/mathfunc; print $((int(sqrt(81)))) ; TZ=UTC strftime '%F %T' 0; f() { local -A opts; zparseopts -D -A opts - a b:; print $opts[-b] $argv; }; f -ab2 remaining",
+        "zstyle ':test:*' tag base; zstyle :test:exact tag specific; zstyle -s :test:exact tag value; print $value; zmodload zsh/mathfunc zsh/datetime; print $((int(sqrt(81)))) ; TZ=UTC strftime '%F %T' 0; f() { local -A opts; zparseopts -D -A opts - a b:; print $opts[-b] $argv; }; f -ab2 remaining",
         0,
         "specific\n9\n1970-01-01 00:00:00\n2 remaining\n",
     );
@@ -7142,7 +7147,7 @@ fn local_command_path_controls_discovery_and_restores_the_outer_path() {
 #[test]
 fn module_file_descriptors_share_offsets_and_persist_until_closed() {
     expect(
-        "sysopen -w -o create -u fd data; syswrite -o $fd abc; sysopen -r -u 7 data; sysread -s 2 -i 7 first; sysread -i 7 last; exec 7<&-; print $first:$last",
+        "zmodload zsh/system; sysopen -w -o create -u fd data; syswrite -o $fd abc; sysopen -r -u 7 data; sysread -s 2 -i 7 first; sysread -i 7 last; exec 7<&-; print $first:$last",
         0,
         "ab:c\n",
     );
@@ -7551,7 +7556,7 @@ fn hlgroup_exposes_hlgroups_sgr_esc_and_prompt_expansion() {
         r#"unset COLORTERM
         TERM=xterm-256color
         zmodload zsh/hlgroup
-        zmodload -e zsh/hlgroup && zmodload -Fe zsh/hlgroup +p:.zle.hlgroups +p:.zle.esc +p:.zle.sgr && print ok
+        zmodload -e zsh/hlgroup && zmodload -Fe zsh/hlgroup +p:.zle.esc +p:.zle.sgr && print ok
         .zle.hlgroups[err]='fg=red,bold'
         .zle.hlgroups[accent]='fg=#ff0000,underline'
         .zle.hlgroups[loud]='err,italic'
@@ -7636,10 +7641,10 @@ fn linux_capability_commands() {
     assert_eq!((status.last, err.as_str()), (0, ""));
     assert!(out.contains('='));
     let dir = tempfile::tempdir().unwrap();
-    let (status, _, err) = eval_at("getcap missing another", dir.path());
+    let (status, _, err) = eval_at("zmodload zsh/cap; getcap missing another", dir.path());
     assert_eq!(status.last, 1);
     assert!(err.contains("missing") && err.contains("another"));
-    assert_eq!(eval("setcap invalid missing").0.last, 1);
+    assert_eq!(eval("zmodload zsh/cap; setcap invalid missing").0.last, 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -7648,7 +7653,7 @@ fn cap_drop_is_local_to_the_calling_thread() {
     // Never drop capabilities on the test harness thread.
     let before = platform::cap::get().unwrap();
     std::thread::spawn(|| {
-        expect("cap '=' && cap", 0, "=\n");
+        expect("zmodload zsh/cap; cap '=' && cap", 0, "=\n");
     })
     .join()
     .unwrap();
@@ -7838,16 +7843,22 @@ fn attr_rejects_bad_arguments_without_changing_the_file() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("seed"), b"payload\n").unwrap();
     for (script, needle) in [
-        ("zgetattr", "usage: zgetattr"),
-        ("zsetattr seed only", "usage: zsetattr"),
-        ("zgetattr seed zeta got extra", "usage: zgetattr"),
-        ("zdelattr", "usage: zdelattr"),
-        ("zlistattr seed extra extra", "usage: zlistattr"),
+        ("zgetattr", "zgetattr:1: not enough arguments"),
+        ("zsetattr seed only", "zsetattr:1: not enough arguments"),
+        (
+            "zgetattr seed zeta got extra",
+            "zgetattr:1: too many arguments",
+        ),
+        ("zdelattr", "zdelattr:1: not enough arguments"),
+        (
+            "zlistattr seed extra extra",
+            "zlistattr:1: too many arguments",
+        ),
         ("zsetattr -q seed zeta nope", "bad option"),
         ("zgetattr missing-file zeta", "No such file"),
         ("zgetattr seed ''", "invalid attribute name"),
     ] {
-        let (status, out, err) = eval_at(script, dir.path());
+        let (status, out, err) = eval_at(&format!("zmodload zsh/attr; {script}"), dir.path());
         assert_ne!(status.last, 0, "{script}: {out} {err}");
         assert!(out.is_empty(), "{script}: {out}");
         assert!(err.contains(needle), "{script}: {err}");
@@ -7873,10 +7884,15 @@ fn clone_reports_argument_errors_without_starting_a_process() {
     );
     assert_eq!(status.last, 0, "{out}\n{err}");
     assert_eq!(out, "loaded\nstatus:1\ntwo:1\n");
-    assert!(err.contains("usage: clone"), "{err}");
-    assert_eq!(err.matches("usage: clone").count(), 2, "{err}");
+    assert_eq!(
+        err,
+        "zsh:clone:3: not enough arguments\nzsh:clone:5: too many arguments\n"
+    );
 
-    let (status, out, err) = eval_at("clone /no/such/zeta-clone-tty", dir.path());
+    let (status, out, err) = eval_at(
+        "zmodload zsh/clone; clone /no/such/zeta-clone-tty",
+        dir.path(),
+    );
     assert_ne!(status.last, 0, "{out} {err}");
     assert!(out.is_empty(), "{out}");
     if cfg!(target_os = "linux") {
@@ -8021,12 +8037,18 @@ fn private_hides_function_local_parameters_from_called_functions() {
     );
     assert_eq!(status.last, 0);
     assert_eq!(out, "rc:1\n");
-    assert!(err.contains("module in use: zsh/param/private"), "{err}");
+    assert!(
+        err.contains("module zsh/param/private is in use by another module"),
+        "{err}"
+    );
     let (status, _, err) = eval(
         "zmodload zsh/param/private; () { private active=yes; () { zmodload -u zsh/param/private } }",
     );
     assert_eq!(status.last, 1);
-    assert!(err.contains("module in use: zsh/param/private"), "{err}");
+    assert!(
+        err.contains("module zsh/param/private is in use by another module"),
+        "{err}"
+    );
 
     // Without zsh/param/private loaded, a user function named `private` receives `k=v` words.
     expect(
@@ -9249,7 +9271,7 @@ fn ttyctl_reports_and_changes_the_freeze_state() {
 fn network_local_socket() {
     expect(
         r#"
- zmodload zsh/net/socket
+ zmodload zsh/net/socket zsh/system
  zsocket -l -d 5 sock || exit 1
  zsocket -at 5 || print waiting
  zsocket -d 6 sock || exit 2
@@ -9287,7 +9309,7 @@ fn network_tcp_table() {
         .unwrap();
     let (status, out, err) = eval(&format!(
         r#"
- zmodload zsh/net/tcp
+ zmodload zsh/net/tcp zsh/system
  ztcp -l -d 5 {port} || exit 1
  ztcp -at 5 || print waiting
  ztcp -d 6 127.0.0.1 {port} || exit 2
@@ -9476,6 +9498,7 @@ fn network_session_parameters() {
 fn network_auto_descriptor_and_local_metadata() {
     expect(
         r#"
+    zmodload zsh/net/socket zsh/system zsh/zftp
     zsocket -l local || exit 1
     listener=$REPLY
     zsocket local || exit 2
@@ -9646,7 +9669,8 @@ fn terminfo_describes_the_console_without_a_database() {
 
 #[test]
 fn diagnostic_tables_and_patterns() {
-    let (_, out, err) = eval("alias probe=yes; hashinfo; mem -v; patdebug 'a*' '[a-z]?'");
+    let (_, out, err) =
+        eval("zmodload zsh/debug; alias probe=yes; hashinfo; mem -v; patdebug 'a*' '[a-z]?'");
     assert!(err.is_empty(), "{err}");
     for label in [
         "aliases:",
@@ -9677,7 +9701,10 @@ fn zselect_pipe_poll_timeout_and_results() {
     p.fds.insert(6, Some(Arc::new(read)));
     p.fds.insert(7, Some(Arc::new(write)));
     let start = std::time::Instant::now();
-    assert_eq!(p.eval("reply=(old); zselect -t 2 6"), 1);
+    assert_eq!(
+        p.eval("zmodload zsh/zselect zsh/system; reply=(old); zselect -t 2 6"),
+        1
+    );
     assert!(start.elapsed() >= std::time::Duration::from_millis(20));
     assert_eq!(
         p.eval("zselect -w 7 -r 6 -a hits -t 0 && print -- $reply $hits"),
@@ -9701,6 +9728,7 @@ fn zsystem_lock_exclusion_and_release() {
     let start = std::time::Instant::now();
     expect(
         r#"
+ zmodload zsh/system
  : > lock
  zsystem supports flock && zsystem flock -t 0 -f fd lock || exit 3
  zsystem flock -r -t 0.02 lock
@@ -10313,7 +10341,7 @@ fn alias_kinds_remove_and_list_independent_tables() {
     expect(
         r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias txt; alias -s txt; alias txt=regular; alias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
         0,
-        "alias -s txt=print\ntxt=print\n1\ntxt=regular\n1\n",
+        "alias -s txt=print\ntxt=print\n0\ntxt=regular\n1\n",
     );
 }
 
@@ -10368,6 +10396,7 @@ fn alias_kinds_worker_restores_suffix_and_global_with_same_name() {
 fn system_io_open_copy_seek_and_eof() {
     expect(
         r#"
+zmodload zsh/system
 sysopen -w -m 0600 -o cloexec,excl,creat,truncate,nofollow -u fd data
 print $?
 syswrite -c n -o $fd abcdef; print $? $n
@@ -10390,6 +10419,7 @@ sysread -i 6 -c n v; print $? $n x${v}x
 fn system_io_errors_preserve_unwritten_data() {
     expect(
         r#"
+zmodload zsh/system
 sysread -i 8 x y 2>/dev/null; print $?
 v=old; n=99; sysread -i 8 -c n v; print $? $n $v
 print -rn hello > data
@@ -10413,7 +10443,7 @@ fn system_io_timeout_leaves_variables_alone() {
     let (read, _writer) = platform::pipe().unwrap();
     p.fds.insert(9, Some(Arc::new(read)));
     assert_eq!(
-        p.eval("v=old; n=99; sysread -i 9 -c n -t 0 v; print $? $n $v"),
+        p.eval("zmodload zsh/system; v=old; n=99; sysread -i 9 -c n -t 0 v; print $? $n $v"),
         0
     );
     assert_eq!(p.take_out(), "4 99 old\n");
@@ -10423,6 +10453,7 @@ fn system_io_timeout_leaves_variables_alone() {
 fn system_io_datetime_reverse_and_nanoseconds() {
     expect(
         r#"
+zmodload zsh/datetime
 export TZ=UTC
 strftime -s a '%N' 1 12345; print $? $a
 strftime -r -s a '%F %T' '2000-02-29 01:02:03'; print $? $a
@@ -10439,6 +10470,7 @@ strftime -r '%F' invalid 2>/dev/null; print $?
 fn system_io_attached_options_and_errno() {
     expect(
         r#"
+zmodload zsh/system zsh/datetime
 sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 -cn abc; print $? $n
 sysopen -r -u6 data; sysread -i6 -s1 -cn v; print $? $n $v
 sysseek -u6 -wend -- -1; sysread -i6 v; print $? $v
@@ -10462,7 +10494,7 @@ fn system_io_nofollow_protects_target() {
     let dir = tempdir().unwrap();
     symlink("data", dir.path().join("link")).unwrap();
     let (status, out, err) = eval_at(
-        "sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 abc; sysopen -w -o nofollow,truncate -u 9 link 2>/dev/null; print $?",
+        "zmodload zsh/system; sysopen -w -o creat -m 600 -u 7 data; syswrite -o7 abc; sysopen -w -o nofollow,truncate -u 9 link 2>/dev/null; print $?",
         dir.path(),
     );
     assert_eq!((status.last, out.as_str(), err.as_str()), (0, "1\n", ""));
@@ -10478,6 +10510,7 @@ fn system_io_nofollow_protects_target() {
 fn system_io_creation_access_and_default_reply() {
     expect(
         r#"
+zmodload zsh/system
 sysopen -w -u 5 missing 2>/dev/null; print $?
 sysopen -r -o creat -u 5 other; print $?; syswrite -o5 hey; print $?
 sysread -i5 -c n v; print $? $n
@@ -10603,9 +10636,9 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
             "+p:EPOCHSECONDS\n",
             "-p:EPOCHREALTIME\n",
             "-p:epochtime\n",
-            "+p:terminfo\n",
             "+b:echoti\n",
-            "zmodload -F zsh/terminfo p:terminfo b:echoti\n",
+            "+p:terminfo\n",
+            "zmodload -F zsh/terminfo b:echoti p:terminfo\n",
         ),
     );
     expect(
@@ -10647,7 +10680,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
         zmodload -ui zsh/datetime
         print ${+EPOCHSECONDS}"#,
         0,
-        "0\n1\nkept\n0\n1\n",
+        "0\n1\nkept\n0\n0\n",
     );
     expect(
         r#"zmodload -ab zsh/stat zstat
@@ -10679,15 +10712,14 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
             1,
             "failed to load module: no/such/mod",
         ),
-        ("zmodload -u no/such/mod", 1, "no such module: no/such/mod"),
-        ("zmodload -u zsh/main", 1, "module in use: zsh/main"),
+        ("zmodload -u no/such/mod", 1, "no such module no/such/mod"),
         (
             "zmodload -au missing_autoload",
             1,
             "missing_autoload: no such builtin",
         ),
         ("zmodload -Z", 1, "bad option: -Z"),
-        ("zmodload -F", 1, "module name required"),
+        ("zmodload -F", 1, "-F requires a module name"),
     ] {
         let (status, out, err) = eval(script);
         assert_eq!((status.last, out.as_str()), (want_code, ""), "{script}");

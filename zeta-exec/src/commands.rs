@@ -849,8 +849,7 @@ impl Shell<'_> {
         Some(path)
     }
     pub(super) fn hash_commands(
-        &self,
-        cmd: &str,
+        &mut self,
         flags: &[u8],
         args: &[Vec<u8>],
         fds: &Descriptors,
@@ -866,16 +865,12 @@ impl Shell<'_> {
             out.write_all(b"\n")?;
             Ok(())
         };
-        let remove = cmd == "unhash";
         self.index_commands(if flags.contains(&b'f') {
             Index::All
         } else {
             Index::Visible
         });
         if args.is_empty() {
-            if remove {
-                return Err(Fault::error("not enough arguments"));
-            }
             if !flags.contains(&b'f') {
                 let entries = self.command_table().as_ref().unwrap().list();
                 for (k, v) in entries {
@@ -883,49 +878,19 @@ impl Shell<'_> {
                 }
             }
         }
-        // Pattern removal succeeds if any pattern matched, with no
-        // per-name diagnostics for unmatched patterns.
-        let pattern_remove = remove && flags.contains(&b'm');
-        let mut status = i32::from(pattern_remove);
+        if flags.contains(&b'm') {
+            let (patterns, status) = self.operand_patterns("hash", args, fds);
+            let entries = self.command_table().as_ref().unwrap().list();
+            for pattern in patterns {
+                for (k, v) in entries.iter().filter(|(k, _)| pattern.matches(k)) {
+                    show(k, v)?;
+                }
+            }
+            return Ok(status);
+        }
+        let mut status = 0;
         for arg in args {
-            if flags.contains(&b'm') || remove {
-                let entries = self.command_table().as_ref().unwrap().list();
-                let matches = if flags.contains(&b'm') {
-                    let pat = self.compile_pattern(arg)?;
-                    entries
-                        .into_iter()
-                        .filter(|(k, _)| pat.matches(k))
-                        .collect::<Vec<_>>()
-                } else {
-                    let mut entries = entries;
-                    entries.remove_entry(arg).into_iter().collect()
-                };
-                if pattern_remove {
-                    if !matches.is_empty() {
-                        status = 0;
-                    }
-                } else if matches.is_empty() && remove {
-                    if let Ok(mut err) = platform::file(fds, 2) {
-                        writeln!(
-                            err,
-                            "{cmd}: no such hash table element: {}",
-                            String::from_utf8_lossy(arg)
-                        )?;
-                    }
-                    status = 1;
-                }
-                for (k, v) in matches {
-                    if remove {
-                        let mut guard = self.command_table();
-                        let table = guard.as_mut().unwrap();
-                        Arc::make_mut(&mut table.named).remove(&k);
-                        Arc::make_mut(&mut table.found).remove(&k);
-                        Arc::make_mut(&mut table.removed).insert(k, table.visible);
-                    } else {
-                        show(&k, &v)?;
-                    }
-                }
-            } else {
+            {
                 let (key, value) = if let Some(pos) = arg.iter().position(|&b| b == b'=') {
                     let (key, value) = (&arg[..pos], arg[pos + 1..].to_vec());
                     let mut guard = self.command_table();
@@ -953,13 +918,8 @@ impl Shell<'_> {
                         .record(self, arg, &path);
                     (arg.as_slice(), word::directory_bytes(&path))
                 } else {
-                    if let Ok(mut err) = platform::file(fds, 2) {
-                        writeln!(
-                            err,
-                            "{cmd}: no such command: {}",
-                            String::from_utf8_lossy(arg)
-                        )?;
-                    }
+                    let arg = String::from_utf8_lossy(arg);
+                    self.warn_builtin("hash", format!("no such command: {arg}"), fds);
                     status = 1;
                     continue;
                 };
@@ -967,6 +927,43 @@ impl Shell<'_> {
                     show(key, &value)?;
                 }
             }
+        }
+        Ok(status)
+    }
+
+    /// unhash of external commands.
+    pub(super) fn unhash_commands(
+        &mut self,
+        patterns: bool,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        self.index_commands(Index::Visible);
+        let entries = self.command_table().as_ref().unwrap().list();
+        let mut status = 0;
+        let mut names = args.to_vec();
+        if patterns {
+            let (patterns, bad) = self.operand_patterns("unhash", args, fds);
+            names = entries
+                .keys()
+                .filter(|k| patterns.iter().any(|p| p.matches(k)))
+                .cloned()
+                .collect();
+            status = i32::from(bad != 0 || names.is_empty());
+        }
+        for name in names {
+            if !entries.contains_key(&name) {
+                let name = String::from_utf8_lossy(&name);
+                let message = format!("no such hash table element: {name}");
+                self.warn_builtin("unhash", message, fds);
+                status = 1;
+                continue;
+            }
+            let mut guard = self.command_table();
+            let table = guard.as_mut().unwrap();
+            Arc::make_mut(&mut table.named).remove(&name);
+            Arc::make_mut(&mut table.found).remove(&name);
+            Arc::make_mut(&mut table.removed).insert(name, table.visible);
         }
         Ok(status)
     }

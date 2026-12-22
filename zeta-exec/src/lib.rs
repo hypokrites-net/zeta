@@ -772,7 +772,7 @@ pub(crate) fn run_with(
     };
     if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
         let revision = shell.fd_revision;
-        if !reparse_aliases || !shell.has_aliases() {
+        if !reparse_aliases || !shell.has_aliases(source) {
             shell.list(&script.list, &fds);
         } else {
             // Startup files and worker state can define aliases after
@@ -1067,7 +1067,7 @@ fn runtime_from_environment(
         disabled: Default::default(),
         functions: Default::default(),
         callstack: Default::default(),
-        aliases: Default::default(),
+        aliases: Shell::default_aliases(),
         global_aliases: Default::default(),
         suffix_aliases: Default::default(),
         active_aliases: HashSet::new(),

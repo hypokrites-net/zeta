@@ -278,265 +278,336 @@ impl Keymaps {
         self.names
             .get(name)
             .copied()
-            .ok_or_else(|| Fault::error(format!("no such keymap: {name}")))
+            .ok_or_else(|| Fault::error(format!("no such keymap `{name}'")))
     }
-    pub fn command(&mut self, args: &[Vec<u8>], mut out: impl Write) -> Result<i32> {
+    fn drop_unnamed(&mut self) {
+        self.maps.retain(|k, _| self.names.values().any(|v| v == k));
+        self.primary.retain(|k, _| self.maps.contains_key(k));
+    }
+    fn primary(&self, id: usize) -> &str {
+        self.primary
+            .get(&id)
+            .filter(|name| self.names.get(*name) == Some(&id))
+            .or_else(|| self.names.iter().find(|(_, v)| **v == id).map(|(k, _)| k))
+            .expect("a map in use has a name")
+    }
+    /// bindkey. A refusal that stops nothing goes to `warn`, and the command
+    /// goes on to its next operand.
+    pub fn command(
+        &mut self,
+        args: &[Vec<u8>],
+        mut out: impl Write,
+        warn: &mut Vec<String>,
+    ) -> Result<i32> {
         let mut args = args.iter().map(Vec::as_slice).peekable();
-        let mut map = "main".to_owned();
-        let mut op = ' ';
-        let mut commands = false;
-        let mut selection = None;
-        while let Some(arg) = args.next_if(|s| s.starts_with(b"-") && s.len() > 1) {
-            if arg == b"--" {
+        let mut flags = Vec::new();
+        let mut named = None;
+        while let Some(arg) =
+            args.next_if(|s| s.starts_with(b"-") && !s.get(1).is_some_and(u8::is_ascii_digit))
+        {
+            if matches!(arg, b"-" | b"--") {
                 break;
             }
-            for &flag in &arg[1..] {
-                if b"evaM".contains(&flag) && selection.replace(flag).is_some() {
-                    return Err(Fault::error("incompatible keymap selection options"));
-                }
-                match flag {
-                    b'e' | b'v' => {
-                        map = if flag == b'e' { "emacs" } else { "viins" }.into();
-                    }
-                    b'a' => map = "vicmd".into(),
-                    b'M' => {
-                        map = String::from_utf8_lossy(
-                            args.next()
-                                .ok_or_else(|| Fault::error("keymap name required"))?,
-                        )
-                        .into_owned()
-                    }
-                    b'L' => commands = true,
-                    b'l' | b'r' | b's' | b'N' | b'A' | b'D' | b'd' => {
-                        if op != ' ' {
-                            return Err(Fault::error("incompatible operation selection options"));
-                        }
-                        op = flag as char;
-                    }
-                    _ => return Err(Fault::error("bad bindkey option")),
+            let mut letters = &arg[1..];
+            while let Some((&flag, rest)) = letters.split_first() {
+                flags.push(flag);
+                letters = rest;
+                if flag == b'M' {
+                    let name = Some(rest).filter(|rest| !rest.is_empty());
+                    named = name.or_else(|| args.next());
+                    break;
                 }
             }
         }
         let args: Vec<_> = args.collect();
-        let arg_name = |n: usize| {
-            args.get(n)
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .ok_or_else(|| Fault::error("keymap name required"))
-        };
-        if selection.is_some() && matches!(op, 'l' | 'N' | 'A' | 'D' | 'd') {
+        let has = |flag| flags.contains(&flag);
+        let mut ops = b"ldDANmrs".iter().copied().filter(|&op| has(op));
+        let op = ops.next();
+        if ops.next().is_some() {
+            return Err(Fault::error("incompatible operation selection options"));
+        }
+        let selections = b"evaM".iter().filter(|&&flag| has(flag)).count();
+        let selects = matches!(op, None | Some(b'm' | b'r' | b's'));
+        if let Some(op) = op.filter(|_| !selects && selections > 0) {
+            let op = char::from(op);
+            return Err(Fault::error(format!(
+                "keymap cannot be selected with -{op}"
+            )));
+        }
+        if selections > 1 {
             return Err(Fault::error("incompatible keymap selection options"));
         }
-        if matches!(selection, Some(b'e' | b'v')) {
+        let map = if has(b'e') {
+            "emacs".into()
+        } else if has(b'v') {
+            "viins".into()
+        } else if has(b'a') {
+            "vicmd".into()
+        } else {
+            named.map_or("main".into(), String::from_utf8_lossy)
+        };
+        if selects {
             let id = self.id(&map)?;
-            self.names.insert("main".into(), id);
-            if op == ' ' && args.len() < 2 {
-                return Ok(0);
+            if has(b'e') || has(b'v') {
+                self.names.insert("main".into(), id);
             }
         }
-        if match op {
-            's' => args.len() < 2,
-            'r' | 'D' => args.is_empty(),
-            'd' => !args.is_empty(),
-            'A' => args.len() != 2,
-            'N' => !(1..=2).contains(&args.len()),
-            _ => false,
-        } {
-            return Err(Fault::error(format!("wrong number of arguments for -{op}")));
-        }
-        match op {
-            'l' => {
-                let mut names = if args.is_empty() {
-                    self.names.keys().cloned().collect()
-                } else {
-                    (0..args.len()).map(arg_name).collect::<Result<Vec<_>>>()?
-                };
-                if commands && args.is_empty() {
-                    names.sort_by_key(|name| self.primary.get(&self.names[name]) != Some(name));
-                }
-                for name in names {
-                    let id = self.id(&name)?;
-                    if !commands {
-                        writeln!(out, "{name}")?;
-                        continue;
-                    }
-                    if name == ".safe" {
-                        continue;
-                    }
-                    let primary = self
-                        .primary
-                        .get(&id)
-                        .filter(|n| self.names.get(*n) == Some(&id))
-                        .or_else(|| self.names.iter().find(|(_, v)| **v == id).map(|(k, _)| k))
-                        .unwrap();
-                    if primary == &name {
-                        writeln!(out, "bindkey -N {}", shell_quote(&name))?;
-                    } else {
-                        writeln!(
-                            out,
-                            "bindkey -A {} {}",
-                            shell_quote(primary),
-                            shell_quote(&name)
-                        )?;
-                    }
-                }
-                return Ok(0);
+        let Some(op) = op else {
+            if args.len() > 1 {
+                return self.bind(&map, None, has(b'R'), &args, warn);
             }
-            'd' => {
-                *self = Self::default();
-                return Ok(0);
-            }
-            'N' | 'A' => {
-                let dest = arg_name(if op == 'A' { 1 } else { 0 })?;
-                if dest == ".safe" {
-                    return Err(Fault::error("immutable keymap"));
-                }
-                let id = if op == 'A' {
-                    self.id(&arg_name(0)?)?
-                } else {
-                    let copy = if args.len() > 1 {
-                        self.maps[&self.id(&arg_name(1)?)?].clone()
-                    } else {
-                        Arc::default()
-                    };
-                    let id = self.maps.keys().next_back().copied().unwrap_or(0) + 1;
-                    self.maps.insert(id, copy);
-                    self.primary.insert(id, dest.clone());
-                    id
-                };
-                self.names.insert(dest, id);
-                self.maps.retain(|k, _| self.names.values().any(|v| v == k));
-                self.primary.retain(|k, _| self.maps.contains_key(k));
-                return Ok(0);
-            }
-            'D' => {
-                for i in 0..args.len() {
-                    let name = arg_name(i)?;
-                    self.id(&name)?;
-                    if name == ".safe" {
-                        return Err(Fault::error("immutable keymap"));
-                    }
-                    self.names.remove(&name);
-                }
-                self.maps.retain(|k, _| self.names.values().any(|v| v == k));
-                self.primary.retain(|k, _| self.maps.contains_key(k));
-                return Ok(0);
-            }
-            _ => {}
-        }
-        let id = self.id(&map)?;
-        let listing = args.is_empty() || args.len() == 1 && op != 'r';
-        if listing {
-            let table = &self.maps[&id];
-            let mut show = |key: &[u8], end: Option<u8>, value: &Binding| -> Result<()> {
-                let mut key = if commands {
-                    command_key(key)
-                } else {
-                    quote(key)
-                };
-                if let Some(end) = end {
-                    key.push('-');
-                    key.push_str(&quote(&[end]));
-                }
-                if commands {
-                    write!(
-                        out,
-                        "bindkey {}-M {} ",
-                        if matches!(value, Binding::String(_)) {
-                            "-s "
-                        } else {
-                            ""
-                        },
-                        shell_quote(&map)
-                    )?;
-                }
-                match value {
-                    Binding::Widget(w) => writeln!(
-                        out,
-                        "{key} {}",
-                        if commands { shell_quote(w) } else { w.clone() }
-                    )?,
-                    Binding::String(s) => writeln!(
-                        out,
-                        "{key} {}",
-                        if commands { command_key(s) } else { quote(s) }
-                    )?,
-                }
-                Ok(())
-            };
-            if let Some(key) = args.first() {
-                let key = parse_key(key);
-                show(
-                    &key,
-                    None,
-                    table.get(&key).unwrap_or(&Binding::name("undefined-key")),
-                )?;
-            } else {
-                let mut entries = table.iter().peekable();
-                while let Some((k, v)) = entries.next() {
-                    let mut end = None;
-                    if k.len() == 1 && !commands {
-                        let mut next = k[0].checked_add(1);
-                        while let Some((key, _)) = entries.next_if(|(key, value)| {
-                            key.len() == 1 && next == Some(key[0]) && *value == v
-                        }) {
-                            end = Some(key[0]);
-                            next = key[0].checked_add(1);
-                        }
-                    }
-                    show(k, end, v)?;
-                }
+            if !has(b'e') && !has(b'v') {
+                self.list_bindings(&map, has(b'L'), has(b'p'), args.first().copied(), &mut out)?;
             }
             return Ok(0);
+        };
+        let (least, most) = match op {
+            b'l' => (0, usize::MAX),
+            b'd' | b'm' => (0, 0),
+            b'A' => (2, 2),
+            b'N' => (1, 2),
+            b's' => (2, usize::MAX),
+            _ => (1, usize::MAX),
+        };
+        let amount = match args.len() {
+            n if n < least => "not enough",
+            n if n > most => "too many",
+            _ => "",
+        };
+        if !amount.is_empty() {
+            let op = char::from(op);
+            return Err(Fault::error(format!("{amount} arguments for -{op}")));
         }
-        if Some(&id) == self.names.get(".safe") {
-            return Err(Fault::error("immutable keymap"));
-        }
-        let table = Arc::make_mut(self.maps.get_mut(&id).unwrap());
-        if op == 'r' {
-            for k in args {
-                table.remove(&parse_key(k));
-            }
-        } else {
-            if !args.len().is_multiple_of(2) {
-                return Err(Fault::error("uneven number of arguments"));
-            }
-            for pair in args.as_chunks::<2>().0 {
-                let key = parse_key(pair[0]);
-                if key.is_empty() {
-                    return Err(Fault::error("empty key sequence"));
-                }
-                let binding = if op == 's' {
-                    Binding::String(parse_key(pair[1]))
+        let names = || args.iter().map(|name| String::from_utf8_lossy(name));
+        let protected = |name: &str| Fault::error(format!("keymap name `{name}' is protected"));
+        let mut status = 0;
+        match op {
+            b'l' => {
+                let names: Vec<_> = if args.is_empty() {
+                    self.names.keys().map(|name| name.as_str().into()).collect()
                 } else {
-                    Binding::name(&String::from_utf8_lossy(pair[1]))
+                    names().collect()
                 };
-                table.insert(key, binding);
+                for name in names {
+                    let Some(&id) = self.names.get(&*name) else {
+                        warn.push(format!("no such keymap: `{name}'"));
+                        status = 1;
+                        continue;
+                    };
+                    if !has(b'L') {
+                        writeln!(out, "{name}")?;
+                    } else if name != ".safe" {
+                        // .safe cannot be made with bindkey.
+                        let primary = self.primary(id);
+                        let link = primary != name;
+                        write!(out, "bindkey -{}", if link { "A " } else { "N " })?;
+                        if primary.starts_with('-') {
+                            write!(out, "-- ")?;
+                        }
+                        if link {
+                            write!(out, "{} ", shell_quote(primary))?;
+                        }
+                        writeln!(out, "{}", shell_quote(&name))?;
+                    }
+                }
+            }
+            b'd' => *self = Self::default(),
+            b'D' => {
+                for name in names() {
+                    if name == ".safe" {
+                        warn.push(protected(&name).message);
+                        status = 1;
+                    } else if self.names.remove(&*name).is_none() {
+                        warn.push(format!("no such keymap `{name}'"));
+                        status = 1;
+                    }
+                }
+                self.drop_unnamed();
+            }
+            b'A' => {
+                let mut names = names();
+                let (old, new) = (names.next().unwrap(), names.next().unwrap());
+                let id = self.id(&old)?;
+                if new == ".safe" {
+                    return Err(protected(&new));
+                }
+                self.names.insert(new.into_owned(), id);
+                self.drop_unnamed();
+            }
+            b'N' => {
+                let mut names = names();
+                let new = names.next().unwrap();
+                if new == ".safe" {
+                    return Err(protected(&new));
+                }
+                let copy = match names.next() {
+                    Some(source) => self.maps[&self.id(&source)?].clone(),
+                    None => Arc::default(),
+                };
+                let id = self.maps.keys().next_back().copied().unwrap_or(0) + 1;
+                self.maps.insert(id, copy);
+                self.primary.insert(id, new.clone().into_owned());
+                self.names.insert(new.into_owned(), id);
+                self.drop_unnamed();
+            }
+            b'm' => {
+                let table = self.writable(&map)?;
+                // zeta reads the terminal's text as UTF-8 whatever is bound.
+                warn.push("warning: `bindkey -m' disables multibyte support".into());
+                for (byte, widget) in (128..=255).zip(METABIND) {
+                    let key = vec![byte];
+                    if widget != "undefined-key"
+                        && table
+                            .get(&key)
+                            .is_none_or(|bound| *bound == Binding::name("self-insert"))
+                    {
+                        table.insert(key, Binding::name(widget));
+                    }
+                }
+            }
+            b'r' if has(b'p') => {
+                let table = self.writable(&map)?;
+                for prefix in &args {
+                    let prefix = parse_key(prefix);
+                    table.retain(|key, _| key.len() <= prefix.len() || !key.starts_with(&prefix));
+                }
+            }
+            _ => return self.bind(&map, Some(op), has(b'R'), &args, warn),
+        }
+        Ok(status)
+    }
+    /// The bindings of a map that bindkey may change.
+    fn writable(&mut self, map: &str) -> Result<&mut Map> {
+        let id = self.id(map)?;
+        if self.names.get(".safe") == Some(&id) {
+            return Err(Fault::error(format!("keymap `{map}' is protected")));
+        }
+        Ok(Arc::make_mut(self.maps.get_mut(&id).unwrap()))
+    }
+    /// Bind keys to widgets, to strings (`s`) or to nothing (`r`).
+    fn bind(
+        &mut self,
+        map: &str,
+        op: Option<u8>,
+        ranges: bool,
+        args: &[&[u8]],
+        warn: &mut Vec<String>,
+    ) -> Result<i32> {
+        let step = if op == Some(b'r') { 1 } else { 2 };
+        if !args.len().is_multiple_of(step) {
+            return Err(Fault::error("even number of arguments required"));
+        }
+        let table = self.writable(map)?;
+        let mut status = 0;
+        for group in args.chunks_exact(step) {
+            let binding = group.get(1).map(|value| match op {
+                Some(_) => Binding::String(parse_key(value)),
+                None => Binding::name(&String::from_utf8_lossy(value)),
+            });
+            // `undefined-key` is what an unbound key runs.
+            let binding = binding.filter(|b| *b != Binding::name("undefined-key"));
+            let key = parse_key(group[0]);
+            let keys: Vec<_> = if ranges {
+                match key.as_slice() {
+                    [first, last] | [first, b'-', last] if first <= last => {
+                        (*first..=*last).map(|byte| vec![byte]).collect()
+                    }
+                    _ => {
+                        let range = String::from_utf8_lossy(group[0]);
+                        warn.push(format!("malformed key range `{range}'"));
+                        status = 1;
+                        continue;
+                    }
+                }
+            } else if key.is_empty() {
+                warn.push("cannot bind to an empty key sequence".into());
+                status = 1;
+                continue;
+            } else {
+                vec![key]
+            };
+            for key in keys {
+                match &binding {
+                    Some(binding) => table.insert(key, binding.clone()),
+                    None => table.remove(&key),
+                };
             }
         }
-        Ok(0)
+        Ok(status)
     }
-}
-fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return s.into();
-    }
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-// The shell reads the listing once before bindkey interprets its key escapes.
-fn command_key(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut key = String::new();
-    for &byte in bytes {
-        if (32..127).contains(&byte) && !matches!(byte, b'\\' | b'^') {
-            key.push(char::from(byte));
-        } else {
-            let _ = write!(key, "\\x{byte:02x}");
+    fn list_bindings(
+        &self,
+        map: &str,
+        commands: bool,
+        prefix: bool,
+        key: Option<&[u8]>,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let table = &self.maps[&self.id(map)?];
+        let mut show = |key: &[u8], end: Option<u8>, value: &Binding| -> Result<()> {
+            if commands {
+                write!(out, "bindkey ")?;
+                if end.is_some() {
+                    write!(out, "-R ")?;
+                }
+                if matches!(value, Binding::String(_)) {
+                    write!(out, "-s ")?;
+                }
+                match map {
+                    "main" => {}
+                    "vicmd" => write!(out, "-a ")?,
+                    _ => write!(out, "-M {} ", shell_quote(map))?,
+                }
+                if matches!(map, "main" | "vicmd") && key.starts_with(b"-") {
+                    write!(out, "-- ")?;
+                }
+            }
+            write!(out, "{}", quote(key))?;
+            if let Some(end) = end {
+                write!(out, "-{}", quote(&[end]))?;
+            }
+            match value {
+                Binding::Widget(name) if commands => writeln!(out, " {}", shell_quote(name))?,
+                Binding::Widget(name) => writeln!(out, " {name}")?,
+                Binding::String(text) => writeln!(out, " {}", quote(text))?,
+            }
+            Ok(())
+        };
+        let within = match key {
+            Some(key) if !prefix => {
+                let key = parse_key(key);
+                let unbound = Binding::name("undefined-key");
+                return show(&key, None, table.get(&key).unwrap_or(&unbound));
+            }
+            Some(key) => parse_key(key),
+            None if prefix => return Err(Fault::error("option -p requires a prefix string")),
+            None => Vec::new(),
+        };
+        let mut entries = table
+            .iter()
+            .filter(|(key, _)| {
+                within.is_empty() || key.len() > within.len() && key.starts_with(&within)
+            })
+            .peekable();
+        while let Some((key, value)) = entries.next() {
+            let mut end = None;
+            if let [first] = key.as_slice() {
+                let mut next = first.checked_add(1);
+                while let Some((key, _)) = entries.next_if(|(key, other)| {
+                    key.len() == 1 && next == Some(key[0]) && *other == value
+                }) {
+                    end = Some(key[0]);
+                    next = key[0].checked_add(1);
+                }
+            }
+            show(key, end, value)?;
         }
+        Ok(())
     }
-    shell_quote(&key)
+}
+fn shell_quote(s: &str) -> std::borrow::Cow<'_, str> {
+    let quoted = crate::expansion::display_quoted(s.as_bytes(), true, false);
+    String::from_utf8_lossy(&quoted).into_owned().into()
 }
 fn quote(s: &[u8]) -> String {
     let mut out = String::from("\"");
@@ -544,19 +615,18 @@ fn quote(s: &[u8]) -> String {
         if b >= 128 {
             out.push_str("\\M-");
         }
-        match b & 127 {
-            c @ 0..=31 => {
-                out.push('^');
-                out.push((c + 64) as char);
-            }
-            127 => out.push_str("^?"),
-            c => {
-                if b"\\\"^$\x60".contains(&c) {
-                    out.push('\\');
-                }
-                out.push(c as char);
-            }
+        let mut c = b & 127;
+        if c < 32 || c == 127 {
+            out.push('^');
+            c ^= 64;
         }
+        match c {
+            // The shell and then bindkey each take one level of `\\`.
+            b'\\' => out.push_str("\\\\\\"),
+            b'"' | b'^' | b'$' | b'`' => out.push('\\'),
+            _ => {}
+        }
+        out.push(c as char);
     }
     out.push('"');
     out
@@ -633,7 +703,7 @@ mod tests {
         for name in ["emacs", "viins", "vicmd"] {
             let mut out = Vec::new();
             let args = [b"-M".to_vec(), name.as_bytes().to_vec()];
-            assert_eq!(maps.command(&args, &mut out).unwrap(), 0);
+            assert_eq!(maps.command(&args, &mut out, &mut Vec::new()).unwrap(), 0);
             let listing = String::from_utf8(out).unwrap();
             assert!(!listing.is_empty());
             let high: Vec<_> = listing.lines().filter(|s| s.contains(r"\M-")).collect();

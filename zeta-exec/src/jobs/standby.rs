@@ -75,6 +75,7 @@ impl Baseline {
             || self.state.named_dirs != sh.named_dirs
             || self.state.dir_stack != sh.dir_stack
             || self.state.automatic_fpath != sh.automatic_fpath
+            || self.state.modules != sh.modules.snapshot()
             || self.state.ignored.iter().ne(worker_ignores(sh, true)))
     }
 
