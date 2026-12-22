@@ -278,26 +278,35 @@ impl super::Shell<'_> {
         name: &[u8],
         path: Option<&Path>,
         fallback: bool,
-    ) -> super::Result<(PathBuf, File)> {
+        fds: &super::Descriptors,
+    ) -> super::Result<(PathBuf, super::zwc::Code)> {
         if let Some(path) = path {
             // -w and resolved compiled functions already point at the digest.
             // Otherwise try the same dumps as an fpath lookup before -d fallback.
             use super::zwc;
             use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-            if !zwc::is_digest(path) {
+            let dumps = if zwc::is_digest(path) {
+                vec![path.to_owned()]
+            } else {
                 let mut single = path.as_os_str().to_owned();
                 single.push(".zwc");
                 let directory = path.parent().and_then(zwc::directory_digest);
-                for dump in std::iter::once(PathBuf::from(single)).chain(directory) {
-                    match zwc::prefer(&dump, path, name, &self.automatic_fpath)? {
-                        zwc::Hit::File(path, file) => return Ok((path, file)),
-                        zwc::Hit::Refuse(message) => return Err(super::Fault::error(message)),
-                        zwc::Hit::Miss => {}
+                zwc::candidates(PathBuf::from(single), directory)
+            };
+            for dump in dumps {
+                match self.prefer(&dump, &dump.to_string_lossy(), path, name, fds) {
+                    zwc::Hit::Use(source, ksh) => {
+                        return Ok((dump, zwc::Code::Compiled(source, ksh)));
                     }
+                    zwc::Hit::Refuse(message) => return Err(super::Fault::error(message)),
+                    zwc::Hit::Miss => {}
                 }
             }
+            if zwc::is_digest(path) {
+                return self.function_file(name, fds);
+            }
             match open(path, &self.automatic_fpath) {
-                Ok(file) => return Ok((path.to_owned(), file)),
+                Ok(file) => return Ok((path.to_owned(), zwc::Code::Plain(file))),
                 // getfpfunc skips inaccessible candidates. Errors reading an
                 // opened file are handled separately by resolve_function.
                 Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => {
@@ -308,7 +317,7 @@ impl super::Shell<'_> {
                 Err(e) => return Err(super::Fault::path(&path.to_string_lossy(), e)),
             }
         }
-        self.function_file(name)
+        self.function_file(name, fds)
     }
 }
 

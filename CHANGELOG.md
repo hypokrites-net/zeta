@@ -8,6 +8,8 @@
 
 - `zcompile` writes versioned `.zwc` digests (`-U`, `-z`, `-k`, `-R`, `-M`, `-c`, `-m`, `-a`). `zcompile -t` lists their functions and rejects a foreign or stale file. Autoload searches `name.zwc` and `dir.zwc` before a plain file when the digest is not older, and `autoload -w` loads a digest.
 
+- Damaged `.zwc` files give zsh's errors and status, and never stop or exhaust the shell. Digests carry the version `5.9.999.3-test`, as the zsh fork's do. Files from zsh 5.9 to 5.9.3 and from the fork load in zeta. A directory's digest comes before `name.zwc` unless it is older. `source` names damage in a sidecar as zsh does and stays silent about one of another version.
+
 - Added `zsh/net/socket`, `zsh/net/tcp` and `zsh/zftp`. `zsocket` and `ztcp` return shell descriptors in `REPLY`. `zftp` supports named sessions, `ZFTP_*` parameters, directory operations and streamed file transfers.
 
 - Added `zsh/curses` with `zcurses`, `ZCURSES_WINDOWS` and `ZCURSES_ATTRS`. The module draws buffered windows with VT escapes and uses the ZLE console for interactive input without linking ncurses.
