@@ -359,12 +359,8 @@ pub(crate) fn characters(s: &[u8]) -> Vec<Vec<u8>> {
 
 // zsh's special parameters (params.c): assigning one never warns WARN_NESTED_VAR.
 const SPECIAL_PARAMETERS: &[&str] = &[
-    "ARGC",
     "argv",
-    "status",
     "pipestatus",
-    "LINENO",
-    "PPID",
     "PWD",
     "OLDPWD",
     "RANDOM",
@@ -422,8 +418,6 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "TRY_BLOCK_ERROR",
     "TRY_BLOCK_INTERRUPT",
     "ERRNO",
-    "TTYIDLE",
-    "ZSH_SUBSHELL",
     "SHLVL",
     "signals",
     "COLUMNS",
@@ -435,8 +429,6 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "OPTIND",
     "OPTARG",
     "ZSH_EXEPATH",
-    "ZSH_EVAL_CONTEXT",
-    "zsh_eval_context",
     "funcstack",
     "funcfiletrace",
     "funcsourcetrace",
@@ -444,6 +436,47 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "EPOCHSECONDS",
     "EPOCHREALTIME",
 ];
+
+// The fork's PM_READONLY_SPECIAL parameters, including the punctuation
+// aliases. A local declared with -h has ordinary parameter semantics.
+pub(super) fn readonly_special(name: &str) -> bool {
+    matches!(
+        name,
+        "!" | "#"
+            | "$"
+            | "*"
+            | "-"
+            | "?"
+            | "@"
+            | "ARGC"
+            | "HISTCMD"
+            | "LINENO"
+            | "PPID"
+            | "status"
+            | "TTYIDLE"
+            | "ZSH_SUBSHELL"
+            | "ZSH_EVAL_CONTEXT"
+            | "zsh_eval_context"
+    )
+}
+
+// Use the terminal's last access time when one of the shell's standard
+// descriptors is a tty. The fork reports -1 without a terminal.
+fn tty_idle() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::{io::IsTerminal, os::fd::AsFd};
+        let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
+        let tty = [input.as_fd(), output.as_fd(), error.as_fd()]
+            .into_iter()
+            .filter_map(|fd| fd.try_clone_to_owned().ok().map(std::fs::File::from))
+            .find(IsTerminal::is_terminal)?;
+        let accessed = tty.metadata().ok()?.accessed().ok()?;
+        Some(accessed.elapsed().ok()?.as_secs())
+    }
+    #[cfg(not(unix))]
+    None
+}
 
 pub(super) const DEFAULT_FLOAT_PRECISION: usize = 10;
 
@@ -937,34 +970,13 @@ impl Shell<'_> {
             return computed(value);
         }
         let scalar = match name {
-            "?" | "status" => self.last.to_string(),
-            "#" | "ARGC" => self.positional.len().to_string(),
-            "@" | "*" | "argv" => return computed(Data::Array(self.positional.as_ref().clone())),
+            n if readonly_special(n) => return computed(self.readonly_value(n)),
+            "argv" => return computed(Data::Array(self.positional.as_ref().clone())),
             "0" if self.options.contains_id(opt!("posixargzero")) => {
                 return computed(Data::Scalar(self.invocation_name.clone()));
             }
             "0" => return computed(Data::Scalar(self.argzero.clone())),
-            "$" => self.signal_pid(self.shell_pid).to_string(),
             "EUID" | "UID" | "GID" | "EGID" => platform::identity(name).to_string(),
-            "!" => self.last_pid.to_string(),
-            "-" => {
-                let mut flags = String::from("569F");
-                if self.options.contains_id(opt!("ignorebraces")) {
-                    flags.push('I');
-                }
-                flags.push('X');
-                for (id, f) in [
-                    (opt!("allexport"), 'a'),
-                    (opt!("norcs"), 'f'),
-                    (opt!("nounset"), 'u'),
-                    (opt!("shwordsplit"), 'y'),
-                ] {
-                    if self.options.contains_id(id) {
-                        flags.push(f);
-                    }
-                }
-                flags
-            }
             "_" => return computed(Data::Scalar(self.previous_arg.clone())),
             "pipestatus" => {
                 return computed(Data::Array(
@@ -974,20 +986,12 @@ impl Shell<'_> {
                         .collect(),
                 ));
             }
-            "HISTCMD" => self
-                .active_event
-                .unwrap_or(self.history.number + 1)
-                .to_string(),
             "HISTSIZE" | "SAVEHIST"
                 if !self.variables.contains_key(name) && self.environment.get(name).is_none() =>
             {
                 (if name == "HISTSIZE" { 30 } else { 0 }).to_string()
             }
             "OPTIND" if !self.variables.contains_key(name) => "1".into(),
-            "ZSH_SUBSHELL" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context" => {
-                return computed(self.current(name).data);
-            }
-            "LINENO" => self.line.to_string(),
             "KEYTIMEOUT" | "WORDCHARS"
                 if self.options.contains_id(opt!("interactive"))
                     && !self.variables.contains_key(name)
@@ -1439,6 +1443,54 @@ impl Shell<'_> {
             }
         }
     }
+
+    fn readonly_value(&self, name: &str) -> Data {
+        let text = match name {
+            "?" | "status" => self.last.to_string(),
+            "#" | "ARGC" => self.positional.len().to_string(),
+            "@" | "*" => return Data::Array(self.positional.as_ref().clone()),
+            "$" => self.signal_pid(self.shell_pid).to_string(),
+            "!" => self.last_pid.to_string(),
+            "-" => {
+                let mut flags = String::from("569F");
+                if self.options.contains_id(opt!("ignorebraces")) {
+                    flags.push('I');
+                }
+                flags.push('X');
+                for (id, f) in [
+                    (opt!("allexport"), 'a'),
+                    (opt!("norcs"), 'f'),
+                    (opt!("nounset"), 'u'),
+                    (opt!("shwordsplit"), 'y'),
+                ] {
+                    if self.options.contains_id(id) {
+                        flags.push(f);
+                    }
+                }
+                flags
+            }
+            "HISTCMD" => self
+                .active_event
+                .unwrap_or(self.history.number + 1)
+                .to_string(),
+            "LINENO" => self.line.to_string(),
+            "PPID" => self.parent_pid.to_string(),
+            "TTYIDLE" => tty_idle().map_or_else(|| "-1".into(), |seconds| seconds.to_string()),
+            "ZSH_SUBSHELL" => self.subshell_level.to_string(),
+            "ZSH_EVAL_CONTEXT" => self.eval_context.join(":"),
+            "zsh_eval_context" => {
+                return Data::Array(
+                    self.eval_context
+                        .iter()
+                        .map(|s| s.as_bytes().into())
+                        .collect(),
+                );
+            }
+            _ => unreachable!(),
+        };
+        Data::Scalar(text.into_bytes())
+    }
+
     pub fn current(&self, name: &str) -> Parameter {
         let prompts = prompt_names(name);
         if let Some(&storage) = prompts.first() {
@@ -1535,27 +1587,26 @@ impl Shell<'_> {
                     ..Default::default()
                 };
             }
-            "ZSH_SUBSHELL" => Some(Data::Scalar(self.subshell_level.to_string().into_bytes())),
-            "ZSH_EVAL_CONTEXT" => Some(Data::Scalar(self.eval_context.join(":").into_bytes())),
-            "zsh_eval_context" => Some(Data::Array(
-                self.eval_context
-                    .iter()
-                    .map(|s| s.as_bytes().into())
-                    .collect(),
-            )),
             _ => None,
         };
         if let Some(data) = dynamic {
             return Parameter {
                 data,
                 readonly: true,
-                number: if name == "ZSH_SUBSHELL" {
-                    Numeric::Integer(10)
-                } else {
-                    Numeric::None
-                },
                 ..Default::default()
             };
+        }
+        if readonly_special(name) {
+            let mut p = self.variables.get(name).cloned().unwrap_or_default();
+            p.data = self.readonly_value(name);
+            p.readonly = true;
+            if !matches!(
+                name,
+                "-" | "@" | "*" | "ZSH_EVAL_CONTEXT" | "zsh_eval_context"
+            ) {
+                p.number = Numeric::Integer(10);
+            }
+            return p;
         }
         if name == "argv" {
             return Parameter {
@@ -1700,6 +1751,7 @@ impl Shell<'_> {
         if !self.options.contains_id(opt!("warnnestedvar"))
             || self.declaring
             || self.scopes.is_empty()
+            || readonly_special(name)
             || SPECIAL_PARAMETERS.contains(&name)
             || self.get(name).is_none()
             || self
@@ -1936,6 +1988,9 @@ impl Shell<'_> {
             return Ok(());
         }
         if !identifier(name) {
+            if readonly_special(name) {
+                self.abort_expansion();
+            }
             return Err(Fault::error(format!("not an identifier: {target}")));
         }
         if matches!(
@@ -2052,16 +2107,8 @@ impl Shell<'_> {
             && matches!(p.data, Data::Association(_))
             && prompt_names(name).is_empty()
             && path_scalar(name).is_none()
-            && !matches!(
-                name,
-                "argv"
-                    | "LINENO"
-                    | "status"
-                    | "ARGC"
-                    | "ZSH_SUBSHELL"
-                    | "ZSH_EVAL_CONTEXT"
-                    | "zsh_eval_context"
-            )
+            && name != "argv"
+            && !readonly_special(name)
             && self
                 .editor
                 .as_ref()
@@ -2101,7 +2148,11 @@ impl Shell<'_> {
                 "{name}: can't modify read-only parameter"
             )));
         }
-        if param.readonly || matches!(name, "LINENO" | "status" | "ARGC") {
+        if param.readonly {
+            // Arithmetic commands handle the fault themselves (status 2).
+            if readonly_special(name) && self.math_depth == self.math_calls {
+                self.abort_expansion();
+            }
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
         if index.is_none()
@@ -3129,3 +3180,7 @@ fn numeric_indices_read_before_evaluating_the_index() {
 #[cfg(test)]
 #[path = "tests/e01_warn_posix.rs"]
 mod e01_warn_posix;
+
+#[cfg(test)]
+#[path = "tests/e03posix.rs"]
+mod e03posix;
