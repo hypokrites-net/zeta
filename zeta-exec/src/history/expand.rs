@@ -343,7 +343,7 @@ impl Modifiers {
             if global && !matches!(input.peek(), Some(b's' | b'S' | b'&')) {
                 return Err("'s' or '&' modifier expected after 'g'".into());
             }
-            let op = input.next().ok_or("invalid modifier: \\n")?;
+            let op = input.next().ok_or("illegal modifier: \\n")?;
             match op {
                 b'p' => self.print = true,
                 b'q' | b'x' => value = quote(&value, op == b'x'),
@@ -395,7 +395,7 @@ impl Modifiers {
                     )?;
                 }
                 b'&' => value = self.repeat(&value, global)?,
-                _ => return Err(format!("invalid modifier: {}", char::from(op))),
+                _ => return Err(format!("illegal modifier: {}", char::from(op))),
             }
         }
         Ok(value)

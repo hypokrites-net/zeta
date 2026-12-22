@@ -397,6 +397,140 @@ builtin_ids! {
     }
 }
 
+// Most builtins use the same leading-option syntax. A colon marks a
+// required value and % an optional number. A leading + permits both signs.
+// Commands with their own grammars (print -R, set, stat, ...) check in their
+// handlers. Keep extension flags used by the development suites, e.g. -n.
+fn option_spec(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "typeset" | "declare" => "+AE%F%HL%R%TUZ%afghi%klmnp%rtuxz",
+        "local" => "+AE%F%HL%R%TUZ%ahi%lnp%rtux",
+        "private" => "+AE%F%HL%PR%TUZ%ahi%lmnprtux",
+        "export" => "+E%F%HL%R%TUZ%afhi%lp%rtu",
+        "readonly" => "+AE%F%HL%R%TUZ%afghi%lptux",
+        "integer" => "+HL%R%Z%ghi%lp%rtux",
+        "float" => "+E%F%HL%R%Z%ghlp%rtux",
+        "alias" => "+Lgmrs",
+        "autoload" => "+dmktrRTUwWXz",
+        "functions" => "+ckmMstTuUWx:z",
+        "dirs" => "clpv",
+        "disable" | "enable" => "afmprs",
+        "disown" => "a",
+        "emulate" => "lLR",
+        "fc" => "aAdDe:EfiIlLmnpPrRst:W",
+        "getln" => "ecnAlE",
+        "getopts" => "p",
+        "hash" => "Ldfmrv",
+        "history" => "adDEfiLmnpPrt:",
+        "jobs" => "dlpZrs",
+        "pwd" => "rLP",
+        "r" => "IlLnr",
+        "read" => "cd:ek%lnpqrst%zu:AE",
+        "rehash" => "df",
+        "shift" => "p",
+        "suspend" => "f",
+        "ttyctl" => "fu",
+        "type" => "ampfsSw",
+        "umask" => "S",
+        "unalias" => "ams",
+        "unfunction" => "m",
+        "unhash" => "adfms",
+        "unset" => "fmvn",
+        "whence" => "acmpvfsSwx:",
+        "where" => "pmsSwx:",
+        "which" => "ampsSwx:",
+        "zcompile" => "tUMRcmzka",
+        "zmodload" => "AFRILP:abcfdilmpsue",
+
+        "bindkey" => "evaM:ldDANmrsLRp",
+        "chgrp" | "zf_chgrp" | "chown" | "zf_chown" => "hRs",
+        "chmod" | "zf_chmod" => "Rs",
+        "compcall" => "TD",
+        "compquote" | "patdebug" => "p",
+        "example" => "flags",
+        "limit" | "unlimit" => "hs",
+        "ln" | "zf_ln" => "dfhins",
+        "mem" => "v",
+        "mkdir" | "zf_mkdir" => "pm:",
+        "mv" | "zf_mv" => "fi",
+        "pcre_compile" => "aimxs",
+        "pcre_match" => "A:a:v:n:bd",
+        "rm" | "zf_rm" => "dfiRrs",
+        "sleep" | "zcurses" | "zgdbmpath" => "",
+        "strftime" => "nqrs:",
+        "syserror" => "e:p:",
+        "sysread" => "c:i:o:s:t:",
+        "syswrite" => "c:o:",
+        "sysopen" => "rwau:o:m:",
+        "sysseek" => "u:w:",
+        "vared" => "aAcef:ghi:M:m:p:r:t:",
+        "zdelattr" | "zgetattr" | "zlistattr" | "zsetattr" => "h",
+        "zle" => "aAcCDfFgGIKlLmMNrRTUw",
+        "zprof" | "zregexparse" => "c",
+        "zpty" => "ebdmrwLnt",
+        "zsocket" => "ad:lstv",
+        "ztcp" => "ab:cd:fi:lLrstv",
+        "ztie" => "d:f:r",
+        "zuntie" => "u",
+        _ => return None,
+    })
+}
+
+pub(super) fn check_options<'a>(
+    name: &'static str,
+    words: impl Iterator<Item = &'a [u8]>,
+) -> Result<()> {
+    let Some(spec) = option_spec(name) else {
+        return Ok(());
+    };
+    let error = |message| Fault {
+        builtin: Some(name),
+        ..Fault::error(message)
+    };
+    let mut args = words.peekable();
+    while let Some(word) = args.next() {
+        let Some((&sign, tail)) = word.split_first() else {
+            break;
+        };
+        if !(sign == b'-' || sign == b'+' && spec.starts_with('+'))
+            || tail.first().is_some_and(u8::is_ascii_digit)
+        {
+            break;
+        }
+        let mut flags = tail.strip_prefix(b"-").unwrap_or(tail);
+        if flags.is_empty() {
+            break;
+        }
+        while let Some((&flag, rest)) = flags.split_first() {
+            let Some(i) = spec
+                .find(flag as char)
+                .filter(|_| flag.is_ascii_alphabetic())
+            else {
+                let bad = String::from_utf8_lossy(flags).chars().next().unwrap();
+                return Err(error(format!("bad option: {}{bad}", sign as char)));
+            };
+            match spec.as_bytes().get(i + 1) {
+                Some(b':') => {
+                    if rest.is_empty() && args.next().is_none() {
+                        return Err(error(format!("argument expected: -{}", flag as char)));
+                    }
+                    break;
+                }
+                Some(b'%') if rest.first().is_some_and(u8::is_ascii_digit) => break,
+                Some(b'%')
+                    if args
+                        .next_if(|a| a.first().is_some_and(u8::is_ascii_digit))
+                        .is_some() =>
+                {
+                    break;
+                }
+                _ => flags = rest,
+            }
+        }
+    }
+    Ok(())
+}
+
 const _: () = assert!(OPTION_NAMES.len() <= u16::MAX as usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1744,10 +1878,16 @@ impl Shell<'_> {
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
             && !self.command_external_only(cmd.precommand)
             && (cmd.reserved_declaration || !self.disabled.builtins.contains(name.as_bytes()))
-            && (DECLARATIONS.contains(&name)
-                || name == "private"
-                    && self.declares_private(cmd.precommand)
-                    && self.modules.resolve('b', "private"))
+            && let Some(name) = DECLARATIONS
+                .iter()
+                .copied()
+                .find(|&n| n == name)
+                .or_else(|| {
+                    (name == "private"
+                        && self.declares_private(cmd.precommand)
+                        && self.modules.resolve('b', "private"))
+                    .then_some("private")
+                })
         {
             return self
                 .declarations(name, cmd.declaration, fds)
@@ -1797,30 +1937,40 @@ impl Shell<'_> {
     }
     fn declarations(
         &mut self,
-        mut kind: &str,
-        mut args: Vec<Operand>,
+        mut kind: &'static str,
+        args: Vec<Operand>,
         fds: &Descriptors,
     ) -> Result<i32> {
         // zsh/param/private swaps local's handler for private's: once it is
         // loaded, `local -P` declares private parameters (param_private.c).
+        let invoked = kind;
         if kind == "local" && self.modules.loaded.contains_key("zsh/param/private") {
-            let mut private = false;
-            for arg in &mut args {
+            for arg in &args {
                 match arg {
+                    Operand::Word(v) if v == b"--" => break,
                     Operand::Word(v) if v.first() == Some(&b'-') && v.len() > 1 => {
                         if v[1..].contains(&b'P') {
-                            private = true;
-                            v.retain(|&c| c != b'P');
+                            kind = "private";
+                            break;
                         }
                     }
-                    Operand::Word(v) if v.first() == Some(&b'+') => {}
+                    Operand::Word(v) if v.first() == Some(&b'+') && v.len() > 1 => {}
                     _ => break,
                 }
             }
-            if private {
-                kind = "private";
-            }
         }
+        check_options(
+            kind,
+            args.iter().map_while(|arg| match arg {
+                Operand::Word(v) => Some(v.as_slice()),
+                Operand::Assign(_) => None,
+            }),
+        )
+        .map_err(|e| Fault {
+            builtin: Some(invoked),
+            ..e
+        })?;
+        let mut options = true;
         let mut flags = String::new();
         let mut remove = String::new();
         let mut precision = None;
@@ -1831,10 +1981,16 @@ impl Shell<'_> {
         for arg in args {
             match arg {
                 Operand::Word(v)
-                    if keys.is_empty() && (v.starts_with(b"-") || v.starts_with(b"+")) =>
+                    if options
+                        && keys.is_empty()
+                        && (v.starts_with(b"-") || v.starts_with(b"+")) =>
                 {
                     let s = String::from_utf8_lossy(&v);
-                    names_only |= s == "+";
+                    if matches!(&*s, "--" | "-" | "+") {
+                        names_only |= s == "+";
+                        options = false;
+                        continue;
+                    }
                     let end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
                     if end < s.len() {
                         let amount = s[end..]
@@ -1847,21 +2003,14 @@ impl Shell<'_> {
                             precision = Some(amount);
                         }
                     }
-                    for f in s[1..end].chars() {
-                        if !"aAixrFgEulpfmhHUTtnLRZ-".contains(f)
-                            || (kind == "private" && matches!(f, 'g' | 'f'))
-                        {
-                            return Err(Fault {
-                                builtin: (kind == "private").then_some("private"),
-                                ..Fault::error(format!("{kind}: bad option: {f}"))
-                            });
-                        }
-                    }
-                    if s.starts_with('-') {
-                        flags.push_str(&s[1..end]);
+                    let target = if s.starts_with('-') {
+                        &mut flags
                     } else {
-                        remove.push_str(&s[1..end]);
-                    }
+                        &mut remove
+                    };
+                    // A separate -P selects private, it isn't a lone dash
+                    // terminating the following declaration flags.
+                    target.extend(s[1..end].chars().filter(|&c| c != 'P' && c != '-'));
                 }
                 Operand::Word(v) => {
                     if flags.contains('T') && keys.len() == 2 && tie_separator.is_none() {
@@ -2986,6 +3135,13 @@ impl Shell<'_> {
         ) {
             return None;
         }
+        if args
+            .first()
+            .is_some_and(|a| matches!(a.first(), Some(b'-' | b'+')))
+            && let Err(error) = check_options(id.name(), args.iter().map(Vec::as_slice))
+        {
+            return Some(Err(error));
+        }
         let (id, args) = if id == Id::Unset && args.first().is_some_and(|a| a == b"-f") {
             (Id::Unfunction, &args[1..])
         } else {
@@ -3038,7 +3194,7 @@ impl Shell<'_> {
                     ..e
                 })
             }
-            Id::Times if args.is_empty() => {
+            Id::Times if args.is_empty() || matches!(args, [a] if a == b"--") => {
                 let times = platform::cpu_times()?;
                 let clock = |seconds: f64| {
                     let cs = (seconds * 100.0) as u64;
@@ -3050,7 +3206,10 @@ impl Shell<'_> {
                 }
                 Ok(0)
             }
-            Id::Times => Err(Fault::error("too many arguments")),
+            Id::Times | Id::Hashinfo if !args.is_empty() => Err(Fault {
+                builtin: Some(name),
+                ..Fault::error("too many arguments")
+            }),
             Id::Trap => self.trap_builtin(args, fds),
             Id::Enable | Id::Disable => self.toggle(id == Id::Enable, args, fds),
             Id::Alias | Id::Unalias => self.alias_command(name, args, fds),
@@ -3968,7 +4127,79 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-    fn set_options(&mut self, cmd: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    // set, setopt and unsetopt share shell option letters. The sign of the
+    // option in the table is independent of the sign on the command line.
+    fn option_letter(&self, flag: char) -> Option<&'static str> {
+        let sh = self.options.contains_id(opt!("shoptionletters"));
+        Some(match flag {
+            'a' => "allexport",
+            'C' => "noclobber",
+            'e' => "errexit",
+            'i' => "interactive",
+            'l' => "login",
+            'm' => "monitor",
+            'n' => "noexec",
+            'p' => "privileged",
+            's' => "shinstdin",
+            't' => "singlecommand",
+            'u' => "nounset",
+            'v' => "verbose",
+            'x' => "xtrace",
+            'b' if sh => "notify",
+            'f' if sh => "noglob",
+            'T' if sh => "trapsasync",
+            'X' if sh => "markdirs",
+            _ if sh => return None,
+            '0' => "correct",
+            '1' => "printexitvalue",
+            '2' => "nobadpattern",
+            '3' => "nonomatch",
+            '4' => "globdots",
+            '5' => "notify",
+            '6' => "bgnice",
+            '7' => "ignoreeof",
+            '8' => "markdirs",
+            '9' => "autolist",
+            'B' => "nobeep",
+            'D' => "pushdtohome",
+            'E' => "pushdsilent",
+            'F' => "noglob",
+            'G' => "nullglob",
+            'H' => "rmstarsilent",
+            'I' => "ignorebraces",
+            'J' => "autocd",
+            'K' => "nobanghist",
+            'L' => "sunkeyboardhack",
+            'M' => "singlelinezle",
+            'N' => "autopushd",
+            'O' => "correctall",
+            'P' => "rcexpandparam",
+            'Q' => "pathdirs",
+            'R' => "longlistjobs",
+            'S' => "recexact",
+            'T' => "cdablevars",
+            'U' => "mailwarning",
+            'V' => "nopromptcr",
+            'W' => "autoresume",
+            'X' => "listtypes",
+            'Y' => "menucomplete",
+            'Z' => "zle",
+            'd' => "noglobalrcs",
+            'f' => "norcs",
+            'g' => "histignorespace",
+            'h' => "histignoredups",
+            'k' => "interactivecomments",
+            'w' => "chaselinks",
+            'y' => "shwordsplit",
+            _ => return None,
+        })
+    }
+    fn set_options(
+        &mut self,
+        cmd: &'static str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
         let mut args = args;
         let mut status = 0;
         // zsh bin_set: a trailing -o or +o prints every option's state,
@@ -4010,6 +4241,7 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
+        let mut options = true;
         while let Some((arg, tail)) = args.split_first() {
             args = tail;
             let s = String::from_utf8_lossy(arg);
@@ -4035,51 +4267,63 @@ impl Shell<'_> {
                     break;
                 }
             }
-            let (name, enable) = if cmd == "set" {
-                let yes = s.starts_with('-');
-                if matches!(&*s, "-o" | "+o") {
-                    let (n, t) = args
-                        .split_first()
-                        .ok_or_else(|| Fault::error("option name required"))?;
-                    args = t;
-                    (String::from_utf8_lossy(n).into_owned(), yes)
-                } else {
-                    for f in s[1..].chars() {
-                        self.option(
-                            match f {
-                                'x' => "xtrace",
-                                'u' => "nounset",
-                                'e' => "errexit",
-                                'm' => "monitor",
-                                'F' => "noglob",
-                                'I' => "ignorebraces",
-                                'y' => "shwordsplit",
-                                'f' => "norcs",
-                                'a' => "allexport",
-                                _ => return Err(Fault::error(format!("bad option: {f}"))),
-                            },
-                            yes,
-                        )?;
+            if options && s.starts_with(['-', '+']) {
+                let enable = s.starts_with('-') != (cmd == "unsetopt");
+                let mut flags = s[1..].chars();
+                if flags.as_str().is_empty() {
+                    options = false;
+                }
+                while let Some(f) = flags.next() {
+                    if f == '-' {
+                        options = false;
+                        break;
                     }
-                    continue;
+                    if f == 'o' {
+                        let name = if flags.as_str().is_empty() {
+                            let Some(next) = args.split_off_first() else {
+                                return Err(Fault {
+                                    builtin: Some(cmd),
+                                    ..Fault::error("string expected after -o")
+                                });
+                            };
+                            String::from_utf8_lossy(next)
+                        } else {
+                            std::borrow::Cow::Borrowed(flags.as_str())
+                        };
+                        if let Err(error) = self.option(&name, enable) {
+                            status = self.option_error(cmd, error, fds)?;
+                        }
+                        break;
+                    }
+                    let error = match self.option_letter(f) {
+                        Some(name) if self.option(name, enable).is_ok() => continue,
+                        None if f == 'r' => format!("can't change option: -{f}"),
+                        Some(_) => format!("can't change option: -{f}"),
+                        None => format!("bad option: -{f}"),
+                    };
+                    status = self.option_error(cmd, Fault::error(error), fds)?;
                 }
             } else {
-                (s.into_owned(), cmd == "setopt")
-            };
-            if let Err(mut error) = self.option(&name, enable) {
-                error.builtin = Some(match cmd {
-                    "setopt" => "setopt",
-                    "unsetopt" => "unsetopt",
-                    _ => {
-                        self.abort_expansion();
-                        error.builtin = Some("set");
-                        return Err(error);
-                    }
-                });
-                status = self.report_at(error, fds, self.line);
+                options = false;
+                if let Err(error) = self.option(&s, cmd == "setopt") {
+                    status = self.option_error(cmd, error, fds)?;
+                }
             }
         }
         Ok(status)
+    }
+    fn option_error(
+        &mut self,
+        cmd: &'static str,
+        mut error: Fault,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        error.builtin = Some(cmd);
+        if cmd == "set" {
+            self.abort_expansion();
+            return Err(error);
+        }
+        Ok(self.report_at(error, fds, self.line))
     }
     pub(super) fn command_external_only(&self, precommand: Option<&str>) -> bool {
         precommand == Some("command") && !self.options.contains_id(opt!("posixbuiltins"))

@@ -6,6 +6,7 @@ use std::{
 use tempfile::tempdir;
 
 mod empty_command_words;
+mod option_errors;
 
 #[test]
 fn empty_zdotdir_skips_user_startup_files() {
@@ -10261,7 +10262,7 @@ fn alias_lookup_global_and_suffix_precedence() {
 #[test]
 fn alias_kinds_remove_and_list_independent_tables() {
     expect(
-        r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias -g txt; alias -s txt; alias txt=regular; unalias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
+        r#"alias -s txt=print; alias -g txt=expanded; alias -sL; unalias txt; alias -s txt; alias txt=regular; alias -g txt; print $?; unalias -s txt; alias txt; alias -s txt; print $?"#,
         0,
         "alias -s txt=print\ntxt=print\n1\ntxt=regular\n1\n",
     );
@@ -10636,7 +10637,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
             1,
             "missing_autoload: no such builtin",
         ),
-        ("zmodload -Z", 1, "bad option: Z"),
+        ("zmodload -Z", 1, "bad option: -Z"),
         ("zmodload -F", 1, "module name required"),
     ] {
         let (status, out, err) = eval(script);

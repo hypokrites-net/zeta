@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 // Sorted by module name for binary search and zmodload listings. The last
 // field selects implicit autoloads. Keep feature order for zmodload -lF.
-const CATALOG: &[(&str, &[&str], bool)] = &[
+pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
     (
         "zsh/attr",
         &["b:zgetattr", "b:zsetattr", "b:zdelattr", "b:zlistattr"],
@@ -1063,26 +1063,34 @@ impl Shell<'_> {
                 break;
             };
             rest = tail;
-            if flags == "-" {
+            if flags.is_empty() || flags == "-" {
                 break;
             }
-            for f in flags.chars() {
-                if !"dlLuisabcpfFePIAR".contains(f) {
-                    return Err(Fault::error(format!("bad option: {f}")));
-                }
+            let mut flags = flags.strip_prefix('-').unwrap_or(flags).chars();
+            while let Some(f) = flags.next() {
+                opts.push(f);
                 if f == 'P' {
+                    if !flags.as_str().is_empty() {
+                        dest = Some(flags.as_str());
+                        break;
+                    }
                     let Some((&p, next)) = rest.split_first() else {
-                        return Err(Fault::error("missing parameter name"));
+                        return Err(Fault::error("argument expected: -P"));
                     };
                     dest = Some(p);
                     rest = next;
                 }
-                opts.push(f);
             }
         }
         let opt = |c| opts.contains(c);
         let mut out = platform::file(fds, 1)?;
-        if opt('F') && opts.contains(['b', 'c', 'f', 'p', 'u']) {
+        let feature_kind = opts.contains(['b', 'c', 'f', 'p']);
+        if feature_kind && !opts.contains(['a', 'u']) {
+            return Err(Fault::error(
+                "-b, -c, -f, and -p must be combined with -a or -u",
+            ));
+        }
+        if opt('F') && (feature_kind || opt('u')) {
             return Err(Fault::error(
                 "-b, -c, -f, -p and -u cannot be combined with -F",
             ));
@@ -1562,7 +1570,7 @@ impl Shell<'_> {
             let result = match (kind_label(kind), module.filter(|_| add)) {
                 (None, _) => Err(format!("bad autoloadable feature type: `{kind}'")),
                 (Some(label), _) if name.contains('/') => {
-                    Err(format!("{name}: `/' is invalid in a {label}"))
+                    Err(format!("{name}: `/' is illegal in a {label}"))
                 }
                 (_, Some(module)) => {
                     self.add_feature_autoload(module, kind, name, whole, ignore, fds)
@@ -2059,8 +2067,8 @@ mod tests {
             &[
                 "bad autoloadable feature type: `x'",
                 "bad format for autoloadable feature: `b'",
-                "a/b: `/' is invalid in a builtin",
-                "zsh/stat: `/' is invalid in a builtin",
+                "a/b: `/' is illegal in a builtin",
+                "zsh/stat: `/' is illegal in a builtin",
                 "failed to add builtin `echo'",
                 ":3: Can't add module parameter `x': parameter already exists",
                 "zstyle: builtin is already defined",

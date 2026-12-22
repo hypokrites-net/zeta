@@ -110,10 +110,11 @@ impl Shell<'_> {
             #[cfg(unix)]
             owner: (None, None),
         };
-        while args
-            .first()
-            .is_some_and(|w| w.starts_with(b"-") && w.len() > 1)
-        {
+        // rmdir and sync take operands only. Strip a leading terminator
+        // but leave dash-prefixed filenames for the command.
+        while args.first().is_some_and(|w| {
+            w == b"--" || !allowed.is_empty() && w.starts_with(b"-") && w.len() > 1
+        }) {
             let arg = take(&mut args)?;
             if arg == b"--" {
                 break;

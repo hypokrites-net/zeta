@@ -1014,7 +1014,7 @@ mod tests {
     fn reporting_function_and_literal_option() {
         let dir = tempfile::tempdir().unwrap();
         let (status, out, err) = crate::tests::eval_at(
-            "path=(); greet() { print hello; }; whence -c greet; which -v greet; hash -- -v=literal; whence -- -v",
+            "path=(); greet() { print hello; }; whence -c greet; whence -v greet; hash -- -v=literal; whence -- -v",
             dir.path(),
         );
         assert_eq!(status.last, 0);

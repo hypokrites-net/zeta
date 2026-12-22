@@ -148,6 +148,20 @@ impl Shell<'_> {
             Some((m, tail)) if m.starts_with(b"-") => (text(m)?, tail),
             _ => ("", args),
         };
+        if !matches!(
+            mode,
+            "" | "-" | "--" | "-e" | "-L" | "-d" | "-s" | "-b" | "-a" | "-t" | "-T" | "-m" | "-g"
+        ) {
+            let what = if mode.chars().count() > 2 {
+                "argument"
+            } else {
+                "option"
+            };
+            return Err(Fault {
+                builtin: Some("zstyle"),
+                ..Fault::error(format!("invalid {what}: {mode}"))
+            });
+        }
         if mode == "-d" {
             self.styles.retain(|s| {
                 args.first().is_some_and(|a| a != s.context.as_bytes())
