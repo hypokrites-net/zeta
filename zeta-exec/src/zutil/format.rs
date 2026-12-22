@@ -120,21 +120,29 @@ impl Formatter<'_> {
     }
 }
 impl Shell<'_> {
-    pub(crate) fn zformat(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let (opt, rest) = args
-            .split_first()
-            .ok_or_else(|| Fault::error("one of -afF expected"))?;
-        let flags = text(opt)?
-            .strip_prefix('-')
-            .ok_or_else(|| Fault::error("one of -afF expected"))?;
-        if flags.chars().any(|c| !"afFqQ".contains(c)) {
-            let what = if flags.chars().count() == 1 {
-                "option"
-            } else {
-                "argument"
+    pub(crate) fn zformat(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut flags = String::new();
+        while let Some((word, rest)) = args.split_first() {
+            let Some(options) = text(word)?.strip_prefix('-') else {
+                break;
             };
-            return Err(Fault::error(format!("invalid {what}: -{flags}")));
+            args = rest;
+            if matches!(options, "" | "-") {
+                break;
+            }
+            if options.chars().any(|c| !"afFqQ".contains(c)) {
+                let what = if options.chars().count() == 1 {
+                    "option"
+                } else {
+                    "argument"
+                };
+                return Err(Fault::error(format!("invalid {what}: -{options}")));
+            }
+            flags.push_str(options);
         }
+        let [p, fmt, specs @ ..] = args else {
+            return Err(Fault::error("not enough arguments"));
+        };
         let modes: HashSet<_> = flags.chars().filter(|c| "afF".contains(*c)).collect();
         if modes.len() != 1 {
             return Err(Fault::error(if modes.is_empty() {
@@ -143,9 +151,6 @@ impl Shell<'_> {
                 "only one of -afF allowed"
             }));
         }
-        let [p, fmt, specs @ ..] = rest else {
-            return Err(Fault::error("not enough arguments"));
-        };
         let p = text(p)?;
         if flags.contains('a') {
             if flags.contains(['q', 'Q']) {

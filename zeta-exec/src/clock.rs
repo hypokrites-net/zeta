@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use super::*;
 
 pub(crate) trait Clock: Send + Sync {
-    fn wall_secs(&self) -> i64;
+    fn wall_time(&self) -> (i64, u32);
+    fn wall_secs(&self) -> i64 {
+        self.wall_time().0
+    }
     fn mono_ns(&self) -> u128;
     fn usage(&self) -> std::io::Result<timing::Usage> {
         timing::Usage::read()
@@ -29,11 +32,14 @@ impl HostClock {
 }
 
 impl Clock for HostClock {
-    fn wall_secs(&self) -> i64 {
-        SystemTime::now()
+    fn wall_time(&self) -> (i64, u32) {
+        let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-            .unwrap_or(0)
+            .unwrap_or_default();
+        (
+            time.as_secs().try_into().unwrap_or(i64::MAX),
+            time.subsec_nanos(),
+        )
     }
 
     fn mono_ns(&self) -> u128 {
@@ -77,8 +83,8 @@ impl ManualClock {
 
 #[cfg(test)]
 impl Clock for ManualClock {
-    fn wall_secs(&self) -> i64 {
-        self.wall.load(Ordering::Relaxed)
+    fn wall_time(&self) -> (i64, u32) {
+        (self.wall.load(Ordering::Relaxed), 0)
     }
 
     fn mono_ns(&self) -> u128 {
