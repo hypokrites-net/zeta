@@ -12,7 +12,15 @@ const ATTRS: [&str; 6] = ["blink", "bold", "dim", "reverse", "standout", "underl
 const COLORS: [&str; 8] = [
     "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
 ];
+const KEYCODES: &str = "BREAK SRESET RESET DOWN UP LEFT RIGHT HOME BACKSPACE F0 DL IL DC IC EIC \
+    CLEAR EOS EOL SF SR NPAGE PPAGE STAB CTAB CATAB ENTER PRINT LL A1 A3 B2 C1 C3 BTAB BEG CANCEL \
+    CLOSE COMMAND COPY CREATE END EXIT FIND HELP MARK MESSAGE MOVE NEXT OPEN OPTIONS PREVIOUS REDO \
+    REFERENCE REFRESH REPLACE RESTART RESUME SAVE SBEG SCANCEL SCOMMAND SCOPY SCREATE SDC SDL SELECT \
+    SEND SEOL SEXIT SFIND SHELP SHOME SIC SLEFT SMESSAGE SMOVE SNEXT SOPTIONS SPREVIOUS SPRINT SREDO \
+    SREPLACE SRIGHT SRSUME SSAVE SSUSPEND SUNDO SUSPEND UNDO MOUSE RESIZE";
+const LEAVE: &str = "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[?1l\x1b>\x1b[0m\x1b[?1049l";
 const LIMIT: usize = 1_048_576;
+const EXIT_SIGNALS: [&str; 3] = ["HUP", "INT", "TERM"];
 
 fn array(items: impl IntoIterator<Item = impl ToString>) -> Data {
     Data::Array(
@@ -26,12 +34,57 @@ pub(super) fn attributes() -> Data {
     array(ATTRS)
 }
 
+pub(super) fn colors() -> Data {
+    array(COLORS.into_iter().chain(["default"]))
+}
+
+pub(super) fn keycodes() -> Data {
+    array(KEYCODES.split_ascii_whitespace())
+}
+
+fn decimal_prefix(s: &str) -> i32 {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let rest = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        0
+    } else {
+        s[..s.len() - rest.len() + digits].parse().unwrap_or(-1)
+    }
+}
+
+fn integer(s: &str) -> Option<i32> {
+    let s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() {
+        Some(0)
+    } else {
+        s.parse().ok()
+    }
+}
+
+fn window_error(name: &str) -> String {
+    if name.is_empty() {
+        "window name invalid: ".into()
+    } else {
+        format!("window undefined: {name}")
+    }
+}
+
+struct Display(Mutex<Option<std::fs::File>>);
+impl Drop for Display {
+    fn drop(&mut self) {
+        if let Some(output) = self.0.get_mut().unwrap() {
+            let _ = output.write_all(LEAVE.as_bytes());
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Color {
     #[default]
     Default,
     Named(u8),
-    Index(u8),
+    Index(u32),
 }
 impl Color {
     fn parse(s: &str) -> Option<Self> {
@@ -39,15 +92,17 @@ impl Color {
             Some(Self::Default)
         } else if let Some(i) = COLORS.iter().position(|&c| c == s) {
             Some(Self::Named(i as u8))
+        } else if s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            u32::try_from(decimal_prefix(s)).ok().map(Self::Index)
         } else {
-            s.parse().ok().filter(|&i| i < 255).map(Self::Index)
+            None
         }
     }
-    fn name(self) -> String {
+    fn available(self, colors: u32) -> bool {
         match self {
-            Self::Default => "default".into(),
-            Self::Named(i) => COLORS[i as usize].into(),
-            Self::Index(i) => i.to_string(),
+            Self::Default => colors > 0,
+            Self::Named(i) => u32::from(i) < colors,
+            Self::Index(i) => i < colors,
         }
     }
     fn sgr(self, base: u8) -> String {
@@ -63,22 +118,27 @@ struct Style {
     fg: Color,
     bg: Color,
     bits: u8,
+    pair: usize,
 }
 impl Style {
-    fn set(&mut self, s: &str) -> Option<()> {
-        if let Some((fg, bg)) = s.split_once('/') {
-            self.fg = Color::parse(fg)?;
-            self.bg = Color::parse(bg)?;
+    fn set_attr(&mut self, s: &str) -> Option<()> {
+        let name = s.strip_prefix(['+', '-']).unwrap_or(s);
+        let bit = 1 << ATTRS.iter().position(|&a| a == name)?;
+        if s.starts_with('-') {
+            self.bits &= !bit;
         } else {
-            let name = s.strip_prefix(['+', '-']).unwrap_or(s);
-            let bit = 1 << ATTRS.iter().position(|&a| a == name)?;
-            if s.starts_with('-') {
-                self.bits &= !bit
-            } else {
-                self.bits |= bit
-            }
+            self.bits |= bit;
         }
         Some(())
+    }
+    fn with_background(mut self, bg: Self) -> Self {
+        self.bits |= bg.bits;
+        if self.pair == 0 {
+            self.fg = bg.fg;
+            self.bg = bg.bg;
+            self.pair = bg.pair;
+        }
+        self
     }
     fn sgr(self) -> String {
         let mut s = format!("\x1b[0;{};{}", self.fg.sgr(30), self.bg.sgr(40));
@@ -94,22 +154,30 @@ impl Style {
 struct Cell {
     ch: char,
     style: Style,
+    acs: bool,
 }
 impl Default for Cell {
     fn default() -> Self {
         Self {
             ch: ' ',
+            acs: false,
             style: Style::default(),
         }
     }
 }
 impl Cell {
-    fn query(self) -> Data {
+    fn query(self, pair: &str) -> Data {
+        let ch = match (self.acs, self.ch) {
+            (true, '┌') => 'l',
+            (true, '┐') => 'k',
+            (true, '└') => 'm',
+            (true, '┘') => 'j',
+            (true, '─') => 'q',
+            (true, '│') => 'x',
+            (_, ch) => ch,
+        };
         let s = self.style;
-        let mut v = vec![
-            self.ch.to_string(),
-            format!("{}/{}", s.fg.name(), s.bg.name()),
-        ];
+        let mut v = vec![ch.to_string(), pair.to_owned()];
         for (i, a) in ATTRS.iter().enumerate() {
             if s.bits & (1 << i) != 0 {
                 v.push(a.to_string())
@@ -172,23 +240,39 @@ impl Grid {
             }
         }
     }
-    fn put(&mut self, w: &mut Window, ch: char, advance: bool) -> bool {
+    fn put(&mut self, w: &mut Window, ch: char) -> bool {
         let width = ch.width().unwrap_or(0);
+        let style = w.style.with_background(w.blank.style);
         match ch {
-            '\n' if advance => {
+            '\n' => {
                 self.row(w, w.y)[w.x..].fill(w.blank);
                 w.x = w.w
             }
-            '\r' if advance => {
+            '\r' => {
                 w.x = 0;
                 return true;
             }
-            '\x08' if advance => {
+            '\x08' => {
                 w.x = w.x.saturating_sub(1);
                 return true;
             }
-            '\t' if advance => return (0..8 - w.x % 8).all(|_| self.put(w, ' ', true)),
-            _ if width == 0 || w.x + width > w.w => return false,
+            '\t' => return (0..8 - w.x % 8).all(|_| self.put(w, ' ')),
+            c if c.is_ascii_control() => {
+                return self.put(w, '^') && self.put(w, char::from((c as u8) ^ 0x40));
+            }
+            _ if width == 0 || width > w.w => return false,
+            _ if w.x + width > w.w => {
+                self.row(w, w.y)[w.x..].fill(w.blank);
+                if w.y + 1 < w.h {
+                    w.y += 1;
+                } else if w.scroll {
+                    self.scroll(w, 1);
+                } else {
+                    return false;
+                }
+                w.x = 0;
+                return self.put(w, ch);
+            }
             _ => {
                 let row = self.row(w, w.y);
                 if w.x > 0 && row[w.x].ch == '\0' {
@@ -199,16 +283,15 @@ impl Grid {
                 }
                 row[w.x] = Cell {
                     ch: if ch == ' ' { w.blank.ch } else { ch },
-                    style: w.style,
+                    style,
+                    acs: false,
                 };
                 if width == 2 {
                     row[w.x + 1] = Cell {
                         ch: '\0',
-                        style: w.style,
+                        style,
+                        acs: false,
                     }
-                }
-                if !advance {
-                    return true;
                 }
                 w.x += width;
             }
@@ -260,9 +343,14 @@ pub(super) struct Screen {
     console: Option<Arc<Mutex<Console>>>,
     motion: bool,
     delay: u32,
-    press: Option<(u32, Instant)>,
-    clicks: Option<([u32; 3], Instant, usize)>,
+    press: Option<MouseEvent>,
     pending: std::collections::VecDeque<u8>,
+    colors: u32,
+    pair_limit: usize,
+    pairs: Vec<String>,
+    keypad: BTreeMap<Vec<u8>, String>,
+    mouse_supported: bool,
+    display: Option<Arc<Display>>,
 }
 impl Screen {
     pub(super) fn names(&self) -> Data {
@@ -281,24 +369,26 @@ impl Screen {
             return None;
         }
         let mut root = name.to_owned();
-        if !self.windows.is_empty() {
-            let p = &self.windows[self.index(parent.unwrap_or("stdscr"))?];
-            if top < p.top || left < p.left {
-                return None;
-            }
+        if let Some(parent) = parent {
+            let p = &self.windows[self.index(parent)?];
             let rows = (p.top + p.h).checked_sub(top)?;
             let cols = (p.left + p.w).checked_sub(left)?;
-            if h == 0 {
-                h = rows
-            }
-            if w == 0 {
-                w = cols
-            }
-            if h > rows || w > cols {
+            if top < p.top || left < p.left || h > rows || w > cols {
                 return None;
             }
-            if parent.is_some() {
-                root.clone_from(&p.root)
+            if h == 0 {
+                h = rows;
+            }
+            if w == 0 {
+                w = cols;
+            }
+            root.clone_from(&p.root);
+        } else if let Some(stdscr) = self.windows.first() {
+            if h == 0 {
+                h = stdscr.h.checked_sub(top)?;
+            }
+            if w == 0 {
+                w = stdscr.w.checked_sub(left)?;
             }
         }
         if h == 0
@@ -330,24 +420,34 @@ impl Screen {
         if h == 0 || w == 0 || h.checked_mul(w)? > LIMIT {
             return None;
         }
+        let mut dimensions = Vec::<(usize, usize)>::new();
         let mut size = 0;
         for (i, win) in self.windows.iter().enumerate() {
-            if win.top >= h || win.left >= w {
-                return None;
-            }
-            size += if i == 0 {
-                h * w
+            let (mut rows, mut cols) = if i == 0 {
+                (h, w)
             } else {
-                win.h.min(h - win.top) * win.w.min(w - win.left)
+                (win.h.min(h), win.w.min(w))
             };
+            if let Some(parent) = &win.parent {
+                let i = self.index(parent)?;
+                let p = &self.windows[i];
+                let (ph, pw) = dimensions[i];
+                rows = rows.min(ph.checked_sub(win.top - p.top)?);
+                cols = cols.min(pw.checked_sub(win.left - p.left)?);
+                if rows == 0 || cols == 0 {
+                    return None;
+                }
+            }
+            size += rows * cols;
+            dimensions.push((rows, cols));
         }
         if size > LIMIT {
             return None;
         }
-        for (i, win) in self.windows.iter_mut().enumerate() {
+        for (win, (rows, cols)) in self.windows.iter_mut().zip(dimensions) {
             let old = win.clone();
-            win.h = if i == 0 { h } else { win.h.min(h - win.top) };
-            win.w = if i == 0 { w } else { win.w.min(w - win.left) };
+            win.h = rows;
+            win.w = cols;
             win.y = win.y.min(win.h - 1);
             win.x = win.x.min(win.w - 1);
             if win.parent.is_none() {
@@ -368,7 +468,7 @@ impl Screen {
             .iter()
             .map(|s| self.index(s))
             .collect::<Option<Vec<_>>>()?;
-        let all = names.is_empty() || self.redraw;
+        let all = self.redraw;
         if !self.active {
             out.push_str("\x1b[?1049h");
             self.active = true
@@ -379,6 +479,8 @@ impl Screen {
         }
         let order = if all {
             (0..self.windows.len()).collect()
+        } else if ids.is_empty() {
+            vec![0]
         } else {
             ids.clone()
         };
@@ -394,78 +496,260 @@ impl Screen {
         Some(())
     }
 
+    pub(super) fn color_counts(&self) -> (u32, usize) {
+        (self.colors, self.pair_limit)
+    }
+
+    fn take_display(&mut self) {
+        if let Some(display) = self.display.take() {
+            display.0.lock().unwrap().take();
+        }
+    }
+
+    pub(super) fn end(&mut self) -> bool {
+        let active = self.active;
+        self.console = None;
+        self.active = false;
+        self.windows.clear();
+        self.grids.clear();
+        self.pending.clear();
+        self.press = None;
+        active
+    }
+
+    fn attributes(
+        &mut self,
+        i: usize,
+        opts: &[&str],
+        background: bool,
+        warnings: &mut Vec<String>,
+    ) -> Option<()> {
+        let mut cell = if background {
+            Cell::default()
+        } else {
+            Cell {
+                style: self.windows[i].style,
+                ..Cell::default()
+            }
+        };
+        let mut failed = false;
+        for &opt in opts {
+            if let Some((fg, bg)) = opt.split_once('/') {
+                let foreground = Color::parse(fg);
+                let background = Color::parse(bg);
+                if foreground.is_none() {
+                    warnings.push(format!("foreground color `{fg}' not known"));
+                }
+                if background.is_none() {
+                    warnings.push(format!("background color `{bg}' not known"));
+                }
+                let pair = foreground.zip(background).and_then(|(fg, bg)| {
+                    if !fg.available(self.colors) || !bg.available(self.colors) {
+                        return None;
+                    }
+                    let pair = if let Some(i) = self.pairs.iter().position(|s| s == opt) {
+                        i
+                    } else {
+                        let i = self.pairs.len();
+                        if i >= self.pair_limit {
+                            return None;
+                        }
+                        self.pairs.push(opt.to_owned());
+                        i
+                    };
+                    Some((fg, bg, pair))
+                });
+                if let Some((fg, bg, pair)) = pair {
+                    (cell.style.fg, cell.style.bg, cell.style.pair) = (fg, bg, pair);
+                } else {
+                    failed = true;
+                }
+            } else if background && let Some(ch) = opt.strip_prefix('@') {
+                cell.ch = ch
+                    .bytes()
+                    .next()
+                    .filter(|b| *b != 0)
+                    .map_or(' ', char::from);
+            } else if cell.style.set_attr(opt).is_none() {
+                let name = opt.strip_prefix(['+', '-']).unwrap_or(opt);
+                warnings.push(format!("attribute `{name}' not known"));
+                failed = true;
+            }
+        }
+        let w = &mut self.windows[i];
+        if !background {
+            w.style = cell.style;
+        } else if !failed {
+            let g = self.grids.get_mut(&w.root)?;
+            for y in 0..w.h {
+                for c in g.row(w, y) {
+                    if !c.acs && c.ch == w.blank.ch {
+                        c.ch = cell.ch;
+                    }
+                    c.style.bits &= !w.blank.style.bits;
+                    if c.style.pair == w.blank.style.pair {
+                        c.style.pair = 0;
+                    }
+                    c.style = c.style.with_background(cell.style);
+                }
+            }
+            w.style.bits &= !w.blank.style.bits;
+            if w.style.pair == w.blank.style.pair {
+                w.style = Style {
+                    bits: w.style.bits,
+                    ..Style::default()
+                };
+            }
+            w.blank = cell;
+        }
+        (!failed).then_some(())
+    }
+
     fn command(
         &mut self,
         args: &[&str],
         out: &mut String,
         assign: &mut Vec<(String, Data)>,
+        warnings: &mut Vec<String>,
     ) -> Option<()> {
-        if self.windows.is_empty() {
+        let (&cmd, params) = args.split_first()?;
+        let (min, max) = match cmd {
+            "init" | "end" => (0, 0),
+            "mouse" | "refresh" => (0, usize::MAX),
+            "touch" => (1, usize::MAX),
+            "delwin" | "border" => (1, 1),
+            "clear" | "querychar" => (1, 2),
+            "input" => (1, 4),
+            "position" | "char" | "string" | "scroll" | "timeout" => (2, 2),
+            "attr" | "bg" => (2, usize::MAX),
+            "resize" => (2, 3),
+            "move" => (3, 3),
+            "addwin" => (5, 6),
+            _ => {
+                warnings.push(format!("unknown subcommand: {cmd}"));
+                return None;
+            }
+        };
+        if params.len() < min || params.len() > max {
+            let count = if params.len() < min { "few" } else { "many" };
+            warnings.push(format!("too {count} arguments for subcommand: {cmd}"));
             return None;
         }
-        match args {
-            ["end"] => {
-                if self.active {
-                    out.push_str("\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?1049l");
-                    self.active = false;
-                    self.redraw = true
-                }
+        if cmd == "end" {
+            if self.end() {
+                out.push_str(LEAVE);
             }
+            return Some(());
+        }
+        if self.windows.is_empty() {
+            warnings.push(format!(
+                "command `{cmd}' can't be used before `zcurses init'"
+            ));
+            return None;
+        }
+        let names = match (cmd, params) {
+            ("refresh" | "touch", names) => names,
+            ("addwin", [name, _, _, _, _, parent @ ..]) => {
+                if name.is_empty() || self.index(name).is_some() {
+                    warnings.push(if name.is_empty() {
+                        window_error(name)
+                    } else {
+                        format!("window already defined: {name}")
+                    });
+                    return None;
+                }
+                parent
+            }
+            ("mouse" | "resize", _) => &[],
+            (_, [name, ..]) => std::slice::from_ref(name),
+            _ => &[],
+        };
+        for name in names {
+            if self.index(name).is_none() {
+                warnings.push(window_error(name));
+                return None;
+            }
+        }
+        match args {
+            ["input", ..] => {}
             ["refresh", names @ ..] => self.refresh(names, out)?,
-            ["touch", names @ ..] if !names.is_empty() => {
+            ["touch", names @ ..] => {
                 for name in names {
                     let i = self.index(name)?;
-                    self.windows[i].dirty = true
+                    self.windows[i].dirty = true;
                 }
             }
             ["delwin", name] => {
                 let i = self.index(name)?;
-                if i == 0
-                    || self
-                        .windows
-                        .iter()
-                        .any(|w| w.parent.as_deref() == Some(name))
-                {
+                if i == 0 {
+                    warnings.push(format!("window `{name}' can't be deleted"));
                     return None;
                 }
-                self.windows.remove(i);
+                if self
+                    .windows
+                    .iter()
+                    .any(|w| w.parent.as_deref() == Some(name))
+                {
+                    warnings.push(format!(
+                        "window `{name}' has subwindows, delete those first"
+                    ));
+                    return None;
+                }
+                let deleted = self.windows.remove(i);
+                let parent = self.index(deleted.parent.as_deref().unwrap_or("stdscr"))?;
+                self.windows[parent].dirty = true;
                 self.grids.remove(*name);
             }
-            ["addwin", name, h, w, y, x, rest @ ..] if rest.len() <= 1 => self.add(
-                name,
-                [
-                    h.parse().ok()?,
-                    w.parse().ok()?,
-                    y.parse().ok()?,
-                    x.parse().ok()?,
-                ],
-                rest.first().copied(),
-            )?,
-            ["resize", h, w, opts @ ..]
-                if matches!(opts, [] | ["endwin" | "nosave" | "endwin_nosave"]) =>
-            {
-                let (h, w) = (h.parse().ok()?, w.parse().ok()?);
-                if (h, w) != (0, 0) {
-                    self.resize(h, w)?
+            ["addwin", name, h, w, y, x, rest @ ..] => {
+                let dims = [h, w, y, x].map(|s| decimal_prefix(s));
+                if dims.iter().any(|&n| n < 0)
+                    || self
+                        .add(name, dims.map(|n| n as usize), rest.first().copied())
+                        .is_none()
+                {
+                    warnings.push(format!("failed to create window `{name}'"));
+                    return None;
                 }
-                if opts.first().is_some_and(|o| o.starts_with("endwin")) {
-                    self.command(&["end"], out, assign)?;
-                    self.refresh(&[], out)?
+            }
+            ["resize", h, w, opts @ ..] => {
+                if !matches!(opts, [] | ["endwin" | "nosave" | "endwin_nosave"]) {
+                    warnings.push("`resize' expects `endwin', `nosave' or `endwin_nosave' for third argument, if given".into());
+                }
+                let (h, w) = (decimal_prefix(h), decimal_prefix(w));
+                if (h, w) == (0, 0) && opts.is_empty() {
+                    return Some(());
+                }
+                self.resize(usize::try_from(h).ok()?, usize::try_from(w).ok()?)?;
+                if matches!(opts, ["endwin" | "endwin_nosave"]) {
+                    out.push_str(LEAVE);
+                    self.active = false;
+                    self.refresh(&[], out)?;
                 }
             }
             ["mouse", opts @ ..] => {
-                let (mut motion, mut delay) = (self.motion, self.delay);
                 let mut iter = opts.iter();
                 while let Some(opt) = iter.next() {
                     match *opt {
-                        "delay" => delay = iter.next()?.parse().ok()?,
-                        "motion" | "+motion" => motion = true,
-                        "-motion" => motion = false,
-                        _ => return None,
+                        "delay" => {
+                            let Some(delay) = iter.next().and_then(|s| integer(s)) else {
+                                warnings.push("mouse delay requires an integer argument".into());
+                                return None;
+                            };
+                            if delay >= 0 {
+                                self.delay = delay as u32;
+                            }
+                        }
+                        "motion" | "+motion" => self.motion = true,
+                        "-motion" => self.motion = false,
+                        _ => {
+                            warnings.push(format!(
+                                "unrecognised mouse command: {}",
+                                opt.strip_prefix(['+', '-']).unwrap_or(opt)
+                            ));
+                            return None;
+                        }
                     }
                 }
-                self.motion = motion;
-                self.delay = delay;
             }
             [cmd, name, params @ ..] => {
                 let i = self.index(name)?;
@@ -481,11 +765,17 @@ impl Screen {
                         }
                     }
                 }
+                if matches!(*cmd, "attr" | "bg") {
+                    return self.attributes(i, params, *cmd == "bg", warnings);
+                }
                 let w = &mut self.windows[i];
                 let g = self.grids.get_mut(&w.root)?;
                 match (*cmd, params) {
                     ("move", [y, x]) => {
-                        let (y, x) = (y.parse().ok()?, x.parse().ok()?);
+                        let (y, x) = (
+                            usize::try_from(decimal_prefix(y)).ok()?,
+                            usize::try_from(decimal_prefix(x)).ok()?,
+                        );
                         if y >= w.h || x >= w.w {
                             return None;
                         }
@@ -495,14 +785,41 @@ impl Screen {
                     ("position", [p]) => {
                         assign.push((p.to_string(), array([w.y, w.x, w.top, w.left, w.h, w.w])))
                     }
-                    ("querychar", [] | [_]) => assign.push((
-                        params.first().unwrap_or(&"reply").to_string(),
-                        g.row(w, w.y)[w.x].query(),
-                    )),
-                    ("timeout", [n]) => w.timeout = n.parse().ok()?,
+                    ("querychar", [] | [_]) => {
+                        assign.push((params.first().unwrap_or(&"reply").to_string(), {
+                            let index = g.start(w, w.y) + w.x;
+                            let mut cell = g.cells[index];
+                            if cell.ch == '\0' && !index.is_multiple_of(g.stride) {
+                                cell.ch = g.cells[index - 1].ch;
+                            }
+                            // winch reports the high byte of a wide glyph as
+                            // the pair when the cell itself has pair zero.
+                            let pair = if cell.style.pair == 0 && !cell.acs {
+                                (cell.ch as usize >> 8) & 0xff
+                            } else {
+                                cell.style.pair
+                            };
+                            let name = self
+                                .pairs
+                                .get(pair)
+                                .cloned()
+                                .unwrap_or_else(|| pair.to_string());
+                            cell.query(&name)
+                        }))
+                    }
+                    ("timeout", [n]) => {
+                        w.timeout = integer(n).or_else(|| {
+                            warnings.push(format!("timeout requires an integer: {n}"));
+                            None
+                        })?;
+                    }
                     ("scroll", ["on" | "off"]) => w.scroll = params[0] == "on",
                     ("scroll", [n]) => {
-                        g.scroll(w, n.parse().ok()?);
+                        let count = integer(n).or_else(|| {
+                            warnings.push(format!("scroll requires `on', `off' or integer: {n}"));
+                            None
+                        })?;
+                        g.scroll(w, count);
                     }
                     ("clear", [] | ["redraw" | "bot" | "eol"]) => {
                         let partial = matches!(params, ["bot" | "eol"]);
@@ -517,75 +834,51 @@ impl Screen {
                         }
                         self.redraw |= params == ["redraw"];
                     }
+                    ("clear", _) => {
+                        warnings.push("`clear' expects `redraw', `eol' or `bot'".into());
+                        return None;
+                    }
                     ("char", [s]) => {
-                        if !g.put(w, s.chars().next()?, false) {
+                        let ch = s.chars().next().filter(|&c| c != '\0')?;
+                        if !ch.is_control() && !g.put(w, ch) {
                             return None;
                         }
                     }
                     ("string", [s]) => {
-                        for ch in s.chars() {
-                            if !g.put(w, ch, true) {
+                        for ch in s.split('\0').next()?.chars() {
+                            if !g.put(w, ch) {
                                 return None;
                             }
                         }
                     }
-                    ("border", [] | ["border"]) => {
+                    ("border", []) => {
+                        let style = w.style.with_background(w.blank.style);
                         for y in 0..w.h {
                             let row = g.row(w, y);
-                            let (l, r) = if y == 0 {
-                                ('┌', '┐')
-                            } else if y + 1 == w.h {
+                            let (l, r) = if y + 1 == w.h {
                                 ('└', '┘')
+                            } else if y == 0 {
+                                ('┌', '┐')
                             } else {
                                 ('│', '│')
                             };
                             if y == 0 || y + 1 == w.h {
                                 row.fill(Cell {
                                     ch: '─',
-                                    style: w.style,
+                                    style,
+                                    acs: true,
                                 })
                             }
                             row[0] = Cell {
                                 ch: l,
-                                style: w.style,
+                                style,
+                                acs: true,
                             };
                             row[w.w - 1] = Cell {
                                 ch: r,
-                                style: w.style,
+                                style,
+                                acs: true,
                             };
-                        }
-                    }
-                    ("attr" | "bg", opts) => {
-                        let bg = *cmd == "bg";
-                        let mut cell = if bg {
-                            Cell::default()
-                        } else {
-                            Cell {
-                                style: w.style,
-                                ..w.blank
-                            }
-                        };
-                        for &opt in opts {
-                            if bg && let Some(c) = opt.strip_prefix('@') {
-                                if c.len() != 1 || c.as_bytes()[0].is_ascii_control() {
-                                    return None;
-                                }
-                                cell.ch = c.chars().next()?
-                            } else {
-                                cell.style.set(opt)?
-                            }
-                        }
-                        w.style = cell.style;
-                        if bg {
-                            for y in 0..w.h {
-                                for c in g.row(w, y) {
-                                    if c.ch == w.blank.ch {
-                                        c.ch = cell.ch
-                                    }
-                                    c.style = cell.style
-                                }
-                            }
-                            w.blank = cell;
                         }
                     }
                     _ => return None,
@@ -597,82 +890,116 @@ impl Screen {
     }
 }
 
-fn key(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "[A" | "OA" => "UP",
-        "[B" | "OB" => "DOWN",
-        "[C" | "OC" => "RIGHT",
-        "[D" | "OD" => "LEFT",
-        "[H" | "OH" | "[1~" => "HOME",
-        "[F" | "OF" | "[4~" => "END",
-        "[2~" => "IC",
-        "[3~" => "DC",
-        "[5~" => "PPAGE",
-        "[6~" => "NPAGE",
-        "[Z" => "BTAB",
-        "OP" | "[11~" => "F1",
-        "OQ" | "[12~" => "F2",
-        "OR" | "[13~" => "F3",
-        "OS" | "[14~" => "F4",
-        "[15~" => "F5",
-        "[17~" => "F6",
-        "[18~" => "F7",
-        "[19~" => "F8",
-        "[20~" => "F9",
-        "[21~" => "F10",
-        "[23~" => "F11",
-        "[24~" => "F12",
-        _ => return None,
-    })
+#[derive(Clone, Copy)]
+struct MouseEvent {
+    code: u32,
+    x: u32,
+    y: u32,
+    release: bool,
 }
-impl Screen {
-    fn mouse(&mut self, s: &str) -> Option<Data> {
-        let body = s.strip_prefix("[<")?.strip_suffix(['m', 'M'])?;
+impl MouseEvent {
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let s = std::str::from_utf8(bytes).ok()?;
+        let body = s.strip_prefix("\x1b[<")?.strip_suffix(['m', 'M'])?;
         let mut nums = body.split(';').map(|v| v.parse::<u32>().ok());
         let code = nums.next()??;
         let x = nums.next()??.checked_sub(1)?;
         let y = nums.next()??.checked_sub(1)?;
-        if nums.next().is_some() {
-            return None;
-        }
-        let button = (code & 3) + if code & 64 != 0 { 4 } else { 1 };
-        let event = if code & 32 != 0 {
-            "REPORT_MOUSE_POSITION".into()
-        } else if s.ends_with('m') {
-            if self.delay > 0
-                && self.press.take().is_some_and(|(b, t)| {
-                    b == button && t.elapsed() <= Duration::from_millis(self.delay.into())
-                })
-            {
-                let point = [button, x, y];
-                let count = self
-                    .clicks
-                    .filter(|(prev, t, _)| {
-                        *prev == point && t.elapsed() <= Duration::from_millis(self.delay.into())
-                    })
-                    .map_or(0, |(_, _, n)| (n + 1) % 3);
-                self.clicks = Some((point, Instant::now(), count));
-                format!("{}CLICKED{button}", ["", "DOUBLE_", "TRIPLE_"][count])
-            } else {
-                format!("RELEASED{button}")
-            }
-        } else {
-            self.press = Some((button, Instant::now()));
-            format!("PRESSED{button}")
-        };
-        let mut values = vec!["0".into(), x.to_string(), y.to_string(), "0".into(), event];
-        for (flag, name) in [(4, "SHIFT"), (16, "CTRL"), (8, "ALT")] {
-            if code & flag != 0 {
-                values.push(name.into())
-            }
-        }
-        Some(array(values))
+        nums.next().is_none().then_some(Self {
+            code,
+            x,
+            y,
+            release: s.ends_with('m'),
+        })
     }
+
+    fn matches(self, other: Self) -> bool {
+        (self.code, self.x, self.y) == (other.code, other.x, other.y)
+    }
+
+    fn data(self, kind: &str) -> Data {
+        let button = (self.code & 3) + if self.code & 64 != 0 { 4 } else { 1 };
+        let mut values = vec![
+            "0".into(),
+            self.x.to_string(),
+            self.y.to_string(),
+            "0".into(),
+            format!("{kind}{button}"),
+        ];
+        for (flag, name) in [(4, "SHIFT"), (16, "CTRL"), (8, "ALT")] {
+            if self.code & flag != 0 {
+                values.push(name.into());
+            }
+        }
+        array(values)
+    }
+}
+
+impl Screen {
+    fn capabilities(&mut self, entry: &terminfo::Entry) {
+        let number = |name: &[u8]| {
+            entry
+                .get(name)
+                .and_then(|value| std::str::from_utf8(value).ok()?.parse().ok())
+        };
+        self.colors = number(b"colors").unwrap_or_default();
+        self.pair_limit = number(b"pairs").unwrap_or_default() as usize;
+        self.pairs = vec![
+            if self.colors > 0 {
+                "default/default"
+            } else {
+                "0"
+            }
+            .into(),
+        ];
+        self.mouse_supported = entry.is_string(b"kmous");
+        self.keypad.clear();
+        for (cap, name) in [
+            ("kcud1", "DOWN"),
+            ("kcuu1", "UP"),
+            ("kcub1", "LEFT"),
+            ("kcuf1", "RIGHT"),
+            ("khome", "HOME"),
+            ("kend", "END"),
+            ("kbs", "BACKSPACE"),
+            ("kich1", "IC"),
+            ("kdch1", "DC"),
+            ("kpp", "PPAGE"),
+            ("knp", "NPAGE"),
+            ("kcbt", "BTAB"),
+            ("kent", "ENTER"),
+            ("kclr", "CLEAR"),
+            ("kdl1", "DL"),
+            ("kil1", "IL"),
+            ("kel", "EOL"),
+            ("ked", "EOS"),
+            ("kll", "LL"),
+            ("ka1", "A1"),
+            ("ka3", "A3"),
+            ("kb2", "B2"),
+            ("kc1", "C1"),
+            ("kc3", "C3"),
+            ("kLFT", "SLEFT"),
+            ("kRIT", "SRIGHT"),
+        ]
+        .into_iter()
+        .map(|(cap, name)| (cap.into(), name.into()))
+        .chain((0..=63).map(|n| (format!("kf{n}"), format!("F{n}"))))
+        {
+            if entry.is_string(cap.as_bytes())
+                && let Some(seq) = entry.get(cap.as_bytes())
+            {
+                self.keypad.insert(seq.clone(), name);
+            }
+        }
+    }
+
     fn input(
         &mut self,
         args: &[&str],
         fds: &Descriptors,
         assign: &mut Vec<(String, Data)>,
+        interruptible: bool,
     ) -> Result<bool> {
         let [name, params @ ..] = args else {
             return Ok(false);
@@ -688,6 +1015,11 @@ impl Screen {
         let mouse = params.len() == 3;
         let mut out = String::new();
         self.refresh(&[name], &mut out);
+        out.push_str(if keypad {
+            "\x1b[?1h\x1b="
+        } else {
+            "\x1b[?1l\x1b>"
+        });
         if mouse {
             out.push_str(if self.motion {
                 "\x1b[?1000l\x1b[?1003h\x1b[?1006h"
@@ -705,12 +1037,20 @@ impl Screen {
             .as_ref()
             .filter(|_| stdin.is_terminal())
             .map(|c| c.lock().unwrap());
-        let mut read = |wait: Option<Duration>| -> std::io::Result<Input> {
-            if let Some(b) = self.pending.pop_front() {
-                return Ok(Input::Byte(b));
-            }
+        let mut read_device = |wait: Option<Duration>| -> std::io::Result<Input> {
             if let Some(t) = term.as_mut() {
-                return t.read(wait);
+                let start = Instant::now();
+                loop {
+                    if interruptible && crate::signals::pending() {
+                        return Ok(Input::Eof);
+                    }
+                    let poll = Duration::from_millis(30);
+                    let remaining = wait.map(|d| d.saturating_sub(start.elapsed()));
+                    let result = t.read(Some(remaining.map_or(poll, |d| d.min(poll))))?;
+                    if result != Input::Timeout || wait.is_some_and(|d| start.elapsed() >= d) {
+                        return Ok(result);
+                    }
+                }
             }
             if let Some(t) = wait
                 && !platform::ready(stdin, t)?
@@ -724,42 +1064,104 @@ impl Screen {
                 Input::Eof
             })
         };
+        let pending = &mut self.pending;
+        let mut read = |pending: &mut std::collections::VecDeque<u8>, wait| {
+            pending
+                .pop_front()
+                .map_or_else(|| read_device(wait), |b| Ok(Input::Byte(b)))
+        };
         let mut bytes = vec![];
-        let mut special = "";
-        match read((timeout >= 0).then(|| Duration::from_millis(timeout as u64)))? {
-            Input::Resize if keypad => special = "RESIZE",
-            Input::Byte(127) if keypad => special = "BACKSPACE",
+        let mut special = String::new();
+        let mut event = None;
+        match read(
+            pending,
+            (timeout >= 0).then(|| Duration::from_millis(timeout as u64)),
+        )? {
+            Input::Resize if keypad => special = "RESIZE".into(),
             Input::Byte(27) if keypad => {
-                let mut raw = Vec::new();
+                let mut raw = vec![27];
                 while raw.len() < 48 {
-                    let Input::Byte(b) = read(Some(Duration::from_millis(30)))? else {
+                    let Input::Byte(b) = read(pending, Some(Duration::from_millis(30)))? else {
                         break;
                     };
                     raw.push(b);
-                    if !matches!(raw[0], b'[' | b'O') || raw.len() > 1 && (0x40..=0x7e).contains(&b)
+                    if self.keypad.contains_key(&raw)
+                        || !(self.keypad.keys().any(|key| key.starts_with(&raw))
+                            || mouse
+                                && (b"\x1b[<".starts_with(&raw)
+                                    || raw.starts_with(b"\x1b[<") && !matches!(b, b'M' | b'm')))
                     {
                         break;
                     }
                 }
-                let seq = std::str::from_utf8(&raw).unwrap_or_default();
-                if mouse && let Some(data) = self.mouse(seq) {
-                    special = "MOUSE";
-                    assign.push((params[2].into(), data))
-                } else if let Some(k) = key(seq) {
-                    special = k
-                } else {
-                    for b in raw.into_iter().rev() {
-                        self.pending.push_front(b)
+                if mouse && let Some(first) = MouseEvent::parse(&raw) {
+                    special = "MOUSE".into();
+                    if first.release {
+                        if self.press.take().is_some_and(|press| press.matches(first)) {
+                            event = Some(first.data("RELEASED"));
+                        }
+                    } else {
+                        self.press = Some(first);
+                        let mut clicks = 0;
+                        if self.delay > 0 && first.code & 96 == 0 {
+                            let interval = Duration::from_millis(self.delay.into());
+                            let mut expected = true;
+                            while clicks < 3 {
+                                let mut next = Vec::new();
+                                let start = Instant::now();
+                                while next.len() < 48 {
+                                    let wait = Some(interval.saturating_sub(start.elapsed()));
+                                    let Input::Byte(b) = read(pending, wait)? else {
+                                        break;
+                                    };
+                                    next.push(b);
+                                    if !(b"\x1b[<".starts_with(&next)
+                                        || next.starts_with(b"\x1b[<"))
+                                        || matches!(b, b'M' | b'm')
+                                    {
+                                        break;
+                                    }
+                                }
+                                if MouseEvent::parse(&next)
+                                    .is_some_and(|e| e.release == expected && first.matches(e))
+                                {
+                                    if expected {
+                                        clicks += 1;
+                                    }
+                                    expected = !expected;
+                                } else {
+                                    for b in next.into_iter().rev() {
+                                        pending.push_front(b);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if clicks > 0 {
+                            self.press = None;
+                        }
+                        event = Some(first.data(
+                            ["PRESSED", "CLICKED", "DOUBLE_CLICKED", "TRIPLE_CLICKED"][clicks],
+                        ));
                     }
-                    bytes.push(27)
+                } else if let Some(k) = self.keypad.get(&raw) {
+                    special.clone_from(k);
+                } else {
+                    for &b in raw[1..].iter().rev() {
+                        pending.push_front(b);
+                    }
+                    bytes.push(27);
                 }
+            }
+            Input::Byte(b) if keypad && self.keypad.contains_key(&[b][..]) => {
+                special.clone_from(&self.keypad[&[b][..]]);
             }
             Input::Byte(b) => {
                 bytes.push(b);
                 while bytes.len() < 4
                     && std::str::from_utf8(&bytes).is_err_and(|e| e.error_len().is_none())
                 {
-                    let Input::Byte(b) = read(Some(Duration::from_millis(30)))? else {
+                    let Input::Byte(b) = read(pending, Some(Duration::from_millis(30)))? else {
                         break;
                     };
                     bytes.push(b)
@@ -772,100 +1174,240 @@ impl Screen {
             Data::Scalar(bytes),
         ));
         if keypad {
-            assign.push((params[1].into(), Data::Scalar(special.as_bytes().to_vec())))
+            assign.push((params[1].into(), Data::Scalar(special.into_bytes())));
+        }
+        if mouse {
+            assign.push((
+                params[2].into(),
+                event.unwrap_or_else(|| array(std::iter::empty::<&str>())),
+            ));
         }
         Ok(true)
     }
 }
 impl Shell<'_> {
+    pub(crate) fn curses_parameter(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "zcurses_colors"
+                | "zcurses_attrs"
+                | "zcurses_keycodes"
+                | "zcurses_windows"
+                | "ZCURSES_COLORS"
+                | "ZCURSES_COLOR_PAIRS"
+        ) && !self.variables.contains_key(name)
+            && self.modules.available('p', name)
+    }
+
+    fn curses_owns_terminal(&self) -> bool {
+        self.modules.curses.console.is_some()
+    }
+
+    pub(crate) fn curses_handles_signal(&self, signal: &str) -> bool {
+        self.curses_owns_terminal() && EXIT_SIGNALS.contains(&signal)
+    }
+
+    pub(crate) fn terminate_curses(&mut self, signal: &str) -> bool {
+        if !self.curses_handles_signal(signal) {
+            return false;
+        }
+        self.restore_curses_terminal();
+        self.last = 1;
+        self.jump = Some(Jump::Exit);
+        true
+    }
+
+    fn restore_curses_terminal(&mut self) {
+        let physical = self.curses_owns_terminal();
+        let screen = Arc::make_mut(&mut self.modules.curses);
+        screen.display = None;
+        screen.end();
+        if physical {
+            let _ = self.sync_curses_signals();
+        }
+    }
+
+    fn sync_curses_signals(&self) -> Result<()> {
+        for signal in EXIT_SIGNALS {
+            self.sync_trap(signal)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_curses(&mut self, fds: &Descriptors) -> Result<()> {
+        let physical = self.curses_owns_terminal();
+        let screen = Arc::make_mut(&mut self.modules.curses);
+        if screen.end() {
+            let result = platform::file(fds, 1).and_then(|mut f| f.write_all(LEAVE.as_bytes()));
+            if result.is_ok() {
+                screen.take_display();
+            } else {
+                screen.display = None;
+            }
+            if physical {
+                self.sync_curses_signals()?;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
     pub(super) fn zcurses(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let Ok(args) = args
-            .iter()
-            .map(|a| std::str::from_utf8(a))
-            .collect::<std::result::Result<Vec<_>, _>>()
-        else {
-            return Ok(1);
+        let valid_character = |arg: &[u8]| {
+            let len = match std::str::from_utf8(arg) {
+                Ok(_) => arg.len(),
+                Err(err) => err.valid_up_to(),
+            };
+            len > 0 && arg[0] != 0
         };
-        let mut dim = |name, default| {
-            self.get(name)
-                .and_then(|v| String::from_utf8(v.scalar()).ok()?.parse::<usize>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(default)
-        };
-        let size = if args == ["init"] {
-            let (cols, rows) = if platform::file(fds, 1)?.is_terminal() {
+        let char_valid = args.last().is_some_and(|arg| valid_character(arg));
+        let args: Vec<_> = args.iter().map(|a| String::from_utf8_lossy(a)).collect();
+        let mut args: Vec<_> = args.iter().map(|a| a.as_ref()).collect();
+        if matches!(args.first(), Some(&("--" | "-"))) {
+            args.remove(0);
+        } else if let Some(opt) = args.first().and_then(|s| s.strip_prefix('-'))
+            && let Some(c) = opt.chars().next()
+        {
+            return Err(Fault {
+                builtin: Some("zcurses"),
+                ..Fault::error(format!("bad option: -{c}"))
+            });
+        }
+        if let ["char", _, ch] = args.as_mut_slice()
+            && !char_valid
+        {
+            *ch = "";
+        }
+        if args.is_empty() {
+            return Err(Fault {
+                builtin: Some("zcurses"),
+                ..Fault::error("not enough arguments")
+            });
+        }
+        let init = args == ["init"] && self.modules.curses.windows.is_empty();
+        let config = if init {
+            let mut dim = |name, default| {
+                self.get(name)
+                    .and_then(|v| std::str::from_utf8(&v.scalar()).ok()?.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(default)
+            };
+            let output = platform::file(fds, 1)?;
+            let (cols, rows) = if output.is_terminal() {
                 Console::default().size().unwrap_or((80, 24))
             } else {
                 (dim("COLUMNS", 80), dim("LINES", 24))
             };
-            Some([rows, cols, 0, 0])
+            let mut entry = self.terminal_entry();
+            // Redirected, embedded sessions can still use the virtual screen
+            // when the host has no terminal description.
+            if entry.values.is_empty() {
+                entry = terminfo::builtin("xterm-256color").unwrap_or_default();
+            }
+            Some(([rows, cols, 0, 0], entry))
         } else {
             None
         };
+
+        let interruptible = self.host.is_some();
+        let physical = self.curses_owns_terminal();
         let screen = Arc::make_mut(&mut self.modules.curses);
         let mut out = String::new();
         let mut assign = vec![];
-        // Recheck the physical dimensions after end. Redirected output keeps
-        // the explicit dimensions of the virtual screen.
-        if !screen.active
-            && !screen.windows.is_empty()
-            && args.first() == Some(&"refresh")
-            && platform::file(fds, 1)?.is_terminal()
-            && let Ok((cols, rows)) = Console::default().size()
-            && screen.resize(rows, cols).is_none()
-        {
-            return Ok(1);
-        }
-        if let Some(size) = size {
-            if screen.windows.is_empty() {
-                if screen.add("stdscr", size, None).is_none() {
-                    return Ok(1);
-                }
-                screen.delay = 166;
+        let mut warnings = vec![];
+        let mut ok = if let Some((size, entry)) = config {
+            if screen.add("stdscr", size, None).is_none() {
+                return Ok(1);
             }
-            if !screen.active {
-                screen.active = true;
-                out.push_str("\x1b[?1049h\x1b[2J")
+            if screen.pairs.is_empty() {
+                screen.capabilities(&entry);
             }
-        } else if args.first() != Some(&"input")
-            && screen.command(&args, &mut out, &mut assign).is_none()
-        {
-            return Ok(1);
-        }
-        // Re-entering snapshots console modes again. The nosave forms retain
-        // the original console guard, including its pre-curses modes.
-        if matches!(
-            args.as_slice(),
-            ["resize", _, _] | ["resize", _, _, "endwin"]
-        ) {
-            screen.console = None;
-        }
-        if screen.active
-            && screen.console.is_none()
-            && platform::file(fds, 1)?.is_terminal()
-            && platform::file(fds, 0)?.is_terminal()
-        {
+            screen.delay = 166;
+            screen.motion = false;
+            screen.active = true;
+            screen.redraw = false;
+            out.push_str("\x1b[?1049h\x1b[2J");
+            true
+        } else if args == ["init"] {
+            true
+        } else {
+            screen
+                .command(&args, &mut out, &mut assign, &mut warnings)
+                .is_some()
+        };
+
+        if init && platform::file(fds, 1)?.is_terminal() && platform::file(fds, 0)?.is_terminal() {
             let mut console = Console::default();
+            console.bracketed_paste(false);
+            #[cfg(unix)]
+            console.cbreak()?;
+            #[cfg(windows)]
             console.enter()?;
             screen.console = Some(Arc::new(Mutex::new(console)));
+            screen.display = Some(Arc::new(Display(Mutex::new(Some(
+                platform::file(fds, 1)?.try_clone()?,
+            )))));
         }
         if !out.is_empty() {
             let result = platform::file(fds, 1).and_then(|mut f| f.write_all(out.as_bytes()));
-            if !screen.active || result.is_err() {
-                screen.console = None;
-                screen.active = false;
-                screen.redraw = true;
+            if result.is_err() {
+                self.restore_curses_terminal();
+                return result.map(|()| 0).map_err(Into::into);
             }
-            result?;
+            if !screen.active {
+                screen.take_display();
+            }
         }
-        if args.first() == Some(&"input") && !screen.input(&args[1..], fds, &mut assign)? {
+        if physical != self.curses_owns_terminal() {
+            self.sync_curses_signals()?;
+        }
+
+        if ok && args.first() == Some(&"input") {
+            let screen = Arc::make_mut(&mut self.modules.curses);
+            if args.len() == 5 && !screen.mouse_supported {
+                warnings.push("current mouse mode is not supported".into());
+                ok = false;
+            } else {
+                match screen.input(&args[1..], fds, &mut assign, interruptible) {
+                    Ok(result) => ok = result,
+                    Err(error) => {
+                        self.restore_curses_terminal();
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if !ok && args.first() == Some(&"input") && interruptible && self.signal_ready() {
+            self.last = 1;
+            self.pending_signals(fds);
+            if self.jump.is_some() {
+                return Ok(self.last);
+            }
+        }
+        for message in warnings {
+            let fault = Fault {
+                builtin: Some("zcurses"),
+                ..Fault::error(message)
+            };
+            self.report_at(fault, fds, self.line);
+        }
+        if !ok {
             return Ok(1);
         }
         for (name, data) in assign {
             if !params::identifier(&name) {
-                return Ok(1);
+                self.abort_expansion();
+                return Err(Fault::error(format!("not an identifier: {name}")));
             }
-            self.assign(&name, data, false, fds)?
+            let array = matches!(data, Data::Array(_));
+            if let Err(error) = self.assign(&name, data, false, fds) {
+                self.abort_expansion();
+                if array && error.message.starts_with("read-only variable: ") {
+                    self.report_at(error, fds, self.line);
+                    return Ok(0);
+                }
+                return Err(error);
+            }
         }
         Ok(0)
     }
@@ -888,7 +1430,7 @@ mod tests {
     fn command(screen: &mut Screen, args: &[&str]) -> Option<Vec<(String, Data)>> {
         let mut out = String::new();
         let mut assigned = Vec::new();
-        screen.command(args, &mut out, &mut assigned)?;
+        screen.command(args, &mut out, &mut assigned, &mut Vec::new())?;
         Some(assigned)
     }
 
@@ -905,7 +1447,11 @@ mod tests {
         assert_eq!(strings(screen.names()), ["stdscr", "child"]);
         assert!(screen.add("child", [1, 1, 0, 0], None).is_none());
         assert!(screen.add("", [1, 1, 0, 0], None).is_none());
-        assert!(screen.add("outside", [1, 1, 4, 0], None).is_none());
+        assert!(
+            screen
+                .add("outside", [1, 1, 4, 0], Some("stdscr"))
+                .is_none()
+        );
         assert!(screen.add("huge", [usize::MAX, 2, 0, 0], None).is_none());
     }
 
@@ -914,6 +1460,7 @@ mod tests {
         let mut screen = Screen::default();
         assert!(command(&mut screen, &["refresh"]).is_none());
         screen.add("stdscr", [4, 6, 0, 0], None).unwrap();
+        screen.capabilities(&terminfo::builtin("xterm").unwrap());
         assert!(
             command(
                 &mut screen,
@@ -930,29 +1477,38 @@ mod tests {
         assert_eq!(name, "cell");
         assert_eq!(strings(data), ["Q", "red/blue", "bold"]);
         assert!(command(&mut screen, &["move", "sub", "2", "0"]).is_none());
-        assert!(command(&mut screen, &["move", "sub", "x", "0"]).is_none());
+        assert!(command(&mut screen, &["move", "sub", "-1", "0"]).is_none());
         assert!(command(&mut screen, &["char", "sub", ""]).is_none());
         assert!(command(&mut screen, &["delwin", "stdscr"]).is_none());
         assert!(command(&mut screen, &["delwin", "sub"]).is_some());
     }
 
     #[test]
-    fn mouse_and_key_sequences() {
-        assert_eq!(key("[A"), Some("UP"));
-        assert_eq!(key("[24~"), Some("F12"));
-        assert_eq!(key(""), None);
-        assert_eq!(key("[25~"), None);
-        let mut screen = Screen::default();
+    fn mouse_sequences() {
         assert_eq!(
-            strings(screen.mouse("[<28;4;7M").unwrap()),
+            strings(MouseEvent::parse(b"\x1b[<28;4;7M").unwrap().data("PRESSED")),
             ["0", "3", "6", "0", "PRESSED1", "SHIFT", "CTRL", "ALT"]
         );
         assert_eq!(
-            strings(screen.mouse("[<64;1;2m").unwrap()),
+            strings(
+                MouseEvent::parse(b"\x1b[<64;1;2m")
+                    .unwrap()
+                    .data("RELEASED")
+            ),
             ["0", "0", "1", "0", "RELEASED4"]
         );
-        for bad in ["", "[<0;0;1M", "[<0;1;0M", "[<0;1;2;3M", "[<x;1;2M"] {
-            assert!(screen.mouse(bad).is_none(), "{bad}");
+        for bad in [
+            "",
+            "\x1b[<0;0;1M",
+            "\x1b[<0;1;0M",
+            "\x1b[<0;1;2;3M",
+            "\x1b[<x;1;2M",
+        ] {
+            assert!(MouseEvent::parse(bad.as_bytes()).is_none(), "{bad}");
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/curses_differential.rs"]
+mod curses_differential;

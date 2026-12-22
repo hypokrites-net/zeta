@@ -55,7 +55,7 @@ fn unreadable_candidate_is_skipped_before_reading_the_definition() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("locked");
     fs::write(&file, "print unexpected").unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::File::open(&file).is_ok() {
         return;
     }

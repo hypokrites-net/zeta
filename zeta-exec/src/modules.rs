@@ -46,12 +46,14 @@ const CATALOG: &[(&str, &[&str], bool)] = &[
         "zsh/curses",
         &[
             "b:zcurses",
-            "p:ZCURSES_WINDOWS",
-            "p:ZCURSES_ATTRS",
-            "p:zcurses_windows",
+            "p:zcurses_colors",
             "p:zcurses_attrs",
+            "p:zcurses_keycodes",
+            "p:zcurses_windows",
+            "p:ZCURSES_COLORS",
+            "p:ZCURSES_COLOR_PAIRS",
         ],
-        true,
+        false,
     ),
     (
         "zsh/datetime",
@@ -1340,6 +1342,9 @@ impl Shell<'_> {
                     return Err(Fault::error(format!("no such module: {named}")));
                 }
                 if removed {
+                    if module == "zsh/curses" {
+                        self.close_curses(fds)?;
+                    }
                     self.note_module_unloaded(module);
                 }
                 // An occupied parameter name prevents installation of its autoload stub.
@@ -1694,7 +1699,6 @@ impl Shell<'_> {
                 self.modules.ftp = Arc::default()
             }
             "zsh/net/tcp" => self.unload_sockets(module),
-            "zsh/curses" => self.modules.curses = Arc::default(),
             "zsh/sched" => self.sched_events.clear(),
             "zsh/example" => {
                 for name in ["exint", "exstr", "exarr"] {

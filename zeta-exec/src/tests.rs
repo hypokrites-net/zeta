@@ -8487,11 +8487,11 @@ num  calls                time                       self            name
 fn zcurses_resize_repaints_and_retains_cells() {
     let (status, out, err) = eval(
         r#"
+        zmodload zsh/curses
         zcurses init >/dev/null
         zcurses resize 2 3 nosave
         zcurses char stdscr X
         zcurses resize 1 2 endwin_nosave
-        zcurses end >/dev/null
         zcurses refresh
         zcurses end >/dev/null
     "#,
@@ -8501,7 +8501,7 @@ fn zcurses_resize_repaints_and_retains_cells() {
     assert_eq!(
         out.matches("\x1b[?1049h\x1b[2J\x1b[1;1H\x1b[0;39;49mX \x1b[0m")
             .count(),
-        2
+        1
     );
 }
 
@@ -8509,12 +8509,13 @@ fn zcurses_resize_repaints_and_retains_cells() {
 fn zcurses_checks_bounds_and_preserves_input() {
     expect(
         r#"
+        TERM=xterm
         zmodload zsh/curses
         zcurses init >/dev/null
         zcurses resize 2 4
-        zcurses addwin outside 2 4 1 1 || print outside
-        zcurses resize 2147483647 2147483647 || print huge
-        zcurses attr stdscr bold bogus || print invalid
+        zcurses addwin outside 2 4 1 1 stdscr 2>&- || print outside
+        zcurses resize 2147483647 2147483647 2>&- || print huge
+        zcurses attr stdscr bold bogus 2>&- || print invalid
         zcurses scroll stdscr on
         zcurses string stdscr 12345678
         zcurses move stdscr 0 0
@@ -8526,44 +8527,43 @@ fn zcurses_checks_bounds_and_preserves_input() {
         zcurses end >/dev/null
         zmodload -u zsh/curses
         zmodload zsh/curses
-        print $#ZCURSES_WINDOWS
+        print $#zcurses_windows
     "#,
         0,
-        "outside\nhuge\ninvalid\n5 default/default\nz\n0\n",
+        "outside\nhuge\ninvalid\n5 default/default bold\nz\n0\n",
     );
-    let (status, _, err) = eval("zmodload zsh/curses; ZCURSES_ATTRS=bad");
+    let (status, _, err) = eval("zmodload zsh/curses; zcurses_attrs=bad");
     assert_ne!(status.last, 0);
-    assert!(err.contains("read-only variable: ZCURSES_ATTRS"), "{err}");
+    assert!(err.contains("read-only variable: zcurses_attrs"), "{err}");
 }
 
 #[test]
 fn zcurses_shared_windows_and_lifetime() {
     expect(
         r#"
+        TERM=xterm
         zmodload zsh/curses
-        print $ZCURSES_ATTRS
-        zcurses refresh || print inactive
+        print $zcurses_attrs
+        zcurses refresh 2>&- || print inactive
         zcurses init >/dev/null
         zcurses addwin panel 4 8 1 2
         zcurses addwin sub 2 3 2 4 panel
-        zcurses delwin panel || print busy
+        zcurses delwin panel 2>&- || print busy
         zcurses move sub 1 1
         zcurses attr sub bold underline red/blue
         zcurses char sub Ω
         zcurses position sub pos
         zcurses move panel 2 3
         zcurses querychar panel
-        zcurses end >/dev/null
-        print $ZCURSES_WINDOWS
+        print $zcurses_windows
         print $pos
         print $reply
-        zcurses init >/dev/null
         zcurses delwin sub && zcurses delwin panel
-        zcurses delwin stdscr || print $zcurses_windows
+        zcurses delwin stdscr 2>&- || print $zcurses_windows
         zcurses end >/dev/null
     "#,
         0,
-        "blink bold dim reverse standout underline\ninactive\nbusy\nstdscr panel sub\n1 1 2 4 2 3\nΩ red/blue bold underline\nstdscr\n",
+        "blink bold dim reverse standout underline\ninactive\nbusy\nstdscr panel sub\n1 2 2 4 2 3\nΩ red/blue bold underline\nstdscr\n",
     );
 }
 
@@ -8571,6 +8571,7 @@ fn zcurses_shared_windows_and_lifetime() {
 fn zcurses_buffered_refresh() {
     expect(
         r#"
+        zmodload zsh/curses
         zcurses init
         zcurses addwin box 1 3 1 2
         zcurses string box ab
@@ -8587,7 +8588,7 @@ fn zcurses_buffered_refresh() {
             "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
             "\x1b[2;5H",
             "\x1b[2;3H\x1b[0;39;49mab \x1b[0m\x1b[2;5H",
-            "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?1049l"
+            "\x1b[?1003l\x1b[?1000l\x1b[?1006l\x1b[?1l\x1b>\x1b[0m\x1b[?1049l"
         ),
     );
 }
@@ -8596,6 +8597,8 @@ fn zcurses_buffered_refresh() {
 fn zcurses_scroll_resize_and_background() {
     expect(
         r#"
+ TERM=xterm-256color
+ zmodload zsh/curses
  zcurses init >/dev/null
  zcurses resize 0 0 || print failed
  zcurses addwin a 3 5 1 1
@@ -8611,7 +8614,7 @@ fn zcurses_scroll_resize_and_background() {
  zcurses querychar a
  zcurses resize 3 4
  zcurses position a pos
- zcurses move a 2 0 || print clipped
+ zcurses move a 3 0 || print clipped
  zcurses end >/dev/null
  print $corner
  print $saved
@@ -8619,7 +8622,7 @@ fn zcurses_scroll_resize_and_background() {
  print $pos
  "#,
         0,
-        "clipped\n┌ default/default\na 128/200 dim\n. 128/200 dim\n0 1 1 1 2 3\n",
+        "clipped\nl default/default\na 128/200 dim\n. 128/200 dim\n0 1 1 1 3 4\n",
     )
 }
 
@@ -8627,11 +8630,13 @@ fn zcurses_scroll_resize_and_background() {
 fn zcurses_timed_keys_and_mouse() {
     expect(
         r#"
+ TERM=xterm
+ zmodload zsh/curses
  zcurses init >/dev/null
  zcurses timeout stdscr 0
  zcurses input stdscr >/dev/null || print empty
  zcurses input stdscr <<<Ω >/dev/null
- zcurses input stdscr c k <<<$'\e[A' >/dev/null
+ zcurses input stdscr c k <<<$'\eOA' >/dev/null
  print "$REPLY:$c:$k"
  zcurses mouse delay 0 +motion
  zcurses input stdscr c k m <<<$'\e[<20;8;3M' >/dev/null

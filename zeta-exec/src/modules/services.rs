@@ -455,7 +455,7 @@ impl Shell<'_> {
             Some(_) => self.modules.table_marks(name),
             None => (false, false),
         };
-        let hidden_special = clock || table.is_some();
+        let hidden_special = clock || table.is_some() || self.curses_parameter(name);
         let kind = match p {
             Some(p) if p.reference_depth.is_some() => "nameref",
             Some(p) => match (&p.number, &p.data) {
@@ -730,8 +730,12 @@ impl Shell<'_> {
             "langinfo" => self.locale_info(),
             "terminfo" => Data::association(self.terminal_entry().values),
             "termcap" => Data::association(self.termcap_caps()),
-            "ZCURSES_WINDOWS" | "zcurses_windows" => self.modules.curses.names(),
-            "ZCURSES_ATTRS" | "zcurses_attrs" => curses::attributes(),
+            "zcurses_windows" => self.modules.curses.names(),
+            "zcurses_attrs" => curses::attributes(),
+            "zcurses_colors" => curses::colors(),
+            "zcurses_keycodes" => curses::keycodes(),
+            "ZCURSES_COLORS" => scalar(self.modules.curses.color_counts().0),
+            "ZCURSES_COLOR_PAIRS" => scalar(self.modules.curses.color_counts().1),
             "mapfile" => Data::association(self.mapfile_scan(false)),
             ".zle.hlgroups" => Data::Association(self.hlgroups.0.clone()),
             ".zle.sgr" => Data::association(
