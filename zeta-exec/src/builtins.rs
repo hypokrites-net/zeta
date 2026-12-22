@@ -2475,6 +2475,18 @@ impl Shell<'_> {
                     }
                     p.hide_special = true;
                     p.unset = true;
+                } else if p.hide_special
+                    && !params::readonly_special(name)
+                    && modules::table_parameter(name).is_none()
+                    && !self
+                        .scopes
+                        .iter()
+                        .rev()
+                        .find_map(|s| s.get(name))
+                        .is_some_and(|s| s.private)
+                {
+                    // Ordinary and shadowed writable parameters omit -h in 5.9.3.
+                    p.hide_special = false;
                 }
                 let mut out = platform::file(fds, 1)?;
                 // zsh makes the zle parameters at the widget's own level.
@@ -2675,7 +2687,6 @@ impl Shell<'_> {
                             data: p.data,
                             number: p.number,
                             numeric_value: p.numeric_value,
-                            unset: p.unset,
                             ..Default::default()
                         }
                     } else if special {
@@ -2823,8 +2834,8 @@ impl Shell<'_> {
                 }
                 p.tied_to = Some((peer.clone(), *sep));
             }
-            p.hide_special = (p.hide_special || flags.contains('h') || kind == "private")
-                && !remove.contains('h');
+            // +h clears the attribute without reconnecting a detached local.
+            p.hide_special |= flags.contains('h') || kind == "private";
             p.hide_value = (p.hide_value || flags.contains('H')) && !remove.contains('H');
             p.tagged = (p.tagged || flags.contains('t')) && !remove.contains('t');
             p.unique = (p.unique || flags.contains('U')) && !remove.contains('U');
