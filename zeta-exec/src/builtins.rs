@@ -4198,6 +4198,17 @@ impl Shell<'_> {
             }
             Condition::Word(w) => {
                 self.cond_line(w);
+                let operator = if w.contains("\\\n") {
+                    std::borrow::Cow::Owned(w.replace("\\\n", ""))
+                } else {
+                    std::borrow::Cow::Borrowed(*w)
+                };
+                if matches!(operator.as_bytes(), [b'-', _]) {
+                    return Err(Fault {
+                        code: 2,
+                        ..Fault::error(format!("unknown condition: {operator}"))
+                    });
+                }
                 let value = self.condition_operand(w, fds)?;
                 self.cond_note(&[b" -n ", &params::declaration_word(&value)]);
                 Ok(!value.is_empty())

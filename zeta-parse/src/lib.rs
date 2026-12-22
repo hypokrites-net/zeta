@@ -560,8 +560,19 @@ impl<'a> Parser<'a> {
                 break;
             }
             let Some(mut item) = self.sublist()? else {
+                let next = self.peek(Command)?;
                 if event {
-                    return Err(self.unexpected(t));
+                    if next.kind == Kind::End
+                        && !self.lex.source[self.lex.pos..next.start]
+                            .trim_start()
+                            .starts_with('#')
+                    {
+                        break;
+                    }
+                    return Err(self.unexpected(next));
+                }
+                if stops == ["}"] && matches!(next.raw, ";" | "\n") {
+                    return Err(self.unexpected(next));
                 }
                 self.separators()?;
                 break;

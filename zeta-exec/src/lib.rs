@@ -1804,9 +1804,13 @@ impl<'a> Shell<'a> {
 
     fn eval_pipeline_inner(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
         let mut info = PipelineInfo::default();
+        if pipe.commands.is_empty() {
+            // No job or pipeline ran, so pipestatus still describes the previous one.
+            self.last = i32::from(pipe.prefix == Some(Prefix::Not));
+            return info;
+        }
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
             (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
-            (_, []) => Ok(vec![0]),
             (_, [cmd]) => {
                 let (code, command_info) = self.command(cmd, fds.clone(), Connected::new(), false);
                 info = command_info;
@@ -1841,7 +1845,7 @@ impl<'a> Shell<'a> {
                 .find(|&v| v != 0)
                 .unwrap_or(0)
         } else {
-            *self.pipeline.last().unwrap()
+            self.pipeline.last().copied().unwrap_or(0)
         };
         self.last = if self.jump == Some(Jump::Unsupported) {
             1
@@ -2315,6 +2319,16 @@ impl<'a> Shell<'a> {
                 condition,
                 body,
             } => {
+                if condition.is_empty() && body.is_empty() {
+                    // No inner command will check for interrupts.
+                    while self.jump.is_none() {
+                        self.pending_signals(fds);
+                        if self.jump.is_none() {
+                            thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    return Ok(self.last);
+                }
                 let mut result = 0;
                 loop {
                     let code = self.condition_list(condition, fds);
@@ -2576,15 +2590,17 @@ impl<'a> Shell<'a> {
                 loop {
                     let mut output = platform::file(fds, 2)?;
                     if let Some(start) = page.take() {
-                        let dimension = |s: &mut Self, key, default| {
-                            s.get(key)
-                                .and_then(|d| {
-                                    String::from_utf8(d.scalar()).ok()?.parse::<usize>().ok()
-                                })
-                                .unwrap_or(default)
+                        let dimension = |key| {
+                            self.current(key)
+                                .numeric_value
+                                .map_or(0, |value| value.integer())
                         };
-                        let columns = dimension(self, "COLUMNS", 80).saturating_sub(1);
-                        let lines = dimension(self, "LINES", 24).saturating_sub(2).max(1);
+                        // With no terminal dimensions the menu uses minimum-width
+                        // cells and can fit entirely on one line.
+                        let columns = usize::try_from(dimension("COLUMNS").saturating_sub(1))
+                            .unwrap_or(usize::MAX);
+                        let lines = usize::try_from(dimension("LINES").saturating_sub(2))
+                            .unwrap_or(usize::MAX);
                         let width = |v: &[u8]| {
                             unicode_width::UnicodeWidthStr::width(
                                 String::from_utf8_lossy(v).as_ref(),
