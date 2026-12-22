@@ -2294,8 +2294,10 @@ impl Shell<'_> {
             }
             let hide_local = new_local && (flags.contains('h') || kind == "private");
             let special = params::readonly_special(name) && !p.hide_special && !hide_local;
-            if special {
-                let integer = matches!(p.number, Numeric::Integer(_));
+            // COLUMNS and LINES are writable, but as fixed in type.
+            let dimension = params::terminal_dimension(name) && !p.hide_special && !hide_local;
+            if special || dimension {
+                let integer = dimension || matches!(p.number, Numeric::Integer(_));
                 let array = matches!(p.data, Data::Array(_));
                 let posix = self.options.contains_id(opt!("posixbuiltins"));
                 let redeclared = posix && kind != "readonly" && !flags.contains('r');
@@ -2311,9 +2313,9 @@ impl Shell<'_> {
                     } else {
                         "can't assign array value to non-array special"
                     })
-                } else if flags.contains('h') {
+                } else if special && flags.contains('h') {
                     Some("can't change parameter attribute")
-                } else if remove.contains('r')
+                } else if special && remove.contains('r')
                     || integer && remove.contains('i')
                     || array && remove.contains('a')
                     || !integer && (flags.contains('i') || kind == "integer")
@@ -2334,7 +2336,7 @@ impl Shell<'_> {
                         ..Fault::error(format!("{name}: {reason}"))
                     });
                 }
-                if value.is_some() || redeclared {
+                if special && (value.is_some() || redeclared) {
                     self.abort_expansion();
                     // Native typeset succeeds in creating the local binding
                     // even though its initializer aborts the command list.

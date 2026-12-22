@@ -2230,22 +2230,23 @@ impl Shell<'_> {
             } else {
                 self.foreground_signal_fds(trap_fds)
             };
-            let Some(fds) = trap_fds else {
-                let code = child.wait_usage(true).and_then(|outcome| {
+            let code = if let Some(fds) = trap_fds {
+                loop {
+                    if let Some(code) = child.wait_usage(false)? {
+                        break Ok(code);
+                    }
+                    if self.signal_ready() {
+                        self.pending_signals(fds);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                child.wait_usage(true).and_then(|outcome| {
                     outcome.ok_or_else(|| io::Error::other("invalid process wait result"))
-                });
-                self.restore_frozen_tty();
-                return code;
+                })
             };
-            loop {
-                if let Some(code) = child.wait_usage(false)? {
-                    break Ok(code);
-                }
-                if self.signal_ready() {
-                    self.pending_signals(fds);
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
+            self.ungrouped_job_ended();
+            code
         } else {
             self.foreground(child, text, trap_fds, |_, state| match state {
                 JobState::Done(code) => code,
@@ -2400,7 +2401,9 @@ impl Shell<'_> {
         #[cfg(unix)]
         drop(tty);
         self.restore_frozen_tty();
-        self.window_stale = true;
+        if id.is_none() {
+            self.refresh_window();
+        }
         Ok(value)
     }
     // The terminal width printjob fits a line of processes into.
@@ -2793,6 +2796,9 @@ impl Shell<'_> {
                                 self.child_trap(fds);
                                 result = finished.exit_status().unwrap();
                                 self.jobs.remove(id);
+                                if name == "fg" && self.options.contains_id(opt!("monitor")) {
+                                    self.refresh_window();
+                                }
                                 break;
                             }
                             state @ JobState::Stopped(sig) => {
@@ -4351,3 +4357,7 @@ mod substitution_routes {
         check_output(&output);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/columns_lines.rs"]
+mod columns_lines;

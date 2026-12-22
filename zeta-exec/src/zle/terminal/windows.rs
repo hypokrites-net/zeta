@@ -185,6 +185,19 @@ impl Console {
             (r.Bottom - r.Top + 1) as usize,
         ))
     }
+    /// The size of the shell's console, also with every stream redirected.
+    pub(crate) fn window() -> Option<(usize, usize)> {
+        let mut console = Self::default();
+        if let Ok(size) = console.dimensions() {
+            return Some(size);
+        }
+        let output = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONOUT$");
+        console.output = Some(output.ok()?);
+        console.dimensions().ok()
+    }
     pub(super) fn input(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
         let input = handle(STD_INPUT_HANDLE);
         let start = Instant::now();

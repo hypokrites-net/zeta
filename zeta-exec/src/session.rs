@@ -257,8 +257,10 @@ impl Shell<'_> {
 }
 impl Interactive {
     /// Allow an external exec to replace the standalone shell on Unix.
+    /// Its terminal is then the one this process runs on.
     pub fn allow_process_replacement(&mut self) {
         self.shell.owns_process = true;
+        self.shell.window_source = Some(zle::Console::window);
     }
     pub fn new(ignore_space: bool) -> io::Result<Self> {
         Self::start(ignore_space, true)
@@ -272,11 +274,13 @@ impl Interactive {
     }
     pub fn start_script_with_options(startup: SessionOptions) -> io::Result<Self> {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, false)?;
+        let window = startup.window;
         s.shell.options.remove_id(opt!("interactive"));
         s.shell.options.remove_id(opt!("hashdirs"));
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
+        s.shell.start_window(window());
         s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
         Ok(s)
     }
@@ -387,6 +391,7 @@ impl Interactive {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
+        let window = startup.window;
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
@@ -411,9 +416,7 @@ impl Interactive {
             s.shell.options.insert_id(opt!("zle"));
             s.shell.modules.resolve('b', "zle");
             // Startup files may lay out a prompt from the terminal's width.
-            if let Ok(size) = zle::Terminal::size(&zle::Console::default()) {
-                s.shell.editor_dimensions(size);
-            }
+            s.shell.start_window(window());
         }
         s.shell.initialize_signals()?;
         s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
@@ -690,6 +693,9 @@ impl Interactive {
     }
 }
 
+/// Reads a terminal's columns and rows. None without a terminal.
+pub(super) type WindowSource = fn() -> Option<(usize, usize)>;
+
 pub struct SessionOptions {
     startup: StartupOptions,
     pub no_cache: bool,
@@ -700,6 +706,8 @@ pub struct SessionOptions {
     login: bool,
     rcs: bool,
     global_rcs: bool,
+    /// Where the shell reads its terminal's size.
+    pub(super) window: WindowSource,
 }
 
 impl StartupOptions {
@@ -713,6 +721,7 @@ impl StartupOptions {
             login,
             rcs,
             global_rcs,
+            window: zle::Console::window,
         }
     }
 }
@@ -856,7 +865,7 @@ impl SessionOptions {
         Self::finish_cli(&script, &source, &name, interactive, &mut state, fds).map_err(io_error)
     }
 
-    fn start_cli(
+    pub(super) fn start_cli(
         self,
         mut state: Runtime,
         name: &str,
@@ -877,6 +886,7 @@ impl SessionOptions {
             state: ShellState::Borrowed(&mut state),
             widget_refresh: None,
         };
+        let window = self.window;
         self.apply(&mut shell, &fds)?;
         if interactive {
             shell.options.insert_id(opt!("interactive"));
@@ -885,6 +895,10 @@ impl SessionOptions {
         shell.worker = Some(env::current_exe()?);
         shell.host = Some(Default::default());
         shell.owns_process = true;
+        if run_startup {
+            shell.start_window(window());
+            shell.window_source = Some(window);
+        }
         if interactive && run_startup {
             shell.initialize_signals()?;
         }
