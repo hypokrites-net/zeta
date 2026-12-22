@@ -22,52 +22,59 @@ pub(crate) fn queue(sig: i32) {
 pub(super) type Host = Arc<Mutex<platform::SignalHandlers>>;
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct Traps(Arc<BTreeMap<String, Vec<u8>>>);
+pub(super) struct Traps {
+    actions: Arc<BTreeMap<String, Vec<u8>>>,
+    aliases: BTreeMap<&'static str, &'static str>,
+}
 
 impl std::ops::Index<&str> for Traps {
     type Output = Vec<u8>;
     fn index(&self, name: &str) -> &Self::Output {
-        &self.0[name]
+        &self.actions[name]
     }
 }
 
 impl Traps {
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.actions.is_empty()
     }
     pub(super) fn contains_key(&self, sig: &str) -> bool {
-        !self.0.is_empty() && self.0.contains_key(sig)
+        !self.actions.is_empty() && self.actions.contains_key(sig)
     }
     pub(super) fn get(&self, sig: &str) -> Option<&Vec<u8>> {
-        if self.0.is_empty() {
+        if self.actions.is_empty() {
             return None;
         }
-        self.0.get(sig)
+        self.actions.get(sig)
     }
     pub(super) fn iter(&self) -> std::collections::btree_map::Iter<'_, String, Vec<u8>> {
-        self.0.iter()
+        self.actions.iter()
     }
     pub(super) fn insert(&mut self, sig: String, body: Vec<u8>) -> Option<Vec<u8>> {
-        Arc::make_mut(&mut self.0).insert(sig, body)
+        self.aliases.remove(sig.as_str());
+        Arc::make_mut(&mut self.actions).insert(sig, body)
     }
     pub(super) fn remove(&mut self, sig: &str) -> Option<Vec<u8>> {
-        if self.0.is_empty() || !self.0.contains_key(sig) {
+        if self.actions.is_empty() || !self.actions.contains_key(sig) {
             return None;
         }
-        Arc::make_mut(&mut self.0).remove(sig)
+        self.aliases.remove(sig);
+        Arc::make_mut(&mut self.actions).remove(sig)
     }
     pub(super) fn retain_by(&mut self, mut keep: impl FnMut(&str, &[u8]) -> bool) {
-        if self.0.is_empty() || self.0.iter().all(|(sig, body)| keep(sig, body)) {
+        if self.actions.is_empty() || self.actions.iter().all(|(sig, body)| keep(sig, body)) {
             return;
         }
-        Arc::make_mut(&mut self.0).retain(|sig, body| keep(sig, body));
+        Arc::make_mut(&mut self.actions).retain(|sig, body| keep(sig, body));
+        self.aliases.retain(|&k, _| self.actions.contains_key(k));
     }
     pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+        self.aliases == other.aliases
+            && (Arc::ptr_eq(&self.actions, &other.actions) || self.actions == other.actions)
     }
     #[cfg(test)]
     pub(super) fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.actions, &other.actions)
     }
 }
 
@@ -84,57 +91,82 @@ fn trap_fn_name<'a>(sig: &str, buf: &'a mut [u8; 16]) -> std::borrow::Cow<'a, [u
 pub(super) const NAMES: &[&str] = &[
     "EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV",
     "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU",
-    "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+    "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "POLL", "PWR", "SYS",
 ];
 pub(super) fn listed_signals() -> impl Iterator<Item = (i32, String)> {
-    let standard = NAMES
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, name)| (i as i32, (*name).into()));
+    let (min, max) = realtime_range();
+    (1..NAMES.len() as i32)
+        .chain(min..=max)
+        .map(|n| (n, signal_name(n).unwrap()))
+}
+
+pub(super) fn signal_name(n: i32) -> Option<String> {
+    if let Some(&name) = NAMES.get(n as usize) {
+        return (n != 0).then(|| name.into());
+    }
+    let (min, max) = realtime_range();
+    if !(min..=max).contains(&n) {
+        return None;
+    }
+    Some(match (n - min, max - n) {
+        (0, _) => "RTMIN".into(),
+        (_, 0) => "RTMAX".into(),
+        (lo, hi) if lo <= hi => format!("RTMIN+{lo}"),
+        (_, hi) => format!("RTMAX-{hi}"),
+    })
+}
+
+fn realtime_range() -> (i32, i32) {
     #[cfg(target_os = "linux")]
     {
-        let min = libc::SIGRTMIN();
-        let max = libc::SIGRTMAX();
-        standard.chain((min..=max).map(move |sig| {
-            let name = if sig == min {
-                "RTMIN".into()
-            } else if sig == max {
-                "RTMAX".into()
-            } else if sig - min <= max - sig {
-                format!("RTMIN+{}", sig - min)
-            } else {
-                format!("RTMAX-{}", max - sig)
-            };
-            (sig, name)
-        }))
+        (libc::SIGRTMIN(), libc::SIGRTMAX())
     }
     #[cfg(not(target_os = "linux"))]
-    standard
-}
-pub(super) fn number(s: &str) -> Result<i32> {
-    let upper = s.to_ascii_uppercase();
-    let name = upper.strip_prefix("SIG").unwrap_or(&upper);
-    let name = match name {
-        "IOT" => "ABRT",
-        "CLD" => "CHLD",
-        "POLL" => "IO",
-        s => s,
-    };
-    name.parse::<usize>()
-        .ok()
-        .filter(|&v| v < NAMES.len())
-        .or_else(|| NAMES.iter().position(|&v| v == name))
-        .map(|v| v as i32)
-        .ok_or_else(|| Fault::error(format!("unknown signal: {s}")))
-}
-fn canonical(s: &[u8]) -> Result<&'static str> {
-    let s = String::from_utf8_lossy(s);
-    match s.as_ref() {
-        "DEBUG" => Ok("DEBUG"),
-        "ZERR" | "ERR" => Ok("ZERR"),
-        _ => Ok(NAMES[number(&s)? as usize]),
+    {
+        (34, 64)
     }
+}
+
+const ALIASES: &[(&str, &str)] = &[
+    ("IOT", "ABRT"),
+    ("CLD", "CHLD"),
+    ("IO", "POLL"),
+    ("ERR", "ZERR"),
+];
+
+// Numeric syntax is handled separately: -s 9, -n 9 and -l 9 are distinct.
+pub(super) fn number(name: &str) -> Option<i32> {
+    let name = ALIASES.iter().find(|p| p.0 == name).map_or(name, |p| p.1);
+    if let Some(n) = NAMES.iter().position(|&s| s == name) {
+        return (n != 0).then_some(n as i32);
+    }
+    let (min, max) = realtime_range();
+    let n = match name {
+        "RTMIN" => min,
+        "RTMAX" => max,
+        s if s.starts_with("RTMIN+") => min.checked_add(s[6..].parse().ok()?)?,
+        s if s.starts_with("RTMAX-") => max.checked_sub(s[6..].parse().ok()?)?,
+        _ => return None,
+    };
+    (min..=max).contains(&n).then_some(n)
+}
+
+fn trap_names() -> impl Iterator<Item = &'static str> {
+    NAMES.iter().copied().chain(["ZERR", "DEBUG"])
+}
+
+// getsigidx is case sensitive. Preserve an alias for listing, but deliver
+// and remove through the canonical signal slot.
+fn trap_name(raw: &[u8]) -> Option<(&'static str, Option<&'static str>)> {
+    let s = std::str::from_utf8(raw).ok()?;
+    if raw.first().is_some_and(u8::is_ascii_digit) {
+        return trap_names().nth(s.parse().ok()?).map(|n| (n, None));
+    }
+    let name = s.strip_prefix("SIG").unwrap_or(s);
+    if let Some(&(alias, canonical)) = ALIASES.iter().find(|p| p.0 == name) {
+        return Some((canonical, Some(alias)));
+    }
+    trap_names().find(|&n| n == name).map(|n| (n, None))
 }
 impl Shell<'_> {
     pub(super) fn signal_pid(&self, fallback: u32) -> u32 {
@@ -204,6 +236,9 @@ impl Shell<'_> {
             .contains_key(trap_fn_name(sig, &mut buf).as_ref())
     }
     pub(super) fn sync_trap(&self, sig: &str) -> Result<()> {
+        if matches!(sig, "KILL" | "STOP") {
+            return Ok(());
+        }
         if let Some(host) = &self.host
             && let Some(n) = NAMES.iter().position(|&s| s == sig)
             && n != 0
@@ -247,7 +282,8 @@ impl Shell<'_> {
     }
     pub(super) fn install_trap(&mut self, name: &str, ignored: bool) -> Result<()> {
         if matches!(name, "KILL" | "STOP") {
-            return Err(Fault::error(format!("cannot trap SIG{name}")));
+            // Keep these entries for listing. The kernel cannot deliver them to a handler.
+            return Ok(());
         }
         if self.options.contains_id(opt!("monitor")) && matches!(name, "TSTP" | "TTIN" | "TTOU") {
             return Err(Fault::error(format!(
@@ -279,24 +315,51 @@ impl Shell<'_> {
         }
         Ok(())
     }
+    // getpermtext prints the parsed list with one command per line. Reuse
+    // the function body printer, removing its single level of indentation.
+    fn trap_text(&self, body: &[u8]) -> Vec<u8> {
+        if body.is_empty() {
+            return vec![];
+        }
+        let source = zeta_parse::decode_source(body);
+        let options = self.parser_options();
+        let Ok(tree) = functions::FunctionTree::compile(&source, source.encoding(), options) else {
+            return body.to_vec();
+        };
+        let f = functions::Function {
+            kind: functions::FunctionKind::Body {
+                location: (self.name.into(), self.line),
+                source: body.into(),
+                tree,
+                options,
+                ksh: false,
+                no_alias: true,
+            },
+            sticky: None,
+            trace: Default::default(),
+        };
+        f.body_text()
+            .split(|&b| b == b'\n')
+            .map(|line| line.strip_prefix(b"\t").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join(&b'\n')
+    }
     pub(super) fn trap_builtin(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
         let Some((action, rest)) = args.split_first() else {
             if !self.has_any_traps() {
                 return Ok(0);
             }
-            for &sig in NAMES.iter().chain(["ZERR", "DEBUG"].iter()) {
+            for sig in trap_names() {
                 if let Some(body) = self.traps.get(sig) {
-                    let quoted = if !body.is_empty()
-                        && body
-                            .iter()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
-                    {
-                        String::from_utf8_lossy(body).into_owned()
-                    } else {
-                        format!("'{}'", String::from_utf8_lossy(body).replace('\'', "'\\''"))
-                    };
-                    writeln!(platform::file(fds, 1)?, "trap -- {quoted} {sig}")?;
+                    let name = self.traps.aliases.get(sig).copied().unwrap_or(sig);
+                    let text = self.trap_text(body);
+                    let quoted =
+                        expansion::display_quoted(&text, true, self.options.contains("rcquotes"));
+                    let mut out = platform::file(fds, 1)?;
+                    out.write_all(b"trap -- ")?;
+                    out.write_all(&quoted)?;
+                    writeln!(out, " {name}")?;
                 } else if self.functions.has_traps() {
                     let ascii = self.ascii_locale();
                     let mut buf = [0u8; 16];
@@ -310,20 +373,32 @@ impl Shell<'_> {
             }
             return Ok(0);
         };
-        let reset = action == b"-" || action.iter().all(u8::is_ascii_digit) && !action.is_empty();
+        let reset = action == b"-" || trap_name(action).is_some();
         let selected = if reset && action != b"-" { args } else { rest };
-        let names = if selected.is_empty() && reset {
-            NAMES.iter().copied().chain(["ZERR", "DEBUG"]).collect()
+        let undefined = |s: &[u8]| Fault {
+            builtin: Some("trap"),
+            ..Fault::error(format!("undefined signal: {}", String::from_utf8_lossy(s)))
+        };
+        if !reset && selected.is_empty() {
+            if action.first().is_some_and(u8::is_ascii_digit) || action.starts_with(b"SIG") {
+                return Err(undefined(action));
+            }
+            return Err(Fault {
+                builtin: Some("trap"),
+                ..Fault::error("signal expected")
+            });
+        }
+        let all;
+        let selected = if selected.is_empty() {
+            all = trap_names()
+                .map(|n| n.as_bytes().to_vec())
+                .collect::<Vec<_>>();
+            &all[..]
         } else {
             selected
-                .iter()
-                .map(|v| canonical(v))
-                .collect::<Result<Vec<_>>>()?
         };
-        if names.is_empty() {
-            return Err(Fault::error("signal required"));
-        }
-        for sig in names {
+        for raw in selected {
+            let (sig, alias) = trap_name(raw).ok_or_else(|| undefined(raw))?;
             if !reset {
                 self.install_trap(sig, action.is_empty())?;
             }
@@ -336,6 +411,9 @@ impl Shell<'_> {
                 self.sync_trap(sig)?;
             } else {
                 self.traps.insert(sig.into(), action.clone());
+                if let Some(alias) = alias {
+                    self.traps.aliases.insert(sig, alias);
+                }
             }
         }
         Ok(0)
@@ -385,7 +463,8 @@ impl Shell<'_> {
     }
 
     fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
-        if self.replaced
+        if matches!(sig, "KILL" | "STOP")
+            || self.replaced
             || self.active_traps == 0 && !self.has_any_traps()
             || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR")
         {
@@ -670,6 +749,20 @@ f"#,
         assert!(!sh.traps.contains_key("TERM"));
         assert!(sh.functions.contains_key(b"TRAPTERM".as_slice()));
         assert_eq!(sh.get("trace").unwrap().scalar(), b"exit7after7");
+    }
+
+    #[test]
+    fn uncatchable_signals_are_listed_but_never_dispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.evaluate(b"trap 'seen=1' KILL STOP", "test", &fds)
+            .unwrap();
+        for sig in ["KILL", "STOP"] {
+            assert!(sh.traps.contains_key(sig));
+            assert!(!sh.dispatch_trap(sig, &fds));
+        }
     }
 
     #[test]
