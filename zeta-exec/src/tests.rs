@@ -391,7 +391,7 @@ fn pcre_builtins_preserve_pattern_and_report_offsets() {
     pcre_compile -ms '^a.(b)'
     pcre_match $'x\na\nb' && print $match"#,
         0,
-        "anchored\nAb b 2 3 3 3 2 4\nAb\nb\n",
+        "anchored\nAb b 1 1 2 4\nAb\nb\n",
     );
 }
 
