@@ -440,11 +440,15 @@ impl Shell<'_> {
     }
 
     pub(crate) fn parameter_names(&self) -> BTreeSet<&str> {
+        let manpath = self.is_path_tie("manpath")
+            && (self.environment.get("MANPATH").is_some()
+                || self.variables.get("MANPATH").is_some_and(|p| !p.unset));
         self.variables
             .keys()
             .map(String::as_str)
             .chain(self.environment.names())
             .chain(SPECIAL_PARAMETERS.iter().copied())
+            .chain(manpath.then_some("manpath"))
             .chain(self.modules.table_names())
             .collect()
     }

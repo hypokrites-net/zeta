@@ -516,6 +516,7 @@ pub(super) struct Prepared {
     pub(super) exec: Option<ExecOptions>,
     pub(super) words: Vec<Vec<u8>>,
     declaration: Vec<Operand>,
+    reserved_declaration: bool,
     pub(super) nullcmd: bool,
     alias: Option<Vec<u8>>,
     login: bool,
@@ -1327,6 +1328,7 @@ impl Shell<'_> {
         let mut words = vec![];
         let mut operands = vec![];
         let mut declaring = false;
+        let mut reserved_declaration = false;
         let mut split_declarations = false;
         let mut alias = None;
         let mut precommand = None;
@@ -1378,14 +1380,18 @@ impl Shell<'_> {
                         operands.extend(fields.into_iter().map(Operand::Word));
                     } else {
                         if pending.is_empty() {
-                            declaring = fields
-                                .first()
-                                .and_then(|f| std::str::from_utf8(&f.bytes).ok())
-                                .is_some_and(|n| {
-                                    !self.disabled.builtins.contains(n.as_bytes())
-                                        && DECLARATIONS.contains(&n)
-                                        || n == "private" && self.declares_private(precommand)
-                                });
+                            reserved_declaration = precommand.is_none()
+                                && DECLARATIONS.contains(w)
+                                && zeta_lex::keyword_bit(w) & !self.disabled.words != 0;
+                            declaring = reserved_declaration
+                                || fields
+                                    .first()
+                                    .and_then(|f| std::str::from_utf8(&f.bytes).ok())
+                                    .is_some_and(|n| {
+                                        !self.disabled.builtins.contains(n.as_bytes())
+                                            && DECLARATIONS.contains(&n)
+                                            || n == "private" && self.declares_private(precommand)
+                                    });
                         }
                         if declaring && !self.options.contains_id(opt!("kshtypeset")) {
                             split_declarations = fields
@@ -1613,14 +1619,17 @@ impl Shell<'_> {
                 }
                 line.push(b' ');
             }
-            self.initialize(name, data, append, fds).inspect_err(|_| {
-                if self.options.contains_id(opt!("posixbuiltins"))
-                    && !self.options.contains_id(opt!("interactive"))
-                    && self.special_builtin(&words, precommand, exec.is_some())
-                {
-                    self.jump = Some(Jump::Exit);
-                }
-            })?;
+            self.initialize(name, data, append, fds)
+                .map_err(|mut error| {
+                    error.keep_command_list &= !words.is_empty();
+                    if self.options.contains_id(opt!("posixbuiltins"))
+                        && !self.options.contains_id(opt!("interactive"))
+                        && self.special_builtin(&words, precommand, exec.is_some())
+                    {
+                        self.jump = Some(Jump::Exit);
+                    }
+                    error
+                })?;
             if !declaring && !words.is_empty()
                 || self.options.contains_id(opt!("allexport"))
                     && !self
@@ -1643,6 +1652,7 @@ impl Shell<'_> {
             exec,
             words,
             declaration,
+            reserved_declaration,
             nullcmd: parts.is_empty(),
             precommand,
             login,
@@ -1715,7 +1725,7 @@ impl Shell<'_> {
         // assignment inherits the status of a substitution in its operands.
         self.substitution_status = None;
         if let Some(name) = cmd.words.first().and_then(|n| std::str::from_utf8(n).ok())
-            && !self.disabled.builtins.contains(name.as_bytes())
+            && (cmd.reserved_declaration || !self.disabled.builtins.contains(name.as_bytes()))
             && (DECLARATIONS.contains(&name)
                 || name == "private"
                     && self.declares_private(cmd.precommand)
@@ -1914,8 +1924,31 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
+        let posix = self.options.contains_id(opt!("posixbuiltins"));
+        let posix_listing = posix && matches!(kind, "export" | "readonly");
+        if posix_listing && !keys.is_empty() {
+            // With operands, POSIX export and readonly ignore -p.
+            flags.retain(|c| c != 'p');
+        }
         if keys.is_empty() {
-            for (name, p) in self.variables.iter() {
+            let inherited = self
+                .environment
+                .names()
+                .filter(|_| kind == "export" && flags.contains('p'));
+            let names: std::collections::BTreeSet<_> = self
+                .variables
+                .keys()
+                .map(String::as_str)
+                .chain(inherited)
+                .collect();
+            for name in names {
+                let inherited;
+                let p = if let Some(p) = self.variables.get(name) {
+                    p
+                } else {
+                    inherited = self.current(name);
+                    &inherited
+                };
                 if p.unset && p.hide_special
                     || flags.contains('p') && params::readonly_special(name) && !p.hide_special
                 {
@@ -1937,17 +1970,51 @@ impl Shell<'_> {
                         continue;
                     }
                     if flags.contains('p') {
+                        if posix_listing
+                            && match p.data {
+                                Data::Array(_) => !flags.contains('a'),
+                                Data::Association(_) => !flags.contains('A'),
+                                Data::Scalar(_) => false,
+                            }
+                        {
+                            continue;
+                        }
                         let mut out = platform::file(fds, 1)?;
-                        out.write_all(&p.declaration(
-                            name,
-                            precision == Some(1),
-                            kind,
-                            self.listed_tied_peer(name, p),
-                        ))?;
+                        if posix_listing {
+                            write!(out, "{kind} ")?;
+                            out.write_all(&p.assignment_text(name, precision == Some(1), false))?;
+                        } else if matches!(kind, "export" | "readonly") {
+                            let p = self.current(name);
+                            let local = self.scopes.iter().any(|scope| scope.contains_key(name));
+                            let command = if local && p.exported {
+                                "local"
+                            } else if p.exported && matches!(p.data, Data::Scalar(_)) {
+                                "export"
+                            } else if !local && !self.scopes.is_empty() {
+                                "typeset -g"
+                            } else {
+                                "typeset"
+                            };
+                            let peer = self.listed_tied_peer(name, &p);
+                            out.write_all(&p.declaration(
+                                name,
+                                precision == Some(1),
+                                command,
+                                peer.as_deref(),
+                            ))?;
+                        } else {
+                            let peer = self.listed_tied_peer(name, p);
+                            out.write_all(&p.declaration(
+                                name,
+                                precision == Some(1),
+                                kind,
+                                peer.as_deref(),
+                            ))?;
+                        }
                         writeln!(out)?;
                         continue;
                     }
-                    if self.options.contains_id(opt!("posixbuiltins")) && kind == "typeset" {
+                    if kind == "typeset" {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         let description = p.type_description(name, local);
                         let mut out = platform::file(fds, 1)?;
@@ -2069,6 +2136,12 @@ impl Shell<'_> {
                     });
                 }
             }
+            if special(scalar).is_some() && sep != b':' {
+                return Err(Fault {
+                    builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                    ..Fault::error("cannot change the join character of special tied parameters")
+                });
+            }
             Some((scalar.clone(), array.clone(), sep))
         } else {
             None
@@ -2084,6 +2157,12 @@ impl Shell<'_> {
                 continue;
             }
             if !params::identifier(name) {
+                if name.starts_with('{') && name.ends_with('}') {
+                    return Err(Fault {
+                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                        ..Fault::error(format!("not valid in this context: {name}"))
+                    });
+                }
                 return Err(Fault::error(format!("not an identifier: {name}")));
             }
             // A module's clock special lives outside `variables`; its hide flag
@@ -2153,13 +2232,18 @@ impl Shell<'_> {
                     "typeset"
                 };
                 let peer = self.listed_tied_peer(name, &p);
-                out.write_all(&p.declaration(name, precision == Some(1), command, peer))?;
+                out.write_all(&p.declaration(
+                    name,
+                    precision == Some(1),
+                    command,
+                    peer.as_deref(),
+                ))?;
                 writeln!(out)?;
                 continue;
             }
             let global = flags.contains('g')
                 || kind == "export"
-                || kind == "readonly" && self.options.contains_id(opt!("posixbuiltins"))
+                || kind == "readonly" && posix
                 || !matches!(kind, "local" | "private")
                     && flags.contains('x')
                     && !remove.contains('g')
@@ -2265,8 +2349,19 @@ impl Shell<'_> {
                 continue;
             }
             let mut declare_unset = value.is_none()
-                && self.options.contains_id(opt!("typesettounset"))
+                && (kind == "readonly" && posix
+                    || self.options.contains_id(opt!("typesettounset")))
                 && self.get(name).is_none();
+            // Unset can leave an empty local slot to keep the outer binding
+            // hidden. A new ordinary declaration starts with fresh attributes.
+            if p.unset
+                && p.hide_special
+                && !p.declared
+                && table.is_none()
+                && !self.private_needs_hide(name, &Parameter::default())
+            {
+                p = Parameter::default();
+            }
             if flags.contains('n') && target != name {
                 return Err(Fault::error(format!(
                     "{target}: reference variable cannot be an array"
@@ -2324,12 +2419,13 @@ impl Shell<'_> {
             }
             let numeric_declaration =
                 flags.contains(['i', 'F', 'E']) || matches!(kind, "integer" | "float");
+            let readonly = kind == "readonly" || flags.contains('r');
             if p.readonly
                 && !special
                 && (value.is_some()
                     || remove.contains(['r', 'i', 'F', 'E'])
                     || numeric_declaration
-                    || flags.contains(['a', 'A', 'T', 'n']))
+                    || flags.contains(['a', 'A', 'n']))
             {
                 return Err(Fault::error(format!("read-only variable: {name}")));
             }
@@ -2409,19 +2505,44 @@ impl Shell<'_> {
                 declare_unset = false;
             }
             if let Some((scalar, array, sep)) = &tie {
-                if name == scalar && p.tied_to.is_some() && !matches!(p.data, Data::Scalar(_)) {
-                    return Err(Fault {
-                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
-                        ..Fault::error(format!("already tied as non-scalar: {name}"))
-                    });
+                let peer = if name == array { scalar } else { array };
+                if let Some((previous, separator)) = &p.tied_to {
+                    if name == scalar && !matches!(p.data, Data::Scalar(_)) {
+                        return Err(Fault {
+                            builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                            ..Fault::error(format!("already tied as non-scalar: {name}"))
+                        });
+                    }
+                    if previous != peer {
+                        let role = if name == scalar { "scalar" } else { "array" };
+                        return Err(Fault {
+                            builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                            ..Fault::error(format!("can't tie already tied {role}: {name}"))
+                        });
+                    }
+                    if p.readonly && separator != sep {
+                        return Err(Fault::error(format!("read-only variable: {name}")));
+                    }
                 }
                 if name == array {
-                    let val = self.current(scalar).data.scalar();
-                    p.data = Data::Array(val.split(|c| c == sep).map(<[u8]>::to_vec).collect());
-                    p.tied_to = Some((scalar.clone(), *sep));
-                } else {
-                    p.tied_to = Some((array.clone(), *sep));
+                    if readonly && value.is_some() {
+                        self.abort_expansion();
+                        return Err(Fault::error(format!("read-only variable: {name}")));
+                    }
+                    // A multi-element array keeps its fields when the join character
+                    // changes. A scalar with no old separator can be split anew.
+                    let keep_fields = matches!((&p.data, &p.tied_to),
+                        (Data::Array(fields), Some((_, old_sep))) if fields.len() != 1 || old_sep == sep);
+                    if !keep_fields {
+                        let val = self.current(scalar).data.scalar();
+                        p.data = Data::Array(if val.is_empty() {
+                            Vec::new()
+                        } else {
+                            val.split(|c| c == sep).map(<[u8]>::to_vec).collect()
+                        });
+                    }
                 }
+                p.tied_to = Some((peer.clone(), *sep));
             }
             p.hide_special = (p.hide_special || flags.contains('h') || kind == "private")
                 && !remove.contains('h');
@@ -2490,7 +2611,6 @@ impl Shell<'_> {
             if remove.contains('x') {
                 p.exported = false;
             }
-            let readonly = kind == "readonly" || flags.contains('r');
             if declare_unset || p.unset && value.is_none() {
                 p.readonly |= readonly;
                 p.unset = true;
@@ -2517,6 +2637,9 @@ impl Shell<'_> {
                 }
                 let (frozen, _) = self.modules.table_marks(name);
                 self.modules.mark_table(name, frozen, p.unique);
+            } else if tie.as_ref().is_some_and(|(scalar, _, _)| name == scalar) {
+                // The array definition supplies the new fields for the pair.
+                self.store_single(name, p)?;
             } else {
                 self.store_param(name, p, fds)?;
             }
@@ -2534,7 +2657,12 @@ impl Shell<'_> {
                 let (_, unique) = self.modules.table_marks(name);
                 self.modules.mark_table(name, true, unique);
             } else if readonly {
-                self.variables.get_mut(name).unwrap().readonly = true;
+                let storage = if self.variables.contains_key(name) {
+                    name
+                } else {
+                    params::path_scalar(name).unwrap_or(name)
+                };
+                self.variables.get_mut(storage).unwrap().readonly = true;
             }
         }
         Ok(status)
@@ -6035,3 +6163,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/p7_dev_fd.rs"]
 mod p7_dev_fd;
+
+#[cfg(test)]
+#[path = "tests/p6b_listings.rs"]
+mod p6b_listings;
