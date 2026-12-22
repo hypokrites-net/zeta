@@ -1644,63 +1644,6 @@ fn perform<T: Terminal>(
     e.last = w;
     Ok(true)
 }
-// ConPTY answers DA1 locally, before the host has even seen the forwarded
-// queries. Only its initial reply is local. A subsequent DA1 still ends the
-// exchange, and a submitted line must leave later input for its own widgets.
-#[cfg(windows)]
-struct ConsoleQuery<'a> {
-    term: &'a mut dyn Terminal,
-    pending: std::collections::VecDeque<Input>,
-    first: bool,
-    local: bool,
-    submitted: bool,
-}
-
-#[cfg(windows)]
-impl Terminal for ConsoleQuery<'_> {
-    fn enter(&mut self) -> io::Result<()> {
-        self.term.enter()
-    }
-    fn restore(&mut self) -> io::Result<()> {
-        self.term.restore()
-    }
-    fn size(&self) -> io::Result<(usize, usize)> {
-        self.term.size()
-    }
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.term.write(bytes)
-    }
-    fn read(&mut self, timeout: Option<Duration>) -> io::Result<Input> {
-        const DA: &[u8] = b"\x1b[?61;6;7;21;22;23;24;28;32;42c";
-        if let Some(event) = self.pending.pop_front() {
-            return Ok(event);
-        }
-        if self.submitted {
-            return Ok(Input::Timeout);
-        }
-        let start = std::time::Instant::now();
-        let remaining = || timeout.map(|d| d.saturating_sub(start.elapsed()));
-        if std::mem::take(&mut self.first) {
-            for &expected in DA {
-                let event = loop {
-                    match self.term.read(remaining())? {
-                        Input::Resize => continue,
-                        event => break event,
-                    }
-                };
-                self.pending.push_back(event);
-                if event != Input::Byte(expected) {
-                    return Ok(self.pending.pop_front().unwrap());
-                }
-            }
-            self.pending.clear();
-            self.local = true;
-        }
-        let event = self.term.read(remaining())?;
-        self.submitted = self.local && matches!(event, Input::Byte(b'\r' | b'\n'));
-        Ok(event)
-    }
-}
 
 impl Interactive {
     /// Run one interactive shell on the provided terminal; restore cooked modes
@@ -1783,22 +1726,7 @@ impl Interactive {
                 term.bracketed_paste(!extensions.iter().any(|s| s == b"-bracketed-paste"));
                 term.enter()?;
                 if std::mem::take(&mut query) {
-                    #[cfg(windows)]
-                    let term = &mut ConsoleQuery {
-                        term,
-                        pending: Default::default(),
-                        first: true,
-                        local: false,
-                        submitted: false,
-                    };
                     terminal::query(term, &mut self.shell, &self.fds, &mut decoder, extensions)?;
-                    #[cfg(windows)]
-                    // A deadline can expire in the middle of a nonmatching prefix.
-                    for event in term.pending.drain(..).rev() {
-                        if let Input::Byte(b) = event {
-                            decoder.push(&[b]);
-                        }
-                    }
                 }
                 let size = term.size()?;
                 self.shell.editor_dimensions(size);

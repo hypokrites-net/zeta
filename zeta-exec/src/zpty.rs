@@ -162,13 +162,26 @@ enum StartupPhase {
 #[derive(Default)]
 struct ConsoleOutput {
     phase: StartupPhase,
+    shutdown: Option<Vec<u8>>,
     held: Vec<u8>,
     ready: VecDeque<u8>,
     cursor: ConsoleCursor,
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn replay_console_output(wire: &[u8]) -> Vec<u8> {
+    let mut output = ConsoleOutput::default();
+    for &byte in wire {
+        output.push(byte);
+    }
+    output.eof();
+    output.ready.into()
+}
+
 #[cfg(windows)]
 impl ConsoleOutput {
+    const SHUTDOWN: &[u8] = b"\x1b[?9001l\x1b[?1004l";
+
     fn done(&self) -> bool {
         matches!(self.phase, StartupPhase::Done)
     }
@@ -181,6 +194,23 @@ impl ConsoleOutput {
     }
 
     fn push(&mut self, byte: u8) {
+        // Only a console that enabled both modes at startup owns their
+        // reset at EOF. Replay partial matches and in-band resets verbatim.
+        if let Some(pending) = &self.shutdown
+            && (byte == 0x1b || !pending.is_empty())
+        {
+            let mut held = self.shutdown.take().unwrap();
+            held.push(byte);
+            while !Self::SHUTDOWN.starts_with(&held) {
+                self.paint(held.remove(0));
+            }
+            self.shutdown = Some(held);
+            return;
+        }
+        self.paint(byte);
+    }
+
+    fn paint(&mut self, byte: u8) {
         const SCREEN: &[u8] = b"\x1b[?9001h\x1b[?1004h\x1b[?25l\x1b[2J\x1b[m\x1b[";
         const TITLE: &[u8] = b"\x1b]0;";
         const HIDE: &[u8] = b"\x1b[?25l";
@@ -204,6 +234,7 @@ impl ConsoleOutput {
                         return;
                     }
                     if byte == b'H' {
+                        self.shutdown = Some(Vec::new());
                         self.cursor.csi(&self.held[SCREEN.len()..]);
                         self.phase = StartupPhase::Title;
                         self.held.clear();
@@ -253,8 +284,19 @@ impl ConsoleOutput {
     }
 
     fn eof(&mut self) {
+        if let Some(held) = self.shutdown.take()
+            && held != Self::SHUTDOWN
+        {
+            for byte in held {
+                self.paint(byte);
+            }
+        }
         self.finish();
         self.ready.extend(self.cursor.escape.drain(..));
+        self.ready.extend(std::iter::repeat_n(
+            b' ',
+            std::mem::take(&mut self.cursor.spaces),
+        ));
     }
 }
 
@@ -265,6 +307,8 @@ struct ConsoleCursor {
     col: usize,
     escape: Vec<u8>,
     gap: Option<(usize, usize)>, // CRLFs and tabs pending the next painted byte
+    spaces: usize,
+    hidden: bool,
     string: Option<u8>,
     string_esc: bool,
     utf8: Vec<u8>,
@@ -284,9 +328,27 @@ impl ConsoleCursor {
             return;
         }
         if let Some((lines, tabs)) = self.gap.take() {
+            // CUP to the left margin followed by spaces and CR erases
+            // cells. It doesn't print the skipped rows. Wait at most one
+            // row to distinguish this from indented text.
+            if self.hidden
+                && lines > 0
+                && tabs == 0
+                && byte == b' '
+                && self.spaces < platform::Pty::COLUMNS
+            {
+                self.gap = Some((lines, tabs));
+                self.spaces += 1;
+                self.text(byte);
+                return;
+            }
+            let spaces = std::mem::take(&mut self.spaces);
             // A move followed by paint can encode whitespace. A cursor
             // restore (followed by a control) remains a terminal sequence.
-            if byte >= b' ' && byte != 0x7f {
+            if spaces > 0 && byte == b'\r' {
+                out.push_back(b'\r');
+                self.escape.clear();
+            } else if spaces > 0 || byte >= b' ' && byte != 0x7f {
                 for _ in 0..lines {
                     out.extend(b"\r\n");
                 }
@@ -295,6 +357,7 @@ impl ConsoleCursor {
             } else {
                 out.extend(self.escape.drain(..));
             }
+            out.extend(std::iter::repeat_n(b' ', spaces));
         }
         if !self.escape.is_empty() {
             let is_csi = self.escape.get(1) == Some(&b'[');
@@ -371,6 +434,9 @@ impl ConsoleCursor {
     }
 
     fn csi(&mut self, sequence: &[u8]) -> Option<(usize, usize)> {
+        if matches!(sequence, b"?25l" | b"?25h") {
+            self.hidden = sequence == b"?25l";
+        }
         let (&command, params) = sequence.split_last()?;
         if !params.iter().all(|b| b.is_ascii_digit() || *b == b';') {
             return None;
