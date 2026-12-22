@@ -558,7 +558,6 @@ impl Shell<'_> {
             } else {
                 BTreeMap::new()
             }),
-            #[cfg(not(windows))]
             "usergroups" => Data::association(platform::user_groups()),
             "reswords" | "dis_reswords" => {
                 let disabled = name == "dis_reswords";

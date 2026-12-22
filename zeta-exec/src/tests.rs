@@ -10684,17 +10684,18 @@ fn userdirs_and_usergroups_show_the_system_accounts() {
         let own = platform::id_name(platform::identity("EGID"), true);
         assert!(own.is_none_or(|own| groups.contains_key(own.as_bytes())));
     }
-    // Windows has no numeric group ids, so the feature is not offered there.
     #[cfg(windows)]
     {
         assert_eq!(
             homes.len(),
             usize::from(std::env::var_os("USERNAME").is_some())
         );
-        assert_eq!(p.session.shell.get("usergroups"), None);
-        assert_eq!(p.eval("zmodload -F zsh/parameter p:usergroups"), 1);
     }
 }
+
+#[cfg(windows)]
+#[path = "tests/windows_modules.rs"]
+mod windows_modules;
 
 #[test]
 fn restoring_one_binding_uses_scalar_storage_and_special_state() {

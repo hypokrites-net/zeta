@@ -1,6 +1,6 @@
 //! Windows projection for the owner and write tests in compaudit.
 use super::*;
-use std::os::windows::fs::OpenOptionsExt;
+use std::{collections::BTreeMap, os::windows::fs::OpenOptionsExt, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_TOKEN, LocalFree},
     Security::{
@@ -13,20 +13,143 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
 };
 
-pub(crate) fn identity(_: &str) -> u32 {
-    1
+pub(crate) fn identity(name: &str) -> u32 {
+    if matches!(name, "GID" | "EGID") {
+        primary_group()
+    } else {
+        1
+    }
 }
-pub(crate) fn identity_name(name: &[u8], _: bool) -> Option<u32> {
+pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
+    if group {
+        return token_groups()
+            .iter()
+            .find_map(|(key, &id)| key.as_bytes().eq_ignore_ascii_case(name).then_some(id));
+    }
     env::var_os("USERNAME")
         .filter(|s| s.as_encoded_bytes().eq_ignore_ascii_case(name))
         .map(|_| 1)
 }
 pub(crate) fn id_name(id: u32, group: bool) -> Option<String> {
-    if !group && id == 1 {
+    if group {
+        token_groups()
+            .iter()
+            .find_map(|(name, &rid)| (rid == id).then(|| name.clone()))
+    } else if id == 1 {
         env::var("USERNAME").ok()
     } else {
         None
     }
+}
+
+pub(crate) fn user_groups() -> BTreeMap<Vec<u8>, Vec<u8>> {
+    token_groups()
+        .iter()
+        .map(|(name, id)| (name.as_bytes().to_vec(), id.to_string().into_bytes()))
+        .collect()
+}
+
+fn primary_group() -> u32 {
+    static RID: OnceLock<u32> = OnceLock::new();
+    *RID.get_or_init(|| {
+        read_token(TokenPrimaryGroup)
+            .ok()
+            // SAFETY: the primary group SID lives in the token buffer.
+            .and_then(|buf| unsafe {
+                relative_id((*buf.as_ptr().cast::<TOKEN_PRIMARY_GROUP>()).PrimaryGroup)
+            })
+            .unwrap_or(1)
+    })
+}
+
+fn token_groups() -> &'static BTreeMap<String, u32> {
+    static GROUPS: OnceLock<BTreeMap<String, u32>> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let mut groups = BTreeMap::new();
+        if let Ok(buf) = read_token(TokenGroups) {
+            let base = buf.as_ptr().cast::<TOKEN_GROUPS>();
+            let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+            // SAFETY: GetTokenInformation supplies an aligned buffer with the
+            // group count followed by that many SID_AND_ATTRIBUTES records.
+            let entries = unsafe {
+                let count = (*base).GroupCount as usize;
+                let ptr = buf.as_ptr().cast::<u8>().add(offset).cast();
+                std::slice::from_raw_parts::<SID_AND_ATTRIBUTES>(ptr, count)
+            };
+            for entry in entries {
+                // Exclude the logon-session SID and the token's integrity label.
+                const LOGON_ID: u32 = 0xC000_0000;
+                const INTEGRITY: u32 = 0x20;
+                if entry.Attributes & LOGON_ID == LOGON_ID || entry.Attributes & INTEGRITY != 0 {
+                    continue;
+                }
+                // SAFETY: the token buffer owns the SID for this call.
+                if let Some((name, rid)) = unsafe { named_group(entry.Sid) } {
+                    groups.insert(name, rid);
+                }
+            }
+        }
+        if let Ok(buf) = read_token(TokenPrimaryGroup) {
+            // SAFETY: the primary group SID lives in the token buffer.
+            if let Some((name, rid)) =
+                unsafe { named_group((*buf.as_ptr().cast::<TOKEN_PRIMARY_GROUP>()).PrimaryGroup) }
+            {
+                groups.insert(name, rid);
+            }
+        }
+        groups
+    })
+}
+
+// SAFETY: sid points to a valid SID for the duration of the call.
+unsafe fn relative_id(sid: PSID) -> Option<u32> {
+    unsafe {
+        let count = *GetSidSubAuthorityCount(sid);
+        Some(*GetSidSubAuthority(sid, u32::from(count.checked_sub(1)?)))
+    }
+}
+
+// SAFETY: sid points to a valid SID for the duration of the call.
+unsafe fn named_group(sid: PSID) -> Option<(String, u32)> {
+    let (mut name_len, mut domain_len, mut use_kind) = (0, 0, 0);
+    unsafe {
+        LookupAccountSidW(
+            ptr::null(),
+            sid,
+            ptr::null_mut(),
+            &mut name_len,
+            ptr::null_mut(),
+            &mut domain_len,
+            &mut use_kind,
+        );
+    }
+    if name_len == 0 {
+        return None;
+    }
+    let mut name = vec![0; name_len as usize];
+    let mut domain = vec![0; domain_len as usize];
+    if unsafe {
+        LookupAccountSidW(
+            ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut use_kind,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&name[..name_len as usize]);
+    let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+    let name = if domain.is_empty() {
+        name
+    } else {
+        format!("{domain}\\{name}")
+    };
+    Some((name, unsafe { relative_id(sid)? }))
 }
 struct Descriptor(PSECURITY_DESCRIPTOR);
 impl Drop for Descriptor {

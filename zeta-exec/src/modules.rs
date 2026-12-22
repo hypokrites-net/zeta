@@ -176,8 +176,6 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
             "p:reswords",
             "p:saliases",
             "p:userdirs",
-            // Windows accounts have no numeric group ids to report.
-            #[cfg(not(windows))]
             "p:usergroups",
         ],
         true,
@@ -2215,7 +2213,6 @@ mod tests {
             ("reswords", "array-readonly-hide-hideval-special"),
             ("saliases", "association-hide-hideval-special"),
             ("userdirs", "association-readonly-hide-hideval-special"),
-            #[cfg(not(windows))]
             ("usergroups", "association-readonly-hide-hideval-special"),
         ];
         let names: String = expected
