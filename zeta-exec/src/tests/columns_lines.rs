@@ -167,8 +167,8 @@ fn a_command_string_starts_with_the_size_of_the_terminal() {
         let state = crate::runtime_from_environment("zsh", cwd, &[], environment);
         let mut options = StartupOptions::default().session(false, false, false);
         options.window = window;
-        let (state, _) = options
-            .start_cli(state, "zsh", interactive, None, true)
+        let (state, _, _) = options
+            .start_cli(state, "zsh", interactive, None, true, || Ok(None::<()>))
             .unwrap();
         assert!(state.window_source.is_some());
         let (_, out, err) = eval_in(

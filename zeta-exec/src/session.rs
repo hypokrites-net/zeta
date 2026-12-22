@@ -16,6 +16,7 @@ pub enum InputResult {
 pub struct Interactive {
     pub(super) shell: Shell<'static>,
     pub(super) fds: Descriptors,
+    terminal: Option<platform::ShellTerminal>,
 }
 static EMPTY: Script<'static> = Script {
     list: Vec::new(),
@@ -280,6 +281,9 @@ impl Interactive {
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
+        s.terminal = s
+            .shell
+            .acquire_job_terminal(|| platform::start_monitor(false))?;
         s.shell.start_window(window());
         s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
         Ok(s)
@@ -394,7 +398,10 @@ impl Interactive {
         let window = startup.window;
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
-        startup.apply(&mut s.shell, &s.fds)?;
+        startup.apply_with_monitor_default(&mut s.shell, &s.fds, true)?;
+        s.terminal = s
+            .shell
+            .acquire_job_terminal(|| platform::start_monitor(true))?;
         let mode = s
             .shell
             .get("VISUAL")
@@ -405,14 +412,6 @@ impl Interactive {
             s.shell.keymaps.vi();
         }
         if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            #[cfg(unix)]
-            let monitor = platform::start_monitor()?;
-            #[cfg(windows)]
-            let monitor = true;
-            if monitor {
-                s.shell.options.insert_id(opt!("monitor"));
-                s.shell.options.insert_id(opt!("notify"));
-            }
             s.shell.options.insert_id(opt!("zle"));
             s.shell.modules.resolve('b', "zle");
             // Startup files may lay out a prompt from the terminal's width.
@@ -450,7 +449,11 @@ impl Interactive {
         shell
             .history_settings()
             .map_err(|e| io::Error::other(e.message))?;
-        Ok(Self { shell, fds })
+        Ok(Self {
+            shell,
+            fds,
+            terminal: None,
+        })
     }
     /// Independent handle at the same input offset used by read and child commands.
     pub fn stdin(&self) -> io::Result<std::fs::File> {
@@ -728,8 +731,20 @@ impl StartupOptions {
 
 impl SessionOptions {
     pub(super) fn apply(self, shell: &mut Shell<'_>, fds: &Descriptors) -> io::Result<()> {
+        self.apply_with_monitor_default(shell, fds, false)
+    }
+
+    fn apply_with_monitor_default(
+        self,
+        shell: &mut Shell<'_>,
+        fds: &Descriptors,
+        monitor_default: bool,
+    ) -> io::Result<()> {
         shell.no_cache = self.no_cache;
         self.startup.apply(shell, fds)?;
+        if monitor_default {
+            shell.options.insert_id(opt!("monitor"));
+        }
         for (name, value) in [
             ("posixbuiltins", self.posix_builtins),
             ("shwordsplit", self.sh_word_split),
@@ -740,8 +755,9 @@ impl SessionOptions {
                 .map_err(|e| io::Error::other(e.message))?;
         }
         for (name, enabled) in &self.options {
+            // MONITOR is a request until CLI startup checks for a controlling tty.
             shell
-                .option(name, *enabled)
+                .option_with_tty(name, *enabled, || true)
                 .map_err(|e| io::Error::other(e.message))?;
         }
         if self.login {
@@ -783,7 +799,10 @@ impl SessionOptions {
             CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
             CliInput::Stdin => None,
         };
-        let (mut state, fds) = self.start_cli(state, name, interactive, input_parameter, true)?;
+        let (mut state, fds, _terminal) =
+            self.start_cli(state, name, interactive, input_parameter, true, || {
+                platform::start_monitor(interactive)
+            })?;
         state.file_input = input == CliInput::Script;
         if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
             state.eval_context = vec!["cmdarg".into()];
@@ -810,13 +829,14 @@ impl SessionOptions {
         let io_error = |e: io::Error| (1, e.to_string());
         let name = file.to_string_lossy();
         let state = new_runtime(&name, env::current_dir().map_err(io_error)?, args);
-        let (mut state, fds) = self
+        let (mut state, fds, _terminal) = self
             .start_cli(
                 state,
                 &name,
                 interactive,
                 Some(("ZSH_SCRIPT", file.as_encoded_bytes().to_vec())),
                 inspect.is_none(),
+                || platform::start_monitor(interactive),
             )
             .map_err(io_error)?;
         if matches!(state.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
@@ -865,14 +885,15 @@ impl SessionOptions {
         Self::finish_cli(&script, &source, &name, interactive, &mut state, fds).map_err(io_error)
     }
 
-    pub(super) fn start_cli(
+    pub(super) fn start_cli<T>(
         self,
         mut state: Runtime,
         name: &str,
         interactive: bool,
         input_parameter: Option<(&str, Vec<u8>)>,
         run_startup: bool,
-    ) -> io::Result<(Runtime, Descriptors)> {
+        start_monitor: impl FnOnce() -> io::Result<Option<T>>,
+    ) -> io::Result<(Runtime, Descriptors, Option<T>)> {
         let mut fds = platform::inherited()?;
         let mut shell = Shell {
             script: &EMPTY,
@@ -887,7 +908,7 @@ impl SessionOptions {
             widget_refresh: None,
         };
         let window = self.window;
-        self.apply(&mut shell, &fds)?;
+        self.apply_with_monitor_default(&mut shell, &fds, interactive && run_startup)?;
         if interactive {
             shell.options.insert_id(opt!("interactive"));
             shell.options.insert_id(opt!("hashdirs"));
@@ -895,10 +916,14 @@ impl SessionOptions {
         shell.worker = Some(env::current_exe()?);
         shell.host = Some(Default::default());
         shell.owns_process = true;
-        if run_startup {
+        let terminal = if run_startup {
+            let terminal = shell.acquire_job_terminal(start_monitor)?;
             shell.start_window(window());
             shell.window_source = Some(window);
-        }
+            terminal
+        } else {
+            None
+        };
         if interactive && run_startup {
             shell.initialize_signals()?;
         }
@@ -912,7 +937,7 @@ impl SessionOptions {
         if run_startup {
             shell.startup_files(&mut fds, Path::new("/etc"))?;
         }
-        Ok((state, fds))
+        Ok((state, fds, terminal))
     }
 
     fn finish_cli(
@@ -963,6 +988,10 @@ impl SessionOptions {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/monitor_ic.rs"]
+mod monitor_ic_tests;
 
 #[cfg(test)]
 #[path = "tests/stdin_parse_error.rs"]

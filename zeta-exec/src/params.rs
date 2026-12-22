@@ -2568,7 +2568,7 @@ impl Shell<'_> {
                         && matches!(param.numeric_value, Some(arithmetic::Number::Int(..=0))) =>
                 {
                     if let (Numeric::Integer(base), Some((cols, rows))) =
-                        (param.number, self.window)
+                        (param.number, self.window.map(crate::zle::drawing_size))
                     {
                         let n = (if name == "COLUMNS" { cols } else { rows }) as i64;
                         param.numeric_value = Some(arithmetic::Number::Int(n));

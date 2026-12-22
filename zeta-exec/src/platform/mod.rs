@@ -98,9 +98,15 @@ pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
 pub(crate) use os::{check_access, file_access, id_name, identity, identity_name};
 #[cfg(unix)]
 pub(crate) use unix::{
-    exit_continuation, fork_continuation, fork_substitution, release_worker_descriptors,
-    set_user_id, single_threaded, start_monitor, substitution_fd,
+    ShellTerminal, exit_continuation, fork_continuation, fork_substitution,
+    release_worker_descriptors, set_user_id, single_threaded, start_monitor, substitution_fd,
 };
+#[cfg(windows)]
+pub(crate) struct ShellTerminal;
+#[cfg(windows)]
+pub(crate) fn start_monitor(_interactive: bool) -> io::Result<Option<ShellTerminal>> {
+    Ok(current_terminal_modes().map(|_| ShellTerminal))
+}
 #[cfg(windows)]
 pub(crate) use windows::{ancestor_access, check_handle_access, handle_access, handle_owned};
 #[cfg(windows)]

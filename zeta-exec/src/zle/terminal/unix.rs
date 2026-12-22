@@ -314,20 +314,13 @@ fn dimensions_of(fd: libc::c_int) -> io::Result<(usize, usize)> {
         check(libc::ioctl(fd, libc::TIOCGWINSZ, ws.as_mut_ptr()))?;
         ws.assume_init()
     };
-    Ok(window_size(size.ws_col, size.ws_row))
-}
-
-/// A pty that was never sized reports 0x0. Like zsh, which keeps its
-/// termcap co/li sizes then, draw on 80x24 rather than one column (X04).
-fn window_size(cols: u16, rows: u16) -> (usize, usize) {
-    let or = |n: u16, default: usize| if n == 0 { default } else { usize::from(n) };
-    (or(cols, 80), or(rows, 24))
+    Ok((usize::from(size.ws_col), usize::from(size.ws_row)))
 }
 
 #[cfg(test)]
 #[test]
 fn an_unsized_pty_draws_on_eighty_columns() {
-    assert_eq!(window_size(0, 0), (80, 24));
-    assert_eq!(window_size(132, 0), (132, 24));
-    assert_eq!(window_size(1, 2), (1, 2));
+    assert_eq!(drawing_size((0, 0)), (80, 24));
+    assert_eq!(drawing_size((132, 0)), (132, 24));
+    assert_eq!(drawing_size((1, 2)), (1, 2));
 }

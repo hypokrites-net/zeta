@@ -1326,23 +1326,81 @@ impl Drop for BlockedSignals {
         }
     }
 }
-pub(crate) fn start_monitor() -> io::Result<bool> {
+/// Keeps the process group that owned the terminal when the shell took it.
+pub(crate) struct ShellTerminal {
+    tty: File,
+    previous: libc::pid_t,
+    owner: libc::pid_t,
+}
+
+/// Make the shell the foreground process group, as acquire_pgrp does. A job of
+/// another shell waits here (SIGTTOU, SIGTTIN) until that shell foregrounds it.
+/// A shell that merely runs in a background group, say below `timeout`, takes
+/// the terminal without being stopped.
+pub(crate) fn start_monitor(interactive: bool) -> io::Result<Option<ShellTerminal>> {
     let Ok(tty) = File::open("/dev/tty") else {
-        return Ok(false);
+        return Ok(None);
     };
     let fd = tty.as_raw_fd();
-    unsafe {
-        let group = libc::getpgrp();
-        if libc::tcgetpgrp(fd) != group {
-            return Ok(false);
+    let (previous, owner) = unsafe {
+        let owner = libc::getpid();
+        let mut group = libc::getpgrp();
+        let mut last = group;
+        // The terminal can take a moment to follow the launching shell.
+        for _ in 0..100 {
+            let foreground = libc::tcgetpgrp(fd);
+            if foreground < 0 || foreground == group {
+                break;
+            }
+            group = libc::getpgrp();
+            if group == owner {
+                if !interactive {
+                    break;
+                }
+                libc::tcsetpgrp(fd, group);
+            }
+            if group == libc::tcgetpgrp(fd) {
+                break;
+            }
+            // An empty read stops a background job that reads the terminal.
+            libc::read(0, ptr::null_mut(), 0);
+            group = libc::getpgrp();
+            if group == last && !interactive {
+                break;
+            }
+            last = group;
         }
-        let _mask = BlockedSignals::new(&[libc::SIGTTOU])?;
-        let pid = libc::getpid();
-        if (group != pid && libc::setpgid(0, 0) < 0) || libc::tcsetpgrp(fd, pid) < 0 {
-            return Err(io::Error::last_os_error());
+        let _mask = BlockedSignals::new(&[libc::SIGTTIN, libc::SIGTTOU, libc::SIGTSTP])?;
+        if group != owner {
+            if libc::setpgid(0, 0) < 0 {
+                return Ok(None);
+            }
+            libc::tcsetpgrp(fd, owner);
+        }
+        (group, owner)
+    };
+    Ok(Some(ShellTerminal {
+        tty,
+        previous,
+        owner,
+    }))
+}
+
+impl Drop for ShellTerminal {
+    fn drop(&mut self) {
+        let fd = self.tty.as_raw_fd();
+        if self.previous == self.owner || unsafe { libc::getpid() } != self.owner {
+            return;
+        }
+        let Ok(_mask) = BlockedSignals::new(&[libc::SIGTTOU]) else {
+            return;
+        };
+        unsafe {
+            if libc::tcgetpgrp(fd) == self.owner {
+                libc::tcsetpgrp(fd, self.previous);
+            }
         }
     }
-    Ok(true)
 }
 #[derive(Default)]
 pub(crate) struct SignalHandlers(BTreeMap<i32, (libc::sigaction, usize)>);
