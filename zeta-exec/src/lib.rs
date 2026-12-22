@@ -1759,16 +1759,18 @@ impl<'a> Shell<'a> {
     }
 
     fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
-        let eligible = self.widget_refresh.is_none()
+        // Every command passes here: look before resolving a parameter.
+        let limited = ["REPORTTIME", "REPORTMEMORY"]
+            .iter()
+            .any(|n| self.variables.contains_key(n) || self.environment.get(n).is_some());
+        let eligible = limited
+            && self.widget_refresh.is_none()
             && !matches!(pipe.prefix, Some(Prefix::Coproc))
             && !pipe
                 .commands
                 .iter()
                 .any(|cmd| matches!(cmd.form, Form::Time(_)));
-        let report = (eligible
-            && (self.get("REPORTTIME").is_some() || self.get("REPORTMEMORY").is_some()))
-        .then(|| self.start_timing().ok())
-        .flatten();
+        let report = eligible.then(|| self.start_timing().ok()).flatten();
         let info = self.eval_pipeline_inner(pipe, fds);
         if let Some(start) = report
             && (!info.shell_only || pipe.commands.len() > 1)
