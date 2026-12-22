@@ -1291,7 +1291,13 @@ impl Shell<'_> {
             )
             .is_some()
         {
-            let names = self.expand_words(&[word], fds)?;
+            // A failed glob (including NOMATCH) stops expansion even when
+            // the condition's exit status would otherwise be ignored.
+            let names = self.expand_words(&[word], fds).inspect_err(|error| {
+                if !error.fatal && self.jump.is_none() {
+                    self.abort_expansion();
+                }
+            })?;
             return Ok(names.join(self.join_separator().as_slice()));
         }
         self.scalar(word, fds)
@@ -4271,3 +4277,7 @@ mod d03procsubst;
 #[cfg(test)]
 #[path = "tests/e01_sh_expansion.rs"]
 mod e01_sh_expansion;
+
+#[cfg(test)]
+#[path = "tests/d02_glob_in_conditions.rs"]
+mod d02_glob_in_conditions;

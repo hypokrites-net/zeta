@@ -6584,7 +6584,7 @@ fn posix_classes_can_be_combined_and_negated() {
     }
 }
 
-fn expect(code: &str, want: i32, text: &str) {
+pub(crate) fn expect(code: &str, want: i32, text: &str) {
     let (status, stdout, stderr) = eval(code);
     assert_eq!(
         (status.last, stdout.as_str(), stderr.as_str()),
