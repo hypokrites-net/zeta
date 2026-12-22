@@ -4,7 +4,7 @@ set -eu
 : "${1:?usage: sh install-zsh-functions.sh FORK PREFIX}" "${2:?missing prefix}"
 revision=a37653f18db2cc0cc05378b3d6d21d95bcd6f7de
 share=$2/share/zeta
-library=$share/5.9.999.3-test/functions
+library=$share/5.9.3/functions
 list=$(dirname "$0")/zsh-functions.list
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

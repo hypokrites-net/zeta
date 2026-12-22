@@ -66,6 +66,7 @@ mod redirect;
 #[cfg(target_os = "linux")]
 pub use limits::limited_exec;
 mod signals;
+mod temp;
 #[cfg(test)]
 mod tests;
 mod timing;

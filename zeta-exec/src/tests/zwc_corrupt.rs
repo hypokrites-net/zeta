@@ -1,5 +1,6 @@
 // Damaged .zwc files. The fixtures and the outcomes in ROWS come from the zsh
-// 5.9.999.3-test fork.
+// 5.9.999.3-test fork. Files zeta writes carry its own version, and the text
+// for conflicting options is that of zsh 5.9.3.
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
 /// Dump files written by the fork, in hexadecimal.
@@ -455,25 +456,25 @@ fpath=(multitail.zwc); autoload fn2; fn2 :: 1 ::  :: zsh:1: fn2: function defini
 zcompile -t multitail fn2 :: 1 ::  ::
 zcompile -t multipatterns fn2 :: 0 ::  ::
 fpath=(patterns.zwc); autoload fn; zcompile -a out fn; print $? :: 0 :: 1\n :: zsh:1: patterns.zwc: invalid description: fn\nzsh:zcompile:1: can't load function: fn\n
-fpath=(good.zwc); autoload fn; zcompile -a out fn; zcompile -t out :: 0 :: zwc file (read) for zsh-5.9.999.3-test\nfn\n ::
-setopt kshautoload; fpath=(good.zwc); autoload fn; zcompile -a out fn; zcompile -t out :: 0 :: zwc file (read) for zsh-5.9.999.3-test\nfn\n :: zsh:zcompile:1: functions will use zsh style autoloading\n
+fpath=(good.zwc); autoload fn; zcompile -a out fn; zcompile -t out :: 0 :: zwc file (read) for zsh-5.9.3\nfn\n ::
+setopt kshautoload; fpath=(good.zwc); autoload fn; zcompile -a out fn; zcompile -t out :: 0 :: zwc file (read) for zsh-5.9.3\nfn\n :: zsh:zcompile:1: functions will use zsh style autoloading\n
 autoload $PWD/s/patterns/fn; fn arg 2>/dev/null :: 0 :: ok:arg\n ::
 fn() { print old }; fpath=(patterns.zwc .); unfunction fn; autoload fn; fn arg :: 0 :: ok:arg\n :: zsh:1: patterns.zwc: invalid description: fn\n
-zcompile -R pack fn; zcompile -t pack :: 0 :: zwc file (read) for zsh-5.9.999.3-test\nfn\n ::
-zcompile -M pack fn; zcompile -t pack :: 0 :: zwc file (mapped) for zsh-5.9.999.3-test\nfn\n ::
+zcompile -R pack fn; zcompile -t pack :: 0 :: zwc file (read) for zsh-5.9.3\nfn\n ::
+zcompile -M pack fn; zcompile -t pack :: 0 :: zwc file (mapped) for zsh-5.9.3\nfn\n ::
 zcompile -z pack fn; zcompile -t pack fn :: 0 ::  ::
-zcompile -MR pack fn :: 1 ::  :: zsh:zcompile:1: invalid combination of options\n
-zcompile -zk pack fn :: 1 ::  :: zsh:zcompile:1: invalid combination of options\n
-zcompile -m pack fn :: 1 ::  :: zsh:zcompile:1: invalid combination of options\n
-zcompile -ck pack fn :: 1 ::  :: zsh:zcompile:1: invalid combination of options\n
-zcompile -cU pack fn :: 1 ::  :: zsh:zcompile:1: invalid combination of options\n
+zcompile -MR pack fn :: 1 ::  :: zsh:zcompile:1: illegal combination of options\n
+zcompile -zk pack fn :: 1 ::  :: zsh:zcompile:1: illegal combination of options\n
+zcompile -m pack fn :: 1 ::  :: zsh:zcompile:1: illegal combination of options\n
+zcompile -ck pack fn :: 1 ::  :: zsh:zcompile:1: illegal combination of options\n
+zcompile -cU pack fn :: 1 ::  :: zsh:zcompile:1: illegal combination of options\n
 zcompile -c pack missing :: 1 ::  :: zsh:zcompile:1: unknown function: missing\n
 zcompile -t :: 1 ::  :: zsh:zcompile:1: too few arguments\n
 zcompile :: 1 ::  :: zsh:zcompile:1: too few arguments\n
 zcompile -t -- good fn :: 0 ::  ::
-zcompile -- -dash fn; zcompile -t -- -dash :: 0 :: zwc file (read) for zsh-5.9.999.3-test\nfn\n ::
+zcompile -- -dash fn; zcompile -t -- -dash :: 0 :: zwc file (read) for zsh-5.9.3\nfn\n ::
 zcompile pack missing :: 1 ::  :: zsh:zcompile:1: can't open file: missing\n
-zcompile -R fn && zcompile -t fn :: 0 :: zwc file (read) for zsh-5.9.999.3-test\nfn\n ::
+zcompile -R fn && zcompile -t fn :: 0 :: zwc file (read) for zsh-5.9.3\nfn\n ::
 autoload -w good; autoload -w text || print recovered :: 0 :: recovered\n :: zsh:autoload:1: invalid zwc file: text.zwc\n
 zcompile -t good fn; zcompile -t wrong fn :: 1 ::  :: zsh:zcompile:1: zwc file has wrong version (zsh-0.0): wrong.zwc\n
 "#;

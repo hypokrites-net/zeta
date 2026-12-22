@@ -273,10 +273,14 @@ fn temp_prefix_file(cwd: &Path, prefix: Option<&[u8]>) -> Result<tempfile::Named
         Some(i) => (&bytes[..=i], &bytes[i + 1..]),
         None => (&b"."[..], bytes),
     };
-    Ok(tempfile::Builder::new()
-        .prefix(word::native(name)?)
-        .rand_bytes(6)
-        .tempfile_in(cwd.join(word::native(dir)?))?)
+    let name = word::native(name)?;
+    let dir = cwd.join(word::native(dir)?);
+    Ok(temp::create(&dir, || {
+        tempfile::Builder::new()
+            .prefix(&name)
+            .rand_bytes(6)
+            .tempfile_in(&dir)
+    })?)
 }
 
 #[test]
@@ -1385,7 +1389,7 @@ impl Shell<'_> {
             if self.output_spools.0.len() >= 64 {
                 return Err(Fault::error("too many output substitutions"));
             }
-            let (reader, path) = tempfile::NamedTempFile::new()?.into_parts();
+            let (reader, path) = temp::named()?.into_parts();
             let mut input = fds.clone();
             input.insert(0, Some(Arc::new(reader)));
             let mut child = self.subshell(false);
@@ -1412,7 +1416,7 @@ impl Shell<'_> {
                 let prefix = self.get("TMPPREFIX").map(Data::scalar);
                 temp_prefix_file(&self.cwd, prefix.as_deref())?
             } else {
-                tempfile::NamedTempFile::new()?
+                temp::named()?
             }
             .into_parts();
             let mut output = fds.clone();

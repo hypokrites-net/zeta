@@ -10,7 +10,7 @@ use std::{
 const MAGIC: &[u8; 4] = &[7, 6, 5, 4];
 const SWAPPED_MAGIC: &[u8; 4] = &[4, 5, 6, 7];
 /// The versions whose wordcode is the same: the releases from 5.9 to 5.9.3 and
-/// the development version of the fork. New files carry ZSH_VERSION.
+/// the development version after them. New files carry ZSH_VERSION.
 const VERSIONS: [&str; 5] = ["5.9", "5.9.1", "5.9.2", "5.9.3", "5.9.999.3-test"];
 const HEADER: usize = 48;
 /// The header and the word after it, the length of the directory.
@@ -532,7 +532,7 @@ fn examine(
 
 fn parse_args(mut args: &[Vec<u8>]) -> Result<(CompileOpts, &[Vec<u8>])> {
     let mut opts = CompileOpts::default();
-    let illegal = || Fault::error("invalid combination of options");
+    let illegal = || Fault::error("illegal combination of options");
     while let Some((arg, rest)) = args.split_first() {
         if arg == b"--" {
             args = rest;
@@ -1665,11 +1665,7 @@ mod tests {
         );
         assert_eq!(
             (status.last, out.as_str(), err.as_str()),
-            (
-                0,
-                "zwc file (read) for zsh-5.9.999.3-test\nalpha\nbeta\n",
-                ""
-            )
+            (0, "zwc file (read) for zsh-5.9.3\nalpha\nbeta\n", "")
         );
         let (status, out, err) =
             crate::tests::eval_at("fpath=(./pack.zwc); autoload alpha beta; alpha; beta", root);
@@ -1689,7 +1685,7 @@ mod tests {
             let (status, _, err) =
                 crate::tests::eval_at(&format!("zcompile {opts} fail alpha"), root);
             assert_eq!(status.last, 1);
-            assert!(err.contains("invalid combination of options"), "{err}");
+            assert!(err.contains("illegal combination of options"), "{err}");
         }
     }
 
@@ -1741,7 +1737,7 @@ mod tests {
             (status.last, out.as_str(), err.as_str()),
             (
                 0,
-                "zwc file (read) for zsh-5.9.999.3-test\ninit\nself\nsetup\nhello test\nhello again\nself\n",
+                "zwc file (read) for zsh-5.9.3\ninit\nself\nsetup\nhello test\nhello again\nself\n",
                 ""
             )
         );
@@ -1757,7 +1753,7 @@ mod tests {
             (status.last, out.as_str(), err.as_str()),
             (
                 0,
-                "zwc file (mapped) for zsh-5.9.999.3-test\nfn\nzwc file (read) for zsh-5.9.999.3-test\nfn\n",
+                "zwc file (mapped) for zsh-5.9.3\nfn\nzwc file (read) for zsh-5.9.3\nfn\n",
                 ""
             )
         );
@@ -1887,12 +1883,12 @@ mod tests {
         assert_eq!(
             out,
             concat!(
-                "zwc file (read) for zsh-5.9.999.3-test\nhello\n",
-                "zwc file (read) for zsh-5.9.999.3-test\npack/one\npack/two\n",
-                "zwc file (mapped) for zsh-5.9.999.3-test\nhello\n",
-                "zwc file (read) for zsh-5.9.999.3-test\nhello\n",
-                "zwc file (read) for zsh-5.9.999.3-test\nalpha\n",
-                "zwc file (read) for zsh-5.9.999.3-test\ngamma\n"
+                "zwc file (read) for zsh-5.9.3\nhello\n",
+                "zwc file (read) for zsh-5.9.3\npack/one\npack/two\n",
+                "zwc file (mapped) for zsh-5.9.3\nhello\n",
+                "zwc file (read) for zsh-5.9.3\nhello\n",
+                "zwc file (read) for zsh-5.9.3\nalpha\n",
+                "zwc file (read) for zsh-5.9.3\ngamma\n"
             ),
             "{err}"
         );
@@ -1913,7 +1909,7 @@ mod tests {
         let (status, out, err) = crate::tests::eval_at("zcompile -t version.zwc", root);
         assert_eq!(status.last, 1, "{out}{err}");
         assert!(
-            err.contains("zwc file has wrong version (zsh-5.8.999.3-test): version.zwc"),
+            err.contains("zwc file has wrong version (zsh-5.8.3): version.zwc"),
             "{err}"
         );
         assert!(out.is_empty(), "{out}");
@@ -1925,7 +1921,7 @@ mod tests {
         let (status, out, err) = crate::tests::eval_at("zcompile -t hello.zwc", root);
         assert_eq!(
             (status.last, out.as_str(), err.as_str()),
-            (0, "zwc file (read) for zsh-5.9.999.3-test\nhello\n", "")
+            (0, "zwc file (read) for zsh-5.9.3\nhello\n", "")
         );
     }
 

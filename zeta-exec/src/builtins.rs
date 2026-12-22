@@ -3437,7 +3437,10 @@ impl Shell<'_> {
         let global = flags.contains('g');
         let regular = flags.contains('r');
         if [suffix, global, regular].into_iter().filter(|v| *v).count() > 1 {
-            return Err(Fault::error("conflicting alias options"));
+            return Err(Fault {
+                builtin: Some("alias"),
+                ..Fault::error("illegal combination of options")
+            });
         }
         let mut status = 0;
         let mut names = vec![];
