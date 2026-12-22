@@ -104,7 +104,7 @@ pub(crate) use unix::{
 #[cfg(windows)]
 pub(crate) struct ShellTerminal;
 #[cfg(windows)]
-pub(crate) fn start_monitor() -> io::Result<Option<ShellTerminal>> {
+pub(crate) fn start_monitor(_interactive: bool) -> io::Result<Option<ShellTerminal>> {
     Ok(current_terminal_modes().map(|_| ShellTerminal))
 }
 #[cfg(windows)]

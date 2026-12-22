@@ -281,7 +281,9 @@ impl Interactive {
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply(&mut s.shell, &s.fds)?;
-        s.terminal = s.shell.acquire_job_terminal(platform::start_monitor)?;
+        s.terminal = s
+            .shell
+            .acquire_job_terminal(|| platform::start_monitor(false))?;
         s.shell.start_window(window());
         s.shell.startup_files(&mut s.fds, Path::new("/etc"))?;
         Ok(s)
@@ -397,7 +399,9 @@ impl Interactive {
         s.shell.worker = Some(env::current_exe()?);
         s.shell.host = Some(Default::default());
         startup.apply_with_monitor_default(&mut s.shell, &s.fds, true)?;
-        s.terminal = s.shell.acquire_job_terminal(platform::start_monitor)?;
+        s.terminal = s
+            .shell
+            .acquire_job_terminal(|| platform::start_monitor(true))?;
         let mode = s
             .shell
             .get("VISUAL")
@@ -795,14 +799,10 @@ impl SessionOptions {
             CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
             CliInput::Stdin => None,
         };
-        let (mut state, fds, _terminal) = self.start_cli(
-            state,
-            name,
-            interactive,
-            input_parameter,
-            true,
-            platform::start_monitor,
-        )?;
+        let (mut state, fds, _terminal) =
+            self.start_cli(state, name, interactive, input_parameter, true, || {
+                platform::start_monitor(interactive)
+            })?;
         state.file_input = input == CliInput::Script;
         if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
             state.eval_context = vec!["cmdarg".into()];
@@ -836,7 +836,7 @@ impl SessionOptions {
                 interactive,
                 Some(("ZSH_SCRIPT", file.as_encoded_bytes().to_vec())),
                 inspect.is_none(),
-                platform::start_monitor,
+                || platform::start_monitor(interactive),
             )
             .map_err(io_error)?;
         if matches!(state.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
