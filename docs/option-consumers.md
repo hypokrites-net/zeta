@@ -86,4 +86,8 @@ T1771 added four consumers checked against zsh 5.9.3.
   `MAIL`. New mail is reported with either setting of `mailwarning`.
   Enabling it also reports mail accessed since the last check.
 
-No option name is state only any more.
+No option name is state only any more. A name whose value has no effect goes in
+this list:
+
+```text
+```

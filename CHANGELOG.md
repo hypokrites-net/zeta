@@ -1,5 +1,7 @@
 ## Unreleased
 
+- On Windows, `usergroups` lists the groups of the user's token, `$GID` is the primary group's relative ID, a database tied with `ztie` is replaced while others read it, and `>(...)` works in every stage of a pipeline.
+
 - `GLOB_COMPLETE`, `SINGLE_LINE_ZLE`, `COMBINING_CHARS` and `MAIL_WARNING` act as in zsh, so every option name has its effect. With `COMBINING_CHARS` off, as by default, a combining mark is shown as `<0301>`. New mail in `MAIL` or `MAILPATH` is reported before a prompt.
 
 - `AUTO_NAME_DIRS` names the directory of a parameter set to an absolute path, and `PATH_DIRS` looks for `dir/command` below the `path` directories. Any option can be given as `--name` on the command line. Special parameters keep their type (`typeset +i UID` is refused) unless they are local and hidden with `-h`.
