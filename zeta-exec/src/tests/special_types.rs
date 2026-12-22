@@ -142,3 +142,130 @@ fn a_hidden_special_can_change_type_like_an_ordinary_local() {
         "inner scalar-local-hide\ninteger-special\n",
     );
 }
+
+#[test]
+fn hide_follows_redeclarations_of_plain_and_shadowing_locals() {
+    for name in ["ordinary", "SHLVL"] {
+        for (flags, assignment, listing, kind) in [
+            ("", "=8", "NAME=8", "scalar-local-hide"),
+            ("+h", "", "NAME=7", "scalar-local"),
+            ("-i", "=7", "-i NAME=7", "integer-local"),
+            ("-hi", "=7", "-i NAME=7", "integer-local-hide"),
+            ("-F", "=7", "-F NAME=7.0000000000", "float-local"),
+            ("-E", "=7", "-E NAME=7.000000000e+00", "float-local"),
+            ("-a", "=(x)", "-a NAME=( x )", "array-local"),
+            ("-A", "=(k v)", "-A NAME=( [k]=v )", "association-local"),
+        ] {
+            expect(
+                &format!(
+                    "f() {{ local -h {name}=7; typeset {flags} {name}{assignment}; \
+                     typeset -p {name}; print ${{(t){name}}}; }}; f"
+                ),
+                0,
+                &format!("typeset {}\n{kind}\n", listing.replace("NAME", name)),
+            );
+        }
+    }
+}
+
+#[test]
+fn hide_tracks_numeric_and_collection_types() {
+    for (initial, next, kind) in [
+        ("-hi x=7", "-i", "integer-hide"),
+        ("-hi x=7", "+i", "scalar"),
+        ("-hi x=7", "-F", "float"),
+        ("-hF x=7", "-F", "float-hide"),
+        ("-hF x=7", "+F", "scalar"),
+        ("-hF x=7", "-i", "integer"),
+        ("-hE x=7", "-E", "float-hide"),
+        ("-hE x=7", "+E", "scalar"),
+        ("-hE x=7", "-i", "integer"),
+        ("-ha x=(one)", "-a", "array-hide"),
+        ("-hA x=(k v)", "-A", "association-hide"),
+    ] {
+        expect(
+            &format!("typeset {initial}; typeset {next} x; print ${{(t)x}}"),
+            0,
+            &format!("{kind}\n"),
+        );
+    }
+}
+
+#[test]
+fn seconds_can_replace_but_not_drop_its_numeric_attribute() {
+    expect(
+        "typeset -F +i SECONDS; print ${(t)SECONDS}; \
+         typeset -i +F SECONDS; print ${(t)SECONDS}",
+        0,
+        "float-special\ninteger-special\n",
+    );
+    let (status, out, err) = eval("typeset -E SECONDS; typeset +E SECONDS; print continued");
+    assert_eq!((status.last, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "zsh:typeset:1: SECONDS: can't change type of a special parameter\n"
+    );
+}
+
+#[test]
+fn history_size_inherits_the_outer_value_unless_hidden() {
+    expect(
+        "HISTSIZE=41; f() { local HISTSIZE; print $HISTSIZE; }; \
+         g() { local -h HISTSIZE=7; HISTSIZE=abc; print $HISTSIZE; }; \
+         f; g; print $HISTSIZE",
+        0,
+        "41\nabc\n41\n",
+    );
+    expect(
+        "setopt warnnestedvar; HISTSIZE=41; f() { HISTSIZE=42; }; f; print $HISTSIZE",
+        0,
+        "42\n",
+    );
+}
+
+#[test]
+fn numeric_specials_reject_ties() {
+    for name in ["HISTSIZE", "PPID"] {
+        let source = format!("typeset -T {name} fields; print continued");
+        let (status, out, err) = eval(&source);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}");
+        assert_eq!(
+            err,
+            format!("zsh:typeset:1: {name}: can't change type of a special parameter\n"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn integer_declaration_changes_the_array_assignment_diagnostic() {
+    for (flags, suffix) in [("-i", ""), ("-a", " special")] {
+        let source = format!("typeset {flags} HOME=(a); print continued");
+        let (status, out, err) = eval(&source);
+        assert_eq!((status.last, out.as_str()), (1, ""), "{source}");
+        assert_eq!(
+            err,
+            format!("zsh:typeset:1: HOME: can't assign array value to non-array{suffix}\n"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn changing_seconds_format_preserves_fractional_time() {
+    expect(
+        "typeset -F SECONDS=42.5; typeset -i SECONDS; typeset -F SECONDS; \
+         (( SECONDS > 42.4 )); print $?",
+        0,
+        "0\n",
+    );
+}
+
+#[test]
+fn a_local_numeric_special_is_set_even_after_unset() {
+    expect(
+        "unset SHLVL; f() { local SHLVL; print ${+SHLVL} ${(t)SHLVL}; }; f",
+        0,
+        "1 integer-local-special\n",
+    );
+}

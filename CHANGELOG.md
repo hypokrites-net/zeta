@@ -1,5 +1,10 @@
 ## Unreleased
 
+- T1779: `jobs`, `wait`, `disown`, `kill`, `suspend` and `trap` checked against zsh 5.9.3 in 260 cases, 103 differences fixed: operands taken one by one, `wait` for a finished process after `jobs` or `wait`, `kill -q`, real-time signal names, how `trap` lists and resets, and the error messages.
+- T1774: a hidden parameter keeps `-h` when declared again with the same type and loses it with another one.
+
+- T1781: glob qualifiers and patterns checked against zsh 5.9.3 in 460 cases, 104 differences fixed: size units, ages cut down to whole units (they were rounded up), mode specifications, `T`, `n`, `p`, `=`, `%`, `l`, `d`, sorting by every key, `:u` and `:l`, and the error messages.
+
 - On Windows, `usergroups` lists the groups of the user's token, `$GID` is the primary group's relative ID, a database tied with `ztie` is replaced while others read it, and `>(...)` works in every stage of a pipeline.
 
 - `GLOB_COMPLETE`, `SINGLE_LINE_ZLE`, `COMBINING_CHARS` and `MAIL_WARNING` act as in zsh, so every option name has its effect. With `COMBINING_CHARS` off, as by default, a combining mark is shown as `<0301>`. New mail in `MAIL` or `MAILPATH` is reported before a prompt.
