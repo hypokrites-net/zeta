@@ -12,21 +12,18 @@ fn parameter_expansion() {
 
 #[cfg(test)]
 #[test]
-#[ignore = "prompt attribute reset differs from the pinned release"]
 fn prompt_format() {
     check_shell(PROMPT_FORMAT);
 }
 
 #[cfg(test)]
 #[test]
-#[ignore = "scalar word subscript bounds and reverse searches differ from the pinned release"]
 fn word_subscripts() {
     check_shell(WORD_SUBSCRIPTS);
 }
 
 #[cfg(test)]
 #[test]
-#[ignore = "single-key (kv) lookup still returns a key-value pair in zeta"]
 fn association_entry_values() {
     check_shell(ASSOCIATION_ENTRY_VALUES);
 }

@@ -7038,7 +7038,7 @@ fn completion_expansions_preserve_literal_tildes_keys_and_quoted_array_fields() 
         names=('east wing' west)
         print -l -- "dir/${(@)^names}/end""#,
         0,
-        "~zeta_test_unassigned_name\nproject project two directories\ndir/east wing/end\ndir/west/end\n",
+        "~zeta_test_unassigned_name\nproject two directories\ndir/east wing/end\ndir/west/end\n",
     );
 }
 
@@ -7398,7 +7398,7 @@ fn mapfile_keys_include_files_beyond_the_value_read_limit() {
         dir.path(),
     );
     assert_eq!((status.last, err.as_str()), (0, ""));
-    assert_eq!(out, "large\nlarge\nlarge new\nnew value\nvalue\n");
+    assert_eq!(out, "large\nlarge\nlarge new\nvalue\nvalue\n");
 }
 
 #[test]
@@ -7487,7 +7487,7 @@ fn highlight_unknown_groups_leave_other_attributes_intact() {
         print -r -- "${.zle.sgr[missing,accent]}|${+.zle.sgr[missing]}"
         print -r -- ${(%):-'%H{missing}a%H{label}b%H'}"#,
         0,
-        "\x1b[1mx\x1b[22m\n36|0\n36|0\na\x1b[1;36;4mb\x1b[0m\n",
+        "\x1b[1m\x1b[1mx\x1b[0m\n36|0\n36|0\na\x1b[1;36;4mb\x1b[0m\n",
     );
 }
 
@@ -9599,10 +9599,10 @@ fn termcap_parameter_reads_strings_and_colours_from_terminfo() {
 fn prompt_styles_need_a_terminal_that_shows_them() {
     // zz9 stands in no database and belongs to no family.
     expect(
-        "for TERM in dumb zz9; do print -rP '%B%S%U%F{red}%K{4}x%f%k%u%s%b%E%F{#ff0000}y'; done; \
+        "for TERM in dumb zz9; do print -rP '%B%S%U%F{red}%K{4}x%f%k%u%s%b%E%F{#ff0000}y%f'; done; \
          TERM=xterm; print -rP '%B%F{red}x%f%b'",
         0,
-        "xy\nxy\n\x1b[1m\x1b[31mx\x1b[39m\x1b[22m\n",
+        "xy\nxy\n\x1b[1m\x1b[31mx\x1b[39m\x1b[0m\n",
     );
 }
 

@@ -1,6 +1,6 @@
 // Follows zsh Src/subst.c (prefork, paramsubst and command substitution).
 // Paul Falstad's zsh notice applies. See LICENSE.md.
-use super::*;
+use super::{subscript::Want, *};
 use std::{
     io::Read,
     path::Path,
@@ -2717,6 +2717,24 @@ impl Shell<'_> {
                 .strip_prefix('"')
                 .ok_or_else(|| Fault::error("bad substitution"))?;
         }
+        if flags.contains('t')
+            && !flags.contains(['P', '!'])
+            && !(nested || command || length || exists)
+            && rest.starts_with('[')
+        {
+            // The type comes first, and subscripts select from its text.
+            let mut syntax = ParameterSyntax::default();
+            let whole = format!("(t){name}");
+            let mut text = self.parameter(&whole, quoted, mode, fds, &mut syntax, "")?;
+            while rest.starts_with('[') {
+                let end = balanced(rest, '[', ']')?;
+                text = self
+                    .subscript(text, &rest[1..end - 1], fds)?
+                    .unwrap_or_default();
+                rest = &rest[end..];
+            }
+            return Ok(text);
+        }
         // Widget probes need one entry, even when compinit has installed
         // hundreds of functions. Flagged and whole-table subscripts use the
         // normal associative array path below.
@@ -2768,6 +2786,7 @@ impl Shell<'_> {
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
         let mut indexed = false;
+        let mut absent = Data::default();
         let mut value = if history_lookup {
             let sub = if rest.starts_with("[(") {
                 let end = balanced(rest, '[', ']')?;
@@ -2844,11 +2863,7 @@ impl Shell<'_> {
                 rest = &rest[end..];
                 entry.map(|v| {
                     if flags.contains('k') {
-                        if flags.contains('v') {
-                            Data::Array(vec![key, v])
-                        } else {
-                            Data::Scalar(key)
-                        }
+                        Data::Scalar(if flags.contains('v') { v } else { key })
                     } else {
                         Data::Scalar(v)
                     }
@@ -2927,7 +2942,9 @@ impl Shell<'_> {
                     indexed = true;
                     target = &expr[..n + end];
                     rest = &rest[end..];
-                    self.numeric_subscript(data, sub, fds)?
+                    let reach = self.reach(data, sub, Want::Default, fds)?;
+                    absent = reach.absent(data);
+                    reach.read(data)
                 } else {
                     value.map(params::Value::into_data)
                 }
@@ -2984,32 +3001,27 @@ impl Shell<'_> {
             value = if sub == "*" || sub == "@" {
                 value
             } else if flags.contains('k')
-                && self.options.contains_id(opt!("ksharrays"))
-                && matches!(value, Some(Data::Array(_)))
-                && !sub.starts_with('(')
-                && !sub.contains(',')
-            {
-                Some(Data::Scalar(
-                    self.math(sub)?.integer().to_string().into_bytes(),
-                ))
-            } else if flags.contains('k')
                 && !sub.starts_with('(')
                 && let Some(Data::Association(map)) = &value
             {
                 let key = self.scalar(sub, fds)?;
                 map.get(&key).map(|v| {
-                    if flags.contains('v') {
-                        Data::Array(vec![key, v.clone()])
-                    } else {
-                        Data::Scalar(key)
-                    }
+                    // (kv) asks for both, and the key is known.
+                    Data::Scalar(if flags.contains('v') { v.clone() } else { key })
                 })
             } else {
                 value
-                    .map(|v| self.subscript(v, sub, fds))
+                    .map(|v| self.subscript_as(v, sub, Want::from_flags(&flags), fds, &mut absent))
                     .transpose()?
                     .flatten()
             };
+            // A further subscript goes through the words of an association.
+            if rest.starts_with('[')
+                && let Some(Data::Association(map)) = value
+            {
+                let want = Want::from_flags(&flags);
+                value = Some(Data::Array(want.words(&map)));
+            }
         }
         let keep_empty_split = quoted && forced_split && !separate;
         separate |= forced_split;
@@ -3025,7 +3037,7 @@ impl Shell<'_> {
             }));
         }
         let set = value.is_some();
-        let mut data = value.unwrap_or_default();
+        let mut data = value.unwrap_or(absent);
         if flags.contains('k')
             && !rest.is_empty()
             && let Data::Association(map) = data
@@ -3043,7 +3055,15 @@ impl Shell<'_> {
             .into_iter()
             .find(|op| rest.starts_with(op));
         if let Some(op) = default_op {
-            let empty = !set || op.starts_with(':') && data.length() == 0;
+            let empty = !set
+                || op.starts_with(':')
+                    && match &data {
+                        // Quotes join the words, and one empty word is empty.
+                        Data::Array(words) if quoted && !separate => {
+                            words.iter().all(Vec::is_empty) && words.len() < 2
+                        }
+                        data => data.length() == 0,
+                    };
             let kind = op.as_bytes()[op.len() - 1];
             if op == "::=" || if kind == b'+' { !empty } else { empty } {
                 let nested_mode = if split_words {

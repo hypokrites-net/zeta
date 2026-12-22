@@ -22,6 +22,7 @@ mod cache;
 mod clock;
 mod pcre;
 mod sched;
+mod subscript;
 mod watch;
 mod zprof;
 pub use cache::{clear_cache, file_parse_count};
@@ -483,6 +484,7 @@ struct Runtime {
     last_math: arithmetic::Number,
     expand_depth: usize,
     random: u32,
+    prompt_attributes: zle::Attributes,
     substitution_status: Option<i32>,
     environment: platform::Environment,
     last: i32,
@@ -1158,6 +1160,7 @@ fn runtime_from_environment(
         math_fds: Descriptors::new(),
         last_math: arithmetic::Number::Int(0),
         expand_depth: 0,
+        prompt_attributes: Default::default(),
         random: std::process::id()
             ^ std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

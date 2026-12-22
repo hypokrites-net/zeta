@@ -1373,6 +1373,13 @@ impl Shell<'_> {
             return Err(Fault::error(format!("read-only variable: {name}")));
         }
         if let Some(index) = index {
+            if !matches!(p.number, params::Numeric::None) {
+                self.abort_expansion();
+                return Err(Fault {
+                    builtin: Some("unset"),
+                    ..Fault::error(format!("{name}: invalid element for unset"))
+                });
+            }
             match &mut p.data {
                 Data::Association(map) => {
                     Arc::make_mut(map).remove(&self.scalar(index, fds)?);
@@ -1381,25 +1388,13 @@ impl Shell<'_> {
                     if self.get(name).is_none() {
                         return Ok(());
                     }
-                    let scalar = matches!(data, Data::Scalar(_));
-                    let mut values = match data {
-                        Data::Scalar(bytes) => params::characters(bytes),
-                        Data::Array(values) => std::mem::take(values),
-                        Data::Association(_) => unreachable!(),
-                    };
-                    let (start, end) = self.indices(index, values.len())?;
-                    let start = start.max(0) as usize;
-                    if start < values.len() {
-                        let stop = end
-                            .saturating_add(1)
-                            .clamp(start as i64, values.len() as i64);
-                        values.splice(start..stop as usize, (!scalar).then(Vec::new));
+                    let reach = self.reach(data, index, Default::default(), fds)?;
+                    // An element leaves its place empty. One after the end of
+                    // an array adds nothing.
+                    if matches!(data, Data::Scalar(_)) || reach.begins_within(data.length()) {
+                        let ksh = self.options.contains_id(opt!("ksharrays"));
+                        reach.write(name, data, Data::default(), false, ksh)?;
                     }
-                    *data = if scalar {
-                        Data::Scalar(values.concat())
-                    } else {
-                        Data::Array(values)
-                    };
                 }
             }
             self.store_param(name, p, fds)?;
@@ -5401,15 +5396,16 @@ impl Shell<'_> {
                 };
                 match (data, sub) {
                     (_, "*") => Ok(true),
+                    (Data::Association(map), key) if subscript::searches(key) => {
+                        self.finds_entry(map, key, fds)
+                    }
                     (data @ Data::Association(_), key) => {
                         Ok(self.subscript(data, key, fds)?.is_some())
                     }
-                    (data @ Data::Array(_), index) if params::search_subscript(index) => {
+                    (data @ Data::Array(_), index) if subscript::searches(index) => {
                         // A search yields an element number; it must name one.
-                        let len = data.length() as i64;
-                        let (_, end) =
-                            self.resolve_indices(index, data.length(), None, Some((&data, fds)))?;
-                        Ok((0..len).contains(&end))
+                        let reach = self.reach(&data, index, Default::default(), fds)?;
+                        Ok(reach.element(data.length()).is_some())
                     }
                     (Data::Array(values), index) if index != "@" => {
                         let len = values.len() as i64;

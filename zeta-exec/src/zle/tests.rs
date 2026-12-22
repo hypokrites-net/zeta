@@ -1714,7 +1714,7 @@ fn prompts_expand_nested_conditions_and_styles() {
     };
     assert_eq!(
         p.expand("%B%n@%m%b %~ %# %(7?.%F{red}%?%f.%(?.ok.fail)) %%"),
-        "\x1b[1muser@host\x1b[22m ~/a % \x1b[31m7\x1b[39m %"
+        "\x1b[1muser@host\x1b[0m ~/a % \x1b[31m7\x1b[39m %"
     );
     assert_eq!(p.expand("%(?.ok.%(1~.+.-))"), "+");
     assert_eq!(

@@ -160,7 +160,7 @@ fn path_controls_are_printable_inside_styled_prompts() {
     };
     assert_eq!(
         p.expand("%B%~%b %C"),
-        "\x1b[1m~test/\\u{1b}[2J\\n\x1b[22m \\u{1b}[2J\\n"
+        "\x1b[1m~test/\\u{1b}[2J\\n\x1b[0m \\u{1b}[2J\\n"
     );
 }
 
@@ -197,7 +197,35 @@ pub(super) struct Prompt<'a> {
     pub psvar: Vec<Vec<u8>>,
     pub continuation: bool,
     pub columns: usize,
+    pub attributes: std::cell::RefCell<Attributes>,
 }
+
+/// What the prompt escapes have switched on. zsh keeps this from one prompt
+/// to the next, and sends it again after each reset.
+#[derive(Clone, Default)]
+pub(crate) struct Attributes {
+    bold: bool,
+    standout: bool,
+    underline: bool,
+    foreground: Option<String>,
+    background: Option<String>,
+}
+
+impl Attributes {
+    fn restore(&self, out: &mut String, abilities: Abilities) {
+        if abilities.styles {
+            for (on, code) in [(self.standout, "\x1b[7m"), (self.underline, "\x1b[4m")] {
+                out.push_str(if on { code } else { "" });
+            }
+        }
+        if abilities.colours {
+            for colour in [&self.foreground, &self.background].into_iter().flatten() {
+                out.push_str(colour);
+            }
+        }
+    }
+}
+
 impl Prompt<'_> {
     fn abilities(&self) -> Abilities {
         self.terminal.map_or(Abilities::ALL, |read| read())
@@ -237,15 +265,10 @@ impl Prompt<'_> {
         active: bool,
     ) -> String {
         let mut s = String::new();
-        // Start unknown so even an initial disable reaches the terminal.
-        let mut attributes = [None; 3];
         let mut truncation: Option<Truncation> = None;
         while let Some(c) = it.next() {
             if Some(c) == stop {
                 break;
-            }
-            if c == '\x1b' {
-                attributes.fill(None);
             }
             if c == '!' && self.bang {
                 if it.next_if_eq(&'!').is_some() {
@@ -401,19 +424,40 @@ impl Prompt<'_> {
                     let _ = write!(s, "{}", self.status);
                 }
                 Some(kind @ ('B' | 'b' | 'S' | 's' | 'U' | 'u')) => {
-                    let (index, on, off) = match kind {
-                        'B' | 'b' => (0, 1, 22),
-                        'S' | 's' => (1, 7, 27),
-                        _ => (2, 4, 24),
+                    let mut attributes = self.attributes.borrow_mut();
+                    let on = kind.is_ascii_uppercase();
+                    let code = match kind.to_ascii_uppercase() {
+                        'B' => {
+                            attributes.bold = on;
+                            // Bold ends with a reset of every attribute.
+                            if on { "\x1b[1m" } else { "\x1b[0m" }
+                        }
+                        'S' => {
+                            attributes.standout = on;
+                            if on { "\x1b[7m" } else { "\x1b[27m" }
+                        }
+                        _ => {
+                            attributes.underline = on;
+                            if on { "\x1b[4m" } else { "\x1b[24m" }
+                        }
                     };
-                    let enabled = kind.is_ascii_uppercase();
-                    if attributes[index].replace(enabled) != Some(enabled) {
-                        let _ = write!(s, "\x1b[{}m", if enabled { on } else { off });
+                    s.push_str(code);
+                    if matches!(kind, 'B' | 'b' | 's' | 'u') && self.abilities().styles {
+                        if attributes.bold && kind != 'B' {
+                            s.push_str("\x1b[1m");
+                        }
+                        attributes.restore(&mut s, self.abilities());
                     }
                 }
-                Some('f') => s.push_str("\x1b[39m"),
+                Some('f') => {
+                    self.attributes.borrow_mut().foreground = None;
+                    s.push_str("\x1b[39m");
+                }
                 Some('E') => s.push_str("\x1b[K"),
-                Some('k') => s.push_str("\x1b[49m"),
+                Some('k') => {
+                    self.attributes.borrow_mut().background = None;
+                    s.push_str("\x1b[49m");
+                }
                 Some('H') => {
                     if it.next_if_eq(&'{').is_some() {
                         let group = prompt_delimiter(it, '}');
@@ -431,11 +475,10 @@ impl Prompt<'_> {
                                 },
                             )
                         {
-                            attributes.fill(None);
                             let _ = write!(s, "\x1b[{sgr}m");
                         }
                     } else {
-                        attributes.fill(None);
+                        self.attributes.take();
                         s.push_str("\x1b[0m");
                     }
                 }
@@ -467,6 +510,14 @@ impl Prompt<'_> {
                         }
                     } else {
                         let _ = write!(s, "\x1b[{}m", palette + 9);
+                    }
+                    let default = format!("\x1b[{}m", palette + 9);
+                    let colour = Some(s[before..].to_owned()).filter(|code| *code != default);
+                    let mut attributes = self.attributes.borrow_mut();
+                    if kind == 'F' {
+                        attributes.foreground = colour;
+                    } else {
+                        attributes.background = colour;
                     }
                 }
                 Some(delimiter @ ('<' | '>' | '[')) => {
@@ -564,9 +615,17 @@ impl Prompt<'_> {
                         }
                         _ => false,
                     };
-                    let yes = self.part(it, delim, depth + 1, active && pass);
-                    let no = self.part(it, Some(')'), depth + 1, active && !pass);
-                    attributes.fill(None);
+                    // The branch that is not shown leaves the attributes alone.
+                    let mut branch = |stop, shown: bool| {
+                        let saved = (!shown).then(|| self.attributes.borrow().clone());
+                        let text = self.part(it, stop, depth + 1, active && shown);
+                        if let Some(saved) = saved {
+                            self.attributes.replace(saved);
+                        }
+                        text
+                    };
+                    let yes = branch(delim, pass);
+                    let no = branch(Some(')'), !pass);
                     s.push_str(if pass { &yes } else { &no });
                 }
                 Some('{' | '}' | 'G' | 'r' | 'R') => {}
@@ -2203,8 +2262,8 @@ fn repainting_one_suggested_letter_leaves_the_styled_tail_in_place() {
 #[test]
 fn prompt_attributes_track_independent_changes_per_expansion() {
     let p = Prompt::default();
-    assert_eq!(p.expand("%s%u%s"), "\x1b[27m\x1b[24m");
-    assert_eq!(p.expand("%U%Ux%u%u%U"), "\x1b[4mx\x1b[24m\x1b[4m");
+    assert_eq!(p.expand("%s%u%s"), "\x1b[27m\x1b[24m\x1b[27m");
+    assert_eq!(p.expand("%U%Ux%u%b"), "\x1b[4m\x1b[4mx\x1b[24m\x1b[0m");
     assert_eq!(p.expand("%B%H%B"), "\x1b[1m\x1b[0m\x1b[1m");
 }
 
