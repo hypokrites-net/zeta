@@ -40,6 +40,7 @@ mod glob;
 mod jobs;
 mod modifiers;
 mod zpty;
+pub use zpty::read_cooked_line;
 mod ztie;
 pub use jobs::execute_worker;
 #[cfg(any(windows, target_os = "linux"))]
@@ -181,9 +182,15 @@ impl Fault {
         }
     }
 }
+/// Windows reports both ERROR_NO_DATA (closing) and ERROR_BROKEN_PIPE
+/// (closed) when the other end of a pipe goes away.
+pub fn closed_windows_pipe(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(232 | 109))
+}
+
 impl From<io::Error> for Fault {
     fn from(e: io::Error) -> Self {
-        let code = if e.kind() == io::ErrorKind::BrokenPipe {
+        let code = if e.kind() == io::ErrorKind::BrokenPipe || closed_windows_pipe(&e) {
             141
         } else {
             1

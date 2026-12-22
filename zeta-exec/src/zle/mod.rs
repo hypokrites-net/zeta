@@ -1781,15 +1781,20 @@ impl Interactive {
                 let reported = term.reported_size()?;
                 self.shell.editor_dimensions(reported);
                 let size = drawing_size(reported);
-                let (left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
+                let (mut left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
                 integration.begin_prompt(term, !pre.is_empty())?;
-                // On a terminal without clear-to-EOL, blank the initial cell
-                // of an empty prompt and return to the editing column.
-                if left.is_empty()
+                let blank_prompt = left.is_empty()
                     && right.is_empty()
-                    && self.shell.setting("TERM", "unknown").is_empty()
-                {
-                    term.write(b" \r")?;
+                    && self.shell.setting("TERM", "unknown").is_empty();
+                if blank_prompt {
+                    // With no clear-to-EOL, blank the initial cell. ConPTY
+                    // coalesces a space and CR with the following edit, so
+                    // keep that cell in the prompt grid across redisplays.
+                    if cfg!(windows) {
+                        left.push(' ');
+                    } else {
+                        term.write(b" \r")?;
+                    }
                 }
                 let mut display = Display::default();
                 display.mark_right = integration.prompt;
@@ -1840,6 +1845,9 @@ impl Interactive {
                     if e.result != Outcome::Editing || exiting {
                         break;
                     }
+                    // Keep the cursor change with its paint. ConPTY can
+                    // otherwise forward it ahead of the blank prompt.
+                    let defer_cursor = cfg!(windows) && blank_prompt && e.deferred_paint;
                     if std::mem::take(&mut first_paint) {
                         term.start_input()?;
                         if integration.prompt {
@@ -1852,7 +1860,9 @@ impl Interactive {
                         #[cfg(any(windows, target_os = "linux"))]
                         self.shell.warm_prompt_substitution(&self.fds);
                     }
-                    cursor.lock().unwrap().update(&mut self.shell, term)?;
+                    if !defer_cursor {
+                        cursor.lock().unwrap().update(&mut self.shell, term)?;
+                    }
                     self.shell.update_descriptors(0, &mut self.fds);
                     loop {
                         match perform(

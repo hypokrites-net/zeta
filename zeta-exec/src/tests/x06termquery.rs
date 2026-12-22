@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 const LOCAL_DA: &[u8] = b"\x1b[?61;6;7;21;22;23;24;28;32;42c";
 
 #[derive(Default)]
-struct Replay(VecDeque<Input>);
+struct Replay(VecDeque<Input>, Vec<u8>);
 
 impl Terminal for Replay {
     fn supports_queries(&self) -> bool {
@@ -21,8 +21,18 @@ impl Terminal for Replay {
     fn size(&self) -> io::Result<(usize, usize)> {
         Ok((80, 24))
     }
-    fn write(&mut self, _: &[u8]) -> io::Result<()> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.1.extend_from_slice(bytes);
         Ok(())
+    }
+    fn pending_input(&self) -> (usize, fn() -> usize) {
+        (
+            self.0
+                .iter()
+                .take_while(|b| matches!(b, Input::Byte(_)))
+                .count(),
+            || 0,
+        )
     }
     fn read(&mut self, wait: Option<Duration>) -> io::Result<Input> {
         // A zero-time poll can encounter the preceding key-up record and
@@ -43,6 +53,51 @@ fn session() -> Interactive {
         .map(|fd| (fd, Some(std::sync::Arc::new(tempfile::tempfile().unwrap()))))
         .collect();
     Interactive::with_io(std::env::current_dir().unwrap(), fds, false).unwrap()
+}
+
+#[test]
+fn blank_prompt_survives_buffered_edits_in_vi_and_emacs() {
+    for keys in ["bindkey -e", "bindkey -v"] {
+        let mut s = session();
+        let setup = format!(
+            "{keys}; TERM= PS1= PS2= RPS1=; .term.extensions=( -query -integration -bracketed-paste )"
+        );
+        s.shell.evaluate(setup.as_bytes(), "test", &s.fds).unwrap();
+        let mut terminal = Replay::default();
+        terminal
+            .0
+            .extend(b"echo painted\rexit\r".iter().copied().map(Input::Byte));
+        s.edit(&mut terminal).unwrap();
+        // ConPTY paints only the final contents of each line. A space
+        // overwritten by CR followed by a command does not survive.
+        let mut lines = terminal.1.split(|&b| b == b'\n');
+        for command in ["echo painted", "exit"] {
+            let line = String::from_utf8_lossy(lines.next().unwrap()).replace("\x1b[0m", "");
+            assert!(line.starts_with(&format!(" {command}")), "{line:?}");
+        }
+    }
+}
+
+#[test]
+fn closing_a_windows_pipe_is_silent() {
+    for code in [109, 232] {
+        let mut s = session();
+        let e = io::Error::from_raw_os_error(code);
+        assert!(crate::closed_windows_pipe(&e));
+        assert_eq!(s.shell.report(e.into(), &s.fds, None), 141);
+        assert!(s.exited());
+        assert_eq!(
+            crate::platform::file(&s.fds, 2)
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    assert!(!crate::closed_windows_pipe(&io::Error::from_raw_os_error(
+        5
+    )));
 }
 
 fn replay_with_da(da: &[u8], reply: &[u8]) -> Interactive {
@@ -138,6 +193,15 @@ fn input_after_a_submitted_line_ends_the_exchange() {
 #[test]
 fn conpty_blank_repaint_does_not_print_lines() {
     use crate::zpty::replay_console_output;
+    let home = b"\x1b[>0q\x1b[?25l  \x1b[H\x1b[?25h";
+    assert_eq!(
+        replay_console_output(home),
+        b"\x1b[>0q\x1b[?25l\r  \r\x1b[?25h"
+    );
+    for body in [b"  \x1b[31mred".as_slice(), b"  \x1b[", b"text\x1b[H"] {
+        let frame = [b"\x1b[?25l".as_slice(), body].concat();
+        assert_eq!(replay_console_output(&frame), frame);
+    }
     let query = b"\x1b[>0q\x1b[?25l\x1b[4;1H  \r\x1b[?25h";
     assert_eq!(
         replay_console_output(query),

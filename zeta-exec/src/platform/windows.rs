@@ -1668,6 +1668,13 @@ pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
     };
     let input = File::options().read(true).write(true).open("CONIN$")?;
     let output = Arc::new(File::options().read(true).write(true).open("CONOUT$")?);
+    use windows_sys::Win32::System::Console::{COORD, SetConsoleCursorPosition};
+    // Start the initial screen paint before a silent read. Otherwise
+    // ConPTY can merge the first redraw into its clear-screen frame.
+    // SAFETY: output owns the freshly opened console screen buffer.
+    if unsafe { SetConsoleCursorPosition(output.as_raw_handle(), COORD::default()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     let mut mode = 0;
     unsafe {
         if GetConsoleMode(input.as_raw_handle(), &mut mode) == 0
@@ -1959,10 +1966,7 @@ pub(crate) fn read_event(
     file: &File,
     timeout: std::time::Duration,
 ) -> io::Result<Option<ReadEvent>> {
-    use windows_sys::Win32::{
-        Foundation::{ERROR_BROKEN_PIPE, WAIT_TIMEOUT},
-        System::Pipes::PeekNamedPipe,
-    };
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Pipes::PeekNamedPipe};
     let handle = file.as_raw_handle();
     if let Some(event) = console_text_event(handle, timeout)? {
         return Ok(event);
@@ -1992,7 +1996,7 @@ pub(crate) fn read_event(
         } == 0
         {
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+            if crate::closed_windows_pipe(&err) {
                 return Ok(Some(ReadEvent::Hangup));
             }
             return Err(err);
