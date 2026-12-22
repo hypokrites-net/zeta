@@ -299,7 +299,7 @@ impl super::Shell<'_> {
                 zwc::candidates(PathBuf::from(single), directory)
             };
             for dump in dumps {
-                match self.prefer(&dump, &dump.to_string_lossy(), path, name, fds) {
+                match self.prefer(&dump, &dump.to_string_lossy(), path, name, true, fds) {
                     zwc::Hit::Use(source, ksh) => {
                         return Ok((dump, zwc::Code::Compiled(source, ksh)));
                     }

@@ -626,7 +626,7 @@ fn load(file: &[u8]) -> usize {
             (digest.other, u32::from_be_bytes),
         ] {
             if let Ok(program) = entry.program(&mut file, base, order)
-                && let Some(source) = program.source()
+                && let Some(source) = program.decode(true)
             {
                 assert!(source.len() <= super::MAX_SOURCE);
                 loaded += 1;
@@ -788,13 +788,15 @@ fn decoded_text_and_nesting_are_bounded() {
     let mut decoder = super::Decoder {
         code: &program.code,
         strings: &program.strings,
+        base: -2,
+        protect: true,
     };
-    let mut text = Vec::new();
+    let mut text = super::Text::default();
     assert!(decoder.list(&mut text, 0).is_none());
-    assert!(text.len() <= super::MAX_SOURCE + (2 << 20));
-    assert!(program.source().is_none());
+    assert!(text.bytes.len() <= super::MAX_SOURCE + (2 << 20));
+    assert!(program.decode(true).is_none());
     program.strings.drain(..(1 << 20) - 9);
-    assert_eq!(program.source().unwrap().len(), 1 + 10 * words as usize);
+    assert_eq!(program.decode(true).unwrap().len(), 3 + 10 * words as usize);
 
     // `f() { f() { ... } }`, deeper than any stack.
     let nested = |depth: u32| {
@@ -810,9 +812,9 @@ fn decoded_text_and_nesting_are_bounded() {
             strings: Vec::new(),
         }
     };
-    let deep = nested(3).source();
-    assert_eq!(deep.unwrap(), b"f() {\nf() {\nf() {\n}\n}\n}\n");
-    assert!(nested(100_000).source().is_none());
+    let deep = nested(3).decode(true);
+    assert_eq!(deep.unwrap(), b"f() { f() { f() { }; }; }; \n");
+    assert!(nested(100_000).decode(true).is_none());
 }
 
 #[test]
@@ -827,12 +829,12 @@ fn jump_lengths_agree_with_the_code() {
             .ok()
             .unwrap()
     };
-    assert!(program().source().is_some());
+    assert!(program().decode(true).is_some());
     // The first statement is a definition. Its header says where it ends.
     for (at, change) in [(0, 1 << 11), (2, 1 << 5)] {
         let mut changed = program();
         changed.code[at] = changed.code[at].wrapping_add(change);
-        assert!(changed.source().is_none(), "{at}");
+        assert!(changed.decode(true).is_none(), "{at}");
     }
 }
 

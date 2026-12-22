@@ -2,6 +2,9 @@
 //! To verify the snapshots, compile this file with `rustc --edition=2024`
 //! and run it with ZETA_ORACLE_ZSH pointing to the pinned release.
 
+#[path = "subscript_cases.rs"]
+mod subscript_cases;
+
 type Case = (&'static str, i32, &'static str, &'static str);
 
 #[cfg(test)]
@@ -26,6 +29,30 @@ fn word_subscripts() {
 #[test]
 fn association_entry_values() {
     check_shell(ASSOCIATION_ENTRY_VALUES);
+}
+
+#[cfg(test)]
+#[test]
+fn subscripts_by_hand() {
+    check_shell(subscript_cases::BY_HAND);
+}
+
+#[cfg(test)]
+#[test]
+fn subscripted_values() {
+    check_shell(subscript_cases::VALUES);
+}
+
+#[cfg(test)]
+#[test]
+fn subscripts_with_expansion_flags() {
+    check_shell(subscript_cases::WITH_EXPANSION_FLAGS);
+}
+
+#[cfg(test)]
+#[test]
+fn changes_through_subscripts() {
+    check_shell(subscript_cases::CHANGES);
 }
 
 #[cfg(test)]
@@ -87,6 +114,10 @@ fn main() {
         PROMPT_FORMAT,
         WORD_SUBSCRIPTS,
         ASSOCIATION_ENTRY_VALUES,
+        subscript_cases::BY_HAND,
+        subscript_cases::VALUES,
+        subscript_cases::WITH_EXPANSION_FLAGS,
+        subscript_cases::CHANGES,
         FORK_EXTENSIONS,
     ];
     let result = std::panic::catch_unwind(|| {

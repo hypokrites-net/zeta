@@ -3629,22 +3629,42 @@ impl Shell<'_> {
                         operand.components().next(),
                         Some(std::path::Component::Normal(_) | std::path::Component::CurDir)
                     );
-                let path = if explicit && (!search || direct.is_file())
+                let nested = operand.components().count() > 1;
+                let label = |path: &std::path::Path| {
+                    if nested { native } else { path.as_os_str() }
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                // A name with a slash finds the compiled form alone too.
+                let mut compiled = None;
+                if explicit || name == "source" && direct.is_file() {
+                    compiled = self.sourced(&direct, &label(&direct), fds)?;
+                }
+                let path = if compiled.is_some()
+                    || explicit && (!search || direct.is_file())
                     || name == "source" && direct.is_file()
                 {
                     direct
                 } else {
-                    self.environment
+                    let found = self
+                        .environment
                         .search_path()
                         .map(|p| self.cwd.join(p).join(native))
                         .find(|p| p.is_file())
                         .ok_or_else(|| {
                             Fault::path(&native.to_string_lossy(), io::ErrorKind::NotFound.into())
-                        })?
+                        })?;
+                    compiled = self.sourced(&found, &label(&found), fds)?;
+                    found
                 };
-                let code = std::fs::File::open(&path)
-                    .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
-                    .map_err(|e| Fault::path(&path.to_string_lossy(), e))?;
+                let label = label(&path);
+                let code = if compiled.is_some() {
+                    Vec::new()
+                } else {
+                    std::fs::File::open(&path)
+                        .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
+                        .map_err(|e| Fault::path(&path.to_string_lossy(), e))?
+                };
                 let old = if argv.is_empty() {
                     None
                 } else {
@@ -3653,15 +3673,10 @@ impl Shell<'_> {
                         Arc::new(argv.to_vec()),
                     ))
                 };
-                let label = if std::path::Path::new(native).components().count() > 1 {
-                    native.to_string_lossy()
-                } else {
-                    path.to_string_lossy()
+                let result = match &compiled {
+                    Some(tree) => self.evaluate_compiled(tree, &label, file, fds),
+                    None => self.evaluate_file(code, &label, file, fds),
                 };
-                if let Some(message) = zwc::damaged_sidecar(&path, &label) {
-                    self.report_at(Fault::error(message), fds, self.line);
-                }
-                let result = self.evaluate_file(code, &label, file, fds);
                 if let Some(old) = old {
                     self.positional = old;
                 }
