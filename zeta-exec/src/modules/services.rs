@@ -1,8 +1,13 @@
 // Public interfaces of zsh's parameter, system, datetime, mathfunc and
 // langinfo modules. The per-file upstream notices are in LICENSE.md.
 use super::*;
+
+#[cfg(test)]
+#[path = "../tests/services_differential.rs"]
+mod services_differential;
 use arithmetic::Number;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(not(unix))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A fixed-offset zone from the shell's TZ: seconds east of UTC and the name for %Z.
@@ -55,13 +60,55 @@ pub(crate) fn format_time(
     ns: u64,
     zone: Option<&(i64, String)>,
 ) -> Result<String> {
+    format_time_signed(
+        format,
+        sec.try_into()
+            .map_err(|_| Fault::error("invalid timestamp"))?,
+        ns,
+        zone,
+    )
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+fn format_time_signed(
+    format: &[u8],
+    sec: i64,
+    ns: u64,
+    zone: Option<&(i64, String)>,
+) -> Result<String> {
     let stamp = sec;
     let shifted = match zone {
-        Some((offset, _)) => sec.checked_add_signed(*offset),
+        Some((offset, _)) => sec.checked_add(*offset),
         None => Some(sec),
     };
     let t = shifted
-        .and_then(|sec| platform::calendar_time(sec, zone.is_some()))
+        .and_then(|sec| {
+            #[cfg(windows)]
+            if sec < 0 && zone.is_some() {
+                // The Windows CRT rejects negative epochs. Gregorian weekdays
+                // and leap years repeat every 400 years.
+                const CYCLE: i64 = 146097 * 86400;
+                let cycles = -sec.div_euclid(CYCLE);
+                let mut tm = platform::calendar_time_signed(sec.rem_euclid(CYCLE), true)?;
+                tm.tm_year = tm.tm_year.checked_sub(i32::try_from(cycles * 400).ok()?)?;
+                return Some(tm);
+            }
+            platform::calendar_time_signed(sec, zone.is_some())
+        })
         .ok_or_else(|| Fault::error("invalid timestamp"))?;
     let (year, month, day, hour, min, sec) = (
         t.tm_year + 1900,
@@ -71,6 +118,18 @@ pub(crate) fn format_time(
         t.tm_min,
         t.tm_sec,
     );
+    let weekday = (t.tm_wday + 6) % 7;
+    let thursday = t.tm_yday + 3 - weekday;
+    let leap = |y: i32| i32::from(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+    let (iso_year, iso_week) = if thursday < 0 {
+        (year - 1, (thursday + 365 + leap(year - 1)) / 7 + 1)
+    } else if thursday >= 365 + leap(year) {
+        (year + 1, 1)
+    } else {
+        (year, thursday / 7 + 1)
+    };
+    let day_name = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][t.tm_wday as usize];
+    let month_name = MONTHS[t.tm_mon as usize];
     let format = String::from_utf8_lossy(format);
     let mut chars = format.chars().peekable();
     let mut s = String::new();
@@ -106,7 +165,14 @@ pub(crate) fn format_time(
                 (hour + 11) % 12 + 1,
                 if hour < 12 { "AM" } else { "PM" }
             ),
-            'u' => (1 + (t.tm_wday + 6) % 7).to_string(),
+            'u' => (weekday + 1).to_string(),
+            'w' => t.tm_wday.to_string(),
+            'j' => format!("{:03}", t.tm_yday + 1),
+            'U' => format!("{:02}", (t.tm_yday + 7 - t.tm_wday) / 7),
+            'W' => format!("{:02}", (t.tm_yday + 7 - weekday) / 7),
+            'V' => format!("{iso_week:02}"),
+            'G' => format!("{iso_year:04}"),
+            'g' => format!("{:02}", iso_year.rem_euclid(100)),
             'n' => "\n".into(),
             't' => "\t".into(),
             's' => stamp.to_string(),
@@ -116,7 +182,7 @@ pub(crate) fn format_time(
                 format!("{sign}{:02}{:02}", east / 60, east % 60)
             }
             'Z' if let Some((_, name)) = zone => name.clone(),
-            'a' => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][t.tm_wday as usize].into(),
+            'a' => day_name.into(),
             'A' => [
                 "Sunday",
                 "Monday",
@@ -127,10 +193,13 @@ pub(crate) fn format_time(
                 "Saturday",
             ][t.tm_wday as usize]
                 .into(),
-            'b' | 'h' => [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ][t.tm_mon as usize]
-                .into(),
+            'b' | 'h' => month_name[..3].into(),
+            'B' => month_name.into(),
+            'c' => format!(
+                "{day_name} {} {day:2} {hour:02}:{min:02}:{sec:02} {year}",
+                &month_name[..3]
+            ),
+            'P' => if hour < 12 { "am" } else { "pm" }.into(),
             'p' => {
                 if hour < 12 {
                     "AM".into()
@@ -171,6 +240,47 @@ pub(crate) fn format_time(
     Ok(s)
 }
 
+fn check_arity(args: &[Vec<u8>], min: usize, max: usize) -> Result<()> {
+    if args.len() < min {
+        return Err(Fault::error("not enough arguments"));
+    }
+    if args.len() > max {
+        return Err(Fault::error("too many arguments"));
+    }
+    Ok(())
+}
+
+fn skip_option_end(args: &[Vec<u8>]) -> &[Vec<u8>] {
+    if args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_slice(), b"-" | b"--"))
+    {
+        &args[1..]
+    } else {
+        args
+    }
+}
+
+fn system_parameter(value: &[u8]) -> Result<&str> {
+    std::str::from_utf8(value)
+        .ok()
+        .filter(|name| params::identifier(name))
+        .ok_or_else(|| {
+            Fault::error(format!(
+                "not an identifier: {}",
+                String::from_utf8_lossy(value)
+            ))
+        })
+}
+
+fn nonnegative(value: &str) -> Result<i32> {
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|&n| n >= 0)
+        .ok_or_else(|| Fault::error(format!("integer expected: {value}")))
+}
+
 fn option_value<'a>(tail: &'a [u8], args: &mut &'a [Vec<u8>]) -> Result<&'a [u8]> {
     if !tail.is_empty() {
         return Ok(tail);
@@ -197,7 +307,7 @@ fn system_open(
     mut opts: platform::FileOpen,
     path: &std::path::Path,
     env: &platform::Environment,
-    nofollow: bool,
+    flags: SystemOpenFlags,
 ) -> io::Result<std::fs::File> {
     // Exclusive creation cannot follow a final symlink. Keep the platform's
     // mask and ACL handling for new files, then open existing files separately.
@@ -220,7 +330,7 @@ fn system_open(
         } else {
             env
         };
-        match create.open(path, env) {
+        match open_with_flags(&create, path, env, flags) {
             Ok(file) if opts.write => return Ok(file),
             Ok(_) => {}
             Err(e) if !opts.exclusive && e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -229,41 +339,88 @@ fn system_open(
         opts.create = false;
         opts.exclusive = false;
     }
-    if !(nofollow || opts.truncate && opts.append) {
-        return opts.open(path, env);
+    let truncate = opts.truncate && (opts.append || !opts.write);
+    if truncate {
+        opts.truncate = false;
     }
-    let mut open = std::fs::OpenOptions::new();
-    open.read(opts.read).write(opts.write).append(opts.append);
+    let flags = SystemOpenFlags { truncate, ..flags };
+    open_with_flags(&opts, path, env, flags)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SystemOpenFlags {
+    // Truncation that std refuses: with append, or for reading only.
+    truncate: bool,
+    nofollow: bool,
+    sync: bool,
+    noatime: bool,
+    nonblock: bool,
+}
+
+fn open_with_flags(
+    opts: &platform::FileOpen,
+    path: &std::path::Path,
+    env: &platform::Environment,
+    flags: SystemOpenFlags,
+) -> io::Result<std::fs::File> {
     #[cfg(unix)]
-    if nofollow {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.custom_flags(libc::O_NOFOLLOW);
+    {
+        let mut custom = libc::O_NOCTTY;
+        if flags.truncate {
+            custom |= libc::O_TRUNC;
+        }
+        if flags.nofollow {
+            custom |= libc::O_NOFOLLOW;
+        }
+        if flags.sync {
+            custom |= libc::O_SYNC;
+        }
+        if flags.nonblock {
+            custom |= libc::O_NONBLOCK;
+        }
+        #[cfg(target_os = "linux")]
+        if flags.noatime {
+            custom |= libc::O_NOATIME;
+        }
+        opts.open_with_flags(path, env, custom)
     }
     #[cfg(windows)]
-    if nofollow {
-        use std::os::windows::fs::OpenOptionsExt;
-        open.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = open.open(path)?;
-    #[cfg(windows)]
-    if nofollow {
+    {
         use std::os::windows::fs::MetadataExt;
-        if file.metadata()?.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+        };
+        let custom = if flags.nofollow {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        } else {
+            0
+        } | if flags.sync {
+            FILE_FLAG_WRITE_THROUGH
+        } else {
+            0
+        };
+        let file = opts.open_with_flags(path, env, custom)?;
+        if flags.nofollow
+            && file.metadata()?.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
         {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
         }
+        if flags.truncate {
+            // Neither handle may set the length: that needs write access.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_len(0)?;
+        }
+        Ok(file)
     }
-    if opts.truncate {
-        file.set_len(0)?;
-    }
-    Ok(file)
 }
 
 // Parse numeric calendar fields with the same fixed-zone convention as format_time.
 // Missing fields default to midnight on January 1, 1900.
-fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<i64> {
+fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<(i64, bool)> {
     fn digits(input: &mut &[u8], width: usize, min: i64, max: i64) -> Option<i64> {
         let len = input
             .iter()
@@ -289,6 +446,8 @@ fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<i6
         days * 86400 + hour * 3600 + min * 60 + sec
     }
     let (mut y, mut m, mut d, mut h, mut min, mut sec) = (1900, 1, 1, 0, 0, 0);
+    let mut twelve_hour = false;
+    let mut pm = false;
     let mut chars = format.iter().copied();
     while let Some(c) = chars.next() {
         if c.is_ascii_whitespace() {
@@ -312,6 +471,31 @@ fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<i6
                 d = digits(&mut value, 2, 1, 31)?;
             }
             b'H' => h = digits(&mut value, 2, 0, 23)?,
+            b'I' => {
+                h = digits(&mut value, 2, 1, 12)? % 12;
+                twelve_hour = true;
+            }
+            b'p' => {
+                let period = value.split_off(..2)?;
+                if !(period.eq_ignore_ascii_case(b"am") || period.eq_ignore_ascii_case(b"pm")) {
+                    return None;
+                }
+                pm = period.eq_ignore_ascii_case(b"pm");
+            }
+            b'b' | b'B' | b'h' => {
+                let (i, len) = MONTHS.iter().enumerate().find_map(|(i, month)| {
+                    [month.len(), 3]
+                        .into_iter()
+                        .find(|&len| {
+                            value.get(..len).is_some_and(|prefix| {
+                                prefix.eq_ignore_ascii_case(&month.as_bytes()[..len])
+                            })
+                        })
+                        .map(|len| (i, len))
+                })?;
+                m = i as i64 + 1;
+                value = &value[len..];
+            }
             b'M' => min = digits(&mut value, 2, 0, 59)?,
             b'S' => sec = digits(&mut value, 2, 0, 60)?,
             b'F' => {
@@ -320,6 +504,14 @@ fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<i6
                 m = digits(&mut value, 2, 1, 12)?;
                 value = value.strip_prefix(b"-")?;
                 d = digits(&mut value, 2, 1, 31)?;
+            }
+            b'D' | b'x' => {
+                m = digits(&mut value, 2, 1, 12)?;
+                value = value.strip_prefix(b"/")?;
+                d = digits(&mut value, 2, 1, 31)?;
+                value = value.strip_prefix(b"/")?;
+                let v = digits(&mut value, 2, 0, 99)?;
+                y = v + if v < 69 { 2000 } else { 1900 };
             }
             field @ (b'T' | b'R') => {
                 h = digits(&mut value, 2, 0, 23)?;
@@ -330,13 +522,19 @@ fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<i6
                     sec = digits(&mut value, 2, 0, 60)?;
                 }
             }
-            b's' if format == b"%s" => return digits(&mut value, 19, 0, i64::MAX),
+            b's' if format == b"%s" => {
+                let timestamp = digits(&mut value, 19, 0, i64::MAX)?;
+                return Some((timestamp, value.is_empty()));
+            }
             _ => return None,
         }
     }
+    if twelve_hour && pm {
+        h += 12;
+    }
     let civil = civil_seconds(y, m, d, h, min, sec);
     if let Some(offset) = zone {
-        return Some(civil - offset);
+        return Some((civil - offset, value.is_empty()));
     }
     // Resolve the local offset at the requested date, including seasonal changes.
     let mut stamp = civil;
@@ -356,14 +554,9 @@ fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<i6
         }
         stamp = next;
     }
-    Some(stamp)
+    Some((stamp, value.is_empty()))
 }
 
-fn now() -> std::time::Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-}
 fn scalar(s: impl ToString) -> Data {
     Data::Scalar(s.to_string().into_bytes())
 }
@@ -377,6 +570,19 @@ fn assoc<'a>(values: impl Iterator<Item = (&'a str, &'a str)>) -> Data {
 
 /// Termcap names of the terminfo strings zeta reads (Src/Modules/termcap.c).
 const TERMCAP_NAMES: &[(&str, &str)] = &[
+    ("co", "cols"),
+    ("li", "lines"),
+    ("Co", "colors"),
+    ("pa", "pairs"),
+    ("it", "it"),
+    ("am", "am"),
+    ("xn", "xenl"),
+    ("km", "km"),
+    ("mi", "mir"),
+    ("ms", "msgr"),
+    ("cm", "cup"),
+    ("AF", "setaf"),
+    ("AB", "setab"),
     ("bl", "bel"),
     ("cr", "cr"),
     ("cl", "clear"),
@@ -532,16 +738,16 @@ impl Shell<'_> {
                     .collect(),
             ),
             n if n.starts_with("ZFTP_") => return self.modules.ftp.parameter(n),
-            "EPOCHSECONDS" => scalar(now().as_secs()),
+            "EPOCHSECONDS" => scalar(self.wall_secs()),
             "EPOCHREALTIME" => {
-                let t = now();
-                scalar(format!("{}.{:09}", t.as_secs(), t.subsec_nanos()))
+                let (seconds, nanos) = self.clock.wall_time();
+                scalar(format!("{seconds}.{nanos:09}"))
             }
             "epochtime" => {
-                let t = now();
+                let (seconds, nanos) = self.clock.wall_time();
                 Data::Array(vec![
-                    t.as_secs().to_string().into_bytes(),
-                    t.subsec_nanos().to_string().into_bytes(),
+                    seconds.to_string().into_bytes(),
+                    nanos.to_string().into_bytes(),
                 ])
             }
             "aliases" => Data::Association(self.aliases.0.clone()),
@@ -943,17 +1149,13 @@ impl Shell<'_> {
     /// $termcap: the terminfo strings under their termcap names, and the
     /// colour count as Co, as zsh/termcap reads them from the database.
     fn termcap_caps(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
-        let info = self.terminal_caps();
-        let mut caps: BTreeMap<Vec<u8>, Vec<u8>> = TERMCAP_NAMES
+        let entry = self.terminal_entry();
+        TERMCAP_NAMES
             .iter()
             .filter_map(|(tc, name)| {
-                Some((tc.as_bytes().to_vec(), info.get(name.as_bytes())?.clone()))
+                Some((tc.as_bytes().to_vec(), entry.get(name.as_bytes())?.clone()))
             })
-            .collect();
-        if let Some(colors) = self.terminal_colors(&self.current("TERM").data.scalar()) {
-            caps.insert(b"Co".to_vec(), colors.to_string().into_bytes());
-        }
-        caps
+            .collect()
     }
     pub(crate) fn hlgroup_sgr(&self, key: &[u8]) -> Option<Vec<u8>> {
         let spec = match self.hlgroups.get(key) {
@@ -1125,6 +1327,12 @@ impl Shell<'_> {
     ) -> Result<i32> {
         use builtins::BuiltinId as Id;
         let id = Id::lookup(name).expect("dispatched builtin");
+        let named = |result: Result<i32>| {
+            result.map_err(|error| Fault {
+                builtin: error.builtin.or(Some(name)),
+                ..error
+            })
+        };
         match id {
             Id::Zpty => self.zpty(args, fds),
             Id::Ztie | Id::Zuntie | Id::Zgdbmpath => self.database_builtin(name, args, fds),
@@ -1142,7 +1350,7 @@ impl Shell<'_> {
             Id::Compadd | Id::Compset => self.completion_builtin(name, args, fds),
             Id::Compctl => self.compctl(args, fds),
             Id::Compcall => self.compcall(args, fds),
-            Id::Echotc => self.echotc(args, fds),
+            Id::Echotc => named(self.echotc(args, fds)),
             Id::Hashinfo | Id::Mem | Id::Patdebug => self.diagnostic(name, args, fds),
             Id::Zregexparse => self.zregexparse(args, fds),
             Id::Zformat => self.zformat(args, fds).map_err(|e| Fault {
@@ -1151,13 +1359,13 @@ impl Shell<'_> {
             }),
             Id::Zstyle => self.zstyle(args, fds),
             Id::Zparseopts => self.zparseopts(args, fds),
-            Id::Strftime => self.strftime(args, fds),
-            Id::Sysopen => self.sysopen(args, fds),
-            Id::Sysread | Id::Syswrite | Id::Sysseek => self.sysio(name, args, fds),
-            Id::Syserror => self.syserror(args, fds),
-            Id::Zselect => self.zselect(args, fds),
+            Id::Strftime => named(self.strftime(args, fds)),
+            Id::Sysopen => named(self.sysopen(args, fds)),
+            Id::Sysread | Id::Syswrite | Id::Sysseek => named(self.sysio(name, args, fds)),
+            Id::Syserror => named(self.syserror(args, fds)),
+            Id::Zselect => named(self.zselect(args, fds)),
             Id::Sleep => self.sleep(args, fds),
-            Id::Zsystem => self.zsystem(args, fds),
+            Id::Zsystem => named(self.zsystem(args, fds)),
             Id::Example => self.example(args, fds),
             Id::Zgetattr | Id::Zsetattr | Id::Zdelattr | Id::Zlistattr => {
                 self.attr_builtin(name, args, fds)
@@ -1168,6 +1376,7 @@ impl Shell<'_> {
                     builtin: Some("echoti"),
                     ..Fault::error(text)
                 };
+                let args = skip_option_end(args);
                 let Some((cap, params)) = args.split_first() else {
                     return Err(fault("not enough arguments".into()));
                 };
@@ -1181,7 +1390,7 @@ impl Shell<'_> {
                         String::from_utf8_lossy(cap)
                     )));
                 };
-                if params.len() > 9 {
+                if entry.is_string(cap) && params.len() > 9 {
                     return Err(fault("too many arguments".into()));
                 }
                 let value = if params.is_empty() || !entry.is_string(cap) {
@@ -1220,16 +1429,18 @@ impl Shell<'_> {
     }
     fn sysopen(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut opts = platform::FileOpen::default();
-        let mut nofollow = false;
+        let mut flags = SystemOpenFlags::default();
         let mut write = false;
         let mut read = false;
         let mut dest = None;
+        let mut open_options = None;
+        let mut mode = None;
         while let Some((flag, tail)) = args.split_first() {
-            if !flag.starts_with(b"-") {
+            if !flag.starts_with(b"-") || flag.get(1).is_some_and(u8::is_ascii_digit) {
                 break;
             }
             args = tail;
-            if flag == b"--" {
+            if matches!(flag.as_slice(), b"-" | b"--") {
                 break;
             }
             for (index, &f) in flag.iter().enumerate().skip(1) {
@@ -1244,32 +1455,10 @@ impl Shell<'_> {
                         let v = option_value(&flag[index + 1..], &mut args)?;
                         let s = std::str::from_utf8(v)
                             .map_err(|_| Fault::error("invalid option argument"))?;
-                        if f == b'u' {
-                            dest = Some(s);
-                        } else if f == b'm' {
-                            let mode = u32::from_str_radix(s, 8)
-                                .map_err(|_| Fault::error("invalid mode"))?;
-                            opts.mode = Some(mode);
-                        } else {
-                            for key in s.split(',') {
-                                match key {
-                                    // Rust opens non-inheritable host handles by default.
-                                    "cloexec" => {}
-                                    "nofollow" => nofollow = true,
-                                    "creat" | "create" => {
-                                        opts.create = true;
-                                    }
-                                    "trunc" | "truncate" => {
-                                        opts.truncate = true;
-                                    }
-                                    "excl" => {
-                                        opts.exclusive = true;
-                                    }
-                                    _ => {
-                                        return Err(Fault::error(format!("sysopen option {key}")));
-                                    }
-                                }
-                            }
+                        match f {
+                            b'u' => dest = Some(s),
+                            b'm' => mode = Some(s),
+                            _ => open_options = Some(s),
                         }
                         break;
                     }
@@ -1277,37 +1466,70 @@ impl Shell<'_> {
                 }
             }
         }
-        let [path] = args else {
-            return Err(Fault::error("file name required"));
+        check_arity(args, 1, 1)?;
+        let target = dest.ok_or_else(|| Fault::error("file descriptor not specified"))?;
+        let explicit = match target.as_bytes() {
+            [n] if n.is_ascii_digit() => Some(i32::from(n - b'0')),
+            digits if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => None,
+            _ => {
+                system_parameter(target.as_bytes())?;
+                None
+            }
         };
-        let target = dest.ok_or_else(|| Fault::error("descriptor required"))?;
-        let variable = params::identifier(target);
-        let fd = if variable {
-            self.unused_descriptor(fds)?
-        } else {
-            target
-                .parse::<i32>()
-                .ok()
-                .filter(|fd| (0..=9).contains(fd))
-                .ok_or_else(|| Fault::error("invalid descriptor"))?
-        };
-        if variable && self.current(target).readonly {
+        if let Some(options) = open_options {
+            for key in options.split(',') {
+                let lower = key.to_ascii_lowercase();
+                let name = lower.strip_prefix("o_").unwrap_or(&lower);
+                match name {
+                    // Rust opens non-inheritable host handles by default.
+                    "cloexec" => {}
+                    "nofollow" => flags.nofollow = true,
+                    "sync" => flags.sync = true,
+                    "noatime" => flags.noatime = true,
+                    "nonblock" => flags.nonblock = true,
+                    "creat" | "create" => opts.create = true,
+                    "trunc" | "truncate" => opts.truncate = true,
+                    "excl" => opts.exclusive = true,
+                    _ => {
+                        let key = &key[key.len() - name.len()..];
+                        return Err(Fault::error(format!("unsupported option: {key}")));
+                    }
+                }
+            }
+        }
+        if let Some(mode) = mode {
+            opts.mode = Some(
+                u32::from_str_radix(mode, 8)
+                    .ok()
+                    .filter(|_| mode.len() >= 3 && mode.bytes().all(|b| matches!(b, b'0'..=b'7')))
+                    .ok_or_else(|| Fault::error(format!("invalid mode {mode}")))?,
+            );
+        }
+        if explicit.is_none() && self.current(target).readonly {
             return Err(Fault::error(format!("read-only variable: {target}")));
         }
-        let path = self.cwd.join(word::native(path)?);
+        let fd = match explicit {
+            Some(fd) => fd,
+            None => self.unused_descriptor(fds)?,
+        };
+        let operand = &args[0];
+        let path = self.cwd.join(word::native(operand)?);
         opts.read = read || !write;
         opts.write = write;
-        let file = system_open(opts, &path, &self.environment, nofollow).map_err(|e| {
-            let errno = match e.kind() {
-                io::ErrorKind::NotFound => libc::ENOENT,
-                io::ErrorKind::PermissionDenied => libc::EACCES,
-                io::ErrorKind::AlreadyExists => libc::EEXIST,
-                _ => e.raw_os_error().unwrap_or(libc::EIO),
-            };
+        self.modules.last_errno = 0;
+        let file = system_open(opts, &path, &self.environment, flags).map_err(|e| {
+            let errno = system::host_errno(&e);
             self.modules.last_errno = errno;
-            Fault::path(&path.to_string_lossy(), e)
+            Fault {
+                code: 2,
+                ..Fault::error(format!(
+                    "can't open file {}: {}",
+                    String::from_utf8_lossy(operand),
+                    system::errno_diagnostic(errno),
+                ))
+            }
         })?;
-        if variable {
+        if explicit.is_none() {
             self.assign(target, scalar(fd), false, fds)?;
         }
         self.persist_descriptor(fd, Some(Arc::new(file)));
@@ -1321,7 +1543,7 @@ impl Shell<'_> {
         let mut whence = b"start".as_slice();
         let mut timeout = None;
         while let Some([b'-', flag, tail @ ..]) = args.first().map(Vec::as_slice) {
-            if name == "sysseek" && flag.is_ascii_digit() {
+            if flag.is_ascii_digit() {
                 break;
             }
             args = &args[1..];
@@ -1331,31 +1553,20 @@ impl Shell<'_> {
             let val = option_value(tail, &mut args)?;
             let text = std::str::from_utf8(val).map_err(|_| Fault::error("invalid argument"))?;
             match (name, *flag) {
-                ("sysread", b'i') | ("sysseek", b'u') => {
-                    input = text
-                        .parse()
-                        .map_err(|_| Fault::error("invalid descriptor"))?
-                }
-                ("sysread" | "syswrite", b'o') => {
-                    output = Some(
-                        text.parse()
-                            .map_err(|_| Fault::error("invalid descriptor"))?,
-                    )
-                }
-                ("sysread", b's') => {
-                    size = text.parse().map_err(|_| Fault::error("invalid size"))?
-                }
-                ("sysread" | "syswrite", b'c') if params::identifier(text) => count = Some(text),
+                ("sysread", b'i') | ("sysseek", b'u') => input = nonnegative(text)?,
+                ("sysread" | "syswrite", b'o') => output = Some(nonnegative(text)?),
+                ("sysread", b's') => size = nonnegative(text)? as usize,
+                ("sysread" | "syswrite", b'c') => count = Some(system_parameter(val)?),
                 ("sysread", b't') => {
-                    timeout = Some(
-                        std::time::Duration::try_from_secs_f64(self.math(text)?.float())
-                            .map_err(|_| Fault::error("invalid timeout"))?,
-                    )
+                    let milliseconds = (self.math(text)?.float() * 1000.0).trunc();
+                    timeout = (milliseconds >= 0.0)
+                        .then(|| std::time::Duration::from_millis(milliseconds as u64));
                 }
                 ("sysseek", b'w') => whence = val,
                 _ => return Err(Fault::error("invalid option")),
             }
         }
+        check_arity(args, usize::from(name != "sysread"), 1)?;
         let mut status = 0;
         let n = match (name, args) {
             ("syswrite", [v]) => {
@@ -1370,10 +1581,7 @@ impl Shell<'_> {
                     return Err(Fault::error("read size too large"));
                 }
                 let p = match args.first() {
-                    Some(v) => std::str::from_utf8(v)
-                        .ok()
-                        .filter(|v| params::identifier(v))
-                        .ok_or_else(|| Fault::error("invalid parameter name"))?,
+                    Some(v) => system_parameter(v)?,
                     None => "REPLY",
                 };
                 let mut data = vec![0; size];
@@ -1401,7 +1609,9 @@ impl Shell<'_> {
                         if n == 0 {
                             status = 5;
                         }
-                        if let Some(fd) = output {
+                        if let Some(fd) = output
+                            && n > 0
+                        {
                             let (written, error) = write_bytes(fds, fd, &data);
                             if let Some(e) = error {
                                 self.io_failure(e);
@@ -1414,8 +1624,12 @@ impl Shell<'_> {
                                         fds,
                                     )?;
                                 }
+                                if let Some(p) = count {
+                                    self.assign(p, scalar(n - written), false, fds)?;
+                                }
+                                return Ok(status);
                             }
-                        } else {
+                        } else if output.is_none() {
                             self.assign(p, Data::Scalar(data), false, fds)?;
                         }
                         n as i64
@@ -1432,7 +1646,12 @@ impl Shell<'_> {
                     b"start" => SeekFrom::Start(n as u64),
                     b"current" => SeekFrom::Current(n),
                     b"end" => SeekFrom::End(n),
-                    _ => return Err(Fault::error("invalid seek origin")),
+                    _ => {
+                        return Err(Fault::error(format!(
+                            "unknown argument to -w: {}",
+                            String::from_utf8_lossy(whence)
+                        )));
+                    }
                 };
                 return Ok(
                     match platform::file(fds, input).and_then(|mut f| f.seek(pos)) {
@@ -1441,7 +1660,7 @@ impl Shell<'_> {
                     },
                 );
             }
-            _ => return Err(Fault::error("invalid arguments")),
+            _ => unreachable!("validated system I/O operands"),
         };
         if let Some(p) = count {
             self.assign(p, scalar(n), false, fds)?;
@@ -1461,71 +1680,92 @@ impl Shell<'_> {
     fn strftime(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut dest = None;
         let mut reverse = false;
+        let mut quiet = false;
         let mut newline = true;
         while let Some([b'-', flags @ ..]) = args.first().map(Vec::as_slice) {
-            if flags.is_empty() || !matches!(flags[0], b'n' | b'r' | b's' | b'-') {
+            if flags.first().is_some_and(u8::is_ascii_digit) {
                 break;
             }
             args = &args[1..];
-            if flags == b"-" {
+            if flags.is_empty() || flags == b"-" {
                 break;
             }
             for (i, flag) in flags.iter().enumerate() {
                 match flag {
                     b'n' => newline = false,
                     b'r' => reverse = true,
+                    b'q' => quiet = true,
                     b's' => {
                         let p = option_value(&flags[i + 1..], &mut args)?;
-                        dest = Some(
-                            std::str::from_utf8(p)
-                                .map_err(|_| Fault::error("invalid parameter"))?,
-                        );
+                        dest = Some(p);
                         break;
                     }
                     _ => return Err(Fault::error("invalid strftime option")),
                 }
             }
         }
-        let [format, stamps @ ..] = args else {
-            return Err(Fault::error("format required"));
-        };
-        if stamps.len() > 2 {
-            return Err(Fault::error("too many arguments"));
-        }
+        check_arity(args, 1, 3)?;
+        let (format, stamps) = args.split_first().unwrap();
+        let dest = dest.map(system_parameter).transpose()?;
         let zone = self.get("TZ").and_then(|v| fixed_zone(&v.scalar()));
         let s = if reverse {
-            let [value] = stamps else {
-                return Err(Fault::error("time string required"));
+            let Some(value) = stamps.first() else {
+                return Err(Fault::error("timestring expected"));
             };
-            reverse_time(format, value, zone.as_ref().map(|z| z.0))
-                .ok_or_else(|| Fault::error("format not matched"))?
-                .to_string()
-        } else {
-            let parse = |v: &Vec<u8>| {
-                std::str::from_utf8(v)
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .ok_or_else(|| Fault::error("invalid time"))
+            let Some((stamp, complete)) = reverse_time(format, value, zone.as_ref().map(|z| z.0))
+            else {
+                if quiet {
+                    return Ok(1);
+                }
+                return Err(Fault::error("format not matched"));
             };
-            let time = now();
-            let sec = stamps
-                .first()
-                .map(parse)
-                .transpose()?
-                .unwrap_or(time.as_secs());
-            let ns = stamps
-                .get(1)
-                .map(parse)
-                .transpose()?
-                .unwrap_or(if stamps.is_empty() {
-                    u64::from(time.subsec_nanos())
-                } else {
-                    0
-                });
-            if ns >= 1_000_000_000 {
-                return Err(Fault::error("invalid nanoseconds"));
+            if !complete && !quiet {
+                self.report_at(
+                    Fault {
+                        builtin: Some("strftime"),
+                        ..Fault::error("warning: input string not completely matched")
+                    },
+                    fds,
+                    self.line,
+                );
             }
-            format_time(format, sec, ns, zone.as_ref())?
+            newline = true;
+            stamp.to_string()
+        } else {
+            let parse = |v: &[u8]| {
+                let value = String::from_utf8_lossy(v);
+                value
+                    .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                    .parse::<i64>()
+                    .map_err(|err| {
+                        use std::num::IntErrorKind;
+                        let message = match err.kind() {
+                            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
+                                "numerical result out of range"
+                            }
+                            _ => "invalid decimal number",
+                        };
+                        Fault::error(format!("{value}: {message}"))
+                    })
+            };
+            let (sec, ns) = if let Some(value) = stamps.first() {
+                let sec = parse(value)?;
+                let mut ns = 0;
+                if let Some(value) = stamps.get(1) {
+                    ns = parse(value)?;
+                    if !(0..1_000_000_000).contains(&ns) {
+                        return Err(Fault::error(format!(
+                            "{}: invalid nanosecond value",
+                            String::from_utf8_lossy(value)
+                        )));
+                    }
+                }
+                (sec, ns as u64)
+            } else {
+                let (seconds, nanos) = self.clock.wall_time();
+                (seconds, u64::from(nanos))
+            };
+            format_time_signed(format, sec, ns, zone.as_ref())?
         };
         if let Some(p) = dest {
             self.assign(p, scalar(s), false, fds)?;
@@ -2149,64 +2389,45 @@ fn format_stat_value(info: &StatInfo, idx: usize, fmt: &StatFormat<'_>) -> Resul
 
 impl Shell<'_> {
     fn echotc(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let mut args = args;
-        while let Some((opt, rest)) = args.split_first() {
-            if !matches!(opt.as_slice(), b"-s" | b"-v" | b"--") {
-                break;
-            }
-            args = rest;
-            if opt == b"--" {
-                break;
-            }
-        }
-        let Some((cap, params)) = args.split_first() else {
-            return Err(Fault::error("capability name required"));
-        };
-        let caps = self.terminal_caps();
-        let mut out = platform::file(fds, 1)?;
-        if caps.is_empty() {
+        let args = skip_option_end(args);
+        check_arity(args, 1, usize::MAX)?;
+        let (cap, params) = args.split_first().unwrap();
+        let entry = self.terminal_entry();
+        if entry.values.is_empty() {
             return Ok(1);
         }
-        if cap == b"cm" {
-            // Lines before columns, as echoti cup and zsh have it.
-            let [y, x] = params else {
-                return Err(Fault::error("cm requires row and column"));
-            };
-            let coord = |v: &[u8]| {
-                String::from_utf8_lossy(v)
-                    .parse::<u16>()
-                    .map(u32::from)
-                    .map_err(|_| Fault::error("bad coordinate"))
-            };
-            write!(out, "\x1b[{};{}H", coord(y)? + 1, coord(x)? + 1)?;
-            return Ok(0);
-        }
-        if !params.is_empty() {
-            return Err(Fault::error("unexpected capability arguments"));
-        }
-        let key = match cap.as_slice() {
-            b"co" | b"li" => {
-                let v = if cap == b"co" {
-                    String::from_utf8_lossy(&self.current("COLUMNS").data.scalar())
-                        .parse()
-                        .unwrap_or(80u32)
-                } else {
-                    String::from_utf8_lossy(&self.current("LINES").data.scalar())
-                        .parse()
-                        .unwrap_or(24u32)
-                };
-                writeln!(out, "{v}")?;
-                return Ok(0);
+        let missing = || {
+            Fault::error(format!(
+                "no such capability: {}",
+                String::from_utf8_lossy(cap)
+            ))
+        };
+        let (_, key) = TERMCAP_NAMES
+            .iter()
+            .find(|(tc, _)| tc.as_bytes() == cap)
+            .ok_or_else(missing)?;
+        let key = key.as_bytes();
+        let value = entry.output(key).ok_or_else(missing)?;
+        let value = if entry.is_string(key) {
+            // The termcap interface counts numeric conversions, including those
+            // in alternate branches of a terminfo string.
+            let mut bytes = value.iter();
+            let mut count = 0;
+            while let Some(byte) = bytes.next() {
+                if *byte == b'%' && matches!(bytes.next(), Some(b'd' | b'2' | b'3' | b'.' | b'+')) {
+                    count += 1;
+                }
             }
-            other => match TERMCAP_NAMES.iter().find(|(tc, _)| tc.as_bytes() == other) {
-                Some((_, info)) => *info,
-                None => return Ok(1),
-            },
+            check_arity(params, count, count)?;
+            if count == 0 {
+                value
+            } else {
+                terminfo::parameterize(&value, &terminfo::parameters(key, params))
+            }
+        } else {
+            value
         };
-        let Some(value) = caps.get(key.as_bytes()) else {
-            return Ok(1);
-        };
-        out.write_all(value)?;
+        platform::file(fds, 1)?.write_all(&value)?;
         Ok(0)
     }
     fn diagnostic(&self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {

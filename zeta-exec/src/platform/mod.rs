@@ -355,6 +355,16 @@ pub(crate) struct FileOpen {
 
 impl FileOpen {
     pub fn open(&self, path: &Path, environment: &Environment) -> io::Result<File> {
+        self.open_with_flags(path, environment, 0)
+    }
+
+    pub(crate) fn open_with_flags(
+        &self,
+        path: &Path,
+        environment: &Environment,
+        #[cfg(unix)] flags: i32,
+        #[cfg(windows)] flags: u32,
+    ) -> io::Result<File> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(self.read)
             .write(self.write)
@@ -363,14 +373,22 @@ impl FileOpen {
             .create_new(self.exclusive)
             .truncate(self.truncate);
         #[cfg(unix)]
-        if let Some(mode) = self.mode {
+        {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
+            opts.custom_flags(flags);
+            if let Some(mode) = self.mode {
+                opts.mode(mode);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(flags);
         }
         #[cfg(target_os = "linux")]
         if self.create || self.exclusive {
             return environment.with_creation_mask(|fallback| match fallback {
-                Some(mask) => unix::masked_open(path, self, &mut opts, mask),
+                Some(mask) => unix::masked_open(path, self, &mut opts, mask, flags),
                 None => opts.open(path),
             });
         }
@@ -378,7 +396,7 @@ impl FileOpen {
         if (self.create || self.exclusive)
             && let Some(mask) = environment.creation_mask
         {
-            return windows::masked_open(path, self, mask);
+            return windows::masked_open(path, self, mask, flags);
         }
         let _ = environment;
         opts.open(path)

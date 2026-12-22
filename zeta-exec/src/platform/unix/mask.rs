@@ -18,6 +18,7 @@ pub(in crate::platform) fn masked_open(
     opts: &FileOpen,
     native: &mut std::fs::OpenOptions,
     mask: u32,
+    custom_flags: i32,
 ) -> io::Result<File> {
     let mode = opts.mode.unwrap_or(0o666);
     // If the host mask permits the requested bits, constrain the open's mode
@@ -42,16 +43,17 @@ pub(in crate::platform) fn masked_open(
             return native.mode(mode & !mask).open(path);
         }
     }
-    open_in_child(path, opts, mask)
+    open_in_child(path, opts, mask, custom_flags)
 }
 
-fn open_in_child(path: &Path, opts: &FileOpen, mask: u32) -> io::Result<File> {
+fn open_in_child(path: &Path, opts: &FileOpen, mask: u32, custom_flags: i32) -> io::Result<File> {
     let path = cstr(path.as_os_str())?;
-    let mut flags = match (opts.read, opts.write || opts.append) {
-        (true, true) => libc::O_RDWR,
-        (false, true) => libc::O_WRONLY,
-        _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
-    };
+    let mut flags = custom_flags
+        | match (opts.read, opts.write || opts.append) {
+            (true, true) => libc::O_RDWR,
+            (false, true) => libc::O_WRONLY,
+            _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        };
     if opts.exclusive {
         flags |= libc::O_CREAT | libc::O_EXCL;
     } else {
@@ -348,7 +350,7 @@ mod tests {
             exclusive: true,
             ..Default::default()
         };
-        let file = open_in_child(&dir.path().join("helper"), &opts, mask).unwrap();
+        let file = open_in_child(&dir.path().join("helper"), &opts, mask, 0).unwrap();
         assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o666 & !mask);
         assert_eq!(inherited_mask().unwrap(), host);
     }
@@ -364,7 +366,9 @@ mod tests {
         };
         assert!(File::open(&path).is_ok());
         assert_eq!(
-            open_in_child(&path, &opts, 0).unwrap_err().raw_os_error(),
+            open_in_child(&path, &opts, 0, 0)
+                .unwrap_err()
+                .raw_os_error(),
             Some(libc::ENOENT)
         );
     }
