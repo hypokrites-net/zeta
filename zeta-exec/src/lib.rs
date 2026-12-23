@@ -3024,6 +3024,7 @@ impl<'a> Shell<'a> {
                     });
                     return status;
                 }
+                self.previous_arg.clear();
                 let keys = self.expand_words(names, fds).map_err(|error| Fault {
                     ends_list: true,
                     ..error

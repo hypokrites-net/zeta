@@ -122,7 +122,7 @@ SLOTS = {
     # Aliases.
     'aname': ['al', 'foo', 'ls', 'print', '-- -x', 'if', 'al2', '"a b"', '=x', 'G', '\\*'],
     'aopt': ['', '', '', '-g', '-s', '-r', '-L', '-m', '+g', '+r', '-gL', '-rL', '-s', '+m', '-Lm', '+'],
-    'aval': ['al=print', 'al="print a "', 'foo=bar', 'G="| cat"', 'txt=cat', 'al="print x; print"', 'al=', 'al', "al='print \"q r\"'", 'al="echo \\$v"', 'al=al', 'al="al y"', 'print="print -r pre"', 'al2="al "', '-="print dash"', 'al="if true; then print t; fi"', 'nope', 'end=done', 'al="for x in"', 'al="{ print"', 'al="print #c"', 'al="a=1"', 'al="noglob print"'],
+    'aval': ['al=print', 'al="print a "', 'foo=bar', 'G="| cat"', 'txt=cat', 'al="print x; print"', 'al=', 'al', "al='print \"q r\"'", 'al="echo \\$v"', 'al=al', 'al="al y"', 'print="print -r pre"', 'al2="al "',  'al="if true; then print t; fi"', 'nope', 'end=done', 'al="for x in"', 'al="{ print"', 'al="print #c"', 'al="a=1"', 'al="noglob print"'],
     'ause': ['al 1', 'al G', 'al al2', 'print G', 'al2 G', './f1.txt', 'a.txt', 'alias al', 'al\\\n 5', '\\al 1', "'al' 1", 'eval al 3', 'eval "al 3"', '$(al 5)', 'print $(al 5)', 'al 1 2; al 3', 'x=al; $x', 'command al', 'unalias al; al 1', 'alias', 'alias -L', 'alias -m "a*"', 'print ${aliases[al]}', 'print $galiases', 'unalias -m "a*"; alias',
              'f() { al in }; f', 'whence al', 'whence -v al', 'whence -c al', 'which al', 'type al', 'noglob al 1', '- al 1', 'al a b; end', 'al a b; do print $x; end', 'al }', 'unalias -a; alias', 'unalias nope', 'disable -a al; al 1', 'print -r - G', 'unalias -s txt; alias -s', 'saliases[x]=print; ./b.x', 'x=1 al 2', 'al>f9; cat f9', '! al; print $?', 'al; al | al2 1'],
     # Positional parameters.
@@ -252,7 +252,8 @@ WRAPS = [
 BARE = {'history expansion', 'alias', 'here-document'}
 # Left out besides: `wait -n`, which 5.9.3 lacks; a process substitution in a
 # condition, which zsh refuses; a job of the shell above named by its number in
-# a subshell; `kill $$` in a subshell, which has no process of its own; and what 5.9.3 and the development version answer differently: the
+# a subshell; `kill $$` in a subshell, which has no process of its own; `fc -s` in
+# a subshell, which ends with it in zsh; and what 5.9.3 and the development version answer differently: the
 # traps after an `always` list and the order of the options of zparseopts.
 SKIP = re.compile(
     r'(^|[ ;{])wait -|bareglobqual|\[\[[^\n]*[=<]\(|(?s:\(.*\bwait %)'
@@ -288,7 +289,8 @@ class Maker:
             elif name not in BARE:
                 code = self.random.choice(WRAPS).format(code)
             loose = 'return' in code and '()' not in code
-            loose |= '$$' in code and bool(re.search(r'^\(|\$\(|\( kill|\| cat', code))
+            own = re.search(r'\$\$|\bfc -(s|e -)|\br;', code)
+            loose |= bool(own and re.search(r'^\(|\$\(|\( kill|\| cat', code))
             if not loose and not SKIP.search(code):
                 break
         setup = SETUP

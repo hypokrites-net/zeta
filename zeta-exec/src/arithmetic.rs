@@ -1053,6 +1053,9 @@ impl Shell<'_> {
             let v = p.expr(1, true, 0)?;
             p.rest = skip(p.rest);
             if let Some(e) = invalid_character(p.rest) {
+                // The value in front of it is read first, and may be wrong too.
+                let v = p.resolve(v, true)?;
+                p.value(&v, true)?;
                 return Err(e);
             }
             if !p.rest.is_empty() {

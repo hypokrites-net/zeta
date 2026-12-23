@@ -1,0 +1,1234 @@
+### set -x; for x in a b; do :; done
+= 0
+2|+zsh:1> x=a
+2|+zsh:1> :
+2|+zsh:1> x=b
+2|+zsh:1> :
+### set -x; for ((i=0;i<2;i++)); do :; done
+= 0
+2|+zsh:1> i=0
+2|+zsh:1> i<2
+2|+zsh:1> :
+2|+zsh:1> i++
+2|+zsh:1> i<2
+2|+zsh:1> :
+2|+zsh:1> i++
+2|+zsh:1> i<2
+### set -x; case abc in (x|b*) :;; a*) print m;; esac
+= 0
+1|m
+2|+zsh:1> case abc (x|b*)
+2|+zsh:1> case abc (a*)
+2|+zsh:1> print m
+### eval 'print $LINENO'; set -x; eval 'false
++++ true'; g() { eval false; }; g; g() {
++++  : $(false; true)
++++ }; g
+= 0
+1|1
+2|+zsh:1> eval $'false\ntrue'
+2|+(eval):1> false
+2|+(eval):2> true
+2|+zsh:2> g
+2|+g:0> eval false
+2|+(eval):1> false
+2|+zsh:4> g
+2|+g:1> false
+2|+g:1> true
+2|+g:1> :
+### f() { print $functrace / $funcfiletrace / $funcsourcetrace; }; f
++++ g() { f; }; g; eval f
++++ eval 'f'
+= 0
+1|zsh:1 / zsh:1 / zsh:1
+1|g:0 zsh:2 / zsh:2 zsh:2 / zsh:1 zsh:2
+1|(eval):1 zsh:2 / zsh:2 zsh:2 / zsh:1 zsh:2
+1|(eval):1 zsh:3 / zsh:3 zsh:3 / zsh:1 zsh:3
+### case $(exit 4) in *) print $?;; esac; print $?
+= 0
+1|4
+1|0
+### case x$(exit 4) in y$(exit 5)) print $?;; *) print $?; esac; print $?
+= 0
+1|5
+1|0
+### eval 'print -P %i %I %i %I; print -P %i
++++ print -P %i'
+= 0
+1|1 2 0 1
+1|1
+1|2
+### eval 'print -P %i
++++ print -P %i'; f() { print -P %i;
++++ print -P %i; }; f
+= 0
+1|1
+1|2
+1|0
+1|1
+### PS4='%i %I|'; set -x; eval 'false
++++ false'; g() { eval false; eval 'false
++++ false'; }; g
+= 1
+2|1 1|eval $'false\nfalse'
+2|1 2|false
+2|2 3|false
+2|3 3|g
+2|0 2|eval false
+2|1 3|false
+2|0 2|eval $'false\nfalse'
+2|1 3|false
+2|2 4|false
+### set -x; eval 'false
++++ false'
+= 1
+2|+zsh:1> eval $'false\nfalse'
+2|+(eval):1> false
+2|+(eval):2> false
+### autoload fp/af; print ${(k)functions}; whence -v fp/af; fp/af 2; print $?
+= 0
+1|fp/af
+1|fp/af is an autoload shell function
+1|1
+2|zsh:1: fp/af: function definition file not found
+### autoload -d ./fp/af; af 1; whence -v ./fp/af
+= 0
+1|./fp/af is an autoload shell function
+2|zsh:1: command not found: af
+### autoload -X; print a
+= 1
+2|zsh:autoload:1: bad autoload
+### (autoload -X; print a); print b $?
+= 0
+1|b 1
+2|zsh:autoload:1: bad autoload
+### whence -m 'whe*'; print $?
+= 0
+1|whence
+1|where
+1|0
+### f1() :; alias f1x=y; whence -m 'f1*'; whence -vm 'f1*'; type -m 'f1*'; which -m 'f1*'; where -m 'f1*'
+= 0
+1|y
+1|f1
+1|f1x is an alias for y
+1|f1 is a shell function from zsh
+1|f1x is an alias for y
+1|f1 is a shell function from zsh
+1|f1x: aliased to y
+1|f1 () {
+1|	:
+1|}
+1|f1x: aliased to y
+1|f1 () {
+1|	:
+1|}
+### alias al='if true; then'; whence al; whence -v al; whence -c al; whence -f al; alias al2='print x'; whence al2 al
+= 0
+1|if true; then
+1|al is an alias for if true; then
+1|al: aliased to if true; then
+1|if true; then
+1|print x
+1|if true; then
+### unset -m '*'; print hi $?
+= 0
+2|zsh:1: read-only variable: HISTCMD
+### x1=a x2=b; typeset -r x3=c x4=d; x5=e; unset -m 'x*'; print no
+= 0
+2|zsh:1: read-only variable: x3
+### unset -m '[a'; print $?; unset -m nope; print $?
+= 0
+1|1
+1|1
+2|zsh:unset:1: bad pattern : [a
+### x=1; [[ -prefix a ]]; print $?
+= 1
+2|zsh:1: condition can only be used in completion function
+### g() { [[ $e < (a|b)* ]] }; g
+= 1
+2|zsh:1: parse error near `('
+### for x in 1 2; do read -A 1a </dev/null; done
+= 1
+2|zsh:1: not an identifier: 1a
+### case a in a) unset -m HISTCMD;; esac
+= 0
+2|zsh:1: read-only variable: HISTCMD
+### if true; then unset -m HISTCMD; fi
+= 0
+2|zsh:1: read-only variable: HISTCMD
+### for x in 1 2; do set -x; :; done; set +x; while (( n < 2 )); do set -x; (( n++ )); done; set +x; repeat 2; do set -x; :; done; set +x; for ((i=0;i<2;i++)); do set -x; :; done; set +x
+= 0
+2|+zsh:1> :
+2|+zsh:1> x=2
+2|+zsh:1> set -x
+2|+zsh:1> :
+2|+zsh:1> set +x
+2|+zsh:1> ((  n++  ))
+2|+zsh:1> ((  n < 2  ))
+2|+zsh:1> set -x
+2|+zsh:1> ((  n++  ))
+2|+zsh:1> ((  n < 2  ))
+2|+zsh:1> set +x
+2|+zsh:1> :
+2|+zsh:1> set -x
+2|+zsh:1> :
+2|+zsh:1> set +x
+2|+zsh:1> :
+2|+zsh:1> i++
+2|+zsh:1> i<2
+2|+zsh:1> set -x
+2|+zsh:1> :
+2|+zsh:1> i++
+2|+zsh:1> i<2
+2|+zsh:1> set +x
+### for x in 1 2; do :; set +x; done; set -x; for x in 1 2; do :; set +x; done
+= 0
+2|+zsh:1> x=1
+2|+zsh:1> :
+2|+zsh:1> set +x
+### printf '%\n'; printf '%\tx'; printf '%5\nx'; printf '%-q'; printf '% \c'; printf '%\\'; printf '%\x41'; printf '%y'; printf '%5'; printf '%\q'; print -f '%\n'
+= 1
+2|zsh:printf:1: %\n: invalid directive
+2|zsh:printf:1: %\t: invalid directive
+2|zsh:printf:1: %5\n: invalid directive
+2|zsh:printf:1: % : invalid directive
+2|zsh:printf:1: %\: invalid directive
+2|zsh:printf:1: %A: invalid directive
+2|zsh:printf:1: %y: invalid directive
+2|zsh:printf:1: %5: invalid directive
+2|zsh:printf:1: %\: invalid directive
+2|zsh:print:1: %\n: invalid directive
+### [[ "(" -lt 0 ]]; [[ "(1" -lt 0 ]]; [[ "(1+" -lt 0 ]]; [[ "1+" -lt 0 ]]; print x
+= 1
+2|zsh:1: bad math expression: ')' expected
+### typeset -L -Z 3 x=07; print "<$x>" ${(t)x}; typeset -Z -L 3 y=07; print "<$y>" ${(t)y}; typeset -LZ 3 z=07; print "<$z>" ${(t)z}; typeset -ZL 3 w=07; print "<$w>" ${(t)w}; typeset -RL 3 v=07; print "<$v>" ${(t)v}; typeset -LR 3 u=07; print "<$u>" ${(t)u}; typeset -RZ 3 t=7; print "<$t>" ${(t)t}; typeset -ZR 3 s=7; print "<$s>" ${(t)s}
+= 0
+1|<7  > scalar-left-right_zeros
+1|<7  > scalar-left-right_zeros
+1|<07 > scalar-left
+1|<007> scalar-right_zeros
+1|< 07> scalar-right_blanks
+1|<07 > scalar-left
+1|<  7> scalar-right_blanks
+1|<007> scalar-right_zeros
+### typeset -L 3 x=07; typeset -Z 3 x; print "<$x>" ${(t)x}; typeset -L 3 x; print "<$x>" ${(t)x}; typeset -R 4 x; print "<$x>" ${(t)x}; typeset -i x; print "<$x>" ${(t)x}; typeset -R 4 y="a b"; typeset -i y=3; print "<$y>" ${(t)y};  typeset -R 4 z="a b"; typeset -F z=3; print "<$z>" ${(t)z}
+= 0
+1|<7  > scalar-left-right_zeros
+1|<7  > scalar-left-right_zeros
+1|<  07> scalar-right_blanks
+1|<7> integer
+1|<3> integer
+1|<3.0000000000> float
+### typeset -L 3 x=07; typeset -l x; print ${(t)x}; typeset -u x; print ${(t)x}; typeset -t x; typeset -l x; print ${(t)x}; typeset -l x=v; print ${(t)x}; typeset -R 3 x=v; print ${(t)x}; typeset -i x; print ${(t)x}
+= 0
+1|scalar-left-lower
+1|scalar-left-upper
+1|scalar-left-lower-tag
+1|scalar-left-lower-tag
+1|scalar-right_blanks-lower-tag
+1|integer
+### TRAPEXIT() { return 2 }
+= 2
+### TRAPEXIT() { return 2 }; f() { return 3 }; f; (exit 4)
+= 2
+### f() { TRAPEXIT() { return 5 }; true }; f; print $?
+= 5
+### f() { return 3 }; TRAPZERR() { print F$1; return 2 }; f; print e; false; print g
+= 2
+1|F32
+1|e
+1|F32
+### f() { return 3 }; for x in 1 2; do TRAPZERR() { print F$1; return 1+1 }; f; print e; done; print z
+= 0
+1|F32
+1|e
+1|F32
+1|e
+1|z
+### f() { return 3 }; g() { setopt localoptions errreturn; trap 'print Z' ZERR; f; print n }; g; print $?
+= 0
+1|Z
+1|n
+1|0
+### f() { return 3 }; setopt errreturn; trap 'print Z' ZERR; f; print n
+= 0
+1|Z
+1|n
+### x=(1 2); g() { typeset +x x; print $x[1]; typeset +x y=3; typeset -x z=4; typeset +gx w=5; local +x v=6; typeset +i u=7 }; g; print $y $z $w $v $u; unsetopt globalexport; g() { typeset +x y=8; typeset -x z=9 }; g; print $y $z
+= 0
+1|1
+1|3 4
+1|3 4
+### g() { typeset -r x[2]=q }; g; g() { typeset -i x[2]=q }; g
+= 1
+2|g:typeset: x[2]: can't create readonly array elements
+### (TRAPEXIT() { return 2 }; true); print $?; $(TRAPEXIT() { return 2 }; true); print $?
+= 0
+1|2
+1|2
+### f() { TRAPEXIT() { return 5 }; return 1 }; g() { f; print $?; }; g; print $?
+= 5
+### f() { TRAPEXIT() { return 5 } }; f || print or; print $?
+= 5
+### trap 'print $funcstack Z$?' ZERR; f() { return 3 }; f; print e; f || true; g() { f; print in; return 2 }; g; print x
+= 0
+1|f Z3
+1|e
+1|f g Z3
+1|in
+1|g Z2
+1|x
+### TRAPZERR() { print $funcstack F$1; return 2 }; f() { return 3 }; f; print e; g() { f; print in; false; print no }; g; print $?
+= 0
+1|TRAPZERR f F32
+1|e
+1|TRAPZERR f g F32
+1|in
+1|TRAPZERR g F32
+1|2
+### f() { return 3 }; setopt errreturn; trap 'print Z' ZERR; f; print n; (exit 2); print m
+= 2
+1|Z
+1|n
+1|Z
+### trap 'print Z; return 7' ZERR; f() { return 3 }; f; print $?; g() { false; print no }; g; print $?
+= 0
+1|Z
+1|7
+1|Z
+1|7
+### trap 'print Z' ZERR; (return 4); print b; f() { (return 4); print $? }; f
+= 0
+1|Z
+1|b
+1|Z
+1|Z
+1|4
+### shift 1x; print d
+= 1
+2|zsh:1: bad math expression: operator expected at `x'
+### f() { return 1x; print in }; f; print d
+= 0
+2|f: bad math expression: operator expected at `x'
+### exit 1x; print d
+= 0
+2|zsh:1: bad math expression: operator expected at `x'
+### f() { exit 1x; print in }; f; print d
+= 0
+2|f: bad math expression: operator expected at `x'
+### while :; do break 1x; done; print d
+= 1
+2|zsh:1: bad math expression: operator expected at `x'
+### print -s a b; print -s c d; print -s e f; print $#history ${#history[@]}; print ${(k)history}; print $history[3] $history[1] x$history[9]; print $history; print ${(kv)history}; print ${history[(r)c*]} ${history[(i)e*]}, ${history[(I)*]}, ${(v)history[(I)*]}, ${(kv)history[(I)2]} ${(k)history[2]} ${(kv)history[2]} ${+history[2]} ${+history[9]} ${#history[2]} "${history[@]}" "$history[2]" ${history[2]:u} ${history[2][1]} ${(t)history}; n=2; print $history[$n] $history[n] $history[n+1] $history[$((n+1))]
+= 0
+1|2 2
+1|2 1
+1|e f a b x
+1|c d a b
+1|2 c d 1 a b
+1|c d , 2 1, c d a b, 2 c d 2 c d 1 0 3 c d a b c d C D c association-readonly-hide-hideval-special
+1|c d e f
+### typeset -t x=a; typeset -l x; typeset -p x; typeset -LZ 5 y='a b'; typeset -p y; print $?; typeset -i z='a b'; print $? $z; typeset -Ri 5 w=\{a,b\}; print $?; typeset -p w
+= 0
+1|typeset -lt x=a
+1|typeset -L5 y='a b'
+1|0
+2|zsh:1: bad math expression: operator expected at `b'
+### f() { a=(1 2); local -i a; typeset -p a; local x; x=(1 2); local -i x; typeset -p x; print $x; }; f
+= 0
+1|typeset -i a=0
+1|typeset -i x=0
+1|0
+### typeset -gi x[2]=q; print $? $x; x=(1 2); typeset -gi x; print $?; typeset -p x; typeset -i y[2]=3; print $?; typeset y[2]=3; print $?; y=(1 2); typeset y[2]=3; print $? $y; f() { typeset y[2]=5; print $? $y; local y[1]=7; print $? $y; }; f; print $y
+= 1
+2|zsh:typeset:1: x[2]: inconsistent array element or slice assignment
+### a=(1 2 3 4 5 6 7); print -c $a; print -c '\' --; print -ro -c b a 'c\d' "x y"; print -C 2 $a; print -aC 3 $a; COLUMNS=20; print -c aa bbb cccc d e ffffff g; print -ac aa bbb cccc d e ffffff g; print -c; print -C 2; print -c a$'\n'b c; print -oc b a; print -Oc a b; print -ic B a C; print -c -- $'a\tb' c
+= 0
+1|1
+1|2
+1|3
+1|4
+1|5
+1|6
+1|7
+1|\
+1|--
+1|a
+1|b
+1|c\d
+1|x y
+1|1  5
+1|2  6
+1|3  7
+1|4
+1|1  2  3
+1|4  5  6
+1|7  
+1|aa      e
+1|bbb     ffffff
+1|cccc    g
+1|d
+1|aa      bbb
+1|cccc    d
+1|e       ffffff
+1|g       
+1|a
+1|b  c
+1|a  b
+1|b  a
+1|B  a  C
+1|a	b  c
+### typeset -r r=1; r=2 : <<<$(print sub >&2); print n
+= 1
+2|sub
+2|zsh:1: read-only variable: r
+### true a b; { print $_ }; true a b; (print $_); true a b; (( 1 )); print "<$_>"; true a b; [[ a = a ]]; print "<$_>"; true a b; for x in 1; do print "<$_>"; done; print "<$_>"
+= 0
+1|
+1|
+1|<b>
+1|<b>
+1|<>
+1|<<>>
+### true a b; while [[ $_ = b ]] do print "<$_>"; done; true a b; case $_ in b) print "<$_>";; esac; print "<$_>"; repeat 2 print "<$_>"
+= 0
+1|<>
+1|<>
+1|<<>>
+### true a b; . /dev/null; print "<$_>"; true a; source /dev/null x; print $_; print 'print $_' >s7; true k; . ./s7 q; print $_; . ./s7; print $_
+= 0
+1|</dev/null>
+1|x
+1|q
+1|q
+1|./s7
+1|./s7
+### eval "true a"; print $_; eval "true a" q; print $_
+= 0
+1|a
+1|q
+### HISTSIZE=9; print -s a b; print -s c; print $history[2] $history[1] / $history / ${(k)history} / $#history $+history[2]
+= 0
+1|c a b / a b / 1 / 1 1
+### wr() {
++++ [[ $e
++++  = [a-
++++ ]]; print $?
++++ }
++++ wr one two
+@setup
+= 2
+2|wr:1: bad pattern: [a-
+### g() { [[ -prefix a ]] }; g; print $?; functions g
+@setup
+= 1
+2|g: condition can only be used in completion function
+### if [[ -prefix a ]]; then print y; else print n; fi
+@setup
+= 1
+2|zsh:3: condition can only be used in completion function
+### print -r -- "$(
++++ [[ -prefix a ]]; print $? $match $MATCH
++++ )"
+@setup
+= 0
+1|
+2|zsh:4: condition can only be used in completion function
+### if true; then
++++ [[ 10 > (foo|x) ]]; print $? $match $MATCH
++++ fi
+@setup
+= 1
+2|zsh:4: parse error near `('
+### (
++++ if [[ -prefix a ]]; then print y; else print n; fi
++++ )
++++ print -r -- $?
+@setup
+= 0
+1|1
+2|zsh:4: condition can only be used in completion function
+### for wr in 1 2; do
++++ [[ -1 -regex-match b ]]; print $? $match $MATCH
++++ done
+@setup
+= 1
+2|zsh:4: unknown condition: -regex-match
+### print -r -- "$(
++++ g() { [[ $e < (a|b)* ]] }; g; print $?; functions g
++++ )"
+@setup
+= 1
+2|zsh:4: parse error near `('
+2|zsh:5: unmatched "
+### for wr in 1 2; do
++++ g() { [[ ! -regex-match b ]] }; g; print $?; functions g
++++ done
+@setup
+= 1
+2|g: unknown condition: -regex-match
+### alias  al="if true; then print t; fi"
++++ whence al
+@setup
+= 0
+1|if true; then print t; fi
+### autoload -X; print $?
+@setup
+= 1
+2|zsh:autoload:3: bad autoload
+### autoload ./fp/af; af 3
+@setup
+= 127
+2|zsh:3: command not found: af
+### autoload -d ./fp/af; af 1
+@setup
+= 127
+2|zsh:3: command not found: af
+### g() { autoload ./fp/af; af 3 }; g
+@setup
+= 127
+2|g: command not found: af
+### ( autoload -X; print $? ); print $?
+@setup
+= 0
+1|1
+2|zsh:autoload:3: bad autoload
+### g() { autoload -d ./fp/af; af 1 }; g
+@setup
+= 127
+2|g: command not found: af
+### autoload -X; print $?
++++ autoload -t af; af 2
+@setup
+= 1
+2|zsh:autoload:3: bad autoload
+### autoload -r af; af 1
++++ autoload -X; print $?
+@setup
+= 1
+2|zsh:3: af: function definition file not found
+2|zsh:autoload:4: bad autoload
+### autoload -X; print $?
++++ autoload -X; print $?
+@setup
+= 1
+2|zsh:autoload:3: bad autoload
+### case $(false) in *) print $?;; esac; print $?
+@setup
+= 0
+1|1
+1|0
+### case $(false) in *) print $?;; esac; print -rl -- $?
+@setup
+= 0
+1|1
+1|0
+### case $(false) in *) print $?;; esac; print -r -- "$?"
+@setup
+= 0
+1|1
+1|0
+### if true; then
++++ case $(false) in *) print $?;; esac; print $?
++++ fi
+@setup
+= 0
+1|1
+1|0
+### (
++++ case $(false) in *) print $?;; esac; print $?
++++ )
++++ print -r -- $?
+@setup
+= 0
+1|1
+1|0
+1|0
+### print -r -- "$(
++++ case $(false) in *) print $?;; esac; print $?
++++ )"
+@setup
+= 0
+1|1
+1|0
+### for wr in 1 2; do
++++ case $(false) in *) print $?;; esac; print $?
++++ done
+@setup
+= 0
+1|1
+1|0
+1|1
+1|0
+### if true; then
++++ case $(false) in *) print $?;; esac; print -rl -- $?
++++ fi
+@setup
+= 0
+1|1
+1|0
+### if true; then
++++ case $(false) in *) print $?;; esac; print -r -- "$?"
++++ fi
+@setup
+= 0
+1|1
+1|0
+### set -x; g; x=(a b); [[ a = b ]]; (( 1 ))
+@setup
+= 0
+2|+zsh:3> g
+2|zsh:3: command not found: g
+2|+zsh:3> x=( a b ) 
+2|+zsh:3> [[ a = b ]]
+2|+zsh:3> ((  1  ))
+### set -x; x=1; x=(a b); [[ a = b ]]; (( 1 ))
+@setup
+= 0
+2|+zsh:3> x=1 
+2|+zsh:3> x=( a b ) 
+2|+zsh:3> [[ a = b ]]
+2|+zsh:3> ((  1  ))
+### set -x; true; x=(a b); [[ a = b ]]; (( 1 ))
+@setup
+= 0
+2|+zsh:3> true
+2|+zsh:3> x=( a b ) 
+2|+zsh:3> [[ a = b ]]
+2|+zsh:3> ((  1  ))
+### set -x; (( 0 )); x=(a b); [[ a = b ]]; (( 1 ))
+@setup
+= 0
+2|+zsh:3> ((  0  ))
+2|+zsh:3> x=( a b ) 
+2|+zsh:3> [[ a = b ]]
+2|+zsh:3> ((  1  ))
+### set -x; eval false; x=(a b); [[ a = b ]]; (( 1 ))
+@setup
+= 0
+2|+zsh:3> eval false
+2|+(eval):1> false
+2|+zsh:3> x=( a b ) 
+2|+zsh:3> [[ a = b ]]
+2|+zsh:3> ((  1  ))
+### set -x; : $(false); x=(a b); [[ a = b ]]; (( 1 ))
+@setup
+= 0
+2|+zsh:3> false
+2|+zsh:3> :
+2|+zsh:3> x=( a b ) 
+2|+zsh:3> [[ a = b ]]
+2|+zsh:3> ((  1  ))
+### set -x; if false; then :; fi; x=(a b); [[ a = b ]]; (( 1 ))
+@setup
+= 0
+2|+zsh:3> false
+2|+zsh:3> x=( a b ) 
+2|+zsh:3> [[ a = b ]]
+2|+zsh:3> ((  1  ))
+### wr() {
++++ set -x; g; x=(a b); [[ a = b ]]; (( 1 ))
++++ }
++++ wr one two
+@setup
+= 0
+2|+wr:1> g
+2|wr:1: command not found: g
+2|+wr:1> x=( a b ) 
+2|+wr:1> [[ a = b ]]
+2|+wr:1> ((  1  ))
+### print -r -- "$(
++++ set -x; : $(false); x=(a b); [[ a = b ]]; (( 1 ))
++++ )"
+@setup
+= 0
+1|
+2|+zsh:4> false
+2|+zsh:4> :
+2|+zsh:4> x=( a b ) 
+2|+zsh:4> [[ a = b ]]
+2|+zsh:4> ((  1  ))
+### print -r 'g; true' >s1; path=(. $path); source s1 q; . s1; print -r -- "$?"
+@setup
+= 0
+1|0
+2|s1:1: command not found: g
+2|s1:1: command not found: g
+### for wr in 1 2; do
++++ for x y z (-- ~ 007) print -r $x,$y,$z
++++ done
+@setup
+= 1
+2|zsh:print:4: bad option: -,
+2|zsh:print:4: bad option: -,
+### g() { local OPTIND=1 OPTARG; getopts  o "$@"; print "$? $o $OPTARG $OPTIND" }; g +a -z --; g 
+@setup
+= 0
+2|g: not an identifier: +a
+### g() { local OPTIND=1 OPTARG; getopts  o "$@"; print "$? $o $OPTARG $OPTIND" }; g --long; g -1 q -1 q
+@setup
+= 0
+2|g: not an identifier: --long
+### getopts  o -z -x -; print $? $o $OPTIND; OPTIND=1; getopts 1:x o -a -1 q; print $? $o $OPTARG $OPTIND
+@setup
+= 0
+2|zsh:3: not an identifier: -z
+### (
++++ g() { local OPTIND=1 OPTARG; getopts  o "$@"; print "$? $o $OPTARG $OPTIND" }; g -a-; g 
++++ )
++++ print -r -- $?
+@setup
+= 0
+1|0
+2|g: not an identifier: -a-
+### (
++++ g() { local OPTIND=1 OPTARG; getopts  o "$@"; print "$? $o $OPTARG $OPTIND" }; g -x -c; g 
++++ )
++++ print -r -- $?
+@setup
+= 0
+1|0
+2|g: not an identifier: -x
+### print -r -- "$(
++++ g() { local OPTIND=1 OPTARG; getopts  o "$@"; print "$? $o $OPTARG $OPTIND" }; g -abv -c -; g 
++++ )"
+@setup
+= 0
+1|
+2|g: not an identifier: -abv
+### getopts a:b: o --long -b ""; print $? $o $OPTIND; OPTIND=1; getopts  o --long +a -b --long; print $? $o $OPTARG $OPTIND
+@setup
+= 0
+1|0 ? 1
+2|zsh:3: bad option: --
+2|zsh:3: not an identifier: --long
+### if true; then
++++ getopts  o --long -ac x --; print $? $o $OPTIND; OPTIND=1; getopts :ab:c o -b +a -c; print $? $o $OPTARG $OPTIND
++++ fi
+@setup
+= 0
+2|zsh:4: not an identifier: --long
+### for wr in 1 2; do
++++ g() { local o; while getopts ab:c? o; do print "$o $OPTARG"; done; print $OPTIND }; g ; g +b w -b "" -b v; print $OPTIND
++++ done
+@setup
+= 1
+2|g: no matches found: ab:c?
+### for wr in 1 2; do
++++ IFS=:  read -A x <<<"$sp:"a b""; print -rl -- $x
++++ done
+@setup
+= 0
+1|
+1|
+2|zsh:read:4: only one array argument allowed
+2|zsh:read:4: only one array argument allowed
+### fc -l -2
+@history
+= 0
+1|    1  echo one two
+1|    2  print a b c
+1|    3  ls -l /usr/lib/x.y
+1|    4  echo "q r" z
+### r; print $?
+@history
+= 0
+1|one two
+1|0
+2|echo one two
+### fc -lm "p*"
+@history
+= 0
+1|    2  print a b c
+### fc -l -5 -3
+@history
+= 1
+2|zsh:fc:4: no such event: 0
+### print $HISTCMD
+@history
+= 0
+1|4
+### fc -l -1
++++ fc -l
+@history
+= 0
+1|    1  echo one two
+1|    2  print a b c
+1|    3  ls -l /usr/lib/x.y
+1|    4  echo "q r" z
+1|    1  echo one two
+1|    2  print a b c
+1|    3  ls -l /usr/lib/x.y
+1|    4  echo "q r" z
+### fc -s; print $?
+@history
+= 0
+1|one two
+1|0
+2|echo one two
+### fc -l -1; print $?
+@history
+= 0
+1|    1  echo one two
+1|    2  print a b c
+1|    3  ls -l /usr/lib/x.y
+1|    4  echo "q r" z
+1|0
+### print ${(k)history}
+@history
+= 0
+1|3 2 1
+### whence -m "whe*"
+@setup
+= 0
+1|whence
+1|where
+### if true; then
++++ g() { whence -m "whe*" }; g
++++ fi
+@setup
+= 0
+1|whence
+1|where
+### if true; then
++++ whence -m "whe*"
++++ hash nosuchcmd; print $?
++++ fi
+@setup
+= 0
+1|whence
+1|where
+1|1
+2|zsh:hash:5: no such command: nosuchcmd
+### print -ac -v pv 'a\cb'; print -r -- "$? <$pv>"
+@setup
+= 0
+1|0 <a
+1|>
+### print -r -- "$(
++++ print -c '\' --; print "|$?"
++++ )"
+@setup
+= 0
+1|\
+1|--
+1||0
+### print -c -v pv é '%(?.y.n)' "a b"; print -r -- "$? <$pv>"
+@setup
+= 0
+1|0 <é
+1|%(?.y.n)
+1|a b
+1|>
+### (
++++ print -ro -c -x "" B "" $'a\nb'; print "|$?"
++++ )
++++ print -r -- $?
+@setup
+= 0
+1|
+1|B
+1|a
+1|b
+1||0
+1|0
+### wr() {
++++ print -S -f "[%+.2e]\n" "a\\nb" $'\t'; print "|$?"
++++ }
++++ wr one two
+@setup
+= 0
+1|[+0.00e+00]
+1|[+0.00e+00]
+1||1
+2|wr:1: bad math expression: operator expected at `c d a'
+### printf '%s% \c\n' - --; print " $?"
+@setup
+= 0
+1|- 1
+2|zsh:printf:3: % : invalid directive
+### if true; then
++++ printf '%.2f%e' "a\\nb"; print " $?"
++++ fi
+@setup
+= 0
+1|0.000.000000e+00 1
+2|zsh:4: bad math expression: operator expected at `c d a'
+### if true; then
++++ printf -v x '% \c\n' ~; print -r -- "$? <$x>"
++++ fi
+@setup
+= 0
+1|1 <>
+2|zsh:printf:4: % : invalid directive
+### {
++++ printf '%u\n' 0x1f "a\\nb"; print " $?"
++++ } always { print always }
+@setup
+= 0
+1|31
+1|0
+1| 1
+1|always
+2|zsh:4: bad math expression: operator expected at `c d a'
+### [ $a a ]; print $?
+@setup
+= 0
+1|2
+2|zsh:3: condition expected: b
+### test $v 10; print $?
+@setup
+= 0
+1|2
+2|zsh:3: parse error: condition expected: foo
+### [ \( -t \) ]; print $?
+@setup
+= 0
+1|1
+### [ "(" -a -n ]; print $?
+@setup
+= 0
+1|2
+2|zsh:[:3: parse error
+### test -z -a -G empty; print $?
+@setup
+= 0
+1|1
+### wr() {
++++ [ $a = 9 ]; print $?
++++ }
++++ wr one two
+@setup
+= 0
+1|2
+2|wr:1: condition expected: b
+### (
++++ test $a -lt a; print $?
++++ )
++++ print -r -- $?
+@setup
+= 0
+1|2
+1|0
+2|zsh:4: condition expected: b
+### setopt extendedglob; test "$e" -a; print $?
+@setup
+= 0
+1|1
+### test abc -le -f -o -o extendedglob; print $?
+@setup
+= 0
+1|2
+2|zsh:test:3: too many arguments
+### g() { TRAPEXIT() { return 5 }; (exit 4) }; g; print $?
+@setup
+= 5
+### TRAPEXIT() { print F$1; return 2 }; { false; print in }; (exit 4); print e
+@setup
+= 2
+1|in
+1|e
+1|F0
+### {
++++ g() { TRAPEXIT() { return 5 }; f }; g; print $?
++++ } always { print always }
+@setup
+= 5
+1|f 0 
+1|always
+### {
++++ g() { TRAPEXIT() { return 5 }; nosuchcmd }; g; print $?
++++ } always { print always }
+@setup
+= 5
+1|always
+2|g: command not found: nosuchcmd
+### typeset -t x=abc; typeset -l x=*; print -r -- "<$x>" $#x ${(t)x}
+@setup
+= 0
+1|<*> 1 scalar-lower-tag
+### g() { typeset -LZ 3 x=*; print -r -- "<$x>" $#x ${(t)x} }; g; print ${(kv)x}
+@setup
+= 0
+1|<*  > 3 scalar-local-left
+1|
+### {
++++ typeset -Ri 5 x={a,b}; typeset -l x=$v y=2; print $x[1]
++++ } always { print always }
+@setup
+= 0
+1| 
+1|always
+### x=(1 2); g() { typeset -gi x; print -rl -- "$x[@]" }; g; x=(7 8 7); print $x ${(t)x}
+@setup
+= 0
+1|0
+1|7 8 7 array
+### for wr in 1 2; do
++++ g() { typeset x=([a]=1 [b]=2); typeset x }; g; unset x; print ${+x}
++++ done
+@setup
+= 1
+2|g: bad math expression: operator expected at `c d a'
+### {
++++ g() { typeset -gi x[2]=q; x+=3; print "$x" }; x=out; g; print "<$x>"
++++ } always { print always }
+@setup
+= 1
+1|always
+2|g:typeset: x[2]: inconsistent array element or slice assignment
+### print -r -- "$(
++++ x=(1 2); g() { typeset -gi x; print ${(kv)x} }; g; print -r -- "<$x>" $#x ${(t)x}
++++ )"
+@setup
+= 0
+1|0
+1|<0> 1 integer
+### g() { typeset -R 4 x="a b"; h; print "$x" }; h() { typeset -gi x=$v y=2; x+=3; print "$x" }; g; print "$x"
+@setup
+= 0
+1|3
+1|3
+1|
+### zmodload zsh/zutil
++++ zformat -f x "%(a.yes.no)" a:"a b" b:a:b; print -r -- "$? <$x>"
+@setup
+= 0
+2|zsh:4: bad math expression: operator expected at `b'
+### for wr in 1 2; do
++++ zmodload zsh/zutil
++++ zformat -f x "%(a:%b:no)%(b,Y,N)" a:a:b b: c:$i; print -r -- "$? <$x>"
++++ done
+@setup
+= 1
+2|zsh:5: bad math expression: ':' without '?'
+### x=1 read y <<<"a$x"; print $y; x=2 eval 'read y' <<<"b$x"; print $y; f() { read y; print $y }; x=3 f <<<"c$x"; x=1 : <<<${y:=9}; print $x
+= 0
+1|a
+1|b
+1|c
+1|
+### a=(b "c d"); IFS=, read -A x <<<"${a[*]}"; print -rl -- $x; IFS=, read -A x <<<"q:"${a[@]}""; print -rl -- $x
+= 0
+1|b c d
+1|q:b c d
+### set -x; x=1 nosuch <<<a; x=1 y=2 : <<<a; x=1 : ; x=1 nosuch; x=1 print a >/dev/null
+= 0
+2|+zsh:1> x=1 nosuch
+2|zsh:1: command not found: nosuch
+2|+zsh:1> x=1 y=2 +zsh:1> :
+2|+zsh:1> x=1 +zsh:1> :
+2|+zsh:1> x=1 nosuch
+2|zsh:1: command not found: nosuch
+2|+zsh:1> x=1 +zsh:1> print a
+### x=1 y=$(print err >&2) : 2>/dev/null; x=1 y=$(print err >&2) nosuch 2>/dev/null; print $?
+= 0
+1|127
+### typeset -r r=1; r=2 nosuch <<<$(print sub >&2); print n
+= 0
+1|n
+2|sub
+2|zsh:1: read-only variable: r
+### alias al="print t"
++++ x=$(noglob al); print $x; x=$(command al); print $x; x=$(- al); print $x; x=$(nocorrect al); print $x; x=$(builtin al); print $x
+= 0
+1|
+1|
+1|
+1|t
+1|
+2|zsh:2: command not found: al
+2|zsh:2: command not found: al
+2|zsh:2: command not found: al
+2|zsh:2: no such builtin: al
+### alias al="print t"
++++ eval 'noglob al'; eval 'command al'; eval 'builtin al'; eval 'nocorrect al'; eval '- al'; eval 'x=1 al'
+= 0
+1|t
+1|t
+2|(eval):1: command not found: al
+2|(eval):1: command not found: al
+2|(eval):1: no such builtin: al
+2|(eval):1: command not found: al
+### wr() { print $? $_ $#; print a b; print $_; : c; g $_; print $_ }; g() { print "<$_>" }; wr one two; print $_; wr; wr ''; () { print $_ } x y; eval 'print $_' q; . /dev/null; print $_
+= 0
+1|0 two 2
+1|a b
+1|b
+1|<c>
+1|c
+1|two
+1|0 wr 0
+1|a b
+1|b
+1|<c>
+1|c
+1|0 1
+1|a b
+1|b
+1|<c>
+1|c
+1|y
+1|q q
+1|/dev/null
+### true a b; eval 'print $_'; true a b; if true; then print $_; fi; x=$(true q; print $_); print $x $_; true a b; print $(print $_); a=1; print $_; true a b; a=1; print $_
+= 0
+1|print $_
+1|true
+1|q
+1|b
+1|
+1|
+### eval "true a"; print $_; eval "true a" q; print $_; true x; f() { : }; print "<$_>"; export a=1 b; print $_; typeset c=3; print $_; local d; print $_; typeset -a e; print $_
+= 0
+1|a
+1|q
+1|<>
+1|export
+1|typeset
+1|d
+1|e
+### { break 0 } always { print a }; print b
+= 1
+1|a
+2|zsh:break:1: argument is not positive: 0
+### { while :; do continue -1; done } always { print a; TRY_BLOCK_ERROR=0 }; print b $?
+= 0
+1|a
+1|b 1
+2|zsh:continue:1: argument is not positive: -1
+### typeset x[2]=q; print "$x"; export y[2]=q; print "$y"; z[2]=q; print "$z"; typeset -g w[3]=q; print "$w"; print ${#y}
+= 0
+1| q
+1| q
+1| q
+1|  q
+1|2
+### print 'g; true' >s1; path=(. $path); source s1 q; . s1; path=('' $path[2,-1]); source s1; path=(./ $path); print -r -- $path[1] >/dev/null
+= 0
+2|s1:1: command not found: g
+2|s1:1: command not found: g
+2|s1:1: command not found: g
+### print 'print ${(%):-%x} $funcfiletrace' >s1; source s1; source ./s1; path=(.); . s1
+= 0
+1|s1 zsh:1
+1|./s1 zsh:1
+1|s1 zsh:1
+### for x in 1 2; do set -x; :; done; set +x; while (( n < 2 )); do set -x; (( n++ )); done; set +x
+= 0
+2|+zsh:1> :
+2|+zsh:1> x=2
+2|+zsh:1> set -x
+2|+zsh:1> :
+2|+zsh:1> set +x
+2|+zsh:1> ((  n++  ))
+2|+zsh:1> ((  n < 2  ))
+2|+zsh:1> set -x
+2|+zsh:1> ((  n++  ))
+2|+zsh:1> ((  n < 2  ))
+2|+zsh:1> set +x
+### for x in 1 2
++++ do
++++ set -x
++++ :
++++ done
+= 0
+2|+zsh:4> :
+2|+zsh:1> x=2
+2|+zsh:3> set -x
+2|+zsh:4> :
+### setopt ksharrays; typeset -A h; h[a]=1; h[b]=22; print ${#h} ${(k)h} x${(v)h} y${(kv)h} ${(k)h[@]}; print $h ${#h[@]} "$h" $((h)); h=3; print no
+= 1
+1|1 1 x1 y1 a b
+1|1 2 1 1
+2|zsh:1: h: attempt to set associative array to scalar
+### emulate ksh; typeset -A h; h[a]=1; h[b]=22; print "<$h>" ${#h[@]} $((h)); h[0]=zzz; print $h ${#h} ${h%z} ${(k)h}; a=(3 4); print $((a)) $a
+= 0
+1|<> 2 0
+1|zzz 3 zz zzz
+1|3 3
+### x=(1 2); typeset -i x; print $?; typeset -p x; x=(1 2); typeset -F x; typeset -p x; typeset -A x; x=(1 2); typeset -i x; typeset -p x
+= 0
+1|0
+1|typeset -i x=0
+1|typeset -F x=0.0000000000
+1|typeset -i x=0
+### f() { local x; x=(1 2); local -i x; typeset -p x; x=5; print $x }; f; typeset -L 4 y='a b'; typeset -i y=3; print "<$y>" ${(t)y}
+= 0
+1|typeset -i x=0
+1|5
+1|<3> integer
+### x=(1 2); g() { typeset +x x; print $x[1]; typeset +x y=3; local +x v=6 }; g; print $y $v; unsetopt globalexport; g() { typeset +x y=8 }; g; print $y
+= 0
+1|1
+1|3
+1|3
+### typeset -L -Z 3 x=07; print "<$x>"; typeset -LZ 3 z=07; print "<$z>" ${(t)z}; typeset -ZL 3 w=07; print "<$w>" ${(t)w}; typeset -Fx 3 q=1.5; print $q ${(t)q}; typeset -Z 3 z; print "<$z>" ${(t)z}; typeset -R 3 z; print ${(t)z}
+= 0
+1|<7  >
+1|<07 > scalar-left
+1|<007> scalar-right_zeros
+1|1.500 float
+1|<7  > scalar-left-right_zeros
+1|scalar-right_blanks
+### g() { typeset -r x[2]=q }; g
+= 1
+2|g:typeset: x[2]: can't create readonly array elements
+### typeset -i y[2]=3; print $?
+= 1
+2|zsh:typeset:1: y[2]: inconsistent array element or slice assignment
+### print -c a bb c; COLUMNS=7; print -c a bb c; COLUMNS=0; print -c a b
+= 0
+1|a
+1|bb
+1|c
+1|a   c
+1|bb
+1|a
+1|b
+### print --foo; print --nr a; print -r --,
+= 1
+1|ooa
+1\
+2|zsh:print:1: bad option: -,
+### zmodload zsh/zutil; zformat -f x '%(a.y.n)' a:'a b'; print no
+= 0
+2|zsh:1: bad math expression: operator expected at `b'
+### printf '%\n'; printf '%\tx'; printf '% \c'; printf '%\\'; printf '%\x41'; printf '%5'; print -f '%\n'
+= 1
+2|zsh:printf:1: %\n: invalid directive
+2|zsh:printf:1: %\t: invalid directive
+2|zsh:printf:1: % : invalid directive
+2|zsh:printf:1: %\: invalid directive
+2|zsh:printf:1: %A: invalid directive
+2|zsh:printf:1: %5: invalid directive
+2|zsh:print:1: %\n: invalid directive
+### let '('; let '(1'; let '(1 2)'; let 'x=('; let '-('; [[ "(" -lt 0 ]]; print no
+= 1
+2|zsh:1: bad math expression: ')' expected
+2|zsh:1: bad math expression: ')' expected
+2|zsh:1: bad math expression: operator expected at `2)'
+2|zsh:1: bad math expression: ')' expected
+2|zsh:1: bad math expression: ')' expected
+2|zsh:1: bad math expression: ')' expected
+### getopts ab 1x -c; print no
+= 0
+2|zsh:1: not an identifier: 1x
+### hash -d 'fo=/a b' $'ba=/x\t'; hash -d; hash -dL; hash foo=/a\ b $'c\e=/d'; hash; hash -L; whence -v $'c\e'
+= 0
+1|ba=$'/x\t'
+1|fo='/a b'
+1|hash -d ba=$'/x\t'
+1|hash -d fo='/a b'
+1|$'c\C-['=/d
+1|foo='/a b'
+1|hash $'c\C-['=/d
+1|hash foo='/a b'
+1|c^[ is hashed to /d
+### print -s a b; print -s c d; print -s e f; print $#history ${(k)history}; print $history[3] $history[1] ${history[2]:u}; print $history; print ${history[(r)c*]} ${history[(I)*]}, ${(kv)history[(I)2]} ${+history[3]} ${+history[9]}
+= 0
+1|2 2 1
+1|e f a b C D
+1|c d a b
+1|c d 2 1, 2 c d 1 0
