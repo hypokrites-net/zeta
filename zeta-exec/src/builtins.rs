@@ -1404,7 +1404,8 @@ impl Shell<'_> {
         } else {
             if (name == "SHLVL"
                 || params::terminal_dimension(name)
-                || !params::prompt_names(name).is_empty())
+                || !params::prompt_names(name).is_empty()
+                || self.credentials.is_some() && privileges::is_identity(name))
                 && !p.hide_special
             {
                 if !p.unset {
@@ -2282,6 +2283,7 @@ impl Shell<'_> {
                     &inherited
                 };
                 if p.unset && p.hide_special
+                    || p.is_unset_special(name)
                     || flags.contains('p') && params::readonly_special(name) && !p.hide_special
                 {
                     continue;
@@ -2557,6 +2559,9 @@ impl Shell<'_> {
             let mut p = self.current(name);
             let table = self.table_parameter(name);
             if flags.contains('p') {
+                if p.is_unset_special(name) && self.variables.contains_key(name) {
+                    continue;
+                }
                 if !self.variables.contains_key(name) && self.get(name).is_none() {
                     if self.scopes.iter().any(|scope| scope.contains_key(name)) {
                         continue;
@@ -2824,6 +2829,16 @@ impl Shell<'_> {
                         .last_mut()
                         .unwrap()
                         .insert(name.to_owned(), saved);
+                    // A local ID is the process's own, also after `unset`.
+                    if p.is_unset_special(name)
+                        && self.credentials.is_some()
+                        && name != "USERNAME"
+                        && privileges::is_identity(name)
+                    {
+                        let id = self.identity(name);
+                        p.data = Data::Scalar(id.to_string().into_bytes());
+                        p.numeric_value = Some(arithmetic::Number::Int(id.into()));
+                    }
                     // A local numeric special starts with the outer value.
                     p = if !special && special_type.is_some_and(params::SpecialType::numeric) {
                         Parameter {

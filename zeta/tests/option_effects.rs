@@ -179,6 +179,141 @@ fn a_subshell_that_sets_its_ids_is_a_process() {
     );
 }
 
+/// So does a stage of a pipeline, wherever it stands: with its descriptors,
+/// parameters, traps, jobs and status.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pipeline_stage_that_sets_its_ids_is_a_process() {
+    for (script, expected) in [
+        (
+            "(EUID=$EUID; moved; exit 3) | cat; print $pipestatus",
+            "moved\n3 0\n",
+        ),
+        (
+            "x=1; { EUID=$EUID; x=2; print $x; return 4 } | { cat; UID=$UID; x+=3 }
+             print $pipestatus $x",
+            "2\n4 0 13\n",
+        ),
+        (
+            "{ EGID=$EGID; print err >&2; print out } |& sed s/^/p:/",
+            "p:err\np:out\n",
+        ),
+        (
+            "for i in 1 2; do (GID=$GID; print $i; exit $i) | cat; print $pipestatus; done",
+            "1\n1 0\n2\n2 0\n",
+        ),
+        (
+            "f() { { UID=$UID; print in $1; return 4 } | cat; print $pipestatus }
+             print \"$(f a; print ${(j:,:)pipestatus})\"",
+            "in a\n4 0\n0\n",
+        ),
+        (
+            "setopt pipefail; (EUID=$EUID; exit 5) | (EUID=$EUID; exit 6) | :; print $?",
+            "6\n",
+        ),
+        (
+            "print a | (EUID=$EUID; cat; print b) | (EUID=$EUID; cat; print c) | cat",
+            "a\nb\nc\n",
+        ),
+        (
+            "(print a | { read x; EUID=$EUID; moved; print $x; exit 3 }); print $?
+             (print a | { set() { EUID=$EUID }; sleep 0.05; set; read x; print $x }); print $?",
+            "moved\na\n3\na\n0\n",
+        ),
+        // Whoever writes to a stage that is gone has to notice.
+        (
+            "{ EUID=$EUID; while :; do print y; done } | (EUID=$EUID; head -1) | cat",
+            "y\n",
+        ),
+        (
+            "exec 5>&1; { EUID=$EUID; print a >&5; exec 5>&-; print b } | sed s/^/p:/
+             print c >&5",
+            "a\np:b\nc\n",
+        ),
+        (
+            "trap 'print bye' EXIT
+             { EUID=$EUID; print a } | cat; { trap 'print in' EXIT; EUID=$EUID } | cat; print z",
+            "a\nin\nz\nbye\n",
+        ),
+        // A group keeps the traps, a subshell does not.
+        (
+            "trap 'print usr' USR1; { EUID=$EUID; kill -USR1 $sysparams[pid]; print a } | cat
+             (EUID=$EUID; kill -USR1 $sysparams[pid]; print a) | cat; print $pipestatus
+             (EUID=$EUID; kill -USR1 $sysparams[pid]; print a); print $?",
+            "usr\na\n138 0\n138\n",
+        ),
+        (
+            "{ EUID=$EUID; trap 'print int' INT; kill -INT $sysparams[pid]; print a } | cat
+             (EUID=$EUID; kill -INT $sysparams[pid]; print a) | cat; print $pipestatus",
+            "int\na\n130 0\n",
+        ),
+        // Only the process that started a job can wait for it.
+        (
+            "sleep 0.1 & p=$!; { EUID=$EUID; wait $p 2>/dev/null; print $?
+               sleep 0.01 & wait $!; print $? } | cat; wait $p; print $?",
+            "127\n0\n0\n",
+        ),
+        (
+            "emulate sh; x=1; echo a | { EUID=$EUID; read x; echo $x; exit 5; }; echo $? $x",
+            "a\n5 1\n",
+        ),
+        (
+            "command_not_found_handler() { EUID=$EUID; moved; x=2; return 5 }; x=1
+             no-such-command; print $? $x",
+            "moved\n5 1\n",
+        ),
+    ] {
+        let source = format!(
+            "zmodload zsh/system; moved() {{ [[ $sysparams[pid] != $$ ]] && print moved }}
+             {script}"
+        );
+        assert_eq!(run(&["-fc", &source], ""), expected, "{script}");
+    }
+}
+
+/// A subshell that stops takes the shell that waits for it along. Here nobody
+/// could go on with them, so the system stops neither.
+#[cfg(target_os = "linux")]
+#[test]
+fn suspend_stops_no_subshell_alone() {
+    let shell = shell().into_string().unwrap();
+    let output = Command::new("setsid")
+        .args(["-w", "timeout", "20", &shell, "-fc"])
+        .arg("(EUID=$EUID; suspend); print $?; { EUID=$EUID; suspend } | cat; print $pipestatus")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n0 0\n");
+}
+
+/// `unset` leaves these parameters empty, also in other processes.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unset_id_stays_unset_in_a_background_job() {
+    let script = "unset UID EUID GID EGID USERNAME PS4
+        show() { print $+UID$+EUID$+GID$+EGID$+USERNAME$+PS4 }
+        show; (show); show | cat; show & wait $!; cat <(show); UID=$(id -u); show";
+    assert_eq!(
+        run(&["-fc", script], ""),
+        "000000\n000000\n000000\n000000\n000000\n100000\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_privileged_shell_does_not_take_ps4_from_the_environment() {
+    for (options, expected) in [
+        ("-fc", "foo\nfoo\nfoo\nfoo\n"),
+        ("-pfc", "+%N:%i>\n+%N:%i>\n+%N:%i>\nfoo\n"),
+    ] {
+        let shell = shell().into_string().unwrap();
+        let script = format!(
+            "PS4=foo {shell} {options} 'print ${{PS4% }}; (print ${{PS4% }})
+             {{ print ${{PS4% }} }} & wait $!; sh -c \"echo \\$PS4\"'"
+        );
+        assert_eq!(run(&["-fc", &script], ""), expected, "{options}");
+    }
+}
+
 /// A background job gets the attributes of these parameters, and its IDs from
 /// the process that started it.
 #[cfg(target_os = "linux")]

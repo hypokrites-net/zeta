@@ -231,6 +231,45 @@ impl Shell<'_> {
         }
         Ok(())
     }
+    /// After a fork: the handlers are still those of the traps of the shell
+    /// that forked (Src/exec.c, entersubsh).
+    #[cfg(unix)]
+    pub(super) fn own_signals(&mut self) {
+        let Some(host) = self.process_host.take() else {
+            return;
+        };
+        clear_pending();
+        if self.options.contains_id(opt!("interactive")) {
+            for sig in [libc::SIGINT, libc::SIGTERM] {
+                self.environment
+                    .substitution_dispositions
+                    .entry(sig)
+                    .or_default();
+            }
+        }
+        {
+            let mut host = host.lock().unwrap();
+            // The process stays in the shell's job, which nothing may stop.
+            let job =
+                [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU].map(|sig| (sig, host.ignores(sig)));
+            *host = Default::default();
+            for (sig, ignored) in job {
+                if ignored {
+                    let _ = host.ignore(sig);
+                }
+            }
+        }
+        self.host = Some(host);
+        for sig in &NAMES[1..] {
+            if !matches!(*sig, "TSTP" | "TTIN" | "TTOU")
+                || self.traps.contains_key(sig)
+                || self.has_trap_function(sig)
+            {
+                // A signal without a handler keeps the system's action.
+                let _ = self.sync_trap(sig);
+            }
+        }
+    }
     fn has_trap_function(&self, sig: &str) -> bool {
         if !self.functions.has_traps() {
             return false;
@@ -663,8 +702,11 @@ impl Shell<'_> {
                     && matches!(sig, "TERM" | "TSTP" | "TTIN" | "TTOU"))
             {
                 self.last = 128 + n as i32;
+                // Nobody gets a privileged shell's prompt by interrupting its
+                // startup files.
+                let guarded = self.in_startup_files && self.options.contains_id(opt!("privileged"));
                 self.jump = Some(
-                    if sig == "INT" && self.options.contains_id(opt!("interactive")) {
+                    if sig == "INT" && self.options.contains_id(opt!("interactive")) && !guarded {
                         Jump::Return
                     } else {
                         Jump::Exit
@@ -837,6 +879,26 @@ trap 'trace+=start$n; if (( ++n == 1 )); then kill -TERM $$; fi; trace+=end$n' T
         assert!(sh.jump == Some(Jump::Return));
         assert_eq!(sh.last, 9);
         assert_eq!(sh.get("trace").unwrap().scalar(), b"inner");
+
+        // An interrupt gives a prompt, but not before a privileged shell has
+        // read the system's startup files.
+        sh.options.insert_id(opt!("interactive"));
+        for (startup, privileged, jump) in [
+            (true, true, Jump::Exit),
+            (true, false, Jump::Return),
+            (false, true, Jump::Return),
+        ] {
+            sh.jump = None;
+            sh.in_startup_files = startup;
+            sh.options.remove_id(opt!("privileged"));
+            if privileged {
+                sh.options.insert_id(opt!("privileged"));
+            }
+            queue(number("INT").unwrap());
+            sh.pending_signals(&fds);
+            assert!(sh.jump == Some(jump), "{startup} {privileged}");
+            assert_eq!(sh.last, 130);
+        }
     }
 }
 

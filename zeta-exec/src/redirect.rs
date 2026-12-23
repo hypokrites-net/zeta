@@ -98,6 +98,10 @@ impl PersistentRelays {
         !self.0.lock().unwrap().is_empty()
     }
 
+    pub fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
     pub fn reap_closed(&self) -> io::Result<()> {
         let mut result = Ok(());
         loop {
@@ -600,7 +604,10 @@ impl Redirections {
         Ok(())
     }
     pub fn has_relays(&self) -> bool {
-        !self.workers.is_empty()
+        self.relays() != 0
+    }
+    pub fn relays(&self) -> usize {
+        self.workers.len()
     }
     pub fn persist(&mut self, relays: &PersistentRelays) {
         relays.0.lock().unwrap().append(&mut self.workers);

@@ -664,14 +664,18 @@ impl Session {
         if !reader.partial.is_empty() || reader.lookahead.is_some() {
             return Ok(true);
         }
-        let mut byte = [0];
+        // On Unix leave the output where the next reader finds it, even one in
+        // another process.
+        let mut byte = [0; if cfg!(unix) { 0 } else { 1 }];
         match self.read_output(&mut reader, &mut byte, self.nonblocking, interruptible) {
             Ok(0) => {
                 reader.finished = true;
                 Ok(false)
             }
             Ok(_) => {
-                reader.lookahead = Some(byte[0]);
+                if let [byte] = byte[..] {
+                    reader.lookahead = Some(byte);
+                }
                 Ok(true)
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
@@ -709,6 +713,7 @@ impl Session {
         Ok(())
     }
 
+    /// Without room in `buf` say only whether there is output.
     fn read_output(
         &self,
         reader: &mut Reader,
@@ -772,7 +777,15 @@ impl Session {
                 &mut *buf
             };
             #[cfg(unix)]
-            let source = &mut *buf;
+            let mut end = [0];
+            #[cfg(unix)]
+            let source = if !buf.is_empty() {
+                &mut *buf
+            } else if platform::has_input(&self.output) {
+                return Ok(1);
+            } else {
+                &mut end[..]
+            };
             let n = match self.output.as_ref().read(source) {
                 Err(e) if pty_eof(&e) => 0,
                 result => result?,
@@ -803,7 +816,12 @@ impl Session {
                 continue;
             }
             #[cfg(unix)]
-            return Ok(n);
+            {
+                if buf.is_empty() && n != 0 {
+                    reader.lookahead = Some(end[0]);
+                }
+                return Ok(n);
+            }
         }
         Ok(0)
     }
@@ -840,15 +858,28 @@ impl Session {
         }
         Ok(wrote)
     }
+    fn ended(child: &dyn JobBackend) -> io::Result<bool> {
+        match child.event(false) {
+            // A subshell in a process of its own did not start this one.
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                Ok(platform::send_signal(child.pid() as i32, 0).is_err())
+            }
+            event => Ok(event?.and_then(JobState::exit_status).is_some()),
+        }
+    }
+
     fn pid(&self) -> io::Result<Option<u32>> {
         let mut state = self.state.lock().unwrap();
-        if !self.closing.load(Ordering::Acquire)
-            && let Some(child) = &state.child
-            && child
-                .event(false)?
-                .and_then(JobState::exit_status)
-                .is_some()
-        {
+        let ended = match &state.child {
+            Some(child) if !self.closing.load(Ordering::Acquire) => {
+                #[cfg(windows)]
+                let child = child.as_ref();
+                Self::ended(child)?
+            }
+            _ => false,
+        };
+        if ended {
             state.child = None;
             // ConPTY may flush output while closing. Keep the reader available.
             if let Some(console) = state.console.take() {
@@ -1553,6 +1584,20 @@ mod driver_tests {
         );
         assert_eq!((status.last, err.as_str()), (0, ""));
         assert_eq!(out, "0\n1\n2-old\n2\n2\n");
+    }
+
+    /// A reader in a process of its own would leave a byte kept here behind,
+    /// and the next one gave it a second time.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_takes_nothing_from_the_output() {
+        let (runtime, _input, mut output) = driver();
+        output.write_all(b"ab\n").unwrap();
+        let source = runtime.ptys[b"p".as_slice()].output.clone();
+        let (status, out, _) = tests::eval_in("zmodload zsh/zpty; zpty -t p; print $?", runtime);
+        assert_eq!((status.last, out.as_str()), (0, "0\n"));
+        let mut buf = [0; 8];
+        assert_eq!(source.as_ref().read(&mut buf).unwrap(), 3);
     }
 
     #[test]
