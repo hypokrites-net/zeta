@@ -1006,12 +1006,20 @@ impl Interactive {
             let verify = sh.options.contains_id(opt!("histverify"));
             let cwd = sh.cwd.clone();
             let comments = sh.options.contains_id(opt!("interactivecomments"));
-            match sh.history.expand_input(line, verify, &cwd, comments) {
+            let mut read = Vec::new();
+            match sh
+                .history
+                .expand_input(line, verify, &cwd, comments, &mut read)
+            {
                 Ok(v) => v,
                 Err(e) => {
-                    sh.last = e.map_or(1, |message| {
-                        sh.report(Fault::error(message), &self.fds, None)
-                    });
+                    if let Some(message) = e {
+                        sh.report(Fault::error(message), &self.fds, None);
+                    }
+                    sh.last = sh.last.max(1);
+                    if !read.trim_ascii().is_empty() {
+                        sh.history.record(&read, history::now());
+                    }
                     return Ok(InputResult::Complete);
                 }
             }
@@ -1057,7 +1065,8 @@ impl Interactive {
         let mut script = match parsed {
             Ok(v) => v,
             Err(e) => {
-                sh.last = sh.report(Fault::error(e.message), &self.fds, None);
+                sh.report(Fault::error(e.message), &self.fds, None);
+                sh.last = sh.last.max(1);
                 return Ok(InputResult::Complete);
             }
         };

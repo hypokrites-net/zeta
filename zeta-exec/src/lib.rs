@@ -72,6 +72,7 @@ mod script_file;
 pub use limits::limited_exec;
 mod signals;
 mod temp;
+mod test_words;
 #[cfg(test)]
 mod tests;
 mod timing;
@@ -580,6 +581,9 @@ struct Runtime {
     cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
     eval_line: Option<usize>,
+    /// The file that is being read (scriptfilename in Src/init.c), once a
+    /// function or a sourced file runs. Functions defined now are from it.
+    script_file: Option<std::sync::Arc<str>>,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
     stdin_event: bool,
     file_input: bool,
@@ -1339,6 +1343,7 @@ fn runtime_from_environment(
         cleanup_status: None,
         in_eval: false,
         eval_line: None,
+        script_file: None,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
         stdin_event: false,
@@ -1552,7 +1557,8 @@ impl<'a> Shell<'a> {
         {
             self.argzero = argzero.into();
         }
-        self.push_frame(path.as_bytes(), (path.into(), 0), false);
+        self.push_frame(path.as_bytes(), (path.into(), 0), false, None);
+        let script_file = self.script_file.replace(path.into());
         self.eval_context.push(context.into());
         // zsh source(): the file is not standard input for its duration.
         let stdin = self.options.remove_id(opt!("shinstdin"));
@@ -1565,6 +1571,7 @@ impl<'a> Shell<'a> {
         }
         self.eval_context.pop();
         self.callstack.pop();
+        self.script_file = script_file;
         self.argzero = saved;
         self.in_eval = in_eval;
         self.loops = loops;
@@ -2831,9 +2838,13 @@ impl<'a> Shell<'a> {
                     self.positional.clone()
                 };
                 let mut code = 0;
+                let tracing = self.options.contains_id(opt!("xtrace"));
                 for values in words.chunks(names.len()) {
                     for (i, name) in names.iter().enumerate() {
                         let value = values.get(i).cloned().unwrap_or_default();
+                        if tracing {
+                            self.trace_line(&[name.as_bytes(), b"=", &value].concat(), fds)?;
+                        }
                         self.assign(name, Data::Scalar(value), false, fds)?;
                     }
                     code = self.list_in_place(body, fds);
@@ -2859,16 +2870,38 @@ impl<'a> Shell<'a> {
                 Ok(status)
             }
             Form::Case { subject, arms } => {
+                self.substitution_status = None;
                 let subject = self.scalar(subject, fds)?;
+                if let Some(status) = self.substitution_status.take() {
+                    self.last = status;
+                }
                 let mut fall_through = false;
                 let mut result = 0;
+                let tracing = self.options.contains_id(opt!("xtrace"));
                 for arm in arms {
                     let mut matches = fall_through;
-                    for pattern in &arm.patterns {
+                    let mut trace = (tracing && !matches)
+                        .then(|| [b"case ".as_slice(), &subject, b" ("].concat());
+                    for (i, pattern) in arm.patterns.iter().enumerate() {
                         if matches {
                             break;
                         }
-                        matches = self.match_word_pattern(pattern, &subject, fds)?;
+                        self.substitution_status = None;
+                        let pattern = self.word_pattern(pattern, fds)?;
+                        if let Some(status) = self.substitution_status.take() {
+                            self.last = status;
+                        }
+                        if let Some(line) = &mut trace {
+                            if i > 0 {
+                                line.extend_from_slice(b" | ");
+                            }
+                            line.extend_from_slice(&pattern);
+                        }
+                        matches = self.match_pattern_source(&pattern, &subject, fds)?;
+                    }
+                    if let Some(mut line) = trace {
+                        line.push(b')');
+                        self.trace_line(&line, fds)?;
                     }
                     if matches {
                         result = self.list_in_place(&arm.body, fds);
@@ -2893,7 +2926,10 @@ impl<'a> Shell<'a> {
                     ..Default::default()
                 };
                 let line = self.source_line(definition).unwrap_or(1);
-                let location = self.file_location(line);
+                let mut location = self.file_location(line);
+                if let Some(file) = &self.script_file {
+                    location.0 = file.clone();
+                }
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
                     self.line = line;
@@ -3056,6 +3092,11 @@ impl<'a> Shell<'a> {
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
                 }
+                // An error that the cleanup did not clear outlives its `return`.
+                if error && jump.is_some() {
+                    self.jump = jump;
+                    return Ok(code);
+                }
                 if self.jump.is_none() || matches!(jump, Some(Jump::DeferredExit(_))) {
                     self.jump = jump;
                 }
@@ -3181,17 +3222,31 @@ impl<'a> Shell<'a> {
     }
 
     fn arithmetic_status(&mut self, expr: &str, fds: &Descriptors) -> Result<i32> {
-        self.math_word(expr, fds)
-            .map(|v| i32::from(!v.truth()))
-            .map_err(|e| Fault {
-                code: 2,
-                ends_list: false,
-                ..e
+        let value = if self.options.contains_id(opt!("xtrace")) {
+            self.math_source(expr, fds).and_then(|text| {
+                self.trace_line(&[b"(( ", text.as_bytes(), b" ))"].concat(), fds)?;
+                self.math(&text)
             })
+        } else {
+            self.math_word(expr, fds)
+        };
+        value.map(|v| i32::from(!v.truth())).map_err(|e| Fault {
+            code: 2,
+            ends_list: false,
+            ..e
+        })
     }
 
     fn loop_math(&mut self, expr: &str, fds: &mut Descriptors) -> Result<arithmetic::Number> {
-        self.loop_header(fds, |sh, fds| sh.math_word(expr, fds))
+        let tracing = self.options.contains_id(opt!("xtrace"));
+        self.loop_header(fds, |sh, fds| {
+            if !tracing {
+                return sh.math_word(expr, fds);
+            }
+            let text = sh.math_source(expr, fds)?;
+            sh.trace_line(text.as_bytes(), fds)?;
+            sh.math(&text)
+        })
     }
 
     // Loop headers run outside list_items. User math functions in arithmetic
@@ -3230,9 +3285,24 @@ impl<'a> Shell<'a> {
         }
         (self.name.into(), line)
     }
-    fn push_frame(&mut self, name: &[u8], source: SourceLocation, function: bool) {
-        let caller = self.file_location(self.line);
-        let caller_function = (self.name.into(), self.line);
+    fn push_frame(
+        &mut self,
+        name: &[u8],
+        source: SourceLocation,
+        function: bool,
+        zero: Option<&[u8]>,
+    ) {
+        let mut caller = self.file_location(self.line);
+        let mut caller_function = (self.name.into(), self.line);
+        if self.callstack.is_empty() {
+            self.script_file.get_or_insert_with(|| caller.0.clone());
+            // A function or an eval outside of all others is called from $0.
+            if let Some(zero) = zero {
+                let zero = String::from_utf8_lossy(zero);
+                caller.0 = zero.as_ref().into();
+                caller_function.0 = caller.0.clone();
+            }
+        }
         self.callstack.push(CallFrame {
             caller_function,
             name: name.into(),
@@ -3325,7 +3395,7 @@ impl<'a> Shell<'a> {
             self.options.remove_id(opt!("warnnestedvar"));
         }
         let emulation = self.emulation;
-        self.push_frame(name.unwrap_or(b"(anon)"), location, true);
+        self.push_frame(name.unwrap_or(b"(anon)"), location, true, Some(&zero));
         let optind = (self.variables.contains_key("OPTIND")
             || self.environment.get("OPTIND").is_some())
         .then(|| self.snapshot("OPTIND"));

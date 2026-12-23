@@ -5511,10 +5511,6 @@ pub(super) fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Range<usize>> {
-    split_ranges(s, ifs, escaped, false, true)
-}
-
 fn split_ranges(
     s: &[u8],
     ifs: &[u8],

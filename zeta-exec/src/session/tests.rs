@@ -315,7 +315,11 @@ fn fc_lists_replays_edits_and_restores_contexts() {
     ] {
         submit(&mut s, line);
     }
-    assert_eq!(stream(&s, 2), "");
+    // Each command is shown before it runs.
+    assert_eq!(
+        stream(&s, 2),
+        "echo green green\necho gold gold\necho edited\necho blue\n"
+    );
     assert_eq!(
         stream(&s, 1),
         "red red\nblue\necho blue\necho red red\ngreen green\ngold gold\nedited\nblue\nnested 12 4\nnested\n30 0\n"

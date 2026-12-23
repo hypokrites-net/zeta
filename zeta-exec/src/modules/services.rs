@@ -84,7 +84,7 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
-fn format_time_signed(
+pub(crate) fn format_time_signed(
     format: &[u8],
     sec: i64,
     ns: u64,
@@ -1060,7 +1060,13 @@ impl Shell<'_> {
                         } else {
                             &frame.source
                         };
-                        format!("{file}:{line}").into_bytes()
+                        // An eval keeps the line before its text begins.
+                        let shown = usize::from(
+                            name == "funcsourcetrace"
+                                && !frame.function
+                                && *frame.name == *b"(eval)",
+                        );
+                        format!("{file}:{}", line + shown).into_bytes()
                     })
                     .collect(),
             ),

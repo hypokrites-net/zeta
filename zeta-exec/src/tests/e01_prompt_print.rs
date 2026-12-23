@@ -148,4 +148,9 @@ fn prompt_line_numbers_inside_eval_match_zsh() {
         0,
         "1\n3 0\n4 1 f zsh\n",
     );
+    tests::expect(
+        "eval 'print -P %i\nprint -P %i %I %i %I\nprint -P %i'",
+        0,
+        "1\n2 3 1 2\n3\n",
+    );
 }

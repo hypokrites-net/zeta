@@ -737,7 +737,7 @@ mod worker_associations {
         let fds = Descriptors::new();
         let mut parent = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         parent.shell.evaluate(
-            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; autoload -dz first/fallback; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -tW sticky; fpath=(second first)",
+            b"fpath=(first); autoload -z $PWD/first/explicit; autoload -URz resolved; autoload -rk missing; autoload -dz $PWD/first/fallback; emulate zsh -o extendedglob -c 'autoload -U $PWD/first/sticky'; functions -tW sticky; fpath=(second first)",
             "setup", &fds
         ).unwrap();
         let mut packet = vec![];

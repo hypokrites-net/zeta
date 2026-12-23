@@ -1161,7 +1161,7 @@ fn explicit_arithmetic_radix_coerces_floats_but_digit_grouping_alone_keeps_them(
 }
 
 #[test]
-fn parameter_display_keeps_caret_controls_and_quotes_nul_inside_printable_text() {
+fn parameter_display_escapes_control_characters() {
     expect(
         r#"typeset -a bar=($'\0' $'\C-A' $'\t' $'\n' $'\x7f')
         typeset -m bar
@@ -1171,7 +1171,7 @@ fn parameter_display_keeps_caret_controls_and_quotes_nul_inside_printable_text()
         typeset bytes=$'x\0y'
         typeset -m bytes"#,
         0,
-        "bar=( '^@' '^A' '\\t' '\\n' '^?' )\njoined='^@ ^A A'\nbytes=$'x\\C-@y'\n",
+        "bar=( $'\\C-@' $'\\C-A' $'\\t' $'\\n' $'\\C-?' )\njoined=$'\\C-@ \\C-A A'\nbytes=$'x\\C-@y'\n",
     );
 }
 
@@ -1988,7 +1988,7 @@ fn declaring_a_missing_referent_creates_it_in_the_current_frame() {
 #[test]
 fn multibyte_read_consumes_exact_delimiters_and_character_counts() {
     expect(
-        "unsetopt multibyte; emulate -R zsh; { read -d £ one; read -d £ two; read -k2 three; read rest; } <<< \"¤alpha£β£«»tail\"; print -l -- $one $two $three $rest; IFS=« read -A words <<< \"a«é«c\"; print -l -- $words",
+        "unsetopt multibyte; emulate -R zsh; { read -d £ one; read -d £ two; read -u0 -k2 three; read rest; } <<< \"¤alpha£β£«»tail\"; print -l -- $one $two $three $rest; IFS=« read -A words <<< \"a«é«c\"; print -l -- $words",
         0,
         "¤alpha\nβ\n«»\ntail\na\né\nc\n",
     );
@@ -2018,7 +2018,7 @@ fn read_leaves_the_file_after_the_bytes_it_used() {
     );
     assert_eq!(
         run(
-            "{ read a; read -k 5 b; read -d 0 c; read -r -k1 d; read e; } < lines
+            "{ read a; read -u0 -k 5 b; read -d 0 c; read -u0 -r -k1 d; read e; } < lines
              print -l $a $b \"$c\" $d $e"
         ),
         "line 0000\nline \n\n0\n01\n"
@@ -5813,7 +5813,8 @@ fn nested_functions_remember_their_definition_file_after_source_returns() {
     assert_eq!(err, "");
     let file = dir.path().join("library");
     let file = file.display();
-    assert_eq!(out, format!("{file}:3 {file}:3\n{file}:3 zsh:1\n"));
+    // As in zsh, the file is the one read when `inner` was defined.
+    assert_eq!(out, format!("zsh:3 {file}:3\nzsh:3 zsh:1\n"));
 }
 
 #[cfg(windows)]

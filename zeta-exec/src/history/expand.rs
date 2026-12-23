@@ -139,10 +139,10 @@ fn selection(
         begin.unwrap_or(last)
     };
     let begin = begin.unwrap_or(usize::from(star));
-    if ranges.is_empty() && begin == 0 && end == 0 {
-        return Ok(vec![]);
-    }
     let bad = || "no such word in event".to_owned();
+    if ranges.is_empty() {
+        return Err(bad());
+    }
     if begin == 0 && end == last {
         return Ok(line.to_vec());
     }
@@ -504,16 +504,18 @@ impl History {
     }
     /// Expand a complete interactive input event without adding it to the list.
     pub fn expand(&mut self, line: &[u8], verify: bool, cwd: &Path) -> Result<Expansion> {
-        self.expand_input(line, verify, cwd, false)
+        self.expand_input(line, verify, cwd, false, &mut Vec::new())
             .map_err(|message| message.unwrap_or_else(|| "no previous substitution".into()))
     }
-    /// A failed quick substitution can have no diagnostic.
+    /// A failed quick substitution can have no diagnostic. `out` gets the text
+    /// before the event that failed, which the history keeps.
     pub(crate) fn expand_input(
         &mut self,
         line: &[u8],
         verify: bool,
         cwd: &Path,
         comments: bool,
+        out: &mut Vec<u8>,
     ) -> std::result::Result<Expansion, Option<String>> {
         let mut literal =
             if line.windows(2).any(|s| s == b"<<") || comments && line.contains(&b'#') {
@@ -524,7 +526,7 @@ impl History {
             .into_iter()
             .peekable();
         let mut input = Input(line);
-        let mut out = input.take(|b| b == b' ').to_vec();
+        out.extend_from_slice(input.take(|b| b == b' '));
         let mut changed = false;
         // File cursors are keyed by canonical paths. The empty path identifies
         // the in-memory list, so fc -p and cloned histories keep independent
@@ -636,7 +638,7 @@ impl History {
                 continue;
             }
             let braces = input.eat(b'{');
-            let value = self.event(&mut input, &mut refs, &out)?;
+            let value = self.event(&mut input, &mut refs, out)?;
             let value = modifiers.apply(value, &mut input, cwd, &mut refs.search)?;
             if braces && !input.eat(b'}') {
                 return Err(Some("'}' expected".into()));
@@ -651,7 +653,7 @@ impl History {
         self.substitution = modifiers.sub;
         self.substitution_pattern = modifiers.force_pattern;
         Ok(Expansion {
-            line: out,
+            line: std::mem::take(out),
             changed,
             action: if changed && verify {
                 Action::Recall
