@@ -29,7 +29,7 @@ struct Entry {
 
 const FEWEST_BUCKETS: usize = 64;
 
-fn name_hash(name: &str) -> u32 {
+pub(super) fn name_hash(name: &str) -> u32 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let (chunks, tail) = name.as_bytes().as_chunks::<8>();
     let mix = |h: u64, n: u64| (h.rotate_left(5) ^ n).wrapping_mul(K);
@@ -52,7 +52,9 @@ impl Table {
         hash as usize & (self.buckets.len() - 1)
     }
     fn find(&self, name: &str) -> Option<(usize, usize)> {
-        let hash = name_hash(name);
+        self.find_hashed(name_hash(name), name)
+    }
+    fn find_hashed(&self, hash: u32, name: &str) -> Option<(usize, usize)> {
         let bucket = self.bucket(hash);
         let at = self.buckets[bucket]
             .iter()
@@ -75,6 +77,14 @@ impl Table {
 impl Variables {
     pub(super) fn get(&self, name: &str) -> Option<&Parameter> {
         self.shared(name).map(Arc::as_ref)
+    }
+    /// The same for a caller that kept `name_hash` of the name.
+    pub(super) fn get_hashed(&self, hash: u32, name: &str) -> Option<&Parameter> {
+        let table = self.0.as_deref()?;
+        match table.find_hashed(hash, name) {
+            Some((bucket, at)) => Some(&*table.buckets[bucket][at].value),
+            None => self.get(name),
+        }
     }
     fn shared(&self, name: &str) -> Option<&Arc<Parameter>> {
         let table = self.0.as_deref()?;
@@ -205,7 +215,16 @@ impl Variables {
         name: &str,
         test: impl FnOnce(&Parameter) -> bool,
     ) -> Option<&mut Parameter> {
-        self.entry_mut(name, |entry| test(&entry.value))
+        self.get_mut_hashed(name_hash(name), name, test)
+    }
+    /// The same for a caller that kept `name_hash` of the name.
+    pub(super) fn get_mut_hashed(
+        &mut self,
+        hash: u32,
+        name: &str,
+        test: impl FnOnce(&Parameter) -> bool,
+    ) -> Option<&mut Parameter> {
+        self.entry_mut(hash, name, |entry| test(&entry.value))
     }
     /// The same for a parameter of the script's own.
     pub(super) fn own_mut(
@@ -213,18 +232,19 @@ impl Variables {
         name: &str,
         test: impl FnOnce(&Parameter) -> bool,
     ) -> Option<&mut Parameter> {
-        self.entry_mut(name, |entry| {
+        self.entry_mut(name_hash(name), name, |entry| {
             entry.own && entry.value.stands_alone() && test(&entry.value)
         })
     }
     fn entry_mut(
         &mut self,
+        hash: u32,
         name: &str,
         test: impl FnOnce(&Entry) -> bool,
     ) -> Option<&mut Parameter> {
         self.store_preset(name);
         let table = self.0.as_mut()?;
-        let (bucket, at) = table.find(name)?;
+        let (bucket, at) = table.find_hashed(hash, name)?;
         if !test(&table.buckets[bucket][at]) {
             return None;
         }

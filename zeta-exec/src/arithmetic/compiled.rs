@@ -123,6 +123,8 @@ type Piece = (Box<str>, Option<usize>);
 /// A parameter, with or without a subscript.
 struct Place {
     name: Box<str>,
+    /// `params::name_hash` of the name.
+    hash: u32,
     /// The name has no meaning of its own to the shell.
     plain: bool,
     index: Option<Box<Index>>,
@@ -370,6 +372,7 @@ impl Compiler<'_> {
             }
             self.rest = &text[end..];
             return Some(Term::Place(Place {
+                hash: params::name_hash(name),
                 name: name.into(),
                 plain: own::plain_name(name),
                 index,
@@ -771,7 +774,7 @@ impl<'s> Evaluator<'_, 's> {
 
     #[inline(never)]
     fn reach_element(&mut self, place: &Place, index: &Index, read: bool) -> Option<Reached> {
-        let (exists, association) = match self.shell.variables.get(&place.name) {
+        let (exists, association) = match self.shell.variables.get_hashed(place.hash, &place.name) {
             Some(p) if place.plain && p.stands_alone() => {
                 (true, matches!(p.data, Data::Association(_)))
             }
@@ -803,8 +806,7 @@ impl<'s> Evaluator<'_, 's> {
             value.number()
         };
         self.shell.last_math = value;
-        // zsh keeps an index in 32 bits.
-        Some(Reached::Element(i64::from(value.integer() as i32)))
+        Some(Reached::Element(value.integer()))
     }
 
     /// The place as text.
@@ -892,7 +894,7 @@ impl<'s> Evaluator<'_, 's> {
 
     fn read(&mut self, place: &Place, reached: Reached) -> Outcome {
         if place.plain
-            && let Some(p) = self.shell.variables.get(&place.name)
+            && let Some(p) = self.shell.variables.get_hashed(place.hash, &place.name)
         {
             let known = match reached {
                 Reached::Whole => p.arithmetic_value(),
@@ -946,7 +948,7 @@ impl<'s> Evaluator<'_, 's> {
         if place.plain
             && matches!(reached, Reached::Whole)
             && last_base().is_none()
-            && let Some(stored) = self.shell.set_plain_number(&place.name, n)
+            && let Some(stored) = self.shell.set_plain_number(place, n)
         {
             return if read { value } else { stored.into() };
         }
@@ -1156,7 +1158,7 @@ impl Shell<'_> {
     /// Give a number to a parameter that is nothing but its table entry. None
     /// when an attribute, an option or the lack of a value asks for more.
     #[inline(always)]
-    fn set_plain_number(&mut self, name: &str, n: Number) -> Option<Number> {
+    fn set_plain_number(&mut self, place: &Place, n: Number) -> Option<Number> {
         for option in [
             opt!("warnnestedvar"),
             opt!("allexport"),
@@ -1166,8 +1168,10 @@ impl Shell<'_> {
                 return None;
             }
         }
-        let p = self.variables.get_mut_if(name, |p| {
-            p.stands_alone()
+        let p = self
+            .variables
+            .get_mut_hashed(place.hash, &place.name, |p| {
+                p.stands_alone()
                 && matches!(p.data, Data::Scalar(_))
                 && !p.readonly
                 && !p.exported
@@ -1180,7 +1184,7 @@ impl Shell<'_> {
                     Numeric::Integer(base) => base == 10,
                     Numeric::Fixed(_) | Numeric::Scientific(_) => n.float().is_finite(),
                 }
-        })?;
+            })?;
         if matches!(p.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
             p.numeric_value = Some(Float(n.float()));
             if let Data::Scalar(bytes) = &mut p.data {

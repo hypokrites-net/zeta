@@ -64,6 +64,7 @@ const ARITHMETIC: &[Case] = &[
     ("i=2; print -r -- $(( i ** (i = 3) )) $(( i << (i = 1) )) $(( i < (i = 9) )) $i", 0, "27 2 0 9\n", ""),
     ("x=y y=3; print -r -- $(( x + (y = 4) )) $(( x * 2 + (x = 1) )) $x $y", 0, "8 9 1 4\n", ""),
     ("i=2; f() { (( i = 10, $1 )) }; functions -M f; print -r -- $(( i + f(1) )) $i", 0, "11 10\n", ""),
+    ("i=1; a=(1 2 3); print -r -- $(( a[i++], i * 10 )) $i; x='1 2'; y='3 4'; (( x, y )); print -r -- $?", 0, "10 2\n2\n", "zsh:1: bad math expression: operator expected at `4'\n"),
     // Logical assignments go from the left and give a value that can be assigned to.
     ("a=1 b=0 c=1; print -r -- $(( a &&= b ||= c )) $a $b $c", 0, "1 1 0 1\n", ""),
     ("a=1 b=0 c=1; print -r -- $(( a ||= b &&= c )) $a $b $c", 0, "1 1 0 1\n", ""),
@@ -142,7 +143,7 @@ const ARITHMETIC: &[Case] = &[
     // Arrays and associations.
     ("a=(1 2 3); print -r -- $(( a )) $(( a[1] )) $(( a[-1] )) $(( a[4] )) $(( a[0] ))", 1, "", "zsh:1: bad math expression: operator expected at `2 3'\n"),
     ("a=(5); print -r -- $(( a )) $(( a + 1 )); a=(); print -r -- $(( a )) $(( a[1] ))", 0, "5 6\n0 0\n", ""),
-    ("a=(1 2 3); (( a = 4 )); print -r -- $?; typeset -p a", 0, "0\ntypeset -i a=4\n", ""),
+    ("a=(1 2 3); (( a = 4 )); print -r -- $?; typeset -p a; a=(5); (( a += 1 )); typeset -p a; a=(7); (( a++ )); typeset -p a", 0, "0\ntypeset -i a=4\ntypeset -a a=( 6 )\ntypeset -a a=( 8 )\n", ""),
     ("typeset -A h=(k 3); (( h = 4 )); print -r -- $?; typeset -p h", 0, "0\ntypeset -i h=4\n", ""),
     ("typeset -A h=(k 3 x 5); k=x; print -r -- $(( h[k] )) $(( h[$k] )) $(( h[none] )) $(( h[k]++ )) $(( h[new] = 7 )) $h[k] $h[new]", 0, "3 5 0 3 7 4 7\n", ""),
     ("a=(1 2 3); (( a[5] = 9 )); typeset -p a; (( a[-1] += 1, a[1]++ )); typeset -p a", 0, "typeset -a a=( 1 2 3 '' 9 )\ntypeset -a a=( 2 2 3 '' 10 )\n", ""),
@@ -154,6 +155,7 @@ const ARITHMETIC: &[Case] = &[
     ("a=(1 2 3); i=1; print -r -- $(( a[i++] )) $i $(( a[i++] ? 1 : 0 )) $i $(( 0 && a[i++] )) $i", 0, "1 2 1 3 0 3\n", ""),
     ("unset n; i=1; print -r -- $(( n[i++] )) $i $(( n[i = 7] + 1 )) $i", 0, "0 1 1 1\n", ""),
     ("a=(1 2 3); print -r -- $(( a[a = 2] )); typeset -p a; a=(1 2 3); print -r -- $(( a[a = 1.5] + 1 ))", 0, "2\ntypeset -i a=2\n2.5\n", ""),
+    ("a=(1 2 3); a[a[1]=3]=9; print -r -- $a; a[a[2]++,3]=7; print -r -- $a; a=(1 2 3); a[a[1]=2]+=8; print -r -- $a", 0, "3 2 9\n3 7\n2 28 3\n", ""),
     ("s=4567; print -r -- $(( s[2] )) $(( s[2,3] )) $(( s[-1] + 1 )); (( s[2] = 9 )); print -r -- $s", 0, "5 56 8\n4967\n", ""),
     ("integer n=4567; print -r -- $(( n[2] )); (( n[2] = 9 )); print -r -- $n", 0, "4567\n9\n", ""),
     (r#"s=2468; print -r -- ${s[s=2]} $s "${s[s=1]}" $s; w=3; s=2468; print -r -- ${s[s=1357,w]} $s"#, 0, "2 1 1\n1357\n", ""),
@@ -170,7 +172,15 @@ const ARITHMETIC: &[Case] = &[
     ("a=(5 6 7); print -r -- ${a[1/0,2]}; print -r -- no", 1, "", "zsh:1: division by zero\n"),
     ("a=(5 6 7); print -r -- ${a[1/0,(r)6]}; print -r -- no", 1, "", "zsh:1: division by zero\n"),
     ("a=(5 6 7); print -r -- ${a[1 2, 3 4]}; print -r -- no", 1, "", "zsh:1: bad math expression: operator expected at `2'\nzsh:1: bad math expression: operator expected at `4'\n"),
+    ("a=(5 6); w='3 x'; print -r -- $(( a[1] + w )); (( a[1] += w )); print -r -- $? $a; print -r -- $(( w + 1 )); print -r -- no", 1, "5\n0 5 6\n", "zsh:1: bad math expression: operator expected at `x'\nzsh:1: bad math expression: operator expected at `x'\nzsh:1: bad math expression: operator expected at `x'\n"),
+    // A warning stands in front of what the next command or function says.
+    ("f() { print -ru2 -- in f; (( 1 )) }; functions -M f; print -r -- $(( 99999999999999999999 + f() ))", 0, "-8446744073709551616\n", "zsh:1: number truncated after 19 digits: 99999999999999999999 + f() \nin f\n"),
+    ("(( y = 99999999999999999999 )); print -ru2 -- after; [[ 99999999999999999999 -gt 1 ]]; print -ru2 -- after", 0, "", "zsh:1: number truncated after 19 digits: 99999999999999999999 \nafter\nzsh:1: number truncated after 19 digits: 99999999999999999999\nafter\n"),
+    ("(( y = 99999999999999999999 )); print -r -- a 2>/dev/null; [[ 99999999999999999999 -gt 1 ]]; print -r -- b 2>/dev/null", 0, "a\nb\n", "zsh:1: number truncated after 19 digits: 99999999999999999999 \nzsh:1: number truncated after 19 digits: 99999999999999999999\n"),
+    ("for (( i = 99999999999999999999 * 0; i < 1; i++ )) print -r -- c 2>/dev/null", 0, "c\n", "zsh:1: number truncated after 19 digits: 99999999999999999999 * 0\n"),
+    ("for (( i = 99999999999999999999 * 0; i < 1; i++ )) print -ru2 -- in $i; repeat 99999999999999999999*0+1 print -ru2 -- in", 0, "", "zsh:1: number truncated after 19 digits: 99999999999999999999 * 0\nin 0\nzsh:1: number truncated after 19 digits: 99999999999999999999*0+1\nin\n"),
     // The least integer, and a place in a number.
+    (r#"integer i=-9223372036854775808; a=(1 2); print -r -- "<$(( a[i] ))>""#, 0, "<0>\n", "zsh:1: number truncated after 18 digits: 9223372036854775808\n"),
     ("integer i=-9223372036854775808; f=1.5; a=(1 2); (( f[1] = i, a[1] = i, i[1] = i )); print -r -- $f $a $i $(( a[i] ))", 0, "-922337203685477580.5 -922337203685477580 2 -922337203685477580 0\n", "zsh:1: number truncated after 18 digits: 9223372036854775808\n"),
     ("integer -i 16 n=3; (( n[1] = 255 )); print -r -- $n; float -F 2 g=1; (( g[1] = 7 )); print -r -- $g; (( n[1] = 2.5 )); print -r -- $n; (( g[1] = -9223372036854775807 - 1 )); print -r -- $(( g < -9e18 ))", 0, "16#FF\n7.00\n16#2\n1\n", ""),
     // Errors in the middle.
@@ -201,7 +211,7 @@ const ARITHMETIC: &[Case] = &[
     // Functions.
     ("zmodload zsh/mathfunc; print -r -- $(( int(3.7) )) $(( abs(-4) )) $(( abs(-4.5) )) $(( floor(2.5) )) $(( max(1, 3) )) $(( sqrt(16) ))", 1, "", "zsh:1: unknown function: max\n"),
     ("zmodload zsh/mathfunc; print -r -- $(( ilogb(8) )) $(( logb(8) )) $(( scalb(3, 2) )) $(( j0(0) )) $(( j1(0) )) $(( jn(0, 0) )) $(( erf(0) )) $(( erfc(0) ))", 0, "3 3. 12. 1. 0. 1. 0. 1.\n", ""),
-    ("zmodload zsh/mathfunc; print -r -- $(( y0(0) )) $(( y1(0) )) $(( yn(1, 0) )) $(( nextafter(1, 1) )) $(( signgam() )) $(( int(nextafter(1, 2) > 1) ))", 0, "-Inf -Inf -Inf 1. 0 1\n", ""),
+    ("zmodload zsh/mathfunc; print -r -- $(( y0(0) )) $(( y1(0) )) $(( yn(1, 0) )) $(( nextafter(1, 1) )) $(( signgam() )) $(( nextafter(1, 2) > 1 )) $(( nextafter(1, 2) < 1.5 ))", 0, "-Inf -Inf -Inf 1. 0 1 1\n", ""),
     ("zmodload zsh/mathfunc; i=1; print -r -- $(( nofn(i = 5) )); print -r -- $i", 1, "", "zsh:1: unknown function: nofn\n"),
     ("zmodload zsh/mathfunc; i=1; (( nofn(i = 5) )); print -r -- $? $i; (( sqrt(i = 9) )); print -r -- $? $i", 0, "2 1\n0 9\n", "zsh:1: unknown function: nofn\n"),
     ("zmodload zsh/mathfunc; print -r -- $(( sqrt() ))", 1, "", "zsh:1: wrong number of arguments: sqrt()\n"),
@@ -246,6 +256,8 @@ const EXPANSIONS: &[Case] = &[
     ("x='nope:-w v'; p ${${(P)x}}; x='nope#'; p ${${(P)x}}", 0, "1 <w v>\n0\n", ""),
     ("a=(b c); p ${${(P)a}}; print -r -- no", 1, "", "zsh:1: parameter name reference used with array\n"),
     ("x='a b'; p ${${(P)x}}; print -r -- no", 1, "", "zsh:1: bad substitution\n"),
+    (r#"v=1; x='nope-a$v'; p ${${(P)x}}; x='nope-a`b'; p ${${(P)x}}; x='nope-a\b'; p ${${(P)x}}; x='nope-"a b"'; p ${${(P)x}}"#, 0, "1 <a$v>\n1 <a`b>\n1 <a\\b>\n1 <\"a b\">\n", ""),
+    (r#"x="nope-a'b"; p ${${(P)x}} "${${(P)x}}"; x='nope-a}b'; p ${${(P)x}}"#, 0, "2 <a'b> <a'b>\n1 <a}b>\n", ""),
     // A part that an empty array does not have.
     ("none=(); p ${none[0]/#/Y}; p ${none[0]//*/Q}; p ${none[(R)*]/#/Y}; p x${none[(R)b]/%/Y}y", 0, "0\n0\n0\n1 <xy>\n", ""),
     (r#"none=(); p ${none[(r)*]/#/Y}; p ${none[1]/#/Y}; p ${none[2,3]/#/Y}; p "${none[0]/#/Y}"; p "${(@)none[0]/#/Y}""#, 0, "1 <Y>\n1 <Y>\n1 <Y>\n1 <Y>\n1 <>\n", ""),
