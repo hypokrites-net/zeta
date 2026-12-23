@@ -13,6 +13,8 @@ use windows_sys::Win32::{
 pub struct Console {
     pub(super) disable_paste: bool,
     pub(super) saved: Option<(u32, u32, u32)>,
+    /// The cooked input mode, while the console still passes sequences.
+    held: Option<u32>,
     pub(super) output: Option<std::fs::File>,
     pending: VecDeque<u8>,
     surrogate: Option<u16>,
@@ -133,6 +135,7 @@ impl Console {
         unsafe {
             check(GetConsoleMode(input, &mut im))?;
             check(GetConsoleMode(output, &mut om))?;
+            im = self.held.take().unwrap_or(im);
             let code_page = GetConsoleOutputCP();
             self.saved = Some((im, om, code_page));
             // Completion widgets can print UTF-8 directly through inherited
@@ -171,8 +174,29 @@ impl Console {
         let result = f(self);
         result.and(unsafe { check(SetConsoleMode(self.output_handle(), mode)) })
     }
+    /// Without ENABLE_VIRTUAL_TERMINAL_INPUT the console drops every sequence
+    /// that is no key of its own as it arrives, the marks around a paste among
+    /// them. Keep the flag on from `cooked` to the next `raw`, for a paste that
+    /// is sent as soon as the last line is accepted.
+    pub(super) fn hold_sequences(&mut self) {
+        self.held = self.saved.map(|(im, ..)| im);
+    }
+    pub(super) fn release_sequences(&mut self) -> io::Result<()> {
+        match self.held.take() {
+            // SAFETY: the handle is the console's own.
+            Some(im) => unsafe { check(SetConsoleMode(handle(STD_INPUT_HANDLE), im)) },
+            None => Ok(()),
+        }
+    }
+    fn cooked_input(&self, im: u32) -> u32 {
+        match self.held {
+            Some(_) => im | ENABLE_VIRTUAL_TERMINAL_INPUT,
+            None => im,
+        }
+    }
     pub(super) fn cooked(&mut self) -> io::Result<()> {
         if let Some((im, om, code_page)) = self.saved {
+            let im = self.cooked_input(im);
             let input = unsafe { check(SetConsoleMode(handle(STD_INPUT_HANDLE), im)) };
             let output = unsafe { check(SetConsoleMode(self.output_handle(), om)) };
             let encoding = unsafe { check(SetConsoleOutputCP(code_page)) };
@@ -379,4 +403,20 @@ fn terminal_writes_reach_the_stamp_file_in_order() {
     let first = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let second = u64::from_le_bytes(bytes[8..].try_into().unwrap());
     assert!(begin <= first && first <= second && second <= end);
+}
+
+#[cfg(test)]
+#[test]
+fn the_console_passes_sequences_between_two_lines_only() {
+    let im = ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+    let mut console = Console::default();
+    console.saved = Some((im, 0, 0));
+    assert_eq!(console.cooked_input(im), im);
+    console.hold_sequences();
+    assert_eq!(console.held, Some(im));
+    assert_eq!(console.cooked_input(im), im | ENABLE_VIRTUAL_TERMINAL_INPUT);
+    // Without a console the mode cannot be set, but nothing stays held.
+    let _ = console.release_sequences();
+    assert_eq!(console.held, None);
+    console.release_sequences().unwrap();
 }

@@ -237,15 +237,18 @@ impl Decoder {
                 break;
             }
             csi |= seq == b"\x1b[";
+            // As in getkeymapcmd, the time only runs once a binding matched:
+            // the start of a longer one waits for its rest. Three bytes of
+            // the mark before a paste are no typed ESC, so they wait too
+            // where ESC is bound by itself.
+            let marks = |m: &Map| {
+                m.range(seq.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&seq))
+                    .any(|(_, b)| matches!(b, Binding::Widget(w) if w == "bracketed-paste"))
+            };
+            let paste = seq.len() > 2 && (marks(base) || local.is_some_and(marks));
             match self
-                .raw(
-                    t,
-                    if best.is_some() || seq[0] == 27 {
-                        wait
-                    } else {
-                        None
-                    },
-                )
+                .raw(t, if best.is_some() && !paste { wait } else { None })
                 .inspect_err(|_| self.push(&seq))?
             {
                 Input::Byte(b) => seq.push(b),

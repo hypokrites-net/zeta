@@ -21,6 +21,7 @@ struct Scripted {
     entries: usize,
     fail: bool,
     waits: Vec<Option<Duration>>,
+    modes: Vec<&'static str>,
 }
 impl Scripted {
     fn keys(&mut self, bytes: &[u8]) {
@@ -47,6 +48,16 @@ impl Terminal for Scripted {
         assert!(!self.raw);
         self.raw = true;
         self.entries += 1;
+        self.modes.push("enter");
+        Ok(())
+    }
+    fn pause(&mut self) -> io::Result<()> {
+        self.modes.push("pause");
+        self.restore()
+    }
+    fn release(&mut self) -> io::Result<()> {
+        assert!(!self.raw);
+        self.modes.push("release");
         Ok(())
     }
     fn restore(&mut self) -> io::Result<()> {
@@ -452,6 +463,11 @@ fn output(s: &Interactive, fd: i32) -> String {
     text
 }
 fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
+    let result = play_on(s, t, vi);
+    assert!(t.waits.len() < 10_000);
+    result
+}
+fn play_on(s: &mut Interactive, t: &mut impl Terminal, vi: bool) -> (String, usize) {
     s.shell.history_settings().unwrap();
     let initial = s
         .shell
@@ -483,7 +499,6 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
         if s.shell.editor.as_ref().unwrap().result != Outcome::Editing {
             break;
         }
-        assert!(t.waits.len() < 10_000);
     }
     let e = s.shell.editor.take().unwrap();
     (e.line.text.iter().collect(), e.line.cursor)
@@ -1637,6 +1652,202 @@ fn paste_is_literal_and_one_undo_record() {
     let mut t = Scripted::default();
     t.keys("a\x1b[200~界\r\n\x03\x1b[D\x1b[201~\x1f\x18y".as_bytes());
     assert_eq!(play(&mut s, &mut t, false), ("a界\n\x03\x1b[D".into(), 7));
+}
+/// Bytes that arrive in pieces. A read that waits only so long times out in
+/// the pauses, which pass in invented time.
+struct Paced {
+    pieces: VecDeque<(Duration, Vec<u8>)>,
+    direct: bool,
+}
+impl Terminal for Paced {
+    fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
+        if self.direct { Some(self) } else { None }
+    }
+    fn enter(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn restore(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn size(&self) -> io::Result<(usize, usize)> {
+        Ok((40, 8))
+    }
+    fn write(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn read(&mut self, wait: Option<Duration>) -> io::Result<Input> {
+        while self
+            .pieces
+            .front()
+            .is_some_and(|(_, bytes)| bytes.is_empty())
+        {
+            self.pieces.pop_front();
+        }
+        let Some((pause, bytes)) = self.pieces.front_mut() else {
+            return Ok(Input::Eof);
+        };
+        if let Some(wait) = wait
+            && wait < *pause
+        {
+            *pause -= wait;
+            return Ok(Input::Timeout);
+        }
+        *pause = Duration::ZERO;
+        Ok(Input::Byte(bytes.remove(0)))
+    }
+}
+
+const PASTE_WIDGET: &str = r#"
+magic() {
+    local PASTED
+    zle .bracketed-paste PASTED
+    zle -U - "$PASTED"$'\e[201~'
+    zle .bracketed-paste
+    zle .split-undo
+    zle -R
+    zle .read-command && zle -U - "$KEYS"
+}
+zle -N bracketed-paste magic"#;
+
+#[test]
+fn a_paste_is_one_change_however_its_bytes_arrive() {
+    let paste = "\x1b[200~a\u{754c}c\x1b[201~".as_bytes();
+    let long = Duration::from_secs(1);
+    // ESC is bound by itself in viins: until the third byte the mark could
+    // be typed, and KEYTIMEOUT decides as in zsh.
+    for (keymap, vi, first) in [("", false, 1), ("bindkey -v; bindkey '^_' undo", true, 3)] {
+        for (widget, direct) in [("", false), (PASTE_WIDGET, false), (PASTE_WIDGET, true)] {
+            let every: Vec<usize> = (first..=paste.len()).collect();
+            let mut cuts: Vec<Vec<usize>> = every.iter().map(|&n| vec![n]).collect();
+            cuts.push(every);
+            cuts.push(vec![]);
+            for cuts in cuts {
+                for (tail, expected) in [("!", ("xya\u{754c}c!", 6)), ("\x1f", ("xy", 2))] {
+                    let mut s = session();
+                    eval(&mut s, &format!("{keymap}\n{widget}"));
+                    let mut pieces = VecDeque::from([(Duration::ZERO, b"xy".to_vec())]);
+                    let mut from = 0;
+                    for &to in cuts.iter().chain([&paste.len()]) {
+                        let pause = if from == 0 { Duration::ZERO } else { long };
+                        pieces.push_back((pause, paste[from..to].to_vec()));
+                        from = to;
+                    }
+                    let late = if cuts.contains(&paste.len()) {
+                        long
+                    } else {
+                        Duration::ZERO
+                    };
+                    pieces.push_back((late, tail.into()));
+                    let mut t = Paced { pieces, direct };
+                    let (text, cursor) = play_on(&mut s, &mut t, vi);
+                    assert_eq!(
+                        (text.as_str(), cursor),
+                        expected,
+                        "cut at {cuts:?}, {keymap:?}, {widget}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_escape_waits_for_its_rest_only_where_it_is_no_binding() {
+    let split = || Paced {
+        pieces: VecDeque::from([
+            (Duration::ZERO, b"ab\x1b".to_vec()),
+            (Duration::from_secs(1), b"bX".to_vec()),
+        ]),
+        direct: false,
+    };
+    // backward-word in emacs; vi-cmd-mode, vi-backward-word and the
+    // deletion before the cursor in vi.
+    assert_eq!(
+        play_on(&mut session(), &mut split(), false),
+        ("Xab".into(), 1)
+    );
+    let mut s = session();
+    eval(&mut s, "bindkey -v; bindkey -a X vi-insert");
+    assert_eq!(play_on(&mut s, &mut split(), true), ("ab".into(), 0));
+}
+
+#[test]
+fn a_signal_during_a_widgets_paste_does_not_end_the_read() {
+    let mut s = session();
+    let fds = s.fds.clone();
+    s.shell.editor = Some(test_editor());
+    let calls = std::sync::Mutex::new(vec![]);
+    let paint = |_: &Redisplay| Ok(());
+    let reader = |read: WidgetRead, pushed: Vec<u8>| {
+        assert!(matches!(read, WidgetRead::Paste));
+        let mut calls = calls.lock().unwrap();
+        calls.push(pushed);
+        if calls.len() < 3 {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(WidgetGot::Paste("abc".into()))
+    };
+    let mut shell = Shell {
+        script: s.shell.script,
+        source: s.shell.source,
+        line_index: None,
+        first_line: 1,
+        parse_options: s.shell.parse_options,
+        encoding: s.shell.encoding,
+        name: s.shell.name,
+        state: crate::ShellState::Borrowed(&mut s.shell.state),
+        widget_refresh: Some(Refresh::Direct(&paint, Some(&reader))),
+    };
+    let e = shell.editor.as_mut().unwrap();
+    e.keys = b"\x1b[200~".to_vec();
+    e.pushed_keys.push(b"z".to_vec());
+    assert!(matches!(
+        shell.widget_read(WidgetRead::Paste, &fds),
+        Ok(WidgetGot::Paste(text)) if text == "abc"
+    ));
+    assert_eq!(*calls.lock().unwrap(), [b"z".to_vec(), vec![], vec![]]);
+    // An interrupt ends the line. The paste is read again with its mark.
+    calls.lock().unwrap().clear();
+    shell.jump = Some(Jump::Return);
+    assert!(shell.widget_read(WidgetRead::Paste, &fds).is_err());
+    assert_eq!(
+        shell.editor.as_ref().unwrap().pushed_keys,
+        [b"\x1b[200~".to_vec()]
+    );
+}
+
+#[test]
+fn the_terminal_is_released_only_before_something_runs() {
+    let modes = |setup: &str, keys: &[u8]| {
+        let mut s = session();
+        eval(&mut s, setup);
+        let mut t = Scripted::default();
+        t.keys(keys);
+        s.edit(&mut t).unwrap();
+        t.modes.join(" ")
+    };
+    // Nothing runs after a blank line, half a command or a wrong one.
+    assert_eq!(
+        modes("", b"\r  \r\x04"),
+        "enter pause enter pause enter pause release"
+    );
+    assert_eq!(
+        modes("", b"if :\rthen :; fi\r\x04"),
+        "enter pause enter pause release enter pause release"
+    );
+    assert_eq!(modes("", b")\r\x04"), "enter pause enter pause release");
+    for setup in [
+        "precmd() { : }",
+        "f() { : }; precmd_functions=(f)",
+        "trap : USR1",
+        "zmodload zsh/sched; sched +1:00 :",
+    ] {
+        assert_eq!(
+            modes(setup, b"\r\x04"),
+            "release enter pause release enter pause release",
+            "{setup}"
+        );
+    }
 }
 #[test]
 fn history_search_abort_and_draft_round_trip() {
