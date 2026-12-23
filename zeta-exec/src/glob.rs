@@ -881,7 +881,10 @@ pub(crate) fn path_modifier(
         // retained part survive. The root counts as one leading component.
         let mut starts = (1..name.len()).filter(|&i| name[i - 1] == b'/' && name[i] != b'/');
         if m == b't' {
-            if let Some(start) = starts.nth_back(components.saturating_sub(1)) {
+            // The root has no last component.
+            if name.as_slice() == b"/" {
+                name.clear();
+            } else if let Some(start) = starts.nth_back(components.saturating_sub(1)) {
                 name.drain(..start);
             }
         } else if components == 0 {

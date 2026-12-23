@@ -5,6 +5,9 @@
 #[path = "subscript_cases.rs"]
 mod subscript_cases;
 
+#[path = "expansion_operator_cases.rs"]
+mod operator_cases;
+
 type Case = (&'static str, i32, &'static str, &'static str);
 
 #[cfg(test)]
@@ -53,6 +56,36 @@ fn subscripts_with_expansion_flags() {
 #[test]
 fn changes_through_subscripts() {
     check_shell(subscript_cases::CHANGES);
+}
+
+#[cfg(test)]
+#[test]
+fn counts_types_and_tests_are_values() {
+    check_shell(operator_cases::COUNTS);
+}
+
+#[cfg(test)]
+#[test]
+fn empty_values_that_flags_fill() {
+    check_shell(operator_cases::EMPTY);
+}
+
+#[cfg(test)]
+#[test]
+fn joined_and_split_words() {
+    check_shell(operator_cases::JOINED);
+}
+
+#[cfg(test)]
+#[test]
+fn operators_in_the_order_of_zsh() {
+    check_shell(operator_cases::OTHER);
+}
+
+#[cfg(test)]
+#[test]
+fn text_behind_a_mathematics_error() {
+    check_shell(operator_cases::EXCERPTS);
 }
 
 #[cfg(test)]
@@ -118,6 +151,10 @@ fn main() {
         subscript_cases::VALUES,
         subscript_cases::WITH_EXPANSION_FLAGS,
         subscript_cases::CHANGES,
+        operator_cases::COUNTS,
+        operator_cases::EMPTY,
+        operator_cases::JOINED,
+        operator_cases::OTHER,
         FORK_EXTENSIONS,
     ];
     let result = std::panic::catch_unwind(|| {
