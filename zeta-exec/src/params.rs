@@ -583,6 +583,7 @@ enum Special {
     Random(u32),
     OldPwd(Option<PathBuf>),
     Argv(Arc<Vec<Vec<u8>>>),
+    Identity(u32),
 }
 
 pub(crate) fn identifier(name: &str) -> bool {
@@ -873,7 +874,13 @@ impl Shell<'_> {
                 return computed(Data::Scalar(self.invocation_name.clone()));
             }
             "0" => return computed(Data::Scalar(self.argzero.clone())),
-            "EUID" | "UID" | "GID" | "EGID" => platform::identity(name).to_string(),
+            "EUID" | "UID" | "GID" | "EGID" => self.identity(name).to_string(),
+            "USERNAME"
+                if (self.variables.contains_key(name) || self.environment.get(name).is_some())
+                    && let Some(user) = self.username() =>
+            {
+                return computed(Data::Scalar(user));
+            }
             "_" => return computed(Data::Scalar(self.previous_arg.clone())),
             "pipestatus" => {
                 return computed(Data::Array(
@@ -1047,17 +1054,31 @@ impl Shell<'_> {
                 "RANDOM" => Some(Special::Random(self.random)),
                 "OLDPWD" => Some(Special::OldPwd(self.old_cwd.clone())),
                 "argv" => Some(Special::Argv(self.positional.clone())),
-                _ => None,
+                _ => self.saved_identity(name).map(Special::Identity),
             },
             private: false,
         }
     }
     pub fn restore_one(&mut self, name: &str, entry: Saved) {
+        let identity = match entry.special {
+            Some(Special::Identity(id)) => Some(id),
+            _ => None,
+        };
         self.restore_entry(std::borrow::Cow::Borrowed(name), entry);
+        if let Some(id) = identity {
+            self.restore_identities(vec![(name.to_owned(), id)]);
+        }
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
+        let mut identities = Vec::new();
         for (name, entry) in saved {
+            if let Some(Special::Identity(id)) = entry.special {
+                identities.push((name.clone(), id));
+            }
             self.restore_entry(std::borrow::Cow::Owned(name), entry);
+        }
+        if !identities.is_empty() {
+            self.restore_identities(identities);
         }
     }
     fn restore_entry(&mut self, name: std::borrow::Cow<'_, str>, entry: Saved) {
@@ -1077,7 +1098,7 @@ impl Shell<'_> {
             Some(Special::Random(seed)) => self.random = seed,
             Some(Special::OldPwd(path)) => self.old_cwd = path,
             Some(Special::Argv(args)) => self.positional = args,
-            Some(Special::HiddenPath) | None => {}
+            Some(Special::HiddenPath | Special::Identity(_)) | None => {}
         }
         if let Some(v) = entry.environment {
             self.environment.set(&storage, &v);
@@ -1192,8 +1213,8 @@ impl Shell<'_> {
     pub(super) fn set_option_entry(&mut self, key: &[u8], value: &[u8], fds: &Descriptors) {
         let key = String::from_utf8_lossy(key);
         let result = match value {
-            b"on" => self.option(&key, true),
-            b"off" => self.option(&key, false),
+            b"on" => self.option(&key, true, fds),
+            b"off" => self.option(&key, false, fds),
             _ => Err(Fault::error(format!(
                 "invalid value: {}",
                 String::from_utf8_lossy(value)
@@ -1707,11 +1728,15 @@ impl Shell<'_> {
             && let Some(peer) = special_tie_partner(name)
         {
             p.tied_to = Some((peer.to_owned(), b':'));
-        } else if name == "UID" {
-            let uid = platform::identity(name);
-            p.data = Data::Scalar(uid.to_string().into_bytes());
-            p.number = Numeric::Integer(10);
-            p.numeric_value = Some(arithmetic::Number::Int(i64::from(uid)));
+        } else if p.hide_special {
+        } else if name == "USERNAME" {
+            if let Some(user) = self.username() {
+                p.data = Data::Scalar(user);
+            }
+        } else if privileges::is_identity(name) {
+            let id = self.identity(name);
+            p.data = Data::Scalar(id.to_string().into_bytes());
+            p.numeric_value = Some(arithmetic::Number::Int(i64::from(id)));
         }
         p
     }
@@ -2440,14 +2465,26 @@ impl Shell<'_> {
                         .integer() as u32;
                     return Ok(());
                 }
-                "UID" if !param.hide_special => {
-                    let uid = param
-                        .numeric_value
-                        .ok_or_else(|| {
-                            Fault::error("UID: attempt to assign array value to non-array")
-                        })?
-                        .integer() as u32;
-                    return self.change_user_id(uid);
+                // Windows has one user ID and no call to change the others.
+                "UID" | "EUID" | "GID" | "EGID"
+                    if !param.hide_special
+                        && (cfg!(unix) || name == "UID" || self.credentials.is_some()) =>
+                {
+                    let id = param.numeric_value.ok_or_else(|| {
+                        Fault::error(format!(
+                            "{name}: attempt to assign array value to non-array"
+                        ))
+                    })?;
+                    return self.set_identity(name, id.integer());
+                }
+                "USERNAME" if !param.hide_special && self.credentials.is_some() => {
+                    let Data::Scalar(user) = &data else {
+                        return Err(Fault::error(format!(
+                            "{name}: attempt to assign array value to non-array"
+                        )));
+                    };
+                    self.set_username(user, fds);
+                    data = Data::Scalar(self.username().unwrap_or_default());
                 }
                 "OLDPWD" => {
                     self.old_cwd = Some(PathBuf::from(word::native(&data.clone().scalar())?))
@@ -2464,33 +2501,6 @@ impl Shell<'_> {
             *width = characters(v).len();
         }
         self.store_param(name, param, fds)
-    }
-
-    fn change_user_id(&self, uid: u32) -> Result<()> {
-        if uid == platform::identity("UID") {
-            return Ok(());
-        }
-        #[cfg(unix)]
-        let message = {
-            // An embedded shell must leave its host's credentials alone.
-            let code = if uid == libc::uid_t::MAX {
-                libc::EINVAL
-            } else if self.owns_process && platform::single_threaded() {
-                match platform::set_user_id(uid) {
-                    Ok(()) => return Ok(()),
-                    Err(err) => err.raw_os_error().unwrap_or(libc::EPERM),
-                }
-            } else {
-                libc::EPERM
-            };
-            String::from_utf8_lossy(&platform::readiness::error_text(code)).into_owned()
-        };
-        #[cfg(windows)]
-        let message = "Operation not permitted";
-        Err(Fault {
-            keep_command_list: true,
-            ..Fault::error(format!("failed to change user ID: {message}"))
-        })
     }
 
     /// The bounds of a plain numeric subscript, counted from zero.

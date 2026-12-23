@@ -74,6 +74,7 @@ impl Baseline {
             || self.state.suffix_aliases != sh.suffix_aliases
             || self.state.named_dirs != sh.named_dirs
             || self.state.dir_stack != sh.dir_stack
+            || self.state.ids != privileges::current_ids()
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.modules != sh.modules.snapshot()
             || self.state.ignored.iter().ne(worker_ignores(sh, true)))
@@ -623,6 +624,7 @@ pub(super) fn run_job(
     sh.invocation_name = invocation.into();
     sh.argzero = zero.into();
     sh.owns_process = true;
+    sh.isolation = privileges::Isolation::Own;
     sh.shell_pid = shell_pid;
     sh.last_pid = last_pid;
     sh.last = last;
@@ -646,6 +648,17 @@ mod tests {
         assert!(base.compatible(sh));
         sh.dir_stack = Shared::new(vec![b"/x".to_vec()]);
         assert!(!base.compatible(sh));
+    }
+
+    #[test]
+    fn a_standby_from_before_a_change_of_the_ids_is_retired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        for id in 0..4 {
+            let mut base = Baseline::capture(&session.shell);
+            base.state.ids[id] ^= 1;
+            assert!(!base.compatible(&session.shell));
+        }
     }
 
     #[cfg(windows)]

@@ -80,6 +80,8 @@ struct WorkerState {
     subshell_level: u32,
     no_cache: bool,
     options: builtins::ShellOptions,
+    /// UID, EUID, GID and EGID
+    ids: [u32; 4],
     automatic_fpath: Arc<HashSet<PathBuf>>,
     history: history::History,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
@@ -313,6 +315,7 @@ impl WorkerState {
             subshell_level: sh.subshell_level,
             no_cache: sh.no_cache,
             options: sh.options,
+            ids: privileges::current_ids(),
             automatic_fpath: sh.automatic_fpath.clone(),
             history: sh.history.clone(),
             eval_context: sh.eval_context.clone(),
@@ -484,7 +487,10 @@ impl WorkerState {
             self.last as u32,
             self.subshell_level + 1,
             u32::from(self.no_cache),
-        ] {
+        ]
+        .into_iter()
+        .chain(self.ids)
+        {
             file.write_all(&n.to_le_bytes())?;
         }
         let options = self
@@ -610,6 +616,52 @@ mod worker_associations {
             assert_eq!(execute_worker_with(9, fds, false).unwrap(), 17);
             assert_eq!(home.path().join("zeta").exists(), !disabled);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_cannot_have_the_shells_ids_runs_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = Interactive::with_io(home.path().into(), Descriptors::new(), false).unwrap();
+        let mut state = WorkerState::capture(&parent.shell, false);
+        // No process has this ID, and no call sets it.
+        state.ids = [u32::MAX; 4];
+        let mut packet = vec![0];
+        state.write(&mut packet, false).unwrap();
+        packet.extend_from_slice(b"exit 17");
+        let mut file = tempfile::tempfile().unwrap();
+        send_packet(&mut file, &packet).unwrap();
+        file.rewind().unwrap();
+        let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
+        assert!(execute_worker_with(9, fds, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_takes_no_id_from_a_declaration() {
+        let home = tempfile::tempdir().unwrap();
+        let mut parent =
+            Interactive::with_io(home.path().into(), Descriptors::new(), false).unwrap();
+        // The value from the time of the declaration. To assign this one fails.
+        let id = Parameter {
+            data: Data::Scalar(u32::MAX.to_string().into_bytes()),
+            number: params::Numeric::Integer(10),
+            readonly: true,
+            ..Default::default()
+        };
+        parent.shell.variables.insert("EUID".into(), id);
+        let mut packet = vec![0];
+        WorkerState::capture(&parent.shell, false)
+            .write(&mut packet, false)
+            .unwrap();
+        packet.extend_from_slice(
+            b"[[ ${(t)EUID} == *readonly* && $EUID -ne 4294967295 ]] && exit 17",
+        );
+        let mut file = tempfile::tempfile().unwrap();
+        send_packet(&mut file, &packet).unwrap();
+        file.rewind().unwrap();
+        let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
+        assert_eq!(execute_worker_with(9, fds, false).unwrap(), 17);
     }
 
     #[test]
@@ -1504,6 +1556,12 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let status = read_number(&mut bytes)? as i32;
     let level = read_number(&mut bytes)?;
     let no_cache = read_number(&mut bytes)? != 0;
+    let mut ids = [0; 4];
+    for id in &mut ids {
+        *id = read_number(&mut bytes)?;
+    }
+    // Before anything of the shell's state is evaluated.
+    privileges::adopt_ids(ids)?;
     let contexts = read_field(&mut bytes)?;
     let invocation = read_field(&mut bytes)?;
     let argzero = read_field(&mut bytes)?;
@@ -1531,6 +1589,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         state.automatic_fpath = Arc::new(env::split_paths(paths).collect());
     }
     state.worker = Some(env::current_exe()?);
+    state.own_process_ids();
+    state.isolation = privileges::Isolation::Restoring;
     state.host = install_handlers.then(Default::default);
     let mut shell = Shell {
         script: &script,
@@ -1589,6 +1649,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
             .map_err(|e| io::Error::other(e.message))?;
     }
     shell.owns_process = pipeline_result.is_none();
+    shell.isolation = privileges::Isolation::Own;
     shell.pipeline_result = pipeline_result;
     shell.invocation_name = invocation.into();
     shell.argzero = argzero.into();
@@ -3262,15 +3323,21 @@ mod tests {
     #[test]
     fn monitor_needs_a_terminal_only_when_being_enabled() {
         let mut session = monitored_session();
-        let shell = &mut session.shell;
-        shell.option_with_tty("MONITOR", true, || false).unwrap();
-        shell.option_with_tty("nomonitor", true, || false).unwrap();
+        let (shell, fds) = (&mut session.shell, &session.fds);
+        shell
+            .option_with_tty("MONITOR", true, fds, || false)
+            .unwrap();
+        shell
+            .option_with_tty("nomonitor", true, fds, || false)
+            .unwrap();
         for (name, value) in [("MONITOR", true), ("no_monitor", false)] {
-            assert!(shell.option_with_tty(name, value, || false).is_err());
+            assert!(shell.option_with_tty(name, value, fds, || false).is_err());
             assert!(!shell.options.contains_id(opt!("monitor")));
-            shell.option_with_tty(name, value, || true).unwrap();
+            shell.option_with_tty(name, value, fds, || true).unwrap();
             assert!(shell.options.contains_id(opt!("monitor")));
-            shell.option_with_tty("monitor", false, || false).unwrap();
+            shell
+                .option_with_tty("monitor", false, fds, || false)
+                .unwrap();
         }
     }
 

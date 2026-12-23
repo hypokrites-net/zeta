@@ -1905,7 +1905,18 @@ impl Shell<'_> {
                         self.line,
                     );
                 } else {
-                    overrides.insert(key.to_owned(), (*sign == b'-') ^ invert);
+                    let on = (*sign == b'-') ^ invert;
+                    if key == "privileged" && !on && !self.drop_privileges(fds, self.line) {
+                        let option = if letter == b'o' {
+                            option
+                        } else {
+                            format!("-{}", letter as char)
+                        };
+                        let fault = error(format!("can't change option: {option}"));
+                        self.report_at(fault, fds, self.line);
+                    } else {
+                        overrides.insert(key.to_owned(), on);
+                    }
                 }
                 if letter == b'o' {
                     break;

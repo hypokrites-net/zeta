@@ -1754,6 +1754,9 @@ impl Shell<'_> {
                 self.report_at(Fault::error(notice), fds, line);
             }
         }
+        if !self.identity_errors.is_empty() {
+            self.report_identity_errors(fds);
+        }
     }
 
     /// Fail where a parameter or math function could not be autoloaded.
