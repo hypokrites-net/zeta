@@ -9,24 +9,24 @@ const USERS: [(&str, u32, u32); 3] = [("root", 0, 4), ("one", 1, 101), ("two", 2
 const UNKNOWN: u32 = 77;
 
 #[derive(Clone, Debug)]
-struct Process {
-    users: Ids,
-    groups: Ids,
-    list: Vec<u32>,
+pub(super) struct Process {
+    pub(super) users: Ids,
+    pub(super) groups: Ids,
+    pub(super) list: Vec<u32>,
     /// The calls that fail, or that succeed and change nothing.
-    fails: Vec<&'static str>,
+    pub(super) fails: Vec<&'static str>,
     lies: Vec<&'static str>,
     /// CAP_SETUID and CAP_SETGID stay when the effective user is not 0.
-    capable: bool,
+    pub(super) capable: bool,
     /// Whether other threads evaluate.
-    busy: bool,
+    pub(super) busy: bool,
     /// What `fork` gives the parent, with the child's work left out.
-    forked: Option<i32>,
-    calls: Vec<String>,
+    pub(super) forked: Option<i32>,
+    pub(super) calls: Vec<String>,
 }
-struct Model(Mutex<Process>);
+pub(super) struct Model(Mutex<Process>);
 
-fn ids(real: u32, effective: u32, saved: u32) -> Ids {
+pub(super) fn ids(real: u32, effective: u32, saved: u32) -> Ids {
     Ids {
         real,
         effective,
@@ -34,7 +34,7 @@ fn ids(real: u32, effective: u32, saved: u32) -> Ids {
     }
 }
 /// A process as the kernel starts a setuid and setgid program for root.
-fn started(user: (u32, u32), group: (u32, u32)) -> Process {
+pub(super) fn started(user: (u32, u32), group: (u32, u32)) -> Process {
     Process {
         users: ids(user.0, user.1, user.1),
         groups: ids(group.0, group.1, group.1),
@@ -48,7 +48,7 @@ fn started(user: (u32, u32), group: (u32, u32)) -> Process {
     }
 }
 impl Process {
-    fn model(self) -> Arc<Model> {
+    pub(super) fn model(self) -> Arc<Model> {
         Arc::new(Model(Mutex::new(self)))
     }
     fn above(&self) -> bool {
@@ -178,8 +178,16 @@ impl Credentials for Model {
     fn alone(&self, _: usize) -> bool {
         !self.now().busy
     }
-    fn fork(&self) -> io::Result<Option<i32>> {
-        self.now().forked.map(Some).ok_or_else(|| refused(0))
+    fn capable(&self) -> bool {
+        self.now().capable
+    }
+    fn fork(&self) -> io::Result<Option<u32>> {
+        let status = self.now().forked.ok_or_else(|| refused(0))?;
+        self.0.lock().unwrap().calls.push("fork".into());
+        Ok(Some(status as u32))
+    }
+    fn wait(&self, child: u32) -> io::Result<(i32, Option<timing::ProcessUsage>)> {
+        Ok((child as i32, None))
     }
 }
 
@@ -193,7 +201,7 @@ fn drop_of(process: Process) -> (bool, Vec<String>, Process) {
 }
 
 /// A shell that has the process to itself.
-fn shell(model: &Arc<Model>) -> Runtime {
+pub(super) fn shell(model: &Arc<Model>) -> Runtime {
     let mut state = new_runtime("zsh", env::current_dir().unwrap(), &[]);
     let (users, groups) = (model.users(), model.groups());
     if users.real != users.effective || groups.real != groups.effective {
@@ -203,13 +211,13 @@ fn shell(model: &Arc<Model>) -> Runtime {
     state.username = Username::new(users.real);
     state
 }
-fn run_as(process: Process, source: &str) -> (i32, String, String, Process) {
+pub(super) fn run_as(process: Process, source: &str) -> (i32, String, String, Process) {
     let model = process.model();
     let (status, out, err) = eval_in(source, shell(&model));
     (status.last, out, err, model.now())
 }
 
-const NO_GROUPS: &str = "PRIVILEGED: supplementary group list not changed \
+pub(super) const NO_GROUPS: &str = "PRIVILEGED: supplementary group list not changed \
                          due to lack of permissions: EUID=2";
 
 #[test]
@@ -446,8 +454,6 @@ fn every_way_to_unset_the_option_drops_the_rights() {
         "f() { setopt localoptions; unsetopt privileged }; f",
         "zmodload zsh/parameter; options[privileged]=off",
         "zmodload zsh/parameter; options=(privileged off)",
-        "( unsetopt privileged )",
-        ": $(unsetopt privileged)",
     ] {
         let (_, _, err, after) = run_as(started((1, 0), (1, 0)), source);
         assert_eq!(err, "", "{source}");

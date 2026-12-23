@@ -380,7 +380,12 @@ impl WorkerState {
                 }
                 continue;
             }
-            src.extend(p.declaration(name, false, "typeset", None));
+            if p.is_unset_special(name) && !p.readonly {
+                src.extend(b"unset ");
+                src.extend(name.bytes());
+            } else {
+                src.extend(p.declaration(name, false, "typeset", None));
+            }
             src.push(b'\n');
         }
         for (name, func) in self.functions.iter() {
@@ -814,7 +819,35 @@ fn substitution_stdin(fds: &mut Descriptors, monitored: bool, terminal: bool) ->
     Ok(())
 }
 
+/// A job of the process that this subshell was forked from. Only that process
+/// learns what becomes of it.
+#[cfg(unix)]
+struct ParentsJob(Box<dyn JobBackend>);
+#[cfg(unix)]
+impl JobBackend for ParentsJob {
+    fn has_substitution_files(&self) -> bool {
+        self.0.has_substitution_files()
+    }
+    fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+    fn last_pid(&self) -> u32 {
+        self.0.last_pid()
+    }
+    fn event(&self, _: bool) -> io::Result<Option<JobState>> {
+        Ok(None)
+    }
+    fn signal(&self, sig: i32) -> io::Result<()> {
+        self.0.signal(sig)
+    }
+    fn stages(&self) -> Vec<platform::JobStage> {
+        self.0.stages()
+    }
+}
+
 struct Process {
+    #[cfg(unix)]
+    parents: bool,
     child: Option<Box<dyn JobBackend>>,
     finished_stages: Vec<platform::JobStage>,
     state: JobState,
@@ -833,6 +866,27 @@ impl Process {
         Ok(self.state)
     }
 }
+/// The threads that only wait for a job nobody asks about any more.
+static REAPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) fn reapers() -> usize {
+    REAPERS.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// After a fork: they stayed in the other process.
+pub(super) fn forget_reapers() {
+    REAPERS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+struct Reaper;
+impl Reaper {
+    fn new() -> Self {
+        REAPERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        REAPERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 impl Drop for Process {
     fn drop(&mut self) {
         // A disowned job can still need its files. Unix also needs waitpid.
@@ -845,9 +899,11 @@ impl Drop for Process {
             return;
         }
         if let Some(child) = self.child.take() {
+            let reaper = Reaper::new();
             let _ = thread::Builder::new()
                 .name("zeta-reap".into())
                 .spawn(move || {
+                    let _reaper = reaper;
                     while let Ok(Some(state @ (JobState::Running | JobState::Stopped(_)))) =
                         child.event(true)
                     {
@@ -950,6 +1006,24 @@ pub(super) struct Table {
     subshell: bool,
 }
 impl Table {
+    /// After a fork: the jobs keep the state they had.
+    #[cfg(unix)]
+    pub(super) fn leave_to_parent(&self) {
+        for job in self.entries.values() {
+            let mut process = job.process.lock().unwrap();
+            if !std::mem::replace(&mut process.parents, true)
+                && let Some(child) = process.child.take()
+            {
+                process.child = Some(Box::new(ParentsJob(child)));
+            }
+        }
+    }
+    #[cfg(unix)]
+    fn is_parents(&self, id: usize) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|job| job.process.lock().unwrap().parents)
+    }
     #[cfg(unix)]
     pub(super) fn finish_outputs(&mut self, keep: usize) {
         while self.order.len() > keep {
@@ -1109,6 +1183,8 @@ impl Table {
                 child_event_reported: false,
                 modes: None,
                 process: Arc::new(Mutex::new(Process {
+                    #[cfg(unix)]
+                    parents: false,
                     child: Some(child),
                     finished_stages: vec![],
                     state,
@@ -2746,6 +2822,17 @@ impl Shell<'_> {
                     ..Fault::error("too many arguments")
                 });
             }
+            // The shell waits for a subshell in a process of its own, so both
+            // have to stop. zsh always stops the whole group.
+            #[cfg(unix)]
+            if self.subshell_level != 0
+                && self.isolation == privileges::Isolation::Own
+                && !self.owns_process
+                && self.pipeline_result.is_none()
+            {
+                platform::send_signal(0, libc::SIGTSTP)?;
+                return Ok(0);
+            }
             platform::send_signal(std::process::id() as i32, 19)?;
             return Ok(0);
         }
@@ -2854,6 +2941,24 @@ impl Shell<'_> {
                     }
                 },
             };
+            // Nothing to wait for (Src/jobs.c, bin_fg after entersubsh).
+            #[cfg(unix)]
+            if name == "wait" && self.jobs.is_parents(id) {
+                result = 0;
+                if let Target::Spec(s) = target
+                    && let Ok(pid) = s.parse::<u32>()
+                {
+                    result = 127;
+                    if !self.options.contains_id(opt!("posixbuiltins")) {
+                        let fault = Fault {
+                            builtin: Some(name),
+                            ..Fault::error(format!("pid {pid} is not a child of this shell"))
+                        };
+                        self.report_at(fault, fds, self.line);
+                    }
+                }
+                continue;
+            }
             if next {
                 poll.push(id);
                 continue;
@@ -4246,6 +4351,8 @@ mod tests {
         );
         session.shell.jobs.spawned(id);
         *session.shell.jobs.entries[&id].process.lock().unwrap() = Process {
+            #[cfg(unix)]
+            parents: false,
             child: None,
             finished_stages: vec![],
             state: Done(0),

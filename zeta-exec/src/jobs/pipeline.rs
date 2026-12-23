@@ -263,14 +263,13 @@ impl<'a> Shell<'a> {
         cmd: &'a Command<'a>,
         fds: Descriptors,
         connected: Connected,
-    ) -> io::Result<(i32, Option<Jump>)> {
+    ) -> Result<(i32, Option<Jump>)> {
         let mut child = self.subshell(true);
-        let exit_fds = fds.clone();
-        let (code, _) = child.command(cmd, fds, connected, false);
-        child.last = code;
-        child.dispatch_trap("EXIT", &exit_fds);
-        child.close_redirections()?;
-        Ok((platform::process_status(code), child.jump))
+        child.contain(&fds.clone(), |child| {
+            child.last = child.run_stage(cmd, fds, connected, false)?.0;
+            Ok(())
+        })?;
+        Ok((platform::process_status(child.last), child.jump))
     }
 }
 /// The file through which the last stage of a pipeline hands its variables back.

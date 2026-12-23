@@ -50,11 +50,22 @@ pub(crate) trait Credentials: Send + Sync {
     fn initgroups(&self, user: &[u8], gid: u32) -> io::Result<()>;
     fn user(&self, uid: u32) -> io::Result<Option<User>>;
     fn user_named(&self, name: &[u8]) -> io::Result<Option<User>>;
-    /// Whether nothing but this evaluation, which `readers` threads collect
-    /// the output of, runs in the process.
-    fn alone(&self, readers: usize) -> bool;
-    /// Go on in a child. The parent gets the status the child ended with.
-    fn fork(&self) -> io::Result<Option<i32>>;
+    /// Whether nothing but this evaluation runs in the process, apart from
+    /// `helpers` threads that copy a pipe or wait.
+    fn alone(&self, helpers: usize) -> bool;
+    /// Whether the process may set user or group IDs it does not have.
+    fn capable(&self) -> bool;
+    /// Go on in a child as well. The parent gets its ID, to `wait` for.
+    fn fork(&self) -> io::Result<Option<u32>>;
+    /// The status a child ended with, and what it used.
+    fn wait(&self, child: u32) -> io::Result<(i32, Option<timing::ProcessUsage>)>;
+
+    /// Whether a call could change an ID. Without other rights than those of
+    /// the one user and group it only succeeds or fails.
+    fn rights(&self) -> bool {
+        let (users, groups) = (self.users(), self.groups());
+        users.real == 0 || users.borrowed() || groups.borrowed() || self.capable()
+    }
 }
 
 /// Whose IDs an evaluator would change.
@@ -307,12 +318,7 @@ impl Shell<'_> {
         let result = catch_unwind(AssertUnwindSafe(|| body(self)));
         if self.isolation == Isolation::Own {
             // This is the subshell's own process, and the end of it.
-            let status = match result {
-                Ok(Ok(())) => self.last,
-                Ok(Err(fault)) => self.report_at(fault, fds, self.line),
-                Err(_) => 1,
-            };
-            end_process(status);
+            self.end_own_process(result, fds);
         }
         result.unwrap_or_else(|payload| match payload.downcast::<Moved>() {
             Ok(moved) => {
@@ -321,6 +327,78 @@ impl Shell<'_> {
             }
             Err(payload) => resume_unwind(payload),
         })
+    }
+
+    fn end_own_process(&mut self, result: thread::Result<Result<()>>, fds: &Descriptors) -> ! {
+        let status = match result {
+            Ok(Ok(())) => self.last,
+            Ok(Err(fault)) => self.report_at(fault, fds, self.line),
+            Err(_) => 1,
+        };
+        end_process(status)
+    }
+
+    /// The calls to run the stages of a pipeline with, all but the last one, if
+    /// each needs a process as in zsh. On threads of the shell's process none
+    /// of them could change its IDs, and neither could the last one.
+    pub(super) fn stage_processes(
+        &mut self,
+        pipeline: &Pipeline<'_>,
+    ) -> Option<Arc<dyn Credentials>> {
+        let ids = self.credentials.clone()?;
+        // Without rights only a stage that shows an assignment gets one, like
+        // any other subshell with an assignment.
+        let assigns = || {
+            ["UID", "GID", "USERNAME"]
+                .iter()
+                .any(|name| pipeline.source.contains(name))
+        };
+        if !ids.rights() && !assigns() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        self.finish_standby_launches();
+        // Whoever starts the stages has to wait for them.
+        if self.isolation == Isolation::Contained {
+            self.isolate();
+        }
+        ids.alone(self.threads()).then_some(ids)
+    }
+
+    /// The other threads of the process that evaluate nothing: they copy a
+    /// pipe, wait for a job, or wait until this one has done its part.
+    fn threads(&self) -> usize {
+        self.helpers + self.crossed + self.persistent_relays.count() + jobs::reapers()
+    }
+
+    /// Before a thread starts or takes over that the rest of a subshell needs:
+    /// afterwards it could not move without that thread.
+    pub(super) fn isolate_early(&mut self) {
+        if self.isolation == Isolation::Contained
+            && self.credentials.as_ref().is_some_and(|ids| ids.rights())
+        {
+            self.isolate();
+        }
+    }
+
+    /// Run a stage of a pipeline in a process of its own, for which the caller
+    /// waits. `next` is the caller's end of the pipe that the stage writes to.
+    pub(super) fn start_stage(
+        mut self,
+        ids: &dyn Credentials,
+        next: &mut Option<Arc<std::fs::File>>,
+        fds: Descriptors,
+        run: impl FnOnce(&mut Self, Descriptors) -> Result<()>,
+    ) -> io::Result<u32> {
+        if let Some(child) = ids.fork()? {
+            return Ok(child);
+        }
+        // The stage has to notice when nobody reads any more.
+        *next = None;
+        self.own_process();
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut self, fds.clone())));
+        self.end_own_process(result, &fds)
     }
 
     /// Make sure that a change of the IDs reaches this shell alone. A subshell
@@ -332,14 +410,20 @@ impl Shell<'_> {
         let Some(ids) = self.credentials.clone() else {
             return false;
         };
-        if self.isolation == Isolation::Shared || !ids.alone(self.capture_readers) {
+        if self.isolation == Isolation::Shared || !ids.alone(self.threads()) {
             return false;
         }
         if self.isolation == Isolation::Contained {
+            if self.crossed + self.waiting != 0 {
+                return false;
+            }
             match ids.fork() {
                 Ok(None) => self.own_process(),
                 // Nothing of the subshell may run here a second time.
-                Ok(Some(status)) => std::panic::resume_unwind(Box::new(Moved(status))),
+                Ok(Some(child)) => {
+                    let status = ids.wait(child).map_or(1, |(status, _)| status);
+                    std::panic::resume_unwind(Box::new(Moved(status)))
+                }
                 Err(_) => return false,
             }
         }
@@ -353,11 +437,7 @@ impl Shell<'_> {
         let Some(ids) = &self.credentials else {
             return false;
         };
-        names.any(|name| matches!(name, "UID" | "GID" | "USERNAME")) && {
-            // Without other rights there is nothing to change.
-            let (users, groups) = (ids.users(), ids.groups());
-            users.real == 0 || users.borrowed() || groups.borrowed()
-        }
+        names.any(|name| matches!(name, "UID" | "GID" | "USERNAME")) && ids.rights()
     }
 
     /// Go on with an external command in a process of its own, which
@@ -368,7 +448,7 @@ impl Shell<'_> {
         let Some(ids) = self.credentials.clone() else {
             return Ok(());
         };
-        if !ids.alone(self.capture_readers) {
+        if !ids.alone(self.threads()) {
             // The assignment fails, and with it the command.
             return Ok(());
         }
@@ -379,8 +459,8 @@ impl Shell<'_> {
                 self.options.remove_id(opt!("monitor"));
                 Ok(())
             }
-            Some(status) => Err(Fault {
-                code: status,
+            Some(child) => Err(Fault {
+                code: ids.wait(child)?.0,
                 keep_command_list: true,
                 ..Fault::error("")
             }),
@@ -394,10 +474,19 @@ impl Shell<'_> {
         }
     }
 
-    /// After a fork: the threads stayed in the other process.
+    /// After a fork: the threads stayed in the other process, and so did the
+    /// traps that a subshell does not have.
     fn own_process(&mut self) {
         self.isolation = Isolation::Own;
-        self.capture_readers = 0;
+        (self.helpers, self.crossed) = (0, 0);
+        jobs::forget_reapers();
+        // Nobody here can wait for the threads behind them.
+        std::mem::forget(std::mem::take(&mut self.persistent_relays));
+        #[cfg(unix)]
+        {
+            self.own_signals();
+            self.jobs.leave_to_parent();
+        }
     }
 
     fn credentials_changed(&mut self) {
@@ -414,13 +503,20 @@ impl Shell<'_> {
         }
         let mut warnings = Vec::new();
         let dropped = if self.credentials.is_some() {
-            // Where the subshell cannot have its own process, the whole shell
-            // gives up its rights: less than asked for would leave some.
-            self.isolate();
+            let alone = self.isolate();
             let ids = self.credentials.clone().expect("checked above");
-            let dropped = drop_privileges(&*ids, &mut |message| warnings.push(message));
-            self.credentials_changed();
-            dropped
+            if alone || self.isolation == Isolation::Own || !ids.rights() {
+                let dropped = drop_privileges(&*ids, &mut |message| warnings.push(message));
+                self.credentials_changed();
+                dropped
+            } else {
+                // The shell that this one is a part of has not asked for it.
+                warnings.push(
+                    "PRIVILEGED: can't drop privileges; the subshell has no process of its own"
+                        .into(),
+                );
+                false
+            }
         } else if platform::borrowed_rights() {
             // They belong to the program this shell runs in.
             warnings.push(
@@ -454,8 +550,9 @@ impl Shell<'_> {
         // As the cast to uid_t.
         let id = value as u32;
         let result = if self.credentials.is_some() {
-            if self.isolate() {
-                let ids = self.credentials.clone().expect("checked above");
+            let alone = self.isolate();
+            let ids = self.credentials.clone().expect("checked above");
+            if alone || !ids.rights() {
                 self.credentials_changed();
                 match name {
                     "UID" => ids.setuid(id),
@@ -501,7 +598,7 @@ impl Shell<'_> {
         let failed = |what: &str, error: io::Error| {
             Fault::error(format!("failed to change {what}: {}", error_words(&error)))
         };
-        if !self.isolate() {
+        if !self.isolate() && ids.rights() {
             return Err(failed("user ID", refused(user.uid)));
         }
         self.credentials_changed();
@@ -563,6 +660,18 @@ impl Shell<'_> {
         }
     }
 
+    /// The function whose locals left these errors says so.
+    pub(super) fn name_identity_errors(&mut self, function: Option<&[u8]>) {
+        if self.identity_errors.is_empty() {
+            return;
+        }
+        let name: Arc<str> = String::from_utf8_lossy(function.unwrap_or(b"(anon)")).into();
+        let line = self.line;
+        for fault in &mut self.identity_errors {
+            fault.location.get_or_insert_with(|| (name.clone(), line));
+        }
+    }
+
     /// Report what `restore_identities` could not put back.
     pub(super) fn report_identity_errors(&mut self, fds: &Descriptors) {
         for fault in std::mem::take(&mut self.identity_errors) {
@@ -586,6 +695,9 @@ fn refused(id: u32) -> io::Error {
     }
 }
 
+#[cfg(test)]
+#[path = "tests/privileges_leftovers.rs"]
+mod leftovers;
 #[cfg(test)]
 #[path = "tests/privileges.rs"]
 mod tests;

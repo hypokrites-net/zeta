@@ -967,6 +967,13 @@ pub(crate) fn fork_continuation(group: u32) -> io::Result<Option<Child>> {
     Ok(Some(Child(pid)))
 }
 
+/// Whether a read would give bytes and not the end.
+pub(crate) fn has_input(file: &File) -> bool {
+    let mut count: libc::c_int = 0;
+    // SAFETY: the descriptor is open and FIONREAD writes one int.
+    unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut count) == 0 && count > 0 }
+}
+
 pub(crate) fn exit_continuation(status: i32) -> ! {
     unsafe { libc::_exit(status) }
 }
@@ -1145,31 +1152,40 @@ impl Credentials for OwnCredentials {
             libc::getpwnam_r(name.as_ptr(), entry, buf, len, found)
         })
     }
-    fn alone(&self, readers: usize) -> bool {
-        std::fs::read_dir("/proc/self/task").is_ok_and(|tasks| tasks.count() == 1 + readers)
+    fn alone(&self, helpers: usize) -> bool {
+        // A thread that was joined can still be listed for a moment.
+        (0..20).any(|tries| {
+            if tries != 0 {
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+            std::fs::read_dir("/proc/self/task").is_ok_and(|tasks| tasks.count() <= 1 + helpers)
+        })
     }
-    fn fork(&self) -> io::Result<Option<i32>> {
+    #[cfg(target_os = "linux")]
+    fn capable(&self) -> bool {
+        // CAP_SETGID and CAP_SETUID, which the builtin cap can switch on again
+        // while they are permitted.
+        super::cap::get().map_or(true, |caps| caps.0[2] & (1 << 6 | 1 << 7) != 0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn capable(&self) -> bool {
+        false
+    }
+    fn fork(&self) -> io::Result<Option<u32>> {
         apply_deferred_terminal_modes();
         // The caller checked that no other thread evaluates. The readers it
         // allows for only copy a pipe into memory.
         let pid = unsafe { libc::fork() };
         match pid {
-            0 => return Ok(None),
-            ..0 => return Err(io::Error::last_os_error()),
-            _ => {}
+            0 => Ok(None),
+            ..0 => Err(io::Error::last_os_error()),
+            _ => Ok(Some(pid as u32)),
         }
-        let mut status = 0;
-        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-        Ok(Some(if libc::WIFSIGNALED(status) {
-            128 + libc::WTERMSIG(status)
-        } else {
-            libc::WEXITSTATUS(status)
-        }))
+    }
+    fn wait(&self, child: u32) -> io::Result<(i32, Option<crate::timing::ProcessUsage>)> {
+        Child(child as libc::pid_t)
+            .wait_usage(true)?
+            .ok_or_else(|| io::ErrorKind::WouldBlock.into())
     }
 }
 pub(crate) fn file_access(
@@ -1616,6 +1632,11 @@ impl SignalHandlers {
     }
     pub(crate) fn ignore(&mut self, sig: i32) -> io::Result<()> {
         self.set(sig, libc::SIG_IGN)
+    }
+    pub(crate) fn ignores(&self, sig: i32) -> bool {
+        self.0
+            .get(&sig)
+            .is_some_and(|&(_, current)| current == libc::SIG_IGN)
     }
     pub(crate) fn reset(&mut self, sig: i32) -> io::Result<()> {
         self.set(sig, libc::SIG_DFL)

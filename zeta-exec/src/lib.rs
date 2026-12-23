@@ -335,6 +335,7 @@ impl Clone for ShellState<'_> {
 }
 
 type SourceLocation = (Arc<str>, usize);
+type StageEnd = (i32, Option<Jump>, Option<timing::ProcessUsage>);
 
 #[derive(Clone)]
 struct CallFrame {
@@ -425,6 +426,10 @@ struct Runtime {
     /// a terminal that turns out to have truecolor.
     nearcolor_autoloaded: bool,
     host: Option<signals::Host>,
+    /// The signal handlers of the process that a subshell runs in.
+    #[cfg(unix)]
+    process_host: Option<signals::Host>,
+    in_startup_files: bool,
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
     traps: signals::Traps,
@@ -435,8 +440,15 @@ struct Runtime {
     credentials: Option<Arc<dyn privileges::Credentials>>,
     isolation: privileges::Isolation,
     username: privileges::Username,
-    /// Threads that collect the output of the substitutions this shell is in.
-    capture_readers: usize,
+    /// Threads around this subshell that only copy or wait: they collect the
+    /// output of a substitution, serve a redirection or are further up in a
+    /// deep evaluation.
+    helpers: usize,
+    /// The same, started since this subshell began: it cannot move to a
+    /// process without them.
+    crossed: usize,
+    /// Pipelines whose stages this subshell waits for, which is as binding.
+    waiting: usize,
     /// This process is there for the command that runs, and ends with it.
     moved_command: bool,
     identity_errors: Vec<Fault>,
@@ -1145,6 +1157,9 @@ fn runtime_from_environment(
         window_kept: [false; 2],
         nearcolor_autoloaded: false,
         host: None,
+        #[cfg(unix)]
+        process_host: None,
+        in_startup_files: false,
         #[cfg(windows)]
         signal_target: None,
         traps: Default::default(),
@@ -1154,7 +1169,9 @@ fn runtime_from_environment(
         credentials: None,
         isolation: Default::default(),
         username: Default::default(),
-        capture_readers: 0,
+        helpers: 0,
+        crossed: 0,
+        waiting: 0,
         moved_command: false,
         identity_errors: Vec::new(),
         suppress_error: ErrorSuppression::None,
@@ -1312,6 +1329,10 @@ impl<'a> Shell<'a> {
             Some(CleanupStatus::Exit(_)) => Some(CleanupStatus::Exit(0)),
             _ => None,
         };
+        #[cfg(unix)]
+        {
+            child.process_host = child.host.take().or(child.process_host.take());
+        }
         child.host = None;
         #[cfg(windows)]
         {
@@ -1321,6 +1342,8 @@ impl<'a> Shell<'a> {
         }
         child.owns_process = false;
         child.isolation = privileges::Isolation::Shared;
+        child.helpers += std::mem::take(&mut child.crossed);
+        child.waiting = 0;
         child.moved_command = false;
         child.inherited_jobs = true;
         child.ancestor_loops |= child.loops != 0;
@@ -1571,10 +1594,15 @@ impl<'a> Shell<'a> {
                 };
                 nested.source = line_source(definition, body);
                 let mut io = Redirections::new(fds.clone(), Connected::new());
+                if !cmd.redirections.is_empty() {
+                    nested.isolate_early();
+                }
                 let result = io.apply(nested, &cmd.redirections).map(|()| {
                     let owner = nested.owns_process;
                     nested.owns_process &= !io.has_relays();
+                    nested.crossed += io.relays();
                     let code = nested.list(body, &io.fds);
+                    nested.crossed = nested.crossed.saturating_sub(io.relays());
                     nested.owns_process = owner;
                     code
                 });
@@ -1738,12 +1766,16 @@ impl<'a> Shell<'a> {
         };
         let status = if self.depth.is_multiple_of(segment) {
             key_span!(Stack);
-            thread::scope(|scope| {
+            self.isolate_early();
+            self.crossed += 1;
+            let status = thread::scope(|scope| {
                 thread::Builder::new()
                     .spawn_scoped(scope, || self.list_items(list, fds))
                     .map(|worker| worker.join().expect("shell evaluation panicked"))
-            })
-            .unwrap_or_else(|e| self.report(e.into(), fds, None))
+            });
+            // None is left after a fork below.
+            self.crossed = self.crossed.saturating_sub(1);
+            status.unwrap_or_else(|e| self.report(e.into(), fds, None))
         } else {
             self.list_items(list, fds)
         };
@@ -2061,11 +2093,17 @@ impl<'a> Shell<'a> {
         inherited: &Descriptors,
         info: &mut PipelineInfo,
     ) -> Result<Vec<i32>> {
-        thread::scope(|scope| {
+        enum Worker<'scope> {
+            Thread(thread::ScopedJoinHandle<'scope, io::Result<StageEnd>>),
+            Process(u32),
+        }
+        let processes = self.stage_processes(pipe);
+        self.waiting += 1;
+        let result = thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut input = None;
             let mut last = 0;
-            for (i, cmd) in pipe.commands.iter().enumerate() {
+            let started = pipe.commands.iter().enumerate().try_for_each(|(i, cmd)| {
                 let mut fds = inherited.clone();
                 let mut connected = Connected::new();
                 if let Some(reader) = input.take() {
@@ -2078,19 +2116,22 @@ impl<'a> Shell<'a> {
                     fds.insert(1, Some(Arc::new(writer)));
                     connected.insert(1, Direction::Output);
                     let mut child = self.subshell(true);
-                    workers.push(thread::Builder::new().spawn_scoped(scope, move || {
-                        let exit_fds = fds.clone();
-                        let (code, mut stage) =
-                            child.command(cmd, fds, connected, *link == Pipe::StdoutStderr);
-                        child.last = code;
-                        child.dispatch_trap("EXIT", &exit_fds);
-                        child.close_redirections()?;
-                        Ok::<_, io::Error>((
-                            platform::process_status(code),
-                            child.jump,
-                            stage.stage_usage.pop().flatten(),
-                        ))
-                    })?);
+                    let pipe_err = *link == Pipe::StdoutStderr;
+                    workers.push(if let Some(ids) = &processes {
+                        Worker::Process(child.start_stage(
+                            &**ids,
+                            &mut input,
+                            fds,
+                            |child, fds| {
+                                child.last = child.run_stage(cmd, fds, connected, pipe_err)?.0;
+                                Ok(())
+                            },
+                        )?)
+                    } else {
+                        Worker::Thread(thread::Builder::new().spawn_scoped(scope, move || {
+                            child.run_stage(cmd, fds, connected, pipe_err)
+                        })?)
+                    });
                 } else if self.last_stage_in_subshell(pipe) {
                     let (code, jump) = self.subshell_stage(cmd, fds, connected)?;
                     if jump == Some(Jump::Unsupported) {
@@ -2101,21 +2142,61 @@ impl<'a> Shell<'a> {
                     (last, *info) = self.command(cmd, fds, connected, false);
                     info.checked_in_body = false;
                 }
-            }
+                Ok::<_, Fault>(())
+            });
+            // After an error nobody writes to the last stage that started.
+            drop(input);
             let mut statuses = Vec::with_capacity(pipe.commands.len());
             let last_usage = info.stage_usage.pop().flatten();
+            let mut ended = Ok(());
             for worker in workers {
-                let (code, jump, usage) = worker.join().expect("pipeline stage panicked")?;
-                if jump == Some(Jump::Unsupported) {
-                    self.jump = jump;
+                let end = match worker {
+                    Worker::Thread(stage) => stage.join().expect("pipeline stage panicked"),
+                    Worker::Process(child) => {
+                        let ids = processes.as_ref().expect("a stage has a process");
+                        ids.wait(child).map(|(code, usage)| (code, None, usage))
+                    }
+                };
+                match end {
+                    Ok((code, jump, usage)) => {
+                        if jump == Some(Jump::Unsupported) {
+                            self.jump = jump;
+                        }
+                        statuses.push(code);
+                        info.stage_usage.push(usage);
+                    }
+                    Err(error) => ended = ended.and(Err(error)),
                 }
-                statuses.push(code);
-                info.stage_usage.push(usage);
             }
+            started?;
+            ended?;
             statuses.push(last);
             info.stage_usage.push(last_usage);
             Ok(statuses)
-        })
+        });
+        self.waiting -= 1;
+        result
+    }
+
+    /// A stage of a pipeline in this subshell: its status, how it ended and
+    /// what its command used.
+    fn run_stage(
+        &mut self,
+        cmd: &'a Command<'a>,
+        fds: Descriptors,
+        connected: Connected,
+        pipe_err: bool,
+    ) -> io::Result<StageEnd> {
+        let exit_fds = fds.clone();
+        let (code, mut info) = self.command(cmd, fds, connected, pipe_err);
+        self.last = code;
+        self.dispatch_trap("EXIT", &exit_fds);
+        self.close_redirections()?;
+        Ok((
+            platform::process_status(code),
+            self.jump,
+            info.stage_usage.pop().flatten(),
+        ))
     }
 
     fn confirm_rm_star(&self, dir: &[u8], fds: &Descriptors) -> Result<bool> {
@@ -2266,6 +2347,7 @@ impl<'a> Shell<'a> {
         let mut unnumbered = false;
         let mut external = false;
         let owner = self.owns_process;
+        let mut relays = 0;
         let outer_moved = std::mem::take(&mut self.moved_command);
         let math_fds = std::mem::take(&mut self.math_fds);
         if self.math_needs_fds() {
@@ -2364,6 +2446,9 @@ impl<'a> Shell<'a> {
                     }
                     _ => false,
                 };
+                if !cmd.redirections.is_empty() {
+                    self.isolate_early();
+                }
                 let applied = io.apply(self, &cmd.redirections);
                 let applied = applied.map_err(|error| Fault {
                     ends_list: error.ends_list && !in_child,
@@ -2395,6 +2480,8 @@ impl<'a> Shell<'a> {
                 return Ok(Stage::Finished(0));
             }
             self.owns_process &= !io.has_relays();
+            relays = io.relays();
+            self.crossed += relays;
             if self.math_needs_fds() {
                 self.math_fds = io.fds.clone();
             }
@@ -2461,6 +2548,7 @@ impl<'a> Shell<'a> {
         })();
         self.command_redirections = outer_redirections;
         self.owns_process = owner;
+        self.crossed = self.crossed.saturating_sub(relays);
         self.math_fds = math_fds;
         let temporary_path = temporary_hash.is_some() && temporary.contains_key("PATH");
         self.restore(temporary);
@@ -3298,6 +3386,7 @@ impl<'a> Shell<'a> {
             self.jump = None;
         }
         self.leave_parameter_scope();
+        self.name_identity_errors(name);
         self.positional = argv;
         self.argzero = zero;
         self.calls -= 1;
@@ -3519,9 +3608,12 @@ impl<'a> Shell<'a> {
                         .contains_key(b"command_not_found_handler".as_slice())
                 {
                     let mut child = self.subshell(false);
-                    return child
-                        .call_function(b"command_not_found_handler", words, fds)
-                        .map(Stage::Finished);
+                    child.contain(fds, |child| {
+                        child.last =
+                            child.call_function(b"command_not_found_handler", words, fds)?;
+                        Ok(())
+                    })?;
+                    return Ok(Stage::Finished(child.last));
                 }
                 return result.map(Stage::Running);
             }

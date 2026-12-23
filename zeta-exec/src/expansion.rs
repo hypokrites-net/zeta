@@ -1603,7 +1603,7 @@ impl Shell<'_> {
             }
             child.options.remove_id(opt!("cshnullcmd"));
         }
-        child.capture_readers += 1;
+        child.helpers += 1;
         child.contain(&cloned, |child| {
             child.last = child.evaluate_substitution(code, &cloned)?;
             child.dispatch_trap("EXIT", &cloned);

@@ -1552,6 +1552,24 @@ impl Shell<'_> {
         Data::Scalar(text.into_bytes())
     }
 
+    /// A privileged shell does not run what the environment has for PS4, the
+    /// one parameter that zsh marks so (PM_DONTIMPORT_SUID, Src/params.c).
+    /// Other programs still get it.
+    pub(super) fn leave_out_imports(&mut self) {
+        if !self.options.contains_id(opt!("privileged")) || self.variables.contains_key("PS4") {
+            return;
+        }
+        let Some(value) = self.environment.get("PS4").map(OsString::from) else {
+            return;
+        };
+        self.environment.remove("PS4");
+        for name in ["PS4", "PROMPT4"] {
+            let own = self.current(name);
+            self.variables.insert(name.into(), own);
+        }
+        self.environment.set("PS4", &value);
+    }
+
     pub fn current(&self, name: &str) -> Parameter {
         let prompts = prompt_names(name);
         if let Some(&storage) = prompts.first() {
@@ -1763,7 +1781,7 @@ impl Shell<'_> {
             && let Some(peer) = special_tie_partner(name)
         {
             p.tied_to = Some((peer.to_owned(), b':'));
-        } else if p.hide_special {
+        } else if p.hide_special || p.unset {
         } else if name == "USERNAME" {
             if let Some(user) = self.username() {
                 p.data = Data::Scalar(user);
@@ -2510,7 +2528,16 @@ impl Shell<'_> {
                             "{name}: attempt to assign array value to non-array"
                         ))
                     })?;
-                    return self.set_identity(name, id.integer());
+                    // It has a value again after `unset`.
+                    if let Some(p) = self.variables.get_mut(name) {
+                        p.unset = false;
+                    }
+                    self.set_identity(name, id.integer())?;
+                    if param.exported {
+                        let id = self.identity(name).to_string();
+                        self.environment.set(name, id.as_ref());
+                    }
+                    return Ok(());
                 }
                 "USERNAME" if !param.hide_special && self.credentials.is_some() => {
                     let Data::Scalar(user) = &data else {
@@ -2637,6 +2664,11 @@ pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {
     out
 }
 impl Parameter {
+    /// Whether this is a special parameter that `unset` left without a value.
+    /// It is not listed, though it is special again once it is assigned.
+    pub(super) fn is_unset_special(&self, name: &str) -> bool {
+        self.unset && !self.declared && !self.hide_special && special_type(name).is_some()
+    }
     fn expanded_value(&self) -> Data {
         let Data::Scalar(raw) = &self.data else {
             return self.data.clone();

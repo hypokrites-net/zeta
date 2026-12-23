@@ -770,8 +770,14 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "argv",
     "pipestatus",
 ];
+/// The IDs that the shell reads from the system.
+const ID_PARAMETERS: [&str; 4] = ["UID", "EUID", "GID", "EGID"];
 
 impl Shell<'_> {
+    fn is_id(&self, name: &str) -> bool {
+        self.credentials.is_some() && ID_PARAMETERS.contains(&name)
+    }
+
     pub(crate) fn private_needs_hide(&self, name: &str, p: &Parameter) -> bool {
         !p.hide_special
             && (SPECIAL_PARAMETERS.contains(&name)
@@ -789,8 +795,15 @@ impl Shell<'_> {
             .map(String::as_str)
             .chain(self.environment.names())
             .chain(SPECIAL_PARAMETERS.iter().copied())
+            .chain(self.credentials.iter().flat_map(|_| ID_PARAMETERS))
             .chain(manpath.then_some("manpath"))
             .chain(self.modules.table_names())
+            .filter(|&name| {
+                !self
+                    .variables
+                    .get(name)
+                    .is_some_and(|p| p.is_unset_special(name))
+            })
             .collect()
     }
     pub(crate) fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
@@ -825,7 +838,7 @@ impl Shell<'_> {
             },
             None if table.is_some_and(|t| t.array) => "array",
             None if table.is_some() => "association",
-            None if name == "ZSH_SUBSHELL" => "integer",
+            None if name == "ZSH_SUBSHELL" || self.is_id(name) => "integer",
             None if matches!(
                 name,
                 "zsh_eval_context" | "path" | "fpath" | "argv" | "pipestatus"
@@ -855,7 +868,8 @@ impl Shell<'_> {
         }
         if hidden_special
             || p.is_some_and(|p| p.database.is_some())
-            || SPECIAL_PARAMETERS.contains(&name) && !p.is_some_and(|p| p.hide_special)
+            || (SPECIAL_PARAMETERS.contains(&name) || self.is_id(name))
+                && !p.is_some_and(|p| p.hide_special)
         {
             kind.push_str("-special");
         }

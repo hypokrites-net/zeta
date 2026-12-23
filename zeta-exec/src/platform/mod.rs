@@ -104,7 +104,7 @@ pub(crate) use os::{check_access, file_access, id_name, identity, identity_name,
 pub(crate) use unix::lock_whole_file;
 #[cfg(unix)]
 pub(crate) use unix::{
-    ShellTerminal, exit_continuation, fork_continuation, fork_substitution,
+    ShellTerminal, exit_continuation, fork_continuation, fork_substitution, has_input,
     release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]

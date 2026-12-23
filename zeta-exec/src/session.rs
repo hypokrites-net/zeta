@@ -220,7 +220,9 @@ impl Shell<'_> {
     pub(super) fn startup_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
         let suppression =
             std::mem::replace(&mut self.suppress_error, ErrorSuppression::ExitAndReturn);
+        self.in_startup_files = true;
         let result = self.source_startup_files(fds, etc);
+        self.in_startup_files = false;
         self.suppress_error = suppression;
         result
     }
@@ -229,6 +231,10 @@ impl Shell<'_> {
         if self.posix_startup() {
             if self.options.contains_id(opt!("login")) {
                 self.source_rc(fds, etc.join("profile"))?;
+            }
+            // The user's files must not steer a privileged shell.
+            if self.options.contains_id(opt!("privileged")) {
+                return self.source_rc(fds, etc.join("suid_profile"));
             }
             if self.options.contains_id(opt!("login")) {
                 self.home_rc_file(fds, ".profile")?;
@@ -256,7 +262,6 @@ impl Shell<'_> {
         ] {
             if self.options.contains(option) {
                 self.rc_file(fds, etc, file, true)?;
-                // The user's files must not steer a privileged shell.
                 if !self.options.contains_id(opt!("privileged")) {
                     self.rc_file(fds, etc, file, false)?;
                 }
@@ -1271,6 +1276,7 @@ impl SessionOptions {
                 .option_with_tty(name, *enabled, fds, || true)
                 .map_err(|e| io::Error::other(e.message))?;
         }
+        shell.leave_out_imports();
         if self.login {
             shell.options.insert_id(opt!("login"));
         }
