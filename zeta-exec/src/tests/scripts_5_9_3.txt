@@ -1605,3 +1605,12 @@
 = 0
 1|1
 2|zsh:fc:1: no such event: 0
+### zmodload zsh/files; mkdir d; print 'f() { print ${(%):-%x} $funcfiletrace }; f; nosuch' >d/s7; path=(d $path); source s7; path=(./d/ $path[2,-1]); source s7; . d/s7; f
+= 0
+1|d/s7 d/s7:1 zsh:1
+1|./d//s7 ./d//s7:1 zsh:1
+1|d/s7 d/s7:1 zsh:1
+1|d/s7 zsh:1
+2|d/s7:1: command not found: nosuch
+2|./d//s7:1: command not found: nosuch
+2|d/s7:1: command not found: nosuch

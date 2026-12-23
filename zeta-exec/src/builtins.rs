@@ -3999,7 +3999,7 @@ impl Shell<'_> {
                 // $path that has the file.
                 let label = |element: Option<&std::path::Path>| match element {
                     Some(element) if !nested && element != std::path::Path::new(".") => {
-                        element.join(native).to_string_lossy().into_owned()
+                        format!("{}/{}", element.display(), native.to_string_lossy())
                     }
                     _ => native.to_string_lossy().into_owned(),
                 };

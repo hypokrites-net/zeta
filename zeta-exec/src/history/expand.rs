@@ -140,8 +140,8 @@ fn selection(
     };
     let begin = begin.unwrap_or(usize::from(star));
     let bad = || "no such word in event".to_owned();
-    if ranges.is_empty() {
-        return Err(bad());
+    if ranges.is_empty() && begin == 0 && end == 0 {
+        return Ok(vec![]);
     }
     if begin == 0 && end == last {
         return Ok(line.to_vec());
