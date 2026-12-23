@@ -3052,3 +3052,5 @@ mod compctl_differential;
 
 #[path = "../tests/completion_ends_differential.rs"]
 mod completion_ends_differential;
+#[path = "../tests/completion_leftovers_differential.rs"]
+mod completion_leftovers_differential;

@@ -298,7 +298,7 @@ pub(super) const VICMDBIND: [&str; 128] = [
     "undefined-key",
     "undefined-key",
     "vi-first-non-blank",
-    "vi-first-non-blank",
+    "undefined-key",
     "vi-goto-mark",
     "vi-add-next",
     "vi-backward-word",

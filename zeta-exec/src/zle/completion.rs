@@ -2260,7 +2260,15 @@ impl Shell<'_> {
                     },
                 );
             }
-            for key in ["quote", "exact", "redirect", "parameter", "pattern_match"] {
+            for key in [
+                "quote",
+                "exact",
+                "redirect",
+                "parameter",
+                "pattern_match",
+                "insert",
+                "list",
+            ] {
                 if state[key.as_bytes()].is_empty() {
                     state.remove(key.as_bytes());
                 }
@@ -2284,6 +2292,7 @@ impl Shell<'_> {
                 self.store_param(
                     n,
                     Parameter {
+                        completion_state: n == "compstate",
                         data,
                         ..Default::default()
                     },
@@ -2389,7 +2398,7 @@ impl Shell<'_> {
                 let mut result =
                     matches.finish(columns, types, complist, colors.as_deref(), prompt);
                 // Empty display slots occupy cells but cannot be selected.
-                if has_dummies {
+                if has_dummies && insert != "all" {
                     result.0.retain(|m| !display_only(m));
                     for entry in &mut result.0 {
                         entry.add_space = false;
@@ -3360,12 +3369,7 @@ impl Shell<'_> {
             });
         }
         let status = i32::from(indices.is_empty());
-        self.assign(
-            "compstate[ignored]",
-            Data::Scalar(ignored.to_string().into_bytes()),
-            false,
-            fds,
-        )?;
+        self.set_completion_result(b"ignored", ignored.to_string().into_bytes());
         if !filters.is_empty() || !outputs.is_empty() {
             for p in filters {
                 let Some(Data::Array(original)) = self.get(&p) else {
@@ -3416,8 +3420,10 @@ impl Shell<'_> {
                         .map(|s| String::from_utf8_lossy(s).into_owned()),
                 );
             }
-            if !group.entries.is_empty() {
-                editor.computil.has_dummies |= dummies > 0;
+            // Empty slots pad a group of matches. They cannot form one
+            // on their own, even when -d supplies display strings.
+            if dummies > 0 && !group.entries.is_empty() {
+                editor.computil.has_dummies = true;
                 for k in 0..dummies {
                     let display = displays.get(values.len() + k);
                     if !named && display.is_none() && k > 0 {
@@ -3433,17 +3439,22 @@ impl Shell<'_> {
             }
             let m = editor.matches.as_mut().unwrap();
             m.add(group);
-            self.update_completion_state(&prefix, &suffix, &after, fds)?;
+            self.update_completion_state(&prefix, &suffix, &after);
         }
         Ok(status)
     }
-    fn update_completion_state(
-        &mut self,
-        prefix: &str,
-        suffix: &str,
-        after: &str,
-        fds: &Descriptors,
-    ) -> Result<()> {
+    // compadd publishes computed values directly. Assignments from the
+    // widget go through the parameter setters, which reject these writes.
+    fn set_completion_result(&mut self, key: &[u8], value: Vec<u8>) {
+        if let Some(p) = self.variables.get_mut("compstate")
+            && p.completion_state
+            && let Data::Association(state) = &mut p.data
+        {
+            Arc::make_mut(state).insert(key.to_vec(), value);
+        }
+    }
+
+    fn update_completion_state(&mut self, prefix: &str, suffix: &str, after: &str) {
         let columns = self.setting("COLUMNS", "80").parse().unwrap_or(80);
         let types = self.options.contains("listtypes");
         let editor = self.editor.as_ref().unwrap();
@@ -3490,62 +3501,29 @@ impl Shell<'_> {
                 }
             }
             if let Some(value) = exact {
-                self.assign(
-                    "compstate[exact_string]",
-                    Data::Scalar(value.into_bytes()),
-                    false,
-                    fds,
-                )?;
+                self.set_completion_result(b"exact_string", value.into_bytes());
             }
             let relative = positions
                 .iter()
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(":");
-            self.assign(
-                "compstate[unambiguous_positions]",
-                Data::Scalar(relative.into_bytes()),
-                false,
-                fds,
-            )?;
-            self.assign(
-                "compstate[unambiguous_cursor]",
-                Data::Scalar((cursor + 1).to_string().into_bytes()),
-                false,
-                fds,
-            )?;
+            self.set_completion_result(b"unambiguous_positions", relative.into_bytes());
+            self.set_completion_result(
+                b"unambiguous_cursor",
+                (cursor + 1).to_string().into_bytes(),
+            );
             let pos = positions
                 .iter()
                 .map(|i| (start + i).to_string())
                 .collect::<Vec<_>>()
                 .join(":");
             // The _prefix completer compares this with what was typed.
-            self.assign(
-                "compstate[unambiguous]",
-                Data::Scalar(common.into_bytes()),
-                false,
-                fds,
-            )?;
-            self.assign(
-                "compstate[insert_positions]",
-                Data::Scalar(pos.into_bytes()),
-                false,
-                fds,
-            )?;
+            self.set_completion_result(b"unambiguous", common.into_bytes());
+            self.set_completion_result(b"insert_positions", pos.into_bytes());
         }
-        self.assign(
-            "compstate[list_lines]",
-            Data::Scalar(lines.to_string().into_bytes()),
-            false,
-            fds,
-        )?;
-        self.assign(
-            "compstate[nmatches]",
-            Data::Scalar(n.to_string().into_bytes()),
-            false,
-            fds,
-        )?;
-        Ok(())
+        self.set_completion_result(b"list_lines", lines.to_string().into_bytes());
+        self.set_completion_result(b"nmatches", n.to_string().into_bytes());
     }
 }
 

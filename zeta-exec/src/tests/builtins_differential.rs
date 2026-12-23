@@ -53,15 +53,7 @@ fn builtins_answer_as_zsh_5_9_3() {
             continue;
         }
         let dir = tempfile::tempdir().unwrap();
-        let (status, mut out, err) = crate::tests::eval_at(case.source, dir.path());
-        if case.source.starts_with("bindkey") {
-            // zeta's own bindings for Home, End and Delete, not in zsh.
-            let own = ["^[OF", "^[OH", "^[[F", "^[[H", "^[[3~"].map(|key| format!("\"{key}\" "));
-            let lines = out.split_inclusive('\n');
-            out = lines
-                .filter(|line| !own.iter().any(|key| line.contains(key)))
-                .collect();
-        }
+        let (status, out, err) = crate::tests::eval_at(case.source, dir.path());
         // The system's words keep their capital, as zsh has them since 55277.
         if (status.last, &out) != (case.status, &case.out) || !err.eq_ignore_ascii_case(&case.err) {
             wrong.push(format!(

@@ -216,6 +216,7 @@ pub(crate) struct Editor {
     replaying: bool,
     vi_undo_start: usize,
     last_yank: Option<Yank>,
+    pub(super) pasted: Option<Range<usize>>,
     pub(super) register: Option<char>,
     pub(super) copies: Vec<(char, String)>,
     pub(super) clipboard: Option<Vec<char>>,
@@ -241,6 +242,47 @@ struct Yank {
     vi: bool,
 }
 impl Editor {
+    /// Built-in display regions never appear in $region_highlight.
+    pub(super) fn highlights(&self, palette: &super::Palette) -> Vec<Vec<u8>> {
+        let mut regions = Vec::new();
+        let mut add = |name, layer, range: Range<usize>| {
+            if !range.is_empty()
+                && let Some(spec) = palette.context(name)
+            {
+                regions.push(
+                    format!("{} {} layer={layer},{spec}", range.start, range.end).into_bytes(),
+                );
+            }
+        };
+        let line = &self.line;
+        add("default", 0, 0..line.text.len());
+        if let Some(whole) = self.visual {
+            let mut span = self.region();
+            if whole {
+                span = line.bol(line.cursor.min(line.mark))..line.eol(line.cursor.max(line.mark));
+            }
+            add("region", 20, span);
+        }
+        if let Some(search) = &self.search
+            && !search.vi
+            && let Some(span) = &search.matched
+        {
+            add("isearch", 20, span.clone());
+        }
+        if let Some(suffix) = &self.auto_suffix {
+            add(
+                "suffix",
+                10,
+                line.cursor.saturating_sub(suffix.length)..line.cursor,
+            );
+        }
+        if let Some(span) = &self.pasted {
+            add("paste", 15, span.clone());
+        }
+        regions.extend_from_slice(&self.regions);
+        regions
+    }
+
     pub(crate) fn in_completion(&self) -> bool {
         self.matches.is_some()
     }
@@ -338,6 +380,7 @@ impl Editor {
             overwrite,
             insert_start: 0,
             last_yank: None,
+            pasted: None,
             register: None,
             copies: Vec::new(),
             clipboard: None,
@@ -787,6 +830,7 @@ impl Editor {
                 l.cursor.saturating_sub(1)
             };
         }
+        self.pasted = Some(start..start + text.len());
         self.last_yank = Some(Yank {
             span: start..start + text.len(),
             cursor,

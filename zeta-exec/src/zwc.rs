@@ -1375,6 +1375,8 @@ fn string_at(bytes: &[u8]) -> Option<&[u8]> {
 #[derive(Default)]
 struct Text {
     bytes: Vec<u8>,
+    // Bodies follow the complete command line, in redirection order.
+    documents: Vec<u8>,
     line: i64,
 }
 
@@ -1386,6 +1388,18 @@ impl Text {
 
     fn add(&mut self, text: &str) {
         self.bytes.extend(text.bytes());
+    }
+
+    fn flush_documents(&mut self) -> Option<()> {
+        if !self.documents.is_empty() {
+            self.push(b'\n');
+            if self.bytes.len() + self.documents.len() > MAX_SOURCE {
+                return None;
+            }
+            self.line += self.documents.iter().filter(|&&c| c == b'\n').count() as i64;
+            self.bytes.append(&mut self.documents);
+        }
+        Some(())
     }
 
     /// Go on at `line`, unless that is behind or cannot be right.
@@ -1414,8 +1428,8 @@ enum Quote {
     /// `$'...'`, where a backslash quotes.
     Ansi,
     Double,
-    /// `((...))`, where nothing needs a quote.
-    Math,
+    /// Arithmetic and here-documents need no additional quoting.
+    Verbatim,
 }
 
 impl<'a> Decoder<'a> {
@@ -1470,7 +1484,7 @@ impl<'a> Decoder<'a> {
     /// The text between `((` and `))`.
     fn expression(&mut self, out: &mut Text) -> Option<()> {
         let string = self.string_for(out)?;
-        quoted_text(&string, Quote::Math, out)
+        quoted_text(&string, Quote::Verbatim, out)
     }
 
     fn words(&mut self, count: u32, out: &mut Text) -> Option<()> {
@@ -1516,10 +1530,11 @@ impl<'a> Decoder<'a> {
         let fd = self.next()?;
         let name = self.string()?;
         let document = code & 0x40 != 0;
-        if document {
-            self.string()?;
-            self.string()?;
-        }
+        let delimiters = if document {
+            Some((self.string()?, self.string()?))
+        } else {
+            None
+        };
         out.push(b' ');
         if code & 0x20 != 0 {
             out.push(b'{');
@@ -1528,24 +1543,32 @@ impl<'a> Decoder<'a> {
         } else if fd != u32::from(!matches!(kind, 8..=13 | 16)) {
             out.add(&fd.to_string());
         }
-        if !document {
+        let Some((opening, closing)) = delimiters else {
             out.add(operator);
             if !matches!(kind, 13 | 14) {
                 out.push(b' ');
             }
             return word_text(&name, out);
+        };
+        // A compiled here-document has a tokenized opening word, the
+        // body (already tab-stripped for <<-) and the literal terminator.
+        if kind != 12
+            || (!name.is_empty() && !name.ends_with(b"\n"))
+            || closing.contains(&b'\n')
+            || opening.contains(&b'\n')
+        {
+            return None;
         }
-        // The text of a here-document has its last newline, which a
-        // here-string adds.
-        match name.strip_suffix(b"\n") {
-            Some(text) => {
-                out.add("<<< \"");
-                quoted_text(text, Quote::Double, out)?;
-                out.push(b'"');
-            }
-            None if name.is_empty() => out.add("< /dev/null"),
-            None => return None,
+        out.add("<<");
+        word_text(&opening, out)?;
+        let mut body = Text::default();
+        quoted_text(&name, Quote::Verbatim, &mut body)?;
+        quoted_text(&closing, Quote::Verbatim, &mut body)?;
+        body.push(b'\n');
+        if body.bytes.len() + out.documents.len() > MAX_SOURCE {
+            return None;
         }
+        out.documents.extend(body.bytes);
         Some(())
     }
 
@@ -1898,6 +1921,10 @@ impl<'a> Decoder<'a> {
         // The redirections stand after the command, on its last line.
         out.line += redirections.bytes.iter().filter(|&&b| b == b'\n').count() as i64;
         out.bytes.extend(redirections.bytes);
+        if out.documents.len() + redirections.documents.len() > MAX_SOURCE {
+            return None;
+        }
+        out.documents.extend(redirections.documents);
         Some(())
     }
 
@@ -2005,6 +2032,7 @@ impl<'a> Decoder<'a> {
                 0x180 => " &| ",
                 _ => return None,
             });
+            out.flush_documents()?;
             if list & 0x200 != 0 {
                 return Some(());
             }
@@ -2040,12 +2068,12 @@ fn quoted_text(string: &[u8], mut quote: Quote, out: &mut Text) -> Option<()> {
                     Quote::None if matches!(previous, 0x85 | 0x8c) => Quote::Ansi,
                     Quote::None => Quote::Single,
                     Quote::Single | Quote::Ansi => Quote::None,
-                    Quote::Double | Quote::Math => quote,
+                    Quote::Double | Quote::Verbatim => quote,
                 };
                 out.push(b'\'');
             }
             DQUOTE => {
-                if nested == 0 && !whole && quote != Quote::Math {
+                if nested == 0 && !whole && quote != Quote::Verbatim {
                     quote = if quote == Quote::Double {
                         Quote::None
                     } else {

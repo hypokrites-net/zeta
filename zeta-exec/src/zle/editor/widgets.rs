@@ -362,7 +362,12 @@ impl Editor {
                 self.redraw = true;
             }
             "redisplay" => self.redraw = true,
-            "set-mark-command" => self.line.mark = p,
+            "set-mark-command" => {
+                if !negative {
+                    self.line.mark = p;
+                }
+                self.visual = (!negative).then_some(false);
+            }
             "what-cursor-position" => {
                 let ch = self.line.text.get(p).map_or_else(
                     || "EOF".to_owned(),
@@ -385,7 +390,14 @@ impl Editor {
                     p - bol
                 );
             }
-            "exchange-point-and-mark" => std::mem::swap(&mut self.line.cursor, &mut self.line.mark),
+            "exchange-point-and-mark" => {
+                if self.numeric != Some(0) {
+                    std::mem::swap(&mut self.line.cursor, &mut self.line.mark);
+                }
+                if !negative {
+                    self.visual = Some(false);
+                }
+            }
             "overwrite-mode" => self.overwrite = !self.overwrite,
             // undo N rolls back to change number N (zle_utils.c undo with
             // an argument); reaching it, even with nothing left, succeeds.

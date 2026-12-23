@@ -1385,7 +1385,19 @@ impl Shell<'_> {
             match &mut p.data {
                 Data::Association(map) => {
                     // The key is taken as it stands.
-                    Arc::make_mut(map).remove(&word::bytes(index, self.encoding));
+                    let key = word::bytes(index, self.encoding);
+                    if p.completion_state && params::completion_element(&key)? {
+                        // compunsetfn clears a scalar's storage without
+                        // setting PM_UNSET. list has a getter, list_max is
+                        // an integer, and neither loses its value.
+                        if !matches!(key.as_slice(), b"list" | b"list_max")
+                            && let Some(value) = Arc::make_mut(map).get_mut(&key)
+                        {
+                            value.clear();
+                        }
+                    } else {
+                        Arc::make_mut(map).remove(&key);
+                    }
                 }
                 data => {
                     if self.get(name).is_none() {
@@ -3509,9 +3521,12 @@ impl Shell<'_> {
                 ..e
             }),
             Id::Bindkey => {
+                self.init_cursor_keys();
                 let mut warnings = Vec::new();
                 let out = platform::file(fds, 1)?;
                 let result = self.keymaps.command(args, out, &mut warnings);
+                // bindkey -d may have replaced the maps under an active editor.
+                self.init_cursor_keys();
                 for message in warnings {
                     self.warn_builtin("bindkey", message, fds);
                 }

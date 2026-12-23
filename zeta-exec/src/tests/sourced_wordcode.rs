@@ -110,6 +110,36 @@ fn wordcode_of_zsh_runs_as_its_source_does() {
     assert_eq!(compiled.2, EVERY_ERRORS);
 }
 
+/// Reuse both kinds of document from the release dump as a function
+/// body. Listing the definition must preserve the delimiter and quoting.
+#[test]
+fn compiled_documents_list_like_source() {
+    let mut dump = std::io::Cursor::new(include_bytes!("data/every_command.zwc").as_slice());
+    let digest = crate::zwc::read_directory(&mut dump).ok().unwrap();
+    let program = digest.entries[0]
+        .program(&mut dump, digest.base, u32::from_le_bytes)
+        .ok()
+        .unwrap();
+    let decoded = String::from_utf8(program.decode(false).unwrap()).unwrap();
+    for script in [EVERY_COMMAND, &decoded] {
+        let start = script.find("while read -r i").unwrap();
+        let end = script.find("read -r i <<<").unwrap();
+        let body = &script[start..end];
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = eval_at(
+            &format!("zmodload zsh/parameter\nf() {{\n{body}\n}}\nprint -r -- \"$functions[f]\""),
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert!(
+            out.contains("<<X\nhere $c $((1 + 1)) \\$no \"q\"\nX"),
+            "{out}"
+        );
+        assert!(out.contains("<<\\X"), "{out}");
+        assert!(out.contains("raw $c `x`\nX"), "{out}");
+    }
+}
+
 /// Any word of the code may be anything. Each change must end in a refusal or
 /// in text of bounded size, and never in a panic.
 #[test]
