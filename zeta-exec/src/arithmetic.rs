@@ -1257,6 +1257,16 @@ mod tests {
         assert_eq!(out, "2\n2\n2\n", "{err}");
         assert!(err.is_empty(), "{err}");
 
+        // A plain assignment and a substituted number go the same way.
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(7 8 9); i=1; (( a[i++] = i )); print -r -- $a $i; done");
+        assert_eq!(out, "1 8 9 2\n1 8 9 2\n1 8 9 2\n", "{err}");
+        let (_, out, err) =
+            both("setopt forcefloat; j=4; for k in 1 2 3; do print -r -- $(( 0 , $j )); done");
+        assert_eq!(out, "4.\n4.\n4.\n", "{err}");
+        let (_, out, err) = both("a=(7 8 9); i=1; (( a[i++] )); print -r -- $i $(( a[i++] )) $i");
+        assert_eq!(out, "2 8 3\n", "{err}");
+
         // The development suites C01arith and B08shift keep these two answers.
         for script in ["let '1/0'; print $?", "let '2+'; print $?"] {
             assert_eq!(eval_at(script, dir.path()).1, "2\n", "{script}");
