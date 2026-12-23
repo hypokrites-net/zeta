@@ -1506,4 +1506,15 @@ typeset -i16 jj=16
         let (_, out, err) = super::without_trees(|| eval_at(script, dir.path()));
         assert_eq!(out, expected, "{err}");
     }
+    #[test]
+    fn t1914_a_kept_tree_takes_the_same_base_as_the_parser() {
+        // Recorded from zsh 5.9.3, `zsh -f`.
+        let script = r#"a=(1 2 3 4); for k in 1 2 3; do unset i n; integer i=1 n; (( 0x10 + a[++i] )); (( n = 1 ? 0x10 : 8#7 )); print -r -- $i $n; done"#;
+        let expected = "2 8#20\n2 8#20\n2 8#20\n";
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(script, dir.path());
+        assert_eq!(out, expected, "{err}");
+        let (_, out, err) = super::without_trees(|| eval_at(script, dir.path()));
+        assert_eq!(out, expected, "{err}");
+    }
 }
