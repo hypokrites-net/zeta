@@ -181,6 +181,8 @@ struct Compiler<'a> {
     dollars: Vec<Dollar>,
     /// Where the `$` forms stand in the text.
     places: Vec<(std::ops::Range<usize>, usize)>,
+    /// A constant names its base.
+    based: bool,
 }
 
 enum Term {
@@ -376,6 +378,7 @@ impl Compiler<'_> {
         }
         self.rest = &text[end..];
         let (number, base) = constant(literal, self.rest, false).ok()?;
+        self.based |= base.is_some();
         Some(Term::Node(Node::Number(number, base)))
     }
 
@@ -463,8 +466,14 @@ fn compile(text: &str, c: bool, word: bool) -> Option<Tree> {
         word,
         dollars: vec![],
         places: vec![],
+        based: false,
     };
     let root = compiler.whole()?;
+    // zsh notes the base of a constant as it reads it, also where nothing is
+    // worked out. The parser does so; a tree skips that part.
+    if compiler.based && ["?", "&&", "||"].iter().any(|op| text.contains(op)) {
+        return None;
+    }
     Some(Tree {
         text: text.into(),
         c,
@@ -729,7 +738,7 @@ impl<'s> Evaluator<'_, 's> {
                 return None;
             }
             self.shell.math_depth += 1;
-            let value = self.eval(&index.value);
+            let value = own_base(1, || self.eval(&index.value));
             self.shell.math_depth -= 1;
             if value.kind == FAILED {
                 return None;
@@ -1025,16 +1034,14 @@ impl Shell<'_> {
         if self.math_depth - self.math_calls >= 48 {
             return Some(Err(bad("recursive parameter value")));
         }
-        if self.math_depth == 0 {
-            set_last_base(None);
-        }
+        let depth = self.math_depth;
         self.math_depth += 1;
         let mut evaluator = Evaluator {
             shell: self,
             dollars,
             fault: None,
         };
-        let outcome = evaluator.eval(&tree.root);
+        let outcome = own_base(depth, || evaluator.eval(&tree.root));
         let fault = evaluator.fault;
         self.math_depth -= 1;
         if outcome.kind == FAILED {

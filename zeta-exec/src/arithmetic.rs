@@ -23,8 +23,21 @@ thread_local! {
     static LAST_BASE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// The base of the last constant that named one, in the expression under way
+/// or, outside of one, in the last expression.
 pub(super) fn last_base() -> Option<u32> {
     LAST_BASE.get()
+}
+
+/// Work out an expression of its own. As with zsh's mlevel, one inside another
+/// (an index, the text of a parameter) leaves the base of the outer one alone.
+fn own_base<T>(depth: usize, eval: impl FnOnce() -> T) -> T {
+    let outer = LAST_BASE.replace(None);
+    let value = eval();
+    if depth > 0 {
+        LAST_BASE.set(outer);
+    }
+    value
 }
 
 fn set_last_base(base: Option<u32>) {
@@ -439,8 +452,6 @@ impl<'a> Parser<'a, '_, '_> {
                     &fds,
                 );
             }
-            let was_integer =
-                matches!(self.shell.current(name).number, params::Numeric::Integer(_));
             if !name.contains('[')
                 && match self.shell.get(name) {
                     None => !self.shell.options.contains_id(opt!("posixidentifiers")),
@@ -468,24 +479,13 @@ impl<'a> Parser<'a, '_, '_> {
                 }
                 _ => n.text(),
             };
-            let saved_base = if was_integer {
-                None
-            } else {
-                let saved = last_base();
-                set_last_base(None);
-                Some(saved)
-            };
-            let assigned = self.shell.assign_as(
+            self.shell.assign_as(
                 name,
                 Data::Scalar(text.into_bytes()),
                 false,
                 &Descriptors::new(),
                 None,
-            );
-            if let Some(saved) = saved_base {
-                set_last_base(saved);
-            }
-            assigned?;
+            )?;
             if created && self.shell.get(name).is_some() {
                 let fds = self.shell.math_fds.clone();
                 self.shell.warn_create_global(name, &fds);
@@ -702,7 +702,7 @@ impl<'a> Parser<'a, '_, '_> {
                     self.rest,
                     self.shell.options.contains_id(opt!("octalzeroes")),
                 )?;
-                if active && base.is_some() {
+                if base.is_some() {
                     set_last_base(base);
                 }
                 Operand::Number(if self.shell.options.contains_id(opt!("forcefloat")) {
@@ -933,9 +933,10 @@ impl Shell<'_> {
     }
 
     fn parse_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
-        if self.math_depth == 0 {
-            set_last_base(None);
-        }
+        own_base(self.math_depth, || self.parse_own_math(text))
+    }
+
+    fn parse_own_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         let trimmed = text.trim_matches(blank);
         if trimmed.is_empty() {
             let zero = if self.options.contains_id(opt!("forcefloat")) {
@@ -1435,5 +1436,74 @@ mod tests {
         );
         assert_eq!(out, "1 2 0 4 4\n1 2 0 4 4\n1 2 0 4 4\n", "{err}");
         assert!(err.is_empty(), "{err}");
+    }
+    #[test]
+    fn t1914_an_integer_keeps_the_first_base_of_its_own_expression() {
+        // Recorded from zsh 5.9.3, `zsh -f`.
+        let script = r#"integer n; (( n = 0x1f )); print 1 $n; (( n = 5 )); print $n
+integer m=3; (( m++ + 0x10 )); print 2 $m; (( m += 0x10 )); print $m; (( m++ )); print $m
+integer k=3; (( k = 5, 0x10 )); print 3 $k; (( 0x10, k = 5 )); print $k
+integer p=3; (( p += 1 + 0x10 )); print 4 $p; integer q=3; (( q *= 0x10 )); print $q; integer r=0x10; (( r++ )); print $r; (( r = 2#11 )); print $r; r=2#11; print $r; r=7; print $r
+integer t=3; a=(1 2); a[1]=0x10; t=a[1]; print 5 $t; t=$(( 0x1f )); print $t; s=0x10; t=s; print $t; (( t = s )); print $t
+integer u; read u <<<0x20; print 6 $u; for u in 0x5; do print $u; done; integer v; v+=0x10; print $v; typeset -i w=0x10; print $w; typeset -i w; print $w; integer w=8#7; print $w
+integer x=3; f(){ local -i x=0x1f; print 7 $x }; f; print $x; integer y=1; : $(( y = 0x1f )); print $y; : ${y::=8#17}; print $y; typeset -i 10 z=0x1f; print $z; z=0x2f; print $z
+integer aa=16#1f bb; bb=aa; print 8 $aa $bb; bb=$aa; print $bb; (( bb = aa )); print $bb; let bb=8#7; print $bb; integer cc=2; (( cc = 1 ? 0x10 : 8#7 )); print $cc; (( cc = 8#7 + 0x10 )); print $cc
+integer dd; dd=0x10; dd=2#11; print 9 $dd; integer -i 8 ee=0x10; print $ee; ee=2#11; print $ee; integer ff; (( ff |= 0x3 )); print $ff; (( ff ^= 1 )); print $ff; (( ++ff )); print $ff; typeset -p ff
+float gg=0x10; print 10 $gg; integer hh; hh=1.5; print $hh; hh='[#16] 31'; print $hh; (( hh = [#8] 31 )); print $hh; integer ii; ii="0x10 + (i2=3)"; print $ii $i2; ii='(jj=0x10)'; print $ii $jj; typeset -p jj"#;
+        let expected = r#"1 16#1F
+16#5
+2 4
+16#14
+16#15
+3 5
+16#5
+4 16#14
+16#30
+16#11
+16#3
+16#3
+16#7
+5 16
+31
+16
+16
+6 16#20
+16#5
+16#10
+16#10
+16#10
+16#7
+7 16#1F
+3
+16#1F
+16#F
+31
+47
+8 16#1F 31
+16#1F
+16#1F
+16#7
+8#20
+8#27
+9 16#3
+8#20
+8#3
+16#3
+16#2
+16#3
+typeset -i16 ff=3
+10 1.600000000e+01
+1
+31
+31
+16#13 16#3
+16#10 16#10
+typeset -i16 jj=16
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(script, dir.path());
+        assert_eq!(out, expected, "{err}");
+        let (_, out, err) = super::without_trees(|| eval_at(script, dir.path()));
+        assert_eq!(out, expected, "{err}");
     }
 }
