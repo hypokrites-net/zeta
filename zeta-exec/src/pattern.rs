@@ -1383,7 +1383,8 @@ impl Pattern {
     }
     /// Whether the whole input matches, if a walk along the bytes can tell.
     fn matches_line(&self, input: &[u8], protect_dot: bool) -> Option<bool> {
-        if self.captures != 0 || self.flags.whole_match {
+        // A captured group is no part of a line, but (#m) leaves no trace in it.
+        if self.flags.whole_match {
             return None;
         }
         let line = self.root.line.get_or_init(|| Line::new(&self.root.node));

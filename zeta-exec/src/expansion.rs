@@ -2001,7 +2001,6 @@ impl Shell<'_> {
                 && quote.is_none()
                 && self.options.contains_id(opt!("globsubst"));
             if c == '$'
-                && !evaluated
                 && !glob_subst
                 && (quoted || mode != Mode::SplitOperand)
                 && let Some((read, length)) =
@@ -2017,8 +2016,11 @@ impl Shell<'_> {
                         field.bytes.extend(n.to_string().bytes());
                         field.keep |= quoted;
                     }
+                    // An unquoted empty element still ends the word that it
+                    // stands in. Alone it is no word, like any empty field
+                    // that nothing keeps.
                     own::Read::Words(values) => {
-                        let mut words = values.iter().filter(|word| quoted || !word.is_empty());
+                        let mut words = values.iter();
                         if let Some(first) = words.next() {
                             field.bytes.extend_from_slice(first);
                             field.keep |= quoted;
@@ -2102,7 +2104,10 @@ impl Shell<'_> {
                         );
                     let mut n = prefix + self.name_len(&tail[prefix..]);
                     if !self.options.contains_id(opt!("ksharrays")) {
-                        if tail[n..].starts_with('[') {
+                        // A positional parameter has no subscript.
+                        if tail[n..].starts_with('[')
+                            && !tail[prefix..].starts_with(|c: char| c.is_ascii_digit())
+                        {
                             let end = n + subscript_end(&tail[n..], self.encoding)?;
                             if self.leaves_subscript(
                                 &tail[prefix..n],

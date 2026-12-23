@@ -67,6 +67,15 @@ fn direct_assignments_keep_their_side_effects() {
             "{script}"
         );
     }
+    // The key that is expanded first can change what the entry goes to.
+    let (out, err) = run(
+        "typeset -A h=(k v); h[${| typeset -gr h; REPLY=k }]=w; print $h[k]",
+        false,
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        ("", "zsh:1: read-only variable: h\n")
+    );
     #[cfg(unix)]
     for exported in ["export n=1", "setopt allexport"] {
         let script = format!("n=0; {exported}; n=5; printenv n; n=6 m=7; printenv n");
@@ -165,6 +174,10 @@ const CASES: &[Case] = &[
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; print -r -- $s:u $s:x ${s:u} $s:h $s.x $s-y $s/z ${s}é $sé \"$s[1]:u\" ${s:-no} ${e:-dflt} ${s:+alt} ${s#s} ${s%r} ${s/t/T} ${#s} $a[1]:u", 0, "STR str:x STR . str.x str-y str/z stré S str dflt alt tr st sTr 3 X\n", ""),
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; print -r -- $1 $2 $3 \"$@\" $# $9 \"<$9>\" ${10} ${11} $10 $11z $1:u ${1:u}", 0, "0 <> z\n", ""),
     ("f() { s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; print -r -- $1 $2 $3 $# ${10} \"<${12}>\" $1x $11; shift 2; print -r -- $1 $#; shift -p; print -r -- $# $@; shift 9; print -r -- $? $#; shift 8; print -r -- $#; }; f a b c d e f g h i j k", 0, "a b c 11 j <> ax k\nc 9\n8 c d e f g h i j\n1 8\n0\n", "f:shift: shift count must be <= $#\n"),
+    ("f() { print -r -- \"$1[1]\" \"$2[(e)k]:t\" \"$1[1][2]\" \"$9[1]\" \"$~1[2]\" \"$a[1][1]\" \"$h[k][1]\"; }; a=(xy z); typeset -A h=(k vw); f abc d", 0, "abc[1] d[(e)k]:t abc[1][2] [1] abc[2] xy[1] vw[1]\n", ""),
+    ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; h[k-2]=dash; h[k.]=dot; print -r -- $h[$n-$i] \"$h[$n.]\" ${h[$n$i]}. ${h[$n-2]} $a[$i-1] $a[$i$e] \"$a[-1]\" $a[-4] \"<$a[-5]>\"", 0, "dash dot . dash x b c d x <>\n", ""),
+    ("f() { local -h argv; argv=(q r); shift argv; print -r -- $argv / $1 $#; }; f 1 2 3", 0, "r / 1 3\n", ""),
+    ("f() { local -A h; h=(a 1); unset h; h[2]=v; typeset -p h; }; f; typeset -A g; unset g; g[k+1]=v; typeset -p g", 0, "typeset -a h=( '' v )\ntypeset -a g=( v )\n", ""),
     ("f() { local argv; argv=(q r); print -r -- $argv $1; shift argv; print -r -- $argv $# $1; }; f 1 2 3", 0, "q r q\nr 1 r\n", ""),
     ("path=(/x /y); print -r -- $path[1] $#path; path+=(/z); shift path; [[ $PATH = /y?/z ]] && print tied; fpath=(/f); print -r -- $FPATH; cdpath=(/c /d); print -r -- $cdpath", 0, "/x 2\ntied\n/f\n/c /d\n", ""),
     ("f() { local path; path=(a b); [[ $PATH = a?b ]] && print -r -- $path; local -h fpath; fpath=(q); print -r -- $FPATH $fpath; }; PATH=/p FPATH=/f; f; print -r -- $path $fpath", 0, "a b\n/f q\n/p /f\n", ""),
@@ -192,6 +205,9 @@ const CASES: &[Case] = &[
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; f() { local -A h; h[$n]=in; h[$n.$n]=in; typeset -p h; g; typeset -p h; }; g() { h[$n-g]=g; }; f; typeset -p h", 0, "typeset -A h=( [k]=in [k.k]=in )\ntypeset -A h=( [k]=in [k-g]=g [k.k]=in )\ntypeset -A h=( [1]=one [a-b]=ab [k]=v ['k 2']=w )\n", ""),
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; typeset -A c; c=(\"${(@kv)h}\"); c[$n$i]=1; h[$i$n]=1; typeset -p c h", 0, "typeset -A c=( [1]=one [a-b]=ab [k]=v ['k 2']=w [k2]=1 )\ntypeset -A h=( [1]=one [2k]=1 [a-b]=ab [k]=v ['k 2']=w )\n", ""),
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; for q in $a \"$a[@]\"; do print -r -- \"<$q>\"; done; for q (1 2) h[$q$q]=$q; typeset -p h; read s <<< \"a line\"; print -r -- $s; read -A a <<< \"a line\"; print -r -- $a[2] $#a; print -v s hello; print -r -- $s; printf -v s %d 3; print -r -- $s", 0, "<x>\n<b c>\n<d>\n<x>\n<b c>\n<>\n<d>\ntypeset -A h=( [1]=one [11]=1 [22]=2 [a-b]=ab [k]=v ['k 2']=w )\na line\nline 2\nhello\n3\n", ""),
+    ("a=(\"\" x y \"\"); print -rl -- p$a; print -rl -- $a[1]p$a[2] \"$a[1]\" $a[1]; a=(\"\" \"\"); print -rl -- \"<\"$a\">\" p$a \"p$a[@]q\"", 0, "p\nx\ny\npx\n\n<\n>\np\np\nq\n", ""),
+    ("IFS=:-; a=(1 2 \"\" 3); h=1; x=\"$a[@]\"; print -r -- \"$x\"; x=$a; print -r -- \"$x\"; print -r -- \"${x:-$a[@]}\" \"${u:-$a[@]}\" ${u:-$a[@]} \"${u:-\"$a[@]\"}\"; read -r l <<< \"$a[@]\"; print -r -- $l; x[1]=\"$a[@]\"; print -r -- \"$x\"", 0, "1:2::3\n1:2::3\n1:2::3 1 2  3 1 2 3 1 2  3\n1:2::3\n1:2::3:2::3\n", ""),
+    ("a=(1 2 3) s=\"x y\" e=; t='$a \"$a\" $s \"$s\" $a[2] $s[1]'; print -rl -- ${(e)t} \"${(e)t}\"; setopt shwordsplit; print -rl -- ${(e)t} \"${(e)t}\"; setopt globsubst; s=\"x*\"; print -rl -- \"${(e)t}\"", 0, "1\n2\n3 \"1\n2\n3\" x y \"x y\" 2 x\n1 2 3 \"1 2 3\" x y \"x y\" 2 x\n1\n2\n3\n\"1\n2\n3\"\nx\ny\n\"x\ny\"\n2\nx\n1 2 3 \"1 2 3\" x y \"x y\" 2 x\n1 2 3 \"1 2 3\" x* \"x*\" 2 x\n", ""),
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; x=$a; typeset -p x; x=\"$a[@]\"; typeset -p x; x=$a[2]; typeset -p x; x=($a[2] $e \"$e\" p$e\"\" $h[no] \"$h[no]\"); typeset -p x; x=(\"$a[@]$s\"); typeset -p x; x=(p\"$a[@]\"q); typeset -p x", 0, "typeset x='x b c  d'\ntypeset x='x b c  d'\ntypeset x='b c'\ntypeset -a x=( 'b c' '' p '' )\ntypeset -a x=( x 'b c' '' dstr )\ntypeset -a x=( px 'b c' '' dq )\n", ""),
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; case $s in (str) print yes;; esac; case str in ($s) print yes;; esac; s=\"s*\"; case str in ($s) print yes;; (*) print no;; esac; case str in ($~s) print yes;; esac; [[ $s = \"s*\" && -n $a[2] && -z $a[3] && -z $e ]] && print ok; [[ x = $a[1] ]] && print ok", 0, "yes\nyes\nno\nyes\nok\nok\n", ""),
     ("s=str; e=; a=(x \"b c\" \"\" d); typeset -A h=(k v \"k 2\" w 1 one a-b ab); i=2; n=k; print -r -- {$s,$i} ${s}{1,2} \"${s}${e}${i}\" ${a}x x${a}; while read -r l; do print -r -- $l; done <<E\n$s ${a[2]} \"$a\" $a[@] $h[k] \\$s\nE\n", 0, "str 2 str1 str2 str2 x b c dx xx b c d\nstr b c \"x b c  d\" x b c  d v $s\n", ""),

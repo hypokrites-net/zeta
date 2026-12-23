@@ -2191,14 +2191,10 @@ impl Shell<'_> {
             matches!(p.data, Data::Association(_))
                 && !p.readonly
                 && !p.unset
-                && !p.live
                 && !p.completion_state
-                && !p.exported
                 && p.database.is_none()
                 && p.tied_to.is_none()
-                && p.reference_depth.is_none()
-        }) && !self.options.contains_id(opt!("allexport"))
-            && prompt_names(name).is_empty()
+        }) && prompt_names(name).is_empty()
             && path_scalar(name).is_none()
             && name != "argv"
             && !readonly_special(name)

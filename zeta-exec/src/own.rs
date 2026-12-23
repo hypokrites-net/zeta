@@ -62,7 +62,6 @@ impl Parameter {
         !self.unset
             && self.reference_depth.is_none()
             && self.database.is_none()
-            && !self.live
             && !self.completion_state
     }
 }
@@ -129,8 +128,8 @@ impl<'a> Short<'a> {
         match (braced, tail.as_bytes().get(end)) {
             (true, Some(b'}')) => end += 1,
             (true, _) => return None,
-            // A modifier, a second subscript, or a letter that ASCII lacks.
-            (false, Some(b':' | b'[' | 0x80..)) => return None,
+            // A modifier, or a letter that ASCII lacks.
+            (false, Some(b':' | 0x80..)) => return None,
             (false, _) => {}
         }
         Some(Self {
@@ -262,7 +261,6 @@ impl Shell<'_> {
         self.variables.own_mut(name, |p| {
             test(&p.data)
                 && p.number == params::Numeric::None
-                && p.case.is_none()
                 && p.justification.is_none()
                 && p.tied_to.is_none()
                 && !p.readonly
