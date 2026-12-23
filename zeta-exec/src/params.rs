@@ -3662,7 +3662,7 @@ fn numeric_indices_read_before_evaluating_the_index() {
     assert_eq!((status.last, err.as_str()), (0, ""));
     assert_eq!(
         out,
-        "4 2\n3 second third third\n4 猫b b missing\nfirst second third\n"
+        "2\n3 second third third\n4 猫b b missing\nfirst second third\n"
     );
 }
 

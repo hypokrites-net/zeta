@@ -1391,9 +1391,7 @@ impl Shell<'_> {
             Ok((n, machine.rest, machine.token == Token::Binary(",")))
         });
         self.math_depth -= 1;
-        if let Ok((n, ..)) = result {
-            self.last_math = n;
-        }
+        self.last_math = result.as_ref().map_or(Int(0), |found| found.0);
         result
     }
 }

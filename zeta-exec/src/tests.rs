@@ -916,7 +916,7 @@ fn malformed_source_byte_does_not_start_a_parameter_name() {
     fs::write(dir.path().join("input"), b"v=$\xe9#\nprint -r -- ${(q)v}\n").unwrap();
     let (status, out, err) = eval_at(". ./input", dir.path());
     assert_eq!(status.last, 0, "{err}");
-    assert_eq!(out, "\\$$'\\351'#\n");
+    assert_eq!(out, "\\$$'\\351'\\#\n");
 }
 
 #[test]
@@ -10938,7 +10938,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
         zmodload -af zsh/mathfunc sin
         zmodload -af
         zmodload -afL
-        print $(( int(sin(0)) ))
+        print $(( sin(0) ))
         zmodload -af"#,
         0,
         concat!(
@@ -10952,7 +10952,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
             "zmodload -ac zsh/complete suffix\n",
             "sin (zsh/mathfunc)\n",
             "zmodload -af zsh/mathfunc sin\n",
-            "0\n",
+            "0.\n",
         ),
     );
     expect(

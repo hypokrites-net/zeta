@@ -1210,6 +1210,7 @@ impl Shell<'_> {
         let fault = evaluator.fault;
         self.math_depth -= 1;
         if outcome.kind == FAILED {
+            self.last_math = Int(0);
             return Some(Err(fault.expect("a failed evaluation has a fault")));
         }
         self.last_math = outcome.number();

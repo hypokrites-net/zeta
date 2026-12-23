@@ -369,7 +369,7 @@ fn an_unset_id_stays_unset_around_a_local() {
     // A local with another base starts with the process's ID, not with 0.
     let source = "unset GID; f() { local -i 16 GID; print $GID }; f; print $+GID";
     let (_, out, err, _) = run_as(started((1, 1), (1, 1)), source);
-    assert_eq!((out.as_str(), err.as_str()), ("1\n0\n", ""));
+    assert_eq!((out.as_str(), err.as_str()), ("16#1\n0\n", ""));
 }
 
 #[test]
