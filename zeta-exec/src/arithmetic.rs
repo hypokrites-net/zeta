@@ -1396,11 +1396,18 @@ mod tests {
 
         // 3. Unexpanded $ in math is an error; standalone $ is the shell PID; expanded $j still works.
         let (_, out, err) = eval_at("j=1; let '$j'; print $?", dir.path());
-        assert_eq!(out, "1\n", "{err}");
-        assert!(err.contains("bad math expression: operator expected at `j'"), "{err}");
+        // The status is that of the development suite C01arith.
+        assert_eq!(out, "2\n", "{err}");
+        assert!(
+            err.contains("bad math expression: operator expected at `j'"),
+            "{err}"
+        );
 
         let (_, out, err) = eval_at("integer n; n='$j'; print $n", dir.path());
-        assert!(err.contains("bad math expression: operator expected at `j'"), "{err}");
+        assert!(
+            err.contains("bad math expression: operator expected at `j'"),
+            "{err}"
+        );
         assert!(out.is_empty(), "{out}");
 
         let (_, out, err) = eval_at("j=1; print $(( $j ))", dir.path());
