@@ -3513,6 +3513,22 @@ impl Parameter {
         }
         out
     }
+    /// How a value is laid out, as `${(t)x}` and `$parameters` name it.
+    pub fn push_layout(&self, text: &mut String) {
+        if let Some(j) = &self.justification {
+            if j.left {
+                text.push_str("-left");
+            }
+            if j.zero {
+                text.push_str("-right_zeros");
+            } else if !j.left {
+                text.push_str("-right_blanks");
+            }
+        }
+        if let Some(upper) = self.case {
+            text.push_str(if upper { "-upper" } else { "-lower" });
+        }
+    }
     pub fn assignment_text(&self, name: &str, one_per_line: bool) -> Vec<u8> {
         let mut out = name.as_bytes().to_vec();
         if self.unset {

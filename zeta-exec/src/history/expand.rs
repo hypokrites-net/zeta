@@ -508,10 +508,30 @@ impl History {
             .map_err(|message| message.unwrap_or_else(|| "no previous substitution".into()))
     }
     /// A failed quick substitution can have no diagnostic. `out` gets the text
-    /// before the event that failed, which the history keeps.
+    /// around the event that failed, which the history keeps: it goes on as
+    /// written, without the character that ended the name of a missing event.
     pub(crate) fn expand_input(
         &mut self,
         line: &[u8],
+        verify: bool,
+        cwd: &Path,
+        comments: bool,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<Expansion, Option<String>> {
+        let mut input = Input(line);
+        let result = self.expand_text(line, &mut input, verify, cwd, comments, out);
+        if let Err(message) = &result {
+            let missing = message.as_ref().is_some_and(|message| {
+                message.starts_with("event not found: ") || message.starts_with("no such event: ")
+            });
+            out.extend_from_slice(input.0.get(usize::from(missing)..).unwrap_or_default());
+        }
+        result
+    }
+    fn expand_text<'l>(
+        &mut self,
+        line: &'l [u8],
+        input: &mut Input<'l>,
         verify: bool,
         cwd: &Path,
         comments: bool,
@@ -525,7 +545,6 @@ impl History {
             }
             .into_iter()
             .peekable();
-        let mut input = Input(line);
         out.extend_from_slice(input.take(|b| b == b' '));
         let mut changed = false;
         // File cursors are keyed by canonical paths. The empty path identifies
@@ -563,13 +582,13 @@ impl History {
             }
             modifiers.force_pattern = false;
             let value = modifiers.replace(
-                &mut input,
+                input,
                 &e.command,
                 b'^',
                 false,
                 refs.search.needle.take().as_deref(),
             )?;
-            out.extend(modifiers.apply(value, &mut input, cwd, &mut refs.search)?);
+            out.extend(modifiers.apply(value, input, cwd, &mut refs.search)?);
             changed = true;
         }
         let mut quote_mode = 0;
@@ -638,8 +657,8 @@ impl History {
                 continue;
             }
             let braces = input.eat(b'{');
-            let value = self.event(&mut input, &mut refs, out)?;
-            let value = modifiers.apply(value, &mut input, cwd, &mut refs.search)?;
+            let value = self.event(input, &mut refs, out)?;
+            let value = modifiers.apply(value, input, cwd, &mut refs.search)?;
             if braces && !input.eat(b'}') {
                 return Err(Some("'}' expected".into()));
             }

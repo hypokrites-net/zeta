@@ -784,6 +784,10 @@ mod worker_associations {
             ("", "strftime %Y", 127),
             ("", "alias run-help >out", 0),
             ("unalias run-help", "alias run-help >out", 1),
+            // The ZERR trap runs in the job, but not for the job as a whole.
+            ("trap 'exit 7' ZERR", "{ false; true }", 7),
+            ("trap 'exit 7' ZERR", "false", 1),
+            ("trap - ZERR", "{ false; true }", 0),
         ] {
             let sh = &mut parent.shell;
             let output = Arc::new(crate::tests::tempfile().unwrap());

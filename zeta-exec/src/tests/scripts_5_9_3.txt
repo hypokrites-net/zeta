@@ -1517,3 +1517,91 @@
 = 1
 1|0
 2|zsh:1: condition can only be used in completion function
+### typeset -t x; typeset -lt y; print $parameters[x] $parameters[y]
+= 0
+1|scalar-tag scalar-lower-tag
+### x1=a x2=b; unset -vm 'x1*'; print "$x1$x2"; unset -mv 'x*'; print $? "$x2"; f() { : }; unset -fm 'f*'; print $?; f; print $?; f() { : }; g() { : }; unset -m -f 'f*'; unset -vf g; f; g
+= 127
+1|b
+1|0 
+1|0
+1|127
+2|zsh:1: command not found: f
+2|zsh:1: command not found: f
+2|zsh:1: command not found: g
+### typeset -L 3 a=b; typeset -R 3 b=b; typeset -Z 3 c=1; typeset -LZ 3 d=1; typeset -u e=x; typeset -ux g=x; typeset -r h=1; export k=1; typeset -xrU l=(a); typeset -xi m=1; typeset -T N n; for p in a b c d e g h k l m N n; do print $p $parameters[$p] ${(tP)p}; done
+= 0
+1|a scalar-left scalar-left
+1|b scalar-right_blanks scalar-right_blanks
+1|c scalar-right_zeros scalar-right_zeros
+1|d scalar-left scalar-left
+1|e scalar-upper scalar-upper
+1|g scalar-upper-export scalar-upper-export
+1|h scalar-readonly scalar-readonly
+1|k scalar-export scalar-export
+1|l array-readonly-export-unique array-readonly-export-unique
+1|m integer-export integer-export
+1|N scalar-tied scalar-tied
+1|n array-tied array-tied
+### f() { local -xl a=1; local -t b; typeset -Lrx 2 c=1; print $parameters[a] $parameters[b] $parameters[c] ${(t)a} ${(t)b} ${(t)c} }; f
+= 0
+1|scalar-local-lower-export scalar-local-tag scalar-local-left scalar-local-lower-export scalar-local-tag scalar-local-left
+### 0=other; f() { print $functrace $funcfiletrace }; f; eval 'print $functrace $funcfiletrace $funcsourcetrace'; g() { f }; g; eval f
+= 0
+1|other:1 other:1
+1|other:1 other:1 other:1
+1|g:0 other:1 zsh:1 other:1
+1|(eval):1 other:1 other:1 other:1
+### print 'f() { g() { print ${(%):-%x} $funcsourcetrace }; g }' >s1; . ./s1; f; g; h() { . ./s1; k() { print ${(%):-%x} $funcsourcetrace }; k }; h
+= 0
+1|zsh zsh:1 ./s1:1
+1|zsh zsh:1
+1|zsh zsh:1 zsh:1
+### disown; print $?; (disown; print $?)
+= 0
+1|1
+1|1
+2|zsh:disown:1: no current job
+2|zsh:disown:1: no current job
+### print 'print $funcfiletrace; print $functrace; print $funcsourcetrace; f() { print $funcfiletrace / $functrace / $funcsourcetrace / ${(%):-%x} }; f' >s1; . ./s1; f; path=(. $path); source s1; path=('' $path[2,-1]); source s1
+= 0
+1|zsh:1
+1|zsh:1
+1|./s1:0
+1|./s1:1 zsh:1 / ./s1:1 zsh:1 / ./s1:1 ./s1:0 / ./s1
+1|zsh:1 / zsh:1 / ./s1:1 / ./s1
+1|zsh:1
+1|zsh:1
+1|s1:0
+1|s1:1 zsh:1 / s1:1 zsh:1 / s1:1 s1:0 / s1
+1|zsh:1
+1|zsh:1
+1|s1:0
+1|s1:1 zsh:1 / s1:1 zsh:1 / s1:1 s1:0 / s1
+### print 'print ${(%):-%x} $funcfiletrace; nosuch' >s1; mkdir_=1; path=(./ $path); source s1; path=(.// $path[2,-1]); source s1
+= 127
+1|s1 zsh:1
+1|s1 zsh:1
+2|s1:1: command not found: nosuch
+2|s1:1: command not found: nosuch
+### x1=a x2=b; unset -vm 'x1*'; print "$x1$x2"; unset -mv 'x*'; print $? "$x2"; f() { : }; unset -fm 'f*'; print $?; f; print $?
+= 0
+1|b
+1|0 
+1|0
+1|127
+2|zsh:1: command not found: f
+### print -c a bb c; print -c a bb c dd e
+= 0
+1|a
+1|bb
+1|c
+1|a
+1|bb
+1|c
+1|dd
+1|e
+### HISTSIZE=9; fc -ap; print -s 'a b'; fc -l -3 -1; print $HISTCMD
+= 0
+1|1
+2|zsh:fc:1: no such event: 0

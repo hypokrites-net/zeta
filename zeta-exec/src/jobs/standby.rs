@@ -652,6 +652,19 @@ mod tests {
     }
 
     #[test]
+    fn a_standby_from_before_a_zerr_trap_is_retired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session =
+            Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        let base = Baseline::capture(sh);
+        let fds = Descriptors::new();
+        assert_eq!(sh.evaluate(b"trap : ZERR", "trap", &fds).unwrap(), 0);
+        assert!(!base.compatible(sh));
+        assert!(Baseline::capture(sh).compatible(sh));
+    }
+
+    #[test]
     fn a_standby_from_before_a_change_of_the_ids_is_retired() {
         let tmp = tempfile::tempdir().unwrap();
         let session = Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();

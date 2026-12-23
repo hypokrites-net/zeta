@@ -13,6 +13,7 @@
 //! script, and `@history` puts `SETUP` and `HISTORY` before it.
 
 use crate::{platform, runtime_from_environment};
+use std::fs::File;
 use std::io::{Read, Seek};
 use std::{path::Path, sync::Arc};
 
@@ -86,11 +87,26 @@ fn scripts_answer_as_zsh_5_9_3() {
     check(&cases, command_string);
 }
 
+/// `read -q` tells a time that ran out from another answer than `y`.
+#[test]
+fn read_without_an_answer_in_time_has_status_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let (input, _open) = platform::pipe().unwrap();
+    let source = "read -u0 -qt 0; print $?; read -u0 -t 0; print $?";
+    let answer = command_string_from(source, dir.path(), input);
+    assert_eq!(answer, (0, "2\n1\n".into(), String::new()));
+}
+
 /// Runs `source` as `zsh -fc` does.
 fn command_string(source: &str, dir: &Path) -> (i32, String, String) {
-    let fds: platform::Descriptors = (0..3)
+    command_string_from(source, dir, crate::tests::tempfile().unwrap())
+}
+
+fn command_string_from(source: &str, dir: &Path, input: File) -> (i32, String, String) {
+    let mut fds: platform::Descriptors = (1..3)
         .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
         .collect();
+    fds.insert(0, Some(Arc::new(input)));
     let mut env = platform::Environment::default();
     for (name, value) in [
         ("ZETA_NO_CACHE", "1"),

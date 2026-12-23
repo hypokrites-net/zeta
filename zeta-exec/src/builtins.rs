@@ -3816,8 +3816,13 @@ impl Shell<'_> {
             Id::Getln => self.read_builtin("getln", args, fds),
             Id::Ttyctl => self.ttyctl(args, fds),
             Id::Set | Id::Setopt | Id::Unsetopt => self.set_options(name, args, fds),
-            Id::Unset if args.first().is_some_and(|a| a == b"-f") => {
-                self.unhash(id, &args[1..], fds)
+            Id::Unset
+                if args
+                    .iter()
+                    .take_while(|a| a.starts_with(b"-") && a.len() > 1 && *a != b"--")
+                    .any(|a| a.contains(&b'f')) =>
+            {
+                self.unhash(id, args, fds)
             }
             Id::Unset => {
                 let mut indirect = true;

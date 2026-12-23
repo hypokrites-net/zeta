@@ -4757,19 +4757,7 @@ impl Shell<'_> {
         if self.scopes.iter().any(|s| s.contains_key(name)) {
             text.push_str("-local");
         }
-        if let Some(j) = param.justification {
-            if j.left {
-                text.push_str("-left");
-            }
-            if j.zero {
-                text.push_str("-right_zeros");
-            } else if !j.left {
-                text.push_str("-right_blanks");
-            }
-        }
-        if let Some(upper) = param.case {
-            text.push_str(if upper { "-upper" } else { "-lower" });
-        }
+        param.push_layout(&mut text);
         if special || param.readonly {
             text.push_str("-readonly");
         }

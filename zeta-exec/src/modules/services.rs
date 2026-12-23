@@ -852,13 +852,22 @@ impl Shell<'_> {
         if local {
             kind.push_str("-local");
         }
+        if let Some(p) = p {
+            p.push_layout(&mut kind);
+        }
         if clock || table.is_some_and(|t| t.readonly) || frozen || p.is_some_and(|p| p.readonly) {
             kind.push_str("-readonly");
         }
         if p.is_some_and(|p| p.tagged) {
             kind.push_str("-tag");
         }
-        if unique {
+        if p.is_some_and(|p| p.tied_to.is_some()) {
+            kind.push_str("-tied");
+        }
+        if p.is_some_and(|p| p.exported) {
+            kind.push_str("-export");
+        }
+        if unique || p.is_some_and(|p| p.unique) {
             kind.push_str("-unique");
         }
         if hidden_special && !self.unhidden_specials.contains(name)
