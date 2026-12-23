@@ -798,6 +798,7 @@ impl Shell<'_> {
             .chain(self.credentials.iter().flat_map(|_| ID_PARAMETERS))
             .chain(manpath.then_some("manpath"))
             .chain(self.modules.table_names())
+            .chain(self.default_names())
             .filter(|&name| {
                 !self
                     .variables

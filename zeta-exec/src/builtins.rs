@@ -1457,7 +1457,7 @@ impl Shell<'_> {
         } else {
             if (name == "SHLVL"
                 || params::terminal_dimension(name)
-                || !params::prompt_names(name).is_empty()
+                || !self.scalar_aliases(name).is_empty()
                 || self.credentials.is_some() && privileges::is_identity(name))
                 && !p.hide_special
             {
@@ -1482,7 +1482,7 @@ impl Shell<'_> {
             self.unset_tied_peer(name, &p);
             self.mark_colon_tie_absent(name);
             let storage = params::path_scalar(name).unwrap_or(name);
-            if name == "NULLCMD"
+            if params::has_default(name)
                 || (modules::table_parameter(name).is_some() || p.hide_special)
                     && self.scopes.iter().any(|scope| scope.contains_key(name))
             {
@@ -2217,6 +2217,30 @@ impl Shell<'_> {
             )
         }
     }
+    pub(crate) fn default_names(&self) -> impl Iterator<Item = &str> {
+        let defaults: &[&str] = params::DEFAULT_NAMES;
+        defaults
+            .iter()
+            .copied()
+            .chain([
+                "HISTCHARS",
+                "histchars",
+                "PROMPT",
+                "prompt",
+                "PROMPT2",
+                "PROMPT3",
+                "PROMPT4",
+                "PS1",
+                "PS2",
+                "PS3",
+                "PS4",
+                "TTYIDLE",
+            ])
+            .filter(|&name| {
+                self.emulation == "zsh" && !self.variables.get(name).is_some_and(|p| p.unset)
+            })
+    }
+
     fn list_attributes(
         &mut self,
         attributes: &str,
@@ -2256,7 +2280,7 @@ impl Shell<'_> {
             if !p.hide_special {
                 match name {
                     "pipestatus" => p.data = self.get(name).unwrap_or_default(),
-                    "signals" if !self.variables.contains_key(name) => {
+                    "signals" if self.emulation != "zsh" && !self.variables.contains_key(name) => {
                         p.data = Data::Array(
                             signals::NAMES
                                 .iter()
@@ -2508,6 +2532,7 @@ impl Shell<'_> {
                 .keys()
                 .map(String::as_str)
                 .chain(inherited)
+                .chain(self.default_names())
                 .collect();
             for name in names {
                 let inherited;

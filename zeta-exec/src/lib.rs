@@ -1254,6 +1254,10 @@ fn runtime_from_environment(
         }
     }
     environment.set("PWD", cwd.as_os_str());
+    if environment.get("OLDPWD").is_none() {
+        environment.set("OLDPWD", cwd.as_os_str());
+    }
+    let old_cwd = environment.get("OLDPWD").map(PathBuf::from);
     let mut variables = params::Variables::default();
     // IFS starts at the shell default even when supplied in the environment.
     environment.remove("IFS");
@@ -1292,34 +1296,20 @@ fn runtime_from_environment(
             },
         );
     }
-    for (key, value) in [
-        (
-            "HOST",
-            zle::host_name(
-                &environment
-                    .get("COMPUTERNAME")
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-            ),
-        ),
-        (
-            "USERNAME",
-            environment
-                .get("USER")
+    if environment.get("HOST").is_none() {
+        let host = zle::host_name(
+            &environment
+                .get("COMPUTERNAME")
                 .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        ),
-    ] {
-        if environment.get(key).is_none() {
-            variables.insert(
-                key.into(),
-                Parameter {
-                    data: Data::Scalar(value.into_bytes()),
-                    ..Default::default()
-                },
-            );
-        }
+                .to_string_lossy(),
+        );
+        variables.insert(
+            "HOST".into(),
+            Parameter {
+                data: Data::Scalar(host.into_bytes()),
+                ..Default::default()
+            },
+        );
     }
     // Integer imports consume a numeric prefix without evaluating shell arithmetic.
     let level = params::imported_integer(
@@ -1457,7 +1447,7 @@ fn runtime_from_environment(
         active_event: None,
         cwd,
         cwd_anchor: None,
-        old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
+        old_cwd,
         dir_stack: Default::default(),
         started_homeless,
         disabled: Default::default(),
@@ -2726,7 +2716,15 @@ impl<'a> Shell<'a> {
             if let Some(prepared) = &mut words
                 && prepared.nullcmd
             {
-                let nullcmd = self.get("NULLCMD").map(Data::scalar);
+                // Keep the implicit stream copy in-process. Only an explicitly
+                // configured command should launch a program.
+                let configured = |shell: &mut Shell<'_>, name: &str| {
+                    (shell.variables.contains_key(name) || shell.environment.get(name).is_some())
+                        .then(|| shell.get(name))
+                        .flatten()
+                        .map(Data::scalar)
+                };
+                let nullcmd = configured(self, "NULLCMD");
                 if self.options.contains_id(opt!("cshnullcmd"))
                     || self.variables.get("NULLCMD").is_some_and(|p| p.unset)
                     || nullcmd.as_ref().is_some_and(Vec::is_empty)
@@ -2734,9 +2732,7 @@ impl<'a> Shell<'a> {
                     return Err(Fault::error("redirection with no command"));
                 }
                 let readcmd = if matches!(cmd.redirections.as_slice(), [r] if r.operator == "<") {
-                    self.get("READNULLCMD")
-                        .map(Data::scalar)
-                        .filter(|v| !v.is_empty())
+                    configured(self, "READNULLCMD").filter(|v| !v.is_empty())
                 } else {
                     None
                 };
@@ -3632,7 +3628,7 @@ impl<'a> Shell<'a> {
                 .get("FUNCNEST")
                 .and_then(|v| v.to_str()?.parse().ok())
         };
-        if self.calls >= limit.unwrap_or(500).min(500) {
+        if self.calls >= limit.unwrap_or(params::FUNCNEST).min(params::FUNCNEST) {
             let sourced_or_trapped = self
                 .eval_context
                 .iter()
