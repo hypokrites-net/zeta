@@ -270,7 +270,7 @@ impl Shell<'_> {
             }
         }
     }
-    fn has_trap_function(&self, sig: &str) -> bool {
+    pub(super) fn has_trap_function(&self, sig: &str) -> bool {
         if !self.functions.has_traps() {
             return false;
         }
@@ -611,6 +611,19 @@ impl Shell<'_> {
             self.jump = jump;
         } else {
             self.last = code;
+        }
+        // The status that TRAPEXIT returns is that of what ends, unless it is
+        // a shell that reads a file.
+        if sig == "EXIT" {
+            self.exit_trap_status = returned.then_some(code);
+            let counts = self.subshell_level != 0
+                || self
+                    .eval_context
+                    .first()
+                    .is_some_and(|name| name == "cmdarg");
+            if returned && counts && matches!(jump, None | Some(Jump::Return)) {
+                self.last = code;
+            }
         }
         true
     }

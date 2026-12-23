@@ -304,6 +304,23 @@ fn nested_compound_commands_fit_the_main_stack() {
     check(out, 0, b"bottom\n");
 }
 
+/// A line that history expansion changed is shown before it runs, also when
+/// the standard error is no terminal.
+#[test]
+fn an_expanded_line_is_shown() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("lines");
+    fs::write(&path, "PS1= PS2=\nprint a b\nprint !!\n").unwrap();
+    let out = shell_command()
+        .args(["-f", "-i", "+o", "zle", "+o", "promptsp", "+o", "promptcr"])
+        .stdin(fs::File::open(&path).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"a b\nprint a b\n");
+    let shown = String::from_utf8_lossy(&out.stderr);
+    assert!(shown.ends_with("print print a b\n"), "{shown}");
+}
+
 #[test]
 fn funcnest_stops_command_script_stdin_and_sh_emulation() {
     let dir = tempdir().unwrap();

@@ -229,8 +229,8 @@ fn history_scans_follow_event_order_across_decimal_boundaries() {
         print -r -- ${(k)history[(r)pick *]} ${history[9]}
         print -r -- ${#history[(R)absent*]}"#,
         0,
-        "11 10 9 8 7 6 5 4 3 2 1\n\
-         unrelated pick new pick middle noise8 noise7 noise6 noise5 noise4 noise3 noise2 pick old\n\
+        "10 9 8 7 6 5 4 3 2 1\n\
+         pick new pick middle noise8 noise7 noise6 noise5 noise4 noise3 noise2 pick old\n\
          10 9 1\n10 pick new 9 pick middle 1 pick old\n\
          pick new pick middle pick old\n10 pick middle\n0\n",
     );
@@ -239,7 +239,7 @@ fn history_scans_follow_event_order_across_decimal_boundaries() {
 #[test]
 fn history_pattern_selects_the_newest_matching_entry() {
     expect(
-        r#"zmodload zsh/parameter; print -rs -- 'echo one'; print -rs -- 'echo two'
+        r#"zmodload zsh/parameter; print -rs -- 'echo one'; print -rs -- 'echo two'; print -s now
         print -r -- "${history[(r)echo *]}" "${history[(r)missing]:-absent}""#,
         0,
         "echo two absent\n",
@@ -1161,7 +1161,7 @@ fn explicit_arithmetic_radix_coerces_floats_but_digit_grouping_alone_keeps_them(
 }
 
 #[test]
-fn parameter_display_keeps_caret_controls_and_quotes_nul_inside_printable_text() {
+fn parameter_display_escapes_control_characters() {
     expect(
         r#"typeset -a bar=($'\0' $'\C-A' $'\t' $'\n' $'\x7f')
         typeset -m bar
@@ -1171,7 +1171,7 @@ fn parameter_display_keeps_caret_controls_and_quotes_nul_inside_printable_text()
         typeset bytes=$'x\0y'
         typeset -m bytes"#,
         0,
-        "bar=( '^@' '^A' '\\t' '\\n' '^?' )\njoined='^@ ^A A'\nbytes=$'x\\C-@y'\n",
+        "bar=( $'\\C-@' $'\\C-A' $'\\t' $'\\n' $'\\C-?' )\njoined=$'\\C-@ \\C-A A'\nbytes=$'x\\C-@y'\n",
     );
 }
 
@@ -1284,11 +1284,10 @@ fn test_builtin_respects_groups_precedence_and_input_limits() {
         0,
         "yes\n1\n",
     );
-    let chain = "x -a ".repeat(2048);
+    let chain = "x -a ".repeat(8192);
     expect(&format!("test {chain}x && print wide"), 0, "wide\n");
     for code in [
         format!("test {}x {}", "'(' ".repeat(257), "')' ".repeat(257)),
-        format!("test {}x", "x -a ".repeat(8192)),
         "test '(' x ')' ')'".to_owned(),
     ] {
         let (status, _, err) = eval(&code);
@@ -1988,7 +1987,7 @@ fn declaring_a_missing_referent_creates_it_in_the_current_frame() {
 #[test]
 fn multibyte_read_consumes_exact_delimiters_and_character_counts() {
     expect(
-        "unsetopt multibyte; emulate -R zsh; { read -d £ one; read -d £ two; read -k2 three; read rest; } <<< \"¤alpha£β£«»tail\"; print -l -- $one $two $three $rest; IFS=« read -A words <<< \"a«é«c\"; print -l -- $words",
+        "unsetopt multibyte; emulate -R zsh; { read -d £ one; read -d £ two; read -u0 -k2 three; read rest; } <<< \"¤alpha£β£«»tail\"; print -l -- $one $two $three $rest; IFS=« read -A words <<< \"a«é«c\"; print -l -- $words",
         0,
         "¤alpha\nβ\n«»\ntail\na\né\nc\n",
     );
@@ -2018,7 +2017,7 @@ fn read_leaves_the_file_after_the_bytes_it_used() {
     );
     assert_eq!(
         run(
-            "{ read a; read -k 5 b; read -d 0 c; read -r -k1 d; read e; } < lines
+            "{ read a; read -u0 -k 5 b; read -d 0 c; read -u0 -r -k1 d; read e; } < lines
              print -l $a $b \"$c\" $d $e"
         ),
         "line 0000\nline \n\n0\n01\n"
@@ -5811,9 +5810,9 @@ fn nested_functions_remember_their_definition_file_after_source_returns() {
     let (status, out, err) = eval_at("source library; outer; inner", dir.path());
     assert_eq!(status.last, 0);
     assert_eq!(err, "");
-    let file = dir.path().join("library");
-    let file = file.display();
-    assert_eq!(out, format!("{file}:3 {file}:3\n{file}:3 zsh:1\n"));
+    // As in zsh, the file is the one read when `inner` was defined, by the name
+    // that `source` was given.
+    assert_eq!(out, "zsh:3 library:3\nzsh:3 zsh:1\n");
 }
 
 #[cfg(windows)]

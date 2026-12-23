@@ -874,9 +874,9 @@ impl Shell<'_> {
             if flags.contains(&b'L') {
                 out.write_all(b"hash ")?;
             }
-            out.write_all(&expansion::quote_bytes(name))?;
+            out.write_all(&params::declaration_word(name))?;
             out.write_all(b"=")?;
-            out.write_all(&expansion::quote_bytes(value))?;
+            out.write_all(&params::declaration_word(value))?;
             out.write_all(b"\n")?;
             Ok(())
         };

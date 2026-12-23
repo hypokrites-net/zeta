@@ -2147,10 +2147,7 @@ impl Shell<'_> {
                     })
                     .collect()
             }
-            "HISTCMD" => self
-                .active_event
-                .unwrap_or(self.history.number + 1)
-                .to_string(),
+            "HISTCMD" => self.history_number().to_string(),
             "LINENO" => self.line.to_string(),
             "PPID" => self.parent_pid.to_string(),
             "TTYIDLE" => tty_idle().map_or_else(|| "-1".into(), |seconds| seconds.to_string()),
@@ -3047,6 +3044,11 @@ impl Shell<'_> {
                 param.numeric_value = None;
             }
             if let Data::Association(old) = &param.data {
+                if matches!(data, Data::Scalar(_)) && self.options.contains_id(opt!("ksharrays")) {
+                    return Err(Fault::ends_list(format!(
+                        "{name}: attempt to set associative array to scalar"
+                    )));
+                }
                 let pairs = data.fields();
                 if !pairs.len().is_multiple_of(2) {
                     return Err(Fault::ends_list(
@@ -3267,15 +3269,17 @@ fn named_directory_path(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {
-    if !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|b| !b.is_ascii_control() && !b" \t\n\\'\"`$*?[](){}|;&<>!#~^=".contains(b))
-    {
-        return bytes.to_vec();
-    }
     if bytes.is_empty() {
         return b"''".into();
+    }
+    if let Some(nice) = functions::nice_quote(bytes, false) {
+        return nice;
+    }
+    if !bytes
+        .iter()
+        .any(|b| b" \\'\"`$*?[](){}|;&<>!#~^=".contains(b))
+    {
+        return bytes.to_vec();
     }
     // As quotedzputs writes it: without empty quotes beside a quote.
     let mut out = Vec::new();
@@ -3490,9 +3494,26 @@ impl Parameter {
         }
         out
     }
-    pub fn assignment_text(&self, name: &str, one_per_line: bool, display: bool) -> Vec<u8> {
+    /// How a value is laid out, as `${(t)x}` and `$parameters` name it.
+    pub fn push_layout(&self, text: &mut String) {
+        if let Some(j) = &self.justification {
+            if j.left {
+                text.push_str("-left");
+            }
+            if j.zero {
+                text.push_str("-right_zeros");
+            } else if !j.left {
+                text.push_str("-right_blanks");
+            }
+        }
+        if let Some(upper) = self.case {
+            text.push_str(if upper { "-upper" } else { "-lower" });
+        }
+    }
+    /// `shown`: the parameter was asked for by its name, so a hidden value shows too.
+    pub fn assignment_text(&self, name: &str, one_per_line: bool, shown: bool) -> Vec<u8> {
         let mut out = name.as_bytes().to_vec();
-        if self.unset || self.hide_value && !display {
+        if self.unset || self.hide_value && !shown {
             return out;
         }
         out.push(b'=');
@@ -3502,52 +3523,17 @@ impl Parameter {
             out.extend(n.integer().to_string().bytes());
             return out;
         }
-        let word = |v: &[u8]| {
-            // A NUL between printable bytes is a $'...' \C-@ escape. Any other
-            // control, including a value that is only NUL, stays in the caret
-            // form so a later listing can show '^@' and '\t'.
-            if !display && v.contains(&0) {
-                return expansion::dollar_quote(v, true);
-            }
-            if display
-                && v.contains(&0)
-                && v.iter().any(|b| !b.is_ascii_control())
-                && v.iter().all(|b| *b == 0 || !b.is_ascii_control())
-            {
-                return expansion::dollar_quote(v, true);
-            }
-            let quoted = declaration_word(v);
-            if !display {
-                return quoted;
-            }
-            let mut text = vec![];
-            for b in quoted {
-                match b {
-                    b'\t' => text.extend(b"\\t"),
-                    b'\n' => text.extend(b"\\n"),
-                    127 => text.extend(b"^?"),
-                    0..32 => text.extend([b'^', b + 64]),
-                    _ => text.push(b),
-                }
-            }
-            text
-        };
+        let word = declaration_word;
         let items = match &self.data {
             Data::Scalar(v) => {
                 out.extend(word(v));
                 return out;
             }
             Data::Array(v) => v.iter().map(|v| word(v)).collect::<Vec<_>>(),
-            Data::Association(map) => {
-                let mut items: Vec<_> = map.sorted_iter().collect();
-                if display {
-                    items.sort_by_key(|(k, _)| k.first().is_some_and(u8::is_ascii_control));
-                }
-                items
-                    .into_iter()
-                    .map(|(k, v)| [&b"["[..], &word(k), b"]=", &word(v)].concat())
-                    .collect()
-            }
+            Data::Association(map) => map
+                .sorted_iter()
+                .map(|(k, v)| [&b"["[..], &word(k), b"]=", &word(v)].concat())
+                .collect(),
         };
         out.push(b'(');
         if items.is_empty() && !one_per_line {

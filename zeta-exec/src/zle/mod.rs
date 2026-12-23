@@ -858,11 +858,14 @@ impl Shell<'_> {
         expand: impl FnOnce(&mut Prompt<'_>) -> String,
     ) -> String {
         let attributes = std::mem::take(&mut self.prompt_attributes);
-        let (text, attributes) = self.with_prompt(false, columns, fds, |prompt| {
+        let (text, attributes, shown) = self.with_prompt(false, columns, fds, |prompt| {
             prompt.attributes = attributes.into();
-            (expand(prompt), prompt.attributes.take())
+            let text = expand(prompt);
+            let shown = prompt.eval_lines.as_ref().map_or(0, std::cell::Cell::get);
+            (text, prompt.attributes.take(), shown)
         });
         self.prompt_attributes = attributes;
+        self.line = self.line.saturating_sub(shown);
         text
     }
     fn with_prompt<T>(
@@ -916,7 +919,7 @@ impl Shell<'_> {
             })
             .or_else(|| hlgroups.then(|| self.hlgroups.0.clone()));
         // Inside eval with EVAL_LINENO, %I is one past the file_location line
-        // (zsh 5.9.3) while %i is the body line less one; LINENO stays 1-based.
+        // (zsh 5.9.3), and takes one from the line that a later %i shows.
         let (source_file, located_line) = self.file_location(self.line);
         let in_eval = self.name == "(eval)";
         let mut prompt = Prompt {
@@ -940,11 +943,8 @@ impl Shell<'_> {
             autoload_nearcolor: None,
             terminal: None,
             context: &context,
-            line: if in_eval {
-                self.line.saturating_sub(1)
-            } else {
-                self.line
-            },
+            line: self.line,
+            eval_lines: in_eval.then(std::cell::Cell::default),
             event: self.history.number,
             bang: self.options.contains("promptbang"),
             literal_percent: !self.options.contains("promptpercent"),
@@ -2086,10 +2086,13 @@ impl Shell<'_> {
                 editor.insert(" ");
             }
             let line: String = editor.line.text.iter().collect();
-            match state
-                .history
-                .expand_input(line.as_bytes(), false, &state.cwd, comments)
-            {
+            match state.history.expand_input(
+                line.as_bytes(),
+                false,
+                &state.cwd,
+                comments,
+                &mut Vec::new(),
+            ) {
                 Ok(expansion) if expansion.changed => {
                     let remaining = editor.line.text.len() - editor.line.cursor;
                     editor.line.text = String::from_utf8_lossy(&expansion.line).chars().collect();
