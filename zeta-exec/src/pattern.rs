@@ -473,11 +473,17 @@ impl Parser<'_> {
                 _ => Node::Atom(Atom::Literal(self.chars[self.at - 1]), *flags),
             };
             if self.extended && !disabled(self.disabled, '#') && self.eat('#') {
+                if matches!(node, Node::Star) {
+                    return None;
+                }
                 node = Node::Repeat(Box::new(node), self.eat('#'));
             } else if self.extended
                 && !disabled(self.disabled, '#')
                 && self.chars[self.at..].starts_with(&[Scalar('('), Scalar('#'), Scalar('c')])
             {
+                if matches!(node, Node::Star) {
+                    return None;
+                }
                 self.at += 3;
                 let min = self.decimal();
                 let max = if self.eat(',') {

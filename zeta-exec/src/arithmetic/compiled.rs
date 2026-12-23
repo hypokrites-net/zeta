@@ -3,7 +3,7 @@
 //! A tree says what the parser in the parent module would do with the same
 //! text, step by step and in the same order. Only a text that cannot fail to
 //! parse gets one, so the parser still words every syntax error, and it still
-//! handles what needs more than numbers and parameters (functions, output
+//! handles what needs more than numbers, parameters and functions (output
 //! formats, character codes, `$?`). A tree depends on the text, on
 //! C_PRECEDENCES and on whether the text still has its `$`, and the store
 //! compares all three. Everything else is looked up again on each evaluation:
@@ -102,7 +102,31 @@ impl Op {
             _ => return None,
         })
     }
+
+    /// The same when one of them is floating point.
+    #[inline]
+    fn floats(self, a: f64, b: f64) -> Option<Number> {
+        let truth = |t: bool| Int(i64::from(t));
+        Some(match self {
+            Self::Add => Float(a + b),
+            Self::Sub => Float(a - b),
+            Self::Mul => Float(a * b),
+            Self::Div => Float(a / b),
+            Self::Rem => Float(a % b),
+            Self::Less => truth(a < b),
+            Self::Greater => truth(a > b),
+            Self::LessEqual => truth(a <= b),
+            Self::GreaterEqual => truth(a >= b),
+            Self::Equal => truth(a == b),
+            Self::NotEqual => truth(a != b),
+            _ => return None,
+        })
+    }
 }
+
+/// A piece of the text. Behind it stands the number of a `$` form, if one
+/// follows.
+type Piece = (Box<str>, Option<usize>);
 
 /// A parameter, with or without a subscript.
 struct Place {
@@ -113,10 +137,17 @@ struct Place {
 }
 
 struct Index {
-    /// The parameter with its subscript as written, for associations. Each
-    /// piece ends in the number of a `$` form, if one follows it.
-    text: Vec<(Box<str>, Option<usize>)>,
+    /// The parameter with its subscript as written, for associations.
+    text: Vec<Piece>,
     value: Node,
+}
+
+/// A math function with its arguments.
+struct Call {
+    name: Box<str>,
+    /// All of it as written, for messages and functions that take a text.
+    text: Vec<Piece>,
+    arguments: Vec<Node>,
 }
 
 /// What a place is once its subscript is known.
@@ -133,6 +164,7 @@ enum Node {
     /// What `$name` stood for when the evaluation began.
     Substituted(usize),
     Value(Place),
+    Call(Box<Call>),
     Negate(Box<Node>),
     Not(Box<Node>),
     Complement(Box<Node>),
@@ -305,6 +337,9 @@ impl Compiler<'_> {
             if name.eq_ignore_ascii_case("inf") || name.eq_ignore_ascii_case("nan") {
                 return None;
             }
+            if text[end..].starts_with('(') {
+                return self.call(name, depth);
+            }
             let mut index = None;
             if text[end..].starts_with('[') {
                 let start = end + 1;
@@ -330,15 +365,8 @@ impl Compiler<'_> {
                 if self.at() != begin + end - 1 {
                     return None;
                 }
-                let mut pieces = vec![];
-                let mut from = begin;
-                for (place, dollar) in &self.places[first..] {
-                    pieces.push((self.text[from..place.start].into(), Some(*dollar)));
-                    from = place.end;
-                }
-                pieces.push((self.text[from..begin + end].into(), None));
                 index = Some(Box::new(Index {
-                    text: pieces,
+                    text: self.pieces(first, begin, begin + end),
                     value,
                 }));
             }
@@ -380,6 +408,44 @@ impl Compiler<'_> {
         let (number, base) = constant(literal, self.rest, false, true).ok()?;
         self.based |= base.is_some();
         Some(Term::Node(Node::Number(number, base)))
+    }
+
+    /// The text of a range, whose `$` forms begin with number `first`.
+    fn pieces(&self, first: usize, begin: usize, end: usize) -> Vec<Piece> {
+        let mut pieces = vec![];
+        let mut from = begin;
+        for (place, dollar) in &self.places[first..] {
+            pieces.push((self.text[from..place.start].into(), Some(*dollar)));
+            from = place.end;
+        }
+        pieces.push((self.text[from..end].into(), None));
+        pieces
+    }
+
+    fn call(&mut self, name: &str, depth: usize) -> Option<Term> {
+        // These take their argument as a text without being told to.
+        if matches!(name, "rand48" | "length") {
+            return None;
+        }
+        let first = self.places.len();
+        let begin = self.at();
+        self.rest = &self.rest[name.len() + 1..];
+        let mut arguments = vec![];
+        if !skip(self.rest).starts_with(')') {
+            loop {
+                arguments.push(self.term(2, depth + 1)?.node());
+                let Some(tail) = skip(self.rest).strip_prefix(',') else {
+                    break;
+                };
+                self.rest = tail;
+            }
+        }
+        self.rest = skip(self.rest).strip_prefix(')')?;
+        Some(Term::Node(Node::Call(Box::new(Call {
+            name: name.into(),
+            text: self.pieces(first, begin, self.at()),
+            arguments,
+        }))))
     }
 
     /// A `$` form that stands alone, so that its text is one operand.
@@ -752,18 +818,58 @@ impl<'s> Evaluator<'_, 's> {
     fn operand<'t>(&self, place: &'t Place, reached: Reached) -> Operand<'t> {
         Operand::Variable(match (reached, &place.index) {
             (Reached::Element(n), _) => format!("{}[{n}]", place.name).into(),
-            (Reached::Key, Some(index)) => {
-                let mut text = String::new();
-                for (piece, dollar) in &index.text {
-                    text.push_str(piece);
-                    if let Some(i) = dollar {
-                        text.push_str(&self.dollars[*i].to_string());
-                    }
-                }
-                text.into()
-            }
+            (Reached::Key, Some(index)) => self.text(&index.text),
             _ => (*place.name).into(),
         })
+    }
+
+    fn text<'t>(&self, pieces: &'t [Piece]) -> std::borrow::Cow<'t, str> {
+        if let [(whole, None)] = pieces {
+            return (**whole).into();
+        }
+        let mut text = String::new();
+        for (piece, dollar) in pieces {
+            text.push_str(piece);
+            if let Some(i) = dollar {
+                text.push_str(&self.dollars[*i].to_string());
+            }
+        }
+        text.into()
+    }
+
+    fn call(&mut self, call: &Call) -> Outcome {
+        let name = &*call.name;
+        let text = self.text(&call.text);
+        if self
+            .shell
+            .math_functions
+            .get(name)
+            .is_some_and(|f| f.string)
+        {
+            let argument = text[name.len() + 1..text.len() - 1].as_bytes().to_vec();
+            let result = self.shell.call_math(name, &[argument], &text);
+            return self.outcome(result);
+        }
+        // Hardly a function takes more.
+        let mut few = [Int(0); 2];
+        let mut many = vec![];
+        let count = call.arguments.len();
+        for (i, argument) in call.arguments.iter().enumerate() {
+            let n = some!(self.eval(argument)).number();
+            if count <= few.len() {
+                few[i] = n;
+            } else {
+                many.push(n);
+            }
+        }
+        let arguments = few.get(..count).unwrap_or(&many);
+        let result = if self.shell.math_functions.contains_key(name) {
+            let texts: Vec<_> = arguments.iter().map(|n| n.text().into_bytes()).collect();
+            self.shell.call_math(name, &texts, &text)
+        } else {
+            self.shell.math_function(name, arguments, &text)
+        };
+        self.outcome(result)
     }
 
     fn read(&mut self, place: &Place, reached: Reached) -> Outcome {
@@ -811,7 +917,7 @@ impl<'s> Evaluator<'_, 's> {
             && last_base().is_none()
             && let Some(n) = self.shell.set_plain_number(&place.name, n)
         {
-            return Outcome::integer(n);
+            return n.into();
         }
         let operand = self.operand(place, reached);
         let result = self.parser().set(&operand, n, true);
@@ -824,6 +930,12 @@ impl<'s> Evaluator<'_, 's> {
             && let Some(n) = op.integers(left.bits as i64, right.bits as i64)
         {
             return Outcome::integer(n);
+        }
+        if left.kind == FLOAT || right.kind == FLOAT {
+            let (a, b) = (left.number().float(), right.number().float());
+            if let Some(n) = op.floats(a, b) {
+                return n.into();
+            }
         }
         let result = left.number().binary(op.text(), right.number());
         self.outcome(result)
@@ -870,6 +982,7 @@ impl<'s> Evaluator<'_, 's> {
                 let reached = reach!(place);
                 self.read(place, reached)
             }
+            Node::Call(call) => self.call(call),
             Node::Negate(node) => match some!(self.eval(node)).number() {
                 Float(f) => Float(-f).into(),
                 Int(i) => Outcome::integer(i.wrapping_neg()),
@@ -955,7 +1068,7 @@ impl<'s> Evaluator<'_, 's> {
 impl Shell<'_> {
     /// Give a number to a parameter that is nothing but its table entry. None
     /// when an attribute, an option or the lack of a value asks for more.
-    fn set_plain_number(&mut self, name: &str, n: Number) -> Option<i64> {
+    fn set_plain_number(&mut self, name: &str, n: Number) -> Option<Number> {
         for option in [
             opt!("warnnestedvar"),
             opt!("allexport"),
@@ -976,9 +1089,17 @@ impl Shell<'_> {
                 && p.justification.is_none_or(|j| j.width != 0)
                 && match p.number {
                     Numeric::None => matches!(n, Int(_)),
-                    number => number == Numeric::Integer(10),
+                    Numeric::Integer(base) => base == 10,
+                    Numeric::Fixed(_) | Numeric::Scientific(_) => n.float().is_finite(),
                 }
         })?;
+        if matches!(p.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
+            p.numeric_value = Some(Float(n.float()));
+            if let Data::Scalar(bytes) = &mut p.data {
+                p.number.write_float(n.float(), bytes);
+            }
+            return Some(n);
+        }
         let value = n.integer();
         if p.number != Numeric::None {
             p.numeric_value = Some(Int(value));
@@ -986,7 +1107,7 @@ impl Shell<'_> {
         if let Data::Scalar(bytes) = &mut p.data {
             write_decimal(bytes, value);
         }
-        Some(value)
+        Some(Int(value))
     }
 
     /// The number that a `$` form puts into an expression.
@@ -1082,13 +1203,52 @@ mod tests {
             "~x ** 2 && !y || z",
             "0x1f + 16#ff + 1.5e3 + 0",
             "x &&= y",
+            "s += sqrt(i)",
+            "f() + g(1, (a, b), $x) * h( x = 2 )",
         ] {
             assert!(compile(text, false, true).is_some(), "{text}");
         }
         for text in [
-            "f(1)", "010", "[#16] x", "##a", "#x", "x +", "1 = x", "$x[1]", "$x:h", "a[1,2]",
-            "a[(i)x]", "a[]", "inf", "NaN", "x y", "(x", "$#-", "$x$y", "${x}5", "${x}.5", "$1#7",
-            "$x{", "1$x", "$(x)", "x ? y", "x++y", "\"x\"", "é", "$SECONDS", "$?", "?",
+            "f(1",
+            "f(1,)",
+            "f(1 2)",
+            "f(1)++",
+            "f (1)",
+            "a[1](2)",
+            "rand48()",
+            "length(x)",
+            "inf(1)",
+            "f(010)",
+            "010",
+            "[#16] x",
+            "##a",
+            "#x",
+            "x +",
+            "1 = x",
+            "$x[1]",
+            "$x:h",
+            "a[1,2]",
+            "a[(i)x]",
+            "a[]",
+            "inf",
+            "NaN",
+            "x y",
+            "(x",
+            "$#-",
+            "$x$y",
+            "${x}5",
+            "${x}.5",
+            "$1#7",
+            "$x{",
+            "1$x",
+            "$(x)",
+            "x ? y",
+            "x++y",
+            "\"x\"",
+            "é",
+            "$SECONDS",
+            "$?",
+            "?",
         ] {
             assert!(compile(text, false, true).is_none(), "{text}");
         }
@@ -1142,6 +1302,99 @@ mod tests {
         for name in ["i", "REPLY", "total_2", "_x"] {
             assert!(own::plain_name(name), "{name}");
         }
+    }
+
+    /// Each body runs three times: the first time by the parser and then by
+    /// a tree, or always by the parser.
+    #[test]
+    fn floats_and_functions_answer_as_the_parser_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let prelude = "zmodload zsh/mathfunc; float s=0.5 t; float -E 3 e=1; integer i=2 n; a=(4 9)
+            typeset -A h=(k 16); functions -M twice 1 1 two; two() { (( $1 * 2 )) }
+            functions -M any 0 -1 all; all() { print any $#: $*; (( $# )) }
+            functions -Ms raw 1 1 text; text() { print raw $1; true }
+            functions -M grow 0 0 more; more() { (( i += 10, 1 )) }
+            for ((k = 0; k < 3; k++)); do ";
+        for body in [
+            "((s += sqrt(i))); print $s; typeset -p s",
+            "((t = s * 3 - i / 4.0)); print $t $((t)) $((s / 3))",
+            "((e *= 12.5)); print $e $((e)) $((e + 1)); typeset -p e",
+            "((e = 1e-7 / (k + 1))); print $e; ((e = -12345678.9)); print $e",
+            "((s = 1.0 / 0)); print $s; ((s = -s)); print $s; ((s = 0 / 0.0)); print $s",
+            "((s++, ++s, s--)); print $s $((s++)) $((--s)) $((-s)) $((!s)) $((~s))",
+            "print $((s < i)) $((s > 0.5)) $((s <= .5)) $((s >= i)) $((s == 0.5)) $((s != 0.5))",
+            "print $((7.5 % i)) $((2.0 ** 3)) $((i ** 0.5)) $((s && i)) $((s ^^ i)) $((7.9 & 3))",
+            "print $((s = i)) $s; print $((s += 1)) $s; print $((n = 2.9)) $n $((s = -0.0)) $s",
+            "print $((atan(1, 2))) $((atan(1))) $((int(s * 9))) $((abs(-i))) $((hypot(a[1], a[2])))",
+            "print $((sqrt(h[k]))) $((sqrt($i) + sqrt(${#a}))) $((sqrt(sqrt(16) + 0)))",
+            "print $((twice(s))) $((twice(i + 1))) $((any())) $((any(1, 2.5, s, k)))",
+            "print $((raw(i  +  1))) $((raw($i,2)))",
+            "print $((0 && twice(1))) $((1 ? 2 : grow())) $i $((grow() + i)) $i",
+            "print $((sqrt(i = 9))) $i $((sqrt(i, i++))) $i",
+            "print $((sqrt())); print no",
+            "print $((sqrt($i, 2, 3))); print no",
+            "print $((nothing($i))); print no",
+            "print $((twice(1, $i))); print no",
+            "print $((s / 0)) $((sqrt(1 / 0))); print no",
+            "setopt forcefloat; print $((sqrt(4) + i)) $((7 / 2)); ((s = 3)); print $s",
+            "typeset -F 2 s; ((s += 1.005)); print $s; typeset -F 0 s; ((s += .5)); print $s",
+            "typeset -R 6 s; ((s += 1.25)); print \"[$s]\"",
+            "readonly t; ((t = 1.5)); print no",
+            "export s; ((s += 1.5)); print $s; typeset -p s",
+            "f() { local -F s=1; ((s += sqrt(9))); print $s }; f; print $s",
+            "f() { ((new = sqrt(k))); print $new }; f; typeset -p new; unset new",
+            "print $((16#ff + sqrt(16#10))) $((n = sqrt(16#10))) $n",
+            "unset t; ((t = sqrt(2))); print $t; typeset -p t",
+        ] {
+            let script = format!("{prelude}{body}; done");
+            let run = || {
+                let (status, out, err) = eval_at(&script, dir.path());
+                (status.last, out, err)
+            };
+            let kept = run();
+            assert_eq!(kept, without_trees(run), "{body}");
+            assert!(!kept.1.is_empty() || !kept.2.is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_loop_over_floats_and_functions_is_parsed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let counts = || (EXPRESSION_PARSES.get(), SPELLED_OPERATORS.get());
+        let work = |rounds: usize| {
+            TREES.with_borrow_mut(Vec::clear);
+            let before = counts();
+            let script = format!(
+                "zmodload zsh/mathfunc; float s=0; for ((i = 1; i <= {rounds}; i++)); do
+                     ((s += sqrt(i) * 1.5)); done; print $((s > 1))"
+            );
+            let (status, out, err) = eval_at(&script, dir.path());
+            assert_eq!((status.last, &*out, &*err), (0, "1\n", ""));
+            let after = counts();
+            (after.0 - before.0, after.1 - before.1)
+        };
+        assert_eq!(work(400), work(4));
+    }
+
+    /// The parameter is changed where it lies: its text keeps its memory.
+    #[test]
+    fn a_float_is_written_in_place() {
+        let mut state = crate::new_runtime("zsh", std::env::temp_dir(), &[]);
+        let text = |state: &crate::Runtime| match &state.variables.get("s").unwrap().data {
+            Data::Scalar(bytes) => (bytes.as_ptr(), String::from_utf8(bytes.clone()).unwrap()),
+            _ => unreachable!(),
+        };
+        let run = |state: &mut crate::Runtime, script| {
+            crate::session::run_script(script, "test", state, crate::Descriptors::new());
+        };
+        run(
+            &mut state,
+            "float s=1.5; for i in 1 2 3; do ((s = s + 1)); done",
+        );
+        let (place, value) = text(&state);
+        assert_eq!(value, "4.500000000e+00");
+        run(&mut state, "for i in 1 2 3; do ((s = s + 1)); done");
+        assert_eq!(text(&state), (place, "7.500000000e+00".to_owned()));
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub(super) struct Variables(Option<Arc<Table>>);
 #[derive(Clone)]
 struct Table {
     len: usize,
+    /// `FPATH` while nothing has set, changed or removed it.
+    fpath: Option<Arc<fpath::Preset>>,
     /// As many as a power of two.
     buckets: Vec<Arc<Vec<Entry>>>,
 }
@@ -42,6 +44,7 @@ impl Table {
     fn new(buckets: usize) -> Self {
         Self {
             len: 0,
+            fpath: None,
             buckets: vec![Arc::default(); buckets],
         }
     }
@@ -61,6 +64,9 @@ impl Table {
         Arc::make_mut(&mut self.buckets[bucket]).push(entry);
         self.len += 1;
     }
+    fn preset(&self, name: &str) -> Option<&Arc<fpath::Preset>> {
+        self.fpath.as_ref().filter(|_| name == "FPATH")
+    }
     fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.buckets.iter().flat_map(|bucket| bucket.iter())
     }
@@ -72,8 +78,10 @@ impl Variables {
     }
     fn shared(&self, name: &str) -> Option<&Arc<Parameter>> {
         let table = self.0.as_deref()?;
-        let (bucket, at) = table.find(name)?;
-        Some(&table.buckets[bucket][at].value)
+        match table.find(name) {
+            Some((bucket, at)) => Some(&table.buckets[bucket][at].value),
+            None => table.preset(name).map(|preset| preset.parameter().1),
+        }
     }
     /// A set parameter of the script's own, whose value is its entry here.
     pub(super) fn own(&self, name: &str) -> Option<&Parameter> {
@@ -83,18 +91,47 @@ impl Variables {
         (entry.own && entry.value.stands_alone()).then_some(&*entry.value)
     }
     pub(super) fn contains_key(&self, name: &str) -> bool {
-        self.get(name).is_some()
+        self.0
+            .as_ref()
+            .is_some_and(|table| table.find(name).is_some() || table.preset(name).is_some())
+    }
+    /// `FPATH` is the preset one until something else is stored.
+    pub(super) fn preset_fpath(&mut self, preset: Arc<fpath::Preset>) {
+        self.remove("FPATH");
+        Arc::make_mut(self.table()).fpath = Some(preset);
+    }
+    pub(super) fn fpath(&self) -> Option<&Arc<fpath::Preset>> {
+        self.0.as_ref()?.fpath.as_ref()
+    }
+    fn table(&mut self) -> &mut Arc<Table> {
+        self.0
+            .get_or_insert_with(|| Arc::new(Table::new(FEWEST_BUCKETS)))
     }
     pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
         self.iter().map(|(k, _)| k)
     }
     /// In the order of the names.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Parameter)> {
+        self.listed(self.fpath())
+    }
+    /// The same without a preset `FPATH` that was not searched for yet.
+    pub(super) fn known(&self) -> impl Iterator<Item = (&String, &Parameter)> {
+        self.listed(self.fpath().filter(|preset| preset.searched()))
+    }
+    fn listed<'v>(
+        &'v self,
+        preset: Option<&'v Arc<fpath::Preset>>,
+    ) -> impl Iterator<Item = (&'v String, &'v Parameter)> {
+        let preset = preset.map(|preset| {
+            let (name, value) = preset.parameter();
+            (name, value.as_ref())
+        });
         let mut all: Vec<_> = self
             .0
             .iter()
             .flat_map(|table| table.entries())
             .map(|e| (e.name.as_ref(), e.value.as_ref()))
+            .chain(preset)
             .collect();
         all.sort_unstable_by_key(|&(name, _)| name);
         all.into_iter()
@@ -103,9 +140,7 @@ impl Variables {
         self.put(name, Arc::new(value));
     }
     fn put(&mut self, name: String, value: Arc<Parameter>) -> Option<Arc<Parameter>> {
-        let table = self
-            .0
-            .get_or_insert_with(|| Arc::new(Table::new(FEWEST_BUCKETS)));
+        let table = self.table();
         let known = table.find(&name);
         let table = Arc::make_mut(table);
         if let Some((bucket, at)) = known {
@@ -114,10 +149,14 @@ impl Variables {
         }
         if table.len >= 4 * table.buckets.len() {
             let mut larger = Table::new(4 * table.buckets.len());
+            larger.fpath = table.fpath.take();
             for entry in table.entries() {
                 larger.add(entry.clone());
             }
             *table = larger;
+        }
+        if name == "FPATH" {
+            table.fpath = None;
         }
         let hash = name_hash(&name);
         let name = Arc::new(name);
@@ -130,12 +169,21 @@ impl Variables {
         None
     }
     pub(super) fn replace(&mut self, name: String, value: Parameter) -> Option<Parameter> {
+        self.store_preset(&name);
         self.put(name, Arc::new(value)).map(Arc::unwrap_or_clone)
     }
+    /// Give a preset `FPATH` an entry like that of any parameter.
+    fn store_preset(&mut self, name: &str) {
+        if let Some(preset) = self.0.as_ref().and_then(|table| table.preset(name)) {
+            let value = preset.parameter().1.clone();
+            self.put(name.to_owned(), value);
+        }
+    }
     pub(super) fn remove(&mut self, name: &str) {
-        if let Some(table) = &mut self.0
-            && let Some((bucket, at)) = table.find(name)
-        {
+        let Some(table) = &mut self.0 else { return };
+        if table.preset(name).is_some() {
+            Arc::make_mut(table).fpath = None;
+        } else if let Some((bucket, at)) = table.find(name) {
             let table = Arc::make_mut(table);
             Arc::make_mut(&mut table.buckets[bucket]).swap_remove(at);
             table.len -= 1;
@@ -167,6 +215,7 @@ impl Variables {
         name: &str,
         test: impl FnOnce(&Entry) -> bool,
     ) -> Option<&mut Parameter> {
+        self.store_preset(name);
         let table = self.0.as_mut()?;
         let (bucket, at) = table.find(name)?;
         if !test(&table.buckets[bucket][at]) {
@@ -205,6 +254,16 @@ impl Variables {
             })
             .collect();
         changed.sort_unstable_by_key(|e| &e.name);
+        if let Some(preset) = self.fpath()
+            && old
+                .fpath()
+                .is_none_or(|before| !Arc::ptr_eq(before, preset))
+        {
+            let (name, value) = preset.parameter();
+            if old.get(name) != Some(value) {
+                visit(name, value)?;
+            }
+        }
         changed
             .into_iter()
             .try_for_each(|e| visit(&e.name, &e.value))
@@ -872,6 +931,28 @@ pub(crate) enum Numeric {
     Integer(u32),
     Fixed(usize),
     Scientific(usize),
+}
+
+impl Numeric {
+    /// The text of a float parameter that holds this finite value.
+    pub(super) fn write_float(self, value: f64, text: &mut Vec<u8>) {
+        text.clear();
+        // Nothing is ever refused by a vector.
+        let _ = match self {
+            Self::Scientific(digits) => {
+                let _ = write!(text, "{value:.*e}", digits.saturating_sub(1));
+                let end = text.iter().rposition(|&b| b == b'e').unwrap_or(text.len());
+                let exponent = std::str::from_utf8(&text[end..])
+                    .ok()
+                    .and_then(|e| e.strip_prefix('e')?.parse::<i32>().ok())
+                    .unwrap_or(0);
+                text.truncate(end);
+                write!(text, "e{exponent:+03}")
+            }
+            Self::Fixed(digits) => write!(text, "{value:.digits$}"),
+            Self::None | Self::Integer(_) => unreachable!("not floating point"),
+        };
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -3012,20 +3093,17 @@ impl Shell<'_> {
                     Numeric::Integer(_) => arithmetic::Number::Int(n.integer()),
                     _ => arithmetic::Number::Float(n.float()),
                 });
-                let value = match param.number {
-                    Numeric::Integer(base) => self.integer_text(n.integer(), base, true),
-                    Numeric::Fixed(_) | Numeric::Scientific(_) if !n.float().is_finite() => {
-                        n.text()
+                data = Data::Scalar(match param.number {
+                    Numeric::Integer(base) => {
+                        self.integer_text(n.integer(), base, true).into_bytes()
                     }
-                    Numeric::Fixed(p) => format!("{:.*}", p, n.float()),
-                    Numeric::Scientific(p) => {
-                        let s = format!("{:.*e}", p.saturating_sub(1), n.float());
-                        let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
-                        format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap_or(0))
+                    _ if !n.float().is_finite() => n.text().into_bytes(),
+                    number => {
+                        let mut text = vec![];
+                        number.write_float(n.float(), &mut text);
+                        text
                     }
-                    Numeric::None => unreachable!(),
-                };
-                data = Data::Scalar(value.into_bytes());
+                });
             }
             match name {
                 "HISTSIZE" | "SAVEHIST" if !param.hide_special => {

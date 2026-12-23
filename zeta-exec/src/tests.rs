@@ -5698,7 +5698,7 @@ fn autoload_rechecks_an_automatic_fpath_entry() {
     let script = "fpath=(functions); autoload -Uz hello; hello";
     let mut state = new_runtime("zsh", dir.path().to_owned(), &[]);
     assert_eq!(eval_in(script, state.clone()).1, "loaded\n");
-    state.automatic_fpath = Arc::new(HashSet::from([lib]));
+    state.automatic_fpath = HashSet::from([lib]).into();
     let (status, out, err) = eval_in(script, state);
     assert_ne!(status.last, 0);
     assert!(out.is_empty());

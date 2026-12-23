@@ -489,7 +489,9 @@ impl Shell<'_> {
         }
     }
 
-    fn credentials_changed(&mut self) {
+    fn credentials_change(&mut self) {
+        // Whom the function directories must belong to is decided as at start.
+        self.automatic_fpath.settle();
         // An idle worker still has the old rights.
         #[cfg(any(windows, target_os = "linux"))]
         self.standby.clear();
@@ -506,9 +508,8 @@ impl Shell<'_> {
             let alone = self.isolate();
             let ids = self.credentials.clone().expect("checked above");
             if alone || self.isolation == Isolation::Own || !ids.rights() {
-                let dropped = drop_privileges(&*ids, &mut |message| warnings.push(message));
-                self.credentials_changed();
-                dropped
+                self.credentials_change();
+                drop_privileges(&*ids, &mut |message| warnings.push(message))
             } else {
                 // The shell that this one is a part of has not asked for it.
                 warnings.push(
@@ -553,7 +554,7 @@ impl Shell<'_> {
             let alone = self.isolate();
             let ids = self.credentials.clone().expect("checked above");
             if alone || !ids.rights() {
-                self.credentials_changed();
+                self.credentials_change();
                 match name {
                     "UID" => ids.setuid(id),
                     "EUID" => ids.seteuid(id),
@@ -601,7 +602,7 @@ impl Shell<'_> {
         if !self.isolate() && ids.rights() {
             return Err(failed("user ID", refused(user.uid)));
         }
-        self.credentials_changed();
+        self.credentials_change();
         // zsh does not look at the result. Nobody but root can set the list;
         // root must not hand on its own groups without a word.
         if let Err(error) = ids.initgroups(&user.name, user.gid)

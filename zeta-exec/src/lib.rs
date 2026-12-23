@@ -395,7 +395,7 @@ struct Runtime {
     no_cache: bool,
     pattern_cache: Arc<std::sync::Mutex<pattern::Cache>>,
     command_cache: commands::CommandTable,
-    automatic_fpath: Arc<HashSet<PathBuf>>,
+    automatic_fpath: fpath::Automatic,
     source_trace_fd: Option<Arc<std::fs::File>>,
     /// The `[[ ... ]]` trace text while a traced condition evaluates.
     cond_trace: Option<Vec<u8>>,
@@ -1171,26 +1171,24 @@ fn runtime_from_environment(
     for (key, value) in params::startup_specials(&environment, exe.as_deref()) {
         variables.insert(key.into(), value);
     }
-    let mut automatic_fpath = HashSet::new();
+    let mut automatic_fpath = HashSet::new().into();
     if environment.get("FPATH").is_none() {
-        let value = environment
+        if let Some(value) = environment
             .get("fpath")
             .or_else(|| environment.get("ZETA_FPATH"))
-            .map(std::ffi::OsStr::to_owned)
-            .unwrap_or_else(|| {
-                let path = fpath::discovered();
-                if !path.is_empty() {
-                    automatic_fpath.extend(env::split_paths(path));
-                }
-                path.clone()
-            });
-        variables.insert(
-            "FPATH".into(),
-            Parameter {
-                data: Data::Scalar(value.as_encoded_bytes().into()),
-                ..Default::default()
-            },
-        );
+        {
+            variables.insert(
+                "FPATH".into(),
+                Parameter {
+                    data: Data::Scalar(value.as_encoded_bytes().into()),
+                    ..Default::default()
+                },
+            );
+        } else {
+            let preset = Arc::new(fpath::Preset::default());
+            variables.preset_fpath(preset.clone());
+            automatic_fpath = fpath::Automatic::Preset(preset);
+        }
     }
     let clock = clock::HostClock::host();
     Runtime {
@@ -1198,7 +1196,7 @@ fn runtime_from_environment(
         no_cache: false,
         pattern_cache: Default::default(),
         command_cache: Default::default(),
-        automatic_fpath: Arc::new(automatic_fpath),
+        automatic_fpath,
         unhidden_specials: Default::default(),
         named_dirs: Default::default(),
         hlgroups: Default::default(),

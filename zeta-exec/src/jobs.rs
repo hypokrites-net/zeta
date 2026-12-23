@@ -84,7 +84,7 @@ struct WorkerState {
     options: builtins::ShellOptions,
     /// UID, EUID, GID and EGID
     ids: [u32; 4],
-    automatic_fpath: Arc<HashSet<PathBuf>>,
+    automatic_fpath: fpath::Automatic,
     history: history::History,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
     invocation_name: Vec<u8>,
@@ -365,7 +365,7 @@ impl WorkerState {
             }
             src.push(b'\n');
         }
-        for (name, p) in self.variables.iter() {
+        for (name, p) in self.variables.known() {
             if !params::identifier(name) {
                 continue;
             }
@@ -498,6 +498,23 @@ impl WorkerState {
         }
         Ok(src)
     }
+    /// Where the worker is to search for the function directories when it
+    /// needs them. The search is not made for its sake.
+    fn fpath_preset(&self) -> io::Result<Vec<u8>> {
+        let automatic = match &self.automatic_fpath {
+            fpath::Automatic::Preset(preset) if !preset.searched() => Some(preset),
+            _ => None,
+        };
+        let variable = self.variables.fpath().filter(|preset| !preset.searched());
+        let mut field = vec![];
+        if let Some(preset) = automatic.or(variable) {
+            field.extend([automatic.is_some(), variable.is_some()].map(u8::from));
+            for text in preset.origin() {
+                write_field(&mut field, text.as_encoded_bytes())?;
+            }
+        }
+        Ok(field)
+    }
     fn write(&self, file: &mut impl Write, async_signals: bool) -> Result<()> {
         for n in [
             self.shell_pid,
@@ -518,8 +535,9 @@ impl WorkerState {
             .filter(|s| !matches!(*s, b"interactive" | b"monitor" | b"zle"))
             .collect::<Vec<_>>()
             .join(&0);
-        let automatic_fpath = env::join_paths(self.automatic_fpath.iter())
+        let automatic_fpath = env::join_paths(self.automatic_fpath.known().into_iter().flatten())
             .map_err(|e| Fault::error(e.to_string()))?;
+        let fpath_preset = self.fpath_preset()?;
         let history = self.history.encode_entries()?;
         let mut definitions = Vec::new();
         let mut associations = Vec::new();
@@ -530,6 +548,7 @@ impl WorkerState {
             &self.argzero,
             &options,
             automatic_fpath.as_encoded_bytes(),
+            &fpath_preset,
             &history,
             &definitions,
             &associations,
@@ -608,6 +627,59 @@ mod worker_associations {
             .err()
             .unwrap();
         assert!(error.message.contains("simulated launch"));
+    }
+
+    /// A worker is told where to search. Neither its start nor a job for a
+    /// standby worker makes the shell itself search.
+    #[test]
+    fn a_worker_finds_the_function_directories_of_its_shell() {
+        let home = tempfile::tempdir().unwrap();
+        let mut parent =
+            Interactive::with_io(home.path().into(), Descriptors::new(), false).unwrap();
+        let sh = &mut parent.shell;
+        let run = |state: WorkerState, script: &[u8]| {
+            let mut packet = vec![0];
+            state.write(&mut packet, false).unwrap();
+            packet.extend_from_slice(script);
+            let mut file = crate::tests::tempfile().unwrap();
+            send_packet(&mut file, &packet).unwrap();
+            file.rewind().unwrap();
+            let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
+            execute_worker_with(9, fds, false).unwrap()
+        };
+        let give = |sh: &mut Shell<'_>| {
+            let preset = Arc::new(fpath::Preset::of_shell(OsStr::new("a"), OsStr::new("b")));
+            sh.variables.preset_fpath(preset.clone());
+            sh.automatic_fpath = fpath::Automatic::Preset(preset.clone());
+            preset
+        };
+        let preset = give(sh);
+        let field = WorkerState::capture(sh, false).fpath_preset().unwrap();
+        assert_eq!(field, b"\x01\x01\x01\0\0\0a\x01\0\0\0b");
+        // Nothing is found from "a" and "b", whatever this process would find.
+        let script = b"[[ ${+FPATH} = 1 && -z $FPATH ]] && return 21";
+        assert_eq!(run(WorkerState::capture(sh, false), script), 21);
+        assert!(!preset.searched());
+
+        let preset = give(sh);
+        sh.variables.insert(
+            "FPATH".into(),
+            Parameter {
+                data: Data::Scalar(b"given".to_vec()),
+                ..Default::default()
+            },
+        );
+        let state = WorkerState::capture(sh, false);
+        assert_eq!(state.fpath_preset().unwrap()[..2], [1, 0]);
+        assert_eq!(run(state, b"[[ $FPATH = given ]] && return 22"), 22);
+        assert!(!preset.searched());
+
+        // What is known goes along as it is.
+        let preset = give(sh);
+        assert_eq!(preset.parameter().1.data, Data::Scalar(vec![]));
+        let state = WorkerState::capture(sh, false);
+        assert!(state.fpath_preset().unwrap().is_empty());
+        assert_eq!(run(state, script), 21);
     }
 
     #[test]
@@ -1656,6 +1728,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let argzero = read_field(&mut bytes)?;
     let options = read_field(&mut bytes)?;
     let automatic_fpath = read_field(&mut bytes)?;
+    let mut fpath_preset = read_field(&mut bytes)?;
     let history = read_field(&mut bytes)?;
     let definitions = read_field(&mut bytes)?;
     let associations = read_field(&mut bytes)?;
@@ -1675,7 +1748,20 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     state.no_cache = no_cache;
     if !automatic_fpath.is_empty() {
         let paths = word::native(automatic_fpath).map_err(|e| io::Error::other(e.message))?;
-        state.automatic_fpath = Arc::new(env::split_paths(paths).collect());
+        state.automatic_fpath = env::split_paths(paths).collect::<HashSet<_>>().into();
+    }
+    if let Some((&[automatic, variable], origin)) = fpath_preset.split_first_chunk() {
+        fpath_preset = origin;
+        let mut text = || -> io::Result<_> {
+            word::native(read_field(&mut fpath_preset)?).map_err(|e| io::Error::other(e.message))
+        };
+        let preset = Arc::new(fpath::Preset::of_shell(text()?, text()?));
+        if automatic != 0 {
+            state.automatic_fpath = fpath::Automatic::Preset(preset.clone());
+        }
+        if variable != 0 {
+            state.variables.preset_fpath(preset);
+        }
     }
     state.worker = Some(env::current_exe()?);
     state.own_process_ids();

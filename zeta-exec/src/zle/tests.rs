@@ -2301,9 +2301,7 @@ fn queued_input_refills_standby_while_an_fd_handler_is_pending() {
     session.shell.worker = Some("unused".into());
     // Fail encoding before the launch syscall.
     session.shell.automatic_fpath =
-        Arc::new(std::collections::HashSet::from([std::path::PathBuf::from(
-            "invalid\"component",
-        )]));
+        std::collections::HashSet::from([std::path::PathBuf::from("invalid\"component")]).into();
     let mut term = Scripted::default();
     term.keys(b"x\r");
     assert_eq!(play(&mut session, &mut term, false).0, "x");
