@@ -937,7 +937,9 @@ mod listed {
             "{out:?}"
         );
         let (_, out, _) = call(
-            "RPROMPT=first; zle reset-prompt; zle -R; RPROMPT=; zle reset-prompt",
+            // Keep PS1 short so RPROMPT fits on the first row under an inherited
+            // multi-line prompt from the environment.
+            "PS1=; RPROMPT=first; zle reset-prompt; zle -R; RPROMPT=; zle reset-prompt",
             "abc",
             3,
             b"Q",

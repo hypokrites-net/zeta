@@ -219,7 +219,9 @@ fn terminal_integration_marks_commands_and_prompts() {
     let mut s = session();
     eval(
         &mut s,
-        ".term.extensions=( -query modkeys-xterm -cursor ); RPROMPT=r; POSTEDIT=end",
+        // A short PS1 keeps the right prompt on the first row; an inherited
+        // multi-line PS1 from the environment would push RPROMPT off the line.
+        "PS1=; .term.extensions=( -query modkeys-xterm -cursor ); RPROMPT=r; POSTEDIT=end",
     );
     let mut t = Scripted {
         queries: true,

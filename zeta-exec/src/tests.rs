@@ -2223,6 +2223,137 @@ fn hidden_local_path_array_leaves_path_alone() {
 }
 
 #[test]
+fn cdpath_is_tied_both_ways_like_path() {
+    // Recorded from zsh 5.9.3: `zsh -fc`.
+    expect(
+        "CDPATH=/usr:/var; print -r -- $cdpath; print $#cdpath",
+        0,
+        "/usr /var\n2\n",
+    );
+    expect(
+        "cdpath=(/a /b); print $CDPATH; CDPATH=; print $#cdpath",
+        0,
+        "/a:/b\n1\n",
+    );
+    expect(
+        "CDPATH=/outer; f() { local CDPATH=/inner; print -r -- $cdpath; }; f; print -r -- $cdpath",
+        0,
+        "/inner\n/outer\n",
+    );
+    expect(
+        "cdpath=(/a /b); unset CDPATH; print $+cdpath $+CDPATH; CDPATH=/x:/y; print -r -- $cdpath; unset cdpath; print $+CDPATH",
+        0,
+        "0 0\n/x /y\n0\n",
+    );
+    expect(
+        "cdpath=(/a /a /b); typeset -U cdpath; print $CDPATH; print -r -- $cdpath",
+        0,
+        "/a:/b\n/a /b\n",
+    );
+    expect("CDPATH=a:; print $#cdpath", 0, "2\n");
+    expect(
+        "cdpath=(); print $+CDPATH $#cdpath; cdpath+=(/b); print $CDPATH; CDPATH+=:/c; print -r -- $cdpath",
+        0,
+        "1 0\n/b\n/b /c\n",
+    );
+}
+
+#[test]
+fn colon_tied_arrays_keep_elements_with_colons() {
+    // Recorded from zsh 5.9.3: the array is kept; the scalar is joined from it.
+    expect(
+        r#"psvar=(12:30 b); print $#psvar $PSVAR; print -P "%1v|%2v""#,
+        0,
+        "2 12:30:b\n12:30|b\n",
+    );
+    expect(
+        "psvar[1]=a:b; psvar[2]=c; print -l $psvar; print $PSVAR",
+        0,
+        "a:b\nc\na:b:c\n",
+    );
+    expect("cdpath=(/a:b /c); print $#cdpath $CDPATH", 0, "2 /a:b:/c\n");
+    expect("fignore=(a:b); print $#fignore", 0, "1\n");
+}
+
+#[test]
+fn colon_tied_specials_are_set_empty_and_typed() {
+    expect(
+        "print ${+cdpath} ${+CDPATH} ${+psvar} ${+PSVAR} ${+fignore} ${+FIGNORE} ${+mailpath} ${+MAILPATH} ${+module_path} ${+MODULE_PATH}",
+        0,
+        "1 1 1 1 1 1 1 1 1 1\n",
+    );
+    expect(
+        "print ${(t)cdpath} ${(t)CDPATH} ${(t)psvar} ${(t)PSVAR} ${(t)fignore} ${(t)mailpath} ${(t)module_path}",
+        0,
+        "array-tied-special scalar-tied-special array-tied-special scalar-tied-special array-tied-special array-tied-special array-tied-special\n",
+    );
+    expect(
+        "typeset -p cdpath; typeset -p psvar; typeset -p PSVAR",
+        0,
+        "typeset -aT CDPATH cdpath=(  )\ntypeset -aT PSVAR psvar=(  )\ntypeset -T PSVAR psvar=(  )\n",
+    );
+}
+
+#[test]
+fn colon_tied_specials_share_scalar_and_array() {
+    expect(
+        "fignore=(.o .obj); print $FIGNORE; FIGNORE=.a:.b; print -r -- $fignore",
+        0,
+        ".o:.obj\n.a .b\n",
+    );
+    expect(
+        "mailpath=(one two); print $MAILPATH; MAILPATH=a:b; print -r -- $mailpath",
+        0,
+        "one:two\na b\n",
+    );
+    expect(
+        "psvar=(one two); print $PSVAR; PSVAR=a:b; print -r -- $psvar",
+        0,
+        "one:two\na b\n",
+    );
+    expect(
+        "module_path=(/m /n); print $MODULE_PATH; MODULE_PATH=/p:/q; print -r -- $module_path",
+        0,
+        "/m:/n\n/p /q\n",
+    );
+}
+
+#[test]
+fn cdpath_from_the_environment_fills_cdpath() {
+    let dir = tempdir().unwrap();
+    let mut state = new_runtime("zsh", dir.path().into(), &[]);
+    state.environment.set("CDPATH", "/usr:/var".as_ref());
+    let (status, out, err) = eval_in("print -r -- $cdpath; print $#cdpath", state);
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "/usr /var\n2\n", "")
+    );
+}
+
+#[test]
+fn cd_searches_the_tied_cdpath_array() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("zz1/x")).unwrap();
+    let (status, out, err) = eval_at(
+        "HOME=$PWD; cdpath=($PWD/zz1); cd x; print -r -- ${PWD#$HOME/}",
+        dir.path(),
+    );
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (0, "zz1/x\n", "")
+    );
+}
+
+#[test]
+fn assignment_redirections_cover_math_function_output() {
+    expect(
+        r#"g(){ print -r -- hi; (( 7 )) }; functions -M g 0 0 g; x=$(( g() )) > file; print -r -- "x=$x"; print -r -- "file:$(<file)""#,
+        0,
+        "x=7\nfile:hi\n",
+    );
+}
+
+#[test]
 fn special_ties_refuse_a_hidden_or_foreign_partner() {
     // Expected values from zsh 5.9.
     let (_, out, err) = eval(

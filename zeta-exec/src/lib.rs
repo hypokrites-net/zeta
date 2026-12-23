@@ -521,6 +521,9 @@ struct Runtime {
     optchar: usize,
     emulation: &'static str,
     startup_path_ties: bool,
+    /// Scalar names of colon-tied specials removed by `unset` so a later
+    /// read does not install them again until they are assigned.
+    colon_ties_absent: HashSet<&'static str>,
     sticky: Option<Arc<functions::Emulation>>,
     local_trace: bool,
     local_warn_nested: bool,
@@ -1280,6 +1283,7 @@ fn runtime_from_environment(
         optchar: 0,
         emulation: "zsh",
         startup_path_ties: true,
+        colon_ties_absent: HashSet::new(),
         sticky: None,
         local_trace: false,
         local_warn_nested: false,
@@ -2412,7 +2416,19 @@ impl<'a> Shell<'a> {
         }
         // Restore the caller's set after nested commands replace it.
         let outer_redirections = std::mem::take(&mut self.command_redirections);
+        let assignment_redirects = !defining
+            && !cmd.redirections.is_empty()
+            && matches!(&cmd.form, Form::Simple(parts) if !parts.is_empty()
+                && parts.iter().all(|part| matches!(part, Part::Assignment { .. })));
         let result = (|| {
+            if assignment_redirects {
+                self.isolate_early();
+                io.apply(self, &cmd.redirections)?;
+                self.command_redirections.clone_from(&io.changed);
+                if self.math_needs_fds() {
+                    self.math_fds = io.fds.clone();
+                }
+            }
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
                     self.prepare(
@@ -2503,25 +2519,27 @@ impl<'a> Shell<'a> {
                     }
                     _ => false,
                 };
-                if !cmd.redirections.is_empty() {
-                    self.isolate_early();
-                }
-                let applied = io.apply(self, &cmd.redirections);
-                let applied = applied.map_err(|error| Fault {
-                    ends_list: error.ends_list && !in_child,
-                    ..error
-                });
-                applied.inspect_err(|_| {
-                    if self.options.contains_id(opt!("posixbuiltins"))
-                        && !self.options.contains_id(opt!("interactive"))
-                        && words
-                            .as_ref()
-                            .is_some_and(|cmd| self.is_special_builtin(cmd))
-                    {
-                        self.exit_without_traps();
+                if !assignment_redirects {
+                    if !cmd.redirections.is_empty() {
+                        self.isolate_early();
                     }
-                })?;
-                self.command_redirections.clone_from(&io.changed);
+                    let applied = io.apply(self, &cmd.redirections);
+                    let applied = applied.map_err(|error| Fault {
+                        ends_list: error.ends_list && !in_child,
+                        ..error
+                    });
+                    applied.inspect_err(|_| {
+                        if self.options.contains_id(opt!("posixbuiltins"))
+                            && !self.options.contains_id(opt!("interactive"))
+                            && words
+                                .as_ref()
+                                .is_some_and(|cmd| self.is_special_builtin(cmd))
+                        {
+                            self.exit_without_traps();
+                        }
+                    })?;
+                    self.command_redirections.clone_from(&io.changed);
+                }
             }
             if pipe_err {
                 io.pipe_stderr()?;
@@ -3851,16 +3869,11 @@ impl<'a> Shell<'a> {
     ) -> Result<(PathBuf, bool)> {
         let mut search = vec![];
         if dest.is_relative() && !dest.starts_with(".") && !dest.starts_with("..") {
-            if let Some(Parameter {
-                data: Data::Array(dirs),
-                ..
-            }) = self.variables.get("cdpath")
-            {
+            self.ensure_colon_tie("cdpath");
+            if let Data::Array(dirs) = self.current("cdpath").data {
                 for d in dirs {
-                    search.push(PathBuf::from(word::native(d)?));
+                    search.push(PathBuf::from(word::native(&d)?));
                 }
-            } else if let Some(value) = self.get("CDPATH") {
-                search.extend(env::split_paths(word::native(&value.scalar())?));
             }
         }
         // POSIX looks in the working directory after CDPATH.
