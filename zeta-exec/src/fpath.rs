@@ -311,6 +311,11 @@ impl super::Shell<'_> {
                 return self.function_file(name, fds);
             }
             match open(path, &self.automatic_fpath) {
+                Ok(_) if path.is_dir() => {
+                    if !fallback {
+                        return Err(super::functions::missing_definition(name));
+                    }
+                }
                 Ok(file) => return Ok((path.to_owned(), zwc::Code::Plain(file))),
                 // getfpfunc skips inaccessible candidates. Errors reading an
                 // opened file are handled separately by resolve_function.

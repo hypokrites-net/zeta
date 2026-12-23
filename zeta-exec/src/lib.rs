@@ -114,6 +114,15 @@ enum Jump {
     Continue(usize),
     Unsupported,
 }
+/// zsh leaves in several ways. `exit` unwinds every function, ERR_EXIT and
+/// `${name?}` end the process where they are, and a child or a failed `exec`
+/// goes without any trap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitTraps {
+    All,
+    Innermost,
+    Skipped,
+}
 impl Jump {
     fn is_expansion_error(self) -> bool {
         matches!(
@@ -141,6 +150,8 @@ struct Fault {
     path_start: Option<usize>,
     location: Option<SourceLocation>,
     fatal: bool,
+    /// A match succeeded, but its captures could not be stored.
+    capture: bool,
     keep_command_list: bool,
     /// The command list ends with this error, as after zsh's zerr, although
     /// a builtin or a loop reports it.
@@ -156,15 +167,34 @@ impl Fault {
             path_start: None,
             location: None,
             fatal: false,
+            capture: false,
             keep_command_list: false,
             ends_list: false,
             builtin: None,
         }
     }
-    fn read_only(name: impl fmt::Display) -> Self {
+    /// An error of zsh's zerr, after which the command list does not go on.
+    fn ends_list(message: impl Into<String>) -> Self {
         Self {
             ends_list: true,
-            ..Self::error(format!("read-only variable: {name}"))
+            ..Self::error(message)
+        }
+    }
+    /// Every error of an assignment ends the command list, whichever builtin
+    /// makes it.
+    fn of_assignment(self) -> Self {
+        Self {
+            ends_list: !self.keep_command_list,
+            ..self
+        }
+    }
+    fn read_only(name: impl fmt::Display) -> Self {
+        Self::ends_list(format!("read-only variable: {name}"))
+    }
+    fn in_capture(self) -> Self {
+        Self {
+            capture: true,
+            ..self
         }
     }
     fn unsupported(what: impl fmt::Display) -> Self {
@@ -513,6 +543,8 @@ struct Runtime {
     // zsh exit_trap_posix: the EXIT trap was set under POSIX_TRAPS, so it
     // belongs to the shell, not to the function that set it.
     exit_trap_posix: bool,
+    // Which EXIT traps still run on the way out.
+    exit_traps: ExitTraps,
     // The exit builtin's chosen status survives execution of an EXIT trap.
     explicit_exit_status: Option<i32>,
     exit_previous_status: Option<i32>,
@@ -860,6 +892,9 @@ pub(crate) fn run_with(
             }
         }
         shell.update_descriptors(revision, &mut fds);
+    }
+    if shell.file_input && shell.subshell_level == 0 {
+        shell.end_input();
     }
     shell.dispatch_trap("EXIT", &fds);
     shell.hangup_jobs(&fds);
@@ -1211,6 +1246,7 @@ fn runtime_from_environment(
         source_trace_pending: false,
         defer_exit: false,
         exit_trap_posix: false,
+        exit_traps: ExitTraps::All,
         explicit_exit_status: None,
         exit_previous_status: None,
         cleanup_status: None,
@@ -1253,6 +1289,7 @@ impl<'a> Shell<'a> {
         child.fork_calls = child.calls;
         child.defer_exit = false;
         child.explicit_exit_status = None;
+        child.exit_traps = ExitTraps::All;
         child.exit_previous_status = None;
         // entersubsh resets exit_val to zero but inherits exit_pending.
         child.cleanup_status = match self.cleanup_status {
@@ -1618,8 +1655,8 @@ impl<'a> Shell<'a> {
                 }
                 return e.code;
             }
-            if self.options.contains_id(opt!("interactive")) && self.name == "zsh" {
-                let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or(self.name), e.message);
+            if self.reads_stdin() {
+                let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or("zsh"), e.message);
                 if e.fatal {
                     self.jump = Some(Jump::Unsupported);
                 }
@@ -1883,7 +1920,7 @@ impl<'a> Shell<'a> {
                             {
                                 self.last = status;
                             }
-                            self.jump = Some(Jump::Exit);
+                            self.exit_in_place();
                         } else if matches!(self.jump, None | Some(Jump::EndEval))
                             && self.options.contains_id(opt!("errreturn"))
                         {
@@ -2108,6 +2145,28 @@ impl<'a> Shell<'a> {
         )?)
     }
 
+    /// End the shell at once: of the functions left behind only the innermost
+    /// one still runs its EXIT trap, and that hides the shell's own.
+    fn exit_in_place(&mut self) {
+        if self.calls > self.fork_calls {
+            self.exit_traps = ExitTraps::Innermost;
+        }
+        self.jump = Some(Jump::Exit);
+    }
+
+    fn exit_without_traps(&mut self) {
+        self.exit_traps = ExitTraps::Skipped;
+        self.jump = Some(Jump::Exit);
+    }
+
+    /// The end of a script file or of standard input is a normal exit, even
+    /// when an error ended it. A `-c` string has no such end.
+    fn end_input(&mut self) {
+        if self.jump.is_some_and(Jump::is_expansion_error) {
+            self.jump = None;
+        }
+    }
+
     fn abort_expansion(&mut self) {
         // eval clears EndEval after the string it ran. An interactive shell
         // must not turn that contained failure into the end of the whole input.
@@ -2125,6 +2184,13 @@ impl<'a> Shell<'a> {
             self.abort_expansion();
         }
         Fault::error(format!("{name}: parameter not set"))
+    }
+
+    /// Whether commands come from standard input, outside any function. An
+    /// error then names neither the shell's file nor a line.
+    fn reads_stdin(&self) -> bool {
+        self.options.contains_id(opt!("shinstdin"))
+            && !self.callstack.iter().any(|frame| frame.function)
     }
 
     fn is_stdin_event(&self) -> bool {
@@ -2319,7 +2385,7 @@ impl<'a> Shell<'a> {
                             .as_ref()
                             .is_some_and(|cmd| self.is_special_builtin(cmd))
                     {
-                        self.jump = Some(Jump::Exit);
+                        self.exit_without_traps();
                     }
                 })?;
                 self.command_redirections.clone_from(&io.changed);
@@ -2361,7 +2427,7 @@ impl<'a> Shell<'a> {
                     if replacing
                         && (result.is_ok() || !self.options.contains_id(opt!("interactive")))
                     {
-                        self.jump = Some(Jump::Exit);
+                        self.exit_without_traps();
                         self.replaced = result.is_ok();
                     }
                     result
@@ -2662,7 +2728,10 @@ impl<'a> Shell<'a> {
                     self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
-                let keys = self.expand_words(names, fds)?;
+                let keys = self.expand_words(names, fds).map_err(|error| Fault {
+                    ends_list: true,
+                    ..error
+                })?;
                 let saved = Definition {
                     location,
                     no_alias: self.no_alias,
@@ -2710,7 +2779,13 @@ impl<'a> Shell<'a> {
                     ..e
                 }),
             Form::Repeat { count, body } => {
-                let n = self.loop_math(count, fds)?.integer();
+                // The count is an ordinary word, unlike the text of `((`.
+                let n = self
+                    .loop_header(fds, |sh, fds| {
+                        let count = sh.scalar(count, fds)?;
+                        sh.math(&String::from_utf8_lossy(&count))
+                    })?
+                    .integer();
                 let mut status = 0;
                 for _ in 0..n {
                     status = self.list_in_place(body, fds);
@@ -2743,7 +2818,12 @@ impl<'a> Shell<'a> {
                         Ok(self.report_at(fault, fds, self.line))
                     }
                     Err(fault) if fault.code == 1 => Err(Fault {
-                        code: i32::from(!condition_after_error(cond)),
+                        code: i32::from(if fault.capture {
+                            // The match itself succeeded.
+                            matches!(cond, Condition::Not(_))
+                        } else {
+                            !condition_after_error(cond)
+                        }),
                         ends_list: true,
                         ..fault
                     }),
@@ -3253,6 +3333,9 @@ impl<'a> Shell<'a> {
                 self.functions.insert(b"TRAPEXIT".to_vec(), v);
             }
         }
+        if self.exit_traps == ExitTraps::Innermost && !self.exit_trap_posix {
+            self.exit_traps = ExitTraps::Skipped;
+        }
         self.restore_privates(private_depth);
         self.defer_exit = outer_defer_exit;
         match self.jump {
@@ -3384,7 +3467,7 @@ impl<'a> Shell<'a> {
                         && self.options.contains_id(opt!("posixbuiltins"))
                         && !self.options.contains_id(opt!("interactive"))
                     {
-                        self.jump = Some(Jump::Exit);
+                        self.exit_without_traps();
                     } else {
                         // Only a fatal POSIX lookup failure exits with status 1.
                         error.code = 127;

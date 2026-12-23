@@ -213,6 +213,13 @@ impl Error {
     }
 
     pub fn near(offset: usize, raw: &str, encoding: SourceEncoding) -> Self {
+        // zsh names a redirection by its operator, without the descriptor.
+        let operator = raw.trim_start_matches(|c: char| c.is_ascii_digit());
+        let raw = if operator.starts_with(['<', '>']) {
+            operator
+        } else {
+            raw
+        };
         // The fork clips the internal token to 20 bytes before rendering
         // control bytes. NUL and shell metacharacters take two bytes each.
         let mut bytes = Vec::with_capacity(24);

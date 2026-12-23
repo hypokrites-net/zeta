@@ -1215,6 +1215,7 @@ impl Interactive {
     }
 
     fn close_at(mut self, etc: &Path) -> io::Result<i32> {
+        self.shell.end_input();
         self.shell.exit_files(&mut self.fds, etc)?;
         self.shell.hangup_jobs(&self.fds);
         // With -f the fork keeps incremental writes as-is at EOF. An
@@ -1598,6 +1599,7 @@ impl SessionOptions {
             state: ShellState::Borrowed(state),
             widget_refresh: None,
         };
+        let script_file = shell.file_input;
         if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             let revision = shell.fd_revision;
             let result = if shell.has_aliases(src) {
@@ -1610,6 +1612,9 @@ impl SessionOptions {
                 Err(err) => shell.report_at(err, &fds, 1),
             };
             shell.update_descriptors(revision, &mut fds);
+        }
+        if script_file {
+            shell.end_input();
         }
         shell.exit_files(&mut fds, etc)?;
         shell.hangup_jobs(&fds);

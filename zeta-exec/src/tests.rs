@@ -7,6 +7,7 @@ use tempfile::tempdir;
 
 #[cfg(windows)]
 mod a01_precommands;
+mod assignment_subscript_differential;
 #[path = "tests/builtin_differential.rs"]
 mod builtin_differential;
 mod builtins_differential;
@@ -2183,11 +2184,11 @@ fn debug_trap_can_inspect_a_logical_list_and_return_from_its_function() {
 #[test]
 fn quoted_association_keys() {
     expect(
-        r#"typeset -A a; a['one ] two']=first; a["three ] four"]=second
-           key='five ] six'; a["$key"]=third
-           print -r -- $a['one ] two'] ${a["three ] four"]} $a[$key] $a["$key"]"#,
+        r#"typeset -A a; a['one two']=first; a["three four"]=second
+           key='five ] six'; a[$key]=third; a["$key"]=fourth
+           print -r -- $a['one two'] ${a["three four"]} $a[$key] $a["$key"]"#,
         0,
-        "first second third third\n",
+        "first second third fourth\n",
     );
 }
 
@@ -4030,7 +4031,7 @@ fn option_updates_apply_aliases_and_warn_on_interactive_unset() {
         shell,
     );
     assert_eq!((status.last, out.as_str()), (0, "0\n"));
-    assert_eq!(err, "zsh: can't change option: interactive\n");
+    assert_eq!(err, "zsh:4: can't change option: interactive\n");
 }
 
 #[test]
@@ -8701,6 +8702,8 @@ pub(crate) fn service_transcript(
 ) -> (i32, String, String) {
     let mut shell = prompt(Some(platform::FixtureLogins::ready(logins)));
     shell.session.shell.options.remove_id(opt!("interactive"));
+    // The transcripts are those of -c strings.
+    shell.session.shell.options.remove_id(opt!("shinstdin"));
     shell.session.shell.eval_context = vec!["cmdarg".into()];
     shell.clock.set_usage(usage);
     let status = shell.eval(&format!("TZ=UTC0; TERM=dumb; {source}"));

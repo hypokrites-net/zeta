@@ -190,7 +190,8 @@ impl Shell<'_> {
         }
 
         let spans: Vec<_> = (0..captures.len()).map(|i| captures.pos(i)).collect();
-        self.publish_captures(text, &spans, false, fds)?;
+        self.publish_captures(text, &spans, false, fds)
+            .map_err(Fault::in_capture)?;
         Ok(true)
     }
 }

@@ -99,6 +99,14 @@ fn character_tail(text: &str) -> Option<&str> {
     text.strip_prefix("##").or_else(|| text.strip_prefix("#\\"))
 }
 
+/// zsh's math lexer passes over double quotes as it does over blanks.
+fn blank(c: char) -> bool {
+    c == '"' || c.is_whitespace()
+}
+fn skip(text: &str) -> &str {
+    text.trim_start_matches(blank)
+}
+
 fn bad(detail: &str) -> Fault {
     Fault::error(format!("bad math expression: {detail}"))
 }
@@ -109,7 +117,7 @@ fn invalid_character(text: &str) -> Option<Fault> {
     let c = chars.next()?;
     let lexed = c.is_alphanumeric()
         || c.is_whitespace()
-        || "_+-*/%<>=!&|^~?:,()[]#$'\"`".contains(c)
+        || "_+-*/%<>=!&|^~?:,()[]#$\"".contains(c)
         || c == '.' && chars.next().is_some_and(|d| d.is_ascii_digit());
     (!lexed).then(|| bad(&format!("invalid character: {c}")))
 }
@@ -336,6 +344,17 @@ struct Parser<'a, 'b, 's> {
     format: OutputFormat,
 }
 impl<'a> Parser<'a, '_, '_> {
+    /// The error for a `:` that no `?` opened. Its right side is read first.
+    fn stray_colon(&mut self, depth: usize) -> Fault {
+        while let Some(right) = self.rest.strip_prefix(':') {
+            self.rest = right;
+            if let Err(error) = self.expr(1, false, depth + 1) {
+                return error;
+            }
+            self.rest = skip(self.rest);
+        }
+        bad("':' without '?'")
+    }
     fn value(&mut self, v: &Operand<'a>, active: bool) -> Result<Number> {
         if !active {
             return Ok(Int(0));
@@ -432,13 +451,13 @@ impl<'a> Parser<'a, '_, '_> {
         if depth > 100 {
             return Err(bad("expression nested too deeply"));
         }
-        self.rest = self.rest.trim_start();
+        self.rest = skip(self.rest);
         while let Some(tail) = self.rest.strip_prefix("[#") {
             let (spec, rest) = tail
                 .split_once(']')
                 .ok_or_else(|| bad("bad output format specification"))?;
             self.format.update(spec)?;
-            self.rest = rest.trim_start();
+            self.rest = skip(rest);
         }
         let mut lhs = if let Some(tail) = character_tail(self.rest) {
             let control = tail.starts_with('^') && tail.len() > 1;
@@ -488,9 +507,12 @@ impl<'a> Parser<'a, '_, '_> {
         } else if let Some(tail) = self.rest.strip_prefix('(') {
             self.rest = tail;
             let n = self.expr(1, active, depth + 1)?;
+            self.rest = skip(self.rest);
+            if self.rest.starts_with(':') {
+                return Err(self.stray_colon(depth));
+            }
             self.rest = self
                 .rest
-                .trim_start()
                 .strip_prefix(')')
                 .ok_or_else(|| bad("')' expected"))?;
             n
@@ -553,7 +575,7 @@ impl<'a> Parser<'a, '_, '_> {
                 return Err(Fault::error("bad base syntax"));
             }
             if variable && text[end..].starts_with('[') {
-                end += crate::expansion::balanced(&text[end..], '[', ']')?;
+                end += crate::expansion::subscript_end(&text[end..], self.shell.encoding)?;
             }
             self.rest = &text[end..];
             if infinity {
@@ -580,19 +602,17 @@ impl<'a> Parser<'a, '_, '_> {
             } else if variable && self.rest.starts_with('(') {
                 self.rest = &self.rest[1..];
                 let mut args = vec![];
-                if !self.rest.trim_start().starts_with(')') {
+                if !skip(self.rest).starts_with(')') {
                     loop {
                         let arg = self.expr(2, active, depth + 1)?;
                         args.push(self.value(&arg, active)?);
-                        let Some(tail) = self.rest.trim_start().strip_prefix(',') else {
+                        let Some(tail) = skip(self.rest).strip_prefix(',') else {
                             break;
                         };
                         self.rest = tail;
                     }
                 }
-                self.rest = self
-                    .rest
-                    .trim_start()
+                self.rest = skip(self.rest)
                     .strip_prefix(')')
                     .ok_or_else(|| bad("')' expected"))?;
                 Operand::Number(if active {
@@ -618,13 +638,17 @@ impl<'a> Parser<'a, '_, '_> {
                 })
             } else if variable {
                 let name = &text[..end];
+                if active && name.ends_with("[]") {
+                    return Err(Fault::error("invalid subscript"));
+                }
                 if active
                     && let Some((base, index)) = name.split_once('[')
                     && !subscript::has_flags(index)
                     && params::subscript_range(index).is_none()
                     && !matches!(self.shell.get(base), Some(Data::Association(_)))
                 {
-                    let index = self.shell.math(&index[..index.len() - 1])?.integer();
+                    let index = &index[..index.len() - 1];
+                    let index = self.shell.math_argument(index)?.integer();
                     Operand::Variable(format!("{base}[{index}]").into())
                 } else {
                     Operand::Variable(name.into())
@@ -638,7 +662,7 @@ impl<'a> Parser<'a, '_, '_> {
             }
         };
         loop {
-            self.rest = self.rest.trim_start();
+            self.rest = skip(self.rest);
             let Some(op) = operator(self.rest) else {
                 break;
             };
@@ -653,6 +677,14 @@ impl<'a> Parser<'a, '_, '_> {
                 self.value(&lhs, active)?
             };
             if matches!(op, "++" | "--") {
+                // zsh looks at the next token before it stores the value.
+                self.rest = skip(self.rest);
+                if self
+                    .rest
+                    .starts_with(|c: char| c == '_' || c == '(' || c.is_alphanumeric())
+                {
+                    return Err(bad(&format!("operator expected at `{}'", self.rest)));
+                }
                 self.set(
                     &lhs,
                     left.binary(if op == "++" { "+" } else { "-" }, Int(1))?,
@@ -663,9 +695,7 @@ impl<'a> Parser<'a, '_, '_> {
             }
             if op == "?" {
                 let yes = self.expr(1, active && left.truth(), depth + 1)?;
-                self.rest = self
-                    .rest
-                    .trim_start()
+                self.rest = skip(self.rest)
                     .strip_prefix(':')
                     .ok_or_else(|| bad("':' expected"))?;
                 let no = self.expr(p, active && !left.truth(), depth + 1)?;
@@ -722,14 +752,13 @@ impl Shell<'_> {
         if !expr.contains(['$', '\x60', '"', '\'', '\\']) {
             return self.math_output(expr);
         }
-        let expr = &*self.keep_argument_quotes(expr);
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let mut word = String::from(" ");
         // Preserve the alternate character prefix through quote removal.
         // A backslash after ## already belongs to the character itself.
         if expr.contains("#\\") {
             let mut rest = expr;
-            while let Some(i) = rest.find(['#', '$', '`', '"', '\'', '\\']) {
+            while let Some(i) = rest.find(['#', '$', '`', '\\']) {
                 word.push_str(&rest[..i]);
                 rest = &rest[i..];
                 if let Some(tail) = rest.strip_prefix(r"#\\") {
@@ -770,56 +799,6 @@ impl Shell<'_> {
         )
     }
 
-    /// A math function that takes text sees its argument's quotes and
-    /// backslashes, so protect them from quote removal.
-    fn keep_argument_quotes<'e>(&self, expr: &'e str) -> std::borrow::Cow<'e, str> {
-        if !expr.contains(['"', '\'', '\\']) || !expr.contains('(') {
-            return expr.into();
-        }
-        let word = |c: char| c == '_' || c.is_alphanumeric();
-        let mut out = String::new();
-        let mut done = 0;
-        let mut at = 0;
-        while let Some(open) = expr[at..].find('(').map(|i| at + i) {
-            at = open + 1;
-            let start = expr[..open]
-                .char_indices()
-                .rev()
-                .take_while(|&(_, c)| word(c))
-                .last()
-                .map_or(open, |(i, _)| i);
-            if start == open || expr[..start].ends_with('$') || !self.takes_text(&expr[start..open])
-            {
-                continue;
-            }
-            let Ok(len) = crate::expansion::balanced(&expr[open..], '(', ')') else {
-                continue;
-            };
-            let end = open + len - 1;
-            out.push_str(&expr[done..at]);
-            while let Some(c) = expr[at..end].chars().next() {
-                let mut len = c.len_utf8();
-                match c {
-                    '$' | '`' => {
-                        // An expansion keeps its own quoting.
-                        len =
-                            zeta_parse::word_part_end(&expr[at..end], self.encoding).unwrap_or(len);
-                    }
-                    '"' | '\'' | '\\' => out.push('\\'),
-                    _ => {}
-                }
-                out.push_str(&expr[at..at + len]);
-                at += len;
-            }
-            done = at;
-        }
-        if done == 0 {
-            return expr.into();
-        }
-        out.push_str(&expr[done..]);
-        out.into()
-    }
-
     fn call_math(&mut self, name: &str, args: &[Vec<u8>], call: &str) -> Result<Number> {
         let func = &self.math_functions[name];
         if args.len() < func.min || func.max.is_some_and(|max| args.len() > max) {
@@ -839,8 +818,28 @@ impl Shell<'_> {
         self.math_output(text).map(|(value, _)| value)
     }
 
+    /// The number in a subscript, which cannot be left out.
+    pub(super) fn math_argument(&mut self, text: &str) -> Result<Number> {
+        let operand = skip(text);
+        if text.is_empty() {
+            return Err(bad("empty string"));
+        }
+        if operand.starts_with(['\'', '\\', '`']) {
+            return Err(bad(&format!("operand expected at `{operand}'")));
+        }
+        if operand.is_empty() {
+            let quotes = text.trim_start_matches(char::is_whitespace);
+            return Err(if quotes.is_empty() {
+                bad("operand expected at end of string")
+            } else {
+                bad(&format!("operand expected at `{quotes}'"))
+            });
+        }
+        self.math(text)
+    }
+
     fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
-        let trimmed = text.trim();
+        let trimmed = text.trim_matches(blank);
         if trimmed.is_empty() {
             return Ok((Int(0), OutputFormat::default()));
         }
@@ -874,13 +873,14 @@ impl Shell<'_> {
                 format: OutputFormat::default(),
             };
             let v = p.expr(1, true, 0)?;
-            if let Some(e) = invalid_character(p.rest.trim_start()) {
+            p.rest = skip(p.rest);
+            if let Some(e) = invalid_character(p.rest) {
                 return Err(e);
             }
-            if !p.rest.trim().is_empty() {
-                let rest = p.rest.trim_start();
+            if !p.rest.is_empty() {
+                let rest = p.rest;
                 return Err(if rest.starts_with(':') {
-                    bad("':' without '?'")
+                    p.stray_colon(0)
                 } else if rest.starts_with(')') {
                     bad("unexpected ')'")
                 } else {
