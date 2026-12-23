@@ -3968,12 +3968,22 @@ mod fresh_shell {
             ),
             "9 7 abc\n40 500 !^#\n5\n0 0 0 0\nscalar abc\n"
         );
+        // A default is listed until it is unset.
+        let listed = |script: &str| run(script).lines().any(|line| line == "integer LISTMAX");
+        assert!(listed("typeset +"));
+        assert!(!listed("unset LISTMAX; typeset +"));
+        assert_eq!(
+            run(
+                "unset LISTMAX; print \"[${(k)parameters[(I)LISTMAX]}] ${(t)USERNAME} ${(t)LOGNAME}\""
+            ),
+            "[] scalar-special scalar-export\n"
+        );
         for mode in ["sh", "ksh"] {
             assert_eq!(
                 run(&format!(
-                    "emulate {mode}; print ${{+FUNCNEST}} ${{+LISTMAX}} ${{+signals}}"
+                    "emulate {mode}; print ${{+FUNCNEST}} ${{+LISTMAX}} ${{+signals}} \"[${{(k)parameters[(I)LISTMAX]}}]\""
                 )),
-                "0 0 0\n"
+                "0 0 0 []\n"
             );
         }
     }
