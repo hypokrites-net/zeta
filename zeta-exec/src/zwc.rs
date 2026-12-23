@@ -588,7 +588,7 @@ fn examine(
     arg: &[u8],
     names: &[Vec<u8>],
     cwd: &Path,
-    automatic: &std::collections::HashSet<PathBuf>,
+    automatic: &fpath::Automatic,
     fds: &Descriptors,
 ) -> Result<i32> {
     let path = digest_argument(cwd, arg)?;
@@ -705,7 +705,7 @@ fn read_file(file: File, path: &Path) -> Result<Vec<u8>> {
         .map_err(|e| Fault::path(&path.to_string_lossy(), e))
 }
 
-fn read_digest(path: &Path, automatic: &HashSet<PathBuf>, arg: &[u8]) -> Result<Digest> {
+fn read_digest(path: &Path, automatic: &fpath::Automatic, arg: &[u8]) -> Result<Digest> {
     let mut label = String::from_utf8_lossy(arg).into_owned();
     if !label.ends_with(".zwc") {
         label.push_str(".zwc");
@@ -722,7 +722,7 @@ fn read_digest(path: &Path, automatic: &HashSet<PathBuf>, arg: &[u8]) -> Result<
 }
 
 /// Never wait for a writer when the name belongs to a pipe.
-fn open(path: &Path, automatic: &HashSet<PathBuf>) -> io::Result<File> {
+fn open(path: &Path, automatic: &fpath::Automatic) -> io::Result<File> {
     #[cfg(unix)]
     if !path
         .parent()

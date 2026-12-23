@@ -221,6 +221,24 @@ pub(super) const NO_GROUPS: &str = "PRIVILEGED: supplementary group list not cha
                          due to lack of permissions: EUID=2";
 
 #[test]
+fn the_function_directories_are_searched_for_before_the_ids_change() {
+    for (script, searches) in [
+        ("print $UID $EUID", false),
+        ("EUID=1", true),
+        ("UID=1", true),
+        ("unsetopt privileged", true),
+    ] {
+        let model = started((1, 0), (1, 0)).model();
+        let mut state = shell(&model);
+        let preset = Arc::new(fpath::Preset::of_shell("".as_ref(), "".as_ref()));
+        state.variables.preset_fpath(preset.clone());
+        state.automatic_fpath = fpath::Automatic::Preset(preset.clone());
+        eval_in(script, state);
+        assert_eq!(preset.searched(), searches, "{script}");
+    }
+}
+
+#[test]
 fn root_rights_are_dropped_for_good() {
     let (dropped, said, after) = drop_of(started((1, 0), (1, 0)));
     assert!(dropped, "{said:?}");
