@@ -5,7 +5,6 @@ use super::{
     word,
 };
 use std::{
-    borrow::Cow,
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
@@ -1027,7 +1026,7 @@ enum Segment {
 
 enum RawPart<'a> {
     Normal(&'a [u8]),
-    RepeatDir { pattern: Cow<'a, [u8]>, min: usize },
+    RepeatDir { pattern: &'a [u8], min: usize },
 }
 
 // Parse `(PATTERN/)#` or `(PATTERN/)##` at the start of a path remainder.
@@ -1039,7 +1038,6 @@ fn parse_repeat_dir(rest: &[u8]) -> Option<(RawPart<'_>, &[u8])> {
     }
     let mut i = 1;
     let mut depth = 1usize;
-    let mut has_top_bar = false;
     let mut slash_at_end = None;
     while i < rest.len() {
         match rest[i] {
@@ -1098,15 +1096,10 @@ fn parse_repeat_dir(rest: &[u8]) -> Option<(RawPart<'_>, &[u8])> {
                     if after.starts_with(b"#") {
                         return None;
                     }
-                    let pattern = if has_top_bar {
-                        Cow::Owned([&rest[..slash], b")"].concat())
-                    } else {
-                        Cow::Borrowed(&rest[1..slash])
-                    };
+                    let pattern = &rest[1..slash];
                     return Some((RawPart::RepeatDir { pattern, min }, after));
                 }
             }
-            b'|' if depth == 1 => has_top_bar = true,
             b'/' => {
                 if depth == 1 && rest.get(i + 1) == Some(&b')') {
                     slash_at_end = Some(i);
@@ -1609,7 +1602,7 @@ impl Shell<'_> {
         for (i, raw) in parts.into_iter().enumerate() {
             match raw {
                 RawPart::RepeatDir { pattern, min } => {
-                    let matcher = compile_part(&pattern, &mut flags)?;
+                    let matcher = compile_part(pattern, &mut flags)?;
                     segments.push(Segment::RepeatDir { matcher, min });
                 }
                 RawPart::Normal(mut part) => {
