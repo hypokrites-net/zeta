@@ -309,7 +309,7 @@ fn equals_substitution_file_starts_with_tmpprefix() {
 #[test]
 fn output_substitution_path_writes_to_child_stdin_and_preserves_stdout() {
     let mut runtime = new_runtime("zsh", std::env::current_dir().unwrap(), &[]);
-    let stdout = Arc::new(tempfile::tempfile().unwrap());
+    let stdout = Arc::new(crate::tests::tempfile().unwrap());
     let fds = Descriptors::from([(0, None), (1, Some(stdout.clone()))]);
     let (writer, input) = output_pipe(&fds).unwrap();
     assert!(Arc::ptr_eq(input[&1].as_ref().unwrap(), &stdout));

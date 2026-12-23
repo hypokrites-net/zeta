@@ -36,6 +36,15 @@ pub trait Terminal {
         Ok(())
     }
     fn restore(&mut self) -> io::Result<()>;
+    /// Restore the terminal between two lines. Until `release` its input may
+    /// keep what only an editor understands, so nothing else may read it.
+    fn pause(&mut self) -> io::Result<()> {
+        self.restore()
+    }
+    /// A command, a hook or the end of the shell follows `pause`.
+    fn release(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Write before the editor takes the terminal over.
     fn write_cooked(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.write(bytes)
@@ -105,6 +114,15 @@ impl Terminal for Console {
         }
         let paste = self.write(b"\x1b[?2004l");
         self.cooked().and(paste)
+    }
+    #[cfg(windows)]
+    fn pause(&mut self) -> io::Result<()> {
+        self.hold_sequences();
+        self.restore()
+    }
+    #[cfg(windows)]
+    fn release(&mut self) -> io::Result<()> {
+        self.release_sequences()
     }
     fn size(&self) -> io::Result<(usize, usize)> {
         self.reported_size().map(drawing_size)

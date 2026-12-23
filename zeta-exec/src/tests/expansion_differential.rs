@@ -70,7 +70,7 @@ fn check_shell(cases: &[Case]) {
         env.set("TERM", "xterm".as_ref());
         let mut state = runtime_from_environment("zsh", dir.path().to_owned(), &[], env);
         let fds: Descriptors = (0..3)
-            .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         match zeta_parse::parse(script) {
             Ok(ast) => {

@@ -925,7 +925,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = if input == Input::File { "s" } else { "zsh" };
         let fds: Descriptors = (0..3)
-            .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         let status = if input == Input::Stdin {
             let mut stdin = platform::file(&fds, 0).unwrap();

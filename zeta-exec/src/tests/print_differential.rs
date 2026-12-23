@@ -13,7 +13,7 @@ fn check(script: &str, expected: &[u8], code: i32, diagnostic: &str) {
     env.set("ZETA_NO_CACHE", "1".as_ref());
     let mut state = runtime_from_environment("zsh", dir.path().to_owned(), &[], env);
     let fds: Descriptors = (0..3)
-        .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+        .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
         .collect();
     let parsed = zeta_parse::parse(script).unwrap();
     let status = run(&parsed, script, "zsh", &mut state, fds.clone());

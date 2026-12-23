@@ -730,7 +730,7 @@ mod tests {
             });
             Ok(platform::Child::test_process())
         }));
-        let handler = Arc::new(tempfile::tempfile().unwrap());
+        let handler = Arc::new(crate::tests::tempfile().unwrap());
         let fds = Descriptors::from([(17, Some(handler.clone()))]);
         sh.fd_handlers.insert(17, (b"handler".to_vec(), false));
         std::fs::write(tmp.path().join("in-job-dir"), []).unwrap();
@@ -784,7 +784,7 @@ mod tests {
             });
             Ok(platform::Child::test_process())
         }));
-        let handler = Arc::new(tempfile::tempfile().unwrap());
+        let handler = Arc::new(crate::tests::tempfile().unwrap());
         let fds = Descriptors::from([(17, Some(handler.clone()))]);
         sh.fd_handlers.insert(17, (b"handler".to_vec(), false));
         std::fs::write(tmp.path().join("in-job-dir"), []).unwrap();
@@ -839,7 +839,7 @@ mod tests {
     fn control_socket_carries_descriptors_with_the_frame() {
         let (reader, writer) = platform::socket_pair().unwrap();
         let (mut a, a_writer) = platform::pipe().unwrap();
-        let mut b = tempfile::tempfile().unwrap();
+        let mut b = crate::tests::tempfile().unwrap();
         {
             use std::os::fd::AsRawFd;
             let fds = [a_writer.as_raw_fd(), b.as_raw_fd()];
@@ -856,7 +856,7 @@ mod tests {
         a.read_to_end(&mut seen).unwrap();
         assert_eq!(seen, b"x");
         b.rewind().unwrap();
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = crate::tests::tempfile().unwrap();
         file.write_all(b"plain").unwrap();
         file.rewind().unwrap();
         let (bytes, passed) = platform::read_with_fds(&file, MAX_PACKET).unwrap();
@@ -966,7 +966,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(job.len() < 4096, "unchanged history was serialized");
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = crate::tests::tempfile().unwrap();
         file.write_all(&(job.len() as u32).to_le_bytes()).unwrap();
         file.write_all(&job).unwrap();
         file.rewind().unwrap();

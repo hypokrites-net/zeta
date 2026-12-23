@@ -1978,7 +1978,7 @@ mod tests {
         let sh = &mut session.shell;
         sh.evaluate(b"path=($PWD); hash sample.EXE=missing", "test", &fds)
             .unwrap();
-        let out = Arc::new(tempfile::tempfile().unwrap());
+        let out = Arc::new(crate::tests::tempfile().unwrap());
         let io = Descriptors::from([(1, Some(out.clone()))]);
         assert_eq!(
             sh.evaluate(

@@ -765,7 +765,7 @@ mod tests {
     fn broken_multio_output_preserves_sibling_and_reports_failure() {
         let (reader, broken) = platform::pipe().unwrap();
         drop(reader);
-        let mut healthy = tempfile::tempfile().unwrap();
+        let mut healthy = crate::tests::tempfile().unwrap();
         let mut io = Redirections::new(Default::default(), Default::default());
         io.connect(1, Arc::new(broken), Direction::Output).unwrap();
         io.connect(1, Arc::new(healthy.try_clone().unwrap()), Direction::Output)
@@ -1104,11 +1104,15 @@ mod tests {
     #[test]
     fn multio_input_allows_an_early_reader_close() {
         let mut io = Redirections::new(Default::default(), Default::default());
-        let input = tempfile::tempfile().unwrap();
+        let input = crate::tests::tempfile().unwrap();
         input.set_len(128 * 1024).unwrap();
         io.connect(0, Arc::new(input), Direction::Input).unwrap();
-        io.connect(0, Arc::new(tempfile::tempfile().unwrap()), Direction::Input)
-            .unwrap();
+        io.connect(
+            0,
+            Arc::new(crate::tests::tempfile().unwrap()),
+            Direction::Input,
+        )
+        .unwrap();
         io.finish().unwrap();
     }
 }
