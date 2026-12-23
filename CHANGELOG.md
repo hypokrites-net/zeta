@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1918: `whence -f` prints function definitions across output modes, `local` lists attributes and quoted values like `typeset`, empty tied arrays keep their listing spaces, and `print` accepts a second dash on option clusters.
 - T1911: speed. The shell starts in 0.73 ms where it took 1.26 ms on Linux (zsh 5.9.3: 0.67 ms) and 1.3 ms sooner on Windows, more with a long `PATH`: the default `fpath` is searched for when something first asks for it, the default keymaps are built when an editor or `bindkey` needs them, and Windows loads its sockets library with the first connection. Loops with float parameters and math functions run two to four times as fast. No answer changes.
 - T1921: a repeat behind a bare `*` (`*(#c1)`, `*#`, `a*(#c2)`) is a bad pattern, as in zsh 5.9.3; before, it matched.
 - T1916: associative arrays give their keys and values in the order that zsh 5.9.3 gives them, that of its hash tables; before, they were sorted. `typeset -p` stays sorted, as in zsh.

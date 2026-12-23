@@ -638,6 +638,51 @@ enum Operand<T = Vec<u8>> {
     Word(T),
     Assign(Assignment),
 }
+
+fn listed_assignment(p: &Parameter, name: &str) -> Vec<u8> {
+    if !p.unset && p.tied_to.is_some() && matches!(&p.data, Data::Array(v) if v.is_empty()) {
+        return [name.as_bytes(), b"=(  )"].concat();
+    }
+    p.assignment_text(name, false, true)
+}
+
+fn print_options(args: &[Vec<u8>]) -> std::borrow::Cow<'_, [Vec<u8>]> {
+    let mut normalized = std::borrow::Cow::Borrowed(args);
+    let mut words = args.iter().enumerate();
+    let mut formatted = false;
+    while let Some((index, arg)) = words.next() {
+        let Some(flags) = arg.strip_prefix(b"-") else {
+            break;
+        };
+        if flags.iter().all(|&flag| flag == b'-') || flags[0].is_ascii_digit() {
+            break;
+        }
+        let cluster = flags.strip_prefix(b"-").unwrap_or(flags);
+        if cluster.len() != flags.len() && !cluster[0].is_ascii_digit() {
+            normalized.to_mut()[index].remove(0);
+        }
+        // Options with operands end their cluster. A separate operand may start
+        // with dashes and must reach the formatter byte for byte.
+        let mut echo_options = false;
+        for (offset, &flag) in cluster.iter().enumerate() {
+            if flag == b'R' {
+                echo_options = true;
+            } else if b"CxXufv".contains(&flag) {
+                formatted |= flag == b'f';
+                if offset + 1 == cluster.len() {
+                    words.next();
+                }
+                break;
+            }
+        }
+        // After -R the formatter only consumes -n and -e, which use one dash.
+        if echo_options && !formatted {
+            break;
+        }
+    }
+    normalized
+}
+
 #[derive(Default)]
 pub(super) struct ExecOptions {
     pub argv0: Option<Vec<u8>>,
@@ -2369,7 +2414,7 @@ impl Shell<'_> {
                         writeln!(out)?;
                         continue;
                     }
-                    if kind == "typeset" {
+                    if matches!(kind, "typeset" | "local") {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         let description = p.type_description(name, local);
                         let mut out = platform::file(fds, 1)?;
@@ -2377,7 +2422,7 @@ impl Shell<'_> {
                             writeln!(out, "{description}")?;
                         } else {
                             out.write_all(description.strip_suffix(name).unwrap_or("").as_bytes())?;
-                            out.write_all(&p.assignment_text(name, false, true))?;
+                            out.write_all(&listed_assignment(p, name))?;
                             writeln!(out)?;
                         }
                         continue;
@@ -2411,7 +2456,7 @@ impl Shell<'_> {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         writeln!(out, "{}", p.type_description(name, local))?;
                     } else if !p.hide_value {
-                        out.write_all(&p.assignment_text(name, false, true))?;
+                        out.write_all(&listed_assignment(&p, name))?;
                         out.write_all(b"\n")?;
                     }
                 }
@@ -2799,7 +2844,7 @@ impl Shell<'_> {
             {
                 if !self.options.contains_id(opt!("typesetsilent")) && !p.hide_value {
                     let mut out = platform::file(fds, 1)?;
-                    out.write_all(&p.assignment_text(name, false, true))?;
+                    out.write_all(&listed_assignment(&p, name))?;
                     writeln!(out)?;
                 }
                 continue;
@@ -3663,7 +3708,8 @@ impl Shell<'_> {
                 Ok(0)
             }
             Id::Bye | Id::Logout => self.leave_shell(name, args, fds),
-            Id::Print | Id::Printf => self.print_formatted(name, args, fds),
+            Id::Print => self.print_formatted(name, &print_options(args), fds),
+            Id::Printf => self.print_formatted(name, args, fds),
             Id::Pushln => self.pushln(args, fds),
             Id::Read => self.read_builtin("read", args, fds),
             Id::Getln => self.read_builtin("getln", args, fds),
@@ -3947,6 +3993,7 @@ impl Shell<'_> {
         let mut all = name == "where";
         let mut options = !command;
         let mut kind = false;
+        let mut definition = false;
         let mut external = false;
         let mut symlinks = None;
         let mut status = 0;
@@ -3974,6 +4021,7 @@ impl Shell<'_> {
                 }
                 all |= n.contains('a');
                 kind |= n.contains('w');
+                definition |= n.contains('f');
                 external |= n.contains('p');
                 if n.contains('S') {
                     symlinks = Some(true);
@@ -4051,7 +4099,10 @@ impl Shell<'_> {
             let ascii = self.ascii_locale();
             let mut out = platform::file(fds, 1)?;
             for (category, detail) in matches {
-                if category == "suffix alias"
+                if category == "function" && (definition || csh && !kind && !verbose) {
+                    self.functions[arg].print_definition(arg, &indent, ascii, &mut out)?;
+                    writeln!(out)?;
+                } else if category == "suffix alias"
                     && let Some(suffix) = &detail
                 {
                     if kind || verbose || csh {
@@ -4154,9 +4205,6 @@ impl Shell<'_> {
                     writeln!(out, "{n}: shell built-in command")?;
                 } else if csh && category == "reserved" {
                     writeln!(out, "{n}: shell reserved word")?;
-                } else if csh && category == "function" {
-                    self.functions[arg].print_definition(arg, &indent, ascii, &mut out)?;
-                    writeln!(out)?;
                 } else {
                     writeln!(out, "{n}")?;
                 }
@@ -7119,6 +7167,119 @@ mod tests {
         );
         assert_eq!(out, "literal\n1\nshadow\n", "{err}");
         assert_eq!(status.last, 0);
+    }
+
+    #[test]
+    fn whence_function_definitions_take_precedence_over_output_modes() {
+        let (status, out, err) = crate::tests::eval(
+            "path=(); hash tool=target; f(){ print a }; \
+             whence -f f; whence -fv f; whence -cf f; whence -fw f; \
+             whence -f print tool; whence f",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            concat!(
+                "f () {\n\tprint a\n}\n",
+                "f () {\n\tprint a\n}\n",
+                "f () {\n\tprint a\n}\n",
+                "f () {\n\tprint a\n}\n",
+                "print\ntarget\nf\n",
+            )
+        );
+    }
+
+    #[test]
+    fn local_lists_attributes_and_quotes_values() {
+        let (status, out, err) = crate::tests::eval(
+            r"integer zi=3; float zg=1.5; za=(1 2); typeset -A zh=(a 1)
+              readonly zr=1; export ze=2; zq=$'a\tb'; local
+              f() { integer zb=2; local -a zc=(1 2); local -r zd=5; local -x zE=1; local }; f",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert!(out.lines().any(|line| line.starts_with("integer COLUMNS=")));
+        let lines: Vec<_> = out
+            .lines()
+            .filter(|line| {
+                let binding = line.split_once('=').map_or(*line, |(left, _)| left);
+                [
+                    "za", "ze", "zg", "zh", "zi", "zq", "zr", "zE", "zb", "zc", "zd",
+                ]
+                .contains(&binding.split_whitespace().last().unwrap_or(""))
+            })
+            .collect();
+        let globals = [
+            "array za=( 1 2 )",
+            "ze=2",
+            "float zg=1.500000000e+00",
+            "association zh=( [a]=1 )",
+            "integer zi=3",
+            "zq='a\\tb'",
+            "readonly zr=1",
+        ];
+        assert_eq!(
+            lines,
+            [
+                globals.as_slice(),
+                &[
+                    "local exported zE=1",
+                    globals[0],
+                    "integer local zb=2",
+                    "array local zc=( 1 2 )",
+                    "local readonly zd=5",
+                ],
+                &globals[1..],
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn declaration_listings_space_empty_tied_arrays() {
+        let (status, out, err) = crate::tests::eval(
+            "typeset -T TT tt=(); plain=(); typeset tt plain; typeset -m tt; typeset -p tt; local",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.contains("tt=") || line.contains("plain="))
+                .collect::<Vec<_>>(),
+            [
+                "tt=(  )",
+                "plain=()",
+                "tt=(  )",
+                "typeset -aT TT tt=(  )",
+                "array plain=()",
+                "array tied TT tt=(  )",
+            ]
+        );
+    }
+
+    #[test]
+    fn print_skips_the_second_dash_in_options_only() {
+        for (script, expected) in [
+            ("print --l one two", (0, "one\ntwo\n", "")),
+            ("print --long=5", (1, "", "zsh:print:1: bad option: -g\n")),
+            (
+                "print -r --x",
+                (1, "", "zsh:print:1: argument expected: -x\n"),
+            ),
+            ("print -- --l", (0, "--l\n", "")),
+            ("print - --y", (0, "--y\n", "")),
+            ("print -R --l", (0, "--l\n", "")),
+            ("print -f --x", (0, "--x", "")),
+            ("print --f%s -- --x", (0, "--x", "")),
+            ("print -R -f%s --l", (0, "-f%s --l\n", "")),
+            ("print one --l", (0, "one --l\n", "")),
+            ("echo --x", (0, "--x\n", "")),
+        ] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!(
+                (status.last, out.as_str(), err.as_str()),
+                expected,
+                "{script}"
+            );
+        }
     }
 
     #[test]
