@@ -714,6 +714,7 @@ pub(super) struct Prepared {
     declaration: Vec<Operand>,
     reserved_declaration: bool,
     pub(super) nullcmd: bool,
+    pub(super) nullcmd_arg: Option<Vec<u8>>,
     login: bool,
     pub(super) precommand: Option<&'static str>,
     /// Prefix assignments as xtrace shows them before the command's own line.
@@ -1896,6 +1897,7 @@ impl Shell<'_> {
             declaration,
             reserved_declaration,
             nullcmd: parts.is_empty(),
+            nullcmd_arg: None,
             precommand,
             login,
             generate,
@@ -2173,7 +2175,8 @@ impl Shell<'_> {
                 Operand::Assign(_) => None,
             })
             .last()
-            .or_else(|| cmd.words.last());
+            .or_else(|| cmd.words.last())
+            .or(cmd.nullcmd_arg.as_ref());
         if let Some(last) = last {
             self.previous_arg.clone_from(last);
         }

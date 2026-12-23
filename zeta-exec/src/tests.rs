@@ -20,6 +20,7 @@ mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;
 mod script_reading_differential;
+mod small_answers;
 mod special_types;
 
 #[test]
