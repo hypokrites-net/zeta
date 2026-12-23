@@ -3365,13 +3365,13 @@ impl Shell<'_> {
             let output = self.scalar(name, fds)?;
             // An unquoted substitution supplies words to the enclosing flags,
             // even when the final expansion is assigned to a scalar.
-            Some(
-                if explicitly_quoted || quoted_nested || name.starts_with("$((") {
-                    Data::Scalar(output)
-                } else {
-                    Data::Array(self.split_fields(&output))
-                },
-            )
+            Some(if explicitly_quoted || quoted_nested {
+                Data::Scalar(output)
+            } else if name.starts_with("$((") {
+                Data::Array(vec![output])
+            } else {
+                Data::Array(self.split_fields(&output))
+            })
         } else {
             if flags.contains('!')
                 && let Some(p) = self
