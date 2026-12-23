@@ -2686,7 +2686,6 @@ impl<'a> Shell<'a> {
             self.current_shell_depth += 1;
             let result = self.arithmetic_status(expr, fds);
             self.current_shell_depth -= 1;
-            self.math_notices(fds);
             let status = match result {
                 Ok(status) => status,
                 Err(e) => self.report_command(e, fds, token, false),
@@ -2716,7 +2715,6 @@ impl<'a> Shell<'a> {
         self.command_redirections = outer_redirections;
         self.math_fds = math_fds;
         let checked_in_body = result.is_ok() && has_lists(cmd);
-        self.math_notices(fds);
         let status = result.unwrap_or_else(|e| self.report_command(e, fds, token, false));
         self.leave_moved_command(status);
         self.moved_command = outer_moved;
@@ -3231,7 +3229,6 @@ impl<'a> Shell<'a> {
         }
         let revision = self.fd_revision;
         let value = eval(self, fds)?;
-        self.math_notices(fds);
         if revision != self.fd_revision {
             self.update_descriptors(revision, fds);
         }

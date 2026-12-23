@@ -806,7 +806,8 @@ impl<'s> Evaluator<'_, 's> {
             value.number()
         };
         self.shell.last_math = value;
-        Some(Reached::Element(value.integer()))
+        // zsh keeps an index in 32 bits.
+        Some(Reached::Element(i64::from(value.integer() as i32)))
     }
 
     /// The place as text.

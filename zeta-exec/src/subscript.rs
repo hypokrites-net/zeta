@@ -299,6 +299,16 @@ struct Side<'a> {
     alone: bool,
 }
 
+/// Whether working out an index can change a parameter.
+pub(super) fn changes_something(index: &str) -> bool {
+    let bytes = index.as_bytes();
+    bytes.iter().enumerate().any(|(at, b)| match b {
+        b'=' | b'(' => true,
+        b'+' | b'-' => bytes.get(at + 1) == Some(b),
+        _ => false,
+    })
+}
+
 /// Whether zsh expands the text of an index rather than take it as it is.
 fn expands(text: &str) -> bool {
     text.contains(|c| "#$^*()=|{}[]`<>?~;&\n\t \\'\"".contains(c))
@@ -397,8 +407,7 @@ impl Shell<'_> {
         sub: &str,
         fds: &Descriptors,
     ) -> Result<Option<String>> {
-        let changes = sub.contains(['=', '(']) || sub.contains("++") || sub.contains("--");
-        if !changes
+        if !changes_something(sub)
             || has_flags(sub)
             || !self.variables.get(name).is_some_and(|p| {
                 p.stands_alone() && matches!(p.data, Data::Array(_) | Data::Scalar(_))

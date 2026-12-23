@@ -3185,7 +3185,10 @@ impl Shell<'_> {
         let mut solid = false;
         let mut absent = Data::default();
         let mut settled = None;
-        if rest.starts_with('[') && !(nested || command || history_lookup || keyed_table) {
+        if rest.starts_with('[')
+            && !(nested || command || history_lookup || keyed_table)
+            && subscript::changes_something(rest)
+        {
             let end = subscript_end(rest, self.encoding)?;
             settled = self.settled(name, &rest[1..end - 1], fds).transpose();
         }
@@ -4204,7 +4207,10 @@ impl Shell<'_> {
                 // An extension and unquoting are made anew from the bare text.
                 // An empty word that was quoted is a mark in zsh, which is text
                 // to the modifiers. The word stays as long as it has the mark.
-                let empty: Vec<_> = values.iter().map(|v| solid && v.is_empty()).collect();
+                let mut empty = Vec::new();
+                if solid {
+                    empty.extend(values.iter().map(Vec::is_empty));
+                }
                 for (value, _) in values.iter_mut().zip(&empty).filter(|(_, empty)| **empty) {
                     value.extend(EMPTY_WORD.encode_utf8(&mut [0; 4]).bytes());
                 }

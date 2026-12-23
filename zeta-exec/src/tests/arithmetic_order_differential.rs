@@ -180,7 +180,7 @@ const ARITHMETIC: &[Case] = &[
     ("for (( i = 99999999999999999999 * 0; i < 1; i++ )) print -r -- c 2>/dev/null", 0, "c\n", "zsh:1: number truncated after 19 digits: 99999999999999999999 * 0\n"),
     ("for (( i = 99999999999999999999 * 0; i < 1; i++ )) print -ru2 -- in $i; repeat 99999999999999999999*0+1 print -ru2 -- in", 0, "", "zsh:1: number truncated after 19 digits: 99999999999999999999 * 0\nin 0\nzsh:1: number truncated after 19 digits: 99999999999999999999*0+1\nin\n"),
     // The least integer, and a place in a number.
-    (r#"integer i=-9223372036854775808; a=(1 2); print -r -- "<$(( a[i] ))>""#, 0, "<0>\n", "zsh:1: number truncated after 18 digits: 9223372036854775808\n"),
+    (r#"integer i=-9223372036854775808; a=(1 2); repeat 3 { (( i = -9223372036854775807 - 1 )); print -r -- "<$(( a[i] ))>" $(( a[i] <= 3 )) }"#, 0, "<0> 1\n<0> 1\n<0> 1\n", "zsh:1: number truncated after 18 digits: 9223372036854775808\n"),
     ("integer i=-9223372036854775808; f=1.5; a=(1 2); (( f[1] = i, a[1] = i, i[1] = i )); print -r -- $f $a $i $(( a[i] ))", 0, "-922337203685477580.5 -922337203685477580 2 -922337203685477580 0\n", "zsh:1: number truncated after 18 digits: 9223372036854775808\n"),
     ("integer -i 16 n=3; (( n[1] = 255 )); print -r -- $n; float -F 2 g=1; (( g[1] = 7 )); print -r -- $g; (( n[1] = 2.5 )); print -r -- $n; (( g[1] = -9223372036854775807 - 1 )); print -r -- $(( g < -9e18 ))", 0, "16#FF\n7.00\n16#2\n1\n", ""),
     // Errors in the middle.
