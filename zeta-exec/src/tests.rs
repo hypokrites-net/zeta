@@ -2345,6 +2345,26 @@ fn cd_searches_the_tied_cdpath_array() {
 }
 
 #[test]
+fn an_unset_cdpath_comes_back_with_a_temporary_assignment() {
+    // Recorded from zsh 5.9.3.
+    expect(
+        "unset CDPATH; h() { print -r - $cdpath }; CDPATH=/m:/n h; unset CDPATH; CDPATH=/z true; print ${+cdpath}",
+        0,
+        "/m /n\n1\n",
+    );
+}
+
+#[test]
+fn cd_searches_a_cdpath_that_only_the_environment_set() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("zz1/x")).unwrap();
+    let mut state = new_runtime("zsh", dir.path().into(), &[]);
+    state.environment.set("CDPATH", "zz1".as_ref());
+    let (status, _, err) = eval_in("cd x", state);
+    assert_eq!((status.last, err.as_str()), (0, ""));
+}
+
+#[test]
 fn assignment_redirections_cover_math_function_output() {
     expect(
         r#"g(){ print -r -- hi; (( 7 )) }; functions -M g 0 0 g; x=$(( g() )) > file; print -r -- "x=$x"; print -r -- "file:$(<file)""#,
