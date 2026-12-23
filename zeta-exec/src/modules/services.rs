@@ -899,14 +899,14 @@ impl Shell<'_> {
                     nanos.to_string().into_bytes(),
                 ])
             }
-            "aliases" => Data::Association(self.aliases.0.clone()),
-            "galiases" => Data::Association(self.global_aliases.0.clone()),
-            "saliases" => Data::Association(self.suffix_aliases.0.clone()),
-            "dis_aliases" => Data::Association(self.disabled.aliases.0.clone()),
-            "dis_galiases" => Data::Association(self.disabled.global.0.clone()),
-            "dis_saliases" => Data::Association(self.disabled.suffix.0.clone()),
+            "aliases" => Data::shared_association(self.aliases.0.clone()),
+            "galiases" => Data::shared_association(self.global_aliases.0.clone()),
+            "saliases" => Data::shared_association(self.suffix_aliases.0.clone()),
+            "dis_aliases" => Data::shared_association(self.disabled.aliases.0.clone()),
+            "dis_galiases" => Data::shared_association(self.disabled.global.0.clone()),
+            "dis_saliases" => Data::shared_association(self.disabled.suffix.0.clone()),
             "dirstack" => Data::Array(self.dir_stack.to_vec()),
-            "nameddirs" => Data::Association(self.named_dirs.0.clone()),
+            "nameddirs" => Data::shared_association(self.named_dirs.0.clone()),
             // zsh collects the accounts for an interactive shell only.
             "userdirs" => Data::association(if self.options.contains_id(opt!("interactive")) {
                 platform::user_homes()
@@ -1100,7 +1100,7 @@ impl Shell<'_> {
             "ZCURSES_COLORS" => scalar(self.modules.curses.color_counts().0),
             "ZCURSES_COLOR_PAIRS" => scalar(self.modules.curses.color_counts().1),
             "mapfile" => Data::association(self.mapfile_scan(false)),
-            ".zle.hlgroups" => Data::Association(self.hlgroups.0.clone()),
+            ".zle.hlgroups" => Data::shared_association(self.hlgroups.0.clone()),
             ".zle.sgr" => Data::association(
                 self.hlgroups
                     .keys()
@@ -1975,7 +1975,7 @@ impl Shell<'_> {
     fn assign_stat_hash(
         &mut self,
         name: &str,
-        entries: BTreeMap<Vec<u8>, Vec<u8>>,
+        entries: params::Association,
         fds: &Descriptors,
     ) -> Result<()> {
         if !params::identifier(name) {
@@ -1986,7 +1986,7 @@ impl Shell<'_> {
             if p.readonly {
                 return Err(Fault::read_only(target));
             }
-            p.data = Data::association(entries);
+            p.data = Data::user_association(entries);
             p.number = params::Numeric::None;
             p.numeric_value = None;
             sh.store_param(target, p, fds)
@@ -2218,7 +2218,7 @@ impl Shell<'_> {
             };
 
             if let Some(hash) = hash_dest {
-                let mut map = BTreeMap::new();
+                let mut map = params::Association::new_hashed();
                 if show_name {
                     map.insert(b"name".to_vec(), label.clone());
                 }

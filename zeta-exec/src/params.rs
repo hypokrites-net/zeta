@@ -401,7 +401,8 @@ impl HashOrder {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Association {
-    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    // Shared with the shell's own tables (aliases, named directories).
+    map: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
     /// Present for user associative arrays (zsh hash table order); `None` for specials.
     order: Option<HashOrder>,
 }
@@ -422,13 +423,16 @@ impl std::ops::Deref for Association {
 impl Association {
     pub(crate) fn new_hashed() -> Self {
         Self {
-            map: BTreeMap::new(),
+            map: Arc::default(),
             order: Some(HashOrder::new()),
         }
     }
 
     pub(crate) fn new_sorted(map: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
-        Self { map, order: None }
+        Self {
+            map: Arc::new(map),
+            order: None,
+        }
     }
 
     pub(crate) fn empty_like(&self) -> Self {
@@ -453,7 +457,10 @@ impl Association {
             order.retain(|k| map.contains_key(k));
             order
         });
-        Self { map, order }
+        Self {
+            map: Arc::new(map),
+            order,
+        }
     }
 
     pub(crate) fn iter(&self) -> std::vec::IntoIter<(&Vec<u8>, &Vec<u8>)> {
@@ -492,6 +499,10 @@ impl Association {
         values.into_iter()
     }
 
+    pub(crate) fn shared(&self) -> Arc<BTreeMap<Vec<u8>, Vec<u8>>> {
+        self.map.clone()
+    }
+
     pub(crate) fn sorted_iter(&self) -> std::collections::btree_map::Iter<'_, Vec<u8>, Vec<u8>> {
         self.map.iter()
     }
@@ -499,28 +510,28 @@ impl Association {
     pub(crate) fn into_values_ordered(self) -> Vec<Vec<u8>> {
         match self.order {
             Some(order) => {
-                let mut map = self.map;
+                let mut map = Arc::unwrap_or_clone(self.map);
                 order
                     .ordered_keys()
                     .into_iter()
                     .filter_map(|k| map.remove(k))
                     .collect()
             }
-            None => self.map.into_values().collect(),
+            None => Arc::unwrap_or_clone(self.map).into_values().collect(),
         }
     }
 
     pub(crate) fn into_ordered(self) -> Vec<(Vec<u8>, Vec<u8>)> {
         match self.order {
             Some(order) => {
-                let mut map = self.map;
+                let mut map = Arc::unwrap_or_clone(self.map);
                 order
                     .ordered_keys()
                     .into_iter()
                     .filter_map(|k| map.remove_entry(k))
                     .collect()
             }
-            None => self.map.into_iter().collect(),
+            None => Arc::unwrap_or_clone(self.map).into_iter().collect(),
         }
     }
 
@@ -528,18 +539,18 @@ impl Association {
         if let Some(order) = &mut self.order {
             order.insert(key.clone());
         }
-        self.map.insert(key, value)
+        Arc::make_mut(&mut self.map).insert(key, value)
     }
 
     pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Vec<u8>> {
         if let Some(order) = &mut self.order {
             order.remove(key);
         }
-        self.map.remove(key)
+        Arc::make_mut(&mut self.map).remove(key)
     }
 
     pub(crate) fn retain(&mut self, mut f: impl FnMut(&Vec<u8>, &mut Vec<u8>) -> bool) {
-        self.map.retain(|k, v| f(k, v));
+        Arc::make_mut(&mut self.map).retain(|k, v| f(k, v));
         if let Some(order) = &mut self.order {
             let map = &self.map;
             order.retain(|k| map.contains_key(k));
@@ -547,21 +558,21 @@ impl Association {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.map.clear();
+        self.map = Arc::default();
         if let Some(order) = &mut self.order {
             order.clear();
         }
     }
 
     pub(crate) fn get_mut(&mut self, key: &[u8]) -> Option<&mut Vec<u8>> {
-        self.map.get_mut(key)
+        Arc::make_mut(&mut self.map).get_mut(key)
     }
 
     pub(crate) fn set_or_append(&mut self, key: Vec<u8>, value: &[u8], append: bool) {
         if let Some(order) = &mut self.order {
             order.insert(key.clone());
         }
-        let entry = self.map.entry(key).or_default();
+        let entry = Arc::make_mut(&mut self.map).entry(key).or_default();
         if !append {
             entry.clear();
         }
@@ -583,6 +594,13 @@ impl Default for Data {
 impl Data {
     pub(super) fn association(entries: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
         Self::Association(Arc::new(Association::new_sorted(entries)))
+    }
+    /// A table that the shell keeps itself, without a copy of its entries.
+    pub(super) fn shared_association(entries: Arc<BTreeMap<Vec<u8>, Vec<u8>>>) -> Self {
+        Self::Association(Arc::new(Association {
+            map: entries,
+            order: None,
+        }))
     }
     pub(super) fn user_association(entries: Association) -> Self {
         Self::Association(Arc::new(entries))
@@ -1842,6 +1860,17 @@ impl Shell<'_> {
         if param.live && !param.hide_special && self.modules.resolve('p', name) {
             return self.store_table(name, param, fds);
         }
+        // A table that a module or the shell gave becomes one of zsh's own order.
+        if let Data::Association(map) = &mut param.data
+            && !param.live
+            && !map.is_hashed()
+        {
+            let mut hashed = Association::new_hashed();
+            for (key, value) in std::mem::take(Arc::make_mut(map)).into_ordered() {
+                hashed.insert(key, value);
+            }
+            *map = Arc::new(hashed);
+        }
         if name == "MANPATH"
             && !param.hide_special
             && param.unique
@@ -2143,7 +2172,7 @@ impl Shell<'_> {
                 if !self.variables.contains_key(name) && self.modules.available('p', name) =>
             {
                 return Parameter {
-                    data: Data::Association(self.hlgroups.0.clone()),
+                    data: Data::shared_association(self.hlgroups.0.clone()),
                     ..Default::default()
                 };
             }

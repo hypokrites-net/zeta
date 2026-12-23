@@ -9,6 +9,7 @@ use tempfile::tempdir;
 mod a01_precommands;
 mod arithmetic_differential;
 mod assignment_subscript_differential;
+mod association_order;
 #[path = "tests/builtin_differential.rs"]
 mod builtin_differential;
 mod builtins_differential;
@@ -11021,7 +11022,7 @@ fn userdirs_and_usergroups_show_the_system_accounts() {
     let Some(Data::Association(homes)) = p.session.shell.get("userdirs") else {
         panic!("userdirs is an association");
     };
-    assert_eq!(*homes, platform::user_homes());
+    assert_eq!(*homes.shared(), platform::user_homes());
     #[cfg(unix)]
     if let Some(user) = platform::id_name(platform::identity("UID"), false) {
         assert!(homes.contains_key(user.as_bytes()), "{user}");

@@ -606,7 +606,7 @@ impl Shell<'_> {
     /// Whether a search of an association finds an entry.
     pub(super) fn finds_entry(
         &mut self,
-        map: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+        map: Arc<params::Association>,
         sub: &str,
         fds: &Descriptors,
     ) -> Result<bool> {

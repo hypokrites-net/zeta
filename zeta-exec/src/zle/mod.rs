@@ -911,7 +911,7 @@ impl Shell<'_> {
             .variables
             .get(".zle.hlgroups")
             .and_then(|p| match &p.data {
-                crate::Data::Association(map) => Some(map.clone()),
+                crate::Data::Association(map) => Some(map.shared()),
                 _ => None,
             })
             .or_else(|| hlgroups.then(|| self.hlgroups.0.clone()));
