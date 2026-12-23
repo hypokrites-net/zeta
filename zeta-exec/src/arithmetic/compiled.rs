@@ -782,7 +782,13 @@ impl<'s> Evaluator<'_, 's> {
                 _ => None,
             };
             if let Some(n) = known {
-                return n.into();
+                return if p.numeric_value.is_none()
+                    && self.shell.options.contains_id(opt!("forcefloat"))
+                {
+                    Float(n.float()).into()
+                } else {
+                    n.into()
+                };
             }
         }
         let operand = self.operand(place, reached);
@@ -833,8 +839,21 @@ impl<'s> Evaluator<'_, 's> {
             };
         }
         match node {
-            Node::Number(n) => (*n).into(),
-            Node::Substituted(i) => Outcome::integer(self.dollars[*i]),
+            Node::Number(n) => {
+                if self.shell.options.contains_id(opt!("forcefloat")) {
+                    Float(n.float()).into()
+                } else {
+                    (*n).into()
+                }
+            }
+            Node::Substituted(i) => {
+                let n = self.dollars[*i];
+                if self.shell.options.contains_id(opt!("forcefloat")) {
+                    Float(n as f64).into()
+                } else {
+                    Outcome::integer(n)
+                }
+            }
             Node::Value(place) => {
                 let reached = reach!(place);
                 self.read(place, reached)
@@ -885,14 +904,14 @@ impl<'s> Evaluator<'_, 's> {
                 self.eval(right)
             }
             Node::Set(place, value) => {
+                let n = some!(self.eval(value));
                 let reached = reach!(place);
-                let n = self.eval(value);
                 self.write(place, reached, n)
             }
             Node::Update(op, place, value) => {
+                let right = some!(self.eval(value));
                 let reached = reach!(place);
                 let left = some!(self.read(place, reached));
-                let right = some!(self.eval(value));
                 let n = self.apply(*op, left, right);
                 self.write(place, reached, n)
             }
