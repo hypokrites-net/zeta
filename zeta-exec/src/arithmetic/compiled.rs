@@ -802,7 +802,8 @@ impl<'s> Evaluator<'_, 's> {
             value.number()
         };
         self.shell.last_math = value;
-        Some(Reached::Element(value.integer()))
+        // zsh keeps an index in 32 bits.
+        Some(Reached::Element(i64::from(value.integer() as i32)))
     }
 
     /// The place as text.
@@ -841,7 +842,8 @@ impl<'s> Evaluator<'_, 's> {
             let result = self.shell.call_math(name, &[argument], &text);
             return self.outcome(result);
         }
-        // zsh looks for the function before it works out the arguments.
+        // zsh looks for the function before it works out the arguments. That
+        // shows only when one of them changes something or fails.
         let still = |node: &Node| {
             matches!(node, Node::Number(..) | Node::Substituted(_))
                 || matches!(node, Node::Value(place) if place.index.is_none())
@@ -859,7 +861,16 @@ impl<'s> Evaluator<'_, 's> {
         let count = call.arguments.len();
         for (i, argument) in call.arguments.iter().enumerate() {
             // An argument is an expression of its own.
-            let n = some!(own_base(1, || self.eval(argument))).number();
+            let value = own_base(1, || self.eval(argument));
+            if value.kind == FAILED
+                && !self.shell.math_functions.contains_key(name)
+                && !self.shell.modules.resolve('f', name)
+            {
+                self.fault = None;
+                let result = self.shell.math_function(name, &[], &text);
+                return self.outcome(result);
+            }
+            let n = some!(value).number();
             self.shell.last_math = n;
             if count <= few.len() {
                 few[i] = n;
@@ -1090,10 +1101,12 @@ impl<'s> Evaluator<'_, 's> {
     }
 
     /// `&&` and `||`. zsh looks at 32 bits of the left side to decide whether
-    /// the right side counts, and at all of them for the answer.
+    /// the right side counts, and at all of them for the answer. A constant is
+    /// what it is even where nothing counts; everything else is 0 there.
     fn logic(&mut self, and: bool, left: Outcome, right: &Node) -> Outcome {
         let left = left.number().integer();
-        let right = if (left as i32 != 0) == and {
+        let constant = matches!(right, Node::Number(..) | Node::Substituted(_));
+        let right = if (left as i32 != 0) == and || constant {
             some!(self.eval(right)).number().integer()
         } else {
             0

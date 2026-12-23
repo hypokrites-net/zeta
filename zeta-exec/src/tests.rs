@@ -8,6 +8,7 @@ use tempfile::tempdir;
 #[cfg(windows)]
 mod a01_precommands;
 mod arithmetic_differential;
+mod arithmetic_order_differential;
 mod assignment_subscript_differential;
 mod association_order;
 #[path = "tests/builtin_differential.rs"]
@@ -4724,7 +4725,7 @@ fn upstream_d04_modifier_repetition() {
 }
 
 #[test]
-fn word_modifiers_apply_the_scalar_operation_to_each_nonempty_span() {
+fn word_modifiers_apply_the_scalar_operation_to_each_word() {
     let dir = tempdir().unwrap();
     let fds = Descriptors::new();
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
@@ -4741,6 +4742,10 @@ fn word_modifiers_apply_the_scalar_operation_to_each_nonempty_span() {
             } else {
                 sh.scalar(&format!("$piece:{op}"), &fds).unwrap()
             });
+        }
+        // The empty text behind the last separator is a word, as in zsh.
+        if op == "q" {
+            *mapped.last_mut().unwrap() = b"''".to_vec();
         }
         sh.assign("v", Data::Scalar(input.into_bytes()), false, &fds)
             .unwrap();

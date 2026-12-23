@@ -193,7 +193,21 @@ struct Literal {
 fn digits_in(text: &str, base: u32, spaced: bool) -> Result<Literal> {
     let start = text.len() - text.trim_start_matches([' ', '\t', '\n']).len();
     let negative = text[start..].starts_with('-');
-    let start = start + usize::from(text[start..].starts_with(['-', '+']));
+    let mut start = start + usize::from(text[start..].starts_with(['-', '+']));
+    // Without a base the number itself names one.
+    let base = match &text.as_bytes()[start..] {
+        _ if base != 0 => base,
+        [b'0', b'x' | b'X', ..] => {
+            start += 2;
+            16
+        }
+        [b'0', b'b' | b'B', ..] => {
+            start += 2;
+            2
+        }
+        [b'0', ..] => 8,
+        _ => 10,
+    };
     let found = magnitude(&text[start..], base, spaced, negative)?;
     Ok(Literal {
         used: start + found.used,
@@ -310,7 +324,7 @@ fn literal(text: &str, octal: bool) -> Result<Literal> {
     let start = found.used + 1;
     let digits = digits_in(&text[start..], base, true)?;
     Ok(Literal {
-        base: Some(base),
+        base: Some(base).filter(|&base| base != 0),
         used: start + digits.used,
         warning: found.warning.or(digits.warning),
         ..digits
@@ -325,74 +339,28 @@ fn operator(s: &str) -> Option<&'static str> {
     .into_iter()
     .find(|op| s.starts_with(op))
 }
+/// How tightly an operator binds, by zsh's order or with C_PRECEDENCES.
 fn precedence(op: &str, c: bool) -> u8 {
-    match op {
-        "," => 1,
-        "?" => 3,
-        "||" => 4,
-        "^^" => {
-            if c {
-                5
-            } else {
-                4
-            }
-        }
-        "&&" => 6,
-        "==" | "!=" => 7,
-        "<" | ">" | "<=" | ">=" => 8,
-        "+" | "-" => {
-            if c {
-                13
-            } else {
-                9
-            }
-        }
-        "*" | "/" | "%" => {
-            if c {
-                14
-            } else {
-                10
-            }
-        }
-        "**" => {
-            if c {
-                15
-            } else {
-                11
-            }
-        }
-        "|" => {
-            if c {
-                9
-            } else {
-                12
-            }
-        }
-        "^" => {
-            if c {
-                10
-            } else {
-                13
-            }
-        }
-        "&" => {
-            if c {
-                11
-            } else {
-                14
-            }
-        }
-        "<<" | ">>" => {
-            if c {
-                12
-            } else {
-                15
-            }
-        }
-        "++" | "--" => 17,
-        _ if op.ends_with('=') => 2,
-        _ => 0,
-    }
+    let (zsh, as_c) = match op {
+        "," => (1, 1),
+        "?" => (3, 3),
+        "||" => (4, 4),
+        "^^" => (4, 5),
+        "&&" => (6, 6),
+        "|" => (12, 7),
+        "^" => (13, 8),
+        "&" => (14, 9),
+        "==" | "!=" => (7, 10),
+        "<" | ">" | "<=" | ">=" => (8, 11),
+        "<<" | ">>" => (15, 12),
+        "+" | "-" => (9, 13),
+        "*" | "/" | "%" => (10, 14),
+        "**" => (11, 15),
+        "++" | "--" => (17, 17),
+        _ if op.ends_with('=') => (2, 2),
+        _ => (0, 0),
+    };
+    if c { as_c } else { zsh }
 }
 #[derive(Clone, Copy)]
 struct OutputFormat {
@@ -1147,7 +1115,12 @@ impl Shell<'_> {
                     let value = usize::try_from(at).ok().and_then(|at| values.get(at));
                     value.cloned().unwrap_or_default()
                 }
-                _ => vec![],
+                // The index made a number of the array.
+                _ => {
+                    let number = self.math_parameter(name, |p| p.numeric_value);
+                    let value = number.unwrap_or(Int(0));
+                    return Ok(Some((slot(format!("{name}[{n}]")), value)));
+                }
             };
             let value = self.math_text_value(&element)?;
             return Ok(Some((slot(format!("{name}[{n}]")), value)));
@@ -1267,7 +1240,8 @@ impl Shell<'_> {
             };
             self.store_param(place, p, &Descriptors::new())?;
         }
-        let typed = whole && self.math_parameter(place, |p| p.number != params::Numeric::None);
+        let base = place.split('[').next().unwrap_or(place);
+        let typed = self.math_parameter(base, |p| p.number != params::Numeric::None);
         let text = if !typed {
             FORMAT.get().text(self, n)
         } else {

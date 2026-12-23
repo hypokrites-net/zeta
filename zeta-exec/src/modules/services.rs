@@ -1441,7 +1441,8 @@ impl Shell<'_> {
                 Number::Int(i) => return Ok(Number::Int(i.wrapping_abs())),
                 _ => a.abs(),
             },
-            "int" => return Ok(Number::Int(x.integer())),
+            // Like the others it gets a floating point number.
+            "int" => return Ok(Number::Int(Number::Float(a).integer())),
             "isinf" => return Ok(Number::Int(a.is_infinite().into())),
             "isnan" => return Ok(Number::Int(a.is_nan().into())),
             "fabs" => a.abs(),

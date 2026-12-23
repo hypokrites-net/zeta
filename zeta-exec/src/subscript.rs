@@ -299,6 +299,11 @@ struct Side<'a> {
     alone: bool,
 }
 
+/// Whether zsh expands the text of an index rather than take it as it is.
+fn expands(text: &str) -> bool {
+    text.contains(|c| "#$^*()=|{}[]`<>?~;&\n\t \\'\"".contains(c))
+}
+
 impl Shell<'_> {
     /// What `sub` selects from an array or a scalar.
     pub(super) fn reach(
@@ -322,7 +327,8 @@ impl Shell<'_> {
             last: false,
             alone: last.is_none(),
         };
-        let (mut start, word_end) = self.position(data, &side, fds)?;
+        let found = self.position(data, &side, fds);
+        let (mut start, word_end) = self.before(found, last)?;
         if number {
             if last.is_some() {
                 return Err(Fault::error("invalid subscript"));
@@ -406,7 +412,8 @@ impl Shell<'_> {
         if has_flags(last) || params::subscript_range(last).is_some() {
             return Ok(None);
         }
-        let first = self.integer(first, fds)? as i32;
+        let found = self.integer(first, fds).map(|n| (n, None));
+        let first = self.before(found, Some(last))?.0 as i32;
         let last = self.integer(last, fds)? as i32;
         Ok(Some(format!("{first},{last}")))
     }
@@ -415,9 +422,26 @@ impl Shell<'_> {
     /// error in it when it goes on to expand the text behind the flags.
     fn flag_number(&mut self, expr: &str, text: &str, fds: &Descriptors) -> Result<i64> {
         match self.integer(expr, fds) {
-            Err(error) if text.contains(|c| "#$^*()=|{}[]`<>?~;&\n\t \\'\"".contains(c)) => {
+            Err(error) if !error.fatal && expands(text) => {
                 self.forget(error);
                 Ok(0)
+            }
+            result => result,
+        }
+    }
+
+    /// Where a part starts. zsh forgets an error in that too when it goes on
+    /// to expand the text behind the comma.
+    fn before(
+        &mut self,
+        found: Result<(i64, Option<i64>)>,
+        last: Option<&str>,
+    ) -> Result<(i64, Option<i64>)> {
+        let expanded = last.is_some_and(|last| expands(Flags::split(last).1));
+        match found {
+            Err(error) if !error.fatal && self.jump.is_none() && expanded => {
+                self.forget(error);
+                Ok((0, None))
             }
             result => result,
         }
