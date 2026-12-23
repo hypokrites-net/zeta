@@ -772,6 +772,15 @@ mod tests {
     }
 
     #[test]
+    fn a_later_output_does_not_reach_an_earlier_duplicate() {
+        check_redirect(
+            "{ print b >&3; } >one >two 3>&1 >three",
+            (0, "", ""),
+            &[("one", "b\n"), ("two", "b\n"), ("three", "")],
+        );
+    }
+
+    #[test]
     fn redirect_clobber_overrides() {
         for option in ["clobber", "no_clobber"] {
             for op in [">|", ">!"] {
