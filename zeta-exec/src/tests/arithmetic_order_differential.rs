@@ -159,6 +159,7 @@ const ARITHMETIC: &[Case] = &[
     ("s=4567; print -r -- $(( s[2] )) $(( s[2,3] )) $(( s[-1] + 1 )); (( s[2] = 9 )); print -r -- $s", 0, "5 56 8\n4967\n", ""),
     ("integer n=4567; print -r -- $(( n[2] )); (( n[2] = 9 )); print -r -- $n", 0, "4567\n9\n", ""),
     (r#"s=2468; print -r -- ${s[s=2]} $s "${s[s=1]}" $s; w=3; s=2468; print -r -- ${s[s=1357,w]} $s"#, 0, "2 1 1\n1357\n", ""),
+    ("a=(1 5); print -r -- ${a[a[1]++]} $a; print -r -- ${a[--a[1]]} $a; print -r -- $(( a[a[1]++] )) $a", 0, "2 2 5\n1 1 5\n2 2 5\n", ""),
     (r#"a=(1 2 3); print -r -- ${a[4294967297]} $(( a[4294967298] )) "<${a[4294967296]}>""#, 0, "1 2 <>\n", ""),
     ("a=(1 2 3); print -r -- $(( a[1] a[2] )) no", 1, "", "zsh:1: bad math expression: operator expected at `a[2] '\n"),
     // An error in an index is forgotten when more text follows.
