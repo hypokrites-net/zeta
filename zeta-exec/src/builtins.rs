@@ -2252,7 +2252,7 @@ impl Shell<'_> {
                 );
             }
             let ascii = self.ascii_locale();
-            let mut out = platform::file(fds, 1)?;
+            let mut out = io::BufWriter::new(platform::file(fds, 1)?);
             for name in selected {
                 if changing_trace {
                     let f = self.functions.get_mut(&name).unwrap();
@@ -2267,6 +2267,7 @@ impl Shell<'_> {
                 }
                 out.write_all(b"\n")?;
             }
+            out.flush()?;
             return Ok(missing.into());
         }
         let posix = self.options.contains_id(opt!("posixbuiltins"));
