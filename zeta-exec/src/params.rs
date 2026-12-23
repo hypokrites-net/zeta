@@ -3441,12 +3441,7 @@ impl Parameter {
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
         // Parameter type order. A numeric argument terminates its option group.
-        let order = if command == "export" {
-            "raiEFALRZlutxUhTn"
-        } else {
-            "aiEFALRZlurtxUhTn"
-        };
-        for flag in order.chars() {
+        for flag in "aiEFALRZlurtxUhTn".chars() {
             let enabled = match flag {
                 'h' => self.hide_special,
                 'T' => peer.is_some(),
@@ -3463,7 +3458,6 @@ impl Parameter {
             out.push(flag as u8);
             let amount = match (flag, self.number, self.justification) {
                 ('i', Numeric::Integer(base), _) if base != 10 => Some(base as usize),
-                ('L', _, Some(j)) if j.zero => None,
                 ('L' | 'R' | 'Z', _, Some(j)) => Some(j.width),
                 _ => None,
             };
@@ -3482,11 +3476,7 @@ impl Parameter {
             };
             out.extend(scalar.bytes());
             out.push(b' ');
-            if self.hide_value || array.hide_value {
-                out.extend(array_name.bytes());
-            } else {
-                out.extend(array.assignment_text(array_name, one_per_line, false));
-            }
+            out.extend(array.assignment_text(array_name, one_per_line, false));
             if *sep != b':' {
                 out.push(b' ');
                 out.extend(declaration_word(if *sep == 0 {
@@ -3502,7 +3492,7 @@ impl Parameter {
     }
     pub fn assignment_text(&self, name: &str, one_per_line: bool, display: bool) -> Vec<u8> {
         let mut out = name.as_bytes().to_vec();
-        if self.unset || self.hide_value {
+        if self.unset || self.hide_value && !display {
             return out;
         }
         out.push(b'=');
@@ -3560,8 +3550,11 @@ impl Parameter {
             }
         };
         out.push(b'(');
-        if items.is_empty() && !display && !one_per_line && matches!(self.data, Data::Array(_)) {
-            out.extend(b"  ");
+        if items.is_empty() && !one_per_line {
+            out.extend(match self.data {
+                Data::Array(_) => &b"  "[..],
+                _ => b" ",
+            });
         }
         for item in &items {
             out.extend(if one_per_line { &b"\n  "[..] } else { b" " });

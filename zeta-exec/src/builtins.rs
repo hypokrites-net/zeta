@@ -2190,7 +2190,7 @@ impl Shell<'_> {
             } else {
                 params::declaration_word(name.as_bytes())
             };
-            if names_only || p.hide_value {
+            if names_only {
                 out.write_all(&quoted)?;
             } else {
                 if !p.hide_special
@@ -2382,7 +2382,7 @@ impl Shell<'_> {
         if keys.is_empty() {
             let implicit = match kind {
                 "integer" => "i",
-                "float" => "EF",
+                "float" => "E",
                 "readonly" => "r",
                 "export" => "x",
                 _ => "",
@@ -2906,7 +2906,7 @@ impl Shell<'_> {
                             .is_none_or(|scope| scope.get(name).is_some_and(|s| s.private)))
                 && self.get(name).is_some()
             {
-                if !self.options.contains_id(opt!("typesetsilent")) && !p.hide_value {
+                if !self.options.contains_id(opt!("typesetsilent")) {
                     let mut out = platform::file(fds, 1)?;
                     out.write_all(&listed_assignment(&p, name))?;
                     writeln!(out)?;
@@ -3264,6 +3264,10 @@ impl Shell<'_> {
                 });
             }
             let declaring = std::mem::replace(&mut self.declaring, true);
+            // The subscripts of an array are read before anything is assigned.
+            let array = value
+                .as_ref()
+                .is_some_and(|(v, _)| matches!(v, Initializer::Indexed(_)));
             let set = if let Some((v, append)) = value {
                 self.initialize(&target, v, append, fds, false)
             } else if let Some(default) = default {
@@ -3272,14 +3276,10 @@ impl Shell<'_> {
                 Ok(())
             };
             self.declaring = declaring;
-            // Most initial assignments discard the status. Direct subscript
-            // errors and malformed integer expressions retain the failure.
+            // zsh does not look at the result of the first assignment.
             set.map_err(|error| Fault {
                 code: if error.ends_list
-                    && !error
-                        .message
-                        .starts_with("bad subscript for direct array assignment:")
-                    && (float_declaration || !error.message.starts_with("bad math expression:"))
+                    && !array
                     && created
                     && (new_local || special_type.is_none())
                     && target == name
@@ -7272,6 +7272,11 @@ mod tests {
                 "m=( [a]=b )\nm\n",
             ),
             ("float f=1; float; typeset +E", "f=1.000000000e+00\nf\n"),
+            ("typeset -F f=1; float; typeset +F", "f\n"),
+            (
+                "typeset -H v=1; typeset v; typeset +H; typeset -H",
+                "v=1\nv\nv\n",
+            ),
         ] {
             let (status, out, err) = crate::tests::eval(script);
             assert_eq!((status.last, err.as_str()), (0, ""), "{script}");
@@ -7313,12 +7318,26 @@ mod tests {
     fn declaration_print_groups_flags_and_omits_hidden_values() {
         let (status, out, err) = crate::tests::eval(
             "typeset -A -Z4 P=(1 2); typeset -Z4 -i v=1; typeset -R5 -u var1=foo
-             typeset -aU A; typeset -H h=1; typeset -Ha q=(a b); typeset -p P v var1 A h q",
+             typeset -aU A; typeset -H h=1; typeset -Ha q=(a b); typeset -p P v var1 A h q
+             typeset -rxi8 e=9; typeset -Z5 -L j=003; typeset -A m=(); typeset -p e j m; typeset A m
+             typeset -TH B b=(1); typeset -p B b",
         );
         assert_eq!((status.last, err.as_str()), (0, ""));
         assert_eq!(
             out,
-            "typeset -AZ4 P=( [1]=2 )\ntypeset -iZ4 v=1\ntypeset -R5 -u var1=foo\ntypeset -aU A=(  )\ntypeset h\ntypeset -a q\n"
+            "typeset -AZ4 P=( [1]=2 )\ntypeset -iZ4 v=1\ntypeset -R5 -u var1=foo\ntypeset -aU A=(  )\ntypeset h\ntypeset -a q\nexport -i8 -r e=9\ntypeset -L5 -Z5 j=003\ntypeset -A m=( )\nA=(  )\nm=( )\ntypeset -T B b\ntypeset -aT B b\n"
+        );
+    }
+
+    #[test]
+    fn type_words_come_in_the_order_of_zsh() {
+        let (_, out, _) = crate::tests::eval(
+            "typeset -H v=1; typeset -uH w=1; typeset -Haht a=(1); typeset -xUhT B b
+             print ${(t)v} ${(t)w} ${(t)a} ${(t)B} ${(t)b}",
+        );
+        assert_eq!(
+            out,
+            "scalar-hideval scalar-upper-hideval array-tag-hide-hideval scalar-tied-export-unique-hide array-tied-unique-hide\n"
         );
     }
 
@@ -7344,12 +7363,16 @@ mod tests {
                 "f() { local w=( [k]=v ); print no }; f",
                 "bad subscript for direct array assignment: k",
             ),
-            ("typeset -i8 w='a b'; print no", "bad math expression:"),
             ("typeset w=( [1+]=v ); print no", "bad math expression:"),
         ] {
             let (status, out, err) = crate::tests::eval(script);
             assert_eq!((status.last, out.as_str()), (1, ""), "{script}");
             assert!(err.contains(message), "{err}");
+        }
+        for script in ["typeset -i8 w='a b'; print no", "typeset -i w=1+; print no"] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!((status.last, out.as_str()), (0, ""), "{script}");
+            assert!(err.contains("bad math expression:"), "{err}");
         }
     }
 
@@ -7410,10 +7433,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "tt=(  )",
-                "plain=()",
+                "plain=(  )",
                 "tt=(  )",
                 "typeset -aT TT tt=(  )",
-                "array plain=()",
+                "array plain=(  )",
                 "array tied TT tt=(  )",
             ]
         );
