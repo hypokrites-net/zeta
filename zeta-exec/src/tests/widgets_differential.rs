@@ -623,7 +623,7 @@ mod listed {
         s.shell.editor_dimensions((80, 24));
         for fd in 0..3 {
             s.fds
-                .insert(fd, Some(Arc::new(tempfile::tempfile().unwrap())));
+                .insert(fd, Some(Arc::new(crate::tests::tempfile().unwrap())));
         }
         let sh = &mut s.shell;
         let setup = format!("bindkey -e; bindkey '^G' send-break; {init}");

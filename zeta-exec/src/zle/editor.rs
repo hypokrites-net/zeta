@@ -982,7 +982,7 @@ impl crate::Shell<'_> {
         // The prefix is still in NUMERIC during a nested call.
         e.operator.as_mut().unwrap().1 = 1;
         let super::WidgetGot::Key(super::input::Key::Bound(_, super::Binding::Widget(motion))) =
-            self.widget_read(super::WidgetRead::Key(map))?
+            self.widget_read(super::WidgetRead::Key(map), fds)?
         else {
             self.editor.as_mut().unwrap().operator = None;
             return Ok(1);

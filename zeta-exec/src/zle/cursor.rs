@@ -183,11 +183,17 @@ impl Cursor {
         self.apply(term, Form::default())
     }
 
-    pub(super) fn finish(mut self, shell: &mut Shell, term: &mut dyn Terminal) -> io::Result<()> {
+    /// Reset the cursor and leave the terminal with `leave`.
+    pub(super) fn finish<T: Terminal>(
+        mut self,
+        shell: &mut Shell,
+        term: &mut T,
+        leave: impl FnOnce(&mut T) -> io::Result<()>,
+    ) -> io::Result<()> {
         // A read or paint error can bypass the normal end-of-line reset.
         let reset = self.reset(term);
         shell.restore(HashMap::from([("CURSOR_FORM".into(), self.outer_context)]));
-        reset.and(term.restore())?;
+        reset.and(leave(term))?;
         // User-supplied terminal restoration must follow ZLE's own reset.
         if let Some(crate::Data::Scalar(bytes)) = shell.get("POSTEDIT") {
             term.write(&bytes)?;
@@ -303,7 +309,7 @@ mod tests {
             step(shell.editor.as_mut().unwrap());
             cursor.update(shell, &mut term).unwrap();
         }
-        cursor.finish(shell, &mut term).unwrap();
+        cursor.finish(shell, &mut term, Terminal::restore).unwrap();
         String::from_utf8(term.0).unwrap()
     }
 

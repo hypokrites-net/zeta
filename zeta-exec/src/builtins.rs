@@ -3056,8 +3056,10 @@ impl Shell<'_> {
             {
                 p.number = Numeric::None;
                 p.numeric_value = None;
+                p.fixed_base = false;
             }
             if integer_declaration {
+                p.fixed_base |= precision.is_some();
                 let base = precision.unwrap_or(match p.number {
                     Numeric::Integer(base) => base as usize,
                     _ => 10,

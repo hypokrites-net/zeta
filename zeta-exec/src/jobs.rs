@@ -614,7 +614,7 @@ mod worker_associations {
             packet.extend_from_slice(
                 b"; XDG_CACHE_HOME=$LOCALAPPDATA; source \"$LOCALAPPDATA/plugin\"",
             );
-            let mut file = tempfile::tempfile().unwrap();
+            let mut file = crate::tests::tempfile().unwrap();
             send_packet(&mut file, &packet).unwrap();
             file.rewind().unwrap();
             let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
@@ -634,7 +634,7 @@ mod worker_associations {
         let mut packet = vec![0];
         state.write(&mut packet, false).unwrap();
         packet.extend_from_slice(b"exit 17");
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = crate::tests::tempfile().unwrap();
         send_packet(&mut file, &packet).unwrap();
         file.rewind().unwrap();
         let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
@@ -662,7 +662,7 @@ mod worker_associations {
         packet.extend_from_slice(
             b"[[ ${(t)EUID} == *readonly* && $EUID -ne 4294967295 ]] && exit 17",
         );
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = crate::tests::tempfile().unwrap();
         send_packet(&mut file, &packet).unwrap();
         file.rewind().unwrap();
         let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
@@ -674,7 +674,7 @@ mod worker_associations {
         let mut packet = Vec::new();
         send_packet(&mut packet, b"\0a command").unwrap();
         for sent in [0, 2, 4, packet.len() - 1] {
-            let mut file = tempfile::tempfile().unwrap();
+            let mut file = crate::tests::tempfile().unwrap();
             file.write_all(&packet[..sent]).unwrap();
             file.rewind().unwrap();
             let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
@@ -701,7 +701,7 @@ mod worker_associations {
             ("unalias run-help", "alias run-help >out", 1),
         ] {
             let sh = &mut parent.shell;
-            let output = Arc::new(tempfile::tempfile().unwrap());
+            let output = Arc::new(crate::tests::tempfile().unwrap());
             let fds = Descriptors::from([(1, Some(output.clone())), (2, Some(output))]);
             assert_eq!(sh.evaluate(setup.as_bytes(), "setup", &fds).unwrap(), 0);
             let mut packet = vec![0];
@@ -712,7 +712,7 @@ mod worker_associations {
             literal(&mut packet, &word::directory_bytes(home.path()));
             packet.extend_from_slice(b"; ");
             packet.extend_from_slice(job.as_bytes());
-            let mut file = tempfile::tempfile().unwrap();
+            let mut file = crate::tests::tempfile().unwrap();
             send_packet(&mut file, &packet).unwrap();
             file.rewind().unwrap();
             let fds = Descriptors::from([(9, Some(Arc::new(file)))]);
@@ -3401,7 +3401,7 @@ mod tests {
 
     fn monitored_session() -> Interactive {
         let fds = (0..3)
-            .map(|n| (n, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|n| (n, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
         for opt in ["interactive", "monitor", "hup"] {
@@ -3692,7 +3692,7 @@ mod tests {
                 ..sub.clone()
             };
             shell.emit(Done(tail));
-            let file = tempfile::tempfile().unwrap();
+            let file = crate::tests::tempfile().unwrap();
             let job = pipeline::Superjob::new(
                 Box::new(sub),
                 Box::new(shell),
@@ -3887,7 +3887,7 @@ mod tests {
     }
     #[test]
     fn notified_jobs_release_text_and_keep_only_recent_wait_statuses() {
-        let log = Arc::new(tempfile::tempfile().unwrap());
+        let log = Arc::new(crate::tests::tempfile().unwrap());
         let fds = Descriptors::from([(2, Some(log.clone()))]);
         let mut session =
             Interactive::with_io(env::current_dir().unwrap(), fds.clone(), false).unwrap();
@@ -3989,7 +3989,7 @@ mod tests {
 
     #[test]
     fn job_builtins_filter_resume_wait_and_disown() {
-        use tempfile::tempfile;
+        use crate::tests::tempfile;
         let fds = (0..3)
             .map(|n| (n, Some(Arc::new(tempfile().unwrap()))))
             .collect();
@@ -4333,7 +4333,7 @@ mod tests {
         let (reader, _writer) = platform::pipe().unwrap();
         let fds = Descriptors::from([
             (0, Some(Arc::new(reader))),
-            (2, Some(Arc::new(tempfile::tempfile().unwrap()))),
+            (2, Some(Arc::new(crate::tests::tempfile().unwrap()))),
         ]);
         let mut session = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
         for opt in ["interactive", "monitor", "notify"] {
@@ -4418,7 +4418,7 @@ mod tests {
 fn asynchronous_substitution_ignores_terminal_signals_and_only_detaches_a_tty() {
     let dir = tempfile::tempdir().unwrap();
     let mut fds = Descriptors::new();
-    let original = Arc::new(tempfile::tempfile().unwrap());
+    let original = Arc::new(crate::tests::tempfile().unwrap());
     fds.insert(0, Some(original.clone()));
     for (monitor, tty) in [(true, true), (false, false)] {
         substitution_stdin(&mut fds, monitor, tty).unwrap();
@@ -4489,7 +4489,7 @@ mod substitution_routes {
         let mut shell = parent();
         let sh = &mut shell.shell;
         sh.owns_process = false; // Select the spawn route on Unix too.
-        let capture = Arc::new(tempfile::tempfile().unwrap());
+        let capture = Arc::new(crate::tests::tempfile().unwrap());
         let fds = Descriptors::from([(9, Some(capture.clone()))]);
         #[cfg(unix)]
         let sibling = {
@@ -4553,7 +4553,7 @@ mod substitution_routes {
             Err(io::Error::other("simulated worker launch"))
         }));
         for op in ["<"].into_iter().chain(cfg!(unix).then_some(">")) {
-            let log = Arc::new(tempfile::tempfile().unwrap());
+            let log = Arc::new(crate::tests::tempfile().unwrap());
             let fds = Descriptors::from([(9, Some(log.clone()))]);
             let code = "print -rl -- $zsh_eval_context >&9";
             let error = if op == "<" {
@@ -4590,7 +4590,7 @@ mod substitution_routes {
             assert_eq!(execute_worker_with(state, inherited, false).unwrap(), 0);
             Err(io::Error::other("simulated worker launch"))
         }));
-        let log = Arc::new(tempfile::tempfile().unwrap());
+        let log = Arc::new(crate::tests::tempfile().unwrap());
         let fds = Descriptors::from([(9, Some(log.clone()))]);
         let error = sh
             .substitution_reader(b"print leaked >&31; print kept >&9", &fds)
@@ -4641,7 +4641,7 @@ mod substitution_routes {
                     assert_eq!(execute_worker_with(fd, fds.clone(), false).unwrap(), 0);
                     Err(io::Error::other("simulated worker launch"))
                 }));
-                let log = Arc::new(tempfile::tempfile().unwrap());
+                let log = Arc::new(crate::tests::tempfile().unwrap());
                 let fds = Descriptors::from([(9, Some(log.clone()))]);
                 let error = sh.substitution_reader(b"trap >&9", &fds).unwrap_err();
                 assert!(error.message.contains("simulated"), "{}", error.message);
@@ -4666,7 +4666,7 @@ mod substitution_routes {
         let mut shell = parent();
         let sh = &mut shell.shell;
         sh.owns_process = true;
-        let capture = Arc::new(tempfile::tempfile().unwrap());
+        let capture = Arc::new(crate::tests::tempfile().unwrap());
         let output = capture.clone();
         let job = standby::Baseline::capture(sh)
             .job(sh, SCRIPT)
@@ -4676,7 +4676,7 @@ mod substitution_routes {
         sh.environment.worker_probe = Some(Arc::new(move |args, _, fds, _, launch| {
             assert!(matches!(launch, platform::Launch::Group));
             let mut fds = fds.clone();
-            let mut control = tempfile::tempfile().unwrap();
+            let mut control = crate::tests::tempfile().unwrap();
             write_field_to_file(&mut control, &job);
             fds.insert(10, Some(Arc::new(control)));
             fds.insert(9, Some(output.clone()));
@@ -4759,7 +4759,7 @@ mod substitution_routes {
         let mut shell = parent();
         let sh = &mut shell.shell;
         sh.owns_process = true;
-        let output = Arc::new(tempfile::tempfile().unwrap());
+        let output = Arc::new(crate::tests::tempfile().unwrap());
         let fds = Descriptors::from([(9, Some(output.clone()))]);
         platform::SIMULATE_FORK.set(true);
         let error = sh.substitution_reader(SCRIPT, &fds).unwrap_err();

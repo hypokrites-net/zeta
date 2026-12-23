@@ -139,3 +139,13 @@ fn rm_star_counts_visible_entries_and_requires_a_fresh_answer() {
         assert_eq!(term.queued, 0);
     }
 }
+
+#[test]
+fn prompt_line_numbers_inside_eval_match_zsh() {
+    tests::expect("eval 'print -P %I %i'", 0, "2 0\n");
+    tests::expect(
+        "print 1\neval \"print -P '%I %i'\"\nf(){\nprint -P \"%I %i %N %x\"\n}\nf",
+        0,
+        "1\n3 0\n4 1 f zsh\n",
+    );
+}

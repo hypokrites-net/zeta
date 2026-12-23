@@ -18,7 +18,9 @@ impl JobBackend for Finished {
 
 #[test]
 fn pipeline_keeps_file_substitution_alive_until_the_job_is_dropped() {
-    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let path = crate::temp::another_name(tempfile::NamedTempFile::new)
+        .unwrap()
+        .into_temp_path();
     let name = path.to_path_buf();
     let retained = Arc::new(path);
     let pipeline = NativePipeline {
@@ -37,7 +39,9 @@ fn pipeline_keeps_file_substitution_alive_until_the_job_is_dropped() {
 
 #[test]
 fn superjob_keeps_pipeline_file_substitution_alive() {
-    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let path = crate::temp::another_name(tempfile::NamedTempFile::new)
+        .unwrap()
+        .into_temp_path();
     let name = path.to_path_buf();
     let subjob = NativePipeline {
         leader: 1,
@@ -49,7 +53,7 @@ fn superjob_keeps_pipeline_file_substitution_alive() {
     let superjob = Superjob::new(
         Box::new(subjob),
         Box::new(Finished(2)),
-        Box::new(tempfile::tempfile().unwrap()),
+        Box::new(crate::tests::tempfile().unwrap()),
         false,
     );
     assert!(name.exists());

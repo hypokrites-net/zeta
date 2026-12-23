@@ -478,7 +478,7 @@ mod peer {
         let remote = ([192, 0, 2, 2], 21).into();
         Arc::make_mut(&mut state.modules.sockets).insert(12, net::Entry::Tcp('O', local, remote));
         let mut fds: Descriptors = (0..3)
-            .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         fds.insert(12, Some(Arc::new(client)));
         let source = "zmodload zsh/net/tcp; ztcp -s 12; ztcp -L; ztcp -s 12";

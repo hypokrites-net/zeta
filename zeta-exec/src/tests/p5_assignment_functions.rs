@@ -1,9 +1,10 @@
+use crate::tests::tempfile;
 use crate::{Descriptors, Interactive, platform, tests::eval_at};
 use std::{
     io::{Read, Seek, Write},
     sync::Arc,
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 fn run_stdin(source: &str) -> (i32, String, String) {
     let dir = tempdir().unwrap();

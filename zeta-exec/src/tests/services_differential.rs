@@ -140,10 +140,10 @@ fn nonblocking_pipe_keeps_the_unwritten_tail() {
         assert_eq!(libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
         usize::try_from(libc::fcntl(raw, libc::F_GETPIPE_SZ)).unwrap()
     };
-    let mut input = tempfile::tempfile().unwrap();
+    let mut input = crate::tests::tempfile().unwrap();
     input.write_all(&vec![b'x'; capacity + 1]).unwrap();
     input.rewind().unwrap();
-    let mut out = tempfile::tempfile().unwrap();
+    let mut out = crate::tests::tempfile().unwrap();
     let fds = crate::Descriptors::from([
         (0, Some(Arc::new(input))),
         (1, Some(Arc::new(out.try_clone().unwrap()))),

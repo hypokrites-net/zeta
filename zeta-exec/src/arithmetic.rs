@@ -19,6 +19,31 @@ thread_local! {
     static EXPRESSION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    static LAST_BASE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The base of the last constant that named one, in the expression under way
+/// or, outside of one, in the last expression.
+pub(super) fn last_base() -> Option<u32> {
+    LAST_BASE.get()
+}
+
+/// Work out an expression of its own. As with zsh's mlevel, one inside another
+/// (an index, the text of a parameter) leaves the base of the outer one alone.
+fn own_base<T>(depth: usize, eval: impl FnOnce() -> T) -> T {
+    let outer = LAST_BASE.replace(None);
+    let value = eval();
+    if depth > 0 {
+        LAST_BASE.set(outer);
+    }
+    value
+}
+
+fn set_last_base(base: Option<u32>) {
+    LAST_BASE.set(base);
+}
+
 impl Number {
     pub fn integer(self) -> i64 {
         match self {
@@ -126,10 +151,10 @@ fn invalid_character(text: &str) -> Option<Fault> {
         || c == '.' && chars.next().is_some_and(|d| d.is_ascii_digit());
     (!lexed).then(|| bad(&format!("invalid character: {c}")))
 }
-fn constant(text: &str, rest: &str, octal: bool) -> Result<Number> {
+fn constant(text: &str, rest: &str, octal: bool) -> Result<(Number, Option<u32>)> {
     let text = text.replace('_', "");
     let mut negative = false;
-    let (base, digits) = if let Some((radix, digits)) = text.split_once('#') {
+    let (base, digits, explicit_base) = if let Some((radix, digits)) = text.split_once('#') {
         // 10#-001 is one negative value. The sign is part of the radix form,
         // not a subtraction from an empty digit string.
         let digits = if let Some(digits) = digits.strip_prefix('-') {
@@ -138,23 +163,21 @@ fn constant(text: &str, rest: &str, octal: bool) -> Result<Number> {
         } else {
             digits.strip_prefix('+').unwrap_or(digits)
         };
-        (
-            radix.parse::<u32>().map_err(|_| bad("invalid base"))?,
-            digits,
-        )
+        let radix = radix.parse::<u32>().map_err(|_| bad("invalid base"))?;
+        (radix, digits, Some(radix))
     } else if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        (16, digits)
+        (16, digits, Some(16))
     } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
-        (2, digits)
+        (2, digits, Some(2))
     } else if text.contains(['.', 'e', 'E']) {
         return text
             .parse()
-            .map(Float)
+            .map(|f| (Float(f), None))
             .map_err(|_| bad("invalid floating point constant"));
-    } else if octal && text.starts_with('0') {
-        (8, text.as_str())
+    } else if octal && text.len() > 1 && text.starts_with('0') {
+        (8, text.as_str(), Some(8))
     } else {
-        (10, text.as_str())
+        (10, text.as_str(), None)
     };
     if !(2..=36).contains(&base) {
         return Err(Fault::error(format!(
@@ -170,7 +193,10 @@ fn constant(text: &str, rest: &str, octal: bool) -> Result<Number> {
     u64::from_str_radix(digits, base)
         .map(|n| {
             let n = n as i64;
-            Int(if negative { n.wrapping_neg() } else { n })
+            (
+                Int(if negative { n.wrapping_neg() } else { n }),
+                explicit_base,
+            )
         })
         .map_err(|_| bad("invalid integer constant"))
 }
@@ -562,8 +588,11 @@ impl<'a> Parser<'a, '_, '_> {
                     active,
                 )?,
             })
+        } else if let Some(tail) = self.rest.strip_prefix('$') {
+            self.rest = tail;
+            let pid = self.shell.signal_pid(self.shell.shell_pid);
+            Operand::Number(Int(i64::from(pid)))
         } else {
-            self.rest = self.rest.strip_prefix('$').unwrap_or(self.rest);
             let text = self.rest;
             let variable = text.starts_with(|c: char| c == '_' || c.is_alphabetic());
             // In hexadecimal and base# literals E is a digit, not an exponent.
@@ -668,11 +697,14 @@ impl<'a> Parser<'a, '_, '_> {
                 }
                 Operand::Variable(name.into())
             } else {
-                let number = constant(
+                let (number, base) = constant(
                     &text[..end],
                     self.rest,
                     self.shell.options.contains_id(opt!("octalzeroes")),
                 )?;
+                if base.is_some() {
+                    set_last_base(base);
+                }
                 Operand::Number(if self.shell.options.contains_id(opt!("forcefloat")) {
                     Float(number.float())
                 } else {
@@ -690,7 +722,7 @@ impl<'a> Parser<'a, '_, '_> {
                 break;
             }
             self.rest = &self.rest[op.len()..];
-            let defer = p == 2 && !matches!(op, "&&=" | "||=");
+            let defer = !matches!(op, "++" | "--" | "?" | "&&" | "||" | "&&=" | "||=" | ",");
             let left = if defer {
                 Int(0)
             } else {
@@ -752,6 +784,11 @@ impl<'a> Parser<'a, '_, '_> {
             };
             let result = if !active {
                 Int(0)
+            } else if op == "^^=" {
+                if !matches!(lhs, Operand::Variable(_)) {
+                    return Err(bad("lvalue required"));
+                }
+                left.binary("^^", rhs)?
             } else if p == 2 {
                 let n = if op == "=" {
                     rhs
@@ -878,6 +915,9 @@ impl Shell<'_> {
 
     fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         if let Some(value) = compiled::decimal(text.as_bytes()) {
+            if self.math_depth == 0 {
+                set_last_base(None);
+            }
             let number = if self.options.contains_id(opt!("forcefloat")) {
                 Float(value as f64)
             } else {
@@ -893,9 +933,18 @@ impl Shell<'_> {
     }
 
     fn parse_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
+        own_base(self.math_depth, || self.parse_own_math(text))
+    }
+
+    fn parse_own_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         let trimmed = text.trim_matches(blank);
         if trimmed.is_empty() {
-            return Ok((Int(0), OutputFormat::default()));
+            let zero = if self.options.contains_id(opt!("forcefloat")) {
+                Float(0.0)
+            } else {
+                Int(0)
+            };
+            return Ok((zero, OutputFormat::default()));
         }
         // Each active user function suspends one parser. Its recursion is
         // bounded by FUNCNEST independently of recursive parameter values.
@@ -1273,5 +1322,199 @@ mod tests {
         }
         let (_, _, err) = eval_at("a=(1 2); shift 5 a", dir.path());
         assert!(err.contains("shift count must be <= ${#a}"), "{err}");
+    }
+
+    #[test]
+    fn t1914_second_round_math_answers_match_zsh() {
+        use super::without_trees;
+
+        let dir = tempfile::tempdir().unwrap();
+        let both = |script: &str| {
+            let a = eval_at(script, dir.path());
+            let b = without_trees(|| eval_at(script, dir.path()));
+            assert_eq!(
+                (a.1.as_str(), a.2.as_str()),
+                (b.1.as_str(), b.2.as_str()),
+                "{script}"
+            );
+            a
+        };
+
+        // 1. Integer parameter keeps the base of the last constant assigned that had one.
+        let (_, out, err) = eval_at("integer n; n=0x1f; print $n; n=5; print $n", dir.path());
+        assert_eq!(out, "16#1F\n16#5\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        let (_, out, err) = both(
+            "integer n; n=\"1+0x1f\"; print $n; print $(( 0x1f )); (( n = 0x1f )); print $n; typeset -p n",
+        );
+        assert_eq!(out, "16#20\n31\n16#1F\ntypeset -i16 n=31\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        let (_, out, err) = eval_at("setopt octalzeroes; integer n; n=010; print $n", dir.path());
+        assert_eq!(out, "8#10\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        let (_, out, err) = eval_at("setopt cbases; integer n; n=0x1f; print $n", dir.path());
+        assert_eq!(out, "0x1F\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        let (_, out, err) = eval_at(
+            "integer x=2#101 y=16#ff; integer z=5; z=2#11; print $x $y $z; typeset -p x",
+            dir.path(),
+        );
+        assert_eq!(out, "2#101 16#FF 2#11\ntypeset -i2 x=5\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // Explicit base with integer -i stays unchanged.
+        let (_, out, err) = eval_at(
+            "integer -i 16 h=10; h=2#11; print $h; typeset -p h",
+            dir.path(),
+        );
+        assert_eq!(out, "16#3\ntypeset -i16 h=3\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // Compiled loop retains inferred base.
+        let (_, out, err) = both(
+            "integer n=0; for k in 1 2 3; do (( n = 0x1f )); done; print $n; (( n = 5 )); print $n",
+        );
+        assert_eq!(out, "16#1F\n16#5\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // 2. ^^= leaves the parameter unchanged; only its value counts.
+        let (_, out, err) = both(
+            "for k in 1 2 3; do i=2; (( i ^^= 1 )); print -r -- $i; (( i ^^= 0 )); print -r -- $i $(( i ^^= 3 )) $i; done",
+        );
+        assert_eq!(out, "2\n2 0 2\n2\n2 0 2\n2\n2 0 2\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // &&= and ||= stay unchanged.
+        let (_, out, err) = both(
+            "for k in 1 2 3; do i=2; (( i &&= 0 )); print -r -- $i; i=2; (( i ||= 0 )); print -r -- $i; i=0; (( i ||= 7 )); print -r -- $i; done",
+        );
+        assert_eq!(out, "0\n1\n1\n0\n1\n1\n0\n1\n1\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // 3. Unexpanded $ in math is an error; standalone $ is the shell PID; expanded $j still works.
+        let (_, out, err) = eval_at("j=1; let '$j'; print $?", dir.path());
+        // The status is that of the development suite C01arith.
+        assert_eq!(out, "2\n", "{err}");
+        assert!(
+            err.contains("bad math expression: operator expected at `j'"),
+            "{err}"
+        );
+
+        let (_, out, err) = eval_at("integer n; n='$j'; print $n", dir.path());
+        assert!(
+            err.contains("bad math expression: operator expected at `j'"),
+            "{err}"
+        );
+        assert!(out.is_empty(), "{out}");
+
+        let (_, out, err) = eval_at("j=1; print $(( $j ))", dir.path());
+        assert_eq!(out, "1\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        let (_, out, err) = eval_at("j=1; (( $j )); print $?", dir.path());
+        assert_eq!(out, "0\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        let (_, out, err) = eval_at("let 'p=$'; print $(( p == $$ ))", dir.path());
+        assert_eq!(out, "1\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // 4. With forcefloat an unset name is a float too.
+        let (_, out, err) = both(
+            "setopt forcefloat; i=2; for k in 1 2 3; do print -r -- $(( nosuch )) $(( i , nosuch[k] )); done",
+        );
+        assert_eq!(out, "0. 0.\n0. 0.\n0. 0.\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // 5. Operands are read when their operator is worked out (right before left).
+        let (_, out, err) = both(
+            "for k in 1 2 3; do a=(1 2 3 4); i=2; (( a[i++] = a[i++] - a[i] )); print -r -- $a $i; done",
+        );
+        assert_eq!(out, "1 2 0 4 4\n1 2 0 4 4\n1 2 0 4 4\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+    #[test]
+    fn t1914_an_integer_keeps_the_first_base_of_its_own_expression() {
+        // Recorded from zsh 5.9.3, `zsh -f`.
+        let script = r#"integer n; (( n = 0x1f )); print 1 $n; (( n = 5 )); print $n
+integer m=3; (( m++ + 0x10 )); print 2 $m; (( m += 0x10 )); print $m; (( m++ )); print $m
+integer k=3; (( k = 5, 0x10 )); print 3 $k; (( 0x10, k = 5 )); print $k
+integer p=3; (( p += 1 + 0x10 )); print 4 $p; integer q=3; (( q *= 0x10 )); print $q; integer r=0x10; (( r++ )); print $r; (( r = 2#11 )); print $r; r=2#11; print $r; r=7; print $r
+integer t=3; a=(1 2); a[1]=0x10; t=a[1]; print 5 $t; t=$(( 0x1f )); print $t; s=0x10; t=s; print $t; (( t = s )); print $t
+integer u; read u <<<0x20; print 6 $u; for u in 0x5; do print $u; done; integer v; v+=0x10; print $v; typeset -i w=0x10; print $w; typeset -i w; print $w; integer w=8#7; print $w
+integer x=3; f(){ local -i x=0x1f; print 7 $x }; f; print $x; integer y=1; : $(( y = 0x1f )); print $y; : ${y::=8#17}; print $y; typeset -i 10 z=0x1f; print $z; z=0x2f; print $z
+integer aa=16#1f bb; bb=aa; print 8 $aa $bb; bb=$aa; print $bb; (( bb = aa )); print $bb; let bb=8#7; print $bb; integer cc=2; (( cc = 1 ? 0x10 : 8#7 )); print $cc; (( cc = 8#7 + 0x10 )); print $cc
+integer dd; dd=0x10; dd=2#11; print 9 $dd; integer -i 8 ee=0x10; print $ee; ee=2#11; print $ee; integer ff; (( ff |= 0x3 )); print $ff; (( ff ^= 1 )); print $ff; (( ++ff )); print $ff; typeset -p ff
+float gg=0x10; print 10 $gg; integer hh; hh=1.5; print $hh; hh='[#16] 31'; print $hh; (( hh = [#8] 31 )); print $hh; integer ii; ii="0x10 + (i2=3)"; print $ii $i2; ii='(jj=0x10)'; print $ii $jj; typeset -p jj"#;
+        let expected = r#"1 16#1F
+16#5
+2 4
+16#14
+16#15
+3 5
+16#5
+4 16#14
+16#30
+16#11
+16#3
+16#3
+16#7
+5 16
+31
+16
+16
+6 16#20
+16#5
+16#10
+16#10
+16#10
+16#7
+7 16#1F
+3
+16#1F
+16#F
+31
+47
+8 16#1F 31
+16#1F
+16#1F
+16#7
+8#20
+8#27
+9 16#3
+8#20
+8#3
+16#3
+16#2
+16#3
+typeset -i16 ff=3
+10 1.600000000e+01
+1
+31
+31
+16#13 16#3
+16#10 16#10
+typeset -i16 jj=16
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(script, dir.path());
+        assert_eq!(out, expected, "{err}");
+        let (_, out, err) = super::without_trees(|| eval_at(script, dir.path()));
+        assert_eq!(out, expected, "{err}");
+    }
+    #[test]
+    fn t1914_a_kept_tree_takes_the_same_base_as_the_parser() {
+        // Recorded from zsh 5.9.3, `zsh -f`.
+        let script = r#"a=(1 2 3 4); for k in 1 2 3; do unset i n; integer i=1 n; (( 0x10 + a[++i] )); (( n = 1 ? 0x10 : 8#7 )); print -r -- $i $n; done"#;
+        let expected = "2 8#20\n2 8#20\n2 8#20\n";
+        let dir = tempfile::tempdir().unwrap();
+        let (_, out, err) = eval_at(script, dir.path());
+        assert_eq!(out, expected, "{err}");
+        let (_, out, err) = super::without_trees(|| eval_at(script, dir.path()));
+        assert_eq!(out, expected, "{err}");
     }
 }

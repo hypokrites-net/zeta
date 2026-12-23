@@ -1,6 +1,7 @@
 use super::*;
+use crate::tests::tempfile;
 use std::io::{Read, Seek};
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 fn check_stdin(source: &str, status: i32, stdout: &str, stderr: &str) {
     let dir = tempdir().unwrap();

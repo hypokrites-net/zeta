@@ -224,7 +224,7 @@ fn started_with(process: &Process, ps4: &str, options: &[(&str, bool)]) -> (Inte
     let model = process.clone().model();
     let mut session = Interactive::with_io(
         env::current_dir().unwrap(),
-        [(2, Some(Arc::new(tempfile::tempfile().unwrap())))].into(),
+        [(2, Some(Arc::new(crate::tests::tempfile().unwrap())))].into(),
         false,
     )
     .unwrap();

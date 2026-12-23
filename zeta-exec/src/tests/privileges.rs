@@ -504,7 +504,7 @@ fn an_option_on_the_command_line_drops_the_rights_or_stays_on() {
         let model = process.model();
         let mut session = Interactive::with_io(
             env::current_dir().unwrap(),
-            [(2, Some(Arc::new(tempfile::tempfile().unwrap())))].into(),
+            [(2, Some(Arc::new(crate::tests::tempfile().unwrap())))].into(),
             false,
         )
         .unwrap();
