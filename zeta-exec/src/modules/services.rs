@@ -773,9 +773,38 @@ const SPECIAL_PARAMETERS: &[&str] = &[
 /// The IDs that the shell reads from the system.
 const ID_PARAMETERS: [&str; 4] = ["UID", "EUID", "GID", "EGID"];
 
+impl Modules {
+    fn pending_parameter(&self, name: &str) -> bool {
+        let (enabled, stub, _) = self.lookup('p', name, feature('p', name));
+        stub && !enabled
+    }
+
+    fn listed_parameter(&self, name: &str) -> bool {
+        let known = feature('p', name);
+        let (enabled, stub, _) = self.lookup('p', name, known);
+        stub || enabled && known.is_some_and(|(_, id)| !self.unset.has(id))
+    }
+
+    fn listed_parameters(&self) -> impl Iterator<Item = &str> {
+        self.table_names()
+            .chain(INDEX.by_name.iter().filter_map(|&(spec, _, id)| {
+                let name = spec.strip_prefix("p:")?;
+                (self.stubs.has(id) || self.enabled.has(id) && table_parameter(name).is_none())
+                    .then_some(name)
+            }))
+            .chain(
+                self.extra
+                    .iter()
+                    .flat_map(|map| map.keys().filter_map(|spec| spec.strip_prefix("p:"))),
+            )
+    }
+}
+
 impl Shell<'_> {
-    fn is_id(&self, name: &str) -> bool {
-        self.credentials.is_some() && ID_PARAMETERS.contains(&name)
+    pub(crate) fn parameter_autoload(&self, name: &str) -> bool {
+        !self.variables.contains_key(name)
+            && self.environment.get(name).is_none()
+            && self.modules.pending_parameter(name)
     }
 
     pub(crate) fn private_needs_hide(&self, name: &str, p: &Parameter) -> bool {
@@ -786,29 +815,106 @@ impl Shell<'_> {
                 || !params::prompt_names(name).is_empty())
     }
 
-    pub(crate) fn parameter_names(&self) -> BTreeSet<&str> {
-        let manpath = self.is_path_tie("manpath")
-            && (self.environment.get("MANPATH").is_some()
-                || self.variables.get("MANPATH").is_some_and(|p| !p.unset));
-        self.variables
-            .keys()
-            .map(String::as_str)
-            .chain(self.environment.names())
-            .chain(SPECIAL_PARAMETERS.iter().copied())
-            .chain(self.credentials.iter().flat_map(|_| ID_PARAMETERS))
-            .chain(manpath.then_some("manpath"))
-            .chain(self.modules.table_names())
+    fn core_parameter_names(&self) -> impl Iterator<Item = &str> {
+        SPECIAL_PARAMETERS
+            .iter()
+            .copied()
+            .chain(ID_PARAMETERS)
+            .chain([
+                "!", "#", "$", "*", "-", "0", "?", "@", "ARGC", "PPID", "status", "TTYIDLE", "_",
+            ])
             .chain(self.default_names())
-            .filter(|&name| {
-                !self
-                    .variables
-                    .get(name)
-                    .is_some_and(|p| p.is_unset_special(name))
-            })
+            .chain([
+                "HISTCHARS",
+                "histchars",
+                "PROMPT",
+                "prompt",
+                "PROMPT2",
+                "PROMPT3",
+                "PROMPT4",
+                "PS1",
+                "PS2",
+                "PS3",
+                "PS4",
+            ])
+            .chain(
+                params::SPECIAL_TIES
+                    .iter()
+                    .filter_map(|&(scalar, array)| {
+                        (self.startup_path_ties && !self.colon_ties_absent.contains(scalar))
+                            .then_some([scalar, array])
+                    })
+                    .flatten(),
+            )
+    }
+
+    pub(crate) fn parameter_names(&self) -> BTreeSet<&str> {
+        self.variables
+            .known()
+            .map(|(name, _)| name.as_str())
+            .chain(self.variables.fpath().map(|_| "FPATH"))
+            .chain(
+                self.environment
+                    .names()
+                    .filter(|name| params::identifier(name)),
+            )
+            .chain(self.core_parameter_names())
+            .chain(self.modules.listed_parameters())
+            .filter(|name| self.parameter_is_listed(name))
             .collect()
     }
-    pub(crate) fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
-        if p.is_some_and(|p| p.unset) {
+
+    fn parameter_is_listed(&self, name: &str) -> bool {
+        (name == "FPATH" && self.variables.fpath().is_some())
+            || !self
+                .variables
+                .get(name)
+                .is_some_and(|p| p.is_unset_special(name))
+    }
+
+    /// The type of one entry of `$parameters`. Naming it loads its module.
+    pub(crate) fn parameter_entry_type(&mut self, name: &str) -> Option<Vec<u8>> {
+        if self.parameter_autoload(name) {
+            self.modules.resolve('p', name);
+        }
+        self.has_listed_parameter(name)
+            .then(|| self.listed_binding_type(name).into_bytes())
+    }
+
+    pub(crate) fn has_listed_parameter(&self, name: &str) -> bool {
+        self.parameter_is_listed(name)
+            && (self.variables.contains_key(name)
+                || params::identifier(name) && self.environment.get(name).is_some()
+                || self.modules.listed_parameter(name)
+                || self.core_parameter_names().any(|entry| entry == name))
+    }
+
+    pub(crate) fn listed_binding_type(&self, name: &str) -> String {
+        if self.parameter_autoload(name) {
+            return "undefined".into();
+        }
+        let local = self.scopes.iter().any(|scope| scope.contains_key(name));
+        let p = self.variables.get(name);
+        let mut kind = self.binding_type(name, p, local);
+        if p.is_some_and(|p| p.reference_depth.is_some())
+            && let Ok((target, slot)) = self.reference_binding(name)
+            && target != name
+        {
+            let local = self.scopes[..slot.unwrap_or(self.scopes.len())]
+                .iter()
+                .any(|scope| scope.contains_key(&target));
+            let target_kind =
+                self.binding_type(&target, self.binding_parameter(&target, slot), local);
+            if !target_kind.is_empty() {
+                kind.push('-');
+                kind.push_str(&target_kind);
+            }
+        }
+        kind
+    }
+
+    fn binding_type(&self, name: &str, p: Option<&Parameter>, local: bool) -> String {
+        if p.is_some_and(|p| p.unset && !p.declared) {
             return String::new();
         }
         let clock = p.is_none()
@@ -823,7 +929,28 @@ impl Shell<'_> {
             None => (false, false),
         };
         let hidden_special = clock || table.is_some() || self.curses_parameter(name);
+        let special = !p.is_some_and(|p| p.hide_special);
+        let implicit;
+        let p = if p.is_none() && !clock && table.is_none() {
+            implicit = self.current(name);
+            Some(&implicit)
+        } else {
+            p
+        };
+        let module = !self.variables.contains_key(name) && self.modules.available('p', name);
         let kind = match p {
+            _ if special
+                && (name == "pipestatus"
+                    || self.is_path_tie(name)
+                        && params::colon_tied_pair(name)
+                            .is_some_and(|(_, array)| name == array)) =>
+            {
+                "array"
+            }
+            _ if module && matches!(name, "termcap" | "terminfo" | "widgets" | "langinfo") => {
+                "association"
+            }
+            _ if module && name == "keymaps" => "array",
             Some(p) if p.reference_depth.is_some() => "nameref",
             Some(p) => match (&p.number, &p.data) {
                 (params::Numeric::Integer(_), _) => "integer",
@@ -839,14 +966,6 @@ impl Shell<'_> {
             },
             None if table.is_some_and(|t| t.array) => "array",
             None if table.is_some() => "association",
-            None if name == "ZSH_SUBSHELL" || self.is_id(name) => "integer",
-            None if matches!(
-                name,
-                "zsh_eval_context" | "path" | "fpath" | "argv" | "pipestatus"
-            ) =>
-            {
-                "array"
-            }
             _ => "scalar",
         };
         let mut kind = kind.to_owned();
@@ -856,13 +975,18 @@ impl Shell<'_> {
         if let Some(p) = p {
             p.push_layout(&mut kind);
         }
-        if clock || table.is_some_and(|t| t.readonly) || frozen || p.is_some_and(|p| p.readonly) {
+        if clock
+            || table.is_some_and(|t| t.readonly)
+            || frozen
+            || p.is_some_and(|p| p.readonly)
+            || special && params::readonly_special(name)
+        {
             kind.push_str("-readonly");
         }
         if p.is_some_and(|p| p.tagged) {
             kind.push_str("-tag");
         }
-        if p.is_some_and(|p| p.tied_to.is_some()) {
+        if p.is_some_and(|p| p.tied_to.is_some()) || special && self.is_path_tie(name) {
             kind.push_str("-tied");
         }
         if p.is_some_and(|p| p.exported) {
@@ -872,7 +996,7 @@ impl Shell<'_> {
             kind.push_str("-unique");
         }
         if hidden_special && !self.unhidden_specials.contains(name)
-            || p.is_some_and(|p| p.hide_special)
+            || p.is_some_and(|p| p.hide_attribute)
         {
             kind.push_str("-hide");
         }
@@ -881,8 +1005,13 @@ impl Shell<'_> {
         }
         if hidden_special
             || p.is_some_and(|p| p.database.is_some())
-            || (SPECIAL_PARAMETERS.contains(&name) || self.is_id(name))
-                && !p.is_some_and(|p| p.hide_special)
+            || special
+                && (params::readonly_special(name)
+                    || self.is_path_tie(name)
+                    || params::special_type(name).is_some_and(params::SpecialType::numeric)
+                    || self.emulation == "zsh"
+                        && (params::special_type(name).is_some()
+                            || matches!(name, "argv" | "pipestatus")))
         {
             kind.push_str("-special");
         }
@@ -982,27 +1111,10 @@ impl Shell<'_> {
                 self.parameter_names()
                     .into_iter()
                     .map(|n| {
-                        let local = self.scopes.iter().any(|s| s.contains_key(n));
-                        let p = self.variables.get(n);
-                        let mut kind = self.binding_type(n, p, local);
-                        if p.is_some_and(|p| p.reference_depth.is_some())
-                            && let Ok((target, slot)) = self.reference_binding(n)
-                            && target != n
-                        {
-                            let local = self.scopes[..slot.unwrap_or(self.scopes.len())]
-                                .iter()
-                                .any(|s| s.contains_key(&target));
-                            let target_kind = self.binding_type(
-                                &target,
-                                self.binding_parameter(&target, slot),
-                                local,
-                            );
-                            if !target_kind.is_empty() {
-                                kind.push('-');
-                                kind.push_str(&target_kind);
-                            }
-                        }
-                        (n.as_bytes().into(), kind.into_bytes())
+                        (
+                            n.as_bytes().into(),
+                            self.listed_binding_type(n).into_bytes(),
+                        )
                     })
                     .collect(),
             ),

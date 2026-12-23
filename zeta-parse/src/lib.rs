@@ -513,6 +513,7 @@ struct Parser<'a> {
     last: Option<Token<'a>>,
     cache: Option<(Context, Token<'a>)>,
     in_time: bool,
+    plain_brace: bool,
     event_newline: bool,
     documents: Vec<HereDoc>,
     pending: Vec<usize>,
@@ -525,6 +526,7 @@ impl<'a> Parser<'a> {
             cache: None,
             last: None,
             in_time: false,
+            plain_brace: false,
             event_newline: false,
             documents: vec![],
             pending: vec![],
@@ -771,12 +773,15 @@ impl<'a> Parser<'a> {
             _ => true,
         })
     }
-    fn short_body(&mut self) -> Result<List<'a>> {
-        if self.can_start()? {
-            Ok(self.sublist()?.into_iter().collect())
+    fn short_body(&mut self, plain_brace: bool) -> Result<List<'a>> {
+        self.plain_brace = plain_brace;
+        let result = if self.can_start()? {
+            self.sublist().map(|item| item.into_iter().collect())
         } else {
             Ok(vec![])
-        }
+        };
+        self.plain_brace = false;
+        result
     }
     fn pipeline(&mut self) -> Result<Option<Pipeline<'a>>> {
         let start = self.peek(Command)?.start;
@@ -834,6 +839,7 @@ impl<'a> Parser<'a> {
         while self.peek(Command)?.kind == Kind::Redirection {
             redirections.push(self.redirect(Command)?);
         }
+        let plain_brace = std::mem::take(&mut self.plain_brace);
         let t = self.peek(Command)?;
         let mut form = match self.keyword(t.syntax()) {
             "for" | "foreach" | "select" => self.nested(Self::for_loop)?,
@@ -848,7 +854,7 @@ impl<'a> Parser<'a> {
                 self.expect(Command, ")")?;
                 Form::Subshell(list)
             }
-            "{" => {
+            "{" if !plain_brace => {
                 let body = self.nested(Self::braces)?;
                 if self.eat(Command, "always")? {
                     self.separators()?;
@@ -883,7 +889,7 @@ impl<'a> Parser<'a> {
                 self.pop(Command)?;
                 Form::Arithmetic(&t.raw[2..t.raw.len() - 2])
             }
-            _ => self.simple(&mut redirections)?,
+            _ => self.simple(&mut redirections, plain_brace)?,
         };
         loop {
             let t = self.peek(Argument)?;
@@ -1048,7 +1054,11 @@ impl<'a> Parser<'a> {
         let i = self.aliases.partition_point(|span| span.end <= offset);
         self.aliases.get(i).filter(|span| span.start <= offset)
     }
-    fn simple(&mut self, redirections: &mut Vec<Redirect<'a>>) -> Result<Form<'a>> {
+    fn simple(
+        &mut self,
+        redirections: &mut Vec<Redirect<'a>>,
+        plain_brace: bool,
+    ) -> Result<Form<'a>> {
         let mut parts = vec![];
         let mut head = true;
         let mut declaration = false;
@@ -1131,7 +1141,8 @@ impl<'a> Parser<'a> {
                             | "readonly"
                             | "declare"
                     )
-                    && !(self.in_time && t.syntax() == "time"))
+                    && !(self.in_time && t.syntax() == "time")
+                    && !(plain_brace && t.syntax() == "{"))
                 || self.closing_brace(self.keyword(t.raw))
             {
                 break;

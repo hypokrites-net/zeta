@@ -100,3 +100,43 @@ fn two_byte_dash_word_selects_a_unary_condition() {
         r#"(script (list (sync (pipeline (test (and (prefix "-x" "-o") (binary "a" "-nt" "b")))))))"#
     );
 }
+
+#[test]
+fn lone_bang_in_condition_is_never_a_prefix_operand() {
+    for bad in [
+        "[[ -z ! ]]; print $?",
+        "[[ -n ! ]]; print $?",
+        "[[ ! -z ! ]]; print $?",
+    ] {
+        let error = parse(bad).unwrap_err();
+        assert_eq!(error.message, "parse error near `!'", "{bad}");
+    }
+    let error = parse("[[ ! = ! ]]").unwrap_err();
+    assert_eq!(error.message, "parse error: condition expected: =");
+    for ok in [
+        "[[ -z '!' ]]",
+        r"[[ -z \! ]]",
+        "[[ a = ! ]]",
+        "[[ ! -z a ]]",
+    ] {
+        parse(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+    }
+}
+
+#[test]
+fn short_form_braces_are_rejected_after_if_fi_condition() {
+    for bad in [
+        "if if false; then :; fi { print a } else { print b }",
+        "while if true; then false; fi { print a }",
+    ] {
+        let error = parse(bad).unwrap_err();
+        assert_eq!(error.message, "parse error near `}'", "{bad}");
+    }
+    for ok in [
+        "if [[ a = a ]] { print a } else { print b }",
+        "if (true) { print a }",
+        "if { true } { print a }",
+    ] {
+        parse(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
+    }
+}
