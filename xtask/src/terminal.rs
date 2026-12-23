@@ -407,7 +407,10 @@ fn write_modules(work: &Path) -> io::Result<()> {
         let file = format!("Src/{name}.mdd");
         let path = work.join(&file);
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, format!("moddeps=\"{}\"\n", dependencies.join(" ")))?;
+        // The suite picks the line of the dependencies among several, as in the
+        // fork's files. A single line would be one text and no list of lines.
+        let dependencies = dependencies.join(" ");
+        fs::write(path, format!("name={name}\nmoddeps=\"{dependencies}\"\n"))?;
         let load = if autoload { "yes" } else { "no" };
         config.push_str(&format!(
             "name={name} modfile={file} link=static auto=yes load={load}\n"
@@ -986,6 +989,9 @@ fn module_suite_uses_private_candidate_metadata_only() {
             }
             ends_with_dependency = !descriptor
                 .trim()
+                .rsplit('\n')
+                .next()
+                .unwrap()
                 .strip_prefix("moddeps=")
                 .unwrap()
                 .trim_matches('"')
