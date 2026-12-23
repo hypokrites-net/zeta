@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1921: a repeat behind a bare `*` (`*(#c1)`, `*#`, `a*(#c2)`) is a bad pattern, as in zsh 5.9.3; before, it matched.
 - T1916: associative arrays give their keys and values in the order that zsh 5.9.3 gives them, that of its hash tables; before, they were sorted. `typeset -p` stays sorted, as in zsh.
 - T1914: second round of arithmetic answers as in zsh 5.9.3: integer parameters keep the base of the last constant assigned with one, `^^=` leaves its parameter unchanged, an unexpanded `$` in math is an error (while `$` alone is the shell PID), `FORCE_FLOAT` makes unset names `0.`, and binary operators read a deferred left operand after the right operand.
 - T1910: `CDPATH`/`cdpath`, `MODULE_PATH`/`module_path`, `FIGNORE`/`fignore`, `MAILPATH`/`mailpath` and `PSVAR`/`psvar` are colon-tied specials that keep the array and join the scalar from it, so an element may hold a colon. They are set empty when first asked for. An assignment that is the whole command applies its redirections while its values are expanded, so a math function's output goes to the file of `x=$(( g() )) > file`.
