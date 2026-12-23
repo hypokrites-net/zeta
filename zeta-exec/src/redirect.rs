@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, mpsc},
     thread,
 };
 use zeta_parse::ast::Redirect;
@@ -23,6 +23,7 @@ pub(crate) type Connected = BTreeMap<i32, Direction>;
 
 struct Relay {
     endpoint: Weak<File>,
+    outputs: Option<mpsc::Sender<Arc<File>>>,
     worker: thread::JoinHandle<io::Result<()>>,
 }
 
@@ -51,17 +52,24 @@ impl PendingRelays {
     pub(crate) fn simulated(worker: impl FnOnce() -> io::Result<()> + Send + 'static) -> Self {
         Self(vec![Relay {
             endpoint: Weak::new(),
+            outputs: None,
             worker: thread::spawn(worker),
         }])
     }
 }
 
-fn relay<const N: usize>(
-    direction: Direction,
+fn relay_input(mut source: impl Read, mut writer: File) -> io::Result<()> {
+    match io::copy(&mut source, &mut writer) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map(|_| ()),
+    }
+}
+
+fn relay_output(
     mut source: impl Read,
-    writers: [&mut dyn Write; N],
+    mut active: Vec<Arc<File>>,
+    outputs: mpsc::Receiver<Arc<File>>,
 ) -> io::Result<()> {
-    let mut active = writers.map(Some);
     let mut result = Ok(());
     let mut buf = [0; 8192];
     loop {
@@ -71,19 +79,17 @@ fn relay<const N: usize>(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return result.and(Err(e)),
         };
-        for slot in &mut active {
-            if let Some(writer) = slot
-                && let Err(e) = writer.write_all(&buf[..n])
-            {
-                // Only the command reading a concatenated input can cancel early.
-                if direction == Direction::Input && e.kind() == io::ErrorKind::BrokenPipe {
-                    return Ok(());
+        active.extend(outputs.try_iter());
+        active.retain(|file| {
+            if let Err(e) = file.as_ref().write_all(&buf[..n]) {
+                if result.is_ok() {
+                    result = Err(e);
                 }
-                result = result.and(Err(e));
-                *slot = None;
+                return false;
             }
-        }
-        if active.iter().all(Option::is_none) {
+            true
+        });
+        if active.is_empty() {
             return result;
         }
     }
@@ -272,10 +278,10 @@ impl Redirections {
         if prefix == bytes.len() {
             return Ok(endpoint);
         }
-        let worker = thread::Builder::new()
-            .spawn(move || relay(Direction::Input, &bytes[prefix..], [&mut write]))?;
+        let worker = thread::Builder::new().spawn(move || relay_input(&bytes[prefix..], write))?;
         self.workers.push(Relay {
             endpoint: Arc::downgrade(&endpoint),
+            outputs: None,
             worker,
         });
         Ok(endpoint)
@@ -295,12 +301,7 @@ impl Redirections {
             return Ok(());
         }
         let producer = self.connected.get(&1) == Some(&Direction::Output);
-        let saved_stderr = if producer {
-            None
-        } else {
-            self.fds.get(&2).and_then(Clone::clone)
-        };
-        self.apply_inner(shell, redirects, saved_stderr.as_ref())?;
+        self.apply_inner(shell, redirects)?;
         // A producer runs in its own subshell. Closing its pipe leaves no
         // saved stdout to restore, so a builtin must report a failed write.
         if producer && self.fds.get(&1).is_some_and(Option::is_none) {
@@ -319,19 +320,13 @@ impl Redirections {
         {
             self.relay_append = true;
         }
-        self.apply_inner(shell, redirects, None)?;
-        if pipe_err {
-            self.pipe_stderr()?;
-        }
-        Ok(())
+        let inherited = self.fds.clone();
+        self.apply_inner(shell, redirects)
+            .and_then(|()| if pipe_err { self.pipe_stderr() } else { Ok(()) })
+            .inspect_err(|_| self.fds = inherited)
     }
 
-    fn apply_inner(
-        &mut self,
-        shell: &mut Shell<'_>,
-        redirects: &[Redirect<'_>],
-        saved_stderr: Option<&Arc<File>>,
-    ) -> Result<()> {
+    fn apply_inner(&mut self, shell: &mut Shell<'_>, redirects: &[Redirect<'_>]) -> Result<()> {
         for redir in redirects {
             let input = redir.operator.starts_with('<');
             let mut allocate = None;
@@ -384,7 +379,7 @@ impl Redirections {
                     .ok_or_else(|| Fault::unsupported(format!("descriptor {s}")))?,
                 None => i32::from(!input),
             };
-            self.apply_one(shell, redir, fd, input, saved_stderr)?;
+            self.apply_one(shell, redir, fd, input)?;
             // The target can refer to the old value. A failed open or dup
             // must leave that value intact.
             if let Some(key) = allocate {
@@ -425,7 +420,6 @@ impl Redirections {
         redir: &Redirect<'_>,
         fd: i32,
         input: bool,
-        saved_stderr: Option<&Arc<File>>,
     ) -> Result<()> {
         let mut both = redir.operator.starts_with("&>")
             || redir.operator.starts_with(">>&")
@@ -472,9 +466,12 @@ impl Redirections {
                     #[cfg(windows)]
                     let file = if self.relay_append
                         && fd < 10
+                        && (both
+                            || !shell.options.contains_id(opt!("multios"))
+                            || !self.connected.contains_key(&fd))
                         && (redir.operator.starts_with(">>") || redir.operator.starts_with("&>>"))
                     {
-                        self.append_output(file)?
+                        self.output_pipe(vec![file])?
                     } else {
                         file
                     };
@@ -497,9 +494,7 @@ impl Redirections {
                     self.connected.remove(&fd);
                     return Ok(());
                 }
-                ">&" | "<&" if let Ok(from) = name.parse::<i32>() => {
-                    self.duplicate(from, saved_stderr)?
-                }
+                ">&" | "<&" if let Ok(from) = name.parse::<i32>() => self.duplicate(from)?,
                 ">&" => {
                     both = true;
                     open_target(shell, redir.operator, &bytes)?
@@ -512,14 +507,14 @@ impl Redirections {
 
     // MSYS treats an inherited FILE_APPEND_DATA handle without FILE_WRITE_DATA
     // as unwritable. Keep atomic append in the shell and give the command a pipe.
-    #[cfg(windows)]
-    fn append_output(&mut self, file: Arc<File>) -> io::Result<Arc<File>> {
+    fn output_pipe(&mut self, files: Vec<Arc<File>>) -> io::Result<Arc<File>> {
         let (read, write) = platform::pipe()?;
         let endpoint = Arc::new(write);
-        let worker =
-            thread::Builder::new().spawn(move || relay(Direction::Output, read, [&mut &*file]))?;
+        let (send, receive) = mpsc::channel();
+        let worker = thread::Builder::new().spawn(move || relay_output(read, files, receive))?;
         self.workers.push(Relay {
             endpoint: Arc::downgrade(&endpoint),
+            outputs: Some(send),
             worker,
         });
         Ok(endpoint)
@@ -556,20 +551,15 @@ impl Redirections {
         Ok(())
     }
 
-    fn duplicate(&mut self, from: i32, saved_stderr: Option<&Arc<File>>) -> Result<Arc<File>> {
+    fn duplicate(&self, from: i32) -> Result<Arc<File>> {
         if let Some(Some(file)) = self.fds.get(&from) {
             return Ok(file.clone());
-        }
-        // zsh unwinds earlier stderr redirections before reporting a failed
-        // dup. A separate pipeline stage has no saved stderr to restore.
-        if self.changed.contains(&2) {
-            self.fds.insert(2, saved_stderr.cloned());
         }
         Err(Fault::error(format!("{from}: Bad file descriptor")))
     }
 
     pub fn pipe_stderr(&mut self) -> Result<()> {
-        let stdout = self.duplicate(1, None)?;
+        let stdout = self.duplicate(1)?;
         self.connect(2, stdout, Direction::Output)
     }
 
@@ -578,25 +568,40 @@ impl Redirections {
             if old_dir != dir {
                 return Err(Fault::error("file mode mismatch on fd"));
             }
-            let old = self.fds.get(&fd).and_then(Clone::clone).unwrap();
-            let (read, mut write) = platform::pipe()?;
-            let (endpoint, worker) = match dir {
+            let old = self.fds[&fd].as_ref().unwrap();
+            let endpoint = match dir {
                 Direction::Input => {
+                    let old = old.clone();
+                    let (read, write) = platform::pipe()?;
                     let worker = thread::Builder::new()
-                        .spawn(move || relay(dir, (&*old).chain(&*file), [&mut write]))?;
-                    (read, worker)
+                        .spawn(move || relay_input((&*old).chain(&*file), write))?;
+                    let endpoint = Arc::new(read);
+                    self.workers.push(Relay {
+                        endpoint: Arc::downgrade(&endpoint),
+                        outputs: None,
+                        worker,
+                    });
+                    endpoint
                 }
                 Direction::Output => {
-                    let worker = thread::Builder::new()
-                        .spawn(move || relay(dir, read, [&mut &*old, &mut &*file]))?;
-                    (write, worker)
+                    // A chain of pipes lets a later append race an earlier
+                    // write. Extend the same writer unless a dup still needs
+                    // the original set of outputs.
+                    if Arc::strong_count(old) == 1
+                        && let Some(sender) = self
+                            .workers
+                            .iter()
+                            .find(|relay| relay.endpoint.as_ptr() == Arc::as_ptr(old))
+                            .and_then(|relay| relay.outputs.as_ref())
+                    {
+                        sender
+                            .send(file)
+                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                        return Ok(());
+                    }
+                    self.output_pipe(vec![old.clone(), file])?
                 }
             };
-            let endpoint = Arc::new(endpoint);
-            self.workers.push(Relay {
-                endpoint: Arc::downgrade(&endpoint),
-                worker,
-            });
             self.fds.insert(fd, Some(endpoint));
         } else {
             self.fds.insert(fd, Some(file));
@@ -677,6 +682,93 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn setup_errors_use_inherited_stderr() {
+        let error = "zsh:1: No such file or directory: missing\n";
+        for source in [
+            "print a 2>err <missing",
+            "print a &>err <missing",
+            "x=1 2>err <missing",
+            "f(){ :; }; f 2>err <missing",
+            "{ print a; } 2>err <missing",
+            "if true; then print a; fi 2>err <missing",
+            "exec 2>err <missing",
+            "cat 2>err <missing",
+            "( print a ) 2>err <missing",
+        ] {
+            check_redirect(source, (1, "", error), &[("err", "")]);
+        }
+        check_redirect("{ print a 2>&- <missing }", (1, "", error), &[]);
+        check_redirect(
+            "{ print a 2>err <missing; } 2>outer",
+            (1, "", ""),
+            &[("err", ""), ("outer", error)],
+        );
+        check_redirect(
+            "print x 2>err >>missing/y | :; print $pipestatus",
+            (0, "1 0\n", "zsh:1: No such file or directory: missing/y\n"),
+            &[("err", "")],
+        );
+    }
+
+    #[test]
+    fn failed_stage_restores_the_original_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            crate::Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+        let err = Arc::new(crate::tests::tempfile().unwrap());
+        let mut fds = Descriptors::new();
+        fds.insert(2, Some(err.clone()));
+        let mut io = Redirections::new(fds, Connected::new());
+        let script = zeta_parse::parse("cat 2>err <missing").unwrap();
+        let redirects = &script.list[0].first.commands[0].redirections;
+        assert!(
+            io.apply_stage(&mut session.shell, redirects, false)
+                .is_err()
+        );
+        assert!(std::ptr::eq(&*err, platform::file(&io.fds, 2).unwrap()));
+    }
+
+    #[test]
+    fn setup_errors_point_to_the_command_start() {
+        for command in [
+            "{\n print a; }",
+            "( print a )",
+            "if true; then print a; fi",
+            "for i in a; do print a; done",
+            "while false; do :; done",
+            "case a in a) print a;; esac",
+            "f",
+        ] {
+            check_redirect(
+                &format!("f(){{ :; }}\n{command} >missing/x"),
+                (1, "", "zsh:2: No such file or directory: missing/x\n"),
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn multio_uses_one_writer_for_ordered_outputs() {
+        let mut io = Redirections::new(Default::default(), Default::default());
+        let first = Arc::new(crate::tests::tempfile().unwrap());
+        let second = Arc::new(crate::tests::tempfile().unwrap());
+        for file in [first.clone(), second, first] {
+            io.connect(1, file, Direction::Output).unwrap();
+        }
+        assert_eq!(io.relays(), 1);
+        io.finish().unwrap();
+    }
+
+    #[test]
+    fn multio_appends_after_the_earlier_output() {
+        check_redirect(
+            "print a >one >two >>one",
+            (0, "", ""),
+            &[("one", "a\na\n"), ("two", "a\n")],
+        );
     }
 
     #[test]
@@ -1093,7 +1185,7 @@ mod tests {
         }
         check_output(
             "print hi 2>&1 >&- |& read x; print $pipestatus $x",
-            (0, "1 1\n", ""),
+            (0, "1 1\n", "zsh:1: 1: Bad file descriptor\n"),
         );
         check_output(
             "setopt pipefail; print hi >&- |& :",
