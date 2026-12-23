@@ -1519,14 +1519,13 @@ impl Shell<'_> {
         } else {
             &q.alternatives
         };
-        let any_test = groups.iter().any(Qualifiers::needs_metadata);
         // A directory entry proves that a name matched even if we lack
         // search permission to stat it. Literal components need a lookup.
         let needs_metadata = q.mark_dirs
             || q.mark_types
             || trailing
             || !matches!(segments.last(), Some(Segment::Wild(_)))
-            || any_test;
+            || groups.iter().any(Qualifiers::needs_metadata);
         let mut matches = vec![];
         let recurses = segments
             .iter()
@@ -1604,11 +1603,14 @@ impl Shell<'_> {
                     names.insert(here.name.clone());
                 }
                 let mut access = [None; 2];
-                for group in groups {
-                    if any_test && !group.needs_metadata() {
+                for (at, group) in groups.iter().enumerate() {
+                    // A comma starts a new part only behind a test, so an
+                    // empty part counts at the end alone: there it takes all.
+                    let empty = !group.needs_metadata();
+                    if empty && at + 1 < groups.len() {
                         continue;
                     }
-                    if !any_test
+                    if empty
                         || group.accepts(
                             &here.path,
                             meta.as_ref().expect("glob qualifiers require metadata"),

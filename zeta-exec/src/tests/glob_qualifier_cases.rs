@@ -1,5 +1,11 @@
 use std::fs;
 
+// The link of the fixture is a plain file on Windows.
+#[cfg(unix)]
+const FILES: &str = "a.txt b\n";
+#[cfg(windows)]
+const FILES: &str = "a.txt b ln\n";
+
 fn setup_fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -92,8 +98,8 @@ fn colon_ends_qualifier_list_and_drops_non_modifiers() {
         ("print -r -- *(:r[1,2])", stem),
         ("print -r -- *(:rx)", stem),
         ("print -r -- *(:rom)", stem),
-        ("print -r -- *(.:t,/:u)", "a.txt b\n"),
-        ("print -r -- *(.:t,/)", "a.txt b\n"),
+        ("print -r -- *(.:t,/:u)", FILES),
+        ("print -r -- *(.:t,/)", FILES),
         ("print -r -- *(:s/a/X/[1])", "X.txt b d e ln\n"),
     ] {
         let (status, out, err) = crate::tests::eval_at(script, root);
@@ -106,12 +112,18 @@ fn colon_ends_qualifier_list_and_drops_non_modifiers() {
 }
 
 #[test]
-fn empty_comma_qualifier_matches_nothing() {
+fn an_empty_part_between_commas_counts_only_at_the_end() {
     let dir = setup_fixture();
     let root = dir.path();
     for (script, want) in [
-        ("print -r -- *(,.)", "a.txt b\n"),
-        ("print -r -- *(/,,.)", "a.txt b d e\n"),
+        ("print -r -- *(,.)", FILES),
+        ("print -r -- *(on,.)", FILES),
+        ("print -r -- *(/,,/)", "d e\n"),
+        // At the end an empty part takes everything.
+        ("print -r -- *(.,)", "a.txt b d e ln\n"),
+        ("print -r -- *(/,on)", "a.txt b d e ln\n"),
+        ("print -r -- *(/,:t)", "a.txt b d e ln\n"),
+        ("print -r -- *(/,on,/)", "d e\n"),
     ] {
         let (status, out, err) = crate::tests::eval_at(script, root);
         assert_eq!(
