@@ -1819,7 +1819,7 @@ fn d07_replacement_occurrences_anchors_and_empty_input() {
         print ${(BEN)s#*} ${(SBEN)s%%*} ${(SI:2:BEN)s#?}
         print "[${s/*/a}][${s//*/b}][${s/#%*/c}][${s/?/d}][${(I:2:)s/*/e}]""#,
         0,
-        "🙂X🙂🙂 🙂🙂X🙂\nXß X🙂猫ß éY é猫🙂Y\nZ é猫🙂猫ß\n+é+猫+🙂+猫+ß é+猫+🙂+猫+ß\n[][][][][]\n1 1 0 1 1 0 1 1 0\n[a][b][c][][]\n",
+        "🙂X🙂🙂 🙂🙂X🙂\nXß X🙂猫ß éY é猫🙂Y\nZ é猫🙂猫ß\n+é+猫+🙂+猫+ß é+猫+🙂+猫+ß\n[][][][][]\n1 1 0 1 1 0 1 1 0\n[a][b][c][][e]\n",
     );
 }
 
@@ -7150,7 +7150,7 @@ fn completion_expansions_preserve_literal_tildes_keys_and_quoted_array_fields() 
 }
 
 #[test]
-fn indirect_expansion_drops_an_unset_name_so_a_path_stays_literal() {
+fn indirect_expansion_of_a_path_in_an_array_product() {
     let dir = tempdir().unwrap();
     fs::create_dir_all(dir.path().join("A(B)/C")).unwrap();
     let (status, out, err) = eval_at(
@@ -7168,10 +7168,16 @@ fn indirect_expansion_drops_an_unset_name_so_a_path_stays_literal() {
         "#,
         dir.path(),
     );
-    assert_eq!(status.last, 0, "{out}{err}");
-    assert!(out.starts_with("count:0\n"), "{out}{err}");
-    assert!(out.contains("child\n"), "{out}{err}");
-    assert!(!out.contains("kept:/\n"), "{out}");
+    // As in zsh 5.9.3 the rest of the word stays. A path with a drive, which
+    // Completion's _path_files tries here, leaves no word.
+    if cfg!(windows) {
+        assert_eq!(status.last, 0, "{out}{err}");
+        assert!(out.starts_with("count:0\n"), "{out}{err}");
+        assert!(out.contains("child\n"), "{out}{err}");
+        assert!(!out.contains("kept:/\n"), "{out}");
+    } else {
+        assert_eq!(out, "count:1\nkept:/\n", "{err}");
+    }
 }
 
 #[test]

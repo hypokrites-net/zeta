@@ -376,7 +376,7 @@ impl Compiler<'_> {
         }
         self.rest = &text[end..];
         Some(Term::Node(Node::Number(
-            constant(literal, self.rest, false).ok()?,
+            constant(literal, self.rest, false, true).ok()?,
         )))
     }
 

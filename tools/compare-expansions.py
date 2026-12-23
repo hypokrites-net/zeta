@@ -68,9 +68,13 @@ class Maker:
         return self.pick(PLAIN_OPERATORS)
 
     def expansion(self):
+        name = self.pick(NAMES)
+        if self.random.random() < .15:
+            name = '${' + self.flags() + name + self.pick(['', '', '[@]', ':h', '-w']) + '}'
+            name = self.pick([name, name, f'"{name}"'])
         text = (
             '${' + self.flags() + self.pick([''] * 6 + ['#', '=', '~', '^', '+', '=='])
-            + self.pick(NAMES) + self.pick([''] * len(SUBSCRIPTS) + SUBSCRIPTS)
+            + name + self.pick([''] * len(SUBSCRIPTS) + SUBSCRIPTS)
             + self.operator() + '}'
         )
         return f'"{text}"' if self.random.random() < .4 else text
@@ -91,6 +95,8 @@ class Maker:
 
 def group(line, answers):
     """The first rule that a differing line falls under."""
+    if re.search(r'\$\{[^ ]*\$\{', line):
+        return 'nested'
     names = r'(\([^ ]*\))?'
     if line.startswith('[['):
         return 'condition'
@@ -130,6 +136,8 @@ def run(shell, lines, folder):
     streams = []
     for raw in (done.stdout, done.stderr):
         text = raw.decode('utf8', 'replace').replace('zeta:', 'zsh:')
+        # ${(P)x} of a number can name the shell itself.
+        text = text.replace(shell, 'SHELL')
         answers = {}
         for part in text.split('@@')[1:]:
             number, _, answer = part.partition('\n')

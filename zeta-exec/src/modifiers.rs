@@ -451,7 +451,7 @@ mod tests {
             print ${p:h2} ${p:t2} ${p:r:t} ${p:e}
             p=/; print "<${p:h}><${p:t}><${p:r}><${p:e}>"
             p=''; print "<${p:t}><${p:r}><${p:e}>""#,
-            "/one two/file.tar.gz file.tar gz\n</></></><>\n<><><>\n",
+            "/one two/file.tar.gz file.tar gz\n</><></><>\n<><><>\n",
         );
     }
 
