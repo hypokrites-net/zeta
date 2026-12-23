@@ -937,7 +937,8 @@ mod listed {
             "{out:?}"
         );
         let (_, out, _) = call(
-            "RPROMPT=first; zle reset-prompt; zle -R; RPROMPT=; zle reset-prompt",
+            // Pin PS1 so an inherited bash/MSYS prompt cannot crowd out RPROMPT.
+            "PS1='>'; RPROMPT=first; zle reset-prompt; zle -R; RPROMPT=; zle reset-prompt",
             "abc",
             3,
             b"Q",

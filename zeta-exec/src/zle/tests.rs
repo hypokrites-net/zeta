@@ -219,7 +219,8 @@ fn terminal_integration_marks_commands_and_prompts() {
     let mut s = session();
     eval(
         &mut s,
-        ".term.extensions=( -query modkeys-xterm -cursor ); RPROMPT=r; POSTEDIT=end",
+        // Pin PS1: an inherited bash/MSYS PS1 is multi-line and leaves no room for RPROMPT.
+        ".term.extensions=( -query modkeys-xterm -cursor ); PS1='%m%# '; RPROMPT=r; POSTEDIT=end",
     );
     let mut t = Scripted {
         queries: true,

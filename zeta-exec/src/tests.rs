@@ -7572,7 +7572,7 @@ fn highlight_palette_tracks_terminal_and_truecolor() {
         TERM=xterm-256color
         print -r -- "${.zle.sgr[shade]}"
         COLORTERM=24bit
-        print -r -- ${(%):-'%H{shade}x%H'}"#,
+        print -r -- ${(%):-'%H{shade}x%b'}"#,
         0,
         concat!(
             "38;5;22;48;5;80\n",
@@ -7592,7 +7592,7 @@ fn highlight_unknown_groups_leave_other_attributes_intact() {
         print -r -- ${(%):-'%B%H{missing}%Bx%b'}
         print -r -- "${.zle.sgr[accent,optional]}|${+.zle.sgr[optional]}"
         print -r -- "${.zle.sgr[missing,accent]}|${+.zle.sgr[missing]}"
-        print -r -- ${(%):-'%H{missing}a%H{label}b%H'}"#,
+        print -r -- ${(%):-'%H{missing}a%H{label}b%b'}"#,
         0,
         "\x1b[1m\x1b[1mx\x1b[0m\n36|0\n36|0\na\x1b[1;36;4mb\x1b[0m\n",
     );
@@ -7678,9 +7678,9 @@ fn hlgroup_exposes_hlgroups_sgr_esc_and_prompt_expansion() {
         print -r -- "${.zle.sgr[loud]}|${.zle.esc[loud]}"
         print -r -- "${.zle.sgr[fg=green,bold]}|${.zle.esc[none]}"
         print -r -- "${+.zle.sgr[unknown_group]} ${+.zle.esc[unknown_group]} ${+.zle.sgr[loop]}"
-        print -r -- ${(%):-'%H{err}fail%H'}
+        print -r -- ${(%):-'%H{err}fail%b'}
         zmodload zsh/nearcolor
-        print -r -- "${.zle.sgr[accent]}|${.zle.esc[accent]}" ${(%):-'%H{accent}hi%H'}
+        print -r -- "${.zle.sgr[accent]}|${.zle.esc[accent]}" ${(%):-'%H{accent}hi%b'}
         unset '.zle.hlgroups[loud]' '.zle.hlgroups[loop]'
         print -r -- "${+.zle.hlgroups[loud]}|${(ok).zle.hlgroups}|${(ok).zle.sgr}|${(ok).zle.esc}"
         zmodload -u zsh/hlgroup

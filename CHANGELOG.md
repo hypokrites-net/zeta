@@ -1,5 +1,7 @@
 ## Unreleased
 
+- T1917: prompt path escapes and printf follow zsh 5.9.3. A directory directly under the root keeps its slash (`%C` in `/tmp` is `/tmp`; `%-1C` in `/usr/lib` is `/usr`; `%0C` is the last part), `%x`/`%N` count path parts the same way, bare `%H` is a no-op, `%I`/`%i` inside `eval` match 5.9.3, a precision `*` with no argument means no precision, and only the first bad `%n` name is reported.
+
 - T1909: small arithmetic answers as in zsh 5.9.3: in `(( a[i++] += i ))` the right side is evaluated before the subscript's side effect, and `FORCE_FLOAT` makes plain numbers floating point, in `x=$(( 4 ))` too.
 
 - T1898: speed. Loops with arithmetic run four to seven times as fast as before on Linux and three times on Windows, array elements ten times, function calls twice, a cold `compinit` twice on Linux and 1.3 times on Windows, globs 1.3 times, and `read` over a file twice. Against zsh 5.9.3 arithmetic and cold `compinit` are level, arrays, globs and function calls faster, startup and warm `compinit` still slower. A shell without a prompt no longer watches the directories of `PATH`; it looks at their time stamps. Three answers are now those of zsh 5.9.3: `T[$x]=...` keeps an entry that the expansion of its key makes, `p$a` with an empty first element gives `p` as a word of its own, and in `$1[2]` the bracket is text.

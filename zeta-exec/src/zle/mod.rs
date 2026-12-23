@@ -905,6 +905,10 @@ impl Shell<'_> {
                 _ => None,
             })
             .or_else(|| hlgroups.then(|| self.hlgroups.0.clone()));
+        // Inside eval with EVAL_LINENO, %I is one past the file_location line
+        // (zsh 5.9.3) while %i is the body line less one; LINENO stays 1-based.
+        let (source_file, located_line) = self.file_location(self.line);
+        let in_eval = self.name == "(eval)";
         let mut prompt = Prompt {
             dynamic: None,
             cwd: &String::from_utf8_lossy(&cwd),
@@ -912,8 +916,12 @@ impl Shell<'_> {
             // the offset in the same lossy UTF-8 representation as cwd.
             named: named.as_ref().map(|(name, len)| (name.as_slice(), *len)),
             script: self.name,
-            source: &self.file_location(self.line).0,
-            source_line: self.file_location(self.line).1,
+            source: &source_file,
+            source_line: if in_eval {
+                located_line + 1
+            } else {
+                located_line
+            },
             stack_depth: self.callstack.len(),
             zone,
             tty: &tty,
@@ -922,7 +930,11 @@ impl Shell<'_> {
             autoload_nearcolor: None,
             terminal: None,
             context: &context,
-            line: self.line,
+            line: if in_eval {
+                self.line.saturating_sub(1)
+            } else {
+                self.line
+            },
             event: self.history.number,
             bang: self.options.contains("promptbang"),
             literal_percent: !self.options.contains("promptpercent"),

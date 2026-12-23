@@ -850,6 +850,7 @@ impl Shell<'_> {
             fmt
         };
         let mut offset = 0;
+        let mut bad_count_reported = false;
         loop {
             let begin = out.len();
             let mut i = 0;
@@ -887,13 +888,18 @@ impl Shell<'_> {
                     flags.push(fmt[i]);
                     i += 1;
                 }
-                let mut size = |i: &mut usize| -> Result<i64> {
+                let mut size = |i: &mut usize, star_missing: &mut bool| -> Result<i64> {
+                    *star_missing = false;
                     if fmt.get(*i) == Some(&b'*') {
                         *i += 1;
                         let field = format_position(fmt, i, remaining.len())?.unwrap_or(next);
                         next = field + 1;
                         used = used.max(field + 1);
-                        let value = remaining.get(field).map_or(&[][..], Vec::as_slice);
+                        if field >= remaining.len() {
+                            *star_missing = true;
+                            return Ok(0);
+                        }
+                        let value = remaining[field].as_slice();
                         return Ok(self
                             .math(&String::from_utf8_lossy(value))
                             .map(|n| n.integer() as i32 as i64)
@@ -911,10 +917,17 @@ impl Shell<'_> {
                         .parse()
                         .unwrap_or(0))
                 };
-                let width = size(&mut i)?;
+                let mut star_missing = false;
+                let width = size(&mut i, &mut star_missing)?;
                 let precision = if fmt.get(i) == Some(&b'.') {
                     i += 1;
-                    usize::try_from(size(&mut i)?).ok()
+                    let value = size(&mut i, &mut star_missing)?;
+                    // A precision * with no argument means no precision.
+                    if star_missing {
+                        None
+                    } else {
+                        usize::try_from(value).ok()
+                    }
                 } else {
                     None
                 };
@@ -961,14 +974,18 @@ impl Shell<'_> {
                         if field < remaining.len()
                             && let Err(e) = self.printf_count(arg, out.len() - begin, fds)
                         {
-                            // The assignment error stops the enclosing input.
-                            // eval returns the error, while a top-level printf
-                            // retains the status of its conversions.
-                            let code = self.report_at(e, fds, self.line);
-                            if self.in_eval {
-                                status = code;
+                            // After one bad %n name, further ones are silent.
+                            if !bad_count_reported {
+                                bad_count_reported = true;
+                                // The assignment error stops the enclosing input.
+                                // eval returns the error, while a top-level printf
+                                // retains the status of its conversions.
+                                let code = self.report_at(e, fds, self.line);
+                                if self.in_eval {
+                                    status = code;
+                                }
+                                self.abort_expansion();
                             }
-                            self.abort_expansion();
                         }
                         continue;
                     }
@@ -1227,6 +1244,23 @@ mod tests {
     #[test]
     fn quote_precision_and_missing_argument_on_reuse() {
         check(r#"printf '<%.4q:%q>' 'a bcd' '' last"#, "<a\\ b:''><last:>");
+    }
+
+    #[test]
+    fn printf_star_precision_without_argument_means_no_precision() {
+        check(
+            r#"printf '%.*d|%5.*X|%#.*g|%.*E|%012.*o|%.*s|%*.*f|'"#,
+            "0|    0|0.00000|0.000000E+00|000000000000||0.000000|",
+        );
+    }
+
+    #[test]
+    fn printf_reports_only_the_first_bad_percent_n_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (status, out, err) = crate::tests::eval_at("printf '%n|' -3 'a b'", dir.path());
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(out, "||");
+        assert_eq!(err, "zsh:1: not an identifier: -3\n");
     }
 
     #[test]
