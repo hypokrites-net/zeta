@@ -7,6 +7,7 @@ Liminal's zsh, in Rust, for Windows and Linux (O15, D15, D26). It is Xiu's shell
 - **Oracle:** native zsh, through its test suite (`Test/*.ztst`) and differential runs.
 - **Reference only:** zshrs and the other shells. Nothing is copied from them.
 - **Licences:** see LICENSE.md.
+- **Release notes:** see [CHANGELOG.md](CHANGELOG.md).
 
 ## Running scripts
 
