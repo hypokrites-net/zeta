@@ -596,6 +596,7 @@ pub(crate) struct Parameter {
     pub data: Data,
     pub number: Numeric,
     pub numeric_value: Option<arithmetic::Number>,
+    pub inferred_base: bool,
     pub exported: bool,
     pub readonly: bool,
     // Keep the binding in scope while parameter expansion treats it as unset.
@@ -2582,6 +2583,13 @@ impl Shell<'_> {
             if !matches!(param.number, Numeric::None) {
                 let bytes = data.scalar();
                 let mut n = self.math(&String::from_utf8_lossy(&bytes))?;
+                if let Numeric::Integer(current) = param.number
+                    && (current == 10 || param.inferred_base)
+                    && let Some(base) = arithmetic::last_base()
+                {
+                    param.number = Numeric::Integer(base);
+                    param.inferred_base = true;
+                }
                 if append {
                     n = n.binary(
                         "+",

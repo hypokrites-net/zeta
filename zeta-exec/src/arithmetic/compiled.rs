@@ -129,7 +129,7 @@ enum Reached {
 }
 
 enum Node {
-    Number(Number),
+    Number(Number, Option<u32>),
     /// What `$name` stood for when the evaluation began.
     Substituted(usize),
     Value(Place),
@@ -375,9 +375,8 @@ impl Compiler<'_> {
             return None;
         }
         self.rest = &text[end..];
-        Some(Term::Node(Node::Number(
-            constant(literal, self.rest, false).ok()?,
-        )))
+        let (number, base) = constant(literal, self.rest, false).ok()?;
+        Some(Term::Node(Node::Number(number, base)))
     }
 
     /// A `$` form that stands alone, so that its text is one operand.
@@ -721,7 +720,7 @@ impl<'s> Evaluator<'_, 's> {
         if association {
             return Some(Reached::Key);
         }
-        let value = if let Node::Number(n) = index.value {
+        let value = if let Node::Number(n, _) = index.value {
             n
         } else {
             // The index is an expression of its own.
@@ -800,6 +799,7 @@ impl<'s> Evaluator<'_, 's> {
         let n = some!(value).number();
         if place.plain
             && matches!(reached, Reached::Whole)
+            && last_base().is_none()
             && let Some(n) = self.shell.set_plain_number(&place.name, n)
         {
             return Outcome::integer(n);
@@ -839,7 +839,10 @@ impl<'s> Evaluator<'_, 's> {
             };
         }
         match node {
-            Node::Number(n) => {
+            Node::Number(n, base) => {
+                if base.is_some() {
+                    set_last_base(*base);
+                }
                 if self.shell.options.contains_id(opt!("forcefloat")) {
                     Float(n.float()).into()
                 } else {
@@ -878,8 +881,15 @@ impl<'s> Evaluator<'_, 's> {
                 n
             }
             Node::Binary(op, left, right) => {
-                let left = some!(self.eval(left));
-                let right = some!(self.eval(right));
+                let (left, right) = if matches!(**left, Node::Value(_)) {
+                    let right = some!(self.eval(right));
+                    let left = some!(self.eval(left));
+                    (left, right)
+                } else {
+                    let left = some!(self.eval(left));
+                    let right = some!(self.eval(right));
+                    (left, right)
+                };
                 if op.forced() && self.shell.options.contains_id(opt!("forcefloat")) {
                     let float = |n: Outcome| Float(n.number().float()).into();
                     self.apply(*op, float(left), float(right))
@@ -913,7 +923,11 @@ impl<'s> Evaluator<'_, 's> {
                 let reached = reach!(place);
                 let left = some!(self.read(place, reached));
                 let n = self.apply(*op, left, right);
-                self.write(place, reached, n)
+                if matches!(op, Op::Other("^^")) {
+                    n
+                } else {
+                    self.write(place, reached, n)
+                }
             }
             Node::UpdateLogic(and, place, value) => {
                 let reached = reach!(place);
@@ -1010,6 +1024,9 @@ impl Shell<'_> {
         }
         if self.math_depth - self.math_calls >= 48 {
             return Some(Err(bad("recursive parameter value")));
+        }
+        if self.math_depth == 0 {
+            set_last_base(None);
         }
         self.math_depth += 1;
         let mut evaluator = Evaluator {
