@@ -45,8 +45,9 @@ fn repeat_after_bare_star_is_bad_pattern() {
     ] {
         let script = format!("setopt extendedglob; [[ ab = {pat} ]]; print $? after");
         let (status, out, err) = crate::tests::eval_at(&script, root);
-        assert_eq!(status.last, 0, "{script}: out={out:?} err={err:?}");
-        assert_eq!(out, "2 after\n", "{script}: err={err:?}");
+        // An error in a condition ends the script.
+        assert_eq!(status.last, 2, "{script}: out={out:?} err={err:?}");
+        assert_eq!(out, "", "{script}: err={err:?}");
         assert!(err.contains(want_err), "{script}: err={err:?}");
     }
 
