@@ -73,14 +73,6 @@ impl Op {
         }
     }
 
-    /// Whether FORCE_FLOAT makes both sides of it floating point.
-    fn forced(self) -> bool {
-        matches!(
-            self,
-            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::Other("**")
-        )
-    }
-
     /// What two integers make. The parser's own arithmetic does the rest.
     #[inline]
     fn integers(self, a: i64, b: i64) -> Option<i64> {
@@ -131,6 +123,8 @@ type Piece = (Box<str>, Option<usize>);
 /// A parameter, with or without a subscript.
 struct Place {
     name: Box<str>,
+    /// `params::name_hash` of the name.
+    hash: u32,
     /// The name has no meaning of its own to the shell.
     plain: bool,
     index: Option<Box<Index>>,
@@ -155,6 +149,8 @@ struct Call {
 enum Reached {
     Whole,
     Element(i64),
+    /// The parameter has no value, so its subscript is not looked at.
+    Nothing,
     /// The subscript is a key.
     Key,
 }
@@ -165,6 +161,8 @@ enum Node {
     Substituted(usize),
     Value(Place),
     Call(Box<Call>),
+    /// `+x`, which reads `x` at once.
+    Plus(Box<Node>),
     Negate(Box<Node>),
     Not(Box<Node>),
     Complement(Box<Node>),
@@ -273,7 +271,7 @@ impl Compiler<'_> {
             self.rest = &self.rest[op.len()..];
             let operand = self.term(16, depth + 1)?;
             Term::Node(match op {
-                "+" => operand.node(),
+                "+" => Node::Plus(Box::new(operand.node())),
                 "-" => Node::Negate(Box::new(operand.node())),
                 "!" => Node::Not(Box::new(operand.node())),
                 "~" => Node::Complement(Box::new(operand.node())),
@@ -304,7 +302,7 @@ impl Compiler<'_> {
                 continue;
             }
             if op == "?" {
-                let yes = self.term(1, depth + 1)?.node();
+                let yes = self.term(p, depth + 1)?.node();
                 self.rest = skip(self.rest).strip_prefix(':')?;
                 let no = self.term(p, depth + 1)?.node();
                 left = Term::Node(Node::Choose(
@@ -314,7 +312,9 @@ impl Compiler<'_> {
                 ));
                 continue;
             }
-            let right = self.term(if p == 2 || op == "**" { p } else { p + 1 }, depth + 1)?;
+            // `&&=` and `||=` are done from the left, unlike other assignments.
+            let from_right = matches!(op, "**" | ",") || p == 2 && !matches!(op, "&&=" | "||=");
+            let right = self.term(if from_right { p } else { p + 1 }, depth + 1)?;
             let right = Box::new(right.node());
             left = Term::Node(match op {
                 "=" => Node::Set(left.place()?, right),
@@ -372,42 +372,36 @@ impl Compiler<'_> {
             }
             self.rest = &text[end..];
             return Some(Term::Place(Place {
+                hash: params::name_hash(name),
                 name: name.into(),
                 plain: own::plain_name(name),
                 index,
             }));
         }
-        let mut decimal = !text.starts_with("0x") && !text.starts_with("0X");
-        let mut end = 0;
-        for (i, c) in text.char_indices() {
-            if c == '#' {
-                decimal = false;
-            }
-            if !(c.is_ascii_alphanumeric()
-                || matches!(c, '_' | '.' | '#')
-                || matches!(c, '+' | '-')
-                    && (text[..i].ends_with('#') || decimal && text[..i].ends_with(['e', 'E'])))
-            {
-                break;
-            }
-            end = i + 1;
-        }
-        let literal = &text[..end];
-        if !literal.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        let digits = text.strip_prefix('.').unwrap_or(text);
+        if !digits.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
-        // What a leading zero means depends on OCTAL_ZEROES.
-        if literal.len() > 1
-            && literal.starts_with('0')
-            && !literal[1..].starts_with(['x', 'X', 'b', 'B'])
-            && !literal.contains(['.', '#', 'e', 'E'])
+        let found = literal(text, false).ok()?;
+        // What a leading zero means depends on OCTAL_ZEROES. A number that is
+        // too long is reported each time.
+        let octal = text.starts_with('0')
+            && found.used > 1
+            && found.base.is_none()
+            && matches!(found.number, Int(_));
+        if octal || found.warning.is_some() {
+            return None;
+        }
+        self.rest = &text[found.used..];
+        // The next token would begin in the middle of a word.
+        if self
+            .rest
+            .starts_with(|c: char| c == '_' || c == '.' || c == '#' || c.is_ascii_alphanumeric())
         {
             return None;
         }
-        self.rest = &text[end..];
-        let (number, base) = constant(literal, self.rest, false, true).ok()?;
-        self.based |= base.is_some();
-        Some(Term::Node(Node::Number(number, base)))
+        self.based |= found.base.is_some();
+        Some(Term::Node(Node::Number(found.number, found.base)))
     }
 
     /// The text of a range, whose `$` forms begin with number `first`.
@@ -697,6 +691,10 @@ struct Outcome {
 const INTEGER: u64 = 0;
 const FLOAT: u64 = 1;
 const FAILED: u64 = 2;
+const FAILURE: Outcome = Outcome {
+    kind: FAILED,
+    bits: 0,
+};
 
 impl Outcome {
     #[inline]
@@ -755,52 +753,48 @@ macro_rules! some {
 }
 
 impl<'s> Evaluator<'_, 's> {
-    /// The parser's own way to read and write a parameter.
-    fn parser<'t>(&mut self) -> Parser<'t, '_, 's> {
-        Parser {
-            rest: "",
-            shell: self.shell,
-            c: false,
-            format: OutputFormat::default(),
-        }
-    }
-
     fn outcome(&mut self, result: Result<Number>) -> Outcome {
         match result {
             Ok(n) => n.into(),
             Err(fault) => {
                 self.fault = Some(fault);
-                Outcome {
-                    kind: FAILED,
-                    bits: 0,
-                }
+                FAILURE
             }
         }
     }
 
     /// Where a place is. None when its index failed.
     #[inline]
-    fn reach(&mut self, place: &Place) -> Option<Reached> {
+    fn reach(&mut self, place: &Place, read: bool) -> Option<Reached> {
         match &place.index {
             None => Some(Reached::Whole),
-            Some(index) => self.reach_element(place, index),
+            Some(index) => self.reach_element(place, index, read),
         }
     }
 
-    fn reach_element(&mut self, place: &Place, index: &Index) -> Option<Reached> {
-        let association = match self.shell.variables.get(&place.name) {
-            Some(p) if place.plain && p.stands_alone() => matches!(p.data, Data::Association(_)),
-            _ => matches!(self.shell.get(&place.name), Some(Data::Association(_))),
+    #[inline(never)]
+    fn reach_element(&mut self, place: &Place, index: &Index, read: bool) -> Option<Reached> {
+        let (exists, association) = match self.shell.variables.get_hashed(place.hash, &place.name) {
+            Some(p) if place.plain && p.stands_alone() => {
+                (true, matches!(p.data, Data::Association(_)))
+            }
+            _ => match self.shell.get(&place.name) {
+                Some(data) => (true, matches!(data, Data::Association(_))),
+                None => (false, false),
+            },
         };
         if association {
             return Some(Reached::Key);
+        }
+        if read && !exists {
+            return Some(Reached::Nothing);
         }
         let value = if let Node::Number(n, _) = index.value {
             n
         } else {
             // The index is an expression of its own.
-            if self.shell.math_depth - self.shell.math_calls >= 48 {
-                self.fault = Some(bad("recursive parameter value"));
+            if self.shell.math_depth - self.shell.math_calls >= MATH_LEVELS {
+                self.fault = Some(recursion(&self.text(&index.text)));
                 return None;
             }
             self.shell.math_depth += 1;
@@ -812,15 +806,17 @@ impl<'s> Evaluator<'_, 's> {
             value.number()
         };
         self.shell.last_math = value;
-        Some(Reached::Element(value.integer()))
+        // zsh keeps an index in 32 bits.
+        Some(Reached::Element(i64::from(value.integer() as i32)))
     }
 
-    fn operand<'t>(&self, place: &'t Place, reached: Reached) -> Operand<'t> {
-        Operand::Variable(match (reached, &place.index) {
+    /// The place as text.
+    fn target<'t>(&self, place: &'t Place, reached: Reached) -> std::borrow::Cow<'t, str> {
+        match (reached, &place.index) {
             (Reached::Element(n), _) => format!("{}[{n}]", place.name).into(),
-            (Reached::Key, Some(index)) => self.text(&index.text),
+            (_, Some(index)) => self.text(&index.text),
             _ => (*place.name).into(),
-        })
+        }
     }
 
     fn text<'t>(&self, pieces: &'t [Piece]) -> std::borrow::Cow<'t, str> {
@@ -837,6 +833,7 @@ impl<'s> Evaluator<'_, 's> {
         text.into()
     }
 
+    #[inline(never)]
     fn call(&mut self, call: &Call) -> Outcome {
         let name = &*call.name;
         let text = self.text(&call.text);
@@ -850,12 +847,36 @@ impl<'s> Evaluator<'_, 's> {
             let result = self.shell.call_math(name, &[argument], &text);
             return self.outcome(result);
         }
+        // zsh looks for the function before it works out the arguments. That
+        // shows only when one of them changes something or fails.
+        let still = |node: &Node| {
+            matches!(node, Node::Number(..) | Node::Substituted(_))
+                || matches!(node, Node::Value(place) if place.index.is_none())
+        };
+        if !call.arguments.iter().all(still)
+            && !self.shell.math_functions.contains_key(name)
+            && !self.shell.modules.resolve('f', name)
+        {
+            let result = self.shell.math_function(name, &[], &text);
+            return self.outcome(result);
+        }
         // Hardly a function takes more.
         let mut few = [Int(0); 2];
         let mut many = vec![];
         let count = call.arguments.len();
         for (i, argument) in call.arguments.iter().enumerate() {
-            let n = some!(self.eval(argument)).number();
+            // An argument is an expression of its own.
+            let value = own_base(1, || self.eval(argument));
+            if value.kind == FAILED
+                && !self.shell.math_functions.contains_key(name)
+                && !self.shell.modules.resolve('f', name)
+            {
+                self.fault = None;
+                let result = self.shell.math_function(name, &[], &text);
+                return self.outcome(result);
+            }
+            let n = some!(value).number();
+            self.shell.last_math = n;
             if count <= few.len() {
                 few[i] = n;
             } else {
@@ -874,7 +895,7 @@ impl<'s> Evaluator<'_, 's> {
 
     fn read(&mut self, place: &Place, reached: Reached) -> Outcome {
         if place.plain
-            && let Some(p) = self.shell.variables.get(&place.name)
+            && let Some(p) = self.shell.variables.get_hashed(place.hash, &place.name)
         {
             let known = match reached {
                 Reached::Whole => p.arithmetic_value(),
@@ -896,31 +917,60 @@ impl<'s> Evaluator<'_, 's> {
                 _ => None,
             };
             if let Some(n) = known {
-                return if p.numeric_value.is_none()
-                    && self.shell.options.contains_id(opt!("forcefloat"))
-                {
+                return if self.shell.options.contains_id(opt!("forcefloat")) {
                     Float(n.float()).into()
                 } else {
                     n.into()
                 };
             }
         }
-        let operand = self.operand(place, reached);
-        let result = self.parser().value(&operand, true);
-        self.outcome(result)
+        self.read_other(place, reached)
     }
 
-    fn write(&mut self, place: &Place, reached: Reached, value: Outcome) -> Outcome {
+    #[inline(never)]
+    fn read_other(&mut self, place: &Place, reached: Reached) -> Outcome {
+        let target = self.target(place, reached);
+        let forced = self.shell.options.contains_id(opt!("forcefloat"));
+        let result = match self.shell.read_place(&target) {
+            Ok(Some((_, n))) => Ok(n),
+            Ok(None) if self.shell.options.contains_id(opt!("nounset")) => {
+                Err(Fault::error(format!("{target}: parameter not set")))
+            }
+            Ok(None) => Ok(Int(0)),
+            Err(fault) => Err(fault),
+        };
+        self.outcome(result.map(|n| if forced { Float(n.float()) } else { n }))
+    }
+
+    /// What an assignment stores. A place that was not read before gives the
+    /// value the type of its parameter.
+    fn write(&mut self, place: &Place, reached: Reached, value: Outcome, read: bool) -> Outcome {
         let n = some!(value).number();
         if place.plain
             && matches!(reached, Reached::Whole)
             && last_base().is_none()
-            && let Some(n) = self.shell.set_plain_number(&place.name, n)
+            && let Some(stored) = self.shell.set_plain_number(place, n)
         {
-            return n.into();
+            return if read { value } else { stored.into() };
         }
-        let operand = self.operand(place, reached);
-        let result = self.parser().set(&operand, n, true);
+        self.write_other(place, reached, n, read)
+    }
+
+    #[inline(never)]
+    fn write_other(&mut self, place: &Place, reached: Reached, n: Number, read: bool) -> Outcome {
+        let reached = match reached {
+            Reached::Nothing => match self.reach(place, false) {
+                Some(reached) => reached,
+                None => return FAILURE,
+            },
+            reached => reached,
+        };
+        let target = self.target(place, reached);
+        let result = if read {
+            self.shell.write_place(&target, n, true).map(|()| n)
+        } else {
+            self.shell.set_place(&target, n)
+        };
         self.outcome(result)
     }
 
@@ -937,6 +987,11 @@ impl<'s> Evaluator<'_, 's> {
                 return n.into();
             }
         }
+        self.apply_other(op, left, right)
+    }
+
+    #[inline(never)]
+    fn apply_other(&mut self, op: Op, left: Outcome, right: Outcome) -> Outcome {
         let result = left.number().binary(op.text(), right.number());
         self.outcome(result)
     }
@@ -947,15 +1002,10 @@ impl<'s> Evaluator<'_, 's> {
             bits: 1,
         };
         macro_rules! reach {
-            ($place:expr) => {
-                match self.reach($place) {
+            ($place:expr, $read:expr) => {
+                match self.reach($place, $read) {
                     Some(reached) => reached,
-                    None => {
-                        return Outcome {
-                            kind: FAILED,
-                            bits: 0,
-                        }
-                    }
+                    None => return FAILURE,
                 }
             };
         }
@@ -979,32 +1029,30 @@ impl<'s> Evaluator<'_, 's> {
                 }
             }
             Node::Value(place) => {
-                let reached = reach!(place);
+                let reached = reach!(place, true);
                 self.read(place, reached)
             }
             Node::Call(call) => self.call(call),
-            Node::Negate(node) => match some!(self.eval(node)).number() {
-                Float(f) => Float(-f).into(),
-                Int(i) => Outcome::integer(i.wrapping_neg()),
-            },
+            Node::Plus(node) => self.eval(node),
+            Node::Negate(node) => negated(some!(self.eval(node)).number()).into(),
             Node::Not(node) => Outcome::integer(i64::from(!some!(self.eval(node)).truth())),
             Node::Complement(node) => Outcome::integer(!some!(self.eval(node)).number().integer()),
             Node::Before(op, place) => {
-                let reached = reach!(place);
+                let reached = reach!(place, true);
                 let n = some!(self.read(place, reached));
                 let n = self.apply(*op, n, ONE);
-                self.write(place, reached, n)
+                self.write(place, reached, n, true)
             }
             Node::After(op, place) => {
-                let reached = reach!(place);
+                let reached = reach!(place, true);
                 let n = some!(self.read(place, reached));
                 let next = self.apply(*op, n, ONE);
-                some!(self.write(place, reached, next));
+                some!(self.write(place, reached, next, true));
                 n
             }
             Node::Binary(op, left, right) => {
-                let (left, right) = if matches!(**left, Node::Value(_)) {
-                    let right = some!(self.eval(right));
+                let (left, right) = if let Node::Value(place) = &**left {
+                    let right = some!(self.right(right, place));
                     let left = some!(self.eval(left));
                     (left, right)
                 } else {
@@ -1012,63 +1060,106 @@ impl<'s> Evaluator<'_, 's> {
                     let right = some!(self.eval(right));
                     (left, right)
                 };
-                if op.forced() && self.shell.options.contains_id(opt!("forcefloat")) {
-                    let float = |n: Outcome| Float(n.number().float()).into();
-                    self.apply(*op, float(left), float(right))
-                } else {
-                    self.apply(*op, left, right)
-                }
+                self.apply(*op, left, right)
             }
             Node::Logic(and, left, right) => {
-                let left = some!(self.eval(left)).truth();
-                Outcome::integer(i64::from(if left == *and {
-                    some!(self.eval(right)).truth()
-                } else {
-                    left
-                }))
+                let left = some!(self.eval(left));
+                self.logic(*and, left, right)
             }
             Node::Choose(test, yes, no) => {
                 let test = some!(self.eval(test)).truth();
                 self.eval(if test { yes } else { no })
             }
-            Node::Sequence(left, right) => {
-                some!(self.eval(left));
-                self.eval(right)
-            }
+            Node::Sequence(left, right) => self.sequence(left, right),
             Node::Set(place, value) => {
                 let n = some!(self.eval(value));
-                let reached = reach!(place);
-                self.write(place, reached, n)
+                let reached = reach!(place, false);
+                self.write(place, reached, n, false)
             }
             Node::Update(op, place, value) => {
-                let right = some!(self.eval(value));
-                let reached = reach!(place);
+                let right = some!(self.right(value, place));
+                let reached = reach!(place, true);
                 let left = some!(self.read(place, reached));
                 let n = self.apply(*op, left, right);
                 if matches!(op, Op::Other("^^")) {
                     n
                 } else {
-                    self.write(place, reached, n)
+                    self.write(place, reached, n, true)
                 }
             }
-            Node::UpdateLogic(and, place, value) => {
-                let reached = reach!(place);
-                let left = some!(self.read(place, reached)).truth();
-                let result = if left == *and {
-                    some!(self.eval(value)).truth()
-                } else {
-                    left
-                };
-                self.write(place, reached, Outcome::integer(i64::from(result)))
-            }
+            Node::UpdateLogic(and, place, value) => self.update_logic(*and, place, value),
         }
+    }
+
+    #[inline(never)]
+    fn sequence(&mut self, left: &Node, right: &Node) -> Outcome {
+        if let Node::Value(place) = left {
+            let right = some!(self.right(right, place));
+            some!(self.eval(left));
+            return right;
+        }
+        some!(self.eval(left));
+        self.eval(right)
+    }
+
+    #[inline(never)]
+    fn update_logic(&mut self, and: bool, place: &Place, value: &Node) -> Outcome {
+        let Some(reached) = self.reach(place, true) else {
+            return FAILURE;
+        };
+        let left = some!(self.read(place, reached));
+        let n = self.logic(and, left, value);
+        self.write(place, reached, n, true)
+    }
+
+    /// The right side of an operator whose left side is read after it. zsh
+    /// forgets that a parameter could not be read when a subscript follows.
+    #[inline]
+    fn right(&mut self, right: &Node, left: &Place) -> Outcome {
+        if left.index.is_none() {
+            return self.eval(right);
+        }
+        self.right_of_index(right, left)
+    }
+
+    #[inline(never)]
+    fn right_of_index(&mut self, right: &Node, left: &Place) -> Outcome {
+        let value = self.eval(right);
+        if value.kind == FAILED
+            && matches!(right, Node::Value(_))
+            && self.shell.get(&left.name).is_some()
+        {
+            let fault = self.fault.take().expect("a failed evaluation has a fault");
+            self.shell.forget(fault);
+            return Outcome::integer(0);
+        }
+        value
+    }
+
+    /// `&&` and `||`. zsh looks at 32 bits of the left side to decide whether
+    /// the right side counts, and at all of them for the answer. A constant is
+    /// what it is even where nothing counts; everything else is 0 there.
+    fn logic(&mut self, and: bool, left: Outcome, right: &Node) -> Outcome {
+        let left = left.number().integer();
+        let constant = matches!(right, Node::Number(..) | Node::Substituted(_));
+        let right = if (left as i32 != 0) == and || constant {
+            some!(self.eval(right)).number().integer()
+        } else {
+            0
+        };
+        Outcome::integer(i64::from(if and {
+            left != 0 && right != 0
+        } else {
+            left != 0 || right != 0
+        }))
     }
 }
 
 impl Shell<'_> {
     /// Give a number to a parameter that is nothing but its table entry. None
     /// when an attribute, an option or the lack of a value asks for more.
-    fn set_plain_number(&mut self, name: &str, n: Number) -> Option<Number> {
+    #[inline(always)]
+    fn set_plain_number(&mut self, place: &Place, n: Number) -> Option<Number> {
         for option in [
             opt!("warnnestedvar"),
             opt!("allexport"),
@@ -1078,8 +1169,10 @@ impl Shell<'_> {
                 return None;
             }
         }
-        let p = self.variables.get_mut_if(name, |p| {
-            p.stands_alone()
+        let p = self
+            .variables
+            .get_mut_hashed(place.hash, &place.name, |p| {
+                p.stands_alone()
                 && matches!(p.data, Data::Scalar(_))
                 && !p.readonly
                 && !p.exported
@@ -1092,13 +1185,13 @@ impl Shell<'_> {
                     Numeric::Integer(base) => base == 10,
                     Numeric::Fixed(_) | Numeric::Scientific(_) => n.float().is_finite(),
                 }
-        })?;
+            })?;
         if matches!(p.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
             p.numeric_value = Some(Float(n.float()));
             if let Data::Scalar(bytes) = &mut p.data {
                 p.number.write_float(n.float(), bytes);
             }
-            return Some(n);
+            return p.numeric_value;
         }
         let value = n.integer();
         if p.number != Numeric::None {
@@ -1152,10 +1245,13 @@ impl Shell<'_> {
         for (dollar, n) in tree.dollars.iter().zip(&mut dollars) {
             *n = self.dollar_number(dollar)?;
         }
-        if self.math_depth - self.math_calls >= 48 {
-            return Some(Err(bad("recursive parameter value")));
+        if self.math_depth - self.math_calls >= MATH_LEVELS {
+            return Some(Err(recursion(text)));
         }
         let depth = self.math_depth;
+        if depth == 0 {
+            self.math_format = OutputFormat::PLAIN;
+        }
         self.math_depth += 1;
         let mut evaluator = Evaluator {
             shell: self,
@@ -1166,6 +1262,7 @@ impl Shell<'_> {
         let fault = evaluator.fault;
         self.math_depth -= 1;
         if outcome.kind == FAILED {
+            self.last_math = Int(0);
             return Some(Err(fault.expect("a failed evaluation has a fault")));
         }
         self.last_math = outcome.number();
@@ -1197,7 +1294,7 @@ mod tests {
             "i<=10000",
             "s += i",
             " a[i + 1] * 2 ",
-            "(i++, j) ? x = 3 : -y",
+            "(i++, j) ? (x = 3) : -y",
             "$#a - ${#b} + $1",
             "a[$i] == ${n}",
             "~x ** 2 && !y || z",
@@ -1243,6 +1340,10 @@ mod tests {
             "1$x",
             "$(x)",
             "x ? y",
+            "x ? y = 1 : 2",
+            "i &&= j = 3",
+            "(i = 3) += 1",
+            "99999999999999999999",
             "x++y",
             "\"x\"",
             "é",

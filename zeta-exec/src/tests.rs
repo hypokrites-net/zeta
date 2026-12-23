@@ -8,6 +8,7 @@ use tempfile::tempdir;
 #[cfg(windows)]
 mod a01_precommands;
 mod arithmetic_differential;
+mod arithmetic_order_differential;
 mod assignment_subscript_differential;
 mod association_order;
 #[path = "tests/builtin_differential.rs"]
@@ -916,7 +917,7 @@ fn malformed_source_byte_does_not_start_a_parameter_name() {
     fs::write(dir.path().join("input"), b"v=$\xe9#\nprint -r -- ${(q)v}\n").unwrap();
     let (status, out, err) = eval_at(". ./input", dir.path());
     assert_eq!(status.last, 0, "{err}");
-    assert_eq!(out, "\\$$'\\351'#\n");
+    assert_eq!(out, "\\$$'\\351'\\#\n");
 }
 
 #[test]
@@ -4723,7 +4724,7 @@ fn upstream_d04_modifier_repetition() {
 }
 
 #[test]
-fn word_modifiers_apply_the_scalar_operation_to_each_nonempty_span() {
+fn word_modifiers_apply_the_scalar_operation_to_each_word() {
     let dir = tempdir().unwrap();
     let fds = Descriptors::new();
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
@@ -4740,6 +4741,10 @@ fn word_modifiers_apply_the_scalar_operation_to_each_nonempty_span() {
             } else {
                 sh.scalar(&format!("$piece:{op}"), &fds).unwrap()
             });
+        }
+        // The empty text behind the last separator is a word, as in zsh.
+        if op == "q" {
+            *mapped.last_mut().unwrap() = b"''".to_vec();
         }
         sh.assign("v", Data::Scalar(input.into_bytes()), false, &fds)
             .unwrap();
@@ -10937,7 +10942,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
         zmodload -af zsh/mathfunc sin
         zmodload -af
         zmodload -afL
-        print $(( int(sin(0)) ))
+        print $(( sin(0) ))
         zmodload -af"#,
         0,
         concat!(
@@ -10951,7 +10956,7 @@ fn zmodload_listings_autoloads_selective_features_and_errors_stay_exact() {
             "zmodload -ac zsh/complete suffix\n",
             "sin (zsh/mathfunc)\n",
             "zmodload -af zsh/mathfunc sin\n",
-            "0\n",
+            "0.\n",
         ),
     );
     expect(

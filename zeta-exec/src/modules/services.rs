@@ -1552,6 +1552,12 @@ impl Shell<'_> {
                 Number::Int(args.iter().fold(0, |sum, n| sum.wrapping_add(n.integer())))
             });
         }
+        if name == "signgam" {
+            if !args.is_empty() {
+                return Err(wrong());
+            }
+            return Ok(Number::Int(platform::gamma_sign()));
+        }
         if args.len() == 2 {
             let b = args[1].float();
             return Ok(Number::Float(match name {
@@ -1559,7 +1565,9 @@ impl Shell<'_> {
                 "copysign" => a.copysign(b),
                 "hypot" => a.hypot(b),
                 "fmod" => a % b,
-                "ldexp" => a * 2f64.powi(b as i32),
+                "ldexp" | "scalb" => platform::scale(a, args[1].integer() as i32),
+                "nextafter" => platform::next_after(a, b),
+                "jn" | "yn" => platform::bessel(name == "yn", args[0].integer() as i32, b),
                 _ => return Err(wrong()),
             }));
         }
@@ -1571,7 +1579,8 @@ impl Shell<'_> {
                 Number::Int(i) => return Ok(Number::Int(i.wrapping_abs())),
                 _ => a.abs(),
             },
-            "int" => return Ok(Number::Int(x.integer())),
+            // Like the others it gets a floating point number.
+            "int" => return Ok(Number::Int(Number::Float(a).integer())),
             "isinf" => return Ok(Number::Int(a.is_infinite().into())),
             "isnan" => return Ok(Number::Int(a.is_nan().into())),
             "fabs" => a.abs(),
@@ -1593,6 +1602,11 @@ impl Shell<'_> {
             "log" => a.ln(),
             "log1p" => a.ln_1p(),
             "log2" => a.log2(),
+            "erf" | "erfc" => platform::error_function(a, name == "erfc"),
+            "j0" | "j1" => platform::bessel(false, i32::from(name == "j1"), a),
+            "y0" | "y1" => platform::bessel(true, i32::from(name == "y1"), a),
+            "ilogb" => return Ok(Number::Int(platform::exponent(a).1.into())),
+            "logb" => platform::exponent(a).0,
             "log10" => a.log10(),
             "rint" => a.round_ties_even(),
             "sin" => a.sin(),

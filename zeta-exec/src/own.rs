@@ -145,6 +145,7 @@ impl Shell<'_> {
         self.variables
             .own(name)
             .filter(|p| p.case.is_none() && p.justification.is_none())
+            .filter(|p| !p.number.follows_options())
     }
 
     fn own_text(&self, name: &str) -> Option<&[u8]> {
