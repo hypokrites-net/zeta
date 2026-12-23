@@ -1,5 +1,7 @@
 ## Unreleased
 
+- T1948: Fresh shells expose zsh parameter defaults and types on demand, including the signal array. OLDPWD starts at PWD when absent from the environment.
+
 - T1923: `typeset`, `integer`, `float`, `readonly` and `export` with attribute options and no names list exactly the parameters that have one of them, special ones too, and with `+` only the names. `typeset -p` writes its letters in one order, a hidden value (`-H`) only shows when its name is asked for, and `${(t)...}` has `-tag` and `-hideval`. Empty arrays are listed as `( )` with zsh's spaces. A bad subscript in a declared array stops the script, and messages name the command that was used.
 - T1920: Failed redirections report the command's starting line on the shell's inherited stderr. Multiple outputs write in order so a later append to the same file keeps both copies.
 - T1922r: `return` outside every function and sourced file is an `exit`, so no `always` block runs; typed at a prompt it only ends the line. An `always` block sees, and can clear, the error of a `break` or `continue` outside a loop or with a count below 1. `$pipestatus` is written by commands and pipelines that have ended: tests, arithmetic, assignments and jobs in the background leave it. An assignment as the last part of a pipeline takes the status before it.
