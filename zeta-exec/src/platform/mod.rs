@@ -340,7 +340,61 @@ pub(crate) fn calendar_field(tm: &libc::tm, conversion: char) -> Option<String> 
     (len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
-pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
+type OpenFiles = BTreeMap<i32, Option<Arc<File>>>;
+
+/// The files of a command by descriptor. Every command has a table of its own,
+/// and few change it: the copies share one until then.
+#[derive(Clone, Default)]
+pub(crate) struct Descriptors(Option<Arc<OpenFiles>>);
+
+impl Descriptors {
+    pub(crate) fn new() -> Self {
+        Self(None)
+    }
+    /// Let go of the files. The other copies keep theirs.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+impl std::ops::Deref for Descriptors {
+    type Target = OpenFiles;
+    fn deref(&self) -> &OpenFiles {
+        static EMPTY: OpenFiles = BTreeMap::new();
+        self.0.as_deref().unwrap_or(&EMPTY)
+    }
+}
+impl std::ops::DerefMut for Descriptors {
+    fn deref_mut(&mut self) -> &mut OpenFiles {
+        Arc::make_mut(self.0.get_or_insert_default())
+    }
+}
+impl FromIterator<(i32, Option<Arc<File>>)> for Descriptors {
+    fn from_iter<T: IntoIterator<Item = (i32, Option<Arc<File>>)>>(files: T) -> Self {
+        Self(Some(Arc::new(files.into_iter().collect())))
+    }
+}
+impl<const N: usize> From<[(i32, Option<Arc<File>>); N]> for Descriptors {
+    fn from(files: [(i32, Option<Arc<File>>); N]) -> Self {
+        files.into_iter().collect()
+    }
+}
+impl<'a> IntoIterator for &'a Descriptors {
+    type Item = (&'a i32, &'a Option<Arc<File>>);
+    type IntoIter = std::collections::btree_map::Iter<'a, i32, Option<Arc<File>>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl IntoIterator for Descriptors {
+    type Item = (i32, Option<Arc<File>>);
+    type IntoIter = std::collections::btree_map::IntoIter<i32, Option<Arc<File>>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
+            .into_iter()
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct FileOpen {

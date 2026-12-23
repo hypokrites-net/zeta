@@ -55,6 +55,14 @@ fn repeated_assignments_keep_their_side_effects() {
         1,
         "{err}"
     );
+    // A named reference, which zsh 5.9.3 does not have.
+    assert_eq!(
+        run(
+            "n=1; r=5; for k in 1 2 3 4; do (( k == 3 )) && typeset -n r=n; (( r += k )); done; print $n $r",
+            false,
+        ),
+        ("8 8\n".into(), String::new())
+    );
     #[cfg(unix)]
     for exported in ["export n=1", "setopt allexport"] {
         let script = format!(
@@ -101,6 +109,8 @@ fn kept_trees_agree_with_the_parser() {
             "typeset -F i=1.5",
             "export s=6",
             "s=007",
+            "s=99999999999999999999",
+            "s=-9223372036854775808",
         ]);
         let when = random.below(3) + 2;
         script.push_str(&format!("(( k == {when} )) && {{ {change} }}\n"));
@@ -278,6 +288,13 @@ const CASES: &[Case] = &[
     ("n=1; for k in 1 2 3 4 5; do (( k == 4 )) && n='7, 3'; print -r -- $(( $n + 4 )); done", 0, "5\n5\n5\n7\n7\n", ""),
     ("n=1; for k in 1 2 3 4 5; do (( k == 4 )) && n=9223372036854775807; print -r -- $(( n + 1 )) $(( $n + 1 )); done", 0, "2 2\n2 2\n2 2\n-9223372036854775808 -9223372036854775808\n-9223372036854775808 -9223372036854775808\n", ""),
     ("n=1; for k in 1 2 3 4 5; do (( k == 4 )) && n=007; print -r -- $(( n + 1 )) $(( $n + 1 )); done", 0, "2 2\n2 2\n2 2\n8 8\n8 8\n", ""),
+    ("f() { local -i n=5; for k in 1 2 3 4 5; do (( k == 3 )) && unset n; print -r -- $(( n + 1 )); (( k == 4 )) && (( n = 8 )); done; print -r -- $n; }; f", 0, "6\n6\n1\n1\n9\n8\n", ""),
+    ("f() { local n=5; for k in 1 2 3 4 5; do (( k == 3 )) && unset n; (( n = k )); print -r -- $n; done; }; f; print -r -- ${n-none}", 0, "1\n2\n3\n4\n5\nnone\n", ""),
+    ("a=(45 56); for k in 1 2 3 4 5; do (( k == 3 )) && typeset -L 1 a; print -r -- $(( a[1] + 1 )); done", 0, "46\n46\n46\n46\n46\n", ""),
+    ("setopt octalzeroes; a=(12 56); for k in 1 2 3 4 5; do (( k == 3 )) && typeset -Z 4 a; print -r -- $(( a[1] + 1 )); done", 0, "13\n13\n13\n13\n13\n", ""),
+    ("f() { for k in 1 2 3 4 5; do (( k == 4 )) && set -- -2; print -r -- $(( 3-$1 )) $(( 3 -$1 )); done; }; f 3", 1, "0 0\n0 0\n0 0\n", "f: bad math expression: operator expected at `2 '\n"),
+    ("n=5; for k in 1 2 3 4 5; do print -r -- $(( ${n}5 + 1 )) $(( ${n}.5 * 2 )) $(( 1$n )) $(( 0x$n$n )); done", 0, "56 11. 15 85\n56 11. 15 85\n56 11. 15 85\n56 11. 15 85\n56 11. 15 85\n", ""),
+    ("n=5; for k in 1 2 3 4 5; do (( k == 3 )) && n='5 + 1'; print -r -- $(( $n * 7 )); done", 0, "35\n35\n12\n12\n12\n", ""),
     ("a=(4 5 6); i=2; for k in 1 2 3 4 5; do (( k == 4 )) && { unset a; typeset -A a; a=(i 7 2 8) }; print -r -- $(( a[i] + 1 )); done", 0, "6\n6\n6\n8\n8\n", ""),
     ("a=(4 5 6); i=2; for k in 1 2 3 4 5; do (( k == 4 )) && { unset a; typeset -A a; a=(i 7 2 8) }; print -r -- $(( a[$i] + 1 )); done", 0, "6\n6\n6\n9\n9\n", ""),
     ("a=(4 5 6); i=2; for k in 1 2 3 4 5; do (( k == 4 )) && { unset a; typeset -A a; a=('2+1' 7 3 8) }; print -r -- $(( a[$i+1] + 1 )); done", 0, "7\n7\n7\n8\n8\n", ""),

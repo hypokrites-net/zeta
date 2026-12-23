@@ -3,83 +3,64 @@
 use super::{subscript::Want, *};
 use std::ffi::OsString;
 
-/// A path-compressed binary trie. Each branch records the first distinct bit
-/// of its two subtrees. Snapshot writes detach only branches leading to the key.
+/// The parameters by name, in buckets that snapshots share. A write copies the
+/// list of the buckets, one bucket and one parameter, each only while a
+/// snapshot still has it.
 #[derive(Default, Clone)]
-pub(super) struct Variables(Option<Arc<Node>>);
+pub(super) struct Variables(Option<Arc<Table>>);
 
 #[derive(Clone)]
-enum Node {
-    Leaf(Arc<String>, Arc<Parameter>),
-    Branch {
-        bit: usize,
-        children: [Arc<Node>; 2],
-    },
+struct Table {
+    len: usize,
+    /// As many as a power of two.
+    buckets: Vec<Arc<Vec<Entry>>>,
 }
 
-// A leading one distinguishes each byte from the zero end-of-key marker.
-// Left-to-right traversal consequently preserves BTreeMap's string ordering.
-fn direction(name: &str, bit: usize) -> usize {
-    let Some(byte) = name.as_bytes().get(bit / 9) else {
-        return 0;
-    };
-    match bit % 9 {
-        0 => 1,
-        offset => usize::from((byte >> (8 - offset)) & 1),
-    }
+#[derive(Clone)]
+struct Entry {
+    hash: u32,
+    name: Arc<String>,
+    value: Arc<Parameter>,
 }
 
-impl Node {
-    fn leaf(&self, name: &str) -> (&String, &Arc<Parameter>) {
-        let mut node = self;
-        loop {
-            match node {
-                Self::Leaf(key, value) => return (key, value),
-                Self::Branch { bit, children } => node = &children[direction(name, *bit)],
-            }
+const FEWEST_BUCKETS: usize = 64;
+
+fn name_hash(name: &str) -> u32 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let (chunks, tail) = name.as_bytes().as_chunks::<8>();
+    let mix = |h: u64, n: u64| (h.rotate_left(5) ^ n).wrapping_mul(K);
+    let h = chunks
+        .iter()
+        .fold(name.len() as u64, |h, c| mix(h, u64::from_le_bytes(*c)));
+    let last = tail.iter().fold(0, |n, &b| n << 8 | u64::from(b));
+    (mix(h, last) >> 32) as u32
+}
+
+impl Table {
+    fn new(buckets: usize) -> Self {
+        Self {
+            len: 0,
+            buckets: vec![Arc::default(); buckets],
         }
     }
-
-    fn value_mut<'a>(node: &'a mut Arc<Self>, name: &str) -> &'a mut Arc<Parameter> {
-        match Arc::make_mut(node) {
-            Self::Leaf(_, value) => value,
-            Self::Branch { bit, children } => {
-                Self::value_mut(&mut children[direction(name, *bit)], name)
-            }
-        }
+    fn bucket(&self, hash: u32) -> usize {
+        hash as usize & (self.buckets.len() - 1)
     }
-
-    fn split(node: &mut Arc<Self>, bit: usize, side: usize, leaf: Arc<Self>) {
-        if let Self::Branch { bit: next, .. } = node.as_ref()
-            && *next < bit
-            && let Self::Branch {
-                bit: next,
-                children,
-            } = Arc::make_mut(node)
-        {
-            let Self::Leaf(key, _) = leaf.as_ref() else {
-                unreachable!()
-            };
-            let i = direction(key, *next);
-            return Self::split(&mut children[i], bit, side, leaf);
-        }
-        let mut children = [leaf, node.clone()];
-        if side == 1 {
-            children.swap(0, 1);
-        }
-        *node = Arc::new(Self::Branch { bit, children });
+    fn find(&self, name: &str) -> Option<(usize, usize)> {
+        let hash = name_hash(name);
+        let bucket = self.bucket(hash);
+        let at = self.buckets[bucket]
+            .iter()
+            .position(|e| e.hash == hash && *e.name == name)?;
+        Some((bucket, at))
     }
-
-    fn remove_child(node: &mut Arc<Self>, name: &str) {
-        let Self::Branch { bit, children } = Arc::make_mut(node) else {
-            unreachable!()
-        };
-        let i = direction(name, *bit);
-        if matches!(children[i].as_ref(), Self::Leaf(..)) {
-            *node = children[1 - i].clone();
-        } else {
-            Self::remove_child(&mut children[i], name);
-        }
+    fn add(&mut self, entry: Entry) {
+        let bucket = self.bucket(entry.hash);
+        Arc::make_mut(&mut self.buckets[bucket]).push(entry);
+        self.len += 1;
+    }
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.buckets.iter().flat_map(|bucket| bucket.iter())
     }
 }
 
@@ -88,8 +69,9 @@ impl Variables {
         self.shared(name).map(Arc::as_ref)
     }
     fn shared(&self, name: &str) -> Option<&Arc<Parameter>> {
-        let (key, value) = self.0.as_ref()?.leaf(name);
-        (key == name).then_some(value)
+        let table = self.0.as_deref()?;
+        let (bucket, at) = table.find(name)?;
+        Some(&table.buckets[bucket][at].value)
     }
     pub(super) fn contains_key(&self, name: &str) -> bool {
         self.get(name).is_some()
@@ -97,122 +79,170 @@ impl Variables {
     pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
         self.iter().map(|(k, _)| k)
     }
+    /// In the order of the names.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Parameter)> {
-        let mut stack: Vec<_> = self.0.as_deref().into_iter().collect();
-        std::iter::from_fn(move || {
-            loop {
-                match stack.pop()? {
-                    Node::Leaf(k, v) => return Some((k.as_ref(), v.as_ref())),
-                    Node::Branch { children, .. } => {
-                        stack.push(&children[1]);
-                        stack.push(&children[0]);
-                    }
-                }
-            }
-        })
+        let mut all: Vec<_> = self
+            .0
+            .iter()
+            .flat_map(|table| table.entries())
+            .map(|e| (e.name.as_ref(), e.value.as_ref()))
+            .collect();
+        all.sort_unstable_by_key(|&(name, _)| name);
+        all.into_iter()
     }
     pub(super) fn insert(&mut self, name: String, value: Parameter) {
         self.put(name, Arc::new(value));
     }
     fn put(&mut self, name: String, value: Arc<Parameter>) -> Option<Arc<Parameter>> {
-        let Some(root) = &mut self.0 else {
-            self.0 = Some(Arc::new(Node::Leaf(Arc::new(name), value)));
-            return None;
-        };
-        let (other, _) = root.leaf(&name);
-        if *other == name {
-            return Some(std::mem::replace(Node::value_mut(root, &name), value));
+        let table = self
+            .0
+            .get_or_insert_with(|| Arc::new(Table::new(FEWEST_BUCKETS)));
+        let known = table.find(&name);
+        let table = Arc::make_mut(table);
+        if let Some((bucket, at)) = known {
+            let entry = &mut Arc::make_mut(&mut table.buckets[bucket])[at];
+            return Some(std::mem::replace(&mut entry.value, value));
         }
-        let prefix = other
-            .bytes()
-            .zip(name.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let mut bit = prefix * 9;
-        if let (Some(a), Some(b)) = (other.as_bytes().get(prefix), name.as_bytes().get(prefix)) {
-            bit += 1 + (a ^ b).leading_zeros() as usize;
+        if table.len >= 4 * table.buckets.len() {
+            let mut larger = Table::new(4 * table.buckets.len());
+            for entry in table.entries() {
+                larger.add(entry.clone());
+            }
+            *table = larger;
         }
-        let side = direction(&name, bit);
-        Node::split(root, bit, side, Arc::new(Node::Leaf(Arc::new(name), value)));
+        table.add(Entry {
+            hash: name_hash(&name),
+            name: Arc::new(name),
+            value,
+        });
         None
     }
     pub(super) fn replace(&mut self, name: String, value: Parameter) -> Option<Parameter> {
         self.put(name, Arc::new(value)).map(Arc::unwrap_or_clone)
     }
     pub(super) fn remove(&mut self, name: &str) {
-        if !self.contains_key(name) {
-            return;
-        }
-        let root = self.0.as_mut().unwrap();
-        if matches!(root.as_ref(), Node::Leaf(..)) {
-            self.0 = None;
-        } else {
-            Node::remove_child(root, name);
+        if let Some(table) = &mut self.0
+            && let Some((bucket, at)) = table.find(name)
+        {
+            let table = Arc::make_mut(table);
+            Arc::make_mut(&mut table.buckets[bucket]).swap_remove(at);
+            table.len -= 1;
         }
     }
     pub(super) fn get_mut(&mut self, name: &str) -> Option<&mut Parameter> {
-        self.get(name)?;
-        Some(Arc::make_mut(Node::value_mut(self.0.as_mut()?, name)))
+        self.get_mut_if(name, |_| true)
+    }
+    /// The parameter, to be changed, if it is there and passes the test.
+    pub(super) fn get_mut_if(
+        &mut self,
+        name: &str,
+        test: impl FnOnce(&Parameter) -> bool,
+    ) -> Option<&mut Parameter> {
+        let table = self.0.as_mut()?;
+        let (bucket, at) = table.find(name)?;
+        if !test(&table.buckets[bucket][at].value) {
+            return None;
+        }
+        let bucket = &mut Arc::make_mut(table).buckets[bucket];
+        Some(Arc::make_mut(&mut Arc::make_mut(bucket)[at].value))
     }
 
-    /// Skip an entire identical subtree when producing a standby delta.
+    /// Skip what both still share when producing a standby delta.
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn changes(
         &self,
         old: &Self,
         mut visit: impl FnMut(&str, &Parameter) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let Some(root) = &self.0 else { return Ok(()) };
-        let mut stack = vec![(root, old.0.as_ref())];
-        while let Some((node, previous)) = stack.pop() {
-            if previous.is_some_and(|p| Arc::ptr_eq(node, p)) {
-                continue;
-            }
-            match node.as_ref() {
-                Node::Leaf(k, v) => {
-                    if old
-                        .get(k)
-                        .is_none_or(|p| !std::ptr::eq(p, v.as_ref()) && p != v.as_ref())
-                    {
-                        visit(k, v)?;
-                    }
-                }
-                Node::Branch { bit, children } => {
-                    let matched = previous.and_then(|p| match p.as_ref() {
-                        Node::Branch { bit: n, children } if n == bit => Some(children),
-                        _ => None,
-                    });
-                    for i in [1, 0] {
-                        stack.push((&children[i], matched.map(|c| &c[i])));
-                    }
-                }
-            }
+        let Some(table) = &self.0 else { return Ok(()) };
+        let before = old
+            .0
+            .as_ref()
+            .filter(|before| before.buckets.len() == table.buckets.len());
+        if before.is_some_and(|before| Arc::ptr_eq(table, before)) {
+            return Ok(());
         }
-        Ok(())
+        let mut changed: Vec<_> = table
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|(i, bucket)| {
+                before.is_none_or(|before| !Arc::ptr_eq(bucket, &before.buckets[*i]))
+            })
+            .flat_map(|(_, bucket)| bucket.iter())
+            .filter(|e| {
+                old.shared(&e.name)
+                    .is_none_or(|p| !Arc::ptr_eq(p, &e.value) && p != &e.value)
+            })
+            .collect();
+        changed.sort_unstable_by_key(|e| &e.name);
+        changed
+            .into_iter()
+            .try_for_each(|e| visit(&e.name, &e.value))
     }
 }
 
 #[test]
-fn variable_snapshot_keeps_untouched_index_branches() {
+fn variable_snapshot_keeps_untouched_buckets() {
     let mut vars = Variables::default();
     for key in ["bar", "b", "foo", "foobar", "food", ""] {
         vars.insert(key.into(), Parameter::default());
     }
     let old = vars.clone();
     vars.get_mut("food").unwrap().data = Data::Scalar(vec![1]);
-    let left = |v: &Variables| match v.0.as_deref().unwrap() {
-        Node::Branch { children, .. } => children[0].clone(),
-        _ => panic!(),
+    let kept = |a: &Variables, b: &Variables| {
+        let (a, b) = (a.0.as_ref().unwrap(), b.0.as_ref().unwrap());
+        let same = a.buckets.iter().zip(&b.buckets);
+        same.filter(|(a, b)| !Arc::ptr_eq(a, b)).count()
     };
-    assert!(Arc::ptr_eq(&left(&vars), &left(&old)));
+    assert_eq!(kept(&vars, &old), 1);
+    assert!(vars.get_mut_if("foo", |_| false).is_none());
+    assert_eq!(kept(&vars, &old), 1);
     vars.remove("b");
     vars.remove("");
+    vars.remove("none");
     assert_eq!(
         vars.keys().map(String::as_str).collect::<Vec<_>>(),
         ["bar", "foo", "foobar", "food"]
     );
     assert!(old.contains_key("b"));
     assert!(old.get("food") != vars.get("food"));
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let mut seen = vec![];
+        let mut note = |name: &str, _: &Parameter| {
+            seen.push(name.to_owned());
+            Ok(())
+        };
+        old.changes(&vars, &mut note).unwrap();
+        vars.changes(&vars.clone(), &mut note).unwrap();
+        assert_eq!(seen, ["", "b", "food"]);
+    }
+}
+
+#[test]
+fn many_variables_are_found_after_the_table_grew() {
+    let mut vars = Variables::default();
+    let name = |i: usize| format!("name_{i}");
+    let value = |i: usize| Parameter {
+        data: Data::Scalar(i.to_string().into_bytes()),
+        ..Default::default()
+    };
+    for i in 0..3000 {
+        assert!(vars.replace(name(i), value(i)).is_none());
+    }
+    let old = vars.clone();
+    for i in (0..3000).step_by(3) {
+        vars.remove(&name(i));
+        assert!(vars.replace(name(i + 1), value(i)).is_some());
+    }
+    for i in 0..3000 {
+        assert!(old.get(&name(i)) == Some(&value(i)));
+        let expected = [None, Some(value(i.saturating_sub(1))), Some(value(i))];
+        assert!(vars.get(&name(i)) == expected[i % 3].as_ref());
+    }
+    assert_eq!(vars.iter().count(), 2000);
+    assert!(vars.keys().is_sorted());
 }
 
 #[cfg(test)]

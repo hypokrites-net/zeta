@@ -741,30 +741,26 @@ impl<'a> Parser<'a, '_, '_> {
 }
 impl Shell<'_> {
     pub fn math_word(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
-        self.math_word_output(expr, fds).map(|(value, _)| value)
+        if let Some(result) = self.kept(expr, true) {
+            return result;
+        }
+        self.expand_math(expr, fds).map(|(value, _)| value)
     }
 
     pub(super) fn math_text(&mut self, expr: &str, fds: &Descriptors) -> Result<String> {
-        let (value, format) = self.math_word_output(expr, fds)?;
+        let (value, format) = match self.kept(expr, true) {
+            Some(result) => (result?, OutputFormat::default()),
+            None => self.expand_math(expr, fds)?,
+        };
         Ok(format.text(self, value))
     }
 
-    fn math_word_output(
-        &mut self,
-        expr: &str,
-        fds: &Descriptors,
-    ) -> Result<(Number, OutputFormat)> {
+    fn expand_math(&mut self, expr: &str, fds: &Descriptors) -> Result<(Number, OutputFormat)> {
         if !expr
             .bytes()
             .any(|b| matches!(b, b'$' | b'`' | b'"' | b'\'' | b'\\'))
         {
-            return self.math_output(expr);
-        }
-        if let Some(tree) =
-            compiled::tree(expr, self.options.contains_id(opt!("cprecedences")), true)
-            && let Some(result) = self.evaluate_tree(&tree)
-        {
-            return result.map(|number| (number, OutputFormat::default()));
+            return self.parse_math(expr);
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let mut word = String::from(" ");
@@ -853,6 +849,17 @@ impl Shell<'_> {
     }
 
     fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
+        if let Some(value) = compiled::decimal(text.as_bytes()) {
+            self.last_math = Int(value);
+            return Ok((Int(value), OutputFormat::default()));
+        }
+        if let Some(result) = self.kept(text, false) {
+            return result.map(|number| (number, OutputFormat::default()));
+        }
+        self.parse_math(text)
+    }
+
+    fn parse_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         let trimmed = text.trim_matches(blank);
         if trimmed.is_empty() {
             return Ok((Int(0), OutputFormat::default()));
@@ -873,14 +880,9 @@ impl Shell<'_> {
             self.last_math = number;
             return Ok((number, OutputFormat::default()));
         }
-        let c = self.options.contains_id(opt!("cprecedences"));
-        if let Some(tree) = compiled::tree(text, c, false)
-            && let Some(result) = self.evaluate_tree(&tree)
-        {
-            return result.map(|number| (number, OutputFormat::default()));
-        }
         self.math_depth += 1;
         let result = (|| {
+            let c = self.options.contains_id(opt!("cprecedences"));
             #[cfg(test)]
             EXPRESSION_PARSES.set(EXPRESSION_PARSES.get() + 1);
             if let Some(e) = invalid_character(trimmed) {
