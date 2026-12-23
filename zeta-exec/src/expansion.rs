@@ -259,10 +259,7 @@ fn temp_prefix_file(cwd: &Path, prefix: Option<&[u8]>) -> Result<tempfile::Named
     let bytes = match prefix {
         Some(p) => p,
         None => {
-            default = std::env::temp_dir()
-                .join("zsh")
-                .into_os_string()
-                .into_encoded_bytes();
+            default = params::temp_prefix(std::env::temp_dir());
             &default
         }
     };
@@ -4784,7 +4781,10 @@ impl Shell<'_> {
         if special
             || param.database.is_some()
             || !param.hide_special
-                && params::special_type(name).is_some_and(params::SpecialType::numeric)
+                && (params::special_type(name).is_some_and(params::SpecialType::numeric)
+                    || self.emulation == "zsh"
+                        && (params::special_type(name).is_some()
+                            || matches!(name, "argv" | "pipestatus")))
             || self.is_path_tie(name)
         {
             text.push_str("-special");
