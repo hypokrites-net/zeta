@@ -1092,10 +1092,8 @@ fn parse_repeat_dir(rest: &[u8]) -> Option<(&[u8], usize, &[u8])> {
                     let after_paren = &rest[i + 1..];
                     let (min, after) = if let Some(r) = after_paren.strip_prefix(b"##") {
                         (1, r)
-                    } else if let Some(r) = after_paren.strip_prefix(b"#") {
-                        (0, r)
                     } else {
-                        return None;
+                        (0, after_paren.strip_prefix(b"#")?)
                     };
                     if after.starts_with(b"#") {
                         return None;
@@ -1570,6 +1568,9 @@ impl Shell<'_> {
             parts.push(RawPart::Normal(&rest[..end]));
             rest = &rest[end..];
         }
+        // A repeated folder brings its own slash, so it can end the pattern.
+        let ends_repeating = matches!(parts.last(), Some(RawPart::RepeatDir { .. }));
+        let trailing = trailing || ends_repeating;
         let compile_part =
             |part: &[u8], flags: &mut Flags| -> std::result::Result<RepeatMatcher, ScanError> {
                 if magic(part, ext) {
@@ -1676,7 +1677,7 @@ impl Shell<'_> {
         'scan: while let Some((mut here, resume)) = todo.pop() {
             budget.pending += here.size();
             let Some(segment) = segments.get(here.segment) else {
-                if here.name.is_empty() && !trailing {
+                if here.name.is_empty() && (!trailing || ends_repeating) {
                     continue;
                 }
                 #[cfg(windows)]
@@ -1830,15 +1831,20 @@ impl Shell<'_> {
                     deferred = Some(next);
                 }
                 let mut child = here.child(name)?;
-                let descend = if matches!(name.as_slice(), b"." | b"..") {
-                    here.path
-                        .canonicalize()
-                        .ok()
-                        .zip(child.path.canonicalize().ok())
-                        .is_some_and(|(a, b)| a != b)
-                } else {
-                    fs::symlink_metadata(&child.path).is_ok_and(|m| m.is_dir())
-                };
+                // As in zsh a folder given by name may be a link, `.` counts at
+                // the start alone, and `..` ends at the root.
+                let descend = here.name.is_empty()
+                    || match name.as_slice() {
+                        b"." => false,
+                        b".." => here
+                            .path
+                            .canonicalize()
+                            .ok()
+                            .zip(child.path.canonicalize().ok())
+                            .is_some_and(|(a, b)| a != b),
+                        _ => true,
+                    };
+                let descend = descend && fs::metadata(&child.path).is_ok_and(|m| m.is_dir());
                 if descend {
                     child.repeated = true;
                     budget.enqueue(&mut todo, child, None)?;
