@@ -849,6 +849,22 @@ pub(super) fn special_tie_partner(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Colon-tied specials that keep the array and join the scalar from it.
+/// Unlike PATH/path, both halves are stored so an element may hold a colon.
+pub(super) fn colon_tied_pair(name: &str) -> Option<(&'static str, &'static str)> {
+    const PAIRS: [(&str, &str); 5] = [
+        ("CDPATH", "cdpath"),
+        ("MODULE_PATH", "module_path"),
+        ("FIGNORE", "fignore"),
+        ("MAILPATH", "mailpath"),
+        ("PSVAR", "psvar"),
+    ];
+    PAIRS
+        .iter()
+        .copied()
+        .find(|&(scalar, array)| name == scalar || name == array)
+}
+
 pub(super) fn path_scalar(name: &str) -> Option<&'static str> {
     match name {
         "path" => Some("PATH"),
@@ -983,6 +999,7 @@ impl Shell<'_> {
             return (!p.unset)
                 .then(|| Value::Computed(if format { p.expanded_value() } else { p.data }));
         }
+        self.ensure_colon_tie(name);
         if self.variables.get(name).is_some_and(|p| p.unset) {
             return None;
         }
@@ -1418,8 +1435,105 @@ impl Shell<'_> {
 
     pub(super) fn is_path_tie(&self, name: &str) -> bool {
         self.startup_path_ties
-            && (path_scalar(name).is_some() || matches!(name, "PATH" | "FPATH" | "MANPATH"))
+            && (path_scalar(name).is_some()
+                || matches!(name, "PATH" | "FPATH" | "MANPATH")
+                || colon_tied_pair(name).is_some())
             && !self.variables.get(name).is_some_and(|p| p.hide_special)
+    }
+
+    /// Install a colon-tied special pair on first use, keeping the array.
+    pub(super) fn ensure_colon_tie(&mut self, name: &str) {
+        let Some((scalar, array)) = colon_tied_pair(name) else {
+            return;
+        };
+        if !self.startup_path_ties || self.colon_ties_absent.contains(scalar) {
+            return;
+        }
+        if self.variables.contains_key(scalar) || self.variables.contains_key(array) {
+            return;
+        }
+        if self.variables.get(name).is_some_and(|p| p.hide_special) {
+            return;
+        }
+        self.install_colon_tie(scalar, array);
+    }
+
+    /// Bring a colon-tied pair back for assignment after `unset`.
+    pub(super) fn revive_colon_tie(&mut self, name: &str) {
+        let Some((scalar, array)) = colon_tied_pair(name) else {
+            return;
+        };
+        if !self.startup_path_ties {
+            return;
+        }
+        self.colon_ties_absent.remove(scalar);
+        if self.variables.contains_key(scalar) || self.variables.contains_key(array) {
+            return;
+        }
+        self.install_colon_tie(scalar, array);
+    }
+
+    fn install_colon_tie(&mut self, scalar: &'static str, array: &'static str) {
+        let from_env = self
+            .environment
+            .get(scalar)
+            .map(|v| v.as_encoded_bytes().to_vec());
+        let exported = from_env.is_some();
+        // Empty from the start is an empty array. A value from the environment
+        // is split on colons; on Windows, CDPATH also accepts the host separator
+        // the way main's `cd` search did via env::split_paths.
+        let fields = match from_env.as_deref() {
+            None | Some([]) => Vec::new(),
+            Some(value) if scalar == "CDPATH" => {
+                let colon: Vec<_> = value.split(|b| *b == b':').map(Vec::from).collect();
+                #[cfg(windows)]
+                {
+                    if let Ok(native) = word::native(value) {
+                        let paths: Vec<_> = env::split_paths(&native)
+                            .map(|p| p.as_os_str().as_encoded_bytes().into())
+                            .collect();
+                        // Prefer the host split when it yields more than one field,
+                        // otherwise keep the colon split (zsh's CDPATH separator).
+                        if paths.len() > 1 || !value.contains(&b':') {
+                            paths
+                        } else {
+                            colon
+                        }
+                    } else {
+                        colon
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    colon
+                }
+            }
+            Some(value) => value.split(|b| *b == b':').map(Vec::from).collect(),
+        };
+        let joined = fields.join(&b':');
+        self.variables.insert(
+            array.to_owned(),
+            Parameter {
+                data: Data::Array(fields),
+                tied_to: Some((scalar.to_owned(), b':')),
+                ..Default::default()
+            },
+        );
+        self.variables.insert(
+            scalar.to_owned(),
+            Parameter {
+                data: Data::Scalar(joined),
+                exported,
+                tied_to: Some((array.to_owned(), b':')),
+                ..Default::default()
+            },
+        );
+    }
+
+    pub(super) fn mark_colon_tie_absent(&mut self, name: &str) {
+        if let Some((scalar, _)) = colon_tied_pair(name) {
+            self.colon_ties_absent.insert(scalar);
+        }
     }
 
     pub(super) fn unset_tied_peer(&mut self, name: &str, p: &Parameter) {
@@ -2274,6 +2388,7 @@ impl Shell<'_> {
             }
             return Err(Fault::ends_list(format!("not an identifier: {target}")));
         }
+        self.revive_colon_tie(name);
         if matches!(
             name,
             ".zle.sgr"
@@ -2993,7 +3108,13 @@ impl Parameter {
             };
             out.extend(scalar.bytes());
             out.push(b' ');
-            out.extend(array.assignment_text(array_name, one_per_line, false));
+            // zsh lists an empty tied array as `name=(  )`.
+            if matches!(&array.data, Data::Array(fields) if fields.is_empty()) && !one_per_line {
+                out.extend(array_name.bytes());
+                out.extend(b"=(  )");
+            } else {
+                out.extend(array.assignment_text(array_name, one_per_line, false));
+            }
             if *sep != b':' {
                 out.push(b' ');
                 out.extend(declaration_word(if *sep == 0 {
