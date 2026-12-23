@@ -1012,14 +1012,114 @@ fn exclusions(source: &[u8], extended: bool) -> Vec<&[u8]> {
     parts.push(&source[start..]);
     parts
 }
+enum RepeatMatcher {
+    Literal(Vec<u8>),
+    Wild(Pattern),
+}
+
 enum Segment {
     Literal(Vec<u8>),
     Wild(Pattern),
     Recursive(bool),
+    RepeatDir { matcher: RepeatMatcher, min: usize },
+}
+
+#[derive(Clone, Copy)]
+enum RawPart<'a> {
+    Normal(&'a [u8]),
+    RepeatDir { pattern: &'a [u8], min: usize },
+}
+
+// Parse `(PATTERN/)#` or `(PATTERN/)##` at the start of a path remainder.
+// PATTERN is one single-component glob pattern without a slash or top-level
+// alternation, followed by `/` and `)`.
+fn parse_repeat_dir(rest: &[u8]) -> Option<(&[u8], usize, &[u8])> {
+    if !rest.starts_with(b"(") {
+        return None;
+    }
+    let mut i = 1;
+    let mut depth = 1usize;
+    let mut has_top_bar = false;
+    let mut slash_at_end = None;
+    while i < rest.len() {
+        match rest[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'[' => {
+                i += 1;
+                if rest.get(i).is_some_and(|&b| matches!(b, b'^' | b'!')) {
+                    i += 1;
+                }
+                if rest.get(i) == Some(&b']') {
+                    i += 1;
+                }
+                while i < rest.len() && rest[i] != b']' {
+                    if rest[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if rest[i] == b'['
+                        && rest
+                            .get(i + 1)
+                            .is_some_and(|&b| matches!(b, b':' | b'.' | b'='))
+                    {
+                        let delim = rest[i + 1];
+                        i += 2;
+                        while i + 1 < rest.len() && !(rest[i] == delim && rest[i + 1] == b']') {
+                            i += 1;
+                        }
+                        if i + 1 < rest.len() {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                if i >= rest.len() {
+                    return None;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let slash = slash_at_end?;
+                    if has_top_bar || slash + 1 != i || slash == 1 {
+                        return None;
+                    }
+                    let after_paren = &rest[i + 1..];
+                    let (min, after) = if let Some(r) = after_paren.strip_prefix(b"##") {
+                        (1, r)
+                    } else if let Some(r) = after_paren.strip_prefix(b"#") {
+                        (0, r)
+                    } else {
+                        return None;
+                    };
+                    if after.starts_with(b"#") {
+                        return None;
+                    }
+                    return Some((&rest[1..slash], min, after));
+                }
+            }
+            b'|' if depth == 1 => has_top_bar = true,
+            b'/' => {
+                if depth == 1 && rest.get(i + 1) == Some(&b')') {
+                    slash_at_end = Some(i);
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 enum ScanError {
-    Pattern(Fault),
+    Pattern,
     Other(Fault),
 }
 
@@ -1085,6 +1185,7 @@ struct Cursor {
     segment: usize,
     ancestors: Vec<PathBuf>,
     resume_descent: bool,
+    repeated: bool,
     #[cfg(windows)]
     metadata: Option<fs::Metadata>,
     edited: usize,
@@ -1110,6 +1211,7 @@ impl Cursor {
             segment: self.segment,
             ancestors: self.ancestors.clone(),
             resume_descent: self.resume_descent,
+            repeated: self.repeated,
             #[cfg(windows)]
             metadata: self.metadata.clone(),
             edited: self.edited,
@@ -1189,11 +1291,17 @@ impl Shell<'_> {
         };
         let mut matches = match self.scan(source, &q, ext, fds, &mut group.budget) {
             Ok(matches) => matches,
-            Err(ScanError::Pattern(_)) if !self.options.contains_id(opt!("badpattern")) => {
+            Err(ScanError::Pattern) if !self.options.contains_id(opt!("badpattern")) => {
                 out.push(bytes);
                 return Ok(());
             }
-            Err(ScanError::Pattern(e) | ScanError::Other(e)) => return Err(e),
+            Err(ScanError::Pattern) => {
+                return Err(Fault::error(format!(
+                    "bad pattern: {}",
+                    String::from_utf8_lossy(&bytes)
+                )));
+            }
+            Err(ScanError::Other(e)) => return Err(e),
         };
         // Run shell code once per match, even for a single result. Comparisons
         // must neither re-run the command nor change the returned filenames.
@@ -1407,7 +1515,7 @@ impl Shell<'_> {
             && end + 1 < source.len()
         {
             flags = Pattern::compile_in(&source[..=end], ext, flags, Some(self))
-                .map_err(ScanError::Pattern)?
+                .map_err(|_| ScanError::Pattern)?
                 .flags;
             source = &source[end + 1..];
         }
@@ -1441,56 +1549,88 @@ impl Shell<'_> {
         prefix.extend_from_slice(&source[..rooted]);
         let path = self.cwd.join(word::native(&prefix)?);
         let trailing = source.ends_with(b"/");
-        let parts: Vec<_> = source[rooted..]
-            .split(|&b| b == b'/')
-            .filter(|s| !s.is_empty())
-            .collect();
+        let ext_repeat = ext
+            && !crate::pattern::disabled(self.inactive_patterns(), '(')
+            && !crate::pattern::disabled(self.inactive_patterns(), '#');
+        let mut parts = vec![];
+        let mut rest = &source[rooted..];
+        while !rest.is_empty() {
+            while let Some(next) = rest.strip_prefix(b"/") {
+                rest = next;
+            }
+            if rest.is_empty() {
+                break;
+            }
+            if ext_repeat && let Some((pattern, min, after)) = parse_repeat_dir(rest) {
+                parts.push(RawPart::RepeatDir { pattern, min });
+                rest = after;
+                continue;
+            }
+            let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+            parts.push(RawPart::Normal(&rest[..end]));
+            rest = &rest[end..];
+        }
+        let compile_part =
+            |part: &[u8], flags: &mut Flags| -> std::result::Result<RepeatMatcher, ScanError> {
+                if magic(part, ext) {
+                    let pat = compile(part, *flags).map_err(|_| ScanError::Pattern)?;
+                    *flags = if !exact_literals {
+                        pat.flags
+                    } else if let Some(end) = flag_end(part) {
+                        Pattern::compile_in(&part[..=end], ext, *flags, Some(self))
+                            .map_err(|_| ScanError::Pattern)?
+                            .flags
+                    } else {
+                        *flags
+                    };
+                    Ok(RepeatMatcher::Wild(pat))
+                } else if (flags.scan_literals() || cfg!(windows) && *flags != native_flags)
+                    && !matches!(part, b"." | b"..")
+                {
+                    // Windows path lookup alone cannot enforce explicit exact case.
+                    Ok(RepeatMatcher::Wild(
+                        Pattern::compile_in(part, ext, *flags, Some(self))
+                            .map_err(|_| ScanError::Pattern)?,
+                    ))
+                } else {
+                    Ok(RepeatMatcher::Literal(unquote(part)))
+                }
+            };
         let mut segments = vec![];
         let stars = !crate::pattern::disabled(self.inactive_patterns(), '*');
         let short = self.options.contains_id(opt!("globstarshort"));
-        for (i, mut part) in parts.iter().copied().enumerate() {
-            if stars && part.starts_with(b"**") {
-                let follow = part.starts_with(b"***");
-                if (i + 1 < parts.len() || trailing) && matches!(part, b"**" | b"***") {
-                    segments.push(Segment::Recursive(follow));
-                    continue;
+        for (i, raw) in parts.iter().copied().enumerate() {
+            match raw {
+                RawPart::RepeatDir { pattern, min } => {
+                    let matcher = compile_part(pattern, &mut flags)?;
+                    segments.push(Segment::RepeatDir { matcher, min });
                 }
-                if short {
-                    // Keep the last star as the wildcard in **/*.suffix.
-                    segments.push(Segment::Recursive(follow));
-                    part = &part[if follow { 2 } else { 1 }..];
+                RawPart::Normal(mut part) => {
+                    if stars && part.starts_with(b"**") {
+                        let follow = part.starts_with(b"***");
+                        if (i + 1 < parts.len() || trailing) && matches!(part, b"**" | b"***") {
+                            segments.push(Segment::Recursive(follow));
+                            continue;
+                        }
+                        if short {
+                            // Keep the last star as the wildcard in **/*.suffix.
+                            segments.push(Segment::Recursive(follow));
+                            part = &part[if follow { 2 } else { 1 }..];
+                        }
+                    }
+                    let segment = match compile_part(part, &mut flags)? {
+                        RepeatMatcher::Literal(name) => Segment::Literal(name),
+                        RepeatMatcher::Wild(pat) => Segment::Wild(pat),
+                    };
+                    segments.push(segment);
                 }
             }
-            let segment = if magic(part, ext) {
-                let pat = compile(part, flags).map_err(ScanError::Pattern)?;
-                flags = if !exact_literals {
-                    pat.flags
-                } else if let Some(end) = flag_end(part) {
-                    Pattern::compile_in(&part[..=end], ext, flags, Some(self))
-                        .map_err(ScanError::Pattern)?
-                        .flags
-                } else {
-                    flags
-                };
-                Segment::Wild(pat)
-            } else if (flags.scan_literals() || cfg!(windows) && flags != native_flags)
-                && !matches!(part, b"." | b"..")
-            {
-                // Windows path lookup alone cannot enforce explicit exact case.
-                Segment::Wild(
-                    Pattern::compile_in(part, ext, flags, Some(self))
-                        .map_err(ScanError::Pattern)?,
-                )
-            } else {
-                Segment::Literal(unquote(part))
-            };
-            segments.push(segment);
         }
         let except = sections[1..]
             .iter()
             .map(|s| compile(s, flags.exclusion()))
             .collect::<Result<Vec<_>>>()
-            .map_err(ScanError::Pattern)?;
+            .map_err(|_| ScanError::Pattern)?;
         let mut todo = vec![];
         budget.enqueue(
             &mut todo,
@@ -1500,6 +1640,7 @@ impl Shell<'_> {
                 segment: 0,
                 ancestors: vec![],
                 resume_descent: false,
+                repeated: false,
                 #[cfg(windows)]
                 metadata: None,
                 edited: 0,
@@ -1529,12 +1670,15 @@ impl Shell<'_> {
         let mut matches = vec![];
         let recurses = segments
             .iter()
-            .any(|segment| matches!(segment, Segment::Recursive(_)));
+            .any(|s| matches!(s, Segment::Recursive(_) | Segment::RepeatDir { .. }));
         let mut names = HashSet::new();
         let now = self.wall_secs();
         'scan: while let Some((mut here, resume)) = todo.pop() {
             budget.pending += here.size();
             let Some(segment) = segments.get(here.segment) else {
+                if here.name.is_empty() && !trailing {
+                    continue;
+                }
                 #[cfg(windows)]
                 let meta = here.metadata.take();
                 #[cfg(unix)]
@@ -1659,16 +1803,56 @@ impl Shell<'_> {
                 let mut child = here.child(name)?;
                 child.segment += 1;
                 child.ancestors.clear();
+                child.repeated = false;
                 budget.enqueue(&mut todo, child, None)?;
                 continue;
             }
-            let recursive = matches!(segment, Segment::Recursive(_));
-            let mut deferred = None;
-            if let Segment::Recursive(follow) = segment
-                && resume.is_none()
-                && !std::mem::take(&mut here.resume_descent)
+            if let Segment::RepeatDir {
+                matcher: RepeatMatcher::Literal(name),
+                min,
+            } = segment
             {
-                if *follow {
+                let mut deferred = None;
+                if (*min == 0 || here.repeated)
+                    && resume.is_none()
+                    && !std::mem::take(&mut here.resume_descent)
+                {
+                    let mut next = here.clone();
+                    next.segment += 1;
+                    next.ancestors.clear();
+                    next.repeated = false;
+                    if q.limit != 0 {
+                        here.resume_descent = true;
+                        budget.enqueue(&mut todo, here, None)?;
+                        budget.enqueue(&mut todo, next, None)?;
+                        continue;
+                    }
+                    deferred = Some(next);
+                }
+                let mut child = here.child(name)?;
+                let descend = if matches!(name.as_slice(), b"." | b"..") {
+                    here.path
+                        .canonicalize()
+                        .ok()
+                        .zip(child.path.canonicalize().ok())
+                        .is_some_and(|(a, b)| a != b)
+                } else {
+                    fs::symlink_metadata(&child.path).is_ok_and(|m| m.is_dir())
+                };
+                if descend {
+                    child.repeated = true;
+                    budget.enqueue(&mut todo, child, None)?;
+                }
+                if let Some(next) = deferred {
+                    budget.enqueue(&mut todo, next, None)?;
+                }
+                continue;
+            }
+            let recursive = matches!(segment, Segment::Recursive(_));
+            let repeating = matches!(segment, Segment::Recursive(_) | Segment::RepeatDir { .. });
+            let mut deferred = None;
+            if repeating && resume.is_none() && !std::mem::take(&mut here.resume_descent) {
+                if let Segment::Recursive(true) = segment {
                     let Ok(real) = here.path.canonicalize() else {
                         continue;
                     };
@@ -1677,18 +1861,25 @@ impl Shell<'_> {
                     }
                     here.ancestors.push(real);
                 }
-                let mut next = here.clone();
-                next.segment += 1;
-                next.ancestors.clear();
-                if q.limit != 0 {
-                    // Try zero more directories before looking for descendants.
-                    // A match here can satisfy Y before scanning for subdirectories.
-                    here.resume_descent = true;
-                    budget.enqueue(&mut todo, here, None)?;
-                    budget.enqueue(&mut todo, next, None)?;
-                    continue;
+                let can_advance = match segment {
+                    Segment::RepeatDir { min, .. } => *min == 0 || here.repeated,
+                    _ => true,
+                };
+                if can_advance {
+                    let mut next = here.clone();
+                    next.segment += 1;
+                    next.ancestors.clear();
+                    next.repeated = false;
+                    if q.limit != 0 {
+                        // Try zero more directories before looking for descendants.
+                        // A match here can satisfy Y before scanning for subdirectories.
+                        here.resume_descent = true;
+                        budget.enqueue(&mut todo, here, None)?;
+                        budget.enqueue(&mut todo, next, None)?;
+                        continue;
+                    }
+                    deferred = Some(next);
                 }
-                deferred = Some(next);
             }
             let Some(mut entries) = resume.or_else(|| fs::read_dir(&here.path).ok()) else {
                 if let Some(next) = deferred {
@@ -1717,6 +1908,20 @@ impl Shell<'_> {
                             continue;
                         }
                     }
+                    Segment::RepeatDir {
+                        matcher: RepeatMatcher::Wild(pat),
+                        ..
+                    } => {
+                        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        let Some(cost) =
+                            pat.filename_match(name.as_encoded_bytes(), edited, dot)?
+                        else {
+                            continue;
+                        };
+                        edited = cost;
+                    }
                     Segment::Wild(pat) => {
                         let Some(cost) =
                             pat.filename_match(name.as_encoded_bytes(), edited, dot)?
@@ -1729,8 +1934,11 @@ impl Shell<'_> {
                 }
                 let mut child = here.child(name.as_encoded_bytes())?;
                 child.edited = edited;
-                if !recursive {
+                if repeating {
+                    child.repeated = true;
+                } else {
                     child.segment += 1;
+                    child.repeated = false;
                     #[cfg(windows)]
                     if child.segment == segments.len() {
                         child.metadata = entry.metadata().ok();
