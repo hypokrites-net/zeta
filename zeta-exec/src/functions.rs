@@ -1634,7 +1634,7 @@ impl Shell<'_> {
                         .iter()
                         .filter(|(name, function)| {
                             pattern.matches(name)
-                                && (!(preload || registering)
+                                && (!preload
                                     || matches!(function.kind, FunctionKind::Pending { .. }))
                         })
                         .map(|(name, _)| name.clone()),
@@ -1677,7 +1677,7 @@ impl Shell<'_> {
                     status = 1;
                     continue;
                 };
-                if registering && !matches!(f.kind, FunctionKind::Pending { .. })
+                if registering && !patterned && !matches!(f.kind, FunctionKind::Pending { .. })
                     || flags.contains('t') && !f.trace.nested
                     || flags.contains('T') && !f.trace.local
                     || flags.contains('W') && !f.trace.warn_nested

@@ -1987,6 +1987,8 @@ impl Shell<'_> {
                     if n != '\n' {
                         word::push(&mut field.bytes, n, self.encoding);
                     }
+                } else {
+                    field.keep = true;
                 }
                 continue;
             }

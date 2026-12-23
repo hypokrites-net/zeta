@@ -2750,6 +2750,12 @@ impl<'a> Shell<'a> {
                     .then(|| b":".to_vec());
                 if let Some(command) = shnull.or(readcmd).or(nullcmd) {
                     prepared.words.push(command);
+                } else if cmd
+                    .redirections
+                    .iter()
+                    .any(|r| !r.operator.starts_with('<') && matches!(r.fd, None | Some("1")))
+                {
+                    prepared.nullcmd_arg = self.get("NULLCMD").map(Data::scalar);
                 }
             }
             // The trace goes to the standard error that the command replaces.
@@ -4404,6 +4410,12 @@ impl<'a> Shell<'a> {
         mut environment: platform::Environment,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
+        if name.is_empty() {
+            return Err(Fault {
+                code: 126,
+                ..Fault::error("permission denied: ")
+            });
+        }
         let native = word::native(name).map_err(|_| word::command_not_found(name))?;
         let argv = args
             .iter()
