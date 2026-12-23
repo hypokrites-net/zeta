@@ -768,8 +768,6 @@ impl<'s> Evaluator<'_, 's> {
                 Reached::Element(n)
                     if p.stands_alone()
                         && p.numeric_value.is_none()
-                        && p.case.is_none()
-                        && p.justification.is_none()
                         && !self.shell.options.contains_id(opt!("ksharrays")) =>
                 {
                     match &p.data {

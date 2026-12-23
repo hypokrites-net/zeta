@@ -128,6 +128,25 @@ fn kept_trees_agree_with_the_parser() {
         );
         assert_eq!((out, err), (parsed, errors), "{script}");
     }
+    // The depth at which an index in an index ends, and what a function of
+    // the script gives when its last expression fails behind an index.
+    let nested: String = (44..53)
+        .map(|n| {
+            let expression = format!("{}1{}", "a[".repeat(n), "]".repeat(n));
+            format!("repeat 3 {{ (( {expression} )); print -r -- $?; }}\n")
+        })
+        .collect();
+    for script in [
+        &format!("a=(1 2); {nested}"),
+        "functions -M f; a=(1 2 3 4); f() { (( a[3] + 1 / 0 )) }
+         repeat 3 print -r -- $(( 9 * 1 )) $(( f() ))",
+    ] {
+        assert_eq!(
+            eval_at(script, dir.path()).1,
+            without_trees(|| eval_at(script, dir.path())).1,
+            "{script}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -344,4 +363,8 @@ const CASES: &[Case] = &[
     ("for k in 1 2 3 4 5; do (( 1 +* 2 )); print -r -- $?; done", 0, "2\n2\n2\n2\n2\n", "zsh:1: bad math expression: operand expected at `* 2 '\nzsh:1: bad math expression: operand expected at `* 2 '\nzsh:1: bad math expression: operand expected at `* 2 '\nzsh:1: bad math expression: operand expected at `* 2 '\nzsh:1: bad math expression: operand expected at `* 2 '\n"),
     ("for k in 1 2 3 4 5; do (( )); print -r -- $?; (( k, )); print -r -- $?; done", 0, "1\n2\n1\n2\n1\n2\n1\n2\n1\n2\n", "zsh:1: bad math expression: operand expected at end of string\nzsh:1: bad math expression: operand expected at end of string\nzsh:1: bad math expression: operand expected at end of string\nzsh:1: bad math expression: operand expected at end of string\nzsh:1: bad math expression: operand expected at end of string\n"),
     ("for k in 1 2 3 4 5; do print -r -- $(( [#16] k + 14 )) $(( [##8] k + 14 )) $(( ##a + k )) $(( #k )); done", 0, "16#F 17 98 49\n16#10 20 99 50\n16#11 21 100 51\n16#12 22 101 52\n16#13 23 102 53\n", ""),
+    ("f() { local o=$-; for k in 1 2 3 4 5; do print -r -- $(( $#-1 == ${#o}1 )) $(( $# - 1 )) $(( $#-$1 == ${#o}$1 )) $(( ${#}-1 )) $(( $#*2 )); done; }; f 3 4", 0, "1 1 1 1 22\n1 1 1 1 22\n1 1 1 1 22\n1 1 1 1 22\n1 1 1 1 22\n", ""),
+    ("n=2; for k in 1 2 3 4 5; do print -r -- $(( ${n}5 + 1 )) $(( 1$n )) $(( $n$n )) $(( $n.5 )); done", 0, "26 12 22 2.5\n26 12 22 2.5\n26 12 22 2.5\n26 12 22 2.5\n26 12 22 2.5\n", ""),
+    ("typeset -aZ 4 a; a=(010 7); setopt octalzeroes; for k in 1 2 3 4 5; do print -r -- $(( a[1] )) $(( a[2] )) $a[2]; done", 0, "8 7 7\n8 7 7\n8 7 7\n8 7 7\n8 7 7\n", ""),
+    ("typeset -a a; a=(010 7); for k in 1 2 3 4 5; do (( k == 3 )) && typeset -Z 4 a; print -r -- $(( a[1] )) $(( a[2] )) $a[2]; done", 0, "10 7 7\n10 7 7\n10 7 7\n10 7 7\n10 7 7\n", ""),
 ];

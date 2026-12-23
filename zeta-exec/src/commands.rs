@@ -1601,10 +1601,19 @@ mod tests {
             fs::create_dir(dir.path().join(sub)).unwrap();
         }
         let settled = dir.path().join("settled");
-        std::thread::sleep(std::time::Duration::from_millis(300));
         let fresh = dir.path().join("fresh");
+        let changed = |dir: &Path, time| {
+            let times = fs::FileTimes::new().set_modified(time);
+            fs::File::open(dir).unwrap().set_times(times).unwrap();
+        };
+        let (now, hour) = (
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(3600),
+        );
         for interactive in [false, true] {
-            tool(&fresh.join(format!("new{interactive}")));
+            changed(&settled, now - hour);
+            // However slow this test runs, that is not long ago.
+            changed(&fresh, now + hour);
             let fds = Descriptors::new();
             let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
             let sh = &mut session.shell;
@@ -1638,7 +1647,6 @@ mod tests {
                 fs::remove_file(bin.join(&name)).unwrap();
                 assert!(sh.find_command(OsStr::new(&name), false).is_none());
             }
-            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
 

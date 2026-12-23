@@ -59,10 +59,7 @@ fn a_known_name_is_compared_whole() {
 impl Parameter {
     /// A set parameter whose value nothing but itself holds.
     pub(super) fn stands_alone(&self) -> bool {
-        !self.unset
-            && self.reference_depth.is_none()
-            && self.database.is_none()
-            && !self.completion_state
+        !self.unset && self.reference_depth.is_none() && self.database.is_none()
     }
 }
 
