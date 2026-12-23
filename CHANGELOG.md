@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1923: Declaration builtins filter parameter listings by attribute, include special parameters and support names-only output. `typeset -p` orders flags consistently and omits hidden values. Failed direct array assignments stop execution, and missing-variable errors name the invoked builtin.
 - T1920: Failed redirections report the command's starting line on the shell's inherited stderr. Multiple outputs write in order so a later append to the same file keeps both copies.
 - T1922r: `return` outside every function and sourced file is an `exit`, so no `always` block runs; typed at a prompt it only ends the line. An `always` block sees, and can clear, the error of a `break` or `continue` outside a loop or with a count below 1. `$pipestatus` is written by commands and pipelines that have ended: tests, arithmetic, assignments and jobs in the background leave it. An assignment as the last part of a pipeline takes the status before it.
 - T1918: `whence -f` prints function definitions across output modes, `local` lists attributes and quoted values like `typeset`, empty tied arrays keep their listing spaces, and `print` accepts a second dash on option clusters.

@@ -2124,6 +2124,93 @@ impl Shell<'_> {
         }
         result
     }
+    fn list_attributes(
+        &mut self,
+        attributes: &str,
+        names_only: bool,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        // Include computed parameters and both halves of lazily installed ties.
+        let mut names = self
+            .parameter_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        names.extend(
+            [
+                "!", "#", "$", "*", "-", "?", "@", "ARGC", "EGID", "EUID", "GID", "UID", "HOME",
+                "LOGNAME", "OPTIND", "PPID", "TTYIDLE", "status", "signals",
+            ]
+            .map(str::to_owned),
+        );
+        for &(scalar, array) in params::SPECIAL_TIES {
+            if self.startup_path_ties && !self.colon_ties_absent.contains(scalar) {
+                self.ensure_colon_tie(scalar);
+                names.insert(scalar.into());
+                names.insert(array.into());
+            }
+        }
+        let mut out = io::BufWriter::new(platform::file(fds, 1)?);
+        for name in names {
+            let name = name.as_str();
+            if self.table_parameter(name).is_some() {
+                continue;
+            }
+            let mut p = self.current(name);
+            if p.unset && p.reference_depth.is_none() {
+                continue;
+            }
+            if !p.hide_special {
+                match name {
+                    "pipestatus" => p.data = self.get(name).unwrap_or_default(),
+                    "signals" if !self.variables.contains_key(name) => {
+                        p.data = Data::Array(
+                            signals::NAMES
+                                .iter()
+                                .map(|s| s.as_bytes().to_vec())
+                                .collect(),
+                        );
+                    }
+                    "HOME" | "LOGNAME" | "OLDPWD" | "PATH" | "PWD"
+                        if !self.variables.contains_key(name) =>
+                    {
+                        p.exported = true
+                    }
+                    _ => {}
+                }
+            }
+            if !attributes.chars().any(|flag| {
+                p.has_attribute(flag)
+                    && !(flag == 'T' && params::readonly_special(name) && !p.hide_special)
+            }) {
+                continue;
+            }
+            let quoted = if name == "!" {
+                vec![b'!']
+            } else {
+                params::declaration_word(name.as_bytes())
+            };
+            if names_only || p.hide_value {
+                out.write_all(&quoted)?;
+            } else {
+                if !p.hide_special
+                    && matches!(
+                        name,
+                        "PWD" | "OLDPWD" | "HISTSIZE" | "SAVEHIST" | "RANDOM" | "SECONDS"
+                    )
+                    && let Some(data) = self.get(name)
+                {
+                    p.data = data;
+                    p.numeric_value = None;
+                }
+                out.write_all(&p.assignment_text(&String::from_utf8_lossy(&quoted), false, false))?;
+            }
+            writeln!(out)?;
+        }
+        out.flush()?;
+        Ok(0)
+    }
+
     fn declarations(
         &mut self,
         mut kind: &'static str,
@@ -2293,6 +2380,23 @@ impl Shell<'_> {
             flags.retain(|c| c != 'p');
         }
         if keys.is_empty() {
+            let implicit = match kind {
+                "integer" => "i",
+                "float" => "EF",
+                "readonly" => "r",
+                "export" => "x",
+                _ => "",
+            };
+            let mut attributes = implicit.to_owned();
+            attributes.extend(
+                flags
+                    .chars()
+                    .chain(remove.chars())
+                    .filter(|c| "aiEFALRZlurtxUhTHn".contains(*c)),
+            );
+            if !attributes.is_empty() && !flags.contains('p') && kind != "private" {
+                return self.list_attributes(&attributes, names_only || !remove.is_empty(), fds);
+            }
             let inherited = self
                 .environment
                 .names()
@@ -2397,6 +2501,7 @@ impl Shell<'_> {
                     )?;
                 }
             }
+            return Ok(0);
         }
         if (flags == "m" && remove.is_empty() || remove == "m" && flags.is_empty())
             && !keys.is_empty()
@@ -2598,11 +2703,7 @@ impl Shell<'_> {
                     }
                     status = self.report_at(
                         Fault {
-                            builtin: Some(if kind == "private" {
-                                "private"
-                            } else {
-                                "typeset"
-                            }),
+                            builtin: Some(invoked),
                             ..Fault::error(format!("no such variable: {name}"))
                         },
                         fds,
@@ -3171,9 +3272,14 @@ impl Shell<'_> {
                 Ok(())
             };
             self.declaring = declaring;
-            // zsh does not look at the result of the first assignment.
+            // Most initial assignments discard the status. Direct subscript
+            // errors and malformed integer expressions retain the failure.
             set.map_err(|error| Fault {
                 code: if error.ends_list
+                    && !error
+                        .message
+                        .starts_with("bad subscript for direct array assignment:")
+                    && (float_declaration || !error.message.starts_with("bad math expression:"))
                     && created
                     && (new_local || special_type.is_none())
                     && target == name
@@ -7143,6 +7249,108 @@ mod tests {
                 "print\ntarget\nf\n",
             )
         );
+    }
+
+    #[test]
+    fn attribute_listings_select_specials_and_user_parameters() {
+        for (script, expected) in [
+            (
+                "typeset +r",
+                "!\n'#'\n'$'\n'*'\n-\n'?'\n@\nARGC\nHISTCMD\nLINENO\nPPID\nTTYIDLE\nZSH_EVAL_CONTEXT\nZSH_SUBSHELL\nstatus\nzsh_eval_context\n",
+            ),
+            (
+                "typeset +T",
+                "CDPATH\nFIGNORE\nFPATH\nMAILPATH\nMANPATH\nMODULE_PATH\nPATH\nPSVAR\ncdpath\nfignore\nfpath\nmailpath\nmanpath\nmodule_path\npath\npsvar\n",
+            ),
+            ("float; typeset -U; typeset -l; typeset -A", ""),
+            (
+                "typeset -aU z=(a a); typeset -l y=YES; local -Ul; typeset +U",
+                "y=YES\nz=( a )\nz\n",
+            ),
+            (
+                "typeset -A m=(a b); typeset -A; local +A",
+                "m=( [a]=b )\nm\n",
+            ),
+            ("float f=1; float; typeset +E", "f=1.000000000e+00\nf\n"),
+        ] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!((status.last, err.as_str()), (0, ""), "{script}");
+            assert_eq!(out, expected, "{script}");
+        }
+        for script in ["integer", "typeset -i", "local -i"] {
+            let (_, out, err) = crate::tests::eval(script);
+            assert!(
+                err.is_empty() && out.starts_with("!=0\n'#'=0\n'$'="),
+                "{script}"
+            );
+            assert!(out.contains("\n'?'=0\nARGC=0\nCOLUMNS="));
+            assert!(out.contains("\nEGID="));
+        }
+        let (_, out, _) = crate::tests::eval("typeset -a");
+        assert!(out.starts_with("'*'=(  )\n@=(  )\nargv=(  )\ncdpath=(  )\n"));
+        let (_, out, _) = crate::tests::eval("readonly");
+        assert!(out.starts_with("!=0\n'#'=0\n'$'="));
+        for script in ["export", "typeset -x"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = new_runtime("zsh", dir.path().into(), &[]);
+            state.environment.set("INHERITED_VALUE", "ok".as_ref());
+            let (_, out, _) =
+                crate::tests::eval_in(&format!("export myvar='a b'; {script}"), state);
+            assert!(out.lines().any(|line| line == "INHERITED_VALUE=ok"));
+            for name in ["HOME", "LOGNAME", "OLDPWD", "PATH", "PWD", "SHLVL"] {
+                assert!(
+                    out.lines()
+                        .any(|line| line.starts_with(&format!("{name}="))),
+                    "{script} {name}"
+                );
+            }
+            assert!(out.lines().any(|line| line == "myvar='a b'"));
+            assert!(!out.contains("integer SHLVL="));
+        }
+    }
+
+    #[test]
+    fn declaration_print_groups_flags_and_omits_hidden_values() {
+        let (status, out, err) = crate::tests::eval(
+            "typeset -A -Z4 P=(1 2); typeset -Z4 -i v=1; typeset -R5 -u var1=foo
+             typeset -aU A; typeset -H h=1; typeset -Ha q=(a b); typeset -p P v var1 A h q",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            "typeset -AZ4 P=( [1]=2 )\ntypeset -iZ4 v=1\ntypeset -R5 -u var1=foo\ntypeset -aU A=(  )\ntypeset h\ntypeset -a q\n"
+        );
+    }
+
+    #[test]
+    fn declaration_errors_name_the_builtin_and_stop_bad_assignments() {
+        for cmd in ["float", "readonly -h"] {
+            let (status, _, err) = crate::tests::eval(&format!("{cmd} -p w"));
+            assert_eq!(status.last, 1);
+            assert_eq!(
+                err,
+                format!(
+                    "zsh:{}:1: no such variable: w\n",
+                    cmd.split_whitespace().next().unwrap()
+                )
+            );
+        }
+        for (script, message) in [
+            (
+                "typeset w=( [k]=v ); print no",
+                "bad subscript for direct array assignment: k",
+            ),
+            (
+                "f() { local w=( [k]=v ); print no }; f",
+                "bad subscript for direct array assignment: k",
+            ),
+            ("typeset -i8 w='a b'; print no", "bad math expression:"),
+            ("typeset w=( [1+]=v ); print no", "bad math expression:"),
+        ] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!((status.last, out.as_str()), (1, ""), "{script}");
+            assert!(err.contains(message), "{err}");
+        }
     }
 
     #[test]
