@@ -161,6 +161,50 @@ mod control_status_tests {
     }
 
     #[test]
+    fn a_count_that_is_not_positive_is_a_clearable_error_too() {
+        for (script, code, output) in [
+            (
+                "{ break 0 } always { print t$TRY_BLOCK_ERROR }; print end",
+                1,
+                "t1\n",
+            ),
+            (
+                "for x in 1 2; do { continue -1 } always { TRY_BLOCK_ERROR=0 }; print in; done; print end",
+                0,
+                "in\nin\nend\n",
+            ),
+            ("eval 'break 0; print no'; print end $?", 0, "end 1\n"),
+            ("f() { break 0; print no }; f; print end", 1, ""),
+        ] {
+            let (status, out, err) = eval(script);
+            assert_eq!((status.last, out.as_str()), (code, output), "{script}");
+            assert!(err.contains("argument is not positive"), "{err}");
+        }
+    }
+
+    #[test]
+    fn return_in_a_trap_of_the_script_ends_it_with_its_status() {
+        for script in [
+            "trap 'return 5' ZERR; false; print end",
+            "trap 'eval \"return 5\"' ZERR; false; print end",
+            "trap '{ return 5 } always { print t }' ZERR; false; print end",
+        ] {
+            let (status, out, _) = eval(script);
+            assert_eq!((status.last, out.as_str()), (5, ""), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_job_in_the_background_leaves_pipestatus() {
+        for start in ["coproc true", "coproc true | x=1", ": &"] {
+            let sep = if start.ends_with('&') { "" } else { ";" };
+            // Unit tests have no worker program: only what is printed counts.
+            let (_, out, _) = eval(&format!("true | false; {start}{sep} print $? $pipestatus"));
+            assert_eq!(out.get(1..), Some(" 0 1\n"), "{start}");
+        }
+    }
+
+    #[test]
     fn standalone_expressions_and_assignments_preserve_pipestatus() {
         for (cmd, code) in [("x=1", 0), ("[[ a = b ]]", 1), ("(( 0 ))", 1)] {
             expect(
@@ -190,6 +234,12 @@ mod control_status_tests {
             expect(&format!("{pipe}; print $? $pipestatus"), 0, result);
         }
         expect("false | x=1; print $x", 0, "1\n");
+        // sh runs the last part in a process of its own.
+        expect(
+            "emulate sh; false | x=1; print $? ${pipestatus[@]}",
+            0,
+            "0 1 0\n",
+        );
     }
 }
 mod timing;
@@ -2069,7 +2119,6 @@ impl<'a> Shell<'a> {
                     Ok(()) => 0,
                     Err(e) => self.report(e, effective, None),
                 };
-                self.pipeline = vec![self.last];
                 continue;
             }
             for (i, (op, pipe)) in std::iter::once((None, &item.first))
@@ -2233,7 +2282,15 @@ impl<'a> Shell<'a> {
             return info;
         }
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
-            (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
+            (Some(Prefix::Coproc), _) => {
+                // Nothing has ended yet: pipestatus keeps the last pipeline's.
+                let code = match self.start_coprocess(pipe, fds) {
+                    Ok(_) => 0,
+                    Err(e) => self.report(e, fds, None),
+                };
+                self.finish_pipeline(pipe, code, fds);
+                return info;
+            }
             (_, [cmd]) => {
                 let (code, command_info) = self.command(cmd, fds.clone(), Connected::new(), false);
                 self.finish_single(pipe, cmd, code, fds);
@@ -2260,8 +2317,7 @@ impl<'a> Shell<'a> {
             Ok(mut statuses) => {
                 // The shell performs a trailing assignment, but it adds
                 // no process to the job whose status we report.
-                if pipe.prefix != Some(Prefix::Coproc)
-                    && !self.last_stage_in_subshell(pipe)
+                if !self.last_stage_in_subshell(pipe)
                     && statuses.len() == pipe.commands.len()
                     && pipe.commands.last().is_some_and(assignment_only)
                 {
@@ -3895,7 +3951,7 @@ impl<'a> Shell<'a> {
             return Err(self.abort_builtin(Some("logout"), "not login shell"));
         }
         // Functions and current-shell substitutions have a local scope.
-        // Sourced files and traps also accept a return, even through eval,
+        // Sourced files also accept a return, even through eval,
         // and so does a line typed at a prompt: it must not end the shell.
         let at_prompt = self.options.contains_id(opt!("interactive"))
             && self.options.contains_id(opt!("shinstdin"));
@@ -3905,7 +3961,7 @@ impl<'a> Shell<'a> {
                 && !self
                     .eval_context
                     .iter()
-                    .any(|context| matches!(context.as_ref(), "file" | "filecode" | "trap"));
+                    .any(|context| matches!(context.as_ref(), "file" | "filecode"));
         if is_exit && self.warn_jobs(fds)? {
             return Ok(1);
         }

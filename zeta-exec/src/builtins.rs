@@ -646,43 +646,6 @@ fn listed_assignment(p: &Parameter, name: &str) -> Vec<u8> {
     p.assignment_text(name, false, true)
 }
 
-fn print_options(args: &[Vec<u8>]) -> std::borrow::Cow<'_, [Vec<u8>]> {
-    let mut normalized = std::borrow::Cow::Borrowed(args);
-    let mut words = args.iter().enumerate();
-    let mut formatted = false;
-    while let Some((index, arg)) = words.next() {
-        let Some(flags) = arg.strip_prefix(b"-") else {
-            break;
-        };
-        if flags.iter().all(|&flag| flag == b'-') || flags[0].is_ascii_digit() {
-            break;
-        }
-        let cluster = flags.strip_prefix(b"-").unwrap_or(flags);
-        if cluster.len() != flags.len() && !cluster[0].is_ascii_digit() {
-            normalized.to_mut()[index].remove(0);
-        }
-        // Options with operands end their cluster. A separate operand may start
-        // with dashes and must reach the formatter byte for byte.
-        let mut echo_options = false;
-        for (offset, &flag) in cluster.iter().enumerate() {
-            if flag == b'R' {
-                echo_options = true;
-            } else if b"CxXufv".contains(&flag) {
-                formatted |= flag == b'f';
-                if offset + 1 == cluster.len() {
-                    words.next();
-                }
-                break;
-            }
-        }
-        // After -R the formatter only consumes -n and -e, which use one dash.
-        if echo_options && !formatted {
-            break;
-        }
-    }
-    normalized
-}
-
 #[derive(Default)]
 pub(super) struct ExecOptions {
     pub argv0: Option<Vec<u8>>,
@@ -3675,17 +3638,7 @@ impl Shell<'_> {
                     } else {
                         "not in for, while, until, select, or repeat loop".into()
                     };
-                    if self.loops == 0 && n > 0 {
-                        self.abort_expansion();
-                    } else {
-                        self.jump = Some(if self.in_eval {
-                            Jump::EndEval
-                        } else if self.editor.is_some() {
-                            Jump::Unsupported
-                        } else {
-                            Jump::Exit
-                        });
-                    }
+                    self.abort_expansion();
                     return Err(Fault {
                         builtin: Some(name),
                         ..Fault::error(message)
@@ -3712,8 +3665,7 @@ impl Shell<'_> {
                 Ok(0)
             }
             Id::Bye | Id::Logout => self.leave_shell(name, args, fds),
-            Id::Print => self.print_formatted(name, &print_options(args), fds),
-            Id::Printf => self.print_formatted(name, args, fds),
+            Id::Print | Id::Printf => self.print_formatted(name, args, fds),
             Id::Pushln => self.pushln(args, fds),
             Id::Read => self.read_builtin("read", args, fds),
             Id::Getln => self.read_builtin("getln", args, fds),
@@ -7274,6 +7226,8 @@ mod tests {
             ("print -f --x", (0, "--x", "")),
             ("print --f%s -- --x", (0, "--x", "")),
             ("print -R -f%s --l", (0, "-f%s --l\n", "")),
+            ("print --1 x", (1, "", "zsh:print:1: bad option: -1\n")),
+            ("print -1 x", (0, "-1 x\n", "")),
             ("print one --l", (0, "one --l\n", "")),
             ("echo --x", (0, "--x\n", "")),
         ] {
