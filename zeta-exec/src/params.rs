@@ -2442,6 +2442,7 @@ impl Shell<'_> {
                     .expect("every zsh/parameter special has a value"),
                 readonly: table.readonly || frozen,
                 live: !table.readonly,
+                hide_value: true,
                 unique,
                 ..Default::default()
             };

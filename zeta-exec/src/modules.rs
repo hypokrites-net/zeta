@@ -2385,13 +2385,13 @@ mod tests {
                      typeset -n r={name}; print ${{(t)r}}; typeset +m {name}; typeset -p {name}"
                 )),
                 format!(
-                    "{kind} 1\n{kind} {kind}\n{kind}\n{shape} hide {}{name}\n{}",
+                    "{kind} 1\n{kind} {kind}\n{kind}\n{shape} {}{name}\n{}",
                     if readonly { "readonly " } else { "" },
                     if readonly {
                         String::new()
                     } else {
                         format!(
-                            "typeset -{}h {name}\n",
+                            "typeset -{} {name}\n",
                             if shape == "array" { "a" } else { "A" }
                         )
                     }
