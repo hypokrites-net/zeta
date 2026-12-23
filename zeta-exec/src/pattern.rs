@@ -158,9 +158,108 @@ enum Node {
     Group(Box<Node>, Option<usize>),
 }
 
+#[derive(Debug)]
+struct Root {
+    node: Node,
+    /// The same pattern as a line, if it is one; found when first matched.
+    line: std::sync::OnceLock<Option<Line>>,
+}
+
+impl std::ops::Deref for Root {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        &self.node
+    }
+}
+
+/// One step of a pattern without groups, alternatives or allowed errors.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Byte(u8),
+    /// The ASCII characters that are accepted, as bits.
+    Set(u128),
+    Star,
+}
+
+/// A pattern that is nothing but characters, classes and stars in a row.
+/// It is matched on the bytes, with one way back: to the last star.
+#[derive(Debug)]
+struct Line {
+    steps: Vec<Step>,
+    /// It starts with a dot of its own, as a hidden file name demands.
+    dotted: bool,
+    /// A step counts characters, so the input has to be ASCII.
+    ascii: bool,
+}
+
+impl Line {
+    fn new(node: &Node) -> Option<Self> {
+        let nodes = match node {
+            Node::Sequence(nodes) => nodes.as_slice(),
+            node => std::slice::from_ref(node),
+        };
+        let mut line = Self {
+            steps: Vec::with_capacity(nodes.len()),
+            dotted: matches!(nodes, [Node::Atom(Atom::Literal(Scalar('.')), _), ..]),
+            ascii: false,
+        };
+        for node in nodes {
+            line.steps.push(match node {
+                Node::Star => Step::Star,
+                Node::Atom(_, flags) if flags.approximate != 0 => return None,
+                Node::Atom(Atom::Literal(unit), flags) if flags.case == Case::Exact => match unit {
+                    Scalar(c) if c.is_ascii() => Step::Byte(*c as u8),
+                    _ => return None,
+                },
+                Node::Atom(atom, flags) => {
+                    line.ascii = true;
+                    let accepted = |b: &u8| atom.accepts(&[Scalar(char::from(*b))], *flags);
+                    Step::Set((0..128).filter(accepted).fold(0, |set, b| set | 1 << b))
+                }
+                _ => return None,
+            });
+        }
+        Some(line)
+    }
+
+    fn matches(&self, input: &[u8]) -> bool {
+        let (mut at, mut i) = (0, 0);
+        let mut star = None;
+        loop {
+            let forward = match self.steps.get(at) {
+                Some(Step::Star) => {
+                    star = Some((at + 1, i));
+                    at += 1;
+                    if at == self.steps.len() {
+                        return true;
+                    }
+                    continue;
+                }
+                Some(Step::Byte(b)) => input.get(i) == Some(b),
+                Some(Step::Set(set)) => input.get(i).is_some_and(|b| set >> b & 1 != 0),
+                None if i == input.len() => return true,
+                None => false,
+            };
+            if forward {
+                at += 1;
+                i += 1;
+                continue;
+            }
+            let Some((after, from)) = &mut star else {
+                return false;
+            };
+            if *from == input.len() {
+                return false;
+            }
+            *from += 1;
+            (at, i) = (*after, *from);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
-    root: std::sync::Arc<Node>,
+    root: std::sync::Arc<Root>,
     captures: usize,
     pub(super) flags: Flags,
 }
@@ -668,7 +767,7 @@ fn approximate_transitions_emit_each_state_once() {
 #[test]
 fn compdump_indexes_distinct_literal_branches() {
     let p = Pattern::compile(b"_a|_ab|_abc|_b|_c|_d|_e|_f", true, Flags::default()).unwrap();
-    assert!(matches!(*p.root, Node::LiteralChoices { ref words, .. } if words.len() == 8));
+    assert!(matches!(p.root.node, Node::LiteralChoices { ref words, .. } if words.len() == 8));
     assert!(p.matches(b"_ab") && !p.matches(b"_abcd"));
 }
 
@@ -1230,7 +1329,10 @@ impl Pattern {
                 Fault::error(format!("bad pattern: {}", String::from_utf8_lossy(source)))
             })?;
         Ok(Self {
-            root: root.into(),
+            root: std::sync::Arc::new(Root {
+                node: root,
+                line: std::sync::OnceLock::new(),
+            }),
             captures: parser.captures.min(9),
             flags: parser.end_flags,
         })
@@ -1272,9 +1374,24 @@ impl Pattern {
         edits: usize,
         protect_dot: bool,
     ) -> Result<Option<usize>> {
+        if let Some(matches) = self.matches_line(input, protect_dot) {
+            return Ok(matches.then_some(edits));
+        }
         Ok(self
             .matched(&chars(input), 0, End::Full, edits, protect_dot)?
             .map(|s| s.edits))
+    }
+    /// Whether the whole input matches, if a walk along the bytes can tell.
+    fn matches_line(&self, input: &[u8], protect_dot: bool) -> Option<bool> {
+        if self.captures != 0 || self.flags.whole_match {
+            return None;
+        }
+        let line = self.root.line.get_or_init(|| Line::new(&self.root.node));
+        let line = line.as_ref()?;
+        if line.ascii && !input.is_ascii() {
+            return None;
+        }
+        Some((!protect_dot || line.dotted) && line.matches(input))
     }
     pub fn matches(&self, input: &[u8]) -> bool {
         matches!(self.filename_match(input, 0, false), Ok(Some(_)))
@@ -1332,6 +1449,9 @@ impl Shell<'_> {
         input: &[u8],
         fds: &Descriptors,
     ) -> Result<bool> {
+        if let Some(matches) = pat.matches_line(input, false) {
+            return Ok(matches);
+        }
         Ok(self
             .match_at(pat, &Subject::new(input), 0, End::Full, fds)?
             .is_some())
@@ -1392,6 +1512,74 @@ mod tests {
 
     fn pattern(source: &str) -> Pattern {
         Pattern::compile(source.as_bytes(), true, Flags::default()).unwrap()
+    }
+
+    /// Every pattern and input of up to four and five signs.
+    #[test]
+    fn a_line_agrees_with_the_tree() {
+        fn texts(signs: &[&str], most: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut last = all.clone();
+            for _ in 0..most {
+                last = last
+                    .iter()
+                    .flat_map(|text| signs.iter().map(move |sign| format!("{text}{sign}")))
+                    .collect();
+                all.extend_from_slice(&last);
+            }
+            all
+        }
+        let inputs = texts(&["a", "B", ".", "é"], 4);
+        let mut lines = 0;
+        for source in texts(&["a", "b", "*", "?", "[^a]", ".", "é", "(#i)"], 3)
+            .into_iter()
+            .chain(texts(&["a", "*", ".", "[a-c]"], 5))
+        {
+            for flags in [
+                Flags::default(),
+                Flags::search(false),
+                Flags {
+                    case: Case::Filesystem,
+                    ..Default::default()
+                },
+            ] {
+                let pattern = Pattern::compile(source.as_bytes(), true, flags).unwrap();
+                for input in &inputs {
+                    for dot in [false, true] {
+                        if dot && !input.starts_with('.') {
+                            continue;
+                        }
+                        let Some(line) = pattern.matches_line(input.as_bytes(), dot) else {
+                            continue;
+                        };
+                        lines += 1;
+                        let tree = pattern
+                            .matched(&chars(input.as_bytes()), 0, End::Full, 0, dot)
+                            .unwrap();
+                        assert_eq!(line, tree.is_some(), "{source:?} {input:?} {flags:?} {dot}");
+                    }
+                }
+            }
+        }
+        assert!(lines > 100_000, "{lines}");
+    }
+
+    #[test]
+    fn a_line_takes_only_what_it_can_say() {
+        let line = |source: &str, input: &[u8]| pattern(source).matches_line(input, false);
+        for source in [
+            "a|b", "(a)*", "(#b)(a)", "(#m)a*", "(#a1)abc", "a#", "<1-3>", "é*",
+        ] {
+            assert_eq!(line(source, b"a"), None, "{source}");
+        }
+        // A byte that is no character counts as one, two bytes of one do not.
+        assert_eq!(line("a*", "aé".as_bytes()), Some(true));
+        assert_eq!(line("a?", "aé".as_bytes()), None);
+        assert_eq!(line("a?", b"a\xff"), None);
+        // One way back is enough, however many stars there are.
+        let long = [b'a'; 4000];
+        assert_eq!(line("*a*a*a*a*a*a*b", &long), Some(false));
+        assert_eq!(line("*a*a*a*a*a*a*", &long), Some(true));
     }
 
     #[test]
