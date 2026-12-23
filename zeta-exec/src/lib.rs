@@ -117,6 +117,22 @@ mod control_status_tests {
     }
 
     #[test]
+    fn return_at_a_prompt_does_not_leave_the_shell() {
+        for (options, expected) in [
+            (&["interactive", "shinstdin"][..], "t\n"),
+            (&["interactive"], ""),
+            (&["shinstdin"], ""),
+        ] {
+            let mut shell = super::new_runtime("zsh", std::env::temp_dir(), &[]);
+            for option in options {
+                shell.options.insert(option);
+            }
+            let (status, out, _) = super::tests::eval_in("{ return 3 } always { print t }", shell);
+            assert_eq!((status.last, out.as_str()), (3, expected), "{options:?}");
+        }
+    }
+
+    #[test]
     fn invalid_loop_control_is_a_clearable_error() {
         for command in ["break", "continue"] {
             for (script, code, output) in [
@@ -3879,9 +3895,13 @@ impl<'a> Shell<'a> {
             return Err(self.abort_builtin(Some("logout"), "not login shell"));
         }
         // Functions and current-shell substitutions have a local scope.
-        // Sourced files and traps also accept a return, even through eval.
+        // Sourced files and traps also accept a return, even through eval,
+        // and so does a line typed at a prompt: it must not end the shell.
+        let at_prompt = self.options.contains_id(opt!("interactive"))
+            && self.options.contains_id(opt!("shinstdin"));
         let is_exit = name != "return"
-            || self.scopes.is_empty()
+            || !at_prompt
+                && self.scopes.is_empty()
                 && !self
                     .eval_context
                     .iter()
