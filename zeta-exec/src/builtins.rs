@@ -7822,7 +7822,7 @@ mod tests {
                 "typeset HISTSIZE; f() { local HISTSIZE; print $HISTSIZE; }; f",
                 "HISTSIZE=30\n30\n",
             ),
-            ("print ${+ERRNO} ${(t)ERRNO}; typeset +m 'ERR*'", "0 \n"),
+            ("print ${+ERRNO} ${(t)ERRNO}; typeset +m 'ERR*'", "0\n"),
         ] {
             let (status, out, err) = fresh_listing(script);
             assert_eq!(
