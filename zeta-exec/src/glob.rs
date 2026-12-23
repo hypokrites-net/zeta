@@ -633,30 +633,40 @@ impl Qualifiers {
                     );
                     s = &s[end + 1..];
                 }
-                b':' if s.starts_with(b"s") || s.starts_with(b"gs") || s.starts_with(b"fs") => {
-                    let raw = zeta_parse::decode_source(s);
-                    let (sub, tail) = super::modifiers::Substitution::parse(&raw)?;
-                    let used = raw[..raw.len() - tail.len()].chars().count();
-                    s = match raw.encoding() {
-                        zeta_lex::SourceEncoding::SingleByte => &s[used..],
-                        zeta_lex::SourceEncoding::Utf8 => &s[raw.len() - tail.len()..],
-                    };
-                    q.modifiers.push(Modifier::Substitute(sub));
-                }
-                b':' if s.first().is_some_and(|c| b"threPaAul".contains(c)) => {
-                    let m = s[0];
-                    s = &s[1..];
-                    let mut count = 0usize;
-                    if matches!(m, b'h' | b't') {
-                        while let Some(digit @ b'0'..=b'9') = s.first() {
-                            count = count
-                                .checked_mul(10)
-                                .and_then(|n| n.checked_add(usize::from(digit - b'0')))
-                                .ok_or_else(|| Fault::error("invalid component count"))?;
+                b':' => {
+                    loop {
+                        if s.starts_with(b"s") || s.starts_with(b"gs") || s.starts_with(b"fs") {
+                            let raw = zeta_parse::decode_source(s);
+                            let (sub, tail) = super::modifiers::Substitution::parse(&raw)?;
+                            let used = raw[..raw.len() - tail.len()].chars().count();
+                            s = match raw.encoding() {
+                                zeta_lex::SourceEncoding::SingleByte => &s[used..],
+                                zeta_lex::SourceEncoding::Utf8 => &s[raw.len() - tail.len()..],
+                            };
+                            q.modifiers.push(Modifier::Substitute(sub));
+                        } else if s.first().is_some_and(|c| b"threPaAul".contains(c)) {
+                            let m = s[0];
                             s = &s[1..];
+                            let mut count = 0usize;
+                            if matches!(m, b'h' | b't') {
+                                while let Some(digit @ b'0'..=b'9') = s.first() {
+                                    count = count
+                                        .checked_mul(10)
+                                        .and_then(|n| n.checked_add(usize::from(digit - b'0')))
+                                        .ok_or_else(|| Fault::error("invalid component count"))?;
+                                    s = &s[1..];
+                                }
+                            }
+                            q.modifiers.push(Modifier::Path(m, count));
+                        } else {
+                            break;
                         }
+                        let Some(rest) = s.strip_prefix(b":") else {
+                            break;
+                        };
+                        s = rest;
                     }
-                    q.modifiers.push(Modifier::Path(m, count));
+                    break;
                 }
                 _ => {
                     return Err(Fault::error(format!(
@@ -1270,7 +1280,11 @@ impl Shell<'_> {
                 let limit = matches.len() as i64;
                 let start = first.clamp(0, limit) as usize;
                 let end = last.saturating_add(1).clamp(start as i64, limit) as usize;
-                start..end
+                if unsorted {
+                    (matches.len() - end)..(matches.len() - start)
+                } else {
+                    start..end
+                }
             } else {
                 0..matches.len()
             };
@@ -1505,13 +1519,14 @@ impl Shell<'_> {
         } else {
             &q.alternatives
         };
+        let any_test = groups.iter().any(Qualifiers::needs_metadata);
         // A directory entry proves that a name matched even if we lack
         // search permission to stat it. Literal components need a lookup.
         let needs_metadata = q.mark_dirs
             || q.mark_types
             || trailing
             || !matches!(segments.last(), Some(Segment::Wild(_)))
-            || groups.iter().any(Qualifiers::needs_metadata);
+            || any_test;
         let mut matches = vec![];
         let recurses = segments
             .iter()
@@ -1590,7 +1605,10 @@ impl Shell<'_> {
                 }
                 let mut access = [None; 2];
                 for group in groups {
-                    if !group.needs_metadata()
+                    if any_test && !group.needs_metadata() {
+                        continue;
+                    }
+                    if !any_test
                         || group.accepts(
                             &here.path,
                             meta.as_ref().expect("glob qualifiers require metadata"),
@@ -1643,6 +1661,7 @@ impl Shell<'_> {
                 continue;
             }
             let recursive = matches!(segment, Segment::Recursive(_));
+            let mut deferred = None;
             if let Segment::Recursive(follow) = segment
                 && resume.is_none()
                 && !std::mem::take(&mut here.resume_descent)
@@ -1667,9 +1686,12 @@ impl Shell<'_> {
                     budget.enqueue(&mut todo, next, None)?;
                     continue;
                 }
-                budget.enqueue(&mut todo, next, None)?;
+                deferred = Some(next);
             }
             let Some(mut entries) = resume.or_else(|| fs::read_dir(&here.path).ok()) else {
+                if let Some(next) = deferred {
+                    budget.enqueue(&mut todo, next, None)?;
+                }
                 continue;
             };
             let siblings = todo.len();
@@ -1723,6 +1745,9 @@ impl Shell<'_> {
             // The stack pops from the end. Keep directory order for oN,
             // and for qualifiers whose code observes the previous call.
             todo[siblings..].reverse();
+            if let Some(next) = deferred {
+                budget.enqueue(&mut todo, next, None)?;
+            }
         }
         Ok(matches)
     }
