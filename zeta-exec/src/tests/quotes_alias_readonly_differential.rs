@@ -1016,7 +1016,7 @@ mod tests {
             env.set("TERM", "xterm".as_ref());
             let mut state = runtime_from_environment(name, dir.path().to_owned(), &[], env);
             let fds: Descriptors = (0..3)
-                .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+                .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
                 .collect();
             let read = |fd| {
                 let mut file = platform::file(&fds, fd).unwrap();

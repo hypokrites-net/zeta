@@ -102,6 +102,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_random_file_is_made_with_another_name_in_reserve() {
+        fn look(dir: &Path, bare: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    look(&path, bare);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let calls = [
+                        concat!("tempfile::", "tempfile()"),
+                        concat!("use tempfile::", "tempfile;"),
+                        concat!("{tempdir, ", "tempfile}"),
+                        concat!("NamedTempFile::", "new()"),
+                    ];
+                    for (n, line) in text.lines().enumerate() {
+                        if calls.iter().any(|c| {
+                            line.match_indices(c)
+                                .any(|(at, _)| !line[..at].ends_with("crate::tests::"))
+                        }) {
+                            bare.push(format!("{}:{}: {line}", path.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut bare = vec![];
+        look(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut bare,
+        );
+        assert!(bare.is_empty(), "{}", bare.join("\n"));
+    }
+
+    #[test]
     fn an_unwritable_folder_fails_after_a_few_names() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("closed");

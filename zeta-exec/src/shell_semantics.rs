@@ -434,7 +434,12 @@ fn interactive_reserved_alias_is_expanded_before_parse() {
     use super::super::{InputResult, Interactive};
     let dir = tempfile::tempdir().unwrap();
     let fds = (0..3)
-        .map(|i| (i, Some(std::sync::Arc::new(tempfile::tempfile().unwrap()))))
+        .map(|i| {
+            (
+                i,
+                Some(std::sync::Arc::new(crate::tests::tempfile().unwrap())),
+            )
+        })
         .collect();
     let mut s = Interactive::with_io(dir.path().into(), fds, false).unwrap();
     s.submit(b"alias \\{=print\n", false).unwrap();
@@ -475,7 +480,12 @@ fn startup_installs_the_mode_and_traces_from_the_first_command() {
     use std::io::{Read, Seek};
     let dir = tempfile::tempdir().unwrap();
     let fds = (0..3)
-        .map(|i| (i, Some(std::sync::Arc::new(tempfile::tempfile().unwrap()))))
+        .map(|i| {
+            (
+                i,
+                Some(std::sync::Arc::new(crate::tests::tempfile().unwrap())),
+            )
+        })
         .collect();
     let mut s = Interactive::with_io(dir.path().into(), fds, false).unwrap();
     StartupOptions {

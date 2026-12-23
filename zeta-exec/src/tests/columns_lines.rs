@@ -30,7 +30,7 @@ impl JobBackend for Child {
 /// A shell with job control on the made-up terminal of 100 by 30.
 fn monitored(interactive: bool, environment: &[(&str, &str)]) -> Interactive {
     let fds = (0..3)
-        .map(|n| (n, Some(Arc::new(tempfile::tempfile().unwrap()))))
+        .map(|n| (n, Some(Arc::new(crate::tests::tempfile().unwrap()))))
         .collect();
     let mut s = Interactive::with_io(env::current_dir().unwrap(), fds, false).unwrap();
     s.shell.options.insert("monitor");

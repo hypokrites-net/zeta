@@ -1,11 +1,12 @@
 //! Shell observations from the zsh 5.9.999.3-test fork, with an 80x24
 //! xterm and a UTF-8 locale. Descriptor 4 carries the terminal render stream.
+use crate::tests::tempfile;
 use crate::{Descriptors, new_runtime, platform, run};
 use std::{
     io::{Read, Seek, Write},
     sync::Arc,
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 type Case = (&'static str, &'static [u8], i32, &'static str, &'static str);
 

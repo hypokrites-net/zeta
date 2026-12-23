@@ -1,9 +1,10 @@
 use super::*;
+use crate::tests::tempfile;
 use std::{
     fs,
     io::{Read, Seek},
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 #[path = "../tests/history_session.rs"]
 mod history_session;

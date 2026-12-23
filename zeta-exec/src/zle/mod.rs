@@ -177,6 +177,7 @@ impl Terminal for Nested<'_> {
         Ok(())
     }
 }
+#[derive(Clone)]
 pub(super) enum WidgetRead {
     Key(std::sync::Arc<keymap::Map>),
     Paste,
@@ -768,6 +769,15 @@ impl Shell<'_> {
     /// PROMPT_SP (Src/utils.c, preprompt): the mark of a partial line, spaces
     /// up to the margin so that the cursor wraps only after such a line, and
     /// spaces over the mark where it did not.
+    /// Whether commands of the user may run before the prompt.
+    fn acts_before_prompt(&mut self) -> bool {
+        self.functions.contains_key(b"precmd".as_slice())
+            || self
+                .get("precmd_functions")
+                .is_some_and(|hooks| !hooks.fields().is_empty())
+            || !self.sched_events.is_empty()
+            || !self.traps.is_empty()
+    }
     pub(crate) fn partial_line_mark(&mut self, fds: &Descriptors) -> Option<String> {
         if !self.options.contains("promptsp") || !self.options.contains("promptcr") {
             return None;
@@ -905,6 +915,10 @@ impl Shell<'_> {
                 _ => None,
             })
             .or_else(|| hlgroups.then(|| self.hlgroups.0.clone()));
+        // Inside eval with EVAL_LINENO, %I is one past the file_location line
+        // (zsh 5.9.3) while %i is the body line less one; LINENO stays 1-based.
+        let (source_file, located_line) = self.file_location(self.line);
+        let in_eval = self.name == "(eval)";
         let mut prompt = Prompt {
             dynamic: None,
             cwd: &String::from_utf8_lossy(&cwd),
@@ -912,8 +926,12 @@ impl Shell<'_> {
             // the offset in the same lossy UTF-8 representation as cwd.
             named: named.as_ref().map(|(name, len)| (name.as_slice(), *len)),
             script: self.name,
-            source: &self.file_location(self.line).0,
-            source_line: self.file_location(self.line).1,
+            source: &source_file,
+            source_line: if in_eval {
+                located_line + 1
+            } else {
+                located_line
+            },
             stack_depth: self.callstack.len(),
             zone,
             tty: &tty,
@@ -922,7 +940,11 @@ impl Shell<'_> {
             autoload_nearcolor: None,
             terminal: None,
             context: &context,
-            line: self.line,
+            line: if in_eval {
+                self.line.saturating_sub(1)
+            } else {
+                self.line
+            },
             event: self.history.number,
             bang: self.options.contains("promptbang"),
             literal_percent: !self.options.contains("promptpercent"),
@@ -1543,16 +1565,35 @@ impl Shell<'_> {
     }
     /// Read for a widget: the keys `zle -U` pushed first (the latest push
     /// first, as in perform), then the terminal when the editor lent it.
-    fn widget_read(&mut self, read: WidgetRead) -> Result<WidgetGot> {
+    fn widget_read(&mut self, read: WidgetRead, fds: &Descriptors) -> Result<WidgetGot> {
         let mut decoder = input::Decoder::default();
         for keys in self.editor.as_mut().unwrap().pushed_keys.drain(..) {
             decoder.push(&keys);
         }
-        let pushed = decoder.take_queue();
+        let mut pushed = decoder.take_queue();
         if let Some(output @ (Refresh::Direct(_, Some(_)) | Refresh::Relay(_, true))) =
             self.widget_refresh.clone()
         {
-            return Ok(output.read(read, pushed)?);
+            // A signal that arrives while the widget waits runs its trap, and
+            // the read goes on. The decoder kept what it had read.
+            loop {
+                match output.read(read.clone(), std::mem::take(&mut pushed)) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.pending_signals(fds);
+                        if self.jump.is_none() && self.active_traps == 0 {
+                            continue;
+                        }
+                        if matches!(read, WidgetRead::Paste) {
+                            // What was read of the paste stays one.
+                            let e = self.editor.as_mut().unwrap();
+                            let keys = e.keys.clone();
+                            e.pushed_keys.push(keys);
+                        }
+                        return Err(e.into());
+                    }
+                    got => return Ok(got?),
+                }
+            }
         }
         let got = serve_read(&mut decoder, &mut input::Exhausted, None, read, &pushed)?;
         let rest = decoder.take_queue();
@@ -1659,7 +1700,7 @@ impl Shell<'_> {
         result.map(|()| status)
     }
 
-    fn universal_argument(&mut self, args: &[Vec<u8>]) -> Result<i32> {
+    fn universal_argument(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         if let Some(value) = args.first() {
             self.editor.as_mut().unwrap().numeric =
                 Some(String::from_utf8_lossy(value).parse().unwrap_or(0));
@@ -1671,7 +1712,7 @@ impl Shell<'_> {
         let mut value = 0i32;
         let mut seen = false;
         let mut negative = false;
-        while let WidgetGot::Raw(Input::Byte(b)) = self.widget_read(WidgetRead::Raw(None))? {
+        while let WidgetGot::Raw(Input::Byte(b)) = self.widget_read(WidgetRead::Raw(None), fds)? {
             if b == b'-' && !seen {
                 negative = true;
             } else if let Some(n) = char::from(b).to_digit(radix) {
@@ -1695,7 +1736,7 @@ impl Shell<'_> {
         Ok(0)
     }
 
-    fn describe_key(&mut self, where_is: bool) -> Result<i32> {
+    fn describe_key(&mut self, where_is: bool, fds: &Descriptors) -> Result<i32> {
         let e = self.editor.as_ref().unwrap();
         let mut map = self
             .keymaps
@@ -1720,7 +1761,7 @@ impl Shell<'_> {
                 self.paint_pending_redisplay()?;
                 self.editor.as_mut().unwrap().message.clear();
                 let WidgetGot::Key(Key::Bound(keys, binding)) =
-                    self.widget_read(WidgetRead::Key(command.clone()))?
+                    self.widget_read(WidgetRead::Key(command.clone()), fds)?
                 else {
                     return Ok(1);
                 };
@@ -1772,7 +1813,7 @@ impl Shell<'_> {
             self.paint_pending_redisplay()?;
             self.editor.as_mut().unwrap().message.clear();
             let WidgetGot::Key(Key::Bound(keys, binding)) =
-                self.widget_read(WidgetRead::Key(map))?
+                self.widget_read(WidgetRead::Key(map), fds)?
             else {
                 return Ok(1);
             };
@@ -1939,9 +1980,9 @@ impl Shell<'_> {
         } else if w == "recursive-edit" {
             self.recursive_edit(fds)
         } else if w == "universal-argument" {
-            self.universal_argument(args)
+            self.universal_argument(args, fds)
         } else if matches!(w, "where-is" | "describe-key-briefly") {
-            self.describe_key(w == "where-is")
+            self.describe_key(w == "where-is", fds)
         } else if w == "vi-caps-lock-panic" {
             if let Some(output) = self.widget_refresh.clone() {
                 let raw = self
@@ -1961,7 +2002,7 @@ impl Shell<'_> {
             self.editor.as_mut().unwrap().message = "press a lowercase key to continue".into();
             self.paint_pending_redisplay()?;
             self.editor.as_mut().unwrap().message.clear();
-            while let WidgetGot::Character(bytes) = self.widget_read(WidgetRead::Character)? {
+            while let WidgetGot::Character(bytes) = self.widget_read(WidgetRead::Character, fds)? {
                 if String::from_utf8_lossy(&bytes).starts_with(char::is_lowercase) {
                     break;
                 }
@@ -2003,7 +2044,7 @@ impl Shell<'_> {
                 .shared(&self.editor.as_ref().unwrap().map)
                 .or_else(|| self.keymaps.shared(".safe"))
                 .unwrap();
-            match self.widget_read(WidgetRead::Key(map))? {
+            match self.widget_read(WidgetRead::Key(map), fds)? {
                 WidgetGot::Key(input::Key::Bound(keys, binding)) => {
                     let name = match binding {
                         keymap::Binding::Widget(name) => name,
@@ -2020,7 +2061,7 @@ impl Shell<'_> {
             // named parameter or insert it, quoted as ${(q-)} under a numeric
             // argument other than 1 (zle_misc.c bracketedpaste).
             let args = args.strip_prefix(&[b"--".to_vec()]).unwrap_or(args);
-            let WidgetGot::Paste(text) = self.widget_read(WidgetRead::Paste)? else {
+            let WidgetGot::Paste(text) = self.widget_read(WidgetRead::Paste, fds)? else {
                 return Ok(1);
             };
             if let Some(name) = args.first() {
@@ -2689,6 +2730,10 @@ impl Interactive {
     /// Run one interactive shell on the provided terminal; restore cooked modes
     /// before submitting every command so child processes inherit normal input.
     pub fn edit(&mut self, term: &mut impl Terminal) -> io::Result<()> {
+        let result = self.edit_lines(term);
+        result.and(term.release())
+    }
+    fn edit_lines(&mut self, term: &mut impl Terminal) -> io::Result<()> {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
         let mut pre = String::new();
@@ -2711,6 +2756,9 @@ impl Interactive {
                 }
                 self.shell.notify_jobs(&self.fds);
                 let revision = self.shell.fd_revision;
+                if self.shell.acts_before_prompt() {
+                    term.release()?;
+                }
                 self.shell.run_hook("precmd", &[], &self.fds);
                 self.shell.update_descriptors(revision, &mut self.fds);
                 if self.shell.jump == Some(Jump::Exit) {
@@ -2909,7 +2957,11 @@ impl Interactive {
             } else {
                 Ok(())
             };
-            let restore = keys.and(cursor.into_inner().unwrap().finish(&mut self.shell, term));
+            let restore = keys.and(cursor.into_inner().unwrap().finish(
+                &mut self.shell,
+                term,
+                Terminal::pause,
+            ));
             // The accepted line may fork; no standby launch thread may remain.
             #[cfg(target_os = "linux")]
             self.shell.finish_standby_launches();
@@ -2953,6 +3005,9 @@ impl Interactive {
             let mut started = false;
             let submitted =
                 self.submit_interactive(pre.as_bytes(), e.result == Outcome::Eof, |event| {
+                    if event.is_none() {
+                        term.release()?;
+                    }
                     if let Some(s) = event {
                         term.write(s)?;
                         term.write(b"\r\n")?;
@@ -3457,7 +3512,7 @@ impl Shell<'_> {
             cursor.lock().unwrap().reset(term)?;
             self.transformed(fds, term, |t| display.finish(t))
         })();
-        let restore = cursor.into_inner().unwrap().finish(self, term);
+        let restore = cursor.into_inner().unwrap().finish(self, term, T::restore);
         let e = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
         if let Some(history) = saved_history {
             self.history = history;

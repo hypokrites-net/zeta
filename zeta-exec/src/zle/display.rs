@@ -151,6 +151,55 @@ pub(super) fn visible(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
+/// Root prefix and components under it for prompt path escapes.
+/// `/tmp` → (`/`, [`tmp`]); `C:/tmp` → (`C:/`, [`tmp`]); `~/a` stays relative.
+fn prompt_path_parts(path: &str) -> (&str, Vec<&str>) {
+    if path.starts_with('/') {
+        return (
+            "/",
+            path.split('/').filter(|part| !part.is_empty()).collect(),
+        );
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let after = &path[2..];
+        if after.is_empty() || after.starts_with('/') {
+            let rest = after.strip_prefix('/').unwrap_or(after);
+            let prefix = if after.starts_with('/') {
+                &path[..3]
+            } else {
+                &path[..2]
+            };
+            return (
+                prefix,
+                rest.split('/').filter(|part| !part.is_empty()).collect(),
+            );
+        }
+    }
+    (
+        "",
+        path.split('/').filter(|part| !part.is_empty()).collect(),
+    )
+}
+
+fn prompt_path_slice(path: &str, num: Option<usize>, minus: bool, zero_as_one: bool) -> String {
+    let num = match num {
+        Some(0) if zero_as_one => Some(1),
+        other => other,
+    };
+    let (prefix, components) = prompt_path_parts(path);
+    match num {
+        Some(n) if n > 0 && n < components.len() => {
+            if minus {
+                format!("{prefix}{}", components[..n].join("/"))
+            } else {
+                components[components.len() - n..].join("/")
+            }
+        }
+        _ => path.into(),
+    }
+}
+
 #[test]
 fn path_controls_are_printable_inside_styled_prompts() {
     let p = Prompt {
@@ -356,18 +405,12 @@ impl Prompt<'_> {
                         self.cwd.into()
                     };
                     let path = visible(&path);
-                    let components: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
-                    match num {
-                        Some(n) if n > 0 && n < components.len() => {
-                            if minus {
-                                s.push_str(&components[..n].join("/"));
-                            } else {
-                                s.push_str(&components[components.len() - n..].join("/"));
-                            }
-                        }
-                        Some(1) if components.len() == 1 && !minus => s.push_str(components[0]),
-                        _ => s.push_str(&path),
-                    }
+                    s.push_str(&prompt_path_slice(
+                        &path,
+                        num,
+                        minus,
+                        matches!(kind, 'c' | '.' | 'C'),
+                    ));
                 }
                 Some('n') => s.push_str(self.user),
                 Some('m') => {
@@ -2324,6 +2367,68 @@ fn prompt_attributes_track_independent_changes_per_expansion() {
     assert_eq!(p.expand("%s%u%s"), "\x1b[27m\x1b[24m\x1b[27m");
     assert_eq!(p.expand("%U%Ux%u%b"), "\x1b[4m\x1b[4mx\x1b[24m\x1b[0m");
     assert_eq!(p.expand("%B%H%B"), "\x1b[1m\x1b[0m\x1b[1m");
+}
+
+#[test]
+fn prompt_directory_keeps_slash_under_root_and_counts_path_parts() {
+    let root_child = Prompt {
+        cwd: "/tmp",
+        ..Default::default()
+    };
+    for escape in ["%C", "%c", "%.", "%1d", "%1~", "%1/"] {
+        assert_eq!(root_child.expand(escape), "/tmp", "{escape}");
+    }
+
+    let deeper = Prompt {
+        cwd: "/usr/lib",
+        ..Default::default()
+    };
+    assert_eq!(deeper.expand("%C"), "lib");
+    assert_eq!(deeper.expand("%-1C"), "/usr");
+    assert_eq!(deeper.expand("%0C"), "lib");
+    assert_eq!(deeper.expand("%2C"), "/usr/lib");
+    assert_eq!(deeper.expand("%/"), "/usr/lib");
+
+    let only_root = Prompt {
+        cwd: "/",
+        ..Default::default()
+    };
+    assert_eq!(only_root.expand("%C"), "/");
+
+    let under_home = Prompt {
+        cwd: "/home/me/tmp",
+        home: "/home/me",
+        ..Default::default()
+    };
+    assert_eq!(under_home.expand("%c"), "tmp");
+    assert_eq!(under_home.expand("%1~"), "tmp");
+    assert_eq!(under_home.expand("%-1~"), "~");
+
+    let named = Prompt {
+        cwd: "/work/tree/src",
+        named: Some((b"proj", "/work/tree".len())),
+        home: "/home",
+        ..Default::default()
+    };
+    assert_eq!(named.expand("%c"), "src");
+    assert_eq!(named.expand("%2~"), "~proj/src");
+
+    let drive = Prompt {
+        cwd: "C:/tmp",
+        ..Default::default()
+    };
+    assert_eq!(drive.expand("%C"), "C:/tmp");
+    assert_eq!(drive.expand("%c"), "C:/tmp");
+
+    let source = Prompt {
+        source: "/home/me/bin/zsh",
+        script: "/home/me/bin/zsh",
+        ..Default::default()
+    };
+    assert_eq!(source.expand("%2x"), "bin/zsh");
+    assert_eq!(source.expand("%-1x"), "/home");
+    assert_eq!(source.expand("%2N"), "bin/zsh");
+    assert_eq!(source.expand("%-1N"), "/home");
 }
 
 // Captured writes are applied to an xterm-style automargin with the eat-newline

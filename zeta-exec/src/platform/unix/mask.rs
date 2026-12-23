@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn open_helper_cannot_reopen_an_inherited_descriptor() {
-        let file = tempfile::tempfile().unwrap();
+        let file = crate::tests::tempfile().unwrap();
         let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
         let opts = FileOpen {
             read: true,
