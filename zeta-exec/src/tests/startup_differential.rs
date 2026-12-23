@@ -159,7 +159,6 @@ fn check(case: Case<'_>, expected: Outcome) {
         session.close_at(&etc).unwrap()
     } else {
         let source = zeta_parse::decode_source(case.body.as_bytes());
-        let script = zeta_parse::parse(&source).unwrap();
         let stdin = startup.command_stdin;
         let mut fds = session.fds;
         let mut shell = session.shell;
@@ -181,17 +180,13 @@ fn check(case: Case<'_>, expected: Outcome) {
         if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
             shell.eval_context = vec!["cmdarg".into()];
         }
-        shell.file_input = input == CliInput::Script;
-        SessionOptions::finish_cli(
-            &script,
-            &source,
-            name,
-            interactive,
-            &mut shell.state,
-            fds,
-            &etc,
-        )
-        .unwrap()
+        let state = &mut shell.state;
+        if input == CliInput::Script {
+            let mut text = ScriptText::new(case.body.as_bytes().to_vec());
+            SessionOptions::finish_file(&mut text, name, state, fds, &etc).unwrap()
+        } else {
+            SessionOptions::finish_command(&source, name, interactive, state, fds, &etc).unwrap()
+        }
     };
     let capture = |fd| {
         let mut file = platform::file(&fds, fd).unwrap();
@@ -447,7 +442,12 @@ fn startup_reads_a_large_event_and_many_short_events_in_linear_work() {
         let before = cache::file_parse_count();
         session
             .shell
-            .read_rc_events(input.as_bytes(), "startup", &mut fds)
+            .run_file(
+                &mut ScriptText::new(input.into_bytes()),
+                None,
+                "startup",
+                &mut fds,
+            )
             .unwrap();
         assert_eq!(session.shell.last, 0);
         let parses = cache::file_parse_count() - before;

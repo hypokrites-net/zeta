@@ -168,6 +168,10 @@ fn trap_name(raw: &[u8]) -> Option<(&'static str, Option<&'static str>)> {
     }
     trap_names().find(|&n| n == name).map(|n| (n, None))
 }
+/// The bits of `active_traps` that stand for signals, which take neither 0
+/// (EXIT) nor those of ZERR and DEBUG.
+pub(super) const SIGNAL_TRAPS: u64 = u32::MAX as u64 & !1;
+
 impl Shell<'_> {
     pub(super) fn signal_pid(&self, fallback: u32) -> u32 {
         #[cfg(windows)]
@@ -505,6 +509,8 @@ impl Shell<'_> {
             self.last = 0;
         }
         self.active_traps |= bit;
+        let signal = (1..NAMES.len()).contains(&n);
+        let mut returned = false;
         self.eval_context.push("trap".into());
         let result = if let Some(body) = body {
             let result = self.evaluate_trap(&body, fds);
@@ -524,17 +530,34 @@ impl Shell<'_> {
             let mut buf = [0u8; 16];
             let func = trap_fn_name(sig, &mut buf);
             let r = self.call_function(&func, &[n.to_string().into_bytes()], fds);
-            if matches!(r, Ok(n) if n != 0) && sig != "EXIT" && self.jump.is_none() {
+            // Only `return` makes the status of a trap function count. After
+            // a signal it is an error like any other.
+            returned = self.function_returned && matches!(r, Ok(n) if n != 0);
+            if !returned || sig == "EXIT" || self.jump.is_some() {
+                r
+            } else if signal {
+                self.abort_expansion();
+                // An interrupt keeps the status that the function chose, for
+                // the others the kill that sent the signal has succeeded.
+                if queued || matches!(sig, "INT" | "QUIT") {
+                    r
+                } else {
+                    Ok(0)
+                }
+            } else {
                 self.jump = Some(Jump::Return);
+                r
             }
-            r
         };
         self.eval_context.pop();
         self.active_traps = outer;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
         let failed = self.jump.is_some_and(Jump::is_expansion_error);
+        // An error while a signal is handled ends the handler alone.
+        let contained = signal && failed && !returned;
         if matches!(self.jump, None | Some(Jump::Funcnest))
             || matches!(sig, "ZERR" | "EXIT") && failed
+            || contained
         {
             // A failed EXIT handler supplies the status on normal completion.
             // An exit already in progress keeps its chosen status.

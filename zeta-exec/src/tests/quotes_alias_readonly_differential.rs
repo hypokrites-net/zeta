@@ -1015,10 +1015,20 @@ mod tests {
             env.set("ZETA_NO_CACHE", "1".as_ref());
             env.set("TERM", "xterm".as_ref());
             let mut state = runtime_from_environment(name, dir.path().to_owned(), &[], env);
-            state.file_input = file;
             let fds: Descriptors = (0..3)
                 .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
                 .collect();
+            let read = |fd| {
+                let mut file = platform::file(&fds, fd).unwrap();
+                file.rewind().unwrap();
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            if file {
+                let status = crate::session::run_script(script, name, &mut state, fds.clone());
+                return (status, read(1), read(2));
+            }
             let ast = match zeta_parse::parse(script) {
                 Ok(ast) => ast,
                 Err(error) => {
@@ -1028,13 +1038,6 @@ mod tests {
                 }
             };
             let status = run(&ast, script, name, &mut state, fds.clone());
-            let read = |fd| {
-                let mut file = platform::file(&fds, fd).unwrap();
-                file.rewind().unwrap();
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes).unwrap();
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
             (status.last, read(1), read(2))
         });
         assert!(

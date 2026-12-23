@@ -173,9 +173,12 @@ pub struct Error {
     pub message: String,
     /// A failed inner parse can also invalidate the enclosing word.
     pub context: Option<(usize, String)>,
-    pub previous_line: bool,
+    /// zsh has no line for an error in the body of `name()`.
+    pub unnumbered: bool,
     /// An unfinished substitution has no independent inner diagnostic.
     pub incomplete: bool,
+    /// The offending token is a newline, so more input cannot help.
+    pub newline: bool,
 }
 impl Error {
     pub fn is_nesting_limit(&self) -> bool {
@@ -187,27 +190,42 @@ impl Error {
             offset,
             message: message.into(),
             context: None,
-            previous_line: false,
+            unnumbered: false,
             incomplete: false,
+            newline: false,
         }
     }
 
     pub fn diagnostic(&self, name: &str, source: &str, numbered: bool) -> String {
-        let prefix = |offset: usize, previous: bool| {
-            let line = 1 + source[..offset].matches('\n').count() - usize::from(previous);
-            if numbered && line > 0 {
-                format!("{name}:{line}")
-            } else {
-                name.to_owned()
-            }
+        self.report(name, source, numbered.then_some(1), false)
+    }
+
+    /// The message with its line, when the text starts at `first_line`. The
+    /// text is read whole, or `by_line`.
+    pub fn report(
+        &self,
+        name: &str,
+        source: &str,
+        first_line: Option<usize>,
+        by_line: bool,
+    ) -> String {
+        let prefix = |end: usize| match first_line {
+            Some(first) => format!("{name}:{}", first + source[..end].matches('\n').count()),
+            None => name.to_owned(),
         };
-        let mut out = format!(
-            "{}: {}",
-            prefix(self.offset, self.previous_line),
-            self.message
-        );
+        let inner = if self.unnumbered {
+            name.to_owned()
+        } else {
+            prefix(self.offset)
+        };
+        let mut out = format!("{inner}: {}", self.message);
         if let Some((offset, context)) = &self.context {
-            out.push_str(&format!("\n{}: {context}", prefix(*offset, false)));
+            // After a failed substitution zsh skips what it has read.
+            let end = match source[*offset..].find('\n') {
+                Some(n) if by_line => offset + n + 1,
+                _ => source.len(),
+            };
+            out.push_str(&format!("\n{}: {context}", prefix(end)));
         }
         out
     }
@@ -224,9 +242,13 @@ impl Error {
         // control bytes. NUL and shell metacharacters take two bytes each.
         let mut bytes = Vec::with_capacity(24);
         let mut chars = raw.chars().peekable();
+        let mut escaped = false;
         while let Some(c) = chars.next() {
-            if c == '\\' && chars.next_if_eq(&'\n').is_some() {
-                continue;
+            if c == '\\' && !std::mem::take(&mut escaped) {
+                if chars.next_if_eq(&'\n').is_some() {
+                    continue;
+                }
+                escaped = chars.peek() == Some(&'\\');
             }
             if c == '\n' {
                 break;
@@ -563,7 +585,15 @@ impl std::ops::Deref for DecodedSource<'_> {
     }
 }
 
-impl DecodedSource<'_> {
+impl<'a> DecodedSource<'a> {
+    /// Text that has been decoded before.
+    pub fn new(text: &'a str, encoding: SourceEncoding) -> Self {
+        Self(match encoding {
+            SourceEncoding::Utf8 => text.into(),
+            SourceEncoding::SingleByte => text.to_owned().into(),
+        })
+    }
+
     pub fn encoding(&self) -> SourceEncoding {
         match &self.0 {
             std::borrow::Cow::Borrowed(_) => SourceEncoding::Utf8,

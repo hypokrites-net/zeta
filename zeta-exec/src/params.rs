@@ -589,6 +589,14 @@ pub(crate) fn identifier(name: &str) -> bool {
     !name.starts_with(|c: char| c.is_ascii_digit()) && zeta_lex::base_identifier(name)
 }
 
+/// Whether a declaration or an indirect assignment takes this name. zsh 5.9.3
+/// knows no dot in a name. A name in a namespace, which starts with one, comes
+/// from its development version.
+pub(super) fn nameable(target: &str) -> bool {
+    let name = target.split('[').next().unwrap();
+    !name.contains('.') || name.starts_with('.') && name[1..].contains('.')
+}
+
 pub(super) fn subscript_range(sub: &str) -> Option<(&str, &str)> {
     if !sub.contains(',') {
         return None;
@@ -611,6 +619,33 @@ pub(super) fn subscript_range(sub: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+/// Whether more than a range stands between the brackets, as in `[1,2,3]`.
+/// zsh reads two indexes and then finds no end of the subscript.
+pub(super) fn overlong_subscript(sub: &str) -> bool {
+    subscript_range(sub).is_some_and(|(_, last)| subscript_range(last).is_some())
+}
+
+/// A semicolon in the text of an index ends the arithmetic expression.
+pub(super) fn index_expression(expr: &str) -> (&str, Option<&str>) {
+    let mut depth = 0usize;
+    let mut chars = expr.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if expr[i + 1..].starts_with(';') && depth == 0 => {
+                return (&expr[..i], Some(&expr[i..]));
+            }
+            '\\' => {
+                chars.next();
+            }
+            '[' | '{' | '(' => depth += 1,
+            ']' | '}' | ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => return (&expr[..i], Some(&expr[i..])),
+            _ => {}
+        }
+    }
+    (expr, None)
 }
 
 #[test]

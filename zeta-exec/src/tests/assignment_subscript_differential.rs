@@ -913,6 +913,14 @@ mod tests {
         sync::Arc,
     };
 
+    fn read(fds: &Descriptors, fd: i32) -> String {
+        let mut file = platform::file(fds, fd).unwrap();
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     fn evaluate(script: &str, input: Input) -> (i32, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let name = if input == Input::File { "s" } else { "zsh" };
@@ -934,7 +942,10 @@ mod tests {
             env.set("ZETA_NO_CACHE", "1".as_ref());
             env.set("TERM", "xterm".as_ref());
             let mut state = runtime_from_environment(name, dir.path().to_owned(), &[], env);
-            state.file_input = input == Input::File;
+            if input == Input::File {
+                let status = crate::session::run_script(script, name, &mut state, fds.clone());
+                return (status, read(&fds, 1), read(&fds, 2));
+            }
             let ast = match zeta_parse::parse(script) {
                 Ok(ast) => ast,
                 Err(error) => {
@@ -945,14 +956,7 @@ mod tests {
             };
             run(&ast, script, name, &mut state, fds.clone()).last
         };
-        let read = |fd| {
-            let mut file = platform::file(&fds, fd).unwrap();
-            file.rewind().unwrap();
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).unwrap();
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        (status, read(1), read(2))
+        (status, read(&fds, 1), read(&fds, 2))
     }
 
     fn check(cases: &[Case], input: Input) {

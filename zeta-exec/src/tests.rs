@@ -14,6 +14,7 @@ mod builtins_differential;
 mod empty_command_words;
 mod option_errors;
 mod quotes_alias_readonly_differential;
+mod script_reading_differential;
 mod special_types;
 
 #[test]
@@ -3958,8 +3959,15 @@ pub(super) fn eval_in(source: &str, mut state: Runtime) -> (Status, String, Stri
             (fd, Some(Arc::new(file)))
         })
         .collect();
-    let script = zeta_parse::parse(source).unwrap();
-    let status = run(&script, source, "zsh", &mut state, fds.clone());
+    let status = if state.file_input {
+        Status {
+            last: crate::session::run_script(source, "zsh", &mut state, fds.clone()),
+            pipeline: std::mem::take(&mut state.pipeline),
+        }
+    } else {
+        let script = zeta_parse::parse(source).unwrap();
+        run(&script, source, "zsh", &mut state, fds.clone())
+    };
     let read = |fd| {
         let mut text = String::new();
         let mut file = platform::file(&fds, fd).unwrap();
@@ -4217,7 +4225,6 @@ fn d04_external_shell_level() {
         let shell = Shell {
             script: &script,
             source,
-            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),
@@ -5631,7 +5638,7 @@ fn arithmetic_output_base_is_local_to_the_expression() {
 
 #[test]
 fn quote_options_apply_within_each_quoted_segment() {
-    expect(
+    expect_script(
         r#"setopt rcquotes posixstrings
            show() { print -r -- 'that''s it' left$'x\0y'right }
            show
@@ -6711,6 +6718,23 @@ fn posix_classes_can_be_combined_and_negated() {
             "{class}"
         );
     }
+}
+
+/// Run `source` line by line, as a script file is read.
+fn eval_script(source: &str, cwd: &std::path::Path) -> (Status, String, String) {
+    let mut state = new_runtime("zsh", cwd.to_owned(), &[]);
+    state.file_input = true;
+    eval_in(source, state)
+}
+
+fn expect_script(code: &str, want: i32, text: &str) {
+    let dir = tempdir().unwrap();
+    let (status, stdout, stderr) = eval_script(code, dir.path());
+    assert_eq!(
+        (status.last, stdout.as_str(), stderr.as_str()),
+        (want, text, ""),
+        "{code}"
+    );
 }
 
 pub(crate) fn expect(code: &str, want: i32, text: &str) {
@@ -9922,7 +9946,7 @@ fn toggle_suffix_lookup_and_listing() {
 
 #[test]
 fn toggle_lookup_and_dispatch() {
-    expect(
+    expect_script(
         r#"
  path=()
  whence -w print
@@ -10030,7 +10054,7 @@ fn toggle_builtin_dispatch_and_parameter() {
 
 #[test]
 fn toggle_redefinition_replaces_disabled_entries() {
-    expect(
+    expect_script(
         r#"
  alias old='print stale'
  work() { print stale; }
@@ -11343,7 +11367,7 @@ fn printexitvalue_reports_builtin_and_function_failures_on_stdin() {
 fn verbose_echoes_input_lines_as_they_are_read() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("srcd"), "print in\n").unwrap();
-    let (status, out, err) = eval_at(
+    let (status, out, err) = eval_script(
         "setopt verbose; print a\nprint b; print c\nif true\nthen print d\nfi\neval 'print e'\nf() { print g }\nf\n. ./srcd\n",
         dir.path(),
     );
@@ -11352,7 +11376,7 @@ fn verbose_echoes_input_lines_as_they_are_read() {
         err,
         "print b; print c\nif true\nthen print d\nfi\neval 'print e'\nf() { print g }\nf\n. ./srcd\nprint in\n"
     );
-    let (_, _, err) = eval("print x; print y\nunsetopt verbose");
+    let (_, _, err) = eval_script("print x; print y\nunsetopt verbose", dir.path());
     assert_eq!(err, "");
 }
 

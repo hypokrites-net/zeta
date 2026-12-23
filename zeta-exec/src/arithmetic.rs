@@ -645,6 +645,7 @@ impl<'a> Parser<'a, '_, '_> {
                     && let Some((base, index)) = name.split_once('[')
                     && !subscript::has_flags(index)
                     && params::subscript_range(index).is_none()
+                    && params::index_expression(index).1.is_none()
                     && !matches!(self.shell.get(base), Some(Data::Association(_)))
                 {
                     let index = &index[..index.len() - 1];

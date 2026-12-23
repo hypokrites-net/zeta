@@ -592,7 +592,7 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
 /// zsh's dquote_parse, quotes are ordinary characters here and brackets and
 /// parentheses pair up, unless a backslash or a substitution hides them.
 pub(super) fn subscript_end(s: &str, encoding: zeta_parse::SourceEncoding) -> Result<usize> {
-    let invalid = || Fault::ends_list("invalid subscript");
+    let invalid = || Fault::error("invalid subscript");
     // Most subscripts hold nothing that could hide their bracket.
     let end = s.find(']').ok_or_else(invalid)?;
     if !s[1..end].contains(['\\', '`', '$', '[', '(', ')']) {
@@ -704,6 +704,8 @@ struct ParameterSyntax {
     glob: Option<bool>,
     keep_empty: bool,
     join_offsets: Vec<usize>,
+    /// The expansion starts the word, where a tilde and an equals sign count.
+    leading: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1485,7 +1487,6 @@ impl Shell<'_> {
             let mut child = Shell {
                 script: self.script,
                 source: self.source,
-                script_aliases: None,
                 line_index: self.line_index,
                 first_line: self.first_line,
                 parse_options: self.parse_options,
@@ -1873,6 +1874,7 @@ impl Shell<'_> {
             let c = raw[i..].chars().next().unwrap();
             i += c.len_utf8();
             let tail = &raw[i..];
+            let first_field = fields.len() == 1;
             let field = fields.last_mut().unwrap();
             if operand.is_some() && c == '"' {
                 grouped = !grouped;
@@ -2038,6 +2040,7 @@ impl Shell<'_> {
                     || tail.starts_with('+'))
             {
                 let braced = tail.starts_with('{');
+                let mut leftover = "";
                 let (expr, n) = if braced {
                     let n = if quote.is_some() {
                         quoted_expansion_end(&raw[i - 1..], self.encoding)?
@@ -2059,15 +2062,26 @@ impl Shell<'_> {
                     let mut n = prefix + self.name_len(&tail[prefix..]);
                     if !self.options.contains_id(opt!("ksharrays")) {
                         if tail[n..].starts_with('[') {
-                            n += subscript_end(&tail[n..], self.encoding)?;
+                            let end = n + subscript_end(&tail[n..], self.encoding)?;
+                            if self.leaves_subscript(
+                                &tail[prefix..n],
+                                &tail[n + 1..end - 1],
+                                fds,
+                            )? {
+                                leftover = &tail[n..end];
+                            } else {
+                                n = end;
+                            }
                         }
                         // Unbraced $name:t is a history modifier. KSHARRAYS keeps
                         // the colon for ${name:offset}, which is in-brace only.
-                        n += unbraced_modifiers(&tail[n..]);
+                        if leftover.is_empty() {
+                            n += unbraced_modifiers(&tail[n..]);
+                        }
                     }
                     (&tail[..n], n)
                 };
-                i += n;
+                i += n + leftover.len();
                 let expr = if let Some(name) = expr.strip_prefix("^^") {
                     name
                 } else if let Some(name) = expr.strip_prefix('^') {
@@ -2085,8 +2099,10 @@ impl Shell<'_> {
                 {
                     cross = mode == Mode::Argument;
                 }
+                let leading = first_field && field.bytes.is_empty() && !field.keep;
                 let mut syntax = ParameterSyntax {
                     evaluated: evaluated && !grouped,
+                    leading,
                     ..Default::default()
                 };
                 let nested_mode = if assignment_value {
@@ -2134,7 +2150,17 @@ impl Shell<'_> {
                             .map(|i| field.bytes.len() + i),
                     );
                 }
-                let words = value.fields();
+                let mut words = value.fields();
+                if !leftover.is_empty() {
+                    let text = word::bytes(leftover, self.encoding);
+                    if words.is_empty() {
+                        words.push(Vec::new());
+                    }
+                    let first = if cross { 0 } else { words.len() - 1 };
+                    for word in &mut words[first..] {
+                        word.extend_from_slice(&text);
+                    }
+                }
                 if mode == Mode::SplitOperand && quote.is_none() {
                     words.iter().flat_map(|s| self.split_fields(s)).collect()
                 } else {
@@ -3119,6 +3145,9 @@ impl Shell<'_> {
                     target = &expr[..n + end];
                     rest = &rest[end..];
                     let reach = self.reach(data, sub, Want::Default, fds)?;
+                    if params::overlong_subscript(sub) {
+                        return Err(Fault::error("bad substitution"));
+                    }
                     absent = reach.absent(data);
                     reach.read(data)
                 } else {
@@ -3134,9 +3163,12 @@ impl Shell<'_> {
         let defer_indirect = indirect && syntax.nested;
         let nested_name;
         let indirect_name;
+        let mut end_of_name = None;
         if indirect && nested && !defer_indirect {
-            (nested_name, value) = self.indirect_value(value, keys_only, rc_expand, fds)?;
+            let end;
+            (nested_name, end, value) = self.indirect_value(value, keys_only, rc_expand, fds)?;
             target = &nested_name;
+            end_of_name = Some(end);
         }
         let mut separate = name == "@" || flags.contains('@');
         // KSH_ARRAYS supplies an implicit index for a parameter lookup.
@@ -3181,11 +3213,21 @@ impl Shell<'_> {
                     // (kv) asks for both, and the key is known.
                     Data::Scalar(if flags.contains('v') { v.clone() } else { key })
                 })
+            } else if let Some(v) = value {
+                let keyed = matches!(v, Data::Association(_));
+                let found =
+                    self.subscript_as(v, sub, Want::from_flags(&flags), fds, &mut absent)?;
+                if !keyed && params::overlong_subscript(sub) {
+                    return Err(Fault::error("bad substitution"));
+                }
+                found
             } else {
-                value
-                    .map(|v| self.subscript_as(v, sub, Want::from_flags(&flags), fds, &mut absent))
-                    .transpose()?
-                    .flatten()
+                // The indexes of an unset parameter are evaluated all the same.
+                self.reach(&Data::default(), sub, Want::from_flags(&flags), fds)?;
+                if params::overlong_subscript(sub) {
+                    return Err(Fault::error("bad substitution"));
+                }
+                None
             };
             // A further subscript goes through the words of an association.
             if rest.starts_with('[')
@@ -3198,8 +3240,10 @@ impl Shell<'_> {
         let keep_empty_split = quoted && forced_split && !separate;
         separate |= forced_split;
         if indirect && !nested && !defer_indirect {
-            (indirect_name, value) = self.indirect_value(value, keys_only, rc_expand, fds)?;
+            let end;
+            (indirect_name, end, value) = self.indirect_value(value, keys_only, rc_expand, fds)?;
             target = &indirect_name;
+            end_of_name = Some(end);
         }
         if exists {
             return Ok(Data::Scalar(if value.is_some() {
@@ -3223,6 +3267,13 @@ impl Shell<'_> {
             }
             data = Data::Array(keys);
         }
+        // The mark in front of what a replacement of `:s` puts to work.
+        let mut inserted = None;
+        let context = match mode {
+            Mode::Pattern | Mode::Argument if !explicitly_quoted => mode,
+            _ => Mode::Scalar,
+        };
+        let mut expands = false;
         let default_op = ["::=", ":-", ":=", ":?", ":+", "-", "=", "?", "+"]
             .into_iter()
             .find(|op| rest.starts_with(op));
@@ -3342,6 +3393,12 @@ impl Shell<'_> {
                 }
                 data = data_to_assign;
                 if kind == b'=' {
+                    // Nothing may follow the name that (P) assigns to.
+                    if let Some(end) = end_of_name
+                        && (end != target.len() || !params::nameable(target))
+                    {
+                        return Err(Fault::error(format!("not an identifier: {target}")));
+                    }
                     if flags.matches('A').count() > 1 {
                         let pairs = data.clone().fields();
                         if !pairs.len().is_multiple_of(2) {
@@ -3501,10 +3558,8 @@ impl Shell<'_> {
             }
             let mut array = matches!(data, Data::Array(_));
             let mut values = data.fields();
-            // What a replacement inserts is expanded with the text around it,
-            // except in the one word that double quotes make.
-            let expands = !quotes_stay || syntax.nested || array && separate;
-            let active = (expands && rest.contains(['$', '`', '&'])).then(|| {
+            let live = rest.contains(|c| c == '&' || modifiers::LIVE.contains(c));
+            inserted = live.then(|| {
                 ('\u{e000}'..='\u{f8ff}')
                     .find(|&c| {
                         let text = c.to_string();
@@ -3515,14 +3570,40 @@ impl Shell<'_> {
                     })
                     .unwrap_or('\u{f8ff}')
             });
-            self.apply_modifiers(rest, &mut values, operand, active, fds)?;
-            if let Some(active) = active {
-                let mut words = Vec::new();
-                for value in values {
-                    words.extend(self.replaced(value, active, quoted, fds)?);
+            self.apply_modifiers(rest, &mut values, operand, inserted, fds)?;
+            // What a replacement inserts is expanded with the text around it,
+            // except in the one word that double quotes make.
+            inserted = inserted.filter(|&c| values.iter().any(|v| has_marker(v, c)));
+            expands = !explicitly_quoted || syntax.nested || array && separate;
+            if let Some(active) = inserted {
+                let quotes = flags.matches('q').count();
+                let divided = split.as_ref().is_some_and(|sep: &Vec<u8>| {
+                    values.iter().any(|v| {
+                        let v = without_marker(v, active);
+                        sep.is_empty() || v.windows(sep.len()).any(|w| w == sep)
+                    })
+                });
+                let as_text = length
+                    || divided
+                    || quotes > 1
+                    || flags.contains("q-")
+                    || flags.contains("q+")
+                    || flags.contains(['#', 'V', 'Q', 'z', '%', 'b', 'e', 'D']);
+                if as_text {
+                    values
+                        .iter_mut()
+                        .for_each(|v| *v = without_marker(v, active));
+                    inserted = None;
+                } else if left_pad.is_some() || right_pad.is_some() {
+                    let mut words = Vec::new();
+                    for value in values {
+                        let fields = self.replaced(value, active, context, syntax.leading, fds)?;
+                        words.extend(fields.into_iter().map(|field| field.bytes));
+                    }
+                    values = words;
+                    array |= values.len() > 1;
+                    inserted = None;
                 }
-                values = words;
-                array |= values.len() > 1;
             }
             data = if array {
                 Data::Array(values)
@@ -3741,6 +3822,7 @@ impl Shell<'_> {
         } else if !rest.is_empty() {
             return Err(Fault::error("bad substitution"));
         } else if !set && self.options.contains_id(opt!("nounset")) {
+            let target = &target[..end_of_name.unwrap_or(target.len())];
             return Err(self.missing_parameter(target));
         }
         let multibyte = self.options.contains_id(opt!("multibyte"));
@@ -4118,8 +4200,14 @@ impl Shell<'_> {
                     single.push(b'\'');
                     *field = single;
                 } else if flags.contains('q') {
-                    *field =
-                        quote_parameter(field, self.options.contains_id(opt!("extendedglob")), "");
+                    let extended = self.options.contains_id(opt!("extendedglob"));
+                    *field = quote_around(field, inserted, |text, start| {
+                        if start {
+                            quote_parameter(text, extended, "")
+                        } else {
+                            quote_parameter_run(text, extended, false, "")
+                        }
+                    });
                 }
             }
             if flags.contains('D') {
@@ -4257,6 +4345,26 @@ impl Shell<'_> {
                 }
             }
         }
+        if let Some(active) = inserted {
+            if expands {
+                let mut words = Vec::new();
+                for field in fields {
+                    words.extend(self.replaced(field, active, context, syntax.leading, fds)?);
+                }
+                array |= words.len() > 1;
+                if array && !quoted {
+                    words.retain(|word| word.keep || !word.bytes.is_empty());
+                }
+                fields = words.iter().map(|word| word.bytes.clone()).collect();
+                if !explicitly_quoted && !syntax.nested {
+                    syntax.operand = Some(words);
+                }
+            } else {
+                fields
+                    .iter_mut()
+                    .for_each(|v| *v = without_marker(v, active));
+            }
+        }
         let data = if flags.contains('A') && !array {
             Data::Array(vec![fields.concat()])
         } else if quoted && !separate {
@@ -4267,11 +4375,11 @@ impl Shell<'_> {
             Data::Scalar(fields.concat())
         };
         if defer_indirect {
-            let (name, value) = self.indirect_value(Some(data), keys_only, rc_expand, fds)?;
+            let (name, end, value) = self.indirect_value(Some(data), keys_only, rc_expand, fds)?;
             return match value {
                 Some(value) => Ok(value),
                 None if self.options.contains_id(opt!("nounset")) => {
-                    Err(self.missing_parameter(&name))
+                    Err(self.missing_parameter(&name[..end]))
                 }
                 None => Ok(Data::default()),
             };
@@ -4279,13 +4387,30 @@ impl Shell<'_> {
         Ok(data)
     }
 
+    /// Whether `$name[sub]` keeps its subscript as text, for it holds more
+    /// than a range. The first two indexes are evaluated.
+    fn leaves_subscript(&mut self, name: &str, sub: &str, fds: &Descriptors) -> Result<bool> {
+        if !params::overlong_subscript(sub) {
+            return Ok(false);
+        }
+        let name = name.trim_start_matches(['#', '+']);
+        let data = self.parameter_table(name, false).unwrap_or_default();
+        if matches!(data, Data::Association(_)) {
+            return Ok(false);
+        }
+        self.reach(&data, sub, Want::Default, fds)?;
+        Ok(true)
+    }
+
+    /// The text that names a parameter, where the name in it ends, and the
+    /// value of that parameter.
     fn indirect_value(
         &mut self,
         value: Option<Data>,
         keys_only: bool,
         rc_expand: bool,
         fds: &Descriptors,
-    ) -> Result<(String, Option<Data>)> {
+    ) -> Result<(String, usize, Option<Data>)> {
         if matches!(&value, Some(Data::Array(names)) if names.len() > 1) {
             return Err(Fault::error("parameter name reference used with array"));
         }
@@ -4331,7 +4456,7 @@ impl Shell<'_> {
             self.parameter_table(k, keys_only)
                 .or_else(|| rc_expand.then(|| Data::Array(Vec::new())))
         };
-        Ok((raw[..name_end].to_owned(), value))
+        Ok((raw.into_owned(), name_end, value))
     }
 
     fn parameter_flag_string(&mut self, raw: &str, escapes: bool) -> Vec<u8> {
@@ -4357,9 +4482,10 @@ impl Shell<'_> {
         &mut self,
         value: Vec<u8>,
         active: char,
-        quoted: bool,
+        mode: Mode,
+        leading: bool,
         fds: &Descriptors,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<Field>> {
         let source = zeta_parse::decode_source(&value);
         let marker = active.to_string();
         // Without valid UTF-8 the bytes of the marker are characters.
@@ -4370,12 +4496,15 @@ impl Shell<'_> {
         };
         if !source.contains(&marker) {
             drop(source);
-            return Ok(vec![value]);
+            return Ok(vec![Field {
+                bytes: value,
+                ..Field::default()
+            }]);
         }
         let mut word = String::new();
         let quote = |word: &mut String, text: &str| {
             for c in text.chars() {
-                if !c.is_alphanumeric() && c != '_' {
+                if !c.is_alphanumeric() && !"_.,-!/".contains(c) {
                     word.push_str(if c == '\n' { "$'\\n" } else { "\\" });
                 }
                 if c == '\n' {
@@ -4389,7 +4518,12 @@ impl Shell<'_> {
         quote(&mut word, parts.next().unwrap_or_default());
         for part in parts {
             let after = part.strip_prefix('$').unwrap_or_default();
-            let end = if part.starts_with('`') || after.starts_with(['(', '{', '[']) {
+            let end = if !part.starts_with(['$', '`']) {
+                if word.is_empty() && !leading && part.starts_with(['~', '=']) {
+                    word.push('\\');
+                }
+                part.chars().next().map_or(0, char::len_utf8)
+            } else if part.starts_with('`') || after.starts_with(['(', '{', '[']) {
                 self.part_end(part)?
             } else {
                 let mut end = part.len() - after.len() + self.name_len(after);
@@ -4404,9 +4538,7 @@ impl Shell<'_> {
             word.push_str(&part[..end]);
             quote(&mut word, &part[end..]);
         }
-        let mode = if quoted { Mode::Scalar } else { Mode::Argument };
-        let (fields, _) = self.word_fields(&word, fds, mode, 0)?;
-        Ok(fields.into_iter().map(|field| field.bytes).collect())
+        Ok(self.word_fields(&word, fds, mode, 0)?.0)
     }
 
     fn apply_modifiers(
@@ -4503,8 +4635,13 @@ impl Shell<'_> {
                         }
                         b'l' => *v = convert_case(v, false),
                         b'u' => *v = convert_case(v, true),
-                        b'q' => *v = quote_bytes(v),
-                        b'Q' => *v = unquote(v, false)?,
+                        b'q' => *v = quote_around(v, active, |text, _| quote_bytes(text)),
+                        b'Q' => {
+                            if let Some(active) = active {
+                                *v = without_marker(v, active);
+                            }
+                            *v = unquote(v, false)?;
+                        }
                         _ => glob::path_modifier(v, m, components, self)?,
                     }
                     if before.as_ref() == Some(v) {
@@ -4526,6 +4663,61 @@ impl Shell<'_> {
         }
         Ok(())
     }
+}
+
+fn has_marker(value: &[u8], marker: char) -> bool {
+    let mut buffer = [0; 4];
+    let marker = marker.encode_utf8(&mut buffer).as_bytes();
+    value.windows(marker.len()).any(|bytes| bytes == marker)
+}
+
+/// The pieces of `value` between the marks.
+fn marked_parts(value: &[u8], marker: char) -> Vec<&[u8]> {
+    let mut buffer = [0; 4];
+    let marker = marker.encode_utf8(&mut buffer).as_bytes();
+    let mut parts = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while at < value.len() {
+        if value[at..].starts_with(marker) {
+            parts.push(&value[start..at]);
+            at += marker.len();
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+fn without_marker(value: &[u8], marker: char) -> Vec<u8> {
+    marked_parts(value, marker).concat()
+}
+
+/// Quote `value` apart from the characters behind a mark.
+fn quote_around(
+    value: &[u8],
+    marker: Option<char>,
+    quote: impl Fn(&[u8], bool) -> Vec<u8>,
+) -> Vec<u8> {
+    let Some(marker) = marker.filter(|&c| has_marker(value, c)) else {
+        return quote(value, true);
+    };
+    let mut parts = marked_parts(value, marker).into_iter();
+    let first = parts.next().unwrap_or_default();
+    let mut out = Vec::new();
+    if !first.is_empty() {
+        out = quote(first, true);
+    }
+    for part in parts {
+        out.extend(marker.encode_utf8(&mut [0; 4]).bytes());
+        let (live, text) = part.split_at(part.len().min(1));
+        out.extend_from_slice(live);
+        if !text.is_empty() {
+            out.extend(quote(text, false));
+        }
+    }
+    out
 }
 
 fn match_fields(

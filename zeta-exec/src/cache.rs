@@ -270,13 +270,6 @@ impl Entry {
         flags.push(u8::from(aliases));
         field(&mut hash, &flags);
         if aliases {
-            // Recursive expansion suppresses aliases active in the caller.
-            let mut active: Vec<_> = shell.active_aliases.iter().collect();
-            active.sort_unstable();
-            field(&mut hash, &(active.len() as u64).to_le_bytes());
-            for name in active {
-                field(&mut hash, name);
-            }
             for table in [&shell.aliases, &shell.global_aliases, &shell.suffix_aliases] {
                 field(&mut hash, &(table.len() as u64).to_le_bytes());
                 for (name, value) in table.iter() {

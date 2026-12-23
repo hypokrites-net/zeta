@@ -345,14 +345,15 @@ impl Shell<'_> {
                                     label.push(b'/');
                                 }
                                 label.extend(file_name(&file)?);
-                                let entry = self.compile_file_entry(&file, label, &opts)?;
+                                let entry = self.compile_file_entry(&file, label, &opts, fds)?;
                                 add_entry(&mut entries, &mut size, entry)?;
                             }
                         } else {
                             if path == output && path.is_file() {
                                 return Err(Fault::error("output file is also an input"));
                             }
-                            let entry = self.compile_file_entry(&path, input.clone(), &opts)?;
+                            let entry =
+                                self.compile_file_entry(&path, input.clone(), &opts, fds)?;
                             add_entry(&mut entries, &mut size, entry)?;
                         }
                     }
@@ -533,6 +534,7 @@ impl Shell<'_> {
         path: &Path,
         mut label: Vec<u8>,
         opts: &CompileOpts,
+        fds: &Descriptors,
     ) -> Result<Entry> {
         let file = File::open(path).map_err(|_| {
             Fault::error(format!(
@@ -546,6 +548,7 @@ impl Shell<'_> {
                 String::from_utf8_lossy(&label)
             )));
         }
+        let shown = String::from_utf8_lossy(&label).into_owned();
         let raw = read_file(file, path)?;
         if cfg!(windows) {
             for byte in &mut label {
@@ -554,7 +557,14 @@ impl Shell<'_> {
                 }
             }
         }
-        let program = self.checked_program(raw, &path.to_string_lossy(), opts.no_alias)?;
+        let compiled = self.compile_file(raw, &shown, opts.no_alias)?;
+        let program = match compiled.tree {
+            Ok(tree) => Program::compile(&tree, false)?,
+            Err(error) => {
+                self.report_at(Fault::error(error.message), fds, error.line);
+                return Err(Fault::error(format!("can't read file: {shown}")));
+            }
+        };
         Ok(Entry {
             label,
             style: opts.style,
@@ -568,7 +578,7 @@ impl Shell<'_> {
             Ok(tree) => Program::compile(&tree, false),
             Err(error) => Err(Fault::error(format!(
                 "{label}:{}: {}",
-                error.preceding_lines, error.message
+                error.line, error.message
             ))),
         }
     }

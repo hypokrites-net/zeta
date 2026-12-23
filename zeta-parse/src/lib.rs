@@ -556,7 +556,10 @@ impl<'a> Parser<'a> {
         } else {
             token.start
         };
-        Error::near(offset, raw, self.lex.encoding)
+        Error {
+            newline: token.kind == Kind::Newline,
+            ..Error::near(offset, raw, self.lex.encoding)
+        }
     }
     fn peek(&mut self, c: Context) -> Result<Token<'a>> {
         if let Some((context, t)) = self.cache
@@ -1001,7 +1004,7 @@ impl<'a> Parser<'a> {
         } else if parens_form {
             if !self.can_start()? {
                 let mut err = self.command_error()?;
-                err.previous_line = true;
+                err.unnumbered = true;
                 return Err(err);
             }
             let start = self.peek(Command)?.start;

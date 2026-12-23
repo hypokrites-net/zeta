@@ -701,7 +701,6 @@ pub(super) struct Prepared {
     declaration: Vec<Operand>,
     reserved_declaration: bool,
     pub(super) nullcmd: bool,
-    alias: Option<Vec<u8>>,
     login: bool,
     pub(super) precommand: Option<&'static str>,
     /// Prefix assignments as xtrace shows them before the command's own line.
@@ -1616,7 +1615,6 @@ impl Shell<'_> {
         let mut declaring = false;
         let mut reserved_declaration = false;
         let mut split_declarations = false;
-        let mut alias = None;
         let mut precommand = None;
         let mut pending = Vec::new();
         let mut group = glob::Group::default();
@@ -1642,25 +1640,6 @@ impl Shell<'_> {
                 Part::Precommand(w) if w.replace("\\\n", "") == "nocorrect" => continue,
                 Part::Precommand(p) => return Err(Fault::unsupported(format!("precommand {p}"))),
                 Part::Word(w) => {
-                    if pending.is_empty()
-                        && precommand.is_none()
-                        && !self.no_alias
-                        && self.options.contains_id(opt!("aliases"))
-                        && self.script_aliases.as_ref().is_some_and(|parsed| {
-                            self.aliases.get(w.as_bytes()).is_some_and(|value| {
-                                parsed.get(w.as_bytes()) != Some(value)
-                            })
-                        })
-                        // eval and -c read one complete string. An alias set
-                        // during execution only applies to newly read input.
-                        && !matches!(
-                            self.eval_context.last().map(AsRef::as_ref),
-                            Some("eval" | "cmdarg")
-                        )
-                        && !self.active_aliases.contains(w.as_bytes())
-                    {
-                        alias = Some(w.as_bytes().to_vec());
-                    }
                     let fields = self.fields(w, fds, expansion::Mode::Argument)?;
                     if declaring {
                         operands.extend(fields.into_iter().map(Operand::Word));
@@ -1784,8 +1763,7 @@ impl Shell<'_> {
                 b"noglob" => "noglob",
                 _ => break,
             };
-            if alias.is_some()
-                || self.disabled.builtins.contains(&field.bytes)
+            if self.disabled.builtins.contains(&field.bytes)
                 || (precommand != Some("builtin") && self.functions.contains_key(&field.bytes))
             {
                 break;
@@ -1970,7 +1948,6 @@ impl Shell<'_> {
             nullcmd: parts.is_empty(),
             precommand,
             login,
-            alias,
         })
     }
     /// Whether the command name stands for an external command.
@@ -2077,17 +2054,7 @@ impl Shell<'_> {
                 .declarations(name, cmd.declaration, fds)
                 .map(Stage::Finished);
         }
-        let result = if let Some(alias) = cmd.alias {
-            let mut source = self.aliases[&alias].clone();
-            for arg in cmd.words.iter().skip(1) {
-                source.push(b' ');
-                source.extend(expansion::dollar_quote(arg, false));
-            }
-            self.active_aliases.insert(alias.clone());
-            let result = self.evaluate(&source, self.name, fds).map(Stage::Finished);
-            self.active_aliases.remove(&alias);
-            result
-        } else if let [name] = cmd.words.as_slice()
+        let result = if let [name] = cmd.words.as_slice()
             && cmd.precommand.is_none()
             && cmd.exec.is_none()
             && !cmd.login
@@ -2237,6 +2204,7 @@ impl Shell<'_> {
         }
         if remove.contains('f') || flags.contains('f') {
             let mut selected = std::collections::BTreeSet::new();
+            let mut missing = false;
             let changing_trace = !keys.is_empty()
                 && (flags.contains(['T', 't', 'W']) || remove.contains(['T', 't', 'W']));
             if keys.is_empty() {
@@ -2244,6 +2212,10 @@ impl Shell<'_> {
             }
             for (spec, _) in keys {
                 let pattern = self.compile_pattern(spec.as_bytes())?;
+                missing |= !changing_trace
+                    && !flags.contains('m')
+                    && !remove.contains('m')
+                    && !self.functions.contains_key(spec.as_bytes());
                 selected.extend(
                     self.functions
                         .keys()
@@ -2273,7 +2245,7 @@ impl Shell<'_> {
                 }
                 out.write_all(b"\n")?;
             }
-            return Ok(0);
+            return Ok(missing.into());
         }
         let posix = self.options.contains_id(opt!("posixbuiltins"));
         let posix_listing = posix && matches!(kind, "export" | "readonly");
@@ -2546,7 +2518,7 @@ impl Shell<'_> {
                 // The fork omits read-only specials even when named explicitly.
                 continue;
             }
-            if !params::identifier(name) {
+            if !params::identifier(name) || !flags.contains('p') && !params::nameable(name) {
                 return Err(invalid_name(name));
             }
             if value.as_ref().is_some_and(|(_, append)| *append) {
@@ -3485,11 +3457,6 @@ impl Shell<'_> {
         if let Err(error) = operands.and_then(|count| check_operands(id.name(), count)) {
             return Some(Err(error));
         }
-        let (id, args) = if id == Id::Unset && args.first().is_some_and(|a| a == b"-f") {
-            (Id::Unfunction, &args[1..])
-        } else {
-            (id, args)
-        };
         let name = id.name();
         let result = (|| match id {
             Id::Dirs => self.dirs(args, fds),
@@ -3629,6 +3596,9 @@ impl Shell<'_> {
             Id::Getln => self.read_builtin("getln", args, fds),
             Id::Ttyctl => self.ttyctl(args, fds),
             Id::Set | Id::Setopt | Id::Unsetopt => self.set_options(name, args, fds),
+            Id::Unset if args.first().is_some_and(|a| a == b"-f") => {
+                self.unhash(id, &args[1..], fds)
+            }
             Id::Unset => {
                 let mut indirect = true;
                 let mut patterns = false;
@@ -3668,11 +3638,15 @@ impl Shell<'_> {
                     let (name, index) = n
                         .split_once('[')
                         .map_or((&*n, None), |(n, i)| (n, i.strip_suffix(']')));
-                    if params::readonly_special(name) && !params::identifier(name) {
+                    let open = index.is_none() && name.len() != n.len();
+                    if open
+                        || !params::nameable(name)
+                        || !zeta_lex::base_identifier(name) && !patterns
+                    {
                         self.abort_expansion();
                         return Err(Fault {
                             builtin: Some("unset"),
-                            ..Fault::error(format!("{name}: invalid parameter name"))
+                            ..Fault::error(format!("{n}: invalid parameter name"))
                         });
                     }
                     if indirect {
@@ -3835,10 +3809,10 @@ impl Shell<'_> {
                 }
                 let label = label(&path);
                 let code = if compiled.is_some() {
-                    Vec::new()
+                    ScriptText::new(Vec::new())
                 } else {
                     std::fs::File::open(&path)
-                        .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
+                        .and_then(ScriptText::open)
                         .map_err(|e| Fault::path(&path.to_string_lossy(), e))?
                 };
                 let old = if argv.is_empty() {
@@ -4412,7 +4386,7 @@ impl Shell<'_> {
         let table = match id {
             BuiltinId::Unalias if flag(b's') => Table::Suffix,
             BuiltinId::Unalias => Table::Aliases,
-            BuiltinId::Unfunction => Table::Functions,
+            BuiltinId::Unfunction | BuiltinId::Unset => Table::Functions,
             _ if flag(b'd') => Table::Directories,
             _ if flag(b'f') => Table::Functions,
             _ if flag(b's') => Table::Suffix,
@@ -5642,6 +5616,7 @@ impl Shell<'_> {
                     (data @ Data::Association(_), key) => {
                         Ok(self.subscript(data, key, fds)?.is_some())
                     }
+                    (Data::Array(_), index) if params::overlong_subscript(index) => Ok(false),
                     (data @ Data::Array(_), index) if subscript::searches(index) => {
                         // A search yields an element number; it must name one.
                         let reach = self.reach(&data, index, Default::default(), fds)?;

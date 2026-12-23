@@ -102,6 +102,9 @@ pub(super) struct Substitution {
     quoted: bool,
 }
 
+/// What a replacement puts to work in the word around it.
+pub(super) const LIVE: &str = "$`*?[]<>(){},|~=^#";
+
 impl Substitution {
     pub fn parse(text: &str) -> Result<(Self, &str)> {
         let (global, repeat, raw) = if let Some(s) = text.strip_prefix('g') {
@@ -178,8 +181,8 @@ impl Substitution {
     }
 
     /// The text of one side without its quotes. As in zsh it is not expanded
-    /// here: in double quotes a dollar is an ordinary character, otherwise it
-    /// stands behind `active` and the result of the modifiers is expanded.
+    /// here. A dollar stands behind `active`, and so does what else counts in
+    /// a word outside of quotes: the result of the modifiers is expanded.
     /// `matched` replaces the ampersands.
     fn text(
         &self,
@@ -225,12 +228,6 @@ impl Substitution {
                     i += next.len_utf8();
                     part = &raw[i - next.len_utf8()..i];
                 }
-                '$' if !self.quoted && !double && raw[i..].starts_with('\'') => {
-                    i = start + shell.part_end(&raw[start..])?;
-                    let text = &raw[start + 2..i - 1];
-                    out.extend(zeta_lex::heredoc::dollar_quoted_bytes(text, shell.encoding));
-                    continue;
-                }
                 '$' | '`' => {
                     if let Some(active) = active {
                         word::push(&mut out, active, shell.encoding);
@@ -238,6 +235,11 @@ impl Substitution {
                     if c == '`' || raw[i..].starts_with(['(', '{', '[']) {
                         i = start + shell.part_end(&raw[start..])?;
                         part = &raw[start..i];
+                    }
+                }
+                _ if !self.quoted && !double && LIVE.contains(c) => {
+                    if let Some(active) = active {
+                        word::push(&mut out, active, shell.encoding);
                     }
                 }
                 _ => {}

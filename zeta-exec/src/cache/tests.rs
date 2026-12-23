@@ -187,14 +187,14 @@ fn plugin_hit_and_miss_on_same_length_edit_or_version_change() {
         assert_eq!(HITS.get(), hits);
     }
     let raw = fs::read(plugin).unwrap();
-    let current = Entry::for_file(sh, &raw, false).unwrap();
+    let current = Entry::for_file(sh, &raw, true).unwrap();
     assert!(current.load().is_some());
-    let other = Entry::for_build(sh, &raw, false, "another-version").unwrap();
+    let other = Entry::for_build(sh, &raw, true, "another-version").unwrap();
     assert!(other.load().is_none());
 }
 
 #[test]
-fn active_alias_suppression_changes_the_cached_input() {
+fn an_alias_changes_what_runs_and_not_the_cached_input() {
     let home = tempfile::tempdir().unwrap();
     let mut session =
         crate::Interactive::with_io(home.path().into(), crate::Descriptors::new(), false).unwrap();
@@ -203,25 +203,21 @@ fn active_alias_suppression_changes_the_cached_input() {
         sh.environment.set(key, home.path().as_os_str());
     }
     sh.environment.set("ZETA_NO_CACHE", OsStr::new("0"));
-    sh.global_aliases
-        .insert(b"ARG".to_vec(), b"expanded".to_vec());
-    for (active, hits, value) in [
-        (true, 0, "ARG"),
-        (false, 0, "expanded"),
-        (false, 1, "expanded"),
-    ] {
-        sh.active_aliases.clear();
-        if active {
-            sh.active_aliases.insert(b"ARG".to_vec());
+    for (alias, hits) in [(None, 0), (Some("one"), 1), (Some("two"), 1), (None, 1)] {
+        sh.global_aliases.clear();
+        if let Some(value) = alias {
+            sh.global_aliases
+                .insert(b"ARG".to_vec(), value.as_bytes().to_vec());
         }
         HITS.set(0);
         sh.evaluate_file(
-            b"set -- ARG; seen=$1".to_vec(),
+            crate::ScriptText::new(b"set -- ARG; seen=$1".to_vec()),
             "plugin",
             b"plugin",
             &session.fds,
         )
         .unwrap();
+        let value = alias.unwrap_or("ARG");
         assert_eq!(sh.get("seen").unwrap().scalar(), value.as_bytes());
         assert_eq!(HITS.get(), hits);
     }
@@ -256,14 +252,14 @@ fn no_cache_precedes_startup_and_survives_setopt() {
 fn parse_state_and_raw_source_select_distinct_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
-    // Vary the alias table without actually substituting source.
+    // The entry holds the text as it is read, so aliases do not count.
     fs::write(home.join("src"), "print plain\n").unwrap();
     for (setup, expected_hits) in [
         ("alias -g ARG=one", 0),
         ("alias -g ARG=one", 1),
-        ("alias -g ARG=two", 0),
-        ("alias -s ARG=two", 0),
-        ("alias ARG=two", 0),
+        ("alias -g ARG=two", 1),
+        ("alias -s ARG=two", 1),
+        ("alias ARG=two", 1),
         ("alias -g ARG=two; setopt KSH_ARRAYS", 0),
         ("alias -g ARG=two; setopt SH_GLOB", 0),
         ("alias -g ARG=two; setopt RC_QUOTES", 0),
@@ -294,7 +290,7 @@ fn startup_files_use_the_cache_before_commands_run() {
     )
     .unwrap();
     fs::write(tmp.path().join("plugin.zsh"), "f() { print ARG; }").unwrap();
-    for (disable, expected_hits, parses) in [(true, 0, 3), (false, 0, 3), (false, 3, 0)] {
+    for (disable, expected_hits, parses) in [(true, 0, 5), (false, 0, 5), (false, 3, 2)] {
         let mut session =
             crate::Interactive::with_io(tmp.path().into(), crate::Descriptors::new(), false)
                 .unwrap();

@@ -65,6 +65,7 @@ pub use platform::suite::SuiteTree;
 #[cfg(feature = "pty-driver")]
 pub use platform::{drive_pty, drive_pty_with_args};
 mod redirect;
+mod script_file;
 #[cfg(target_os = "linux")]
 pub use limits::limited_exec;
 mod signals;
@@ -83,6 +84,7 @@ pub mod zle;
 use params::{Data, Parameter, Saved};
 use platform::Descriptors;
 use redirect::{Connected, Direction, Redirections};
+use script_file::ScriptText;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fmt,
@@ -124,6 +126,9 @@ enum ExitTraps {
     Skipped,
 }
 impl Jump {
+    fn exits(self) -> bool {
+        matches!(self, Self::Exit | Self::ExpansionExit)
+    }
     fn is_expansion_error(self) -> bool {
         matches!(
             self,
@@ -290,10 +295,6 @@ impl From<io::Error> for Fault {
 struct Shell<'a> {
     script: &'a Script<'a>,
     source: &'a str,
-    // Whole scripts can define aliases on earlier lines after parsing.
-    // Only those changes need a runtime lookup. The scanner already
-    // resolved recursive aliases, and interactive input is read per event.
-    script_aliases: Option<SharedMap<Vec<u8>, Vec<u8>>>,
     line_index: Option<(usize, &'a [usize])>,
     first_line: usize,
     parse_options: zeta_parse::Options,
@@ -431,6 +432,8 @@ struct Runtime {
     owns_process: bool,
     suppress_error: ErrorSuppression,
     error_handled: bool,
+    /// The last function to end did so by `return`.
+    function_returned: bool,
     jobs: jobs::Table,
     substitutions: jobs::Table,
     substitution_files: Vec<Arc<tempfile::TempPath>>,
@@ -491,7 +494,6 @@ struct Runtime {
     aliases: SharedMap<Vec<u8>, Vec<u8>>,
     global_aliases: SharedMap<Vec<u8>, Vec<u8>>,
     suffix_aliases: SharedMap<Vec<u8>, Vec<u8>>,
-    active_aliases: HashSet<Vec<u8>>,
     no_alias: bool,
     optchar: usize,
     emulation: &'static str,
@@ -784,7 +786,6 @@ pub fn execute_cli_input(
     let mut shell = Shell {
         script,
         source: src,
-        script_aliases: None,
         line_index: None,
         first_line: 1,
         parse_options: Default::default(),
@@ -854,7 +855,6 @@ pub(crate) fn run_with(
     let mut shell = Shell {
         script,
         source,
-        script_aliases: reparse_aliases.then(|| state.aliases.clone()),
         line_index: None,
         first_line: 1,
         parse_options: state.parser_options(),
@@ -863,7 +863,7 @@ pub(crate) fn run_with(
         state: ShellState::Borrowed(state),
         widget_refresh: None,
     };
-    if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+    if !script.list.is_empty() && !shell.exits() {
         let revision = shell.fd_revision;
         if !reparse_aliases || !shell.has_aliases(source) {
             shell.list(&script.list, &fds);
@@ -892,9 +892,6 @@ pub(crate) fn run_with(
             }
         }
         shell.update_descriptors(revision, &mut fds);
-    }
-    if shell.file_input && shell.subshell_level == 0 {
-        shell.end_input();
     }
     shell.dispatch_trap("EXIT", &fds);
     shell.hangup_jobs(&fds);
@@ -1143,6 +1140,7 @@ fn runtime_from_environment(
         owns_process: false,
         suppress_error: ErrorSuppression::None,
         error_handled: false,
+        function_returned: false,
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
         substitution_files: Vec::new(),
@@ -1192,7 +1190,6 @@ fn runtime_from_environment(
         aliases: Shell::default_aliases(),
         global_aliases: Default::default(),
         suffix_aliases: Default::default(),
-        active_aliases: HashSet::new(),
         no_alias: false,
         optchar: 0,
         emulation: "zsh",
@@ -1338,9 +1335,7 @@ impl<'a> Shell<'a> {
                 .cwd
                 .join(word::native(&dir).map_err(|e| io::Error::other(e.message))?)
                 .join(file);
-            let source = match std::fs::File::open(&path)
-                .and_then(|file| zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES))
-            {
+            let source = match std::fs::File::open(&path).and_then(ScriptText::open) {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
@@ -1404,23 +1399,25 @@ impl<'a> Shell<'a> {
     }
     fn evaluate_file(
         &mut self,
-        source: Vec<u8>,
+        mut text: ScriptText,
         path: &str,
         argzero: &[u8],
         fds: &Descriptors,
     ) -> Result<i32> {
         key_span!(Source);
         let (result, failed) = self.with_file_context("file", path, Some(argzero), |shell| {
-            let file = shell.compile_file(source, path, false)?;
-            match file.tree {
-                Ok(tree) => shell.run_tree(&tree, shell.parser_options(), path, fds, Some(1)),
-                Err(e) => {
-                    if let Ok(mut err) = platform::file(fds, 2) {
-                        let _ = writeln!(err, "{path}:{}: {}", e.line, e.message);
-                    }
-                    Ok(126)
-                }
-            }
+            let file = shell.compile_file(text.bytes().to_vec(), path, true)?;
+            let line = shell.line;
+            let end = shell.run_file(&mut text, file.tree.ok().as_deref(), path, &mut fds.clone());
+            shell.line = line;
+            let end = end?;
+            Ok(if end.failed {
+                126
+            } else if end.executed {
+                shell.last
+            } else {
+                0
+            })
         });
         if failed { Ok(126) } else { result }
     }
@@ -1513,12 +1510,8 @@ impl<'a> Shell<'a> {
         let script = match parsed {
             Ok(script) => script,
             Err(error) => {
-                let line = start
-                    + source[..error.offset]
-                        .bytes()
-                        .filter(|&b| b == b'\n')
-                        .count();
-                writeln!(platform::file(fds, 2)?, "{name}:{line}: {}", error.message)?;
+                let report = error.report(name, source, Some(start), false);
+                writeln!(platform::file(fds, 2)?, "{report}")?;
                 return Ok(1);
             }
         };
@@ -1536,6 +1529,51 @@ impl<'a> Shell<'a> {
         start_line: Option<usize>,
         parse_options: zeta_parse::Options,
     ) -> Result<i32> {
+        self.in_script(
+            script,
+            source,
+            name,
+            fds,
+            start_line,
+            parse_options,
+            |nested, fds| {
+                let list = &nested.script.list;
+                if start_line.is_some() {
+                    return Ok(nested.list(list, fds));
+                }
+                let cmd = &list[0].first.commands[0];
+                let Form::Function {
+                    definition, body, ..
+                } = &cmd.form
+                else {
+                    return Err(Fault::error("invalid function definition"));
+                };
+                nested.source = line_source(definition, body);
+                let mut io = Redirections::new(fds.clone(), Connected::new());
+                let result = io.apply(nested, &cmd.redirections).map(|()| {
+                    let owner = nested.owns_process;
+                    nested.owns_process &= !io.has_relays();
+                    let code = nested.list(body, &io.fds);
+                    nested.owns_process = owner;
+                    code
+                });
+                io.finish()?;
+                result
+            },
+        )
+    }
+    /// Give the commands of a script to `run`, in a shell that knows its text.
+    #[allow(clippy::too_many_arguments)]
+    fn in_script<T>(
+        &mut self,
+        script: &Script<'_>,
+        source: &(impl ParseSource + ?Sized),
+        name: &str,
+        fds: &Descriptors,
+        start_line: Option<usize>,
+        parse_options: zeta_parse::Options,
+        run: impl FnOnce(&mut Shell<'_>, &Descriptors) -> Result<T>,
+    ) -> Result<T> {
         let newlines = source.newline_offsets();
         let (source, encoding) = source.source();
         // The streaming reader submits each complete event from its
@@ -1563,11 +1601,6 @@ impl<'a> Shell<'a> {
         let mut nested = Shell {
             script,
             source,
-            script_aliases: self
-                .eval_context
-                .last()
-                .is_some_and(|c| c == "file")
-                .then(|| self.aliases.clone()),
             line_index: newlines.map(|v| (source.as_ptr() as usize, v)),
             first_line: start_line.unwrap_or(0),
             parse_options,
@@ -1582,30 +1615,7 @@ impl<'a> Shell<'a> {
             let _ = nested.trace_line(b"<sourcetrace>", fds);
             nested.line = line;
         }
-        let result = (|| {
-            if start_line.is_none() {
-                let cmd = &script.list[0].first.commands[0];
-                let Form::Function {
-                    definition, body, ..
-                } = &cmd.form
-                else {
-                    return Err(Fault::error("invalid function definition"));
-                };
-                nested.source = line_source(definition, body);
-                let mut io = Redirections::new(fds.clone(), Connected::new());
-                let result = io.apply(&mut nested, &cmd.redirections).map(|()| {
-                    let owner = nested.owns_process;
-                    nested.owns_process &= !io.has_relays();
-                    let code = nested.list(body, &io.fds);
-                    nested.owns_process = owner;
-                    code
-                });
-                io.finish()?;
-                result
-            } else {
-                Ok(nested.list(&script.list, fds))
-            }
-        })();
+        let result = run(&mut nested, fds);
         if stdin_event && (nested.jump == Some(Jump::EndInput) || nested.can_resume_input()) {
             nested.jump = None;
         }
@@ -1688,7 +1698,7 @@ impl<'a> Shell<'a> {
 
     // A compound command owns one table across its conditions, bodies and
     // subsequent iterations. Each pipeline still gets its own redirections.
-    fn list_in_place(&mut self, list: &'a List<'a>, fds: &mut Descriptors) -> i32 {
+    fn list_in_place(&mut self, list: &'a [ListItem<'a>], fds: &mut Descriptors) -> i32 {
         self.depth += 1;
         // The parser accepts deeply nested ASTs. Grow the evaluation stack in
         // segments on demand; ordinary lists stay on the caller's thread.
@@ -1773,59 +1783,18 @@ impl<'a> Shell<'a> {
             self.last = self.report(error.into(), effective, None);
         }
     }
-    fn list_items(&mut self, list: &'a List<'a>, effective: &mut Descriptors) -> i32 {
+    fn list_items(&mut self, list: &'a [ListItem<'a>], effective: &mut Descriptors) -> i32 {
         let mut revision = self.fd_revision;
         if list.is_empty() {
             return 0;
         }
-        // Keep the quoting mode fixed within each input event, including
-        // multiline compound commands and commands separated by semicolons.
-        let top_level = std::ptr::eq(list, &self.script.list);
+        let top_level = self.script.list.as_ptr_range().contains(&list.as_ptr());
         let file_input = top_level
             && self.depth == 1
             && self.file_input
             && self.subshell_level == 0
             && self.eval_context.as_slice() == ["toplevel"];
-        // Lines of script, stdin and sourced-file input are read as the
-        // commands on them run; eval strings and -c strings are not.
-        let read_input = top_level
-            && (self.script_aliases.is_some() || file_input)
-            && match self.eval_context.last().map(AsRef::as_ref) {
-                Some("file") => true,
-                Some("toplevel") => self.subshell_level == 0,
-                _ => false,
-            };
-        let mut previous_end = 0;
-        let mut read_end = 0;
-        let mut discard_event = false;
         for item in list {
-            if top_level
-                && let Some(start) =
-                    (item.source.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)
-                && let Some(gap) = self.source.get(previous_end..start)
-            {
-                if gap.contains('\n') {
-                    self.parse_options.rc_quotes = self.options.contains_id(opt!("rcquotes"));
-                }
-                previous_end = start + item.source.len();
-                if discard_event && start < read_end {
-                    if previous_end >= read_end {
-                        read_end = input_event_end(self.source, previous_end);
-                    }
-                    continue;
-                }
-                discard_event = false;
-                if read_input && start >= read_end {
-                    let begin = self.source[..start].rfind('\n').map_or(0, |i| i + 1);
-                    read_end = input_event_end(self.source, previous_end);
-                    if self.options.contains_id(opt!("verbose"))
-                        && let Ok(mut err) = platform::file(effective, 2)
-                    {
-                        let _ = err
-                            .write_all(&word::bytes(&self.source[begin..read_end], self.encoding));
-                    }
-                }
-            }
             if !self.options.contains_id(opt!("exec")) {
                 let checked = noexec::check_item(item, |name| self.get(name).is_none());
                 self.last = checked.map_or_else(
@@ -1892,7 +1861,7 @@ impl<'a> Shell<'a> {
                     if self.last != 0
                         && !checked_in_body
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
-                        && (self.active_traps == 0 || funcnest)
+                        && (self.active_traps & !signals::SIGNAL_TRAPS == 0 || funcnest)
                         && !self.error_handled
                         && (self.jump.is_none()
                             || self.jump.is_some_and(Jump::is_expansion_error)
@@ -1955,11 +1924,11 @@ impl<'a> Shell<'a> {
                 if script && self.jump == Some(Jump::ExpansionExit) && self.last == 0 {
                     self.last = 1;
                 }
-                if !file_input || !self.can_resume_input() {
-                    break;
+                // CONTINUE_ON_ERROR drops the rest of the lines read so far.
+                if file_input && self.can_resume_input() {
+                    self.jump = None;
                 }
-                self.jump = None;
-                discard_event = true;
+                break;
             }
         }
         self.last
@@ -3307,7 +3276,8 @@ impl<'a> Shell<'a> {
         self.calls -= 1;
         // A return from the body ends this frame. A return executed by
         // its string EXIT trap is evaluated in the caller's frame.
-        if self.jump == Some(Jump::Return) {
+        self.function_returned = self.jump == Some(Jump::Return);
+        if self.function_returned {
             self.jump = None;
         }
         if (local_exit.is_some() || local_exit_func.is_some())
@@ -3949,21 +3919,6 @@ fn report_exit_value(code: i32, stderr: Option<&std::fs::File>) {
     {
         let _ = writeln!(stderr, "zsh: exit {code}");
     }
-}
-
-fn input_event_end(source: &str, start: usize) -> usize {
-    for (offset, _) in source[start..].match_indices('\n') {
-        let end = start + offset;
-        let escapes = source.as_bytes()[..end]
-            .iter()
-            .rev()
-            .take_while(|&&b| b == b'\\')
-            .count();
-        if escapes.is_multiple_of(2) {
-            return end + 1;
-        }
-    }
-    source.len()
 }
 
 #[cfg(test)]

@@ -296,7 +296,6 @@ fn scan(
                 shell.suffix_aliases.get(&key[dot + 1..]).map(|v| (v, true))
             });
         if let Some((value, suffix)) = replacement
-            && !shell.active_aliases.contains(&key)
             && !frames.iter().any(|f| f.alias.as_ref() == Some(&key))
         {
             if frames.len() >= MAX_FRAMES {
