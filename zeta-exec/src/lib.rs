@@ -549,6 +549,8 @@ struct Runtime {
     math_calls: usize,
     math_functions: Shared<BTreeMap<String, functions::MathFunction>>,
     math_fds: Descriptors,
+    /// What arithmetic has to say although it goes on, with its line.
+    math_notices: Vec<(Fault, usize)>,
     last_math: arithmetic::Number,
     expand_depth: usize,
     random: u32,
@@ -1311,6 +1313,7 @@ fn runtime_from_environment(
         math_calls: 0,
         math_functions: Default::default(),
         math_fds: Descriptors::new(),
+        math_notices: Vec::new(),
         last_math: arithmetic::Number::Int(0),
         expand_depth: 0,
         prompt_attributes: Default::default(),
@@ -2445,6 +2448,7 @@ impl<'a> Shell<'a> {
                 ),
                 _ => None,
             };
+            self.math_notices(&io.fds);
             if matches!(
                 self.jump,
                 Some(
@@ -2610,6 +2614,7 @@ impl<'a> Shell<'a> {
         // A completed compound body has already applied errexit/errreturn to
         // its lists. A setup fault or a failure in a larger pipeline is new.
         let checked_in_body = result.is_ok() && has_lists(cmd);
+        self.math_notices(&io.fds);
         let stage = result.unwrap_or_else(|e| {
             Stage::Finished(self.report_command(e, &io.fds, token, unnumbered))
         });
@@ -2690,6 +2695,7 @@ impl<'a> Shell<'a> {
         self.command_redirections = outer_redirections;
         self.math_fds = math_fds;
         let checked_in_body = result.is_ok() && has_lists(cmd);
+        self.math_notices(fds);
         let status = result.unwrap_or_else(|e| self.report_command(e, fds, token, false));
         self.leave_moved_command(status);
         self.moved_command = outer_moved;
@@ -3204,6 +3210,7 @@ impl<'a> Shell<'a> {
         }
         let revision = self.fd_revision;
         let value = eval(self, fds)?;
+        self.math_notices(fds);
         if revision != self.fd_revision {
             self.update_descriptors(revision, fds);
         }

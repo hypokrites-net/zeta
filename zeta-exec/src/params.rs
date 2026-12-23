@@ -934,6 +934,11 @@ pub(crate) enum Numeric {
 }
 
 impl Numeric {
+    /// Whether C_BASES and OCTAL_ZEROES decide how it is written.
+    pub(super) fn follows_options(self) -> bool {
+        matches!(self, Self::Integer(8 | 16))
+    }
+
     /// The text of a float parameter that holds this finite value.
     pub(super) fn write_float(self, value: f64, text: &mut Vec<u8>) {
         text.clear();
@@ -1364,6 +1369,22 @@ impl Shell<'_> {
 
     fn get_direct_value(&mut self, name: &str, format: bool) -> Option<Value> {
         let computed = |data| Some(Value::Computed(data));
+        // C_BASES and OCTAL_ZEROES count when an integer is read.
+        if format
+            && let Some(p) = self.variables.get(name)
+            && p.number.follows_options()
+            && !p.unset
+            && let (Numeric::Integer(base), Some(n)) = (p.number, p.numeric_value)
+        {
+            let text = self.integer_text(n.integer(), base, true);
+            return computed(if p.justification.is_none() {
+                Data::Scalar(text.into_bytes())
+            } else {
+                let mut p = p.clone();
+                p.data = Data::Scalar(text.into_bytes());
+                p.expanded_value()
+            });
+        }
         if let Some(db) = self.variables.get(name).and_then(|p| p.database.as_ref()) {
             return db.read().ok().map(Value::Computed);
         }
@@ -2885,6 +2906,11 @@ impl Shell<'_> {
                 return Ok(());
             }
         }
+        let settled = match index {
+            Some(sub) => self.settled(name, sub, fds)?,
+            None => None,
+        };
+        let index = settled.as_deref().or(index);
         let mut param = self.for_update(name)?;
         if matches!(name, "HISTSIZE" | "SAVEHIST" | "ZLE_RPROMPT_INDENT") && !param.hide_special {
             param.number = Numeric::Integer(10);
@@ -3519,6 +3545,15 @@ impl Parameter {
             && let Some(n) = self.numeric_value
         {
             out.extend(n.integer().to_string().bytes());
+            return out;
+        }
+        if let Some(arithmetic::Number::Float(f)) = self.numeric_value
+            && !f.is_finite()
+        {
+            // A listing takes the spelling of the C library.
+            let sign = if f.is_sign_negative() { "-" } else { "" };
+            let text = if f.is_nan() { "nan" } else { "inf" };
+            out.extend(format!("{sign}{text}").bytes());
             return out;
         }
         let word = |v: &[u8]| {

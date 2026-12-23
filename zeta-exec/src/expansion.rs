@@ -396,6 +396,19 @@ fn numeric_index(
     Ok(Some((sub, end)))
 }
 
+/// Whether zsh forgets an error that it reported for what stands in front of
+/// `rest`: it does when it begins to read a subscript or an offset, or the
+/// `named` parameter of an assignment.
+fn forgets_error(rest: &str, named: bool) -> bool {
+    if [":=", "::=", "="].iter().any(|op| rest.starts_with(op)) {
+        return named;
+    }
+    let Some(tail) = rest.strip_prefix(':') else {
+        return rest.starts_with('[');
+    };
+    tail.starts_with(|c: char| !c.is_ascii_alphabetic() && !"&-+?#%/|*^".contains(c))
+}
+
 fn scalar_length(bytes: &[u8], multibyte: bool) -> usize {
     if !multibyte {
         return bytes.len();
@@ -699,6 +712,12 @@ const FIELD_COUNT: usize = 100_000;
 #[derive(Default)]
 struct ParameterSyntax {
     nested: bool,
+    /// What a nested `(P)` makes: the name of a parameter, and maybe more,
+    /// which takes the place of the nested expansion.
+    reference: Option<Vec<Vec<u8>>>,
+    /// The length of the text that such a reference begins. What stands in
+    /// front are flags and signs, and it may lack a name.
+    renamed: Option<usize>,
     /// Text evaluated by `(e)` is read like text in double quotes, even when
     /// its expansions are split as unquoted ones.
     evaluated: bool,
@@ -1243,9 +1262,9 @@ pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
 
 fn needs_backslash(b: u8, initial: bool, extended: bool) -> bool {
     b.is_ascii_whitespace()
-        || b"\\\"'`$&|;()<>*?[]{}".contains(&b)
-        || extended && b"^#~".contains(&b)
-        || initial && b"~=#".contains(&b)
+        || b"\\\"'`$&|;()<>*?[]{}^#".contains(&b)
+        || extended && b == b'~'
+        || initial && b"~=".contains(&b)
 }
 
 pub(crate) fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
@@ -2748,6 +2767,7 @@ impl Shell<'_> {
         if expr.starts_with(char::is_whitespace) || expr.starts_with(['|', '{']) {
             return self.nofork(expr, quoted, mode, fds);
         }
+        let whole = expr;
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
         let quotes_stay = explicitly_quoted || syntax.evaluated;
@@ -2979,7 +2999,8 @@ impl Shell<'_> {
         // before they are split.
         let mut apart = split_words && self.ifs().is_empty();
         let mut suppress_split = false;
-        loop {
+        let renamed = syntax.renamed.take();
+        while renamed.is_none_or(|length| expr.len() > length) {
             if let Some(name) = expr.strip_prefix("^^") {
                 syntax.cross = false;
                 expr = name;
@@ -3025,6 +3046,11 @@ impl Shell<'_> {
                 && (!name.starts_with(':') || name.starts_with(":-"))
         });
         let exists = expr.starts_with('+') && expr.len() > 1;
+        let (length, exists) = match renamed {
+            Some(name) if expr.len() > name => (expr.starts_with('#'), expr.starts_with('+')),
+            Some(_) => (false, false),
+            None => (length, exists),
+        };
         if length || exists {
             expr = &expr[1..];
         }
@@ -3063,7 +3089,9 @@ impl Shell<'_> {
                     && !expr.starts_with(":-")
                     && !expr.starts_with(":|")
                     && !expr.starts_with(":*")
-                    && unbraced_modifiers(expr) == 0)
+                    && unbraced_modifiers(expr) == 0
+                    && !(renamed.is_some()
+                        && (expr.is_empty() || expr.starts_with(|c| "+-:=%#?/[".contains(c)))))
         {
             return Err(Fault::error("bad substitution"));
         }
@@ -3156,6 +3184,11 @@ impl Shell<'_> {
         // a word all the same.
         let mut solid = false;
         let mut absent = Data::default();
+        let mut settled = None;
+        if rest.starts_with('[') && !(nested || command || history_lookup || keyed_table) {
+            let end = subscript_end(rest, self.encoding)?;
+            settled = self.settled(name, &rest[1..end - 1], fds).transpose();
+        }
         let mut value = if history_lookup {
             let sub = if rest.starts_with("[(") {
                 let end = subscript_end(rest, self.encoding)?;
@@ -3241,13 +3274,6 @@ impl Shell<'_> {
         } else if nested {
             self.expand_depth += 1;
             let inner = &name[2..name.len() - 1];
-            // zsh: a nested ${(P)name} names the target parameter, so an outer
-            // subscript selects from it even inside double quotes.
-            let reference = rest.starts_with('[')
-                && !quoted_nested
-                && inner.strip_prefix("(P)").is_some_and(|n| {
-                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                });
             let mut inner_syntax = ParameterSyntax {
                 nested: true,
                 evaluated: quotes_stay,
@@ -3256,14 +3282,42 @@ impl Shell<'_> {
             };
             let result = self.parameter(
                 inner,
-                !reference && (explicitly_quoted || quoted_nested),
+                explicitly_quoted || quoted_nested,
                 Mode::Argument,
                 fds,
                 &mut inner_syntax,
                 "",
             );
             self.expand_depth -= 1;
-            let result = result?;
+            let result = match result {
+                Err(error) => self.forgive(error, rest, false).map(|()| Data::default())?,
+                Ok(result) => result,
+            };
+            if let Some(words) = inner_syntax.reference {
+                if words.len() > 1 {
+                    return Err(Fault::error(if flags.contains('P') {
+                        "bad substitution"
+                    } else {
+                        "parameter name reference used with array"
+                    }));
+                }
+                let reference = words.concat();
+                let reference = String::from_utf8_lossy(&reference);
+                // As in zsh the whole is read again. What the reference has
+                // behind the name is text and nothing else.
+                let flags = whole.len() - expr.len() - usize::from(quoted_nested);
+                let mut again = whole[..flags].to_owned();
+                let start = again.len();
+                for c in reference.chars() {
+                    if "$`\\\"}".contains(c) || !quotes_stay && "'{".contains(c) {
+                        again.push('\\');
+                    }
+                    again.push(c);
+                }
+                again.push_str(rest);
+                syntax.renamed = Some(again.len() - start);
+                return self.parameter(&again, explicitly_quoted, mode, fds, syntax, after_brace);
+            }
             solid = inner_syntax.keeps.is_some() && matches!(result, Data::Array(_));
             Some(result)
         } else if command {
@@ -3307,12 +3361,24 @@ impl Shell<'_> {
                     indexed = true;
                     target = &expr[..n + end];
                     rest = &rest[end..];
-                    let reach = self.reach(data, sub, Want::Default, fds)?;
-                    if params::overlong_subscript(sub) {
-                        return Err(Fault::error("bad substitution"));
+                    let reach = match settled.take() {
+                        Some(Err(error)) => Err(error),
+                        Some(Ok(sub)) => self.reach(data, &sub, Want::Default, fds),
+                        None => self.reach(data, sub, Want::Default, fds),
+                    };
+                    match reach {
+                        Err(error) => {
+                            self.forgive(error, rest, true)?;
+                            None
+                        }
+                        Ok(_) if params::overlong_subscript(sub) => {
+                            return Err(Fault::error("bad substitution"));
+                        }
+                        Ok(reach) => {
+                            absent = reach.absent(data);
+                            reach.read(data)
+                        }
                     }
-                    absent = reach.absent(data);
-                    reach.read(data)
                 } else {
                     value.map(params::Value::into_data)
                 }
@@ -3329,7 +3395,7 @@ impl Shell<'_> {
         let mut end_of_name = None;
         if indirect && nested && !defer_indirect {
             let end;
-            (nested_name, end, value) = self.indirect_value(value, keys_only, false, fds)?;
+            (nested_name, end, value) = self.indirect_value(value, keys_only, fds)?;
             target = &nested_name;
             end_of_name = Some(end);
         }
@@ -3369,6 +3435,7 @@ impl Shell<'_> {
                     Some(_) => subscript::searches(sub),
                     None => false,
                 };
+            let named = !temporary && !flags.contains('P');
             let in_array = temporary && matches!(&value, Some(Data::Array(_)));
             if in_array && rest[end..].starts_with([':', '[']) {
                 selected_from = match &value {
@@ -3410,15 +3477,30 @@ impl Shell<'_> {
                 })
             } else if let Some(v) = value {
                 let keyed = matches!(v, Data::Association(_));
-                let found =
-                    self.subscript_as(v, sub, Want::from_flags(&flags), fds, &mut absent)?;
+                let want = Want::from_flags(&flags);
+                let found = match settled.take() {
+                    Some(Err(error)) => Err(error),
+                    Some(Ok(sub)) => self.subscript_as(v, &sub, want, fds, &mut absent),
+                    None => self.subscript_as(v, sub, want, fds, &mut absent),
+                };
+                let found = match found {
+                    Err(error) => {
+                        self.forgive(error, rest, named)?;
+                        selected_from = None;
+                        None
+                    }
+                    Ok(found) => found,
+                };
                 if !keyed && params::overlong_subscript(sub) {
                     return Err(Fault::error("bad substitution"));
                 }
                 found
             } else {
                 // The indexes of an unset parameter are evaluated all the same.
-                self.reach(&Data::default(), sub, Want::from_flags(&flags), fds)?;
+                let reach = self.reach(&Data::default(), sub, Want::from_flags(&flags), fds);
+                if let Err(error) = reach {
+                    self.forgive(error, rest, named)?;
+                }
                 if params::overlong_subscript(sub) {
                     return Err(Fault::error("bad substitution"));
                 }
@@ -3438,7 +3520,7 @@ impl Shell<'_> {
         }
         if indirect && !nested && !defer_indirect {
             let end;
-            (indirect_name, end, value) = self.indirect_value(value, keys_only, false, fds)?;
+            (indirect_name, end, value) = self.indirect_value(value, keys_only, fds)?;
             target = &indirect_name;
             end_of_name = Some(end);
         }
@@ -4671,14 +4753,8 @@ impl Shell<'_> {
             Data::Scalar(fields.into_iter().flat_map(|field| field.bytes).collect())
         };
         if defer_indirect {
-            let (name, end, value) = self.indirect_value(Some(data), keys_only, true, fds)?;
-            return match value {
-                Some(value) => Ok(value),
-                None if self.options.contains_id(opt!("nounset")) => {
-                    Err(self.missing_parameter(&name[..end]))
-                }
-                None => Ok(Data::default()),
-            };
+            syntax.reference = Some(data.fields());
+            return Ok(Data::default());
         }
         Ok(data)
     }
@@ -4769,6 +4845,15 @@ impl Shell<'_> {
         Ok(Some(text.into_bytes()))
     }
 
+    /// Go on after an error that zsh forgets because of what follows.
+    fn forgive(&mut self, error: Fault, rest: &str, named: bool) -> Result<()> {
+        if error.fatal || self.jump.is_some() || !forgets_error(rest, named) {
+            return Err(error);
+        }
+        self.forget(error);
+        Ok(())
+    }
+
     /// The words of a plain value, and which of them stay when they are empty.
     fn parameter_words(
         mut data: Data,
@@ -4814,12 +4899,8 @@ impl Shell<'_> {
         &mut self,
         value: Option<Data>,
         keys_only: bool,
-        inner: bool,
         fds: &Descriptors,
     ) -> Result<(String, usize, Option<Data>)> {
-        if inner && matches!(&value, Some(Data::Array(names)) if names.len() > 1) {
-            return Err(Fault::error("parameter name reference used with array"));
-        }
         // A name reference is parsed as a parameter token. Text following
         // that token in a joined nested expansion is outside the reference.
         let sep = self.join_separator();
@@ -4836,10 +4917,6 @@ impl Shell<'_> {
         let k = &raw[..end];
         let tail = &raw[end..];
         let mut name_end = end;
-        // The rest of the outer expansion follows the name directly.
-        if inner && !tail.is_empty() && !tail.starts_with('[') {
-            return Err(Fault::error("bad substitution"));
-        }
         let value = if tail.starts_with('[') {
             let length = subscript_end(tail, self.encoding)?;
             name_end += length;

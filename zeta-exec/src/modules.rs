@@ -109,6 +109,8 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
             "f:copysign",
             "f:cos",
             "f:cosh",
+            "f:erf",
+            "f:erfc",
             "f:exp",
             "f:expm1",
             "f:fabs",
@@ -117,22 +119,33 @@ pub(super) const CATALOG: &[(&str, &[&str], bool)] = &[
             "f:fmod",
             "f:gamma",
             "f:hypot",
+            "f:ilogb",
             "f:int",
             "f:isinf",
             "f:isnan",
+            "f:j0",
+            "f:j1",
+            "f:jn",
             "f:ldexp",
             "f:lgamma",
             "f:log",
             "f:log10",
             "f:log1p",
             "f:log2",
+            "f:logb",
+            "f:nextafter",
             "f:rand48",
             "f:rint",
+            "f:scalb",
+            "f:signgam",
             "f:sin",
             "f:sinh",
             "f:sqrt",
             "f:tan",
             "f:tanh",
+            "f:y0",
+            "f:y1",
+            "f:yn",
         ],
         false,
     ),
@@ -1785,6 +1798,7 @@ impl Shell<'_> {
         if !self.identity_errors.is_empty() {
             self.report_identity_errors(fds);
         }
+        self.math_notices(fds);
     }
 
     /// Fail where a parameter or math function could not be autoloaded.

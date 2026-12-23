@@ -25,6 +25,11 @@ thread_local! {
     static LAST_BASE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// What `[#16]` asked for, in the expression under way or one inside it.
+    static FORMAT: std::cell::Cell<OutputFormat> = const { std::cell::Cell::new(OutputFormat::PLAIN) };
+}
+
 /// The base of the last constant that named one, in the expression under way
 /// or, outside of one, in the last expression.
 pub(super) fn last_base() -> Option<u32> {
@@ -46,11 +51,16 @@ fn set_last_base(base: Option<u32>) {
     LAST_BASE.set(base);
 }
 
+/// One more than the greatest integer.
+const LIMIT: f64 = (1u64 << 63) as f64;
+
 impl Number {
     pub fn integer(self) -> i64 {
         match self {
             Int(i) => i,
-            Float(f) => f as i64,
+            // As the processor converts it: what does not fit is the least.
+            Float(f) if (-LIMIT..LIMIT).contains(&f) => f as i64,
+            Float(_) => i64::MIN,
         }
     }
     pub fn float(self) -> f64 {
@@ -73,6 +83,14 @@ impl Number {
             Float(f) if f.is_finite() && f.fract() == 0.0 => format!("{f}."),
             Float(f) => f.to_string(),
         }
+    }
+    /// The text of an expression with this value.
+    pub fn exact_text(self) -> String {
+        if self == Int(i64::MIN) {
+            // As a constant it would have a digit too many.
+            return format!("{}-1", i64::MIN + 1);
+        }
+        self.text()
     }
     pub fn binary(self, op: &str, rhs: Self) -> Result<Self> {
         #[cfg(test)]
@@ -109,6 +127,9 @@ impl Number {
             "*" => Float(x * y),
             "/" => Float(x / y),
             "%" => Float(x % y),
+            "**" if x < 0.0 && Int(rhs.integer()).float() != y => {
+                return Err(bad("imaginary power"));
+            }
             "**" => Float(x.powf(y)),
             "<<" => Int(a.wrapping_shl(b as u32)),
             ">>" => Int(a.wrapping_shr(b as u32)),
@@ -121,9 +142,9 @@ impl Number {
             ">" => Int((order == Some(Greater)) as i64),
             "<=" => Int(matches!(order, Some(Equal | Less)) as i64),
             ">=" => Int(matches!(order, Some(Equal | Greater)) as i64),
-            "&&" => Int((self.truth() && rhs.truth()) as i64),
-            "||" => Int((self.truth() || rhs.truth()) as i64),
-            "^^" => Int((self.truth() ^ rhs.truth()) as i64),
+            "&&" => Int((a != 0 && b != 0) as i64),
+            "||" => Int((a != 0 || b != 0) as i64),
+            "^^" => Int(((a != 0) ^ (b != 0)) as i64),
             "," | "=" => rhs,
             _ => return Err(bad("unknown operator")),
         })
@@ -158,84 +179,142 @@ fn expected(what: &str, text: &str, multibyte: bool) -> Fault {
         None => format!("{what} expected at `{text}'"),
     })
 }
-/// The length of the floating point number that `text` starts with.
-fn float_length(text: &str) -> usize {
-    let digits = |from: usize| text[from..].bytes().take_while(u8::is_ascii_digit).count();
-    let mut end = digits(0);
-    if text[end..].starts_with('.') {
-        end += 1 + digits(end + 1);
-    }
-    if text[end..].starts_with(['e', 'E']) {
-        let sign = usize::from(text[end + 1..].starts_with(['+', '-']));
-        let exponent = digits(end + 1 + sign);
-        if exponent > 0 {
-            end += 1 + sign + exponent;
-        }
-    }
-    end
+/// A constant at the start of a text.
+struct Literal {
+    number: Number,
+    base: Option<u32>,
+    used: usize,
+    /// What zsh says about a number with too many digits.
+    warning: Option<String>,
 }
-// A character the zsh math lexer has no token for ends the expression
-// there; matheval reports the leftover as an invalid character.
-fn invalid_character(text: &str) -> Option<Fault> {
-    let mut chars = text.chars();
-    let c = chars.next()?;
-    let lexed = c.is_alphanumeric()
-        || c.is_whitespace()
-        || "_+-*/%<>=!&|^~?:,()[]#$\"".contains(c)
-        || c == '.' && chars.next().is_some_and(|d| d.is_ascii_digit());
-    (!lexed).then(|| bad(&format!("invalid character: {c}")))
+
+/// zsh's zstrtol: a sign and digits, with `_` between them if that is
+/// allowed. Too long a number keeps what fits.
+fn digits_in(text: &str, base: u32, spaced: bool) -> Result<Literal> {
+    let start = text.len() - text.trim_start_matches([' ', '\t', '\n']).len();
+    let negative = text[start..].starts_with('-');
+    let start = start + usize::from(text[start..].starts_with(['-', '+']));
+    let found = magnitude(&text[start..], base, spaced, negative)?;
+    Ok(Literal {
+        used: start + found.used,
+        ..found
+    })
 }
-fn constant(text: &str, rest: &str, octal: bool, multibyte: bool) -> Result<(Number, Option<u32>)> {
-    let text = text.replace('_', "");
-    let mut negative = false;
-    let (base, digits, explicit_base) = if let Some((radix, digits)) = text.split_once('#') {
-        // 10#-001 is one negative value. The sign is part of the radix form,
-        // not a subtraction from an empty digit string.
-        let digits = if let Some(digits) = digits.strip_prefix('-') {
-            negative = true;
-            digits
-        } else {
-            digits.strip_prefix('+').unwrap_or(digits)
-        };
-        let radix = radix.parse::<u32>().map_err(|_| bad("invalid base"))?;
-        (radix, digits, Some(radix))
-    } else if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        (16, digits, Some(16))
-    } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
-        (2, digits, Some(2))
-    } else if text.contains(['.', 'e', 'E']) {
-        let end = float_length(&text);
-        if end > 0 && end < text.len() {
-            let left = format!("{}{rest}", &text[end..]);
-            return Err(expected("operator", &left, multibyte));
-        }
-        return text
-            .parse()
-            .map(|f| (Float(f), None))
-            .map_err(|_| bad("invalid floating point constant"));
-    } else if octal && text.len() > 1 && text.starts_with('0') {
-        (8, text.as_str(), Some(8))
-    } else {
-        (10, text.as_str(), None)
-    };
+
+/// The digits alone.
+fn magnitude(text: &str, base: u32, spaced: bool, negative: bool) -> Result<Literal> {
     if !(2..=36).contains(&base) {
         return Err(Fault::error(format!(
-            "invalid base (must be 2 to 36 inclusive): {base}"
+            "invalid base (must be 2 to 36 inclusive): {}",
+            base as i32
         )));
     }
-    if let Some((i, _)) = digits.char_indices().find(|(_, c)| !c.is_digit(base)) {
-        let left = format!("{}{rest}", &digits[i..]);
-        return Err(expected("operator", &left, multibyte));
+    let (mut value, mut cut, mut used) = (0u64, None, 0);
+    for (at, c) in text.char_indices() {
+        let digit = c.to_digit(base);
+        if digit.is_none() && !(spaced && c == '_') {
+            break;
+        }
+        used = at + 1;
+        let (Some(digit), None) = (digit, cut) else {
+            continue;
+        };
+        let next = value.wrapping_mul(base.into()).wrapping_add(digit.into());
+        if next < value {
+            cut = Some(at);
+        } else {
+            value = next;
+        }
     }
-    u64::from_str_radix(digits, base)
-        .map(|n| {
-            let n = n as i64;
-            (
-                Int(if negative { n.wrapping_neg() } else { n }),
-                explicit_base,
-            )
+    if cut.is_none() && (value as i64) < 0 && !(negative && value == 1 << 63) {
+        cut = Some(used - 1);
+        value /= u64::from(base);
+    }
+    let value = value as i64;
+    Ok(Literal {
+        number: Int(if negative {
+            value.wrapping_neg()
+        } else {
+            value
+        }),
+        base: None,
+        used,
+        warning: cut.map(|count| format!("number truncated after {count} digits: {text}")),
+    })
+}
+
+/// zsh's lexconstant. `text` starts with a digit or a point.
+fn literal(text: &str, octal: bool) -> Result<Literal> {
+    let based = |start: usize, base: u32| {
+        let found = magnitude(&text[start..], base, true, false)?;
+        Ok(Literal {
+            base: Some(base),
+            used: start + found.used,
+            ..found
         })
-        .map_err(|_| bad("invalid integer constant"))
+    };
+    match text.as_bytes() {
+        [b'0', b'x' | b'X', ..] => return based(2, 16),
+        [b'0', b'b' | b'B', ..] => return based(2, 2),
+        _ => {}
+    }
+    let digits = |from: usize| {
+        let rest = text[from..].trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+        text.len() - rest.len()
+    };
+    let mut end = digits(0);
+    if octal && end > 1 && text.starts_with('0') && !text[end..].starts_with(['.', 'e', 'E', '#']) {
+        return based(1, 8);
+    }
+    if text[end..].starts_with(['.', 'e', 'E']) {
+        if text[end..].starts_with('.') {
+            end = digits(end + 1);
+        }
+        if text[end..].starts_with(['e', 'E']) {
+            end += 1;
+            end = digits(end + usize::from(text[end..].starts_with(['+', '-'])));
+        }
+        // The longest part that is a number. `_` does not count.
+        let mut clean = String::new();
+        let mut places = vec![];
+        for (at, c) in text[..end].char_indices().filter(|(_, c)| *c != '_') {
+            clean.push(c);
+            places.push(at + 1);
+        }
+        let value = (1..=clean.len())
+            .rev()
+            .find_map(|n| Some((n, clean[..n].parse::<f64>().ok()?)));
+        let Some((length, value)) = value else {
+            return Err(Fault::error("bad floating point constant"));
+        };
+        let used = if length == clean.len() {
+            end
+        } else {
+            places[length - 1]
+        };
+        if text[used..].starts_with('.') {
+            return Err(Fault::error("bad floating point constant"));
+        }
+        return Ok(Literal {
+            number: Float(value),
+            base: None,
+            used,
+            warning: None,
+        });
+    }
+    let found = digits_in(text, 10, true)?;
+    if !text[found.used..].starts_with('#') {
+        return Ok(found);
+    }
+    let base = found.number.integer() as u32;
+    let start = found.used + 1;
+    let digits = digits_in(&text[start..], base, true)?;
+    Ok(Literal {
+        base: Some(base),
+        used: start + digits.used,
+        warning: found.warning.or(digits.warning),
+        ..digits
+    })
 }
 fn operator(s: &str) -> Option<&'static str> {
     [
@@ -315,54 +394,18 @@ fn precedence(op: &str, c: bool) -> u8 {
         _ => 0,
     }
 }
-enum Operand<'a> {
-    Variable(std::borrow::Cow<'a, str>),
-    Number(Number),
-}
 #[derive(Clone, Copy)]
 struct OutputFormat {
     base: Option<u32>,
     prefix: bool,
     group: usize,
 }
-impl Default for OutputFormat {
-    fn default() -> Self {
-        Self {
-            base: None,
-            prefix: true,
-            group: 0,
-        }
-    }
-}
 impl OutputFormat {
-    fn update(&mut self, spec: &str) -> Result<()> {
-        let digits = spec.strip_prefix('#').unwrap_or(spec);
-        let (base, spacing) = digits
-            .split_once('_')
-            .map_or((digits, None), |(a, b)| (a, Some(b)));
-        let invalid = || bad("bad output format specification");
-        if !base.is_empty() {
-            let radix = base.parse().map_err(|_| invalid())?;
-            self.base = Some(radix);
-            self.prefix = !spec.starts_with('#');
-            if !(2..=36).contains(&radix) {
-                return Err(Fault::error(format!(
-                    "invalid base (must be 2 to 36 inclusive): {}",
-                    radix
-                )));
-            }
-        } else if spacing.is_none() {
-            return Err(invalid());
-        }
-        if let Some(spacing) = spacing {
-            self.group = if spacing.is_empty() {
-                3
-            } else {
-                spacing.parse().map_err(|_| invalid())?
-            };
-        }
-        Ok(())
-    }
+    const PLAIN: Self = Self {
+        base: None,
+        prefix: true,
+        group: 0,
+    };
 
     fn text(&self, shell: &Shell<'_>, n: Number) -> String {
         let base = self.base.unwrap_or(10);
@@ -405,447 +448,968 @@ impl OutputFormat {
         output
     }
 }
-struct Parser<'a, 'b, 's> {
+/// A parameter whose subscript has been worked out.
+struct Slot {
+    /// Its name with the subscript as a number or a key.
+    target: String,
+}
+
+/// An entry of the stack, zsh's `struct mathvalue`.
+struct Item<'a> {
+    /// The parameter that can be assigned to, as written.
+    place: Option<&'a str>,
+    /// Known once the parameter has been read.
+    slot: Option<Slot>,
+    /// None until an operator reads the parameter.
+    value: Option<Number>,
+}
+
+impl Item<'_> {
+    fn number(value: Number) -> Self {
+        Self {
+            place: None,
+            slot: None,
+            value: Some(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Token<'a> {
+    Number(Number),
+    /// A parameter with its subscript.
+    Name(&'a str),
+    /// `#name`
+    Code(&'a str),
+    Function(&'a str),
+    Open,
+    Close,
+    /// `-`, `+`, `!`, `~`, `++` and `--` in front of an operand.
+    Before(&'static str),
+    /// `++` and `--` behind one.
+    After(&'static str),
+    Binary(&'static str),
+    Colon,
+    End,
+}
+
+impl Token<'_> {
+    /// How tightly it binds. Twice the precedence leaves room for `:`.
+    fn strength(self, c: bool) -> u8 {
+        match self {
+            Self::Number(_) | Self::Name(_) | Self::Code(_) | Self::Function(_) | Self::Open => 40,
+            Self::Before(_) | Self::After(_) => UNARY,
+            Self::Binary(op) => 2 * precedence(op, c),
+            Self::Colon => 5,
+            Self::Close | Self::End => 0,
+        }
+    }
+    /// Whether it stands behind an operand.
+    fn follows(self) -> bool {
+        matches!(
+            self,
+            Self::Close | Self::After(_) | Self::Binary(_) | Self::Colon | Self::End
+        )
+    }
+    /// Whether an operand can stand behind it.
+    fn leads(self) -> bool {
+        matches!(
+            self,
+            Self::Open | Self::Before(_) | Self::Binary(_) | Self::Colon | Self::End
+        )
+    }
+}
+
+const UNARY: u8 = 34;
+/// All of an expression, and an argument, which ends before a comma.
+const WHOLE: u8 = 1;
+const ARGUMENT: u8 = 3;
+
+fn blank_start(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t'])
+}
+
+/// The length of a parameter's name at the start of a text. In a namespace
+/// it is `.space.name`.
+fn math_name(text: &str, spaces: bool, wide: bool) -> usize {
+    let part = |from: usize| {
+        let inside = |c: char| c == '_' || c.is_ascii_alphanumeric() || wide && c.is_alphanumeric();
+        text[from..]
+            .find(|c| !inside(c))
+            .unwrap_or(text.len() - from)
+    };
+    if !spaces || !text.starts_with('.') {
+        return part(0);
+    }
+    let end = 1 + part(1);
+    let digit = |at: usize| text[at..].starts_with(|c: char| c.is_ascii_digit());
+    if end == 1 || !text[end..].starts_with('.') || digit(end + 1) || part(end + 1) == 0 {
+        return 0;
+    }
+    end + 1 + part(end + 1)
+}
+
+/// Works an expression out while it reads it, in the order of zsh's
+/// mathparse: a parameter goes on the stack unread, and the operator that
+/// takes it from there reads it, the right side before the left.
+struct Machine<'a, 'b, 's> {
     rest: &'a str,
     shell: &'b mut Shell<'s>,
     c: bool,
-    format: OutputFormat,
+    /// An operand is next.
+    unary: bool,
+    /// Above zero only the grammar counts.
+    quiet: usize,
+    token: Token<'a>,
+    stack: Vec<Item<'a>>,
+    depth: usize,
 }
-impl<'a> Parser<'a, '_, '_> {
-    /// The error for a `:` that no `?` opened. Its right side is read first.
-    fn stray_colon(&mut self, depth: usize) -> Fault {
-        while let Some(right) = self.rest.strip_prefix(':') {
-            self.rest = right;
-            if let Err(error) = self.expr(1, false, depth + 1) {
-                return error;
-            }
-            self.rest = skip(self.rest);
-        }
-        bad("':' without '?'")
-    }
-    /// Resolve an unflagged array subscript expression now.
-    fn resolve(&mut self, v: Operand<'a>, active: bool) -> Result<Operand<'a>> {
-        let Operand::Variable(ref name) = v else {
-            return Ok(v);
-        };
-        if active
-            && let Some((base, index)) = name.split_once('[')
-            && !subscript::has_flags(index)
-            && params::subscript_range(index).is_none()
-            && params::index_expression(index).1.is_none()
-            && !matches!(self.shell.get(base), Some(Data::Association(_)))
-        {
-            let index = &index[..index.len() - 1];
-            let index = self.shell.math_argument(index)?.integer();
-            return Ok(Operand::Variable(format!("{base}[{index}]").into()));
-        }
-        Ok(v)
-    }
-    fn value(&mut self, v: &Operand<'a>, active: bool) -> Result<Number> {
-        if !active {
-            return Ok(Int(0));
-        }
-        match v {
-            Operand::Number(n) => Ok(*n),
-            Operand::Variable(name) => {
-                let (name, index) = name
-                    .split_once('[')
-                    .map_or((name.as_ref(), None), |(n, i)| (n, i.strip_suffix(']')));
-                // A number has no parts here. Only a search looks into it.
-                if let Some(n) = self.shell.current(name).numeric_value
-                    && !index.is_some_and(subscript::yields_number)
-                {
-                    return Ok(n);
-                }
-                let parameter = self.shell.get(name);
-                self.shell.autoload_result()?;
-                if parameter.is_none() && self.shell.options.contains_id(opt!("nounset")) {
-                    return Err(Fault::error(format!("{name}: parameter not set")));
-                }
-                let mut value = parameter.unwrap_or_default();
-                if let Some(sub) = index {
-                    value = self
-                        .shell
-                        .subscript(value, sub, &Descriptors::new())?
-                        .unwrap_or_default();
-                }
-                let bytes = value.scalar();
-                self.shell.math(&String::from_utf8_lossy(&bytes))
-            }
-        }
-    }
-    fn set(&mut self, v: &Operand<'a>, n: Number, active: bool) -> Result<Number> {
-        let Operand::Variable(name) = v else {
-            return Err(bad("lvalue required"));
-        };
-        if active {
-            // zsh setnparam: an arithmetic assignment that creates the
-            // parameter warns once it holds its value.
-            let created = !name.contains('[') && self.shell.creates_global(name);
-            if !name.contains('[') && self.shell.sets_nested(name) {
-                let fds = self.shell.math_fds.clone();
-                self.shell.warn_function(
-                    &format!("numeric parameter {name} set in enclosing scope"),
-                    &fds,
-                );
-            }
-            if !name.contains('[')
-                && match self.shell.get(name) {
-                    None => !self.shell.options.contains_id(opt!("posixidentifiers")),
-                    Some(Data::Array(_)) => {
-                        !self.shell.options.contains_id(opt!("ksharrays"))
-                            && self.shell.current(name).tied_to.is_none()
-                    }
-                    _ => false,
-                }
-            {
-                let mut p = self.shell.current(name);
-                if p.readonly {
-                    return Err(Fault::read_only(name));
-                }
-                p.data = Data::default();
-                p.number = match n {
-                    Int(_) => params::Numeric::Integer(self.format.base.unwrap_or(10)),
-                    Float(_) => params::Numeric::Fixed(params::DEFAULT_FLOAT_PRECISION),
-                };
-                self.shell.store_param(name, p, &Descriptors::new())?;
-            }
-            let text = match n {
-                Int(i) if matches!(self.shell.current(name).number, params::Numeric::None) => {
-                    self.format.text(self.shell, Int(i))
-                }
-                _ => n.text(),
-            };
-            self.shell.assign_as(
-                name,
-                Data::Scalar(text.into_bytes()),
-                false,
-                &Descriptors::new(),
-                None,
-            )?;
-            if created && self.shell.get(name).is_some() {
-                let fds = self.shell.math_fds.clone();
-                self.shell.warn_create_global(name, &fds);
-            }
-            if matches!(self.shell.current(name).number, params::Numeric::Integer(_)) {
-                return Ok(Int(n.integer()));
-            }
-        }
-        Ok(n)
-    }
-    fn multibyte(&self) -> bool {
-        self.shell.options.contains_id(opt!("multibyte"))
+
+impl<'a> Machine<'a, '_, '_> {
+    fn option(&self, option: crate::builtins::OptionId) -> bool {
+        self.shell.options.contains_id(option)
     }
 
-    fn expr(&mut self, min: u8, active: bool, depth: usize) -> Result<Operand<'a>> {
-        if depth > 100 {
+    /// A constant, which FORCE_FLOAT makes floating point.
+    fn constant(&mut self) -> Result<Token<'a>> {
+        let found = literal(self.rest, self.option(opt!("octalzeroes")))?;
+        if let Some(warning) = found.warning {
+            self.shell.forget(Fault::error(warning));
+        }
+        if found.base.is_some() {
+            set_last_base(found.base);
+        }
+        self.rest = &self.rest[found.used..];
+        Ok(Token::Number(self.forced(found.number)))
+    }
+
+    fn forced(&self, n: Number) -> Number {
+        if self.option(opt!("forcefloat")) {
+            Float(n.float())
+        } else {
+            n
+        }
+    }
+
+    /// `[16]ff`, or None for an output format.
+    fn bracket(&mut self) -> Result<Option<Token<'a>>> {
+        let count = |text: &'a str| -> Result<(i64, &'a str)> {
+            let found = digits_in(text, 10, false)?;
+            Ok((found.number.integer(), &text[found.used..]))
+        };
+        let digit = |text: &str| text.starts_with(|c: char| c.is_ascii_digit());
+        if digit(self.rest) {
+            let (base, rest) = count(self.rest)?;
+            let rest = rest
+                .strip_prefix(']')
+                .filter(|rest| digit(rest))
+                .ok_or_else(|| Fault::error("bad base syntax"))?;
+            set_last_base(Some(base as u32));
+            let found = digits_in(rest, base as u32, false)?;
+            self.rest = &rest[found.used..];
+            return Ok(Some(Token::Number(found.number)));
+        }
+        let invalid = || Fault::error("bad output format specification");
+        let mut format = FORMAT.get();
+        let mut rest = self.rest.strip_prefix('#').ok_or_else(invalid)?;
+        let bare = rest.starts_with('#');
+        rest = &rest[usize::from(bare)..];
+        let mut wrong = None;
+        if digit(rest) {
+            let (base, tail) = count(rest)?;
+            rest = tail;
+            format.base = Some(base as u32);
+            format.prefix = !bare;
+            if !(2..=36).contains(&base) {
+                wrong = Some(if bare { -base } else { base });
+            }
+        } else if !rest.starts_with('_') {
+            return Err(invalid());
+        }
+        if let Some(tail) = rest.strip_prefix('_') {
+            rest = tail;
+            format.group = 3;
+            if digit(rest) {
+                let (group, tail) = count(rest)?;
+                rest = tail;
+                format.group = usize::try_from(group).unwrap_or(0);
+            }
+        }
+        self.rest = rest.strip_prefix(']').ok_or_else(invalid)?;
+        if let Some(base) = wrong {
+            return Err(Fault::error(format!(
+                "invalid base (must be 2 to 36 inclusive): {base}"
+            )));
+        }
+        FORMAT.set(format);
+        Ok(None)
+    }
+
+    /// The code of the character after `##` or `#\`.
+    fn character(&mut self, tail: &'a str) -> Result<Token<'a>> {
+        let control = tail.starts_with('^') && tail.len() > 1;
+        let tail = if control { &tail[1..] } else { tail };
+        let (code, used) = if let Some(key) = tail.strip_prefix('\\') {
+            let (code, used) = zeta_lex::heredoc::escaped_character(key, self.shell.encoding)
+                .ok_or_else(|| bad("bad character after ##"))?;
+            (code, used + 1)
+        } else {
+            let c = tail
+                .chars()
+                .next()
+                .ok_or_else(|| bad("character missing after ##"))?;
+            (u32::from(c), c.len_utf8())
+        };
+        self.rest = &tail[used..];
+        let code = match (control, code) {
+            (true, 0x3f) => 0x7f, // ^? is DEL
+            (true, _) => code & 0x9f,
+            _ => code,
+        };
+        Ok(Token::Number(Int(i64::from(code))))
+    }
+
+    /// zsh's zzlex.
+    fn lex(&mut self) -> Result<Token<'a>> {
+        loop {
+            self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '"']);
+            let text = self.rest;
+            let Some(first) = text.chars().next() else {
+                return Ok(Token::End);
+            };
+            if first == '[' {
+                self.rest = &text[1..];
+                match self.bracket()? {
+                    Some(number) => return Ok(number),
+                    None => continue,
+                }
+            }
+            if let Some(tail) = character_tail(text) {
+                return self.character(tail);
+            }
+            let digit = |text: &str| {
+                let text = text.strip_prefix('.').unwrap_or(text);
+                text.starts_with(|c: char| c.is_ascii_digit())
+            };
+            if digit(text) {
+                return self.constant();
+            }
+            if self.unary && first == '-' && digit(&text[1..]) {
+                self.rest = &text[1..];
+                let Token::Number(n) = self.constant()? else {
+                    unreachable!("a constant is a number")
+                };
+                return Ok(Token::Number(negated(n)));
+            }
+            let sign = match first {
+                '(' => Some(Token::Open),
+                ')' => Some(Token::Close),
+                ':' => Some(Token::Colon),
+                '$' => {
+                    let pid = self.shell.signal_pid(self.shell.shell_pid);
+                    Some(Token::Number(Int(i64::from(pid))))
+                }
+                '?' if self.unary => Some(Token::Number(Int(i64::from(self.shell.last)))),
+                _ => None,
+            };
+            if let Some(sign) = sign {
+                self.rest = &text[1..];
+                return Ok(sign);
+            }
+            if let Some(op) = operator(text) {
+                self.rest = &text[op.len()..];
+                return Ok(match op {
+                    "!" | "~" => Token::Before(op),
+                    "++" | "--" if !self.unary => Token::After(op),
+                    "+" | "-" | "++" | "--" if self.unary => Token::Before(op),
+                    _ => Token::Binary(op),
+                });
+            }
+            return self.word(text);
+        }
+    }
+
+    /// A parameter, a function or `#name`.
+    fn word(&mut self, text: &'a str) -> Result<Token<'a>> {
+        let code = text.starts_with('#');
+        let text = &text[usize::from(code)..];
+        let posix = self.option(opt!("posixidentifiers"));
+        let mut end = math_name(
+            text,
+            !posix || self.shell.emulation == "ksh",
+            !posix && self.option(opt!("multibyte")),
+        );
+        if end == 0 {
+            if code {
+                self.rest = text;
+                let count = i64::try_from(self.shell.positional.len()).unwrap_or(i64::MAX);
+                return Ok(Token::Number(Int(count)));
+            }
+            if text.starts_with('.') {
+                return Err(Fault::error("bad floating point constant"));
+            }
+            // zsh has no token for it. What reads the expression reports it.
+            return Ok(Token::End);
+        }
+        // Like zsh, reserve these names by emulation, independently of POSIX_IDENTIFIERS.
+        if self.shell.emulation != "sh" {
+            for (name, value) in [("nan", -f64::NAN), ("inf", f64::INFINITY)] {
+                if text[..end].eq_ignore_ascii_case(name) {
+                    self.rest = &text[end..];
+                    return Ok(Token::Number(Float(value)));
+                }
+            }
+        }
+        let function = !code && text[end..].starts_with('(');
+        if function || text[end..].starts_with('[') {
+            end += enclosed(&text[end..]).0;
+        }
+        self.rest = &text[end..];
+        let text = &text[..end];
+        Ok(if function {
+            Token::Function(text)
+        } else if code {
+            Token::Code(text)
+        } else {
+            Token::Name(text)
+        })
+    }
+
+    /// The next token, which has to be an operand or an operator as the place
+    /// demands.
+    fn next(&mut self) -> Result<()> {
+        let before = self.rest;
+        self.token = self.lex()?;
+        self.check(before)
+    }
+
+    fn check(&mut self, before: &str) -> Result<()> {
+        if self.token.follows() == self.unary {
+            let what = if self.unary { "operand" } else { "operator" };
+            let multibyte = self.option(opt!("multibyte"));
+            return Err(expected(what, before, multibyte));
+        }
+        self.unary = self.token.leads();
+        Ok(())
+    }
+
+    /// zsh's mathparse: everything that binds at least as tightly as `min`.
+    fn run(&mut self, min: u8) -> Result<()> {
+        if self.depth > 100 {
             return Err(bad("expression nested too deeply"));
         }
-        self.rest = skip(self.rest);
-        while let Some(tail) = self.rest.strip_prefix("[#") {
-            let (spec, rest) = tail
-                .split_once(']')
-                .ok_or_else(|| bad("bad output format specification"))?;
-            self.format.update(spec)?;
-            self.rest = skip(rest);
+        self.depth += 1;
+        let result = self.run_level(min);
+        self.depth -= 1;
+        result
+    }
+
+    fn run_level(&mut self, min: u8) -> Result<()> {
+        let before = self.rest;
+        self.token = self.lex()?;
+        if min == WHOLE && self.token == Token::End {
+            return Ok(());
         }
-        let mut lhs = if let Some(tail) = character_tail(self.rest) {
-            let control = tail.starts_with('^') && tail.len() > 1;
-            let tail = if control { &tail[1..] } else { tail };
-            let (code, used) = if let Some(key) = tail.strip_prefix('\\') {
-                let (code, used) = zeta_lex::heredoc::escaped_character(key, self.shell.encoding)
-                    .ok_or_else(|| bad("bad character after ##"))?;
-                (code, used + 1)
-            } else {
-                let c = tail
-                    .chars()
-                    .next()
-                    .ok_or_else(|| bad("character missing after ##"))?;
-                (u32::from(c), c.len_utf8())
-            };
-            self.rest = &tail[used..];
-            let code = match (control, code) {
-                (true, 0x3f) => 0x7f, // ^? is DEL
-                (true, _) => code & 0x9f,
-                _ => code,
-            };
-            Operand::Number(Int(i64::from(code)))
-        } else if let Some(tail) = self.rest.strip_prefix('#') {
-            let n = tail
-                .find(|c: char| !(c == '_' || c.is_alphanumeric()))
-                .unwrap_or(tail.len());
-            if n == 0 {
-                return Err(bad("parameter name expected"));
-            }
-            self.rest = &tail[n..];
-            let bytes = if active {
-                self.shell.get(&tail[..n]).unwrap_or_default().scalar()
-            } else {
-                vec![]
-            };
-            let first = bytes.first().copied().unwrap_or(0);
-            let code = if self.shell.options.contains_id(opt!("multibyte")) {
-                bytes
-                    .utf8_chunks()
-                    .next()
-                    .and_then(|chunk| chunk.valid().chars().next())
-                    .map_or(u32::from(first), u32::from)
-            } else {
-                u32::from(first)
-            };
-            Operand::Number(Int(i64::from(code)))
-        } else if let Some(tail) = self.rest.strip_prefix('(') {
-            self.rest = tail;
-            let n = self.expr(1, active, depth + 1)?;
-            self.rest = skip(self.rest);
-            if self.rest.starts_with(':') {
-                return Err(self.stray_colon(depth));
-            }
-            self.rest = self
-                .rest
-                .strip_prefix(')')
-                .ok_or_else(|| bad("')' expected"))?;
-            n
-        } else if let Some(tail) = self.rest.strip_prefix('?') {
-            // In operand position, zsh reads ? as the previous shell status.
-            self.rest = tail;
-            Operand::Number(Int(i64::from(self.shell.last)))
-        } else if let Some(op @ ("++" | "--" | "!" | "~" | "+" | "-")) = operator(self.rest) {
-            self.rest = &self.rest[op.len()..];
-            let v = self.expr(16, active, depth + 1)?;
-            let v = self.resolve(v, active)?;
-            let n = self.value(&v, active)?;
-            Operand::Number(match op {
-                "+" => n,
-                "-" => match n {
-                    Float(f) => Float(-f),
-                    Int(i) => Int(i.wrapping_neg()),
-                },
-                "!" => Int(!n.truth() as i64),
-                "~" => Int(!n.integer()),
-                _ => self.set(
-                    &v,
-                    n.binary(if op == "++" { "+" } else { "-" }, Int(1))?,
-                    active,
-                )?,
-            })
-        } else if let Some(tail) = self.rest.strip_prefix('$') {
-            self.rest = tail;
-            let pid = self.shell.signal_pid(self.shell.shell_pid);
-            Operand::Number(Int(i64::from(pid)))
-        } else {
-            let text = self.rest;
-            let variable = text.starts_with(|c: char| c == '_' || c.is_alphabetic());
-            // In hexadecimal and base# literals E is a digit, not an exponent.
-            let mut decimal = !text.starts_with("0x") && !text.starts_with("0X");
-            let mut end = 0;
-            for (i, c) in text.char_indices() {
-                if c == '#' {
-                    decimal = false;
+        self.check(before)?;
+        while self.token.strength(self.c) >= min {
+            match self.token {
+                Token::Number(n) => self.push(Item::number(n))?,
+                Token::Name(name) => {
+                    let value = (self.quiet > 0).then_some(Int(0));
+                    self.push(Item {
+                        place: Some(name),
+                        slot: None,
+                        value,
+                    })?;
                 }
-                if !(c.is_alphanumeric()
-                    || c == '_'
-                    || !variable
-                        && (matches!(c, '.' | '#')
-                            || matches!(c, '+' | '-')
-                                && (text[..i].ends_with('#')
-                                    || decimal && text[..i].ends_with(['e', 'E']))))
-                {
-                    break;
-                }
-                end = i + c.len_utf8();
-            }
-            if end == 0 {
-                return Err(expected("operand", text, self.multibyte()));
-            }
-            // Like zsh, reserve these names by emulation, independently of POSIX_IDENTIFIERS.
-            let special_floats = self.shell.emulation != "sh";
-            let infinity = special_floats && text[..end].eq_ignore_ascii_case("inf");
-            if infinity && text[end..].starts_with('[') {
-                return Err(Fault::error("bad base syntax"));
-            }
-            if variable && text[end..].starts_with('[') {
-                end += crate::expansion::subscript_end(&text[end..], self.shell.encoding)?;
-            }
-            self.rest = &text[end..];
-            if infinity {
-                Operand::Number(Float(f64::INFINITY))
-            } else if special_floats && text[..end].eq_ignore_ascii_case("nan") {
-                Operand::Number(Float(f64::NAN))
-            } else if variable && self.rest.starts_with('(') && self.shell.takes_text(&text[..end])
-            {
-                let len = crate::expansion::balanced(self.rest, '(', ')')?;
-                let arg = crate::word::bytes(&self.rest[1..len - 1], self.shell.encoding);
-                self.rest = &self.rest[len..];
-                Operand::Number(if !active {
-                    Int(0)
-                } else if self.shell.math_functions.contains_key(&text[..end]) {
-                    self.shell
-                        .call_math(&text[..end], &[arg], &text[..end + len])?
-                } else if &text[..end] == "length" {
-                    // zsh/example math_length: the bytes of the argument's text.
-                    self.shell.modules.resolve('f', "length");
-                    Int(arg.len() as i64)
-                } else {
-                    self.shell.rand48(text[end + 1..end + len - 1].trim())?
-                })
-            } else if variable && self.rest.starts_with('(') {
-                self.rest = &self.rest[1..];
-                let mut args = vec![];
-                if !skip(self.rest).starts_with(')') {
-                    loop {
-                        let arg = self.expr(2, active, depth + 1)?;
-                        let arg = self.resolve(arg, active)?;
-                        args.push(self.value(&arg, active)?);
-                        let Some(tail) = skip(self.rest).strip_prefix(',') else {
-                            break;
-                        };
-                        self.rest = tail;
-                    }
-                }
-                self.rest = skip(self.rest)
-                    .strip_prefix(')')
-                    .ok_or_else(|| bad("')' expected"))?;
-                Operand::Number(if active {
-                    if self.shell.math_functions.contains_key(&text[..end]) {
-                        let values = args
-                            .into_iter()
-                            .map(|n| n.text().into_bytes())
-                            .collect::<Vec<_>>();
-                        self.shell.call_math(
-                            &text[..end],
-                            &values,
-                            &text[..text.len() - self.rest.len()],
-                        )?
+                Token::Code(name) => {
+                    let value = if self.quiet > 0 {
+                        0
                     } else {
-                        self.shell.math_function(
-                            &text[..end],
-                            &args,
-                            &text[..text.len() - self.rest.len()],
-                        )?
+                        self.shell.character_code(name)?
+                    };
+                    self.push(Item {
+                        place: Some(name),
+                        ..Item::number(Int(value))
+                    })?;
+                }
+                Token::Function(call) => {
+                    let value = if self.quiet > 0 {
+                        Int(0)
+                    } else {
+                        self.shell.call_from_text(call)?
+                    };
+                    self.push(Item {
+                        place: Some(call),
+                        ..Item::number(value)
+                    })?;
+                }
+                Token::Open => {
+                    self.run(WHOLE)?;
+                    if self.token != Token::Close {
+                        return Err(bad("')' expected"));
                     }
-                } else {
-                    Int(0)
-                })
-            } else if variable {
-                let name = &text[..end];
-                if active && name.ends_with("[]") {
-                    return Err(Fault::error("invalid subscript"));
                 }
-                Operand::Variable(name.into())
+                Token::Binary("?") => {
+                    self.choose()?;
+                    continue;
+                }
+                Token::Before(op) | Token::After(op) => {
+                    // The token behind `i++` is read before `i` is changed.
+                    let before = matches!(self.token, Token::Before(_));
+                    self.run(UNARY)?;
+                    self.single(op, before)?;
+                    continue;
+                }
+                Token::Binary(op) => {
+                    self.binary(op)?;
+                    continue;
+                }
+                Token::Colon => {
+                    self.run(Token::Colon.strength(self.c))?;
+                    self.top()?;
+                    return Err(bad("':' without '?'"));
+                }
+                Token::Close | Token::End => unreachable!("they bind nothing"),
+            }
+            self.next()?;
+        }
+        Ok(())
+    }
+
+    fn choose(&mut self) -> Result<()> {
+        let test = self.top()?.truth();
+        self.quiet += usize::from(!test);
+        self.run(Token::Colon.strength(self.c) + 1)?;
+        self.quiet -= usize::from(!test);
+        if self.token != Token::Colon {
+            return Err(bad("':' expected"));
+        }
+        self.quiet += usize::from(test);
+        self.run(Token::Binary("?").strength(self.c))?;
+        self.quiet -= usize::from(test);
+        let no = self.pop()?.1;
+        let yes = self.pop()?.1;
+        self.pop()?;
+        self.push(Item::number(if test { yes } else { no }))
+    }
+
+    fn binary(&mut self, op: &'static str) -> Result<()> {
+        let quiet = self.quiet;
+        if op.starts_with("&&") || op.starts_with("||") {
+            // zsh looks at 32 bits here.
+            let truth = self.top()?.integer() as i32 != 0;
+            self.quiet += usize::from(truth == op.starts_with("||"));
+        }
+        let assigns = precedence(op, self.c) == 2;
+        let strength = Token::Binary(op).strength(self.c);
+        // `&&=` and `||=` are done from the left, unlike other assignments.
+        let from_right = op == "**" || op == "," || assigns && !matches!(op, "&&=" | "||=");
+        self.run(strength + u8::from(!from_right))?;
+        self.quiet = quiet;
+        let right = match self.pop() {
+            Ok((_, right)) => right,
+            Err(error) if op != "=" && self.left_has_subscript() => {
+                self.shell.forget(error);
+                self.stack.pop();
+                Int(0)
+            }
+            Err(error) => return Err(error),
+        };
+        let (mut item, left) = if op == "=" {
+            (self.stack.pop().expect("an operand"), Int(0))
+        } else {
+            self.pop()?
+        };
+        let result = if self.quiet > 0 {
+            Int(0)
+        } else {
+            let op = if assigns && op != "=" {
+                &op[..op.len() - 1]
             } else {
-                let (number, base) = constant(
-                    &text[..end],
-                    self.rest,
-                    self.shell.options.contains_id(opt!("octalzeroes")),
-                    self.multibyte(),
-                )?;
-                if base.is_some() {
-                    set_last_base(base);
-                }
-                Operand::Number(if self.shell.options.contains_id(opt!("forcefloat")) {
-                    Float(number.float())
-                } else {
-                    number
-                })
+                op
+            };
+            left.binary(op, right)?
+        };
+        if !assigns || op == "^^=" {
+            return self.push(Item::number(result));
+        }
+        let result = self.store(&item, result)?;
+        item.slot = None;
+        item.value = Some(result);
+        self.push(item)
+    }
+
+    /// Whether a subscript is read next, behind the last entry.
+    fn left_has_subscript(&mut self) -> bool {
+        let at = self.stack.len() - 2;
+        let item = &self.stack[at];
+        match item.place {
+            Some(place) if item.value.is_none() => self.shell.has_subscript(place),
+            _ => false,
+        }
+    }
+
+    /// An operator with one operand.
+    fn single(&mut self, op: &str, before: bool) -> Result<()> {
+        let n = self.top()?;
+        let item = self.stack.pop().expect("an operand");
+        let result = match op {
+            "+" => n,
+            "-" => negated(n),
+            "!" => Int(i64::from(!n.truth())),
+            "~" => Int(!n.integer()),
+            _ => {
+                let next = n.binary(&op[..1], Int(1))?;
+                self.store(&item, next)?;
+                if before { next } else { n }
             }
         };
-        loop {
-            self.rest = skip(self.rest);
-            let Some(op) = operator(self.rest) else {
-                break;
-            };
-            let p = precedence(op, self.c);
-            if p < min {
-                break;
-            }
-            self.rest = &self.rest[op.len()..];
-            let defer = !matches!(op, "++" | "--" | "?" | "&&" | "||" | "&&=" | "||=" | ",");
-            let left = if defer {
-                Int(0)
-            } else {
-                lhs = self.resolve(lhs, active)?;
-                self.value(&lhs, active)?
-            };
-            if matches!(op, "++" | "--") {
-                // zsh looks at the next token before it stores the value.
-                self.rest = skip(self.rest);
-                if self
-                    .rest
-                    .starts_with(|c: char| c == '_' || c == '(' || c.is_alphanumeric())
-                {
-                    return Err(expected("operator", self.rest, self.multibyte()));
-                }
-                self.set(
-                    &lhs,
-                    left.binary(if op == "++" { "+" } else { "-" }, Int(1))?,
-                    active,
-                )?;
-                lhs = Operand::Number(left);
-                continue;
-            }
-            if op == "?" {
-                let yes = self.expr(1, active && left.truth(), depth + 1)?;
-                let rest = skip(self.rest);
-                self.rest = rest.strip_prefix(':').ok_or_else(|| {
-                    // An operand cannot follow the one before it.
-                    if rest.starts_with(|c: char| c == '_' || c == '(' || c.is_alphanumeric()) {
-                        expected("operator", rest, self.multibyte())
-                    } else {
-                        bad("':' expected")
-                    }
-                })?;
-                let no = self.expr(p, active && !left.truth(), depth + 1)?;
-                let chosen = if left.truth() { yes } else { no };
-                let chosen = self.resolve(chosen, active)?;
-                lhs = Operand::Number(self.value(&chosen, active)?);
-                continue;
-            }
-            let evaluate = active
-                && !(op.starts_with("&&") && !left.truth() || op.starts_with("||") && left.truth());
-            let right = self.expr(
-                if p == 2 || op == "**" { p } else { p + 1 },
-                evaluate,
-                depth + 1,
-            )?;
-            let right = self.resolve(right, evaluate)?;
-            let rhs = self.value(&right, evaluate)?;
-            let left = if defer && op != "=" {
-                lhs = self.resolve(lhs, active)?;
-                self.value(&lhs, active)?
-            } else {
-                if defer {
-                    lhs = self.resolve(lhs, active)?;
-                }
-                left
-            };
-            let (left, rhs) = if self.shell.options.contains_id(opt!("forcefloat"))
-                && matches!(op, "+" | "-" | "*" | "/" | "%" | "**")
-            {
-                (Float(left.float()), Float(rhs.float()))
-            } else {
-                (left, rhs)
-            };
-            let result = if !active {
-                Int(0)
-            } else if op == "^^=" {
-                if !matches!(lhs, Operand::Variable(_)) {
-                    return Err(bad("lvalue required"));
-                }
-                left.binary("^^", rhs)?
-            } else if p == 2 {
-                let n = if op == "=" {
-                    rhs
-                } else {
-                    left.binary(&op[..op.len() - 1], rhs)?
-                };
-                self.set(&lhs, n, true)?
-            } else {
-                left.binary(op, rhs)?
-            };
-            lhs = Operand::Number(result);
+        self.push(Item::number(result))
+    }
+
+    fn push(&mut self, item: Item<'a>) -> Result<()> {
+        // zsh's STACKSZ
+        if self.stack.len() == 100 {
+            return Err(Fault::error("stack overflow"));
         }
-        Ok(lhs)
+        self.stack.push(item);
+        Ok(())
+    }
+
+    /// The value of the last entry, read now if it was not before.
+    fn top(&mut self) -> Result<Number> {
+        let item = self.stack.last_mut().expect("an operand");
+        if let Some(n) = item.value {
+            return Ok(n);
+        }
+        let place = item.place.expect("an entry without a value has a place");
+        let read = self.shell.read_place(place)?;
+        let (slot, n) = match read {
+            Some((slot, n)) => (Some(slot), n),
+            None if self.option(opt!("nounset")) => {
+                return Err(Fault::error(format!("{place}: parameter not set")));
+            }
+            None => (None, Int(0)),
+        };
+        let n = self.forced(n);
+        let item = self.stack.last_mut().expect("an operand");
+        item.slot = slot;
+        item.value = Some(n);
+        Ok(n)
+    }
+
+    fn pop(&mut self) -> Result<(Item<'a>, Number)> {
+        let n = self.top()?;
+        Ok((self.stack.pop().expect("an operand"), n))
+    }
+
+    /// zsh's setmathvar. Gives the value of the assignment.
+    fn store(&mut self, item: &Item<'a>, n: Number) -> Result<Number> {
+        let Some(place) = item.place else {
+            return Err(bad("lvalue required"));
+        };
+        if self.quiet > 0 {
+            return Ok(n);
+        }
+        match &item.slot {
+            // The parameter was read, so it is the same place again.
+            Some(slot) => {
+                self.shell.write_place(&slot.target, n, true)?;
+                Ok(n)
+            }
+            None => self.shell.set_place(place, n),
+        }
+    }
+}
+
+fn negated(n: Number) -> Number {
+    match n {
+        Float(f) => Float(-f),
+        Int(i) => Int(i.wrapping_neg()),
+    }
+}
+
+/// How far the bracket at the start of a text reaches, and whether it is
+/// closed there.
+fn enclosed(text: &str) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    let close = if bytes[0] == b'[' { b']' } else { b')' };
+    let (mut at, mut level) = (1, 1);
+    while at < bytes.len() && level > 0 {
+        if bytes[at] == bytes[0] {
+            level += 1;
+        } else if bytes[at] == close {
+            level -= 1;
+        } else if bytes[at] == b'\\' && at + 1 < bytes.len() {
+            at += 1;
+        }
+        at += 1;
+    }
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    (at, level == 0)
+}
+
+/// A name and its subscript, which is an error without its bracket.
+fn place_parts(place: &str) -> (&str, Option<Result<&str>>) {
+    let Some(at) = place.find('[') else {
+        return (place, None);
+    };
+    let (end, closed) = enclosed(&place[at..]);
+    let index = if closed && end > 2 && at + end == place.len() {
+        Ok(&place[at + 1..place.len() - 1])
+    } else {
+        Err(Fault::error("invalid subscript"))
+    };
+    (&place[..at], Some(index))
+}
+
+impl Shell<'_> {
+    fn math_text_value(&mut self, bytes: &[u8]) -> Result<Number> {
+        match compiled::decimal(bytes) {
+            Some(n) => Ok(Int(n)),
+            None => self.math(&String::from_utf8_lossy(bytes)),
+        }
+    }
+
+    /// Report an error and go on. zsh forgets an error when it begins to read
+    /// the next subscript.
+    pub(super) fn forget(&mut self, error: Fault) {
+        let notice = Fault {
+            ends_list: false,
+            ..error
+        };
+        let line = self.line;
+        self.math_notices.push((notice, line));
+    }
+
+    /// Print what `forget` was given. The command knows where to.
+    #[inline]
+    pub(super) fn math_notices(&mut self, fds: &Descriptors) {
+        if !self.math_notices.is_empty() {
+            for (notice, line) in std::mem::take(&mut self.math_notices) {
+                self.report_at(notice, fds, line);
+            }
+        }
+    }
+
+    /// Whether `place` has a subscript that zsh would read.
+    fn has_subscript(&mut self, place: &str) -> bool {
+        let (name, index) = place_parts(place);
+        index.is_some() && self.get(name).is_some()
+    }
+
+    /// Look at a parameter without a copy of it, when it is an ordinary one.
+    fn math_parameter<T>(&self, name: &str, look: impl Fn(&params::Parameter) -> T) -> T {
+        match self.variables.get(name) {
+            Some(p) if p.stands_alone() && own::plain_name(name) => look(p),
+            _ => look(&self.current(name)),
+        }
+    }
+
+    /// Read a parameter, zsh's getmathparam. None when it has no value; its
+    /// subscript is then not worked out.
+    fn read_place(&mut self, place: &str) -> Result<Option<(Slot, Number)>> {
+        let (name, index) = place_parts(place);
+        let slot = |target: String| Slot { target };
+        if index.is_none()
+            && let Some(n) = self.math_parameter(name, |p| p.numeric_value)
+        {
+            return Ok(Some((slot(name.into()), n)));
+        }
+        let ksh = self.options.contains_id(opt!("ksharrays"));
+        let fds = Descriptors::new();
+        let simple = |index: &str| {
+            !matches!(index, "@" | "*")
+                && !subscript::has_flags(index)
+                && params::subscript_range(index).is_none()
+        };
+        if let Some(Ok(index)) = index
+            && simple(index)
+            && own::plain_name(name)
+            && self.variables.get(name).is_some_and(|p| {
+                p.stands_alone() && matches!(p.data, Data::Array(_)) && p.numeric_value.is_none()
+            })
+        {
+            let n = i64::from(self.integer(index, &fds)? as i32);
+            let element = match self.variables.get(name).map(|p| &p.data) {
+                Some(Data::Array(values)) => {
+                    let zero = self.options.contains_id(opt!("kshzerosubscript"));
+                    let at = match n {
+                        0.. if ksh => n,
+                        0 if !zero => i64::MAX,
+                        0 => 0,
+                        1.. => n - 1,
+                        _ => n.saturating_add(values.len() as i64),
+                    };
+                    let value = usize::try_from(at).ok().and_then(|at| values.get(at));
+                    value.cloned().unwrap_or_default()
+                }
+                _ => vec![],
+            };
+            let value = self.math_text_value(&element)?;
+            return Ok(Some((slot(format!("{name}[{n}]")), value)));
+        }
+        let data = self.get(name);
+        self.autoload_result()?;
+        let Some(data) = data else {
+            return Ok(None);
+        };
+        let Some(index) = index else {
+            let bytes = match data {
+                Data::Array(values) if ksh => values.into_iter().next().unwrap_or_default(),
+                data => data.scalar(),
+            };
+            let n = self.math_text_value(&bytes)?;
+            return Ok(Some((slot(name.into()), n)));
+        };
+        let index = index?;
+        let mut target = place.to_owned();
+        let value = if matches!(index, "@" | "*") {
+            data
+        } else if let Data::Association(map) = &data {
+            if subscript::has_flags(index) {
+                self.subscript(data, index, &fds)?.unwrap_or_default()
+            } else {
+                let key = self.association_key(index, &fds)?;
+                // A key that would be read in another way is worked out again.
+                let plain = |b: &u8| b.is_ascii_alphanumeric() || b"_.-+:/, ".contains(b);
+                if !key.is_empty() && key.iter().all(plain) {
+                    target = format!("{name}[{}]", String::from_utf8_lossy(&key));
+                }
+                Data::Scalar(map.get(&key).cloned().unwrap_or_default())
+            }
+        } else if simple(index) {
+            let n = (self.integer(index, &fds)? as i32).to_string();
+            target = format!("{name}[{n}]");
+            // Working out the subscript may have changed the parameter.
+            let data = self.get(name).unwrap_or_default();
+            self.subscript(data, &n, &fds)?.unwrap_or_default()
+        } else {
+            let reach = self.reach(&data, index, subscript::Want::Default, &fds)?;
+            target = format!("{name}[{}]", reach.text(ksh));
+            let value = reach.read(&data).unwrap_or_default();
+            if reach.is_number() {
+                let found = self.math_text_value(&value.scalar())?;
+                return Ok(Some((slot(target), found)));
+            }
+            value
+        };
+        let n = match self.math_parameter(name, |p| p.numeric_value) {
+            Some(n) => n,
+            None => self.math_text_value(&value.scalar())?,
+        };
+        Ok(Some((slot(target), n)))
+    }
+
+    /// Assign to a parameter that was not read before, zsh's setnparam. The
+    /// result has the type of the parameter.
+    fn set_place(&mut self, place: &str, n: Number) -> Result<Number> {
+        self.write_place(place, n, false)?;
+        let name = place.split('[').next().unwrap_or(place);
+        Ok(match self.math_parameter(name, |p| p.number) {
+            params::Numeric::None => n,
+            params::Numeric::Integer(_) => Int(n.integer()),
+            params::Numeric::Fixed(_) | params::Numeric::Scientific(_) => Float(n.float()),
+        })
+    }
+
+    /// Put a number into a parameter. One that was `read` before keeps its
+    /// type; an array that was not becomes a number.
+    fn write_place(&mut self, place: &str, n: Number, read: bool) -> Result<()> {
+        let whole = !place.contains('[');
+        // zsh setnparam: an arithmetic assignment that creates the
+        // parameter warns once it holds its value.
+        let created = whole && self.creates_global(place);
+        if whole && self.sets_nested(place) {
+            let fds = self.math_fds.clone();
+            self.warn_function(
+                &format!("numeric parameter {place} set in enclosing scope"),
+                &fds,
+            );
+        }
+        let ksh = self.options.contains_id(opt!("ksharrays"));
+        let kind = if whole { self.get(place) } else { None };
+        let mut data = None;
+        let renew = match kind {
+            _ if !whole => false,
+            None => !self.options.contains_id(opt!("posixidentifiers")),
+            Some(Data::Association(_)) if read => {
+                // zsh has no way to write a number to one.
+                return if self.current(place).readonly {
+                    Err(Fault::read_only(place))
+                } else {
+                    Ok(())
+                };
+            }
+            Some(Data::Array(_)) if read && !ksh => {
+                data = Some(vec![]);
+                false
+            }
+            Some(Data::Array(_)) => !ksh && self.current(place).tied_to.is_none(),
+            Some(Data::Association(_)) => {
+                let p = self.current(place);
+                !ksh && !p.live && p.database.is_none()
+            }
+            Some(Data::Scalar(_)) => false,
+        };
+        if renew {
+            let mut p = self.current(place);
+            if p.readonly {
+                return Err(Fault::read_only(place));
+            }
+            p.data = Data::default();
+            p.number = match n {
+                Int(_) => params::Numeric::Integer(FORMAT.get().base.unwrap_or(10)),
+                Float(_) => params::Numeric::Fixed(params::DEFAULT_FLOAT_PRECISION),
+            };
+            self.store_param(place, p, &Descriptors::new())?;
+        }
+        let typed = whole && self.math_parameter(place, |p| p.number != params::Numeric::None);
+        let text = if !typed {
+            FORMAT.get().text(self, n)
+        } else {
+            n.exact_text()
+        };
+        let data = match data {
+            Some(mut words) => {
+                words.push(text.into_bytes());
+                Data::Array(words)
+            }
+            None => Data::Scalar(text.into_bytes()),
+        };
+        self.assign_as(place, data, false, &Descriptors::new(), None)?;
+        if created && self.get(place).is_some() {
+            let fds = self.math_fds.clone();
+            self.warn_create_global(place, &fds);
+        }
+        Ok(())
+    }
+
+    /// The code of the first character of a parameter, for `#name`.
+    fn character_code(&mut self, place: &str) -> Result<i64> {
+        let (name, index) = place_parts(place);
+        let mut value = self.get(name).unwrap_or_default();
+        if let Some(index) = index {
+            value = self
+                .subscript(value, index?, &Descriptors::new())?
+                .unwrap_or_default();
+        }
+        let bytes = value.scalar();
+        let first = bytes.first().copied().unwrap_or(0);
+        let code = if self.options.contains_id(opt!("multibyte")) {
+            bytes
+                .utf8_chunks()
+                .next()
+                .and_then(|chunk| chunk.valid().chars().next())
+                .map_or(u32::from(first), u32::from)
+        } else {
+            u32::from(first)
+        };
+        Ok(i64::from(code))
+    }
+
+    /// `name(arguments)` as written, zsh's callmathfunc.
+    fn call_from_text(&mut self, call: &str) -> Result<Number> {
+        let (name, inside) = call.split_once('(').expect("a call has a parenthesis");
+        let mut rest = match inside.char_indices().next_back() {
+            Some((last, _)) => &inside[..last],
+            None => inside,
+        };
+        let own = self.math_functions.contains_key(name);
+        if !own {
+            let known = self.modules.resolve('f', name);
+            self.autoload_result()?;
+            if !known {
+                return Err(Fault::error(format!("unknown function: {name}")));
+            }
+        }
+        if self.takes_text(name) {
+            let argument = crate::word::bytes(rest, self.encoding);
+            return if own {
+                self.call_math(name, &[argument], call)
+            } else if name == "length" {
+                // zsh/example math_length: the bytes of the argument's text.
+                Ok(Int(argument.len() as i64))
+            } else {
+                self.rand48(rest.trim())
+            };
+        }
+        rest = blank_start(rest);
+        let mut arguments = vec![];
+        while !rest.is_empty() {
+            let (n, left, more) = self.math_level(rest, ARGUMENT)?;
+            arguments.push(n);
+            rest = left;
+            if !more {
+                break;
+            }
+        }
+        leftover(rest)?;
+        if !own {
+            return self.math_function(name, &arguments, call);
+        }
+        let texts: Vec<_> = arguments.iter().map(|n| n.text().into_bytes()).collect();
+        self.call_math(name, &texts, call)
+    }
+
+    /// One evaluation, zsh's mathevall: the value, what is left of the text
+    /// and whether a comma ended it.
+    fn math_level<'t>(&mut self, text: &'t str, min: u8) -> Result<(Number, &'t str, bool)> {
+        // Each active user function suspends one evaluation. Its recursion is
+        // bounded by FUNCNEST independently of recursive parameter values.
+        if self.math_depth - self.math_calls >= MATH_LEVELS {
+            return Err(recursion(text));
+        }
+        #[cfg(test)]
+        EXPRESSION_PARSES.set(EXPRESSION_PARSES.get() + 1);
+        let depth = self.math_depth;
+        self.math_depth += 1;
+        let c = self.options.contains_id(opt!("cprecedences"));
+        let result = own_base(depth, || {
+            let mut machine = Machine {
+                rest: text,
+                shell: self,
+                c,
+                unary: true,
+                quiet: 0,
+                token: Token::End,
+                stack: vec![],
+                depth: 0,
+            };
+            machine.run(min)?;
+            if machine.token == Token::Close {
+                return Err(bad("unexpected ')'"));
+            }
+            let n = if machine.stack.is_empty() {
+                Int(0)
+            } else {
+                machine.top()?
+            };
+            Ok((n, machine.rest, machine.token == Token::Binary(",")))
+        });
+        self.math_depth -= 1;
+        if let Ok((n, ..)) = result {
+            self.last_math = n;
+        }
+        result
+    }
+}
+
+/// How deep values of parameters can name other parameters.
+const MATH_LEVELS: usize = 48;
+
+fn recursion(text: &str) -> Fault {
+    Fault::error(format!("math recursion limit exceeded: {text}"))
+}
+
+/// What zsh's matheval says about text that no token could be made of.
+fn leftover(rest: &str) -> Result<()> {
+    match rest.chars().next() {
+        Some(c) => Err(bad(&format!("invalid character: {c}"))),
+        None => Ok(()),
     }
 }
 impl Shell<'_> {
@@ -853,18 +1417,18 @@ impl Shell<'_> {
         if let Some(result) = self.kept(expr, true) {
             return result;
         }
-        self.expand_math(expr, fds).map(|(value, _)| value)
+        self.expand_math(expr, fds)
     }
 
     pub(super) fn math_text(&mut self, expr: &str, fds: &Descriptors) -> Result<String> {
-        let (value, format) = match self.kept(expr, true) {
-            Some(result) => (result?, OutputFormat::default()),
+        let value = match self.kept(expr, true) {
+            Some(result) => result?,
             None => self.expand_math(expr, fds)?,
         };
-        Ok(format.text(self, value))
+        Ok(FORMAT.get().text(self, value))
     }
 
-    fn expand_math(&mut self, expr: &str, fds: &Descriptors) -> Result<(Number, OutputFormat)> {
+    fn expand_math(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
         if !expr
             .bytes()
             .any(|b| matches!(b, b'$' | b'`' | b'"' | b'\'' | b'\\'))
@@ -904,7 +1468,7 @@ impl Shell<'_> {
             .map(|field| field.bytes)
             .collect::<Vec<_>>()
             .join(&b' ');
-        self.math_output(&String::from_utf8_lossy(&bytes))
+        self.math(&String::from_utf8_lossy(&bytes))
     }
     /// Whether a math function takes its argument as text.
     fn takes_text(&self, name: &str) -> bool {
@@ -925,6 +1489,7 @@ impl Shell<'_> {
         }
         let handler = func.handler.clone();
         let fds = self.math_fds.clone();
+        self.math_notices(&fds);
         self.math_calls += 1;
         self.eval_context.push("math".into());
         let result = self.call_function_as(&handler, name.as_bytes(), args, &fds);
@@ -934,34 +1499,10 @@ impl Shell<'_> {
         Ok(self.last_math)
     }
     pub fn math(&mut self, text: &str) -> Result<Number> {
-        self.math_output(text).map(|(value, _)| value)
-    }
-
-    /// The number in a subscript, which cannot be left out.
-    pub(super) fn math_argument(&mut self, text: &str) -> Result<Number> {
-        let operand = skip(text);
-        let multibyte = self.options.contains_id(opt!("multibyte"));
-        if text.is_empty() {
-            return Err(bad("empty string"));
-        }
-        if operand.starts_with(['\'', '\\', '`']) {
-            return Err(expected("operand", operand, multibyte));
-        }
-        if operand.is_empty() {
-            let quotes = text.trim_start_matches(char::is_whitespace);
-            return Err(if quotes.is_empty() {
-                bad("operand expected at end of string")
-            } else {
-                expected("operand", quotes, multibyte)
-            });
-        }
-        self.math(text)
-    }
-
-    fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         if let Some(value) = compiled::decimal(text.as_bytes()) {
             if self.math_depth == 0 {
                 set_last_base(None);
+                FORMAT.set(OutputFormat::PLAIN);
             }
             let number = if self.options.contains_id(opt!("forcefloat")) {
                 Float(value as f64)
@@ -969,85 +1510,38 @@ impl Shell<'_> {
                 Int(value)
             };
             self.last_math = number;
-            return Ok((number, OutputFormat::default()));
+            return Ok(number);
         }
         if let Some(result) = self.kept(text, false) {
-            return result.map(|number| (number, OutputFormat::default()));
+            return result;
         }
         self.parse_math(text)
     }
 
-    fn parse_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
-        own_base(self.math_depth, || self.parse_own_math(text))
+    /// The number in a subscript, which cannot be left out. zsh does not look
+    /// at what stands behind it.
+    pub(super) fn math_argument(&mut self, text: &str) -> Result<Number> {
+        if text.is_empty() {
+            return Err(bad("empty string"));
+        }
+        if compiled::decimal(text.as_bytes()).is_some() {
+            return self.math(text);
+        }
+        if !text.contains(',')
+            && let Some(result) = self.kept(text, false)
+        {
+            return result;
+        }
+        Ok(self.math_level(text, ARGUMENT)?.0)
     }
 
-    fn parse_own_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
-        let trimmed = text.trim_matches(blank);
-        if trimmed.is_empty() {
-            let zero = if self.options.contains_id(opt!("forcefloat")) {
-                Float(0.0)
-            } else {
-                Int(0)
-            };
-            return Ok((zero, OutputFormat::default()));
+    fn parse_math(&mut self, text: &str) -> Result<Number> {
+        if self.math_depth == 0 {
+            FORMAT.set(OutputFormat::PLAIN);
         }
-        // Each active user function suspends one parser. Its recursion is
-        // bounded by FUNCNEST independently of recursive parameter values.
-        if self.math_depth - self.math_calls >= 48 {
-            return Err(bad("recursive parameter value"));
-        }
-        // Numeric assignments often feed decimal text back into arithmetic.
-        // The parser still handles octal, overflow and every compound expression.
-        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-        if digits.starts_with(|c: char| c.is_ascii_digit())
-            && !(digits.starts_with('0') && self.options.contains_id(opt!("octalzeroes")))
-            && let Ok(value) = trimmed.parse::<i64>()
-        {
-            let number = if self.options.contains_id(opt!("forcefloat")) {
-                Float(value as f64)
-            } else {
-                Int(value)
-            };
-            self.last_math = number;
-            return Ok((number, OutputFormat::default()));
-        }
-        self.math_depth += 1;
-        let result = (|| {
-            let c = self.options.contains_id(opt!("cprecedences"));
-            #[cfg(test)]
-            EXPRESSION_PARSES.set(EXPRESSION_PARSES.get() + 1);
-            if let Some(e) = invalid_character(trimmed) {
-                return Err(e);
-            }
-            let mut p = Parser {
-                rest: text,
-                shell: self,
-                c,
-                format: OutputFormat::default(),
-            };
-            let v = p.expr(1, true, 0)?;
-            p.rest = skip(p.rest);
-            if let Some(e) = invalid_character(p.rest) {
-                return Err(e);
-            }
-            if !p.rest.is_empty() {
-                let rest = p.rest;
-                return Err(if rest.starts_with(':') {
-                    p.stray_colon(0)
-                } else if rest.starts_with(')') {
-                    bad("unexpected ')'")
-                } else {
-                    expected("operator", rest, p.multibyte())
-                });
-            }
-            let v = p.resolve(v, true)?;
-            Ok((p.value(&v, true)?, p.format))
-        })();
-        self.math_depth -= 1;
-        if let Ok((number, _)) = result {
-            self.last_math = number;
-        }
-        result
+        let (number, rest, _) = self.math_level(text, WHOLE)?;
+        leftover(rest)?;
+        Ok(number)
     }
 }
 
