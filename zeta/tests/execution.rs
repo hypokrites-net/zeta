@@ -56,6 +56,38 @@ fn subshell_signal_targets() {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+/// `read` takes a file in pieces. A trap that runs in the middle of it finds
+/// the file where the bytes taken so far end, and `read` goes on after what
+/// the trap took.
+#[cfg(unix)]
+#[test]
+fn a_trap_reads_on_where_the_interrupted_read_is() {
+    let dir = tempdir().unwrap();
+    let output = shell_command()
+        .args([
+            "-fc",
+            r#"
+            { repeat 40000 print -n 0123456789; print } > long
+            integer good
+            for turn in 1 2 3 4 5 6 7 8; do
+                x= first=1
+                trap '(( first )) && { first=0; read -u3 -k 7 x }' USR1
+                exec 3< long
+                { sleep 0.00$turn; kill -USR1 $$ } &
+                read -u3 a
+                wait
+                (( ${#a} + ${#x} == 400000 || ${#a} == 400000 )) && (( good++ ))
+                [[ $a$x = *([^0-9])* ]] && print other
+            done
+            print $good
+            "#,
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n", "{output:?}");
+}
+
 fn shell_command() -> Command {
     thread_local! { static HOME: tempfile::TempDir = tempdir().unwrap(); }
     HOME.with(|home| {

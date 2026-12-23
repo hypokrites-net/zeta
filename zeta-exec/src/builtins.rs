@@ -6261,9 +6261,20 @@ impl Shell<'_> {
                 .flatten()
         });
         let mut buffered_line = false;
+        let mut ahead = input.and_then(platform::ReadAhead::new);
         while count.is_none_or(|n| chars < n) {
             let mut b = [0];
-            if let Some(input) = input
+            if ahead.is_some() {
+                // A file is always ready. A trap may read from it too.
+                if self.polls_signals() && self.signal_ready() {
+                    drop(ahead.take());
+                    self.pending_signals(fds);
+                    if self.jump.is_some() {
+                        return Ok(self.last);
+                    }
+                    ahead = input.and_then(platform::ReadAhead::new);
+                }
+            } else if let Some(input) = input
                 && !buffered_line
                 && (self.polls_signals() || timeout.is_some())
             {
@@ -6284,7 +6295,12 @@ impl Shell<'_> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let result = if let Some(mut file) = input {
+            let result = if let Some(ahead) = &mut ahead {
+                ahead.byte().map(|byte| {
+                    b[0] = byte.unwrap_or_default();
+                    usize::from(byte.is_some())
+                })
+            } else if let Some(mut file) = input {
                 #[cfg(windows)]
                 if let Some(line) = &mut silent_line {
                     match line.read_byte(file) {
@@ -6367,6 +6383,7 @@ impl Shell<'_> {
             }
             escaped = false;
         }
+        drop(ahead);
         if query {
             let yes = matches!(&*bytes, b"y" | b"Y");
             bytes = if yes { b"y".into() } else { b"n".into() };

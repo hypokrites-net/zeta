@@ -396,6 +396,59 @@ impl IntoIterator for Descriptors {
     }
 }
 
+/// Reads a regular file byte by byte without a system call for each. Whoever
+/// shares the file finds its position after the last byte taken, once this is
+/// dropped.
+pub(crate) struct ReadAhead<'a> {
+    file: &'a File,
+    /// Where `bytes` begin in the file.
+    start: u64,
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl<'a> ReadAhead<'a> {
+    /// None for what is no plain file with bytes to come. The files of /proc
+    /// have no size, and some give one byte when asked for one.
+    pub(crate) fn new(file: &'a File) -> Option<Self> {
+        let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
+        let start = io::Seek::stream_position(&mut { file }).ok()?;
+        (start < meta.len()).then(|| Self {
+            file,
+            start,
+            bytes: Vec::new(),
+            used: 0,
+        })
+    }
+
+    /// The next byte. None at the end of the file.
+    pub(crate) fn byte(&mut self) -> io::Result<Option<u8>> {
+        if self.used == self.bytes.len() {
+            let size = if self.bytes.is_empty() { 512 } else { 8192 };
+            let mut bytes = vec![0; size];
+            let start = self.start + self.used as u64;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(self.file, &mut bytes, start)?;
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(self.file, &mut bytes, start)?;
+            bytes.truncate(n);
+            if n == 0 {
+                return Ok(None);
+            }
+            (self.start, self.bytes, self.used) = (start, bytes, 0);
+        }
+        self.used += 1;
+        Ok(Some(self.bytes[self.used - 1]))
+    }
+}
+
+impl Drop for ReadAhead<'_> {
+    fn drop(&mut self) {
+        let position = self.start + self.used as u64;
+        let _ = io::Seek::seek(&mut self.file, io::SeekFrom::Start(position));
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FileOpen {
     pub read: bool,
