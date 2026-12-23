@@ -3788,6 +3788,37 @@ mod fresh_shell {
     }
 
     #[test]
+    fn repeated_arithmetic_reads_and_stores_a_default() {
+        for (script, want) in [
+            (
+                "for i in 1 2 3; do (( x = LISTMAX + i )); done; print $x",
+                "103\n",
+            ),
+            (
+                "for i in 1 2 3; do (( LISTMAX += 1 )); done; print $LISTMAX ${(t)LISTMAX}",
+                "103 integer\n",
+            ),
+            (
+                "for i in 1 2 3; do (( LISTMAX = 2.5 )); done; print $LISTMAX",
+                "2\n",
+            ),
+        ] {
+            assert_eq!(run(script), want, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_default_is_among_the_names_of_the_shell() {
+        let out = run(
+            "print ${(k)parameters[(I)(LISTMAX|signals|NULLCMD)]}; unset -m 'LIST*'; print ${+LISTMAX}${parameters[LISTMAX]}",
+        );
+        let mut names: Vec<_> = out.lines().next().unwrap().split(' ').collect();
+        names.sort_unstable();
+        assert_eq!(names, ["LISTMAX", "NULLCMD", "signals"]);
+        assert_eq!(out.lines().nth(1), Some("0"));
+    }
+
+    #[test]
     fn inherited_values_and_lazy_account_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let state = runtime_from_environment("zsh", dir.path().into(), &[], Default::default());
