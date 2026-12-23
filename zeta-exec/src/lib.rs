@@ -2615,7 +2615,7 @@ impl<'a> Shell<'a> {
         let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
-        let token = command_token(cmd);
+        let mut token = command_token(cmd);
         if let Some(line) = token.and_then(|w| self.source_line(w)) {
             self.line = line;
         }
@@ -2634,9 +2634,19 @@ impl<'a> Shell<'a> {
         let outer_redirections = std::mem::take(&mut self.command_redirections);
         let assignment_redirects = !cmd.redirections.is_empty() && assignment_only(cmd);
         let result = (|| {
+            // Setup faults belong to the shell at the start of the command.
+            // Once setup succeeds, command diagnostics use the new descriptors.
+            let inherited = (pipe_err || !cmd.redirections.is_empty()).then(|| io.fds.clone());
+            let mut setup_failed = |io: &mut Redirections| {
+                if let Some(fds) = &inherited {
+                    io.fds.clone_from(fds);
+                }
+                token = Some(cmd.source);
+            };
             if assignment_redirects {
                 self.isolate_early();
-                io.apply(self, &cmd.redirections)?;
+                io.apply(self, &cmd.redirections)
+                    .inspect_err(|_| setup_failed(&mut io))?;
                 self.command_redirections.clone_from(&io.changed);
                 if self.math_needs_fds() {
                     self.math_fds = io.fds.clone();
@@ -2742,6 +2752,7 @@ impl<'a> Shell<'a> {
                         ..error
                     });
                     applied.inspect_err(|_| {
+                        setup_failed(&mut io);
                         if self.options.contains_id(opt!("posixbuiltins"))
                             && !self.options.contains_id(opt!("interactive"))
                             && words
@@ -2755,8 +2766,9 @@ impl<'a> Shell<'a> {
                 }
             }
             if pipe_err {
-                io.pipe_stderr()?;
+                io.pipe_stderr().inspect_err(|_| setup_failed(&mut io))?;
             }
+            drop(inherited);
             if let Some(prepared) = &words
                 && prepared.exec.is_some()
                 && prepared.words.is_empty()
