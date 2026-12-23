@@ -190,7 +190,7 @@ impl<'a> Flags<'a> {
 }
 
 /// Control characters of a listed line as nicezputs of Src/utils.c shows them.
-fn nice_line(line: &[u8]) -> Vec<u8> {
+pub(super) fn nice_line(line: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(line.len());
     for chunk in line.utf8_chunks() {
         for c in chunk.valid().chars() {
@@ -369,6 +369,14 @@ impl Shell<'_> {
             }
             None => Now { line: 0, newest },
         }
+    }
+    /// What `$history` lists: the current event is not in it.
+    pub(super) fn earlier_events(&self) -> impl DoubleEndedIterator<Item = &history::Entry> {
+        let newest = self.history_number();
+        self.history
+            .entries()
+            .iter()
+            .filter(move |event| (event.number as i64) < newest)
     }
     pub(super) fn history_number(&self) -> i64 {
         self.history_now().newest

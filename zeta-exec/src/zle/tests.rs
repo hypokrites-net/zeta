@@ -1043,6 +1043,7 @@ fn plugin_session(home: &std::path::Path) -> Interactive {
     env.set("ZETA_NO_CACHE", "1".as_ref());
     *s.shell = crate::runtime_from_environment("zsh", home.into(), &[], env);
     s.shell.options.insert("interactive");
+    s.shell.options.insert("shinstdin");
     s.shell.options.insert("hashdirs");
     s
 }

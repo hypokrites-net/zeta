@@ -229,8 +229,8 @@ fn history_scans_follow_event_order_across_decimal_boundaries() {
         print -r -- ${(k)history[(r)pick *]} ${history[9]}
         print -r -- ${#history[(R)absent*]}"#,
         0,
-        "11 10 9 8 7 6 5 4 3 2 1\n\
-         unrelated pick new pick middle noise8 noise7 noise6 noise5 noise4 noise3 noise2 pick old\n\
+        "10 9 8 7 6 5 4 3 2 1\n\
+         pick new pick middle noise8 noise7 noise6 noise5 noise4 noise3 noise2 pick old\n\
          10 9 1\n10 pick new 9 pick middle 1 pick old\n\
          pick new pick middle pick old\n10 pick middle\n0\n",
     );
@@ -239,7 +239,7 @@ fn history_scans_follow_event_order_across_decimal_boundaries() {
 #[test]
 fn history_pattern_selects_the_newest_matching_entry() {
     expect(
-        r#"zmodload zsh/parameter; print -rs -- 'echo one'; print -rs -- 'echo two'
+        r#"zmodload zsh/parameter; print -rs -- 'echo one'; print -rs -- 'echo two'; print -s now
         print -r -- "${history[(r)echo *]}" "${history[(r)missing]:-absent}""#,
         0,
         "echo two absent\n",
@@ -1284,11 +1284,10 @@ fn test_builtin_respects_groups_precedence_and_input_limits() {
         0,
         "yes\n1\n",
     );
-    let chain = "x -a ".repeat(2048);
+    let chain = "x -a ".repeat(8192);
     expect(&format!("test {chain}x && print wide"), 0, "wide\n");
     for code in [
         format!("test {}x {}", "'(' ".repeat(257), "')' ".repeat(257)),
-        format!("test {}x", "x -a ".repeat(8192)),
         "test '(' x ')' ')'".to_owned(),
     ] {
         let (status, _, err) = eval(&code);

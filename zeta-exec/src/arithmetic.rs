@@ -464,6 +464,14 @@ impl<'a> Parser<'a, '_, '_> {
                         .shell
                         .subscript(value, sub, &Descriptors::new())?
                         .unwrap_or_default();
+                } else if self.shell.options.contains_id(opt!("ksharrays")) {
+                    value = match value {
+                        Data::Array(items) => {
+                            Data::Scalar(items.into_iter().next().unwrap_or_default())
+                        }
+                        Data::Association(table) => self.shell.implicit_element(&table),
+                        scalar => scalar,
+                    };
                 }
                 let bytes = value.scalar();
                 self.shell.math(&String::from_utf8_lossy(&bytes))

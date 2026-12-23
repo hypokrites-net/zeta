@@ -2766,7 +2766,10 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<bool> {
         if self.editor.as_ref().is_none_or(|e| e.matches.is_none()) {
-            return Ok(false);
+            self.abort_expansion();
+            return Err(Fault::error(
+                "condition can only be used in completion function",
+            ));
         }
         if matches!(name, "after" | "between") {
             let (start, end) = match (name, args) {

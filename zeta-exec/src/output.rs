@@ -734,11 +734,10 @@ impl Shell<'_> {
                     + 2;
                 (cols, width)
             } else {
+                // Without a terminal COLUMNS is 0, and each word has a line.
                 let screen = String::from_utf8_lossy(&self.current("COLUMNS").data.scalar())
                     .parse::<usize>()
-                    .ok()
-                    .filter(|&n| n != 0)
-                    .unwrap_or(80);
+                    .unwrap_or(0);
                 let cell = widths.iter().max().copied().unwrap_or(0) + 2;
                 ((screen.saturating_add(1) / cell).max(1), cell)
             };

@@ -1042,9 +1042,7 @@ impl Shell<'_> {
             }
             "keymaps" => Data::Array(self.keymaps.names().map(|s| s.as_bytes().into()).collect()),
             "history" => Data::association(
-                self.history
-                    .entries()
-                    .iter()
+                self.earlier_events()
                     .map(|e| (e.number.to_string().into_bytes(), e.command.clone()))
                     .collect(),
             ),

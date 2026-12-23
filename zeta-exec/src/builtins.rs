@@ -1298,6 +1298,37 @@ impl Shell<'_> {
         }) && self.modules.available('b', "private")
     }
 
+    /// `unset -m`: the error of one that may not go ends the script, and leaves
+    /// the status alone.
+    fn unset_matching(&mut self, patterns: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut found = false;
+        let mut status = 0;
+        for source in patterns {
+            let Ok(pattern) = self.compile_pattern(source) else {
+                let text = String::from_utf8_lossy(source);
+                self.warn_builtin("unset", format!("bad pattern : {text}"), fds);
+                status = 1;
+                continue;
+            };
+            let names = self
+                .parameter_names()
+                .into_iter()
+                .filter(|name| pattern.matches(name.as_bytes()))
+                .map(String::from)
+                .collect::<Vec<_>>();
+            found |= !names.is_empty();
+            for name in names {
+                self.unset_parameter(&name, None, fds)
+                    .map_err(|error| Fault {
+                        code: 0,
+                        ends_list: true,
+                        ..error
+                    })?;
+            }
+        }
+        Ok(if found { status } else { 1 })
+    }
+
     fn unset_parameter(
         &mut self,
         name: &str,
@@ -2897,6 +2928,20 @@ impl Shell<'_> {
                 }
             }
             let readonly = kind == "readonly" || flags.contains('r');
+            if target != name && (readonly || numeric_declaration) && p.reference_depth.is_none() {
+                return Err(Fault {
+                    ends_list: true,
+                    builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                    ..Fault::error(format!(
+                        "{target}: {}",
+                        if readonly {
+                            "can't create readonly array elements"
+                        } else {
+                            "inconsistent array element or slice assignment"
+                        }
+                    ))
+                });
+            }
             if p.readonly
                 && !special
                 && (value.is_some()
@@ -2945,6 +2990,14 @@ impl Shell<'_> {
                     Numeric::Scientific(_) => remove.contains('E') || integer_declaration,
                     Numeric::None => numeric_declaration,
                 };
+            // Another type starts afresh.
+            if changes_type && value.is_none() && special_type.is_none() && p.tied_to.is_none() {
+                if numeric_declaration && !matches!(p.data, Data::Scalar(_)) {
+                    p.data = Data::Scalar(b"0".into());
+                } else if flags.contains('a') && matches!(p.data, Data::Association(_)) {
+                    p.data = Data::Array(Vec::new());
+                }
+            }
             p.hide_attribute =
                 (flags.contains('h') || p.hide_attribute && !changes_type) && !remove.contains('h');
             if flags.contains('n') {
@@ -3678,33 +3731,20 @@ impl Shell<'_> {
                 let mut args = args;
                 while let Some((flag, rest)) = args.split_first() {
                     match flag.as_slice() {
-                        b"-n" => indirect = false,
-                        b"-m" => patterns = true,
-                        b"-v" => {}
                         b"--" => {
                             args = rest;
                             break;
+                        }
+                        [b'-', letters @ ..] if !letters.is_empty() => {
+                            indirect &= !letters.contains(&b'n');
+                            patterns |= letters.contains(&b'm');
                         }
                         _ => break,
                     }
                     args = rest;
                 }
-                let targets;
                 if patterns {
-                    let patterns = args
-                        .iter()
-                        .map(|s| self.compile_pattern(s))
-                        .collect::<Result<Vec<_>>>()?;
-                    targets = self
-                        .parameter_names()
-                        .into_iter()
-                        .filter(|name| patterns.iter().any(|p| p.matches(name.as_bytes())))
-                        .map(|name| name.as_bytes().to_vec())
-                        .collect::<Vec<_>>();
-                    if targets.is_empty() {
-                        return Ok(1);
-                    }
-                    args = &targets;
+                    return self.unset_matching(args, fds);
                 }
                 for arg in args {
                     let n = String::from_utf8_lossy(arg);
@@ -3712,10 +3752,7 @@ impl Shell<'_> {
                         .split_once('[')
                         .map_or((&*n, None), |(n, i)| (n, i.strip_suffix(']')));
                     let open = index.is_none() && name.len() != n.len();
-                    if open
-                        || !params::nameable(name)
-                        || !zeta_lex::base_identifier(name) && !patterns
-                    {
+                    if open || !params::nameable(name) || !zeta_lex::base_identifier(name) {
                         self.abort_expansion();
                         return Err(Fault {
                             builtin: Some("unset"),
@@ -3818,7 +3855,8 @@ impl Shell<'_> {
                 Id::Read => !args
                     .iter()
                     .any(|arg| arg.starts_with(b"-") && arg.contains(&b'A')),
-                Id::Let | Id::Unset => true,
+                Id::Let => true,
+                Id::Unset => error.code != 0,
                 // A special builtin fails with the assignment.
                 Id::Set => self.options.contains_id(opt!("posixbuiltins")),
                 _ => matches!(name, "zstat" | "stat"),
@@ -4197,7 +4235,9 @@ impl Shell<'_> {
             }
         } else if let Some(p) = detail {
             if verbose && category == "hashed" {
-                write!(out, "{n} is hashed to ")?;
+                let shown = fc::nice_line(n.as_bytes());
+                out.write_all(&shown)?;
+                write!(out, " is hashed to ")?;
             } else if verbose {
                 write!(out, "{n} is ")?;
             }
@@ -4683,9 +4723,9 @@ impl Shell<'_> {
             if listing {
                 out.write_all(b"hash -d ")?;
             }
-            out.write_all(&expansion::quote_bytes(name))?;
+            out.write_all(&params::declaration_word(name))?;
             out.write_all(b"=")?;
-            out.write_all(&expansion::quote_bytes(value))?;
+            out.write_all(&params::declaration_word(value))?;
             writeln!(out)?;
             Ok(())
         };
@@ -4882,16 +4922,16 @@ impl Shell<'_> {
         let Some((option, argument)) = parsed else {
             return Ok(1);
         };
-        if let Some(warning) = warning {
-            self.report_at(Fault::error(warning), fds, self.line);
-        }
-        self.assign_unchecked("OPTARG", argument, fds)?;
         self.assign(
             &String::from_utf8_lossy(target),
             Data::Scalar(option),
             false,
             fds,
         )?;
+        if let Some(warning) = warning {
+            self.report_at(Fault::error(warning), fds, self.line);
+        }
+        self.assign_unchecked("OPTARG", argument, fds)?;
         Ok(0)
     }
     fn shift(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {

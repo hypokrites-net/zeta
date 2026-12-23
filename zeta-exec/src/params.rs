@@ -2962,6 +2962,11 @@ impl Shell<'_> {
                 param.numeric_value = None;
             }
             if let Data::Association(old) = &param.data {
+                if matches!(data, Data::Scalar(_)) && self.options.contains_id(opt!("ksharrays")) {
+                    return Err(Fault::ends_list(format!(
+                        "{name}: attempt to set associative array to scalar"
+                    )));
+                }
                 let pairs = data.fields();
                 if !pairs.len().is_multiple_of(2) {
                     return Err(Fault::ends_list(

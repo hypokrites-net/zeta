@@ -2785,7 +2785,11 @@ impl Shell<'_> {
         if self.inherited_jobs && name == "disown" {
             return Err(Fault {
                 builtin: Some("disown"),
-                ..Fault::error("can't manipulate jobs in subshell")
+                ..Fault::error(if args.is_empty() {
+                    "no current job"
+                } else {
+                    "can't manipulate jobs in subshell"
+                })
             });
         }
         if name == "kill" {
