@@ -1232,3 +1232,288 @@
 1|e f a b C D
 1|c d a b
 1|c d 2 1, 2 c d 1 0
+### print 'a:b::' | IFS=: read -A x; print -l "<${^x}>"; print ':a' | IFS=: read x y; print "<$x><$y>"; print 'a:b:' | IFS=: read x y; print "<$x><$y>"; print 'a : b : c ' | IFS=' :' read x y; print "<$x><$y>"; print 'a:' | IFS=: read x; print "<$x>"
+= 0
+1|<a b  >
+1|<><a>
+1|<a><b:>
+1|<a><b : c>
+1|<a:>
+### print '  a  b  ' | IFS='  ' read -A x; print -l "<${^x}>"; print 'a::b' | IFS=:: read -A x; print -l "<${^x}>"; print ' a é b ' | IFS=é read x y; print "<$x><$y>"
+= 0
+1|<  a  b  >
+1|<a  b>
+1|< a >< b >
+### print y | read -u0 -q x; print "$? $x"; print n | read -u0 -q x; print "$? $x"; print -n '' | read -u0 -q x; print "$? $x"; print Y | read -u0q; print "$? $REPLY"
+= 0
+1|0 y
+1|1 n
+1|2 n
+1|1 
+2|zsh:read:1: number expected after -u: 0q
+### read -u x y; print $?; read -u; print $?; read -d; print $?; read -y a; print $?; read -A a b; print $?
+= 0
+1|1
+1|1
+1|1
+1|1
+1|1
+2|zsh:read:1: number expected after -u: x
+2|zsh:read:1: argument expected: -u
+2|zsh:read:1: argument expected: -d
+2|zsh:read:1: bad option: -y
+2|zsh:read:1: only one array argument allowed
+### print 'a b' | read '?ask ' x; print $x; print 'a b' | read 'x?ask ' y; print "$x,$y"; print 'a b' | read -A '?ask'; print $reply
+= 0
+1|a b
+1|a,b
+1|a b
+### print a | read -t 1+1 x; print $? $x; print a | read -t 5 x; print $? $x; print a | read -t5 x; print $? $x
+= 0
+1|0 a
+1|0 a
+1|0 a
+### [ a b ]; print $?; [ -q b ]; print $?; [ a b c ]; print $?; [ a b c d ]; print $?; [ -n a b ]; print $?; [ -foo a b c ]; print $?
+= 0
+1|2
+1|2
+1|2
+1|2
+1|2
+1|2
+2|zsh:1: parse error: condition expected: a
+2|zsh:[:1: unknown condition: -q
+2|zsh:1: condition expected: b
+2|zsh:1: condition expected: a
+2|zsh:[:1: too many arguments
+2|zsh:[:1: unknown condition: -foo
+### [ a = a -a b = c ]; print $?; [ a = b -o b = b ]; print $?; [ a -a ]; print $?; [ -a a ]; print $?; [ a -o ]; print $?; [ '(' a = b -o b ')' -a c ]; print $?; [ a = ]; print $?; [ = a ]; print $?
+= 0
+1|1
+1|0
+1|1
+1|2
+1|0
+1|0
+1|2
+1|2
+2|zsh:[:1: too many arguments
+2|zsh:1: parse error: condition expected: a
+2|zsh:1: parse error: condition expected: =
+### setopt posixbuiltins; [ -t ]; print $?; [ ! -t ]; print $?
+= 0
+1|0
+1|1
+### print -s 'echo one'; fc -ap; print -s 'echo two'; fc -l 1; fc -P; print $?; fc -P; print $?
+= 0
+1|    1  echo two
+1|0
+1|1
+### print -s 'echo one'; f() { fc -ap; print -s 'echo two'; print $history }; f; print $history; print -s x; print $history
+= 0
+1|
+1|
+1|echo one
+### print -s 'echo one'; print -s 'echo one'; print -s ''; print -s '   '; fc -l 1; print $HISTCMD
+= 0
+1|    1  echo one
+1|    2  echo one
+1|    3  
+1|    4     
+1|4
+### setopt histignoredups; print -s 'echo one'; print -s 'echo one'; print -s b; fc -l 1; print $HISTCMD
+= 0
+1|    1  echo one
+1|    2  echo one
+1|    3  b
+1|3
+### setopt histignorealldups; print -s 'echo one'; print -s b; print -s 'echo one'; fc -l 1
+= 0
+1|    1  echo one
+1|    2  b
+1|    3  echo one
+### print -s 'echo one'; print -s 'echo two'; print -s $'a\tb\ec\nd'; fc -l 1; fc -s one=1 1; fc -e - 1; fc -s zz; print $?
+= 0
+1|    1  echo one
+1|    2  echo two
+1|    3  a\tb^[c\nd
+1|1
+1|one
+1|1
+2|echo 1
+2|echo one
+2|zsh:fc:1: event not found: zz
+### print -s a; print -s b; print -s c; fc -lm 'b' 1; fc -lm 'x*' 1; print $?; fc -lm; print $?; fc -lI 1; print $?; fc -lL 1; print $?; fc -t; print $?; fc -y; print $?
+= 0
+1|    2  b
+1|1
+1|    1  a
+1|    2  b
+1|    3  c
+1|0
+1|    1  a
+1|    2  b
+1|    3  c
+1|0
+1|    1  a
+1|    2  b
+1|    3  c
+1|0
+1|1
+1|1
+2|zsh:fc:1: no matching events found
+2|zsh:fc:1: argument expected: -t
+2|zsh:fc:1: bad option: -y
+### print -s a; print -s b; print -s c; fc -l -t '%%x' 1; r=1 fc -l; fc -l +2; fc -l ' 2'; fc -l 2x; fc -l 0x
+= 0
+1|    1  %x  a
+1|    2  %x  b
+1|    3  %x  c
+1|    1  a
+1|    2  b
+1|    3  c
+1|    2  b
+1|    3  c
+1|    2  b
+1|    3  c
+1|    2  b
+1|    3  c
+1|    1  a
+1|    2  b
+1|    3  c
+### f1() { : }; alias f2=x; alias -g f3=y; hash f4=/a/f4; whence -m 'f[0-9]*'; whence -vm 'f[0-9]*'; whence -wm 'f[0-9]*'; whence -cm 'f[0-9]*'; print $?; whence -m nosuch; print $?; whence -m 'w*le'; which -m 'fo*' ; whence -m '[a'; print $?
+= 0
+1|x
+1|y
+1|f1
+1|/a/f4
+1|f2 is an alias for x
+1|f3 is a global alias for y
+1|f1 is a shell function from zsh
+1|f4 is hashed to /a/f4
+1|f2: alias
+1|f3: global alias
+1|f1: function
+1|f4: hashed
+1|f2: aliased to x
+1|f3: globally aliased to y
+1|f1 () {
+1|	:
+1|}
+1|/a/f4
+1|0
+1|1
+1|while
+1|for: shell reserved word
+1|foreach: shell reserved word
+1|1
+2|zsh:whence:1: bad pattern : [a
+### whence; print $?; type; print $?; whence -v; print $?; whence nosuch; print $?; whence -v if nosuch; print $?; whence -w if [ nosuch; print $?; where -m 'whil*'; command -v if; command -V if
+= 0
+1|1
+1|1
+1|1
+1|1
+1|if is a reserved word
+1|nosuch not found
+1|1
+1|if: reserved
+1|[: builtin
+1|nosuch: none
+1|1
+1|while: shell reserved word
+1|if
+1|if is a reserved word
+### set -x; for x in 1 2; do : $x; done; for ((i=0;i<1;i++)); do :; done; (( 1 + $#x )); while (( n < 1 )); do (( n++ )); done; repeat 1 :; select q in; do :; done; [[ a = b ]]; { : } always { : }; if (( 0 )); then :; fi
+= 0
+2|+zsh:1> x=1
+2|+zsh:1> : 1
+2|+zsh:1> x=2
+2|+zsh:1> : 2
+2|+zsh:1> i=0
+2|+zsh:1> i<1
+2|+zsh:1> :
+2|+zsh:1> i++
+2|+zsh:1> i<1
+2|+zsh:1> ((  1 + 1  ))
+2|+zsh:1> ((  n < 1  ))
+2|+zsh:1> ((  n++  ))
+2|+zsh:1> ((  n < 1  ))
+2|+zsh:1> :
+2|+zsh:1> [[ a = b ]]
+2|+zsh:1> :
+2|+zsh:1> :
+2|+zsh:1> ((  0  ))
+### false; case $(true) in *) print $?; esac; case $(false) in *) print $?; esac; case a in $(false)a) ;; a) print $?; esac; false; case a in a) print $?; esac; case a in b) ;; esac; print $?
+= 0
+1|0
+1|1
+1|1
+1|0
+### f() { { : $((1/0)) } always { return 3 }; print no }; f; print no
+= 1
+2|f: division by zero
+### eval 'print ${(%):-%i %I %i %I}'; eval $'\n\nprint ${(%):-%i %I}\nprint $LINENO'; f() { print ${(%):-%i %I %N %x} }; f; eval f
+= 0
+1|1 2 0 1
+1|3 4
+1|4
+1|0 1 f zsh
+1|0 1 f zsh
+### PS4='+%i:%I> '; set -x; eval ': a'; f() { : b }; f; eval $'\n: c'
+= 0
+2|+1:1> eval ': a'
+2|+1:2> : a
+2|+1:1> f
+2|+0:1> : b
+2|+1:1> eval $'\n: c'
+2|+2:3> : c
+### f() { print $funcfiletrace; print $funcsourcetrace; print $functrace; print $funcstack }; f; eval f; g() { f }; g; eval $'\n\ng'
+= 0
+1|zsh:1
+1|zsh:1
+1|zsh:1
+1|f
+1|zsh:1 zsh:1
+1|zsh:1 zsh:1
+1|(eval):1 zsh:1
+1|f (eval)
+1|zsh:1 zsh:1
+1|zsh:1 zsh:1
+1|g:0 zsh:1
+1|f g
+1|zsh:1 zsh:3 zsh:1
+1|zsh:1 zsh:1 zsh:1
+1|g:0 (eval):3 zsh:1
+1|f g (eval)
+### autoload -X; print no
+= 1
+2|zsh:autoload:1: bad autoload
+### x=1; typeset -T A a; print $?; typeset $'x=a\tb'; typeset -p x; print $_; typeset y=$'\e[m' z=$'\0' w='a b' q=$'é\n'; typeset -p y z w q; typeset y; typeset z; export w; alias k=$'a\tb' l='a b'; alias k; alias -L l; set | : ; hash -d h=$'/a\tb'; hash -d
+= 0
+1|0
+1|typeset x=$'a\tb'
+1|x
+1|typeset y=$'\C-[[m'
+1|typeset z=$'\C-@'
+1|typeset w='a b'
+1|typeset q=$'é\n'
+1|y=$'\C-[[m'
+1|z=$'\C-@'
+1|k=$'a\tb'
+1|alias l='a b'
+1|h=$'/a\tb'
+### typeset -A h=(a 1 $'b\t' 2); typeset -p h; typeset h; a=($'x\ny' '' "it's"); typeset a; typeset -p a
+= 0
+1|typeset -A h=( [a]=1 [$'b\t']=2 )
+1|h=( [a]=1 [$'b\t']=2 )
+1|a=( $'x\ny' '' 'it'\''s' )
+1|typeset -a a=( $'x\ny' '' 'it'\''s' )
+### f() { TRAPEXIT() { return 0 }; return 4 }; f; print $?; f() { TRAPEXIT() { print $?; return 6 }; return 4 }; f; print $?
+= 6
+1|4
+1|4
+### setopt extendedglob; [[ a == (#i)A ]]; print $?; [[ -prefix a ]]; print $?
+= 1
+1|0
+2|zsh:1: condition can only be used in completion function

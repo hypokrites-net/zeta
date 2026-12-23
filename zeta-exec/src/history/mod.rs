@@ -379,7 +379,7 @@ impl History {
         } else {
             command.to_vec()
         };
-        // `print -s` keeps a repeated line, except under HIST_IGNORE_ALL_DUPS.
+        // `print -s` keeps a repeated line.
         let duplicate = !temporary
             && !injected
             && (self.settings.ignore_dups || self.settings.ignore_all_dups)
@@ -391,7 +391,7 @@ impl History {
         if duplicate {
             self.discard_last();
         }
-        if self.settings.ignore_all_dups && !temporary {
+        if self.settings.ignore_all_dups && !temporary && !injected {
             std::sync::Arc::make_mut(&mut self.entries)
                 .retain(|e| !equal_command(&e.command, &command));
         }

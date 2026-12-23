@@ -4380,7 +4380,8 @@ impl Shell<'_> {
                 Self::write_alias(self.options, &mut out, prefix, arg, value)?;
                 return Ok(0);
             } else if csh {
-                write!(out, "{n}: aliased to ")?;
+                let kind = if global { "globally " } else { "" };
+                write!(out, "{n}: {kind}aliased to ")?;
             } else if verbose && global {
                 write!(out, "{n} is a global alias for ")?;
             } else if verbose {
