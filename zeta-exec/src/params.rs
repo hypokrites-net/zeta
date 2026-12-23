@@ -523,11 +523,34 @@ pub(crate) struct Parameter {
     // Set only on the binding supplied by zsh/parameter. A local declaration
     // with the same name starts with the ordinary parameter defaults.
     pub live: bool,
+    // Only the widget's own binding has typed compstate elements.
+    pub completion_state: bool,
     pub hide_value: bool,
     pub named_directory: bool,
     pub reference_depth: Option<usize>,
     pub reference_upscope: bool,
     pub reference_expired: bool,
+}
+
+// Special elements of compstate are local to the completion function.
+// Unknown keys follow the ordinary association rules.
+pub(super) fn completion_element(key: &[u8]) -> Result<bool> {
+    match key {
+        b"nmatches"
+        | b"quote"
+        | b"quoting"
+        | b"unambiguous"
+        | b"unambiguous_cursor"
+        | b"unambiguous_positions"
+        | b"insert_positions"
+        | b"list_lines"
+        | b"all_quotes"
+        | b"ignored" => Err(Fault::read_only(String::from_utf8_lossy(key))),
+        b"context" | b"parameter" | b"redirect" | b"restore" | b"list" | b"insert" | b"exact"
+        | b"exact_string" | b"pattern_match" | b"pattern_insert" | b"list_max" | b"last_prompt"
+        | b"to_end" | b"old_list" | b"old_insert" | b"vared" => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 impl Runtime {
@@ -2246,6 +2269,7 @@ impl Shell<'_> {
             && !p.readonly
             && !p.unset
             && !p.live
+            && !p.completion_state
             && p.database.is_none()
             && !p.exported
             && p.tied_to.is_none()
@@ -2391,6 +2415,18 @@ impl Shell<'_> {
                         };
                         value.extend(data.scalar());
                         return self.set_table_entry(name, &key, &value, fds);
+                    }
+                    if param.completion_state && completion_element(&key)? && key == b"list_max" {
+                        let mut n = self
+                            .math(&String::from_utf8_lossy(&data.scalar()))?
+                            .integer();
+                        if append && let Some(old) = map.get(&key) {
+                            n = n.wrapping_add(
+                                String::from_utf8_lossy(old).parse().unwrap_or_default(),
+                            );
+                        }
+                        map.insert(key, n.to_string().into_bytes());
+                        return self.store_param(name, param, fds);
                     }
                     let value = map.entry(key).or_default();
                     if !append {

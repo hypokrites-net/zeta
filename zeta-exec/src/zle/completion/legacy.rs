@@ -706,7 +706,7 @@ impl Shell<'_> {
                 active.add(group);
             }
             if added {
-                self.update_completion_state(&ctx.prefix, &ctx.suffix, "", fds)?;
+                self.update_completion_state(&ctx.prefix, &ctx.suffix, "");
             }
         }
         Ok(i32::from(found))

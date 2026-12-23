@@ -331,7 +331,7 @@ impl Redisplay {
             status,
             buffer,
             cursor: e.line.cursor,
-            regions: e.regions.clone(),
+            regions: e.highlights(&palette),
             hlgroups,
             palette,
             no_right: false,
@@ -391,6 +391,13 @@ impl Redisplay {
         {
             key_span!(Regions);
             display.set_regions_with(&self.regions, self.hlgroups.as_deref(), &self.palette);
+            if self
+                .buffer
+                .iter()
+                .any(|&c| c.is_control() || display::mark(c))
+            {
+                display.set_special(self.hlgroups.as_deref());
+            }
         }
         display.set_view(self.combining, self.single_line);
         let right = if self.no_right { "" } else { right };
@@ -658,7 +665,9 @@ impl Shell<'_> {
     /// so the terminal database is not read on every key.
     fn region_palette(&self) -> Palette {
         match &self.editor {
-            Some(e) if !e.regions.is_empty() => self.highlight_palette(),
+            Some(e) if !e.regions.is_empty() || self.variables.contains_key("zle_highlight") => {
+                self.highlight_palette()
+            }
             _ => Palette::default(),
         }
     }
@@ -1904,7 +1913,9 @@ impl Shell<'_> {
     /// suffix before it.
     fn insert_text(&mut self, text: &str, fds: &Descriptors) -> Result<()> {
         self.remove_suffix(text.chars().next(), fds)?;
-        self.editor.as_mut().unwrap().insert(text);
+        let e = self.editor.as_mut().unwrap();
+        e.insert(text);
+        e.pasted = Some(e.line.cursor.saturating_sub(text.chars().count())..e.line.cursor);
         Ok(())
     }
 
@@ -2324,7 +2335,7 @@ fn perform<T: Terminal>(
         Some("command")
     } else if e.search.is_some() {
         Some("isearch")
-    } else if e.visual.is_some() {
+    } else if e.map == "vicmd" && e.visual.is_some() {
         Some("visual")
     } else if e.operator.is_some() {
         Some("viopp")
@@ -2372,6 +2383,7 @@ fn perform<T: Terminal>(
         }
         Key::Bound(k, b) => (k, b),
     };
+    shell.editor.as_mut().unwrap().pasted = None;
     let mut w = match binding {
         Binding::Widget(w) => w,
         Binding::String(s) => {
@@ -2684,6 +2696,7 @@ impl Interactive {
         let mut memory = Memory::default();
         let mut decoder = Decoder::default();
         let mut query = term.supports_queries();
+        self.shell.init_cursor_keys();
         self.shell.options.insert("zle");
         self.shell.modules.resolve('b', "zle");
         let mut refusals = 0;
@@ -3074,6 +3087,7 @@ impl Shell<'_> {
         fds: &Descriptors,
         term: Option<&mut T>,
     ) -> Result<i32> {
+        self.init_cursor_keys();
         let mut create = false;
         let mut make_array = false;
         let mut make_assoc = false;

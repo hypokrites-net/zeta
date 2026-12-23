@@ -21,13 +21,74 @@ pub(super) type Map = BTreeMap<Vec<u8>, Binding>;
 
 #[derive(Clone)]
 pub(crate) struct Keymaps {
+    terminal_ready: bool,
     names: crate::Shared<BTreeMap<String, usize>>,
     primary: crate::Shared<BTreeMap<usize, String>>,
     maps: crate::Shared<BTreeMap<usize, Arc<Map>>>,
 }
+// Src/Zle/zle_keymap.c add_cursor_key. A single byte (notably
+// backspace) must not displace a binding from the character table.
+fn bind_arrows(cursors: &[Vec<u8>; 4], map: &str, bind: &mut impl FnMut(&[u8], &str)) {
+    let widgets = match map {
+        "emacs" => [
+            "up-line-or-history",
+            "down-line-or-history",
+            "forward-char",
+            "backward-char",
+        ],
+        "viopp" | "visual" => ["up-line", "down-line", "", ""],
+        _ => [
+            "up-line-or-history",
+            "down-line-or-history",
+            "vi-forward-char",
+            "vi-backward-char",
+        ],
+    };
+    for ((seq, letter), widget) in cursors.iter().zip(*b"ABCD").zip(widgets) {
+        if widget.is_empty() {
+            continue;
+        }
+        let fallback = [27, b'[', letter];
+        let key = if seq.len() < 2 {
+            &fallback[..]
+        } else {
+            seq.as_slice()
+        };
+        bind(key, widget);
+        // Accept both normal and application keypad mode on VT terminals.
+        if let [27, intro @ (b'[' | b'O'), last] = *key {
+            bind(&[27, if intro == b'[' { b'O' } else { b'[' }, last], widget);
+        }
+    }
+}
+
+impl crate::Shell<'_> {
+    pub(crate) fn init_cursor_keys(&mut self) {
+        if self.keymaps.terminal_ready {
+            return;
+        }
+        let entry = self.terminal_entry();
+        if entry.get(b"cuu1").is_some() {
+            let cursors = [b"kcuu1", b"kcud1", b"kcuf1", b"kcub1"]
+                .map(|name| entry.output(name).unwrap_or_default());
+            // Keep the shared tables on VT-compatible terminals.
+            if cursors.iter().zip(*b"ABCD").any(|(s, c)| {
+                s.len() >= 2 && s.as_slice() != [27, b'[', c] && s.as_slice() != [27, b'O', c]
+            }) {
+                let mut custom = Keymaps::defaults(&cursors);
+                custom.select(self.keymaps.map_id("main") == self.keymaps.map_id("viins"));
+                custom.complist(self.keymaps.get("menuselect").is_some());
+                self.keymaps = custom;
+            }
+        }
+        self.keymaps.terminal_ready = true;
+    }
+}
+
 impl Default for Keymaps {
     fn default() -> Self {
-        static DEFAULTS: LazyLock<Keymaps> = LazyLock::new(Keymaps::defaults);
+        static DEFAULTS: LazyLock<Keymaps> =
+            LazyLock::new(|| Keymaps::defaults(&Default::default()));
         DEFAULTS.clone()
     }
 }
@@ -35,8 +96,9 @@ impl Keymaps {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.names.keys().map(String::as_str)
     }
-    fn defaults() -> Self {
+    fn defaults(cursors: &[Vec<u8>; 4]) -> Self {
         let mut km = Self {
+            terminal_ready: false,
             names: Default::default(),
             primary: Default::default(),
             maps: Default::default(),
@@ -116,33 +178,7 @@ impl Keymaps {
                             bind(k.as_bytes(), w);
                         }
                     }
-                    for intro in *b"[O" {
-                        for (b, w) in [
-                            (b'A', "up-line-or-history"),
-                            (b'B', "down-line-or-history"),
-                            (
-                                b'C',
-                                if name == "emacs" {
-                                    "forward-char"
-                                } else {
-                                    "vi-forward-char"
-                                },
-                            ),
-                            (
-                                b'D',
-                                if name == "emacs" {
-                                    "backward-char"
-                                } else {
-                                    "vi-backward-char"
-                                },
-                            ),
-                            (b'H', "beginning-of-line"),
-                            (b'F', "end-of-line"),
-                        ] {
-                            bind(&[27, intro, b], w);
-                        }
-                    }
-                    bind(b"\x1b[3~", "delete-char");
+                    bind_arrows(cursors, name, &mut bind);
                     bind(b"\x1b[200~", "bracketed-paste");
                 }
                 "command" => {
@@ -163,10 +199,7 @@ impl Keymaps {
                     }
                 }
                 "viopp" | "visual" => {
-                    for intro in *b"[O" {
-                        bind(&[27, intro, b'A'], "up-line");
-                        bind(&[27, intro, b'B'], "down-line");
-                    }
+                    bind_arrows(cursors, name, &mut bind);
                     if name == "visual" {
                         for (key, w) in [
                             ("o", "exchange-point-and-mark"),
@@ -714,6 +747,24 @@ fn parse_escapes(mut s: &[u8], mut minus: Option<&mut bool>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_cursor_strings_and_their_keypad_alternates() {
+        let keys = [b"\x1bOx".to_vec(), b"DOWN".to_vec(), vec![6], vec![]];
+        let maps = Keymaps::defaults(&keys);
+        for name in ["main", "emacs", "vicmd", "viins", "visual", "viopp"] {
+            let map = maps.get(name).unwrap();
+            assert!(map.contains_key(b"\x1bOx".as_slice()));
+            assert!(map.contains_key(b"\x1b[x".as_slice()));
+            assert!(map.contains_key(b"DOWN".as_slice()));
+            assert!(!map.contains_key(b"\x1b[A".as_slice()));
+            if !matches!(name, "visual" | "viopp") {
+                for seq in [b"\x1b[C", b"\x1bOC", b"\x1b[D", b"\x1bOD"] {
+                    assert!(map.contains_key(seq.as_slice()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn default_listings_distinguish_escape_sequences_from_high_bytes() {

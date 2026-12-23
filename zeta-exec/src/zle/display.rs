@@ -1061,6 +1061,7 @@ pub(crate) struct Palette {
     truecolor: bool,
     colours: Option<u32>,
     codes: [ColourCodes; 2],
+    contexts: std::collections::BTreeMap<String, String>,
 }
 impl Default for Palette {
     fn default() -> Self {
@@ -1074,12 +1075,42 @@ impl Palette {
             truecolor,
             colours,
             codes: [ColourCodes::standard(true), ColourCodes::standard(false)],
+            contexts: Default::default(),
         }
     }
+    /// The six release contexts. A bare "none" disables implicit styles.
+    pub(super) fn context(&self, name: &str) -> Option<&str> {
+        let spec = self
+            .contexts
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or_else(|| match name {
+                _ if self.contexts.contains_key("none") => "",
+                "region" | "special" | "paste" => "standout",
+                "isearch" => "underline",
+                "suffix" => "bold",
+                _ => "",
+            });
+        (!matches!(spec, "" | "none")).then_some(spec)
+    }
+
     /// Read the colour codes from zle_highlight entries, each value decoded
     /// as bindkey decodes a key sequence (allocate_colour_buffer).
     pub(crate) fn set_codes(&mut self, entries: &[Vec<u8>]) {
         for entry in entries {
+            if entry == b"none" {
+                self.contexts.remove("default");
+                self.contexts.remove("special");
+                self.contexts.insert("none".into(), String::new());
+            } else if let Ok(text) = std::str::from_utf8(entry)
+                && let Some((name, spec)) = text.split_once(':')
+                && matches!(
+                    name,
+                    "default" | "special" | "region" | "isearch" | "suffix" | "paste"
+                )
+            {
+                self.contexts.insert(name.into(), spec.into());
+            }
             for (slot, prefix, part) in [
                 (0, &b"fg_start_code:"[..], 0),
                 (0, b"fg_default_code:", 1),
@@ -1576,6 +1607,7 @@ fn has_text(mut row: &str) -> bool {
 }
 
 struct Region {
+    special: bool,
     range: std::ops::Range<usize>,
     attr: u64,
     mask: u64,
@@ -1596,6 +1628,7 @@ impl Region {
         let mut layer = 10;
         let (attr, mask, _) = palette.match_highlight(spec, hlgroups, Some(&mut layer), false);
         Some(Self {
+            special: false,
             range: start..end,
             attr,
             mask,
@@ -1623,12 +1656,13 @@ fn glyph_attributes(
     layers: &[i64],
     palette: &Palette,
     index: usize,
+    special: bool,
     base: u64,
 ) -> u64 {
     let mut attr = base;
     for &layer in layers {
         for region in regions.iter().filter(|r| r.layer == layer) {
-            if region.range.contains(&index) {
+            if (!region.special || special) && region.range.contains(&index) {
                 attr = palette.mix(region.attr, region.mask, attr);
             }
         }
@@ -1737,7 +1771,12 @@ impl Frame {
             let attr = if regions.is_empty() {
                 base
             } else {
-                glyph_attributes(regions, &layers, palette, i, base)
+                let special = if *c == '\n' {
+                    view.single_line
+                } else {
+                    (*c != '\t' && c.is_control()) || mark(*c)
+                };
+                glyph_attributes(regions, &layers, palette, i, special, base)
             };
             if attr != pen {
                 grid.rows.last_mut().unwrap().push_str(&token(attr));
@@ -1865,6 +1904,26 @@ impl Display {
             .iter()
             .filter_map(|raw| Region::parse(raw, hlgroups, palette))
             .collect();
+    }
+    /// Special characters have their own layer. Keep one predicate
+    /// instead of making a separate region for every control character.
+    pub(super) fn set_special(
+        &mut self,
+        groups: Option<&std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    ) {
+        if let Some(spec) = self.palette.context("special") {
+            let mut layer = 30;
+            let (attr, mask, _) =
+                self.palette
+                    .match_highlight(spec, groups, Some(&mut layer), false);
+            self.regions.push(Region {
+                range: 0..usize::MAX,
+                special: true,
+                layer,
+                attr,
+                mask,
+            });
+        }
     }
     /// Change the terminal's attributes to `attr`, writing only what differs.
     fn apply(&mut self, out: &mut String, attr: u64) {

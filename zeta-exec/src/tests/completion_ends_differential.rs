@@ -50,7 +50,7 @@ fn typed(keys: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
-fn answer(kind: &str, body: &str, line: &str, keys: &str) -> String {
+pub(super) fn answer(kind: &str, body: &str, line: &str, keys: &str) -> String {
     let dir = tempdir().unwrap();
     for name in ["base/dir", "sub"] {
         fs::create_dir_all(dir.path().join(name)).unwrap();
@@ -142,6 +142,9 @@ fn completion_ends_as_in_zsh_5_9_3() {
 }
 
 #[cfg(not(test))]
+mod completion_leftovers_differential;
+
+#[cfg(not(test))]
 fn main() {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -152,7 +155,13 @@ fn main() {
         .spawn()
         .unwrap();
     let mut input = checker.stdin.take().unwrap();
-    input.write_all(CASES.as_bytes()).unwrap();
+    if std::env::args().nth(1).as_deref() == Some("--leftovers") {
+        for row in completion_leftovers_differential::widget_cases() {
+            writeln!(input, "{row}").unwrap();
+        }
+    } else {
+        input.write_all(CASES.as_bytes()).unwrap();
+    }
     drop(input);
     assert!(checker.wait().unwrap().success());
 }
