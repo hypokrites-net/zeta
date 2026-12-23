@@ -2652,7 +2652,6 @@ impl<'a> Shell<'a> {
         if let Some(line) = token.and_then(|w| self.source_line(w)) {
             self.line = line;
         }
-        let owner = self.owns_process;
         let outer_moved = std::mem::take(&mut self.moved_command);
         let math_fds = std::mem::take(&mut self.math_fds);
         if self.math_needs_fds() {
@@ -2673,7 +2672,6 @@ impl<'a> Shell<'a> {
         };
         let fds = own.as_ref().unwrap_or(fds);
         self.command_redirections = outer_redirections;
-        self.owns_process = owner;
         self.math_fds = math_fds;
         let checked_in_body = result.is_ok() && has_lists(cmd);
         let status = result.unwrap_or_else(|e| self.report_command(e, fds, token, false));

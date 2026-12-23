@@ -273,6 +273,23 @@ fn many_variables_are_found_after_the_table_grew() {
     assert_eq!(vars.iter().count(), 2000);
     assert_eq!(vars.0.as_ref().unwrap().len, 2000);
     assert!(vars.keys().is_sorted());
+
+    // Tables of different sizes share no buckets.
+    #[cfg(any(windows, target_os = "linux"))]
+    for older in [Variables::default(), {
+        let mut few = Variables::default();
+        few.insert(name(1), value(0));
+        few
+    }] {
+        let mut names = Vec::new();
+        vars.changes(&older, |name, _| {
+            names.push(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(names.len(), 2000 - older.iter().count());
+        assert!(names.is_sorted());
+    }
 }
 
 #[cfg(test)]

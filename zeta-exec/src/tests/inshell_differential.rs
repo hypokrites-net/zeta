@@ -78,4 +78,17 @@ const CASES: &[Case] = &[
     ("{ exec >&2; print -r -- one } 2>&1; print -r -- two; { { print -r -- three >&2 } 2>&1; [[ -n x ]] && print -r -- four } | while read -r l; do print -r -- \"<$l>\"; done", 0, "one\ntwo\n<three>\n<four>\n", ""),
     ("f() { { return 3 }; print no; }; f; print -r -- $?; for i in 1 2 3; do { (( i == 2 )) && continue }; print -r -- $i; { (( i == 3 )) && break }; done; g() { { print -r -- in; return 4 } always { print -r -- always $? } }; g; print -r -- $?", 0, "3\n1\n3\nin\nalways 4\n4\n", ""),
     ("trap 'print -r -- exit $?' EXIT; { (( 0 )) }; f() { trap 'print -r -- fexit' EXIT; { : }; print -r -- body; }; f; { exit 6 }; print no", 6, "body\nfexit\nexit 6\n", ""),
+    // A math function runs commands before the outer command is done.
+    (
+        "f() { { :; }; true; }; g() { print g; }; functions -M f; functions -M g; (( f() + g() )) >&2",
+        1,
+        "",
+        "g\n",
+    ),
+    (
+        "f() { { :; }; true; }; functions -M f; printf '%d\\n' 'f()' >&-; print $?",
+        0,
+        "0\n",
+        "",
+    ),
 ];
