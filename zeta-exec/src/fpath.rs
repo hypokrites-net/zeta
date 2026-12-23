@@ -1,16 +1,127 @@
 // Locate the installed zsh library, or the uninstalled Functions and Completion trees.
+use super::{Data, Parameter};
 use std::{
+    collections::HashSet,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
-pub(super) fn discovered() -> &'static OsString {
-    static DISCOVERED: OnceLock<OsString> = OnceLock::new();
-    DISCOVERED.get_or_init(discover)
+/// The `FPATH` of a shell that was given none. The search takes some 200
+/// system calls, so it waits until something asks for a function directory.
+#[derive(Default)]
+pub(super) struct Preset {
+    /// Where the shell this worker serves would search: its `PATH` and
+    /// `ZETA_ZSH_TEST_DIR`. Without it, those of this process.
+    origin: Option<[OsString; 2]>,
+    found: OnceLock<Found>,
+}
+
+struct Found {
+    name: String,
+    parameter: Arc<Parameter>,
+    dirs: HashSet<PathBuf>,
+}
+
+impl Preset {
+    pub(super) fn of_shell(path: &OsStr, test_dir: &OsStr) -> Self {
+        Self {
+            origin: Some([path.into(), test_dir.into()]),
+            ..Default::default()
+        }
+    }
+
+    /// What `of_shell` needs in another process.
+    pub(super) fn origin(&self) -> [OsString; 2] {
+        self.origin.clone().unwrap_or_else(|| {
+            ["PATH", "ZETA_ZSH_TEST_DIR"].map(|name| env::var_os(name).unwrap_or_default())
+        })
+    }
+
+    fn found(&self) -> &Found {
+        self.found.get_or_init(|| {
+            let value = match &self.origin {
+                None => discover(),
+                Some([path, test_dir]) => discover_with(
+                    env::current_exe().ok().as_deref(),
+                    Some(path),
+                    Some(test_dir),
+                    None,
+                ),
+            };
+            Found {
+                name: "FPATH".into(),
+                dirs: if value.is_empty() {
+                    HashSet::new()
+                } else {
+                    env::split_paths(&value).collect()
+                },
+                parameter: Arc::new(Parameter {
+                    data: Data::Scalar(value.into_encoded_bytes()),
+                    ..Default::default()
+                }),
+            }
+        })
+    }
+
+    pub(super) fn searched(&self) -> bool {
+        self.found.get().is_some()
+    }
+
+    pub(super) fn parameter(&self) -> (&String, &Arc<Parameter>) {
+        let found = self.found();
+        (&found.name, &found.parameter)
+    }
+}
+
+/// The directories the shell chose itself: a file there must be trusted.
+#[derive(Clone)]
+pub(super) enum Automatic {
+    Listed(Arc<HashSet<PathBuf>>),
+    Preset(Arc<Preset>),
+}
+
+impl Automatic {
+    pub(super) fn contains(&self, dir: &Path) -> bool {
+        match self {
+            Self::Listed(dirs) => dirs.contains(dir),
+            Self::Preset(preset) => preset.found().dirs.contains(dir),
+        }
+    }
+
+    /// The directories, unless they were not searched for yet.
+    pub(super) fn known(&self) -> Option<&HashSet<PathBuf>> {
+        match self {
+            Self::Listed(dirs) => Some(dirs),
+            Self::Preset(preset) => preset.found.get().map(|found| &found.dirs),
+        }
+    }
+
+    /// Search now, before the answer could become another one.
+    pub(super) fn settle(&self) {
+        if let Self::Preset(preset) = self {
+            preset.found();
+        }
+    }
+}
+
+impl From<HashSet<PathBuf>> for Automatic {
+    fn from(dirs: HashSet<PathBuf>) -> Self {
+        Self::Listed(Arc::new(dirs))
+    }
+}
+
+impl PartialEq for Automatic {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Listed(a), Self::Listed(b)) => a == b,
+            (Self::Preset(a), Self::Preset(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 fn trusted(owner: u32, mode: u32) -> bool {
@@ -103,10 +214,7 @@ pub(super) fn checked_file_options(
     }
     Ok((file, meta))
 }
-pub(super) fn open(
-    path: &Path,
-    automatic: &std::collections::HashSet<PathBuf>,
-) -> io::Result<File> {
+pub(super) fn open(path: &Path, automatic: &Automatic) -> io::Result<File> {
     if let Some(dir) = path.parent()
         && automatic.contains(dir)
     {
@@ -850,7 +958,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("function");
         fs::write(&file, b"print ok").unwrap();
-        let automatic = std::collections::HashSet::new();
+        let automatic = HashSet::new().into();
         assert!(open(&file, &automatic).is_ok());
     }
 
@@ -861,9 +969,7 @@ mod tests {
         make_trusted(&dir);
         let file = dir.join("compinit");
         fs::write(&file, b"print ok").unwrap();
-        let automatic = [dir.clone()]
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
+        let automatic = HashSet::from([dir.clone()]).into();
         assert!(open(&file, &automatic).is_ok());
         make_untrusted(&dir);
         assert!(open(&file, &automatic).is_err());
@@ -901,7 +1007,194 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("my.func");
         fs::write(&file, b"print ok").unwrap();
-        let automatic = std::collections::HashSet::new();
+        let automatic = HashSet::new().into();
         assert!(open(&file, &automatic).is_ok());
+    }
+
+    /// A shell whose preset `FPATH` is a library in `root`, and the same shell
+    /// with the directories found at its start.
+    fn preset_shells(root: &Path) -> (crate::Runtime, crate::Runtime, Arc<Preset>) {
+        let (test, _) = make_discoverable_test_tree(&root.join("zsh-src"));
+        let mut environment = crate::platform::Environment::inherited();
+        for name in ["FPATH", "fpath", "ZETA_FPATH"] {
+            environment.remove(name);
+        }
+        environment.set("ZETA_NO_CACHE", "1".as_ref());
+        let mut late = crate::runtime_from_environment("zsh", root.into(), &[], environment);
+        let own = late.variables.fpath().expect("a preset FPATH");
+        assert!(!own.searched(), "the start searched");
+        let preset = Arc::new(Preset::of_shell(OsStr::new(""), test.as_os_str()));
+        late.variables.preset_fpath(preset.clone());
+        late.automatic_fpath = Automatic::Preset(preset.clone());
+
+        let mut early = late.clone();
+        let value = discover_with(None, None, Some(test.as_os_str()), None);
+        assert!(!value.is_empty());
+        early.automatic_fpath = env::split_paths(&value).collect::<HashSet<_>>().into();
+        let data = Data::Scalar(value.into_encoded_bytes());
+        early.variables.insert(
+            "FPATH".into(),
+            Parameter {
+                data,
+                ..Default::default()
+            },
+        );
+        (late, early, preset)
+    }
+
+    #[test]
+    fn only_a_question_for_the_function_directories_searches_for_them() {
+        let tmp = trusted_tempdir();
+        let (late, _, _) = preset_shells(tmp.path());
+        for (script, searches) in [
+            (
+                "x=1; (print $x); y=$(print z); f() { local a=$x; }; f",
+                false,
+            ),
+            (
+                "typeset -A t=(a b); for k in ${(k)t}; do export $k=1; done",
+                false,
+            ),
+            (
+                "unset x; print ${x-none} $PATH ${+nothing}; path+=(/none)",
+                false,
+            ),
+            (
+                "print 'print -n sourced' >part; source ./part; eval :",
+                false,
+            ),
+            ("print ${+fpath}", true),
+            ("print $FPATH", true),
+            ("typeset -p >/dev/null", true),
+            ("autoload -Uz is-at-least; is-at-least 1", true),
+        ] {
+            let mut shell = late.clone();
+            let preset = Arc::new(Preset::of_shell(OsStr::new(""), OsStr::new("")));
+            shell.variables.preset_fpath(preset.clone());
+            shell.automatic_fpath = Automatic::Preset(preset.clone());
+            let _ = crate::tests::eval_in(script, shell);
+            assert_eq!(preset.searched(), searches, "{script}");
+        }
+    }
+
+    #[test]
+    fn directories_found_late_give_the_answers_of_those_found_at_the_start() {
+        let tmp = trusted_tempdir();
+        let (late, early, _) = preset_shells(tmp.path());
+        let origin = late.variables.fpath().unwrap().origin();
+        for script in [
+            "print ${+fpath} ${+FPATH} $#fpath ${(t)fpath} ${(t)FPATH}",
+            "print -rl -- $fpath $FPATH ${fpath[1]} ${fpath[-1]:t}",
+            "print -rl -- ${(k)parameters[(I)(FPATH|fpath)]} $parameters[FPATH]",
+            "typeset -p FPATH fpath",
+            "typeset -p | grep -i fpath; set | grep -i fpath; typeset | grep -i fpath",
+            "print -r -- ${(F)${(@f)$(typeset -p)}:#*(SECONDS|RANDOM|EPOCH|TTYIDLE|_=|PPID)*}",
+            "typeset -m 'F*'; typeset +m 'f*'; export -p | wc -l",
+            "export FPATH; export -p FPATH; typeset -p FPATH; print ${(t)fpath}",
+            "f() { local fpath=(one two); print $FPATH; }; f; print -r -- $FPATH",
+            "f() { local FPATH; print -r -- $FPATH; }; f; print -r -- $fpath",
+            "f() { local -h fpath=3; print $fpath; }; f; print -r -- $fpath",
+            "fpath=(a b); print $FPATH; typeset -p FPATH; print ${(t)FPATH}",
+            "fpath+=(more); print -rl -- $fpath",
+            "fpath=(first $fpath); print -r -- $FPATH; typeset -U fpath; fpath+=(first); print $#fpath",
+            "FPATH=x:y; print $fpath; unset FPATH; print ${+FPATH} ${+fpath}",
+            "unset fpath; print ${+FPATH} ${+fpath} $(typeset -p FPATH 2>&1); fpath=(z); print $FPATH",
+            "unset FPATH; set | grep -i fpath; (print ${+fpath}); fpath=z; typeset -p fpath",
+            "(fpath=(sub); print $fpath); print -r -- $fpath; print -r -- $(print $#fpath)",
+            "FPATH=here print -r -- $FPATH; f() { print $fpath; }; fpath=(t) f; print -r -- $fpath",
+            "readonly FPATH; FPATH=x; print -r -- $FPATH",
+            "typeset -T FPATH other; print $? $other",
+            "typeset -n ref=FPATH; print -r -- $ref; ref=new; print $fpath",
+            "autoload -Uz is-at-least; is-at-least 1; print $?; print -r -- ${functions_source[is-at-least]}",
+            "autoload +X is-at-least && whence -v is-at-least",
+            "print ${${(M)fpath:#*Misc}:h:t}; [[ -v FPATH ]] && print set; (( $+fpath )) && print too",
+            "emulate sh -c 'print \"$FPATH\"'; setopt ksharrays; print ${fpath[0]}",
+        ] {
+            let preset = Arc::new(Preset::of_shell(&origin[0], &origin[1]));
+            let mut shell = late.clone();
+            shell.variables.preset_fpath(preset.clone());
+            shell.automatic_fpath = Automatic::Preset(preset);
+            let answer = |shell| {
+                let (status, out, err) = crate::tests::eval_in(script, shell);
+                (status.last, out, err)
+            };
+            assert_eq!(answer(shell), answer(early.clone()), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_directory_found_late_must_stay_trusted_too() {
+        let tmp = trusted_tempdir();
+        let (late, _, preset) = preset_shells(tmp.path());
+        let script = "autoload +X is-at-least && print loaded";
+        let loads = || crate::tests::eval_in(script, late.clone()).1 == "loaded\n";
+        assert!(loads() && preset.searched());
+        let misc = tmp.path().join("zsh-src/Functions/Misc");
+        make_untrusted(&misc);
+        fs::write(misc.join("is-at-least"), []).unwrap();
+        assert!(!loads());
+    }
+
+    #[test]
+    fn a_preset_fpath_changes_like_any_parameter() {
+        let tmp = trusted_tempdir();
+        let (late, early, _) = preset_shells(tmp.path());
+        let names = |shell: &crate::Runtime| {
+            shell
+                .variables
+                .keys()
+                .filter(|name| *name == "FPATH")
+                .count()
+        };
+        let known = |shell: &crate::Runtime| {
+            shell
+                .variables
+                .known()
+                .filter(|(name, _)| *name == "FPATH")
+                .count()
+        };
+        assert_eq!(
+            (known(&late), late.variables.contains_key("FPATH")),
+            (0, true)
+        );
+        assert!(!late.variables.fpath().unwrap().searched());
+        let mut gone = late.clone();
+        gone.variables.remove("FPATH");
+        assert!(gone.variables.get("FPATH").is_none() && names(&gone) == 0);
+        let mut changed = late.clone();
+        changed.variables.get_mut("FPATH").unwrap().exported = true;
+        assert_eq!(names(&changed), 1);
+        assert!(!late.variables.get("FPATH").unwrap().exported);
+        let mut replaced = late.clone();
+        let old = replaced
+            .variables
+            .replace("FPATH".into(), Parameter::default());
+        assert!(old.as_ref() == early.variables.get("FPATH"));
+        assert_eq!((names(&replaced), names(&late), known(&late)), (1, 1, 1));
+        // The table keeps it when it grows.
+        let mut many = late.clone();
+        for i in 0..2000 {
+            many.variables.insert(format!("n{i}"), Parameter::default());
+        }
+        assert!(many.variables.get("FPATH") == early.variables.get("FPATH"));
+        #[cfg(any(windows, target_os = "linux"))]
+        for (new, old, expected) in [
+            (&late, &gone, 1),
+            (&gone, &late, 0),
+            (&changed, &late, 1),
+            (&late, &changed, 1),
+            (&late, &many, 0),
+            (&late, &early, 0),
+            (&early, &late, 0),
+        ] {
+            let mut seen = 0;
+            new.variables
+                .changes(&old.variables, |name, _| {
+                    seen += usize::from(name == "FPATH");
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, expected);
+        }
     }
 }

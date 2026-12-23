@@ -4,7 +4,7 @@ use crate::{Fault, Result};
 use std::{
     collections::BTreeMap,
     io::Write,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -19,8 +19,26 @@ impl Binding {
 }
 pub(super) type Map = BTreeMap<Vec<u8>, Binding>;
 
+/// The keymaps of a shell. A script seldom asks for them, so the hundreds of
+/// default bindings are built when something first does.
+#[derive(Clone, Default)]
+pub(crate) struct Keymaps(OnceLock<Tables>);
+
+impl std::ops::Deref for Keymaps {
+    type Target = Tables;
+    fn deref(&self) -> &Tables {
+        self.0.get_or_init(Tables::default)
+    }
+}
+impl std::ops::DerefMut for Keymaps {
+    fn deref_mut(&mut self) -> &mut Tables {
+        let _: &Tables = self;
+        self.0.get_mut().expect("built above")
+    }
+}
+
 #[derive(Clone)]
-pub(crate) struct Keymaps {
+pub(crate) struct Tables {
     terminal_ready: bool,
     names: crate::Shared<BTreeMap<String, usize>>,
     primary: crate::Shared<BTreeMap<usize, String>>,
@@ -75,24 +93,23 @@ impl crate::Shell<'_> {
             if cursors.iter().zip(*b"ABCD").any(|(s, c)| {
                 s.len() >= 2 && s.as_slice() != [27, b'[', c] && s.as_slice() != [27, b'O', c]
             }) {
-                let mut custom = Keymaps::defaults(&cursors);
+                let mut custom = Tables::defaults(&cursors);
                 custom.select(self.keymaps.map_id("main") == self.keymaps.map_id("viins"));
                 custom.complist(self.keymaps.get("menuselect").is_some());
-                self.keymaps = custom;
+                *self.keymaps = custom;
             }
         }
         self.keymaps.terminal_ready = true;
     }
 }
 
-impl Default for Keymaps {
+impl Default for Tables {
     fn default() -> Self {
-        static DEFAULTS: LazyLock<Keymaps> =
-            LazyLock::new(|| Keymaps::defaults(&Default::default()));
+        static DEFAULTS: LazyLock<Tables> = LazyLock::new(|| Tables::defaults(&Default::default()));
         DEFAULTS.clone()
     }
 }
-impl Keymaps {
+impl Tables {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.names.keys().map(String::as_str)
     }
@@ -751,7 +768,7 @@ mod tests {
     #[test]
     fn terminal_cursor_strings_and_their_keypad_alternates() {
         let keys = [b"\x1bOx".to_vec(), b"DOWN".to_vec(), vec![6], vec![]];
-        let maps = Keymaps::defaults(&keys);
+        let maps = Tables::defaults(&keys);
         for name in ["main", "emacs", "vicmd", "viins", "visual", "viopp"] {
             let map = maps.get(name).unwrap();
             assert!(map.contains_key(b"\x1bOx".as_slice()));
@@ -766,6 +783,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_keymaps_are_built_when_something_asks_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for (script, asks) in [
+            (
+                "x=1; (print $x); f() { local y=$x }; f; setopt extendedglob",
+                false,
+            ),
+            ("zmodload zsh/zle; zmodload zsh/zleparameter", false),
+            ("bindkey '^A'", true),
+            ("bindkey -v", true),
+            ("print $keymaps", true),
+        ] {
+            let mut state = crate::new_runtime("zsh", dir.path().into(), &[]);
+            assert!(state.keymaps.0.get().is_none(), "the start built them");
+            let file = Some(Arc::new(crate::tests::tempfile().unwrap()));
+            let fds = crate::Descriptors::from([(1, file.clone()), (2, file)]);
+            crate::session::run_script(script, "test", &mut state, fds);
+            assert_eq!(state.keymaps.0.get().is_some(), asks, "{script}");
+            assert!(state.keymaps.get("emacs").is_some());
+        }
+        let mut changed = Keymaps::default();
+        changed.select(true);
+        assert!(changed.map_id("main") == Keymaps::default().map_id("viins"));
+    }
     #[test]
     fn default_listings_distinguish_escape_sequences_from_high_bytes() {
         let mut maps = Keymaps::default();

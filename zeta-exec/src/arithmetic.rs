@@ -17,6 +17,8 @@ use Number::{Float, Int};
 #[cfg(test)]
 thread_local! {
     static EXPRESSION_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Operators that were looked up by their spelling.
+    static SPELLED_OPERATORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -73,6 +75,8 @@ impl Number {
         }
     }
     pub fn binary(self, op: &str, rhs: Self) -> Result<Self> {
+        #[cfg(test)]
+        SPELLED_OPERATORS.set(SPELLED_OPERATORS.get() + 1);
         let (a, b) = (self.integer(), rhs.integer());
         let (x, y) = (self.float(), rhs.float());
         let ints = matches!((self, rhs), (Int(_), Int(_)));

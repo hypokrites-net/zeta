@@ -914,11 +914,10 @@ mod tests {
         let sh = &mut session.shell;
         sh.owns_process = true;
         sh.worker = Some(dir.path().join("unused"));
-        sh.automatic_fpath = Arc::new(HashSet::from([PathBuf::from("invalid\"component")]));
+        let invalid = PathBuf::from("invalid\"component");
+        sh.automatic_fpath = HashSet::from([invalid.clone()]).into();
         let (_, launch) = sh.plan_standby(&fds).unwrap();
-        let expected = env::join_paths(sh.automatic_fpath.iter())
-            .unwrap_err()
-            .to_string();
+        let expected = env::join_paths([invalid]).unwrap_err().to_string();
         assert_eq!(launch().unwrap_err().to_string(), expected);
     }
 
@@ -958,6 +957,12 @@ mod tests {
             )
             .unwrap();
         parent.last_pid = 777;
+        assert!(
+            base.state
+                .variables
+                .fpath()
+                .is_none_or(|preset| !preset.searched())
+        );
         let job = base
             .job(
                 parent,
@@ -966,6 +971,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(job.len() < 4096, "unchanged history was serialized");
+        assert!(
+            base.state
+                .variables
+                .fpath()
+                .is_none_or(|preset| !preset.searched())
+        );
         let mut file = crate::tests::tempfile().unwrap();
         file.write_all(&(job.len() as u32).to_le_bytes()).unwrap();
         file.write_all(&job).unwrap();

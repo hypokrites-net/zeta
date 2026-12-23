@@ -10,5 +10,11 @@ fn main() {
             "-Wl,--stack,8388608"
         };
         println!("cargo::rustc-link-arg-bins={arg}");
+        // Few scripts open a connection. The sockets library is loaded with
+        // the first one, not at every start.
+        if is("CARGO_CFG_TARGET_ENV", "msvc") {
+            println!("cargo::rustc-link-arg-bins=/DELAYLOAD:ws2_32.dll");
+            println!("cargo::rustc-link-arg-bins=delayimp.lib");
+        }
     }
 }
