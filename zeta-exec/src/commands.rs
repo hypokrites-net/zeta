@@ -108,12 +108,18 @@ struct Directory {
 struct ScanContext {
     environment: platform::Environment,
     executables_only: bool,
+    // The kernel takes up to 25 ms to let go of a watch when the process ends.
+    // A script pays that for nothing: it seldom looks a name up twice.
+    #[cfg(target_os = "linux")]
+    watches: bool,
 }
 impl ScanContext {
     fn new(sh: &Shell<'_>) -> Self {
         Self {
             environment: sh.environment.clone(),
             executables_only: sh.options.contains_id(opt!("hashexecutablesonly")),
+            #[cfg(target_os = "linux")]
+            watches: sh.options.contains_id(opt!("interactive")),
         }
     }
 }
@@ -136,10 +142,19 @@ impl Directory {
         let mut stamp = platform::stamped_volume(&self.path)
             .then(|| platform::directory_stamp(&self.path).ok().flatten())
             .flatten();
-        let (mut watch, listing) = platform::DirectoryWatch::listing(&self.path).map_or_else(
-            || (None, self.path.read_dir()),
-            |(watch, files)| (Some(watch), Ok(files)),
-        );
+        // A directory that changed just now can change again under the same
+        // stamp, so only a watch tells.
+        #[cfg(target_os = "linux")]
+        let watched = shell.watches || stamp.is_none() || !platform::directory_settled(&self.path);
+        #[cfg(not(target_os = "linux"))]
+        let watched = true;
+        let (mut watch, listing) = watched
+            .then(|| platform::DirectoryWatch::listing(&self.path))
+            .flatten()
+            .map_or_else(
+                || (None, self.path.read_dir()),
+                |(watch, files)| (Some(watch), Ok(files)),
+            );
         #[cfg(windows)]
         if extensions().any(|ext| ext.contains(['/', '\\', ':', '.'])) {
             watch = None;
@@ -1574,6 +1589,57 @@ mod tests {
         assert!(sh.find_command(OsStr::new("e"), false).is_none());
         assert_eq!(platform::PATH_PROBES.get(), 0);
         assert!(sh.command_parameter(b"last").is_some());
+    }
+
+    // A script asks the kernel for a watch only where the stamp cannot tell:
+    // the kernel takes long to let go of one when the process ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scripts_follow_settled_directories_by_their_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["settled", "fresh"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        let settled = dir.path().join("settled");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let fresh = dir.path().join("fresh");
+        for interactive in [false, true] {
+            tool(&fresh.join(format!("new{interactive}")));
+            let fds = Descriptors::new();
+            let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+            let sh = &mut session.shell;
+            if interactive {
+                sh.options.insert("interactive");
+            } else {
+                sh.options.remove("interactive");
+            }
+            sh.evaluate(b"path=($PWD/settled $PWD/fresh); hash -f", "test", &fds)
+                .unwrap();
+            {
+                let guard = sh.command_table();
+                let watched: Vec<_> = guard
+                    .as_ref()
+                    .unwrap()
+                    .directories
+                    .iter()
+                    .map(|d| d.watch.is_some())
+                    .collect();
+                assert_eq!(watched, [interactive, true], "{interactive}");
+            }
+            // A name that was missing is found once it is there, in either.
+            for bin in [&settled, &fresh] {
+                let name = format!("later{interactive}");
+                assert!(sh.find_command(OsStr::new(&name), false).is_none());
+                tool(&bin.join(&name));
+                assert_eq!(
+                    sh.find_command(OsStr::new(&name), false),
+                    Some(bin.join(&name))
+                );
+                fs::remove_file(bin.join(&name)).unwrap();
+                assert!(sh.find_command(OsStr::new(&name), false).is_none());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
     }
 
     // T567: a Windows drive under WSL has no inotify. Its PATH directories are
