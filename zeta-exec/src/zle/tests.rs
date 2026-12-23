@@ -1690,7 +1690,9 @@ impl Terminal for Paced {
         if let Some(wait) = wait
             && wait < *pause
         {
-            *pause -= wait;
+            // A look without waiting takes its time too: another test's signal
+            // makes the editor look again and again.
+            *pause = pause.saturating_sub(wait.max(Duration::from_millis(1)));
             return Ok(Input::Timeout);
         }
         *pause = Duration::ZERO;
