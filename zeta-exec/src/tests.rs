@@ -5815,7 +5815,7 @@ fn namespaced_array_shift_keeps_explicit_targets_in_diagnostics() {
     assert_eq!(out, "two\n");
     assert_eq!(
         err,
-        "(anon):shift: shift count must be <= $#\n(anon):shift: shift count must be <= $#\n"
+        "(anon):shift: shift count must be <= ${#.ns.items}\n(anon):shift: shift count must be <= ${#argv}\n"
     );
 }
 

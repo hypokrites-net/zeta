@@ -3719,7 +3719,7 @@ impl Shell<'_> {
                     truth = self
                         .math(&String::from_utf8_lossy(arg))
                         .map_err(|e| Fault {
-                            code: 1,
+                            code: if e.ends_list { 1 } else { 2 },
                             ends_list: false,
                             ..e
                         })?
@@ -4781,10 +4781,15 @@ impl Shell<'_> {
                 continue;
             };
             let Some(left) = values.len().checked_sub(count) else {
+                let size = if args.is_empty() {
+                    "$#".to_owned()
+                } else {
+                    format!("${{#{name}}}")
+                };
                 self.report_at(
                     Fault {
                         builtin: Some("shift"),
-                        ..Fault::error("shift count must be <= $#")
+                        ..Fault::error(format!("shift count must be <= {size}"))
                     },
                     fds,
                     self.line,

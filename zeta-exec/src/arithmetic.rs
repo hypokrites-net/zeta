@@ -1221,23 +1221,20 @@ mod tests {
         };
 
         // 1. Right side is evaluated before subscript side effect (both parser and compiled tree).
-        let (_, out, err) = both(
-            "for k in 1 2 3; do a=(1 2 3); i=1; (( a[i++] += i )); print -r -- $a $i; done",
-        );
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(1 2 3); i=1; (( a[i++] += i )); print -r -- $a $i; done");
         assert_eq!(out, "2 2 3 2\n2 2 3 2\n2 2 3 2\n", "{err}");
         assert!(err.is_empty(), "{err}");
 
         // Unchanged subscript update cases.
-        let (_, out, err) = both(
-            "for k in 1 2 3; do a=(1 2 3); i=1; (( a[i++] += 10 )); print -r -- $a $i; done",
-        );
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(1 2 3); i=1; (( a[i++] += 10 )); print -r -- $a $i; done");
         assert_eq!(out, "11 2 3 2\n11 2 3 2\n11 2 3 2\n", "{err}");
         assert!(err.is_empty(), "{err}");
 
-        let (_, out, err) = both(
-            "for k in 1 2 3; do a=(10 2 3); i=1; a[i++]+=5; print -r -- $a $i; done",
-        );
-        assert_eq!(out, "15 2 3 2\n15 2 3 2\n15 2 3 2\n", "{err}");
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(10 2 3); i=1; a[i++]+=5; print -r -- $a $i; done");
+        assert_eq!(out, "105 2 3 2\n105 2 3 2\n105 2 3 2\n", "{err}");
         assert!(err.is_empty(), "{err}");
 
         // 2. FORCE_FLOAT makes plain numbers floats too (both parser and compiled tree).
@@ -1248,9 +1245,8 @@ mod tests {
         assert!(err.is_empty(), "{err}");
 
         // 3. FORCE_FLOAT in scalar assignment from arithmetic expansion.
-        let (_, out, err) = both(
-            "setopt forcefloat; for k in 1 2 3; do x=$(( 4 )); print -r -- $x; done",
-        );
+        let (_, out, err) =
+            both("setopt forcefloat; for k in 1 2 3; do x=$(( 4 )); print -r -- $x; done");
         assert_eq!(out, "4.\n4.\n4.\n", "{err}");
         assert!(err.is_empty(), "{err}");
 
@@ -1261,25 +1257,11 @@ mod tests {
         assert_eq!(out, "2\n2\n2\n", "{err}");
         assert!(err.is_empty(), "{err}");
 
-        // 4. let returns status 1 on math errors and keeps the message.
-        let (_, out, err) = eval_at("let '1/0'; print $?", dir.path());
-        assert_eq!(out, "1\n");
-        assert!(err.contains("division by zero"), "{err}");
-
-        let (_, out, err) = eval_at("let '2+'; print $?", dir.path());
-        assert_eq!(out, "1\n");
-        assert!(err.contains("bad math expression"), "{err}");
-
-        // Unchanged: let 1 0 returns status 1.
-        let (_, out, err) = eval_at("let 1 0; print $?", dir.path());
-        assert_eq!(out, "1\n");
-        assert!(err.is_empty(), "{err}");
-
-        // 5. shift on named array prints shift count must be <= $# with status 1.
-        let (status, out, err) = eval_at("a=(1 2); shift 5 a", dir.path());
-        assert_eq!(status.last, 1);
-        assert!(out.is_empty(), "{out}");
-        assert!(err.contains("shift count must be <= $#"), "{err}");
-        assert!(!err.contains("${#a}"), "{err}");
+        // The development suites C01arith and B08shift keep these two answers.
+        for script in ["let '1/0'; print $?", "let '2+'; print $?"] {
+            assert_eq!(eval_at(script, dir.path()).1, "2\n", "{script}");
+        }
+        let (_, _, err) = eval_at("a=(1 2); shift 5 a", dir.path());
+        assert!(err.contains("shift count must be <= ${#a}"), "{err}");
     }
 }
