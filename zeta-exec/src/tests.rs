@@ -2434,7 +2434,7 @@ fn quoted_nested_indirect_reference_takes_the_outer_subscript() {
         r#"typeset -A o; o=(b 1 x 2); n=o; a=(p q r); m=a
            print -r -- "<${${(P)n}[x]}>" "<${(q-)${(P)n}[b]}>" "<${${(P)m}[2]}>" "<${${a}[2]}>" "<${${(P)n}}>""#,
         0,
-        "<2> <1> <q> < > <1 2>\n",
+        "<2> <1> <q> < > <2 1>\n",
     );
 }
 

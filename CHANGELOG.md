@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Associative arrays give their keys and values in the order that zsh gives them.
 - T1914: second round of arithmetic answers as in zsh 5.9.3: integer parameters keep the base of the last constant assigned with one, `^^=` leaves its parameter unchanged, an unexpanded `$` in math is an error (while `$` alone is the shell PID), `FORCE_FLOAT` makes unset names `0.`, and binary operators read a deferred left operand after the right operand.
 - T1910: `CDPATH`/`cdpath`, `MODULE_PATH`/`module_path`, `FIGNORE`/`fignore`, `MAILPATH`/`mailpath` and `PSVAR`/`psvar` are colon-tied specials that keep the array and join the scalar from it, so an element may hold a colon. They are set empty when first asked for. An assignment that is the whole command applies its redirections while its values are expanded, so a math function's output goes to the file of `x=$(( g() )) > file`.
 - T1917: prompt path escapes and printf follow zsh 5.9.3. A directory directly under the root keeps its slash (`%C` in `/tmp` is `/tmp`; `%-1C` in `/usr/lib` is `/usr`; `%0C` is the last part), `%x`/`%N` count path parts the same way, `%I`/`%i` inside `eval` match 5.9.3, a precision `*` with no argument means no precision, and only the first bad `%n` name is reported.
