@@ -193,6 +193,11 @@ fn extendedglob_repeated_directories() {
         ),
         ("setopt extendedglob; print -r -- (./)##a.txt", "./a.txt\n"),
         ("setopt extendedglob; print -r -- (q/)##f*(N) z", "z\n"),
+        ("setopt extendedglob; print -r -- (d*/)##*", "d/f1 d/g\n"),
+        (
+            "setopt extendedglob; print -r -- (d|e/)#*",
+            "a.txt b d d/f1 d/g e ln\n",
+        ),
     ] {
         let (status, out, err) = crate::tests::eval_at(script, root);
         assert_eq!(

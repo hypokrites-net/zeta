@@ -5,6 +5,7 @@ use super::{
     word,
 };
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
@@ -1024,16 +1025,15 @@ enum Segment {
     RepeatDir { matcher: RepeatMatcher, min: usize },
 }
 
-#[derive(Clone, Copy)]
 enum RawPart<'a> {
     Normal(&'a [u8]),
-    RepeatDir { pattern: &'a [u8], min: usize },
+    RepeatDir { pattern: Cow<'a, [u8]>, min: usize },
 }
 
 // Parse `(PATTERN/)#` or `(PATTERN/)##` at the start of a path remainder.
-// PATTERN is one single-component glob pattern without a slash or top-level
-// alternation, followed by `/` and `)`.
-fn parse_repeat_dir(rest: &[u8]) -> Option<(&[u8], usize, &[u8])> {
+// PATTERN is one pattern without a slash, followed by `/` and `)`. Its own
+// alternatives, as in `(a|b/)#`, all take that slash.
+fn parse_repeat_dir(rest: &[u8]) -> Option<(RawPart<'_>, &[u8])> {
     if !rest.starts_with(b"(") {
         return None;
     }
@@ -1086,7 +1086,7 @@ fn parse_repeat_dir(rest: &[u8]) -> Option<(&[u8], usize, &[u8])> {
                 depth -= 1;
                 if depth == 0 {
                     let slash = slash_at_end?;
-                    if has_top_bar || slash + 1 != i || slash == 1 {
+                    if slash + 1 != i || slash == 1 {
                         return None;
                     }
                     let after_paren = &rest[i + 1..];
@@ -1098,7 +1098,12 @@ fn parse_repeat_dir(rest: &[u8]) -> Option<(&[u8], usize, &[u8])> {
                     if after.starts_with(b"#") {
                         return None;
                     }
-                    return Some((&rest[1..slash], min, after));
+                    let pattern = if has_top_bar {
+                        Cow::Owned([&rest[..slash], b")"].concat())
+                    } else {
+                        Cow::Borrowed(&rest[1..slash])
+                    };
+                    return Some((RawPart::RepeatDir { pattern, min }, after));
                 }
             }
             b'|' if depth == 1 => has_top_bar = true,
@@ -1559,8 +1564,8 @@ impl Shell<'_> {
             if rest.is_empty() {
                 break;
             }
-            if ext_repeat && let Some((pattern, min, after)) = parse_repeat_dir(rest) {
-                parts.push(RawPart::RepeatDir { pattern, min });
+            if ext_repeat && let Some((part, after)) = parse_repeat_dir(rest) {
+                parts.push(part);
                 rest = after;
                 continue;
             }
@@ -1600,16 +1605,17 @@ impl Shell<'_> {
         let mut segments = vec![];
         let stars = !crate::pattern::disabled(self.inactive_patterns(), '*');
         let short = self.options.contains_id(opt!("globstarshort"));
-        for (i, raw) in parts.iter().copied().enumerate() {
+        let count = parts.len();
+        for (i, raw) in parts.into_iter().enumerate() {
             match raw {
                 RawPart::RepeatDir { pattern, min } => {
-                    let matcher = compile_part(pattern, &mut flags)?;
+                    let matcher = compile_part(&pattern, &mut flags)?;
                     segments.push(Segment::RepeatDir { matcher, min });
                 }
                 RawPart::Normal(mut part) => {
                     if stars && part.starts_with(b"**") {
                         let follow = part.starts_with(b"***");
-                        if (i + 1 < parts.len() || trailing) && matches!(part, b"**" | b"***") {
+                        if (i + 1 < count || trailing) && matches!(part, b"**" | b"***") {
                             segments.push(Segment::Recursive(follow));
                             continue;
                         }
