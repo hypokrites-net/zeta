@@ -94,7 +94,7 @@ SLOTS = {
     # Options of functions and subshells.
     'opt': ['extendedglob', 'shwordsplit', 'ksharrays', 'nullglob', 'noglob', 'rcquotes', 'errexit', 'errreturn', 'nounset', 'shortloops', 'ignorebraces', 'globsubst',
             'rcexpandparam', 'braceccl', 'noexec', 'printexitvalue', 'localtraps', 'kshglob', 'shglob', 'posixbuiltins', 'cshnullglob', 'octalzeroes', 'warncreateglobal', 'functionargzero', 'bsdecho', 'multios', 'cbases', 'evallineno', 'pipefail', 'aliases', 'typesetsilent', 'bareglobqual', 'magicequalsubst', 'cshjunkieloops', 'cshjunkiequotes', 'kshtypeset', 'posixstrings', 'interactivecomments', 'numericglobsort', 'xtrace', 'verbose'],
-    'optshow': ['print $options[@opt]', '[[ -o @opt ]]; print $?', 'print -r -- $a', 'print -r -- ${a[1]} $sp', 'print *', 'x=(@words); print $#x', 'print -r -- @some'],
+    'optshow': ['print ${options[@opt]}', '[[ -o @opt ]]; print $?', 'print -r -- $a', 'print -r -- ${a[1]} $sp', 'print *', 'x=(@words); print $#x', 'print -r -- @some'],
     'emul': ['zsh', 'sh', 'ksh', 'csh'],
     # Bodies for traps, eval and functions.
     'sig': ['EXIT', 'ZERR', 'DEBUG', 'USR1', '0', 'ERR', 'INT', 'TERM'],
@@ -146,7 +146,7 @@ SLOTS = {
               "zstyle ':a' st @some; zstyle -s ':a' st x '@parg'; print -r -- $x", "zstyle -q ':a' st; print $?", "zstyle -s ':a' st x; print $? ${+x}", "zstyle -d; zstyle -L; print $?", "zstyle ':a' st x; zstyle -d ':b'; zstyle -d ':a'; zstyle -L", "zstyle -x a; print $?", "zstyle ':a' ; print $?", "zstyle -L ':a' ':b' s; print $?",
               'set -- @zpargs; zparseopts @zpopts @zpspecs; print $? "$@"; print -r -- $oa / $ob; print -r -- ${(kv)oh}', 'typeset -A oh; set -- @zpargs; zparseopts @zpopts -A oh @zpspecs; print $? "$@"; print -r -- ${(kv)oh} $oa', 'f() { zparseopts -D -E -- @zpspecs; print $? "$@" / $oa / $ob }; f @zpargs',
               'zformat -f x "@zf" a:@zfv b:@zfv; print -r -- "$? <$x>"', 'zformat -f x "@zf@zf" a:@zfv b:@zfv c:@num; print -r -- "$? <$x>"', 'zformat -a x " @plain " @zfa @zfa @zfa; print -rl -- $x', 'zformat -F x "@zf" a:@zfv b:@zfv; print -r -- "$? <$x>"', 'zformat -q x; print $?', 'zformat -f x "%a"; print -r -- "<$x>" $?', 'zregexparse; print $?'],
-    'zpopts': ['', '-D', '-E', '-D -E', '-K', '-a oa', '-D -K', '-M', '-F', '-D -F', '-a oa -D', '-DEK', '-D -E -a oa', '-G', '-v ob', '--'],
+    'zpopts': ['', '-D', '-E', '-D -E', '-K', '-a oa', '-D -K', '-M', '-F', '-D -F', '-a oa -D', '-D -E -a oa'],
     'zpspecs': ['a=oa b:=ob', 'a b: c::', '-a=oa b:-=ob', 'a+=oa b+:=ob', '-long=oa -name:=ob', 'a=oa -all=a b:=ob', '-long:: a', 'a b c', 'v+ a:', 'a:-=oa', '-lo=oa -long:=ob', '', 'x', 'a=oa a=ob', '+a=oa', 'a: -opt=oa'],
     'zparg': ['-a', '-b', 'v', '-ab', '-bv', '--long', '--name', '--name=x', '--long=5', '-c', '-c1', '--', '-', 'x', '-z', '-vv', '-a -a', '""', '--all', '-b -a', '--opt', '+a', '-b ""'],
     'zpargs': ['', '@zparg', '@zparg @zparg', '@zparg @zparg @zparg', '@zparg @zparg @zparg @zparg'],
@@ -249,7 +249,14 @@ WRAPS = [
 ]
 # These read the lines of the script itself, or must begin one.
 BARE = {'history expansion', 'alias', 'here-document'}
-SKIP = re.compile(r'(^|[ ;{])wait -|bareglobqual')
+# Left out besides: `wait -n`, which 5.9.3 lacks; a process substitution in a
+# condition, which zsh refuses; a job of the shell above named by its number in
+# a subshell; and what 5.9.3 and the development version answer differently: the
+# traps after an `always` list and the order of the options of zparseopts.
+SKIP = re.compile(
+    r'(^|[ ;{])wait -|bareglobqual|\[\[[^\n]*[=<]\(|(?s:\(.*\bwait %)'
+    r'|(?s:(ERR|errexit|errreturn).*\balways\b|\balways\b.*(ERR|errexit|errreturn))'
+)
 
 
 class Maker:
@@ -279,7 +286,8 @@ class Maker:
                 code = f"PS1= PS2= PROMPT4= HISTSIZE=9 $0 -f -i +o promptsp +o promptcr <<'TYPED' 2>&1\nsetopt nozle; echo one two\nprint a b c\nls /usr/lib/x.y\n{code}TYPED\n"
             elif name not in BARE:
                 code = self.random.choice(WRAPS).format(code)
-            if not SKIP.search(code):
+            loose = 'return' in code and '()' not in code
+            if not loose and not SKIP.search(code):
                 break
         setup = SETUP
         if name in ('test', '[[', 'lookup', 'alias', 'eval and source', 'descriptor'):

@@ -4773,6 +4773,9 @@ impl Shell<'_> {
         if special || param.readonly {
             text.push_str("-readonly");
         }
+        if param.tagged {
+            text.push_str("-tag");
+        }
         if param.hide_attribute {
             text.push_str("-hide");
         }

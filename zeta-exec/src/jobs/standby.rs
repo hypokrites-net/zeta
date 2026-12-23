@@ -77,6 +77,7 @@ impl Baseline {
             || self.state.ids != privileges::current_ids()
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.modules != sh.modules.snapshot()
+            || self.state.zerr.as_ref() != worker_zerr(sh)
             || self.state.ignored.iter().ne(worker_ignores(sh, true)))
     }
 

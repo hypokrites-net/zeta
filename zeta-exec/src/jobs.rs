@@ -74,6 +74,8 @@ fn receive_packet(mut stream: impl Read) -> io::Result<Vec<u8>> {
 
 struct WorkerState {
     ignored: Vec<String>,
+    /// The body of the ZERR trap, which a subshell keeps.
+    zerr: Option<Vec<u8>>,
     shell_pid: u32,
     last_pid: u32,
     last: i32,
@@ -305,10 +307,15 @@ fn worker_ignores<'s>(sh: &'s Shell<'_>, substitution: bool) -> impl Iterator<It
         .map(|(name, _)| name)
 }
 
+fn worker_zerr<'a>(sh: &'a Shell<'_>) -> Option<&'a Vec<u8>> {
+    sh.traps.get("ZERR").filter(|body| !body.is_empty())
+}
+
 impl WorkerState {
     fn capture(sh: &Shell<'_>, substitution: bool) -> Self {
         Self {
             ignored: worker_ignores(sh, substitution).cloned().collect(),
+            zerr: worker_zerr(sh).cloned(),
             shell_pid: sh.shell_pid,
             last_pid: sh.last_pid,
             last: sh.last,
@@ -482,6 +489,12 @@ impl WorkerState {
                 literal(&mut src, &[key.as_slice(), b"=", val].concat());
                 src.push(b'\n');
             }
+        }
+        // Last, for it would run for what this text itself does.
+        if let Some(body) = &self.zerr {
+            src.extend(b"trap -- ");
+            literal(&mut src, body);
+            src.extend(b" ZERR\n");
         }
         Ok(src)
     }
@@ -1742,6 +1755,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         let _ = ready.as_ref().write_all(&[1]);
     }
     let reparse = worker_expands_aliases(mode);
+    shell.job_command = !reparse;
     Ok(crate::run_with(&script, &source, "zsh", &mut shell.state, fds, reparse).last)
 }
 // A substitution body is read again when it runs, so its aliases are those

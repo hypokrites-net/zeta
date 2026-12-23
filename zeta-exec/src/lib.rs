@@ -456,6 +456,11 @@ struct Runtime {
     identity_errors: Vec<Fault>,
     suppress_error: ErrorSuppression,
     error_handled: bool,
+    /// The next list is the command of a background job. Its status is seen to
+    /// where the job is waited for.
+    job_command: bool,
+    /// What TRAPEXIT returned, unless it was 0.
+    exit_trap_status: Option<i32>,
     /// The last function to end did so by `return`.
     function_returned: bool,
     jobs: jobs::Table,
@@ -1233,6 +1238,8 @@ fn runtime_from_environment(
         identity_errors: Vec::new(),
         suppress_error: ErrorSuppression::None,
         error_handled: false,
+        job_command: false,
+        exit_trap_status: None,
         function_returned: false,
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
@@ -1869,6 +1876,16 @@ impl<'a> Shell<'a> {
         let revision = self.fd_revision;
         self.permanent_fds.insert(fd, (revision, file));
     }
+    /// The body of a loop. An error in it is the status of the loop, also after
+    /// a command that returned 0.
+    fn loop_body(&mut self, body: &'a List<'a>, fds: &mut Descriptors) -> i32 {
+        let code = self.list_in_place(body, fds);
+        if self.jump.is_some_and(Jump::is_expansion_error) {
+            1
+        } else {
+            code
+        }
+    }
     fn leave_loop(&mut self) -> bool {
         self.jump = match self.jump {
             None => return false,
@@ -1902,6 +1919,7 @@ impl<'a> Shell<'a> {
         if list.is_empty() {
             return 0;
         }
+        let job_command = std::mem::take(&mut self.job_command);
         let top_level = self.script.list.as_ptr_range().contains(&list.as_ptr());
         let file_input = top_level
             && self.depth == 1
@@ -1974,13 +1992,17 @@ impl<'a> Shell<'a> {
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
                         && !checked_in_body
+                        && !job_command
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
                         && (self.active_traps & !signals::SIGNAL_TRAPS == 0 || funcnest)
                         && !self.error_handled
                         && (self.jump.is_none()
                             || self.jump.is_some_and(Jump::is_expansion_error)
                             || self.jump == Some(Jump::Return)
-                                && self.options.contains_id(opt!("errexit")))
+                                && (self.options.contains_id(opt!("errexit"))
+                                    || self.calls != 0
+                                        && (self.traps.get("ZERR").is_some()
+                                            || self.has_trap_function("ZERR"))))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
                         let trapped = allow_exit && self.dispatch_trap("ZERR", effective);
@@ -2816,7 +2838,7 @@ impl<'a> Shell<'a> {
                     if (code == 0) == *until {
                         break;
                     }
-                    result = self.list_in_place(body, fds);
+                    result = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -2838,16 +2860,15 @@ impl<'a> Shell<'a> {
                     self.positional.clone()
                 };
                 let mut code = 0;
-                let tracing = self.options.contains_id(opt!("xtrace"));
                 for values in words.chunks(names.len()) {
                     for (i, name) in names.iter().enumerate() {
                         let value = values.get(i).cloned().unwrap_or_default();
-                        if tracing {
+                        if self.options.contains_id(opt!("xtrace")) {
                             self.trace_line(&[name.as_bytes(), b"=", &value].concat(), fds)?;
                         }
                         self.assign(name, Data::Scalar(value), false, fds)?;
                     }
-                    code = self.list_in_place(body, fds);
+                    code = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -2861,7 +2882,7 @@ impl<'a> Shell<'a> {
                 self.loop_math(init, fds)?;
                 let mut status = 0;
                 while test.trim().is_empty() || self.loop_math(test, fds)?.truth() {
-                    status = self.list_in_place(body, fds);
+                    status = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -3010,7 +3031,7 @@ impl<'a> Shell<'a> {
                     .integer();
                 let mut status = 0;
                 for _ in 0..n {
-                    status = self.list_in_place(body, fds);
+                    status = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -3211,7 +3232,7 @@ impl<'a> Shell<'a> {
                             code: status,
                             ..error
                         })?;
-                    result = self.list_in_place(body, fds);
+                    result = self.loop_body(body, fds);
                     if self.leave_loop() {
                         return Ok(result);
                     }
@@ -3591,6 +3612,14 @@ impl<'a> Shell<'a> {
             }
             self.last = code;
             self.dispatch_trap("EXIT", fds);
+            // `return` with another status from TRAPEXIT is an error to the
+            // caller.
+            if let Some(code) = self.exit_trap_status.take()
+                && matches!(self.jump, None | Some(Jump::Return))
+            {
+                self.last = code;
+                self.abort_expansion();
+            }
             status = Ok(self.last);
             self.traps.remove("EXIT");
             self.functions.remove(b"TRAPEXIT".as_slice());

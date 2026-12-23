@@ -5810,10 +5810,9 @@ fn nested_functions_remember_their_definition_file_after_source_returns() {
     let (status, out, err) = eval_at("source library; outer; inner", dir.path());
     assert_eq!(status.last, 0);
     assert_eq!(err, "");
-    let file = dir.path().join("library");
-    let file = file.display();
-    // As in zsh, the file is the one read when `inner` was defined.
-    assert_eq!(out, format!("zsh:3 {file}:3\nzsh:3 zsh:1\n"));
+    // As in zsh, the file is the one read when `inner` was defined, by the name
+    // that `source` was given.
+    assert_eq!(out, "zsh:3 library:3\nzsh:3 zsh:1\n");
 }
 
 #[cfg(windows)]

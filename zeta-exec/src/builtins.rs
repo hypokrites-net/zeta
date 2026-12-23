@@ -2077,11 +2077,13 @@ impl Shell<'_> {
         else {
             return Ok(());
         };
-        out.write_all(prefix.as_bytes())?;
-        out.write_all(line)?;
+        // In one piece, for the commands of a pipeline write at the same time.
+        let mut text = prefix.into_bytes();
+        text.extend(line);
         if newline {
-            writeln!(out)?;
+            text.push(b'\n');
         }
+        out.write_all(&text)?;
         Ok(())
     }
     pub(super) fn execute_simple(
@@ -2190,7 +2192,8 @@ impl Shell<'_> {
         let mut keys = vec![];
         let mut names_only = false;
         let mut tie_separator = None;
-        for arg in args {
+        let mut args = args.into_iter().peekable();
+        while let Some(arg) = args.next() {
             match arg {
                 Operand::Word(v)
                     if options
@@ -2203,8 +2206,16 @@ impl Shell<'_> {
                         options = false;
                         continue;
                     }
-                    let end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
-                    if end < s.len() {
+                    let mut end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
+                    if end == s.len()
+                        && let Some(Operand::Word(next)) = args.peek()
+                        && next.first().is_some_and(u8::is_ascii_digit)
+                        && let Some(at) = s.find(['E', 'F', 'L', 'R', 'Z', 'i'])
+                    {
+                        // The first letter that takes a number takes the next
+                        // word, and the letters after it are lost.
+                        end = at + 1;
+                    } else if end < s.len() {
                         let amount = s[end..]
                             .parse::<usize>()
                             .map_err(|_| Fault::error("invalid precision"))?
@@ -2684,7 +2695,7 @@ impl Shell<'_> {
                 || kind == "export"
                 || kind == "readonly" && posix
                 || !matches!(kind, "local" | "private")
-                    && flags.contains('x')
+                    && (flags.contains('x') || remove.contains('x'))
                     && !remove.contains('g')
                     && self.options.contains_id(opt!("globalexport"));
             let new_local = !global && self.scopes.last().is_some_and(|s| !s.contains_key(name));
@@ -2854,6 +2865,7 @@ impl Shell<'_> {
                     "{target}: reference variable cannot be an array"
                 )));
             }
+            let readonly = kind == "readonly" || flags.contains('r');
             if !self.scopes.is_empty() && !global {
                 // An unhidden special stays special, and readonly, when made local.
                 if module_special
@@ -2872,7 +2884,10 @@ impl Shell<'_> {
                             .copied()
                             .find(|&cmd| cmd == kind)
                             .or_else(|| (kind == "private").then_some("private")),
-                        ..Fault::error(format!("{target}: can't create local array elements"))
+                        ..Fault::error(format!(
+                            "{target}: can't create {} array elements",
+                            if readonly { "readonly" } else { "local" }
+                        ))
                     });
                 }
                 if new_local {
@@ -2927,7 +2942,6 @@ impl Shell<'_> {
                         value.is_none() && self.options.contains_id(opt!("typesettounset"));
                 }
             }
-            let readonly = kind == "readonly" || flags.contains('r');
             if target != name && (readonly || numeric_declaration) && p.reference_depth.is_none() {
                 return Err(Fault {
                     ends_list: true,
@@ -2991,6 +3005,11 @@ impl Shell<'_> {
                     Numeric::None => numeric_declaration,
                 };
             // Another type starts afresh.
+            if changes_type && numeric_declaration && special_type.is_none() {
+                p.case = None;
+                p.justification = None;
+                p.tagged = false;
+            }
             if changes_type && value.is_none() && special_type.is_none() && p.tied_to.is_none() {
                 if numeric_declaration && !matches!(p.data, Data::Scalar(_)) {
                     p.data = Data::Scalar(b"0".into());
@@ -3143,9 +3162,11 @@ impl Shell<'_> {
                 p.case = Some(true);
             }
             if flags.contains(['L', 'R', 'Z']) {
+                // -R ends the other two, which may be together.
+                let old = p.justification.as_ref().filter(|_| !flags.contains('R'));
                 p.justification = Some(params::Justification {
-                    left: flags.contains('L'),
-                    zero: flags.contains('Z'),
+                    left: flags.contains('L') || old.is_some_and(|old| old.left),
+                    zero: flags.contains('Z') || old.is_some_and(|old| old.zero),
                     width,
                 });
             } else if remove.contains(['L', 'R', 'Z']) {
@@ -3896,15 +3917,19 @@ impl Shell<'_> {
                         Some(std::path::Component::Normal(_) | std::path::Component::CurDir)
                     );
                 let nested = operand.components().count() > 1;
-                let label = |path: &std::path::Path| {
-                    if nested { native } else { path.as_os_str() }
-                        .to_string_lossy()
-                        .into_owned()
+                // The name in messages is the operand, behind the element of
+                // $path that has the file.
+                let label = |element: Option<&std::path::Path>| match element {
+                    Some(element) if !nested && element != std::path::Path::new(".") => {
+                        element.join(native).to_string_lossy().into_owned()
+                    }
+                    _ => native.to_string_lossy().into_owned(),
                 };
+                let mut element = None;
                 // A name with a slash finds the compiled form alone too.
                 let mut compiled = None;
                 if explicit || name == "source" && direct.is_file() {
-                    compiled = self.sourced(&direct, &label(&direct), fds)?;
+                    compiled = self.sourced(&direct, &label(None), fds)?;
                 }
                 let path = if compiled.is_some()
                     || explicit && (!search || direct.is_file())
@@ -3912,22 +3937,26 @@ impl Shell<'_> {
                 {
                     direct
                 } else {
-                    let found = self
+                    let (folder, found) = self
                         .environment
                         .search_path()
-                        .map(|p| self.cwd.join(p).join(native))
-                        .find(|p| p.is_file())
+                        .map(|p| {
+                            let file = self.cwd.join(&p).join(native);
+                            (p, file)
+                        })
+                        .find(|(_, file)| file.is_file())
                         .ok_or_else(|| {
                             Fault::path(&native.to_string_lossy(), io::ErrorKind::NotFound.into())
                         })?;
-                    compiled = self.sourced(&found, &label(&found), fds)?;
+                    compiled = self.sourced(&found, &label(Some(&folder)), fds)?;
+                    element = Some(folder);
                     found
                 };
                 // zsh reads a directory as an empty file.
                 if compiled.is_none() && path.is_dir() {
                     return Ok(0);
                 }
-                let label = label(&path);
+                let label = label(element.as_deref());
                 let code = if compiled.is_some() {
                     ScriptText::new(Vec::new())
                 } else {
@@ -5441,13 +5470,7 @@ impl Shell<'_> {
                     }
                     self.cond_note(&[&text]);
                 }
-                let result = self.test(&args, None, fds);
-                if matches!(&result, Err(f) if matches!(f.code, 2 | 3))
-                    && let Some(line) = arguments.first().and_then(|w| self.source_line(w))
-                {
-                    self.line = line;
-                }
-                result
+                self.test(&args, None, fds)
             }
             Condition::Binary {
                 left,
@@ -5506,7 +5529,6 @@ impl Shell<'_> {
                         return Ok((left.as_slice() == source.as_ref()) != (*operator == "!="));
                     }
                     let pattern = self.compile_pattern(&source).map_err(|mut error| {
-                        self.line = self.source_line(right).unwrap_or(self.line);
                         self.abort_expansion();
                         error.code = 2;
                         error

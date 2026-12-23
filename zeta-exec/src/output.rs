@@ -484,6 +484,7 @@ impl Shell<'_> {
                 let Some(flags) = arg.strip_prefix(b"-") else {
                     break;
                 };
+                let flags = flags.strip_prefix(b"-").unwrap_or(flags);
                 if flags.first().is_some_and(u8::is_ascii_digit) {
                     break;
                 }
@@ -1064,11 +1065,24 @@ impl Shell<'_> {
                         s.into_bytes()
                     }
                     _ => {
+                        // An escape in the place of the letter is decoded.
+                        let mut shown = fmt[start..i].to_vec();
+                        if spec == b'\\' {
+                            let mut text = Vec::new();
+                            decode_escapes(&fmt[i - 1..], &mut text, EscapeMode::PrintfFormat);
+                            let letter = text.utf8_chunks().next().and_then(|chunk| {
+                                let first = chunk.valid().chars().next()?;
+                                Some(first.len_utf8())
+                            });
+                            shown.pop();
+                            shown.extend(&text[..letter.unwrap_or(text.len().min(1))]);
+                        }
+                        let shown = super::fc::nice_line(&shown);
                         return Err(Fault {
                             builtin: Some("printf"),
                             ..Fault::error(format!(
                                 "{}: invalid directive",
-                                String::from_utf8_lossy(&fmt[start..i])
+                                String::from_utf8_lossy(&shown)
                             ))
                         });
                     }

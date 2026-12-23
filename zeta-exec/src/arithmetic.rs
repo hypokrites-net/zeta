@@ -599,11 +599,21 @@ impl<'a> Parser<'a, '_, '_> {
             };
             Operand::Number(Int(i64::from(code)))
         } else if let Some(tail) = self.rest.strip_prefix('(') {
+            if skip(tail).is_empty() {
+                return Err(bad("')' expected"));
+            }
             self.rest = tail;
             let n = self.expr(1, active, depth + 1)?;
             self.rest = skip(self.rest);
             if self.rest.starts_with(':') {
                 return Err(self.stray_colon(depth));
+            }
+            if self
+                .rest
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '(' | '.' | '#'))
+            {
+                let multibyte = self.shell.options.contains_id(opt!("multibyte"));
+                return Err(expected("operator", self.rest, multibyte));
             }
             self.rest = self
                 .rest

@@ -855,6 +855,9 @@ impl Shell<'_> {
         if clock || table.is_some_and(|t| t.readonly) || frozen || p.is_some_and(|p| p.readonly) {
             kind.push_str("-readonly");
         }
+        if p.is_some_and(|p| p.tagged) {
+            kind.push_str("-tag");
+        }
         if unique {
             kind.push_str("-unique");
         }
