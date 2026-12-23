@@ -171,3 +171,57 @@ fn unsorted_glob_subscripts_and_recursive_order() {
     assert!(rec[5..].contains(&"d/f1"), "{out_rec}");
     assert!(rec[5..].contains(&"d/g"), "{out_rec}");
 }
+
+#[test]
+fn extendedglob_repeated_directories() {
+    let dir = setup_fixture();
+    let root = dir.path();
+
+    for (script, want) in [
+        (
+            "setopt extendedglob; print -r -- (d/)#*",
+            "a.txt b d d/f1 d/g e ln\n",
+        ),
+        ("setopt extendedglob; print -r -- (d/)#f1", "d/f1\n"),
+        ("setopt extendedglob; print -r -- (d/)##*", "d/f1 d/g\n"),
+        ("setopt extendedglob; print -r -- (*/)#f*", "d/f1\n"),
+        ("setopt extendedglob; print -r -- (d/)#", "d/\n"),
+        ("setopt extendedglob; print -r -- (d/)##", "d/\n"),
+        (
+            "setopt extendedglob; print -r -- (./)#a.txt",
+            "./a.txt a.txt\n",
+        ),
+        ("setopt extendedglob; print -r -- (./)##a.txt", "./a.txt\n"),
+        ("setopt extendedglob; print -r -- (q/)##f*(N) z", "z\n"),
+        ("setopt extendedglob; print -r -- (d*/)##*", "d/f1 d/g\n"),
+        (
+            "setopt extendedglob; print -r -- (d|e/)#*",
+            "a.txt b d d/f1 d/g e ln\n",
+        ),
+    ] {
+        let (status, out, err) = crate::tests::eval_at(script, root);
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, want, ""),
+            "{script}"
+        );
+    }
+
+    let (status, out, err) =
+        crate::tests::eval_at("setopt extendedglob; print -r -- (../)#a.txt", root);
+    assert_eq!((status.last, err.as_str()), (0, ""));
+    let first = out.trim_end().split(' ').next().unwrap_or("");
+    assert_eq!(first, "a.txt", "{out}");
+
+    for (script, want_err) in [
+        (
+            "setopt extendedglob; print -r -- (d/|e/)#*",
+            "bad pattern: (d/|e/)#*",
+        ),
+        ("print -r -- (d/)#*", "bad pattern: (d/)#*"),
+    ] {
+        let (status, out, err) = crate::tests::eval_at(script, root);
+        assert_eq!(status.last, 1, "{script}: out={out:?} err={err:?}");
+        assert!(err.contains(want_err), "{script}: err={err:?}");
+    }
+}
