@@ -484,10 +484,11 @@ impl Shell<'_> {
                 let Some(flags) = arg.strip_prefix(b"-") else {
                     break;
                 };
-                let flags = flags.strip_prefix(b"-").unwrap_or(flags);
                 if flags.first().is_some_and(u8::is_ascii_digit) {
                     break;
                 }
+                // A second dash is skipped, but not what follows -R.
+                let flags = flags.strip_prefix(b"-").unwrap_or(flags);
                 args = tail;
                 let echo_word = echo_options;
                 for (i, &flag) in flags.iter().enumerate() {

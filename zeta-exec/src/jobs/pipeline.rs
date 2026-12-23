@@ -767,7 +767,7 @@ mod tests {
     #[test]
     fn closed_stdout_native_setup_reports_on_the_stage_line() {
         // Both stages fail during redirection, before any process launch.
-        // zsh 5.9 reports only the second failure (the first closed stderr).
+        // Preserve both diagnostics even though the first stage closed stderr.
         let source = ":\nmissing_command 2>&- >&- |& missing_command >&- 2>&1";
         let script = zeta_parse::parse(source).unwrap();
         let mut state = new_runtime("zsh", std::env::temp_dir(), &[]);
@@ -789,7 +789,7 @@ mod tests {
         drop(fds);
         let mut err = String::new();
         reader.read_to_string(&mut err).unwrap();
-        assert_eq!(err, "zsh:2: 1: Bad file descriptor\n");
+        assert_eq!(err, "zsh:2: 1: Bad file descriptor\n".repeat(2));
     }
 
     struct Scripted(u32, Mutex<VecDeque<JobState>>);

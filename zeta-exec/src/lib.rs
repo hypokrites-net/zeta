@@ -75,6 +75,174 @@ mod temp;
 mod test_words;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod control_status_tests {
+    use super::tests::{eval, eval_at, expect};
+
+    #[test]
+    fn return_without_a_caller_exits_through_the_exit_trap() {
+        for body in [
+            "return 3",
+            "if true; then return 3; fi",
+            "eval 'return 3'",
+            "{ return 3 } always { print inner }",
+        ] {
+            expect(
+                &format!("{{ {body} }} always {{ print t }}; print end"),
+                3,
+                "",
+            );
+        }
+        expect(
+            "trap 'print T' EXIT; { return 3 } always { print t }",
+            3,
+            "T\n",
+        );
+        expect("({ return 3 } always { print t }); print $?", 0, "3\n");
+        expect(
+            "x=$({ return 3 } always { print t }); print $? $x",
+            0,
+            "3\n",
+        );
+    }
+
+    #[test]
+    fn return_to_a_caller_runs_cleanup() {
+        let body = "{ return 3 } always { print t }; print end";
+        expect(&format!("f() {{ {body} }}; f; print $?"), 0, "t\n3\n");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("body"), body).unwrap();
+        let (status, out, err) = eval_at(". ./body; print $?", dir.path());
+        assert_eq!((status.last, out.as_str(), err.as_str()), (0, "t\n3\n", ""));
+    }
+
+    #[test]
+    fn return_at_a_prompt_does_not_leave_the_shell() {
+        for (options, expected) in [
+            (&["interactive", "shinstdin"][..], "t\n"),
+            (&["interactive"], ""),
+            (&["shinstdin"], ""),
+        ] {
+            let mut shell = super::new_runtime("zsh", std::env::temp_dir(), &[]);
+            for option in options {
+                shell.options.insert(option);
+            }
+            let (status, out, _) = super::tests::eval_in("{ return 3 } always { print t }", shell);
+            assert_eq!((status.last, out.as_str()), (3, expected), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_loop_control_is_a_clearable_error() {
+        for command in ["break", "continue"] {
+            for (script, code, output) in [
+                (
+                    "{ CMD } always { print t$TRY_BLOCK_ERROR }; print end",
+                    1,
+                    "t1\n",
+                ),
+                (
+                    "{ CMD } always { print t$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0 }; print end",
+                    0,
+                    "t1\nend\n",
+                ),
+                ("trap 'print T' EXIT; CMD; print end", 1, ""),
+                ("trap 'print T' EXIT; true | CMD; print end", 1, ""),
+            ] {
+                let source = script.replace("CMD", command);
+                let (status, out, err) = eval(&source);
+                assert_eq!((status.last, out.as_str()), (code, output), "{source}");
+                assert!(
+                    err.contains("not in for, while, until, select, or repeat loop"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_count_that_is_not_positive_is_a_clearable_error_too() {
+        for (script, code, output) in [
+            (
+                "{ break 0 } always { print t$TRY_BLOCK_ERROR }; print end",
+                1,
+                "t1\n",
+            ),
+            (
+                "for x in 1 2; do { continue -1 } always { TRY_BLOCK_ERROR=0 }; print in; done; print end",
+                0,
+                "in\nin\nend\n",
+            ),
+            ("eval 'break 0; print no'; print end $?", 0, "end 1\n"),
+            ("f() { break 0; print no }; f; print end", 1, ""),
+        ] {
+            let (status, out, err) = eval(script);
+            assert_eq!((status.last, out.as_str()), (code, output), "{script}");
+            assert!(err.contains("argument is not positive"), "{err}");
+        }
+    }
+
+    #[test]
+    fn return_in_a_trap_of_the_script_ends_it_with_its_status() {
+        for script in [
+            "trap 'return 5' ZERR; false; print end",
+            "trap 'eval \"return 5\"' ZERR; false; print end",
+            "trap '{ return 5 } always { print t }' ZERR; false; print end",
+        ] {
+            let (status, out, _) = eval(script);
+            assert_eq!((status.last, out.as_str()), (5, ""), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_job_in_the_background_leaves_pipestatus() {
+        for start in ["coproc true", "coproc true | x=1", ": &"] {
+            let sep = if start.ends_with('&') { "" } else { ";" };
+            // Unit tests have no worker program: only what is printed counts.
+            let (_, out, _) = eval(&format!("true | false; {start}{sep} print $? $pipestatus"));
+            assert_eq!(out.get(1..), Some(" 0 1\n"), "{start}");
+        }
+    }
+
+    #[test]
+    fn standalone_expressions_and_assignments_preserve_pipestatus() {
+        for (cmd, code) in [("x=1", 0), ("[[ a = b ]]", 1), ("(( 0 ))", 1)] {
+            expect(
+                &format!("{cmd}; print $? $pipestatus"),
+                0,
+                &format!("{code}\n"),
+            );
+            expect(
+                &format!("true | false; {cmd}; print $? $pipestatus"),
+                0,
+                &format!("{code} 0 1\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn only_assignment_tails_drop_out_of_pipeline_status() {
+        for (pipe, result) in [
+            ("false | x=1", "1 1\n"),
+            ("exit 4 | x=1", "4 4\n"),
+            ("true | false | x=1", "1 0 1\n"),
+            ("trap 'print T' ZERR; exit 4 | x=1", "T\n4 0\n"),
+            ("trap 'false | true' ZERR; exit 4 | x=1", "4 1 0\n"),
+            ("(exit 4) | [[ a = a ]]", "0 4 0\n"),
+            ("(exit 4) | (( 1 ))", "0 4 0\n"),
+        ] {
+            expect(&format!("{pipe}; print $? $pipestatus"), 0, result);
+        }
+        expect("false | x=1; print $x", 0, "1\n");
+        // sh runs the last part in a process of its own.
+        expect(
+            "emulate sh; false | x=1; print $? ${pipestatus[@]}",
+            0,
+            "0 1 0\n",
+        );
+    }
+}
 mod timing;
 mod version;
 pub use version::{
@@ -567,6 +735,7 @@ struct Runtime {
     environment: platform::Environment,
     last: i32,
     pipeline: Vec<i32>,
+    zerr_pipeline: Option<Vec<i32>>,
     jump: Option<Jump>,
     depth: usize,
     calls: usize,
@@ -628,6 +797,11 @@ enum ErrorSuppression {
 fn in_shell(cmd: &Command<'_>) -> bool {
     cmd.redirections.is_empty()
         && (has_lists(cmd) || matches!(cmd.form, Form::Test(_) | Form::Arithmetic(_)))
+}
+
+fn assignment_only(cmd: &Command<'_>) -> bool {
+    matches!(&cmd.form, Form::Simple(parts) if !parts.is_empty()
+        && parts.iter().all(|part| matches!(part, Part::Assignment { .. })))
 }
 
 /// A compound command whose lists see to ERR_EXIT and ERR_RETURN.
@@ -1337,7 +1511,8 @@ fn runtime_from_environment(
         substitution_status: None,
         environment,
         last: 0,
-        pipeline: vec![0],
+        pipeline: Vec::new(),
+        zerr_pipeline: None,
         jump: None,
         depth: 0,
         calls: 0,
@@ -1973,7 +2148,6 @@ impl<'a> Shell<'a> {
                     Ok(()) => 0,
                     Err(e) => self.report(e, effective, None),
                 };
-                self.pipeline = vec![self.last];
                 continue;
             }
             for (i, (op, pipe)) in std::iter::once((None, &item.first))
@@ -2007,7 +2181,7 @@ impl<'a> Shell<'a> {
                                             || self.has_trap_function("ZERR"))))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
-                        let trapped = allow_exit && self.dispatch_trap("ZERR", effective);
+                        let trapped = allow_exit && self.dispatch_zerr(effective);
                         // Let the caller check source's status 126 unless ZERR
                         // already handled the failing function call.
                         self.error_handled = !funcnest || trapped;
@@ -2072,6 +2246,20 @@ impl<'a> Shell<'a> {
         self.last
     }
 
+    // Trap dispatch restores the interrupted status. ZERR keeps $? but
+    // commands in its handler can replace pipestatus.
+    fn dispatch_zerr(&mut self, fds: &Descriptors) -> bool {
+        if !self.has_any_traps() || self.active_traps != 0 {
+            return false;
+        }
+        self.zerr_pipeline = Some(self.pipeline.clone());
+        let trapped = self.dispatch_trap("ZERR", fds);
+        if let Some(statuses) = self.zerr_pipeline.take() {
+            self.pipeline = statuses;
+        }
+        trapped
+    }
+
     fn prepare_debug(&mut self, source: &str) -> bool {
         if self.active_traps != 0
             || !self.has_any_traps()
@@ -2094,9 +2282,7 @@ impl<'a> Shell<'a> {
             && self.jump.is_none()
         {
             let (code, checked_in_body) = self.command_scope(|shell| shell.compound(cmd, fds));
-            self.pipeline.clear();
-            self.pipeline.push(code);
-            self.finish_pipeline(pipe, fds);
+            self.finish_single(pipe, cmd, code, fds);
             return checked_in_body;
         }
         // Every command passes here: look before resolving a parameter.
@@ -2129,14 +2315,19 @@ impl<'a> Shell<'a> {
             return info;
         }
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
-            (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
+            (Some(Prefix::Coproc), _) => {
+                // Nothing has ended yet: pipestatus keeps the last pipeline's.
+                let code = match self.start_coprocess(pipe, fds) {
+                    Ok(_) => 0,
+                    Err(e) => self.report(e, fds, None),
+                };
+                self.finish_pipeline(pipe, code, fds);
+                return info;
+            }
             (_, [cmd]) => {
                 let (code, command_info) = self.command(cmd, fds.clone(), Connected::new(), false);
-                info = command_info;
-                let mut statuses = std::mem::take(&mut self.pipeline);
-                statuses.clear();
-                statuses.push(code);
-                Ok(statuses)
+                self.finish_single(pipe, cmd, code, fds);
+                return command_info;
             }
             _ if self.monitor_foreground()
                 && self.script.documents.is_empty()
@@ -2156,23 +2347,19 @@ impl<'a> Shell<'a> {
             }
         };
         self.pipeline = match result {
-            Ok(statuses) => statuses,
+            Ok(mut statuses) => {
+                // The shell performs a trailing assignment, but it adds
+                // no process to the job whose status we report.
+                if !self.last_stage_in_subshell(pipe)
+                    && statuses.len() == pipe.commands.len()
+                    && pipe.commands.last().is_some_and(assignment_only)
+                {
+                    statuses.pop();
+                }
+                statuses
+            }
             Err(e) => vec![self.report(e, fds, None)],
         };
-        self.finish_pipeline(pipe, fds);
-        info
-    }
-
-    /// An error in the words or the assignments of a command ends the list.
-    fn preparation_failed(&mut self, error: &Fault) {
-        if !error.fatal && !error.keep_command_list && self.jump.is_none() {
-            self.abort_expansion();
-        }
-    }
-
-    /// The status of a pipeline whose commands have ended.
-    fn finish_pipeline(&mut self, pipe: &Pipeline<'_>, fds: &Descriptors) {
-        self.autoload_notices(fds, self.line);
         let last = if self.options.contains_id(opt!("pipefail")) {
             self.pipeline
                 .iter()
@@ -2183,6 +2370,37 @@ impl<'a> Shell<'a> {
         } else {
             self.pipeline.last().copied().unwrap_or(0)
         };
+        self.finish_pipeline(pipe, last, fds);
+        info
+    }
+
+    /// An error in the words or the assignments of a command ends the list.
+    fn preparation_failed(&mut self, error: &Fault) {
+        if !error.fatal && !error.keep_command_list && self.jump.is_none() {
+            self.abort_expansion();
+        }
+    }
+
+    fn finish_single(
+        &mut self,
+        pipe: &Pipeline<'_>,
+        cmd: &Command<'_>,
+        code: i32,
+        fds: &Descriptors,
+    ) {
+        if !matches!(cmd.form, Form::Test(_) | Form::Arithmetic(_)) && !assignment_only(cmd) {
+            self.pipeline.clear();
+            self.pipeline.push(code);
+        }
+        self.finish_pipeline(pipe, code, fds);
+    }
+
+    fn finish_pipeline(&mut self, pipe: &Pipeline<'_>, last: i32, fds: &Descriptors) {
+        self.autoload_notices(fds, self.line);
+        let state = &mut **self;
+        if let Some(statuses) = &mut state.zerr_pipeline {
+            statuses.clone_from(&state.pipeline);
+        }
         self.last = if self.jump == Some(Jump::Unsupported) {
             1
         } else if pipe.prefix == Some(Prefix::Not) && self.jump.is_none() {
@@ -2437,7 +2655,7 @@ impl<'a> Shell<'a> {
         let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
-        let token = command_token(cmd);
+        let mut token = command_token(cmd);
         if let Some(line) = token.and_then(|w| self.source_line(w)) {
             self.line = line;
         }
@@ -2454,14 +2672,21 @@ impl<'a> Shell<'a> {
         }
         // Restore the caller's set after nested commands replace it.
         let outer_redirections = std::mem::take(&mut self.command_redirections);
-        let assignment_redirects = !defining
-            && !cmd.redirections.is_empty()
-            && matches!(&cmd.form, Form::Simple(parts) if !parts.is_empty()
-                && parts.iter().all(|part| matches!(part, Part::Assignment { .. })));
+        let assignment_redirects = !cmd.redirections.is_empty() && assignment_only(cmd);
         let result = (|| {
+            // Setup faults belong to the shell at the start of the command.
+            // Once setup succeeds, command diagnostics use the new descriptors.
+            let inherited = (pipe_err || !cmd.redirections.is_empty()).then(|| io.fds.clone());
+            let mut setup_failed = |io: &mut Redirections| {
+                if let Some(fds) = &inherited {
+                    io.fds.clone_from(fds);
+                }
+                token = Some(cmd.source);
+            };
             if assignment_redirects {
                 self.isolate_early();
-                io.apply(self, &cmd.redirections)?;
+                io.apply(self, &cmd.redirections)
+                    .inspect_err(|_| setup_failed(&mut io))?;
                 self.command_redirections.clone_from(&io.changed);
                 if self.math_needs_fds() {
                     self.math_fds = io.fds.clone();
@@ -2571,6 +2796,7 @@ impl<'a> Shell<'a> {
                         ..error
                     });
                     applied.inspect_err(|_| {
+                        setup_failed(&mut io);
                         if self.options.contains_id(opt!("posixbuiltins"))
                             && !self.options.contains_id(opt!("interactive"))
                             && words
@@ -2609,8 +2835,9 @@ impl<'a> Shell<'a> {
                 }
             }
             if pipe_err {
-                io.pipe_stderr()?;
+                io.pipe_stderr().inspect_err(|_| setup_failed(&mut io))?;
             }
+            drop(inherited);
             if let Some(prepared) = &words
                 && prepared.exec.is_some()
                 && prepared.words.is_empty()
@@ -3883,7 +4110,18 @@ impl<'a> Shell<'a> {
         if name == "logout" && !self.options.contains_id(opt!("login")) {
             return Err(self.abort_builtin(Some("logout"), "not login shell"));
         }
-        let is_exit = matches!(name, "exit" | "bye" | "logout");
+        // Functions and current-shell substitutions have a local scope.
+        // Sourced files also accept a return, even through eval,
+        // and so does a line typed at a prompt: it must not end the shell.
+        let at_prompt = self.options.contains_id(opt!("interactive"))
+            && self.options.contains_id(opt!("shinstdin"));
+        let is_exit = name != "return"
+            || !at_prompt
+                && self.scopes.is_empty()
+                && !self
+                    .eval_context
+                    .iter()
+                    .any(|context| matches!(context.as_ref(), "file" | "filecode"));
         if is_exit && self.warn_jobs(fds)? {
             return Ok(1);
         }
