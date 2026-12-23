@@ -1576,11 +1576,6 @@ impl Shell<'_> {
                 return computed(Data::Scalar(user));
             }
             "_" => return computed(Data::Scalar(self.previous_arg.clone())),
-            "ERRNO"
-                if !self.variables.contains_key(name) && self.environment.get(name).is_none() =>
-            {
-                self.module_errno().to_string()
-            }
             "pipestatus" => {
                 return computed(Data::Array(
                     self.pipeline
@@ -2631,6 +2626,21 @@ impl Shell<'_> {
         p
     }
 
+    /// The binding a declaration starts from. The history sizes keep their
+    /// value outside the table until they are assigned.
+    pub(super) fn current_for_declaration(&mut self, name: &str) -> Parameter {
+        let mut p = self.current(name);
+        if matches!(name, "HISTSIZE" | "SAVEHIST")
+            && !p.hide_special
+            && !p.unset
+            && let Some(data) = self.get(name)
+        {
+            p.data = data;
+            p.numeric_value = None;
+        }
+        p
+    }
+
     /// Read the backing value of a binding already selected for listing.
     pub(super) fn listed_parameter(&mut self, name: &str, values: bool) -> Parameter {
         if self.parameter_autoload(name) {
@@ -2660,7 +2670,7 @@ impl Shell<'_> {
             );
         } else if matches!(
             name,
-            "0" | "_" | "ERRNO" | "PWD" | "OLDPWD" | "HISTSIZE" | "SAVEHIST" | "RANDOM" | "SECONDS"
+            "0" | "_" | "PWD" | "OLDPWD" | "HISTSIZE" | "SAVEHIST" | "RANDOM" | "SECONDS"
         ) && let Some(data) = self.get(name)
         {
             p.data = data;
@@ -4033,7 +4043,12 @@ mod fresh_shell {
         for (kind, entries) in [
             (
                 "integer-special",
-                &[("TRY_BLOCK_INTERRUPT", "-1"), ("OPTIND", "1")][..],
+                &[
+                    ("FUNCNEST", "500"),
+                    ("TRY_BLOCK_ERROR", "-1"),
+                    ("TRY_BLOCK_INTERRUPT", "-1"),
+                    ("OPTIND", "1"),
+                ][..],
             ),
             (
                 "integer",
@@ -4043,12 +4058,12 @@ mod fresh_shell {
                     ("MAILCHECK", "60"),
                 ],
             ),
+            ("integer-readonly-special", &[("HISTCMD", "0")]),
             (
                 "scalar-special",
                 &[
-                    ("HISTCMD", "0"),
-                    ("FUNCNEST", "500"),
-                    ("TRY_BLOCK_ERROR", "-1"),
+                    ("HISTCHARS", "!^#"),
+                    ("NULLCMD", "cat"),
                     ("histchars", "!^#"),
                     ("KEYBOARD_HACK", ""),
                     ("OPTARG", ""),
@@ -4068,11 +4083,7 @@ mod fresh_shell {
             ),
             (
                 "scalar",
-                &[
-                    ("HISTCHARS", "!^#"),
-                    ("NULLCMD", "cat"),
-                    ("TIMEFMT", "%J  %U user %S system %P cpu %*E total"),
-                ],
+                &[("TIMEFMT", "%J  %U user %S system %P cpu %*E total")],
             ),
         ] {
             for &(name, value) in entries {
@@ -4096,14 +4107,15 @@ mod fresh_shell {
     #[test]
     fn parameter_types_agree_with_the_parameters_table() {
         for (name, kind) in [
-            ("HISTCMD", "scalar-special"),
-            ("HISTSIZE", "scalar-special"),
-            ("FUNCNEST", "scalar-special"),
-            ("TRY_BLOCK_ERROR", "scalar-special"),
-            ("HISTCHARS", "scalar"),
-            ("NULLCMD", "scalar"),
+            ("HISTCMD", "integer-readonly-special"),
+            ("HISTSIZE", "integer-special"),
+            ("FUNCNEST", "integer-special"),
+            ("TRY_BLOCK_ERROR", "integer-special"),
+            ("HISTCHARS", "scalar-special"),
+            ("NULLCMD", "scalar-special"),
             ("TTY", "scalar"),
-            ("signals", "scalar"),
+            ("signals", "array"),
+            ("aliases", "association-hide-hideval-special"),
         ] {
             assert_eq!(
                 run(&format!("print $parameters[{name}] ${{(t){name}}}")),
@@ -4196,7 +4208,7 @@ mod fresh_shell {
             "print ${+signals} ${(t)signals} $#signals $signals; typeset -a; unset signals; print ${+signals}; typeset +a",
         );
         let (first, rest) = out.split_once('\n').unwrap();
-        let names = first.strip_prefix("1 scalar 65 ").unwrap();
+        let names = first.strip_prefix("1 array 65 ").unwrap();
         assert!(names.starts_with("EXIT HUP INT QUIT "));
         assert!(names.contains("SYS RTMIN RTMIN+1 "));
         assert!(names.ends_with("RTMAX-1 RTMAX ZERR DEBUG"));

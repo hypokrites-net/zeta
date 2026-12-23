@@ -139,7 +139,7 @@ fn a_hidden_special_can_change_type_like_an_ordinary_local() {
         "f() { local -h HISTSIZE=inner; print \"$HISTSIZE ${(t)HISTSIZE}\"; }; \
          f; print ${(t)HISTSIZE}",
         0,
-        "inner scalar-local-hide\nscalar-special\n",
+        "inner scalar-local-hide\ninteger-special\n",
     );
 }
 

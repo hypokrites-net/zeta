@@ -2269,17 +2269,21 @@ impl Shell<'_> {
         {
             p.hide_special = false;
         }
-        let local = self.scopes.iter().any(|scope| scope.contains_key(name))
+        // zsh makes the zle parameters at the widget's own level.
+        let local = self
+            .scopes
+            .last()
+            .is_some_and(|scope| scope.contains_key(name))
             || self
                 .editor
                 .as_ref()
                 .is_some_and(|editor| editor.parameter(name).is_some());
         let command = if p.exported && local {
             "local"
-        } else if !local && !self.scopes.is_empty() {
-            "typeset -g"
         } else if p.exported && matches!(p.data, Data::Scalar(_)) {
             "export"
+        } else if !local && !self.scopes.is_empty() {
+            "typeset -g"
         } else {
             "typeset"
         };
@@ -2799,6 +2803,7 @@ impl Shell<'_> {
                 {
                     return Err(Fault {
                         builtin: Some(invoked),
+                        ends_list: true,
                         ..Fault::error(format!("{name}: can't change type of autoloaded parameter"))
                     });
                 }
@@ -2842,7 +2847,7 @@ impl Shell<'_> {
                 continue;
             }
             self.ensure_colon_tie(name);
-            let mut p = self.current(name);
+            let mut p = self.current_for_declaration(name);
             let table = self.table_parameter(name);
             let global = flags.contains('g')
                 || kind == "export"
@@ -3045,7 +3050,7 @@ impl Shell<'_> {
                 }
                 if new_local {
                     self.ensure_colon_tie(name);
-                    p = self.current(name);
+                    p = self.current_for_declaration(name);
                     let mut saved = self.snapshot(name);
                     saved.private = kind == "private";
                     self.scopes
@@ -7800,6 +7805,34 @@ mod tests {
             (status.last, out.as_str(), err.as_str()),
             (0, "typeset -i10 -r status=0\n", "")
         );
+    }
+
+    #[test]
+    fn single_listings_follow_levels_and_end_the_list_on_autoloads() {
+        for (script, want) in [
+            (
+                "f() { typeset -p PATH HISTSIZE; }; f",
+                "export -T PATH path=( bin )\ntypeset -g -i10 HISTSIZE=30\n",
+            ),
+            (
+                "g() { typeset -p x; }; f() { local x=1; g; typeset -p x; }; f",
+                "typeset -g x=1\ntypeset x=1\n",
+            ),
+            (
+                "typeset HISTSIZE; f() { local HISTSIZE; print $HISTSIZE; }; f",
+                "HISTSIZE=30\n30\n",
+            ),
+            ("print ${+ERRNO} ${(t)ERRNO}; typeset +m 'ERR*'", "0 \n"),
+        ] {
+            let (status, out, err) = fresh_listing(script);
+            assert_eq!(
+                (status.last, out.as_str(), err.as_str()),
+                (0, want, ""),
+                "{script}"
+            );
+        }
+        let (status, out, _) = fresh_listing("typeset -i -m 'a*'; print still here");
+        assert_eq!((status.last, out.as_str()), (1, ""));
     }
 
     fn fresh_listing(script: &str) -> (Status, String, String) {

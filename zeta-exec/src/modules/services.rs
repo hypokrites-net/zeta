@@ -801,10 +801,6 @@ impl Modules {
 }
 
 impl Shell<'_> {
-    pub(crate) fn module_errno(&self) -> i32 {
-        self.modules.last_errno
-    }
-
     pub(crate) fn parameter_autoload(&self, name: &str) -> bool {
         !self.variables.contains_key(name)
             && self.environment.get(name).is_none()
@@ -825,8 +821,7 @@ impl Shell<'_> {
             .copied()
             .chain(ID_PARAMETERS)
             .chain([
-                "!", "#", "$", "*", "-", "0", "?", "@", "ARGC", "ERRNO", "PPID", "status",
-                "TTYIDLE", "_",
+                "!", "#", "$", "*", "-", "0", "?", "@", "ARGC", "PPID", "status", "TTYIDLE", "_",
             ])
             .chain(self.default_names())
             .chain([
@@ -877,7 +872,11 @@ impl Shell<'_> {
                 .is_some_and(|p| p.is_unset_special(name))
     }
 
-    pub(crate) fn parameter_entry_type(&self, name: &str) -> Option<Vec<u8>> {
+    /// The type of one entry of `$parameters`. Naming it loads its module.
+    pub(crate) fn parameter_entry_type(&mut self, name: &str) -> Option<Vec<u8>> {
+        if self.parameter_autoload(name) {
+            self.modules.resolve('p', name);
+        }
         self.has_listed_parameter(name)
             .then(|| self.listed_binding_type(name).into_bytes())
     }
@@ -931,12 +930,6 @@ impl Shell<'_> {
         };
         let hidden_special = clock || table.is_some() || self.curses_parameter(name);
         let special = !p.is_some_and(|p| p.hide_special);
-        let scalar_special = special
-            && matches!(
-                name,
-                "HISTCMD" | "HISTSIZE" | "FUNCNEST" | "TRY_BLOCK_ERROR"
-            );
-        let scalar = special && matches!(name, "HISTCHARS" | "NULLCMD" | "TTY" | "signals");
         let implicit;
         let p = if p.is_none() && !clock && table.is_none() {
             implicit = self.current(name);
@@ -946,7 +939,6 @@ impl Shell<'_> {
         };
         let module = !self.variables.contains_key(name) && self.modules.available('p', name);
         let kind = match p {
-            _ if scalar_special || scalar => "scalar",
             _ if special
                 && (name == "pipestatus"
                     || self.is_path_tie(name)
@@ -983,11 +975,11 @@ impl Shell<'_> {
         if let Some(p) = p {
             p.push_layout(&mut kind);
         }
-        if !scalar_special
-            && (clock
-                || table.is_some_and(|t| t.readonly)
-                || frozen
-                || p.is_some_and(|p| p.readonly))
+        if clock
+            || table.is_some_and(|t| t.readonly)
+            || frozen
+            || p.is_some_and(|p| p.readonly)
+            || special && params::readonly_special(name)
         {
             kind.push_str("-readonly");
         }
@@ -1011,16 +1003,15 @@ impl Shell<'_> {
         if hidden_special || p.is_some_and(|p| p.hide_value) {
             kind.push_str("-hideval");
         }
-        if !scalar
-            && (hidden_special
-                || p.is_some_and(|p| p.database.is_some())
-                || special
-                    && (params::readonly_special(name)
-                        || self.is_path_tie(name)
-                        || params::special_type(name).is_some_and(params::SpecialType::numeric)
-                        || self.emulation == "zsh"
-                            && (params::special_type(name).is_some()
-                                || matches!(name, "argv" | "pipestatus"))))
+        if hidden_special
+            || p.is_some_and(|p| p.database.is_some())
+            || special
+                && (params::readonly_special(name)
+                    || self.is_path_tie(name)
+                    || params::special_type(name).is_some_and(params::SpecialType::numeric)
+                    || self.emulation == "zsh"
+                        && (params::special_type(name).is_some()
+                            || matches!(name, "argv" | "pipestatus")))
         {
             kind.push_str("-special");
         }
