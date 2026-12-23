@@ -727,7 +727,11 @@ struct Runtime {
     math_calls: usize,
     math_functions: Shared<BTreeMap<String, functions::MathFunction>>,
     math_fds: Descriptors,
+    /// What arithmetic has to say although it goes on, with its line.
+    math_notices: Vec<(Fault, usize)>,
     last_math: arithmetic::Number,
+    /// The output format of the expression under way or one inside it.
+    math_format: arithmetic::OutputFormat,
     expand_depth: usize,
     random: u32,
     prompt_attributes: zle::Attributes,
@@ -1490,7 +1494,9 @@ fn runtime_from_environment(
         math_calls: 0,
         math_functions: Default::default(),
         math_fds: Descriptors::new(),
+        math_notices: Vec::new(),
         last_math: arithmetic::Number::Int(0),
+        math_format: arithmetic::OutputFormat::PLAIN,
         expand_depth: 0,
         prompt_attributes: Default::default(),
         random: std::process::id()
@@ -2710,6 +2716,7 @@ impl<'a> Shell<'a> {
                 ),
                 _ => None,
             };
+            self.math_notices(&io.fds);
             if self.jump.is_some_and(Jump::ends_command) {
                 return Ok(Stage::Finished(self.last));
             }
@@ -2902,6 +2909,7 @@ impl<'a> Shell<'a> {
         // A completed compound body has already applied errexit/errreturn to
         // its lists. A setup fault or a failure in a larger pipeline is new.
         let checked_in_body = result.is_ok() && has_lists(cmd);
+        self.math_notices(&io.fds);
         let stage = result.unwrap_or_else(|e| {
             Stage::Finished(self.report_command(e, &io.fds, token, unnumbered))
         });
@@ -2961,6 +2969,23 @@ impl<'a> Shell<'a> {
             self.line = line;
         }
         let outer_moved = std::mem::take(&mut self.moved_command);
+        // Most `(( ))` have no descriptors to look after.
+        if let Form::Arithmetic(expr) = cmd.form
+            && self.math_fds.is_empty()
+            && self.command_redirections.is_empty()
+            && !self.math_needs_fds()
+        {
+            self.current_shell_depth += 1;
+            let result = self.arithmetic_status(expr, fds);
+            self.current_shell_depth -= 1;
+            let status = match result {
+                Ok(status) => status,
+                Err(e) => self.report_command(e, fds, token, false),
+            };
+            self.leave_moved_command(status);
+            self.moved_command = outer_moved;
+            return (status, false);
+        }
         let math_fds = std::mem::take(&mut self.math_fds);
         if self.math_needs_fds() {
             self.math_fds = fds.clone();

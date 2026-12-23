@@ -3399,8 +3399,10 @@ impl Shell<'_> {
                 && !special
                 && special_type != Some(params::SpecialType::Seconds))
             .then(|| {
-                p.numeric_value
-                    .map_or_else(|| p.data.clone(), |n| Data::Scalar(n.text().into_bytes()))
+                p.numeric_value.map_or_else(
+                    || p.data.clone(),
+                    |n| Data::Scalar(n.exact_text().into_bytes()),
+                )
             });
             let table = table.filter(|_| {
                 self.scopes

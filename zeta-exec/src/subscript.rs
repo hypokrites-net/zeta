@@ -73,11 +73,6 @@ pub(super) fn searches(sub: &str) -> bool {
     Flags::split(sub).0.search.is_some()
 }
 
-/// (i) and (I) give the number of what they find.
-pub(super) fn yields_number(sub: &str) -> bool {
-    Want::Default.number(&Flags::split(sub).0)
-}
-
 /// (R), (I) and (K) select every match.
 pub(super) fn matches_many(sub: &str) -> bool {
     let search = Flags::split(sub).0.search;
@@ -304,6 +299,21 @@ struct Side<'a> {
     alone: bool,
 }
 
+/// Whether working out an index can change a parameter.
+pub(super) fn changes_something(index: &str) -> bool {
+    let bytes = index.as_bytes();
+    bytes.iter().enumerate().any(|(at, b)| match b {
+        b'=' | b'(' => true,
+        b'+' | b'-' => bytes.get(at + 1) == Some(b),
+        _ => false,
+    })
+}
+
+/// Whether zsh expands the text of an index rather than take it as it is.
+fn expands(text: &str) -> bool {
+    text.contains(|c| "#$^*()=|{}[]`<>?~;&\n\t \\'\"".contains(c))
+}
+
 impl Shell<'_> {
     /// What `sub` selects from an array or a scalar.
     pub(super) fn reach(
@@ -327,11 +337,13 @@ impl Shell<'_> {
             last: false,
             alone: last.is_none(),
         };
-        let (mut start, word_end) = self.position(data, &side, fds)?;
+        let found = self.position(data, &side, fds);
+        let (mut start, word_end) = self.before(found, last)?;
         if number {
             if last.is_some() {
                 return Err(Fault::error("invalid subscript"));
             }
+            start = i64::from(start as i32);
             if start > 0 && self.options.contains_id(opt!("ksharrays")) {
                 start -= 1;
             }
@@ -365,6 +377,9 @@ impl Shell<'_> {
             }
             None => word_end.unwrap_or(start),
         };
+        // zsh keeps them in 32 bits.
+        start = i64::from(start as i32);
+        end = i64::from(end as i32);
         let mut kind = if last.is_none() && start == end {
             Kind::Element
         } else {
@@ -384,7 +399,64 @@ impl Shell<'_> {
         Ok(Reach { start, end, kind })
     }
 
-    fn integer(&mut self, expr: &str, fds: &Descriptors) -> Result<i64> {
+    /// A subscript that may change its own parameter, as `a[a[1]++]` does,
+    /// with its numbers worked out. zsh looks at the parameter after that.
+    pub(super) fn settled(
+        &mut self,
+        name: &str,
+        sub: &str,
+        fds: &Descriptors,
+    ) -> Result<Option<String>> {
+        if !changes_something(sub)
+            || has_flags(sub)
+            || !self.variables.get(name).is_some_and(|p| {
+                p.stands_alone() && matches!(p.data, Data::Array(_) | Data::Scalar(_))
+            })
+        {
+            return Ok(None);
+        }
+        let Some((first, last)) = params::subscript_range(sub) else {
+            return Ok(Some((self.integer(sub, fds)? as i32).to_string()));
+        };
+        if has_flags(last) || params::subscript_range(last).is_some() {
+            return Ok(None);
+        }
+        let found = self.integer(first, fds).map(|n| (n, None));
+        let first = self.before(found, Some(last))?.0 as i32;
+        let last = self.integer(last, fds)? as i32;
+        Ok(Some(format!("{first},{last}")))
+    }
+
+    /// The number of a subscript flag, `(n:2:)` or `(b:2:)`. zsh forgets an
+    /// error in it when it goes on to expand the text behind the flags.
+    fn flag_number(&mut self, expr: &str, text: &str, fds: &Descriptors) -> Result<i64> {
+        match self.integer(expr, fds) {
+            Err(error) if !error.fatal && expands(text) => {
+                self.forget(error);
+                Ok(0)
+            }
+            result => result,
+        }
+    }
+
+    /// Where a part starts. zsh forgets an error in that too when it goes on
+    /// to expand the text behind the comma.
+    fn before(
+        &mut self,
+        found: Result<(i64, Option<i64>)>,
+        last: Option<&str>,
+    ) -> Result<(i64, Option<i64>)> {
+        let expanded = last.is_some_and(|last| expands(Flags::split(last).1));
+        match found {
+            Err(error) if !error.fatal && self.jump.is_none() && expanded => {
+                self.forget(error);
+                Ok((0, None))
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn integer(&mut self, expr: &str, fds: &Descriptors) -> Result<i64> {
         let (expr, rest) = params::index_expression(expr);
         let text = self.scalar_in_mode(expr, fds, expansion::Mode::HereDoc)?;
         let text = String::from_utf8_lossy(&text);
@@ -466,13 +538,13 @@ impl Shell<'_> {
     ) -> Result<(i64, Option<i64>)> {
         let flags = &side.flags;
         let count = match flags.count {
-            Some(expr) => self.integer(expr, fds)?,
+            Some(expr) => self.flag_number(expr, side.expr, fds)?,
             None => 1,
         };
         let reverse = search.is_ascii_uppercase() != (count < 0);
         let nth = count.unsigned_abs().max(1) - 1;
         let begin = match flags.begin {
-            Some(expr) => Some(match self.integer(expr, fds)? {
+            Some(expr) => Some(match self.flag_number(expr, side.expr, fds)? {
                 n if n > 0 => n - 1,
                 n => n,
             }),
@@ -651,7 +723,7 @@ impl Shell<'_> {
             return Ok(map.get(&key).cloned().map(Data::Scalar));
         };
         if let Some(expr) = flags.count
-            && self.integer(expr, fds)? < 0
+            && self.flag_number(expr, sub, fds)? < 0
         {
             search = if search.is_ascii_lowercase() {
                 search.to_ascii_uppercase()
@@ -727,6 +799,21 @@ impl Reach {
         usize::try_from(at)
             .ok()
             .filter(|&at| at < len && self.kind != Kind::Nowhere)
+    }
+
+    pub(super) fn is_number(&self) -> bool {
+        self.kind == Kind::Number
+    }
+
+    /// The same part as a subscript that has nothing to work out.
+    pub(super) fn text(&self, ksh: bool) -> String {
+        let start = self.start + i64::from(self.start >= 0 && !ksh);
+        match self.kind {
+            Kind::Nowhere => "0".into(),
+            Kind::Number => self.start.to_string(),
+            Kind::Element => start.to_string(),
+            Kind::Range => format!("{start},{}", self.end - i64::from(self.end > 0 && ksh)),
+        }
     }
 
     /// Before an array there are no words, after it there is an empty one.
