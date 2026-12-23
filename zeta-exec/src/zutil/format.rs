@@ -72,7 +72,12 @@ impl Formatter<'_> {
                         let n = columns(value, sh.options.contains("multibyte")) as i64;
                         if negative { n <= limit } else { n > limit }
                     } else {
-                        sh.math(text(value)?)?.integer() == if negative { -limit } else { limit }
+                        let number = sh.math(text(value)?).map_err(|error| Fault {
+                            code: 0,
+                            ends_list: true,
+                            ..error
+                        })?;
+                        number.integer() == if negative { -limit } else { limit }
                     };
                     let left = self.part(input, Some(sep), sh, depth + 1)?;
                     let other = self.part(input, Some(b')'), sh, depth + 1)?;
@@ -226,7 +231,10 @@ impl Shell<'_> {
             }
             let value = formatter
                 .part(&mut fmt.iter().copied().peekable(), None, self, 0)
-                .map_err(|_| {
+                .map_err(|error| {
+                    if error.ends_list {
+                        return error;
+                    }
                     Fault::error(format!(
                         "malformed format string: {}",
                         String::from_utf8_lossy(fmt)

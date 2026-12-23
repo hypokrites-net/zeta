@@ -736,11 +736,10 @@ impl Shell<'_> {
                     + 2;
                 (cols, width)
             } else {
+                // Without a terminal COLUMNS is 0, and each word has a line.
                 let screen = String::from_utf8_lossy(&self.current("COLUMNS").data.scalar())
                     .parse::<usize>()
-                    .ok()
-                    .filter(|&n| n != 0)
-                    .unwrap_or(80);
+                    .unwrap_or(0);
                 let cell = widths.iter().max().copied().unwrap_or(0) + 2;
                 ((screen.saturating_add(1) / cell).max(1), cell)
             };
@@ -1067,11 +1066,24 @@ impl Shell<'_> {
                         s.into_bytes()
                     }
                     _ => {
+                        // An escape in the place of the letter is decoded.
+                        let mut shown = fmt[start..i].to_vec();
+                        if spec == b'\\' {
+                            let mut text = Vec::new();
+                            decode_escapes(&fmt[i - 1..], &mut text, EscapeMode::PrintfFormat);
+                            let letter = text.utf8_chunks().next().and_then(|chunk| {
+                                let first = chunk.valid().chars().next()?;
+                                Some(first.len_utf8())
+                            });
+                            shown.pop();
+                            shown.extend(&text[..letter.unwrap_or(text.len().min(1))]);
+                        }
+                        let shown = super::fc::nice_line(&shown);
                         return Err(Fault {
                             builtin: Some("printf"),
                             ..Fault::error(format!(
                                 "{}: invalid directive",
-                                String::from_utf8_lossy(&fmt[start..i])
+                                String::from_utf8_lossy(&shown)
                             ))
                         });
                     }

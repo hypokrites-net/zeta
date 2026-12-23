@@ -1137,7 +1137,7 @@ impl Shell<'_> {
     ) -> Result<(PathBuf, zwc::Code)> {
         let native = word::native(name)?;
         let path = std::path::Path::new(native);
-        if path.components().count() > 1 || path.is_absolute() {
+        if path.is_absolute() {
             let path = self.cwd.join(path);
             let file = fpath::open(&path, &self.automatic_fpath)?;
             return Ok((path, zwc::Code::Plain(file)));
@@ -1326,13 +1326,16 @@ impl Shell<'_> {
                     FunctionKind::Pending { .. } => unreachable!(),
                 };
                 let previous = std::mem::replace(&mut self.no_alias, no_alias);
+                let file = loading.then(|| location.0.clone());
                 let result = self.with_completion_parameters(|sh| {
                     sh.function_scope(Some(name), location, args, fds, loaded.trace, |sh| {
                         if !loading {
                             return sh.run_function(name, &loaded, fds);
                         }
                         sh.eval_context.push("loadautofunc".into());
+                        let outer = std::mem::replace(&mut sh.script_file, file);
                         let result = sh.run_function(name, &loaded, fds);
+                        sh.script_file = outer;
                         sh.eval_context.pop();
                         result
                     })
@@ -1357,6 +1360,9 @@ impl Shell<'_> {
         let result = self.run_function_body(name, function, fds);
         self.function_depth -= 1;
         self.current_shell_depth -= 1;
+        if !self.history_stack.is_empty() {
+            self.pop_function_history()?;
+        }
         result
     }
     fn run_function_body(
@@ -1697,8 +1703,11 @@ impl Shell<'_> {
                 .iter()
                 .rev()
                 .find(|frame| frame.function)
-                .map(|frame| frame.name.clone())
-                .ok_or_else(|| error("bad autoload".into()))?;
+                .map(|frame| frame.name.clone());
+            let Some(name) = name else {
+                self.abort_expansion();
+                return Err(error("bad autoload".into()));
+            };
             let path = match args {
                 [] => None,
                 [dir] => Some(self.cwd.join(word::native(dir)?).join(word::native(&name)?)),
@@ -1722,11 +1731,14 @@ impl Shell<'_> {
         }
         let mut status = pattern_status;
         for arg in args {
+            // Only an absolute path names a file; other text is a name.
             let file = std::path::Path::new(word::native(arg)?);
-            let name = file
-                .file_name()
-                .ok_or_else(|| Fault::error("function name required"))?
-                .as_encoded_bytes();
+            let absolute = file.is_absolute() || arg.starts_with(b"/");
+            let file = Some(file).filter(|f| absolute && f.file_name().is_some());
+            let name = match file.and_then(std::path::Path::file_name) {
+                Some(name) => name.as_encoded_bytes(),
+                None => arg,
+            };
             if let Some(f) = self.functions.get_mut(name)
                 && !matches!(f.kind, FunctionKind::Pending { .. })
             {
@@ -1734,7 +1746,7 @@ impl Shell<'_> {
                 status |= i32::from(preload);
                 continue;
             }
-            let path = (file.components().count() > 1).then(|| self.cwd.join(file));
+            let path = file.map(|file| self.cwd.join(file));
             self.register_autoload(name, path, &flags, fds)?;
             if preload && let Err(error) = self.load_function(name, fds) {
                 // +X tries every name and leaves unsuccessful entries pending.
@@ -2402,7 +2414,7 @@ mod p5_assignment_functions;
 
 /// utils.c's quotedzputs: a word with a character the locale cannot print
 /// is written as $'...' with nicechar's \M- and \C- escapes.
-fn nice_quote(word: &[u8], ascii: bool) -> Option<Vec<u8>> {
+pub(super) fn nice_quote(word: &[u8], ascii: bool) -> Option<Vec<u8>> {
     let printable = |c: char| !c.is_control() && (!ascii || c.is_ascii());
     let plain = word
         .utf8_chunks()

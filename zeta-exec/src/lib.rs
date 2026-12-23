@@ -72,6 +72,7 @@ mod script_file;
 pub use limits::limited_exec;
 mod signals;
 mod temp;
+mod test_words;
 #[cfg(test)]
 mod tests;
 
@@ -298,6 +299,10 @@ enum ExitTraps {
 impl Jump {
     fn exits(self) -> bool {
         matches!(self, Self::Exit | Self::ExpansionExit)
+    }
+    /// Whether a command whose words did this does not run.
+    fn ends_command(self) -> bool {
+        !matches!(self, Self::Return | Self::Break(_) | Self::Continue(_))
     }
     fn is_expansion_error(self) -> bool {
         matches!(
@@ -623,6 +628,11 @@ struct Runtime {
     identity_errors: Vec<Fault>,
     suppress_error: ErrorSuppression,
     error_handled: bool,
+    /// The next list is the command of a background job. Its status is seen to
+    /// where the job is waited for.
+    job_command: bool,
+    /// What TRAPEXIT returned, unless it was 0.
+    exit_trap_status: Option<i32>,
     /// The last function to end did so by `return`.
     function_returned: bool,
     jobs: jobs::Table,
@@ -749,6 +759,9 @@ struct Runtime {
     cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
     eval_line: Option<usize>,
+    /// The file that is being read (scriptfilename in Src/init.c), once a
+    /// function or a sourced file runs. Functions defined now are from it.
+    script_file: Option<std::sync::Arc<str>>,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
     stdin_event: bool,
     file_input: bool,
@@ -1391,6 +1404,8 @@ fn runtime_from_environment(
         identity_errors: Vec::new(),
         suppress_error: ErrorSuppression::None,
         error_handled: false,
+        job_command: false,
+        exit_trap_status: None,
         function_returned: false,
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
@@ -1502,6 +1517,7 @@ fn runtime_from_environment(
         cleanup_status: None,
         in_eval: false,
         eval_line: None,
+        script_file: None,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
         stdin_event: false,
@@ -1715,7 +1731,8 @@ impl<'a> Shell<'a> {
         {
             self.argzero = argzero.into();
         }
-        self.push_frame(path.as_bytes(), (path.into(), 0), false);
+        self.push_frame(path.as_bytes(), (path.into(), 0), false, None);
+        let script_file = self.script_file.replace(path.into());
         self.eval_context.push(context.into());
         // zsh source(): the file is not standard input for its duration.
         let stdin = self.options.remove_id(opt!("shinstdin"));
@@ -1728,6 +1745,7 @@ impl<'a> Shell<'a> {
         }
         self.eval_context.pop();
         self.callstack.pop();
+        self.script_file = script_file;
         self.argzero = saved;
         self.in_eval = in_eval;
         self.loops = loops;
@@ -2025,6 +2043,16 @@ impl<'a> Shell<'a> {
         let revision = self.fd_revision;
         self.permanent_fds.insert(fd, (revision, file));
     }
+    /// The body of a loop. An error in it is the status of the loop, also after
+    /// a command that returned 0.
+    fn loop_body(&mut self, body: &'a List<'a>, fds: &mut Descriptors) -> i32 {
+        let code = self.list_in_place(body, fds);
+        if self.jump.is_some_and(Jump::is_expansion_error) {
+            1
+        } else {
+            code
+        }
+    }
     fn leave_loop(&mut self) -> bool {
         self.jump = match self.jump {
             None => return false,
@@ -2058,6 +2086,7 @@ impl<'a> Shell<'a> {
         if list.is_empty() {
             return 0;
         }
+        let job_command = std::mem::take(&mut self.job_command);
         let top_level = self.script.list.as_ptr_range().contains(&list.as_ptr());
         let file_input = top_level
             && self.depth == 1
@@ -2129,13 +2158,17 @@ impl<'a> Shell<'a> {
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
                         && !checked_in_body
+                        && !job_command
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
                         && (self.active_traps & !signals::SIGNAL_TRAPS == 0 || funcnest)
                         && !self.error_handled
                         && (self.jump.is_none()
                             || self.jump.is_some_and(Jump::is_expansion_error)
                             || self.jump == Some(Jump::Return)
-                                && self.options.contains_id(opt!("errexit")))
+                                && (self.options.contains_id(opt!("errexit"))
+                                    || self.calls != 0
+                                        && (self.traps.get("ZERR").is_some()
+                                            || self.has_trap_function("ZERR"))))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
                         let trapped = allow_exit && self.dispatch_zerr(effective);
@@ -2329,6 +2362,13 @@ impl<'a> Shell<'a> {
         };
         self.finish_pipeline(pipe, last, fds);
         info
+    }
+
+    /// An error in the words or the assignments of a command ends the list.
+    fn preparation_failed(&mut self, error: &Fault) {
+        if !error.fatal && !error.keep_command_list && self.jump.is_none() {
+            self.abort_expansion();
+        }
     }
 
     fn finish_single(
@@ -2642,37 +2682,35 @@ impl<'a> Shell<'a> {
                     self.math_fds = io.fds.clone();
                 }
             }
+            let has_redirects = !cmd.redirections.is_empty();
+            let mut prefix = Vec::new();
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
-                    self.prepare(
-                        parts,
-                        !cmd.redirections.is_empty(),
-                        &io.fds,
-                        &mut temporary,
-                        &mut temporary_hash,
-                    )
-                    .inspect_err(|e| {
-                        unnumbered = self.is_stdin_event();
-                        if !e.fatal && !e.keep_command_list && self.jump.is_none() {
-                            self.abort_expansion();
-                        }
-                    })?,
+                    self.prepare_words(parts, &io.fds)
+                        .and_then(|(mut prepared, assignments)| {
+                            if has_redirects && !assignment_redirects {
+                                // These wait until the files are open.
+                                prefix = assignments;
+                            } else {
+                                self.assign_prefix(
+                                    &mut prepared,
+                                    assignments,
+                                    has_redirects,
+                                    &io.fds,
+                                    &mut temporary,
+                                    &mut temporary_hash,
+                                )?;
+                            }
+                            Ok(prepared)
+                        })
+                        .inspect_err(|e| {
+                            unnumbered = self.is_stdin_event();
+                            self.preparation_failed(e);
+                        })?,
                 ),
                 _ => None,
             };
-            if matches!(
-                self.jump,
-                Some(
-                    Jump::Exit
-                        | Jump::DeferredExit(_)
-                        | Jump::ErrReturn { .. }
-                        | Jump::EndEval
-                        | Jump::ExpansionExit
-                        | Jump::Funcnest
-                        | Jump::EndInput
-                        | Jump::Unsupported
-                )
-            ) {
+            if self.jump.is_some_and(Jump::ends_command) {
                 return Ok(Stage::Finished(self.last));
             }
             if let Some(prepared) = &mut words
@@ -2707,10 +2745,16 @@ impl<'a> Shell<'a> {
                     prepared.words.push(command);
                 }
             }
+            // The trace goes to the standard error that the command replaces.
+            let mut trace_fds = None;
             if let Some(prepared) = &words
                 && self.options.contains_id(opt!("xtrace"))
             {
-                self.trace_simple(prepared, &io.fds)?;
+                if prefix.is_empty() {
+                    self.trace_simple(prepared, &io.fds)?;
+                } else {
+                    trace_fds = Some(io.fds.clone());
+                }
             }
             let source_trace = words.as_ref().is_some_and(|cmd| {
                 cmd.words
@@ -2759,6 +2803,31 @@ impl<'a> Shell<'a> {
                         }
                     })?;
                     self.command_redirections.clone_from(&io.changed);
+                }
+            }
+            if let Some(prepared) = &mut words
+                && !prefix.is_empty()
+            {
+                if self.math_needs_fds() {
+                    self.math_fds = io.fds.clone();
+                }
+                self.assign_prefix(
+                    prepared,
+                    prefix,
+                    has_redirects,
+                    &io.fds,
+                    &mut temporary,
+                    &mut temporary_hash,
+                )
+                .inspect_err(|e| {
+                    unnumbered = self.is_stdin_event();
+                    self.preparation_failed(e);
+                })?;
+                if self.jump.is_some_and(Jump::ends_command) {
+                    return Ok(Stage::Finished(self.last));
+                }
+                if let Some(fds) = &trace_fds {
+                    self.trace_simple(prepared, fds)?;
                 }
             }
             if pipe_err {
@@ -2940,6 +3009,10 @@ impl<'a> Shell<'a> {
         ));
         self.loops += is_loop;
         self.current_shell_depth += 1;
+        // A compound command has no arguments for `$_`.
+        if has_lists(cmd) || matches!(cmd.form, Form::Subshell(_)) {
+            self.previous_arg.clear();
+        }
         let mut result = self.form(cmd, fds);
         if let Err(error) = &mut result {
             // An error in the header of a compound command is no failed
@@ -3030,7 +3103,7 @@ impl<'a> Shell<'a> {
                     if (code == 0) == *until {
                         break;
                     }
-                    result = self.list_in_place(body, fds);
+                    result = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -3052,12 +3125,17 @@ impl<'a> Shell<'a> {
                     self.positional.clone()
                 };
                 let mut code = 0;
+                let line = self.line;
                 for values in words.chunks(names.len()) {
                     for (i, name) in names.iter().enumerate() {
                         let value = values.get(i).cloned().unwrap_or_default();
+                        if self.options.contains_id(opt!("xtrace")) {
+                            self.line = line;
+                            self.trace_line(&[name.as_bytes(), b"=", &value].concat(), fds)?;
+                        }
                         self.assign(name, Data::Scalar(value), false, fds)?;
                     }
-                    code = self.list_in_place(body, fds);
+                    code = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -3071,7 +3149,7 @@ impl<'a> Shell<'a> {
                 self.loop_math(init, fds)?;
                 let mut status = 0;
                 while test.trim().is_empty() || self.loop_math(test, fds)?.truth() {
-                    status = self.list_in_place(body, fds);
+                    status = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -3080,16 +3158,38 @@ impl<'a> Shell<'a> {
                 Ok(status)
             }
             Form::Case { subject, arms } => {
+                self.substitution_status = None;
                 let subject = self.scalar(subject, fds)?;
+                if let Some(status) = self.substitution_status.take() {
+                    self.last = status;
+                }
                 let mut fall_through = false;
                 let mut result = 0;
+                let tracing = self.options.contains_id(opt!("xtrace"));
                 for arm in arms {
                     let mut matches = fall_through;
-                    for pattern in &arm.patterns {
+                    let mut trace = (tracing && !matches)
+                        .then(|| [b"case ".as_slice(), &subject, b" ("].concat());
+                    for (i, pattern) in arm.patterns.iter().enumerate() {
                         if matches {
                             break;
                         }
-                        matches = self.match_word_pattern(pattern, &subject, fds)?;
+                        self.substitution_status = None;
+                        let pattern = self.word_pattern(pattern, fds)?;
+                        if let Some(status) = self.substitution_status.take() {
+                            self.last = status;
+                        }
+                        if let Some(line) = &mut trace {
+                            if i > 0 {
+                                line.extend_from_slice(b" | ");
+                            }
+                            line.extend_from_slice(&pattern);
+                        }
+                        matches = self.match_pattern_source(&pattern, &subject, fds)?;
+                    }
+                    if let Some(mut line) = trace {
+                        line.push(b')');
+                        self.trace_line(&line, fds)?;
                     }
                     if matches {
                         result = self.list_in_place(&arm.body, fds);
@@ -3114,7 +3214,10 @@ impl<'a> Shell<'a> {
                     ..Default::default()
                 };
                 let line = self.source_line(definition).unwrap_or(1);
-                let location = self.file_location(line);
+                let mut location = self.file_location(line);
+                if let Some(file) = &self.script_file {
+                    location.0 = file.clone();
+                }
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
                     self.line = line;
@@ -3127,6 +3230,7 @@ impl<'a> Shell<'a> {
                         }
                         self.trace_line(&line, fds)?;
                     }
+                    self.previous_arg = args.last().cloned().unwrap_or_default();
                     let status = self.function_scope(None, location, &args, fds, trace, |sh| {
                         let source =
                             std::mem::replace(&mut sh.source, line_source(definition, body));
@@ -3139,9 +3243,9 @@ impl<'a> Shell<'a> {
                         sh.line = line;
                         Ok(result)
                     });
-                    self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
+                self.previous_arg.clear();
                 let keys = self.expand_words(names, fds).map_err(|error| Fault {
                     ends_list: true,
                     ..error
@@ -3195,7 +3299,7 @@ impl<'a> Shell<'a> {
                     .integer();
                 let mut status = 0;
                 for _ in 0..n {
-                    status = self.list_in_place(body, fds);
+                    status = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -3276,6 +3380,11 @@ impl<'a> Shell<'a> {
                 self.restore_one("TRY_BLOCK_ERROR", saved_error);
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
+                }
+                // An error that the cleanup did not clear outlives its `return`.
+                if error && jump.is_some() {
+                    self.jump = jump;
+                    return Ok(code);
                 }
                 if self.jump.is_none() || matches!(jump, Some(Jump::DeferredExit(_))) {
                     self.jump = jump;
@@ -3391,7 +3500,7 @@ impl<'a> Shell<'a> {
                             code: status,
                             ..error
                         })?;
-                    result = self.list_in_place(body, fds);
+                    result = self.loop_body(body, fds);
                     if self.leave_loop() {
                         return Ok(result);
                     }
@@ -3402,17 +3511,31 @@ impl<'a> Shell<'a> {
     }
 
     fn arithmetic_status(&mut self, expr: &str, fds: &Descriptors) -> Result<i32> {
-        self.math_word(expr, fds)
-            .map(|v| i32::from(!v.truth()))
-            .map_err(|e| Fault {
-                code: 2,
-                ends_list: false,
-                ..e
+        let value = if self.options.contains_id(opt!("xtrace")) {
+            self.math_source(expr, fds).and_then(|text| {
+                self.trace_line(&[b"(( ", text.as_bytes(), b" ))"].concat(), fds)?;
+                self.math(&text)
             })
+        } else {
+            self.math_word(expr, fds)
+        };
+        value.map(|v| i32::from(!v.truth())).map_err(|e| Fault {
+            code: 2,
+            ends_list: false,
+            ..e
+        })
     }
 
     fn loop_math(&mut self, expr: &str, fds: &mut Descriptors) -> Result<arithmetic::Number> {
-        self.loop_header(fds, |sh, fds| sh.math_word(expr, fds))
+        let tracing = self.options.contains_id(opt!("xtrace"));
+        self.loop_header(fds, |sh, fds| {
+            if !tracing {
+                return sh.math_word(expr, fds);
+            }
+            let text = sh.math_source(expr, fds)?;
+            sh.trace_line(text.as_bytes(), fds)?;
+            sh.math(&text)
+        })
     }
 
     // Loop headers run outside list_items. User math functions in arithmetic
@@ -3451,9 +3574,24 @@ impl<'a> Shell<'a> {
         }
         (self.name.into(), line)
     }
-    fn push_frame(&mut self, name: &[u8], source: SourceLocation, function: bool) {
-        let caller = self.file_location(self.line);
-        let caller_function = (self.name.into(), self.line);
+    fn push_frame(
+        &mut self,
+        name: &[u8],
+        source: SourceLocation,
+        function: bool,
+        zero: Option<&[u8]>,
+    ) {
+        let mut caller = self.file_location(self.line);
+        let mut caller_function = (self.name.into(), self.line);
+        if self.callstack.is_empty() {
+            self.script_file.get_or_insert_with(|| caller.0.clone());
+            // A function or an eval outside of all others is called from $0.
+            if let Some(zero) = zero {
+                let zero = String::from_utf8_lossy(zero);
+                caller.0 = zero.as_ref().into();
+                caller_function.0 = caller.0.clone();
+            }
+        }
         self.callstack.push(CallFrame {
             caller_function,
             name: name.into(),
@@ -3546,7 +3684,7 @@ impl<'a> Shell<'a> {
             self.options.remove_id(opt!("warnnestedvar"));
         }
         let emulation = self.emulation;
-        self.push_frame(name.unwrap_or(b"(anon)"), location, true);
+        self.push_frame(name.unwrap_or(b"(anon)"), location, true, Some(&zero));
         let optind = (self.variables.contains_key("OPTIND")
             || self.environment.get("OPTIND").is_some())
         .then(|| self.snapshot("OPTIND"));
@@ -3589,7 +3727,9 @@ impl<'a> Shell<'a> {
             self.suppress_error = ErrorSuppression::Exit;
         }
         let outer_defer_exit = std::mem::replace(&mut self.defer_exit, true);
+        let underscore = self.previous_arg.clone();
         let mut status = work(self);
+        self.previous_arg = underscore;
         self.suppress_error = suppression;
         self.eval_context.pop();
         // zsh endtrapscope: only a native EXIT trap ends with the frame.
@@ -3742,6 +3882,14 @@ impl<'a> Shell<'a> {
             }
             self.last = code;
             self.dispatch_trap("EXIT", fds);
+            // `return` with another status from TRAPEXIT is an error to the
+            // caller.
+            if let Some(code) = self.exit_trap_status.take()
+                && matches!(self.jump, None | Some(Jump::Return))
+            {
+                self.last = code;
+                self.abort_expansion();
+            }
             status = Ok(self.last);
             self.traps.remove("EXIT");
             self.functions.remove(b"TRAPEXIT".as_slice());
@@ -3975,7 +4123,7 @@ impl<'a> Shell<'a> {
         }
         let code = match args {
             [] => self.last,
-            [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
+            [n] => self.math_operand(n)? as i32,
             _ => {
                 return Err(Fault {
                     builtin: builtins::BuiltinId::lookup(name).map(|id| id.name()),

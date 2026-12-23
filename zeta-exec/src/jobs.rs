@@ -74,6 +74,8 @@ fn receive_packet(mut stream: impl Read) -> io::Result<Vec<u8>> {
 
 struct WorkerState {
     ignored: Vec<String>,
+    /// The body of the ZERR trap, which a subshell keeps.
+    zerr: Option<Vec<u8>>,
     shell_pid: u32,
     last_pid: u32,
     last: i32,
@@ -305,10 +307,15 @@ fn worker_ignores<'s>(sh: &'s Shell<'_>, substitution: bool) -> impl Iterator<It
         .map(|(name, _)| name)
 }
 
+fn worker_zerr<'a>(sh: &'a Shell<'_>) -> Option<&'a Vec<u8>> {
+    sh.traps.get("ZERR").filter(|body| !body.is_empty())
+}
+
 impl WorkerState {
     fn capture(sh: &Shell<'_>, substitution: bool) -> Self {
         Self {
             ignored: worker_ignores(sh, substitution).cloned().collect(),
+            zerr: worker_zerr(sh).cloned(),
             shell_pid: sh.shell_pid,
             last_pid: sh.last_pid,
             last: sh.last,
@@ -482,6 +489,12 @@ impl WorkerState {
                 literal(&mut src, &[key.as_slice(), b"=", val].concat());
                 src.push(b'\n');
             }
+        }
+        // Last, for it would run for what this text itself does.
+        if let Some(body) = &self.zerr {
+            src.extend(b"trap -- ");
+            literal(&mut src, body);
+            src.extend(b" ZERR\n");
         }
         Ok(src)
     }
@@ -771,6 +784,10 @@ mod worker_associations {
             ("", "strftime %Y", 127),
             ("", "alias run-help >out", 0),
             ("unalias run-help", "alias run-help >out", 1),
+            // The ZERR trap runs in the job, but not for the job as a whole.
+            ("trap 'exit 7' ZERR", "{ false; true }", 7),
+            ("trap 'exit 7' ZERR", "false", 1),
+            ("trap - ZERR", "{ false; true }", 0),
         ] {
             let sh = &mut parent.shell;
             let output = Arc::new(crate::tests::tempfile().unwrap());
@@ -809,7 +826,7 @@ mod worker_associations {
         let fds = Descriptors::new();
         let mut parent = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         parent.shell.evaluate(
-            b"fpath=(first); autoload -z first/explicit; autoload -URz resolved; autoload -rk missing; autoload -dz first/fallback; emulate zsh -o extendedglob -c 'autoload -U first/sticky'; functions -tW sticky; fpath=(second first)",
+            b"fpath=(first); autoload -z $PWD/first/explicit; autoload -URz resolved; autoload -rk missing; autoload -dz $PWD/first/fallback; emulate zsh -o extendedglob -c 'autoload -U $PWD/first/sticky'; functions -tW sticky; fpath=(second first)",
             "setup", &fds
         ).unwrap();
         let mut packet = vec![];
@@ -1828,6 +1845,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         let _ = ready.as_ref().write_all(&[1]);
     }
     let reparse = worker_expands_aliases(mode);
+    shell.job_command = !reparse;
     Ok(crate::run_with(&script, &source, "zsh", &mut shell.state, fds, reparse).last)
 }
 // A substitution body is read again when it runs, so its aliases are those
@@ -2871,7 +2889,11 @@ impl Shell<'_> {
         if self.inherited_jobs && name == "disown" {
             return Err(Fault {
                 builtin: Some("disown"),
-                ..Fault::error("can't manipulate jobs in subshell")
+                ..Fault::error(if args.is_empty() {
+                    "no current job"
+                } else {
+                    "can't manipulate jobs in subshell"
+                })
             });
         }
         if name == "kill" {

@@ -58,6 +58,62 @@ fn check(
     }
 }
 
+/// The history keeps a line whose event failed, with what stood around it.
+/// Answers of zsh 5.9.3 with the lines as standard input of `zsh -f -i +o zle`.
+#[test]
+fn lines_with_a_failed_event() {
+    for (script, out, err) in [
+        (
+            "print a b\n(exit 3)\nprint !zz\nprint $?\nprint one !zz two\nfc -l",
+            "a b\n3\n    1  print a b\n    2  (exit 3)\n    3  print $?\n    4  print one two\n",
+            "zsh: event not found: zz\nzsh: event not found: zz\n",
+        ),
+        (
+            "print a b\ntrue\nprint !zz\nprint $?",
+            "a b\n1\n",
+            "zsh: event not found: zz\n",
+        ),
+        (
+            "print a b\n(exit 3)\nprint )\nprint $?\nprint )\nprint $?",
+            "a b\n3\n1\n",
+            "zsh: parse error near `)'\nzsh: parse error near `)'\n",
+        ),
+        (
+            "print a b\nprint one !!:9 two\nprint one !!:9;two\nprint one !!:zq two\n^x^y^ two\nprint one !99 !! two\nfc -l",
+            "a b\n    1  print a b\n    2  print one  two\n    3  print one ;two\n    4  print one q two\n    5  print one !! two\n",
+            "zsh: no such word in event\nzsh: no such word in event\nzsh: illegal modifier: z\nzsh: substitution failed\nzsh: no such event: 99\n",
+        ),
+    ] {
+        check(script, None, 0, out, err, None);
+    }
+    // Only words before the event make the line worth keeping.
+    check(
+        "print a b\n!zz c d\nprint !zz c d\n^x^y^ c d\nfc -l",
+        None,
+        0,
+        "a b\n    1  print a b\n",
+        "zsh: event not found: zz\nzsh: event not found: zz\nzsh: substitution failed\n",
+        None,
+    );
+    check(
+        "print a b\n!#\n!# z\nfc -l",
+        None,
+        0,
+        "a b\n    1  print a b\n",
+        "zsh: no such word in event\nzsh: no such word in event\n",
+        None,
+    );
+    // A blank event has no words.
+    check(
+        "print -s ''\nprint x!!:*y",
+        None,
+        1,
+        "",
+        "zsh: no such word in event\n",
+        None,
+    );
+}
+
 #[test]
 fn events_and_words() {
     let seed = ": AA ab ab dir/sub/name.tar.gz\nprint beta gamma";

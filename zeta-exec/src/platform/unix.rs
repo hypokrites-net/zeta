@@ -1790,6 +1790,52 @@ pub(crate) fn apply_deferred_terminal_modes() {
     }
 }
 
+/// The terminal of this process, whatever its descriptors are.
+pub(crate) fn terminal_input() -> Option<File> {
+    let tty = File::options().read(true).write(true).open("/dev/tty");
+    tty.ok()
+}
+
+/// A terminal that gives keys at once or does not show them, until dropped.
+pub(crate) struct KeyInput(File, TerminalModes);
+
+impl KeyInput {
+    /// None where `file` is no terminal.
+    pub(crate) fn start(file: &File, silent: bool, keys: bool) -> Option<Self> {
+        let mut modes = MaybeUninit::uninit();
+        // SAFETY: tcgetattr initializes modes on success.
+        if unsafe { libc::tcgetattr(file.as_raw_fd(), modes.as_mut_ptr()) } < 0 {
+            return None;
+        }
+        // SAFETY: tcgetattr succeeded.
+        let saved: TerminalModes = unsafe { modes.assume_init() };
+        let input = Self(file.try_clone().ok()?, saved);
+        let mut modes = saved;
+        if silent {
+            modes.c_lflag &= !libc::ECHO;
+        }
+        if keys {
+            modes.c_lflag &= !libc::ICANON;
+            modes.c_cc[libc::VMIN] = 1;
+            modes.c_cc[libc::VTIME] = 0;
+        }
+        input.set(&modes);
+        Some(input)
+    }
+    fn set(&self, modes: &TerminalModes) {
+        if let Ok(_mask) = BlockedSignals::new(&[libc::SIGTTOU]) {
+            // SAFETY: modes is a previously captured initialized termios value.
+            unsafe { libc::tcsetattr(self.0.as_raw_fd(), libc::TCSADRAIN, modes) };
+        }
+    }
+}
+
+impl Drop for KeyInput {
+    fn drop(&mut self) {
+        self.set(&self.1);
+    }
+}
+
 pub(crate) fn current_terminal_modes() -> Option<TerminalModes> {
     let tty = File::options()
         .read(true)
