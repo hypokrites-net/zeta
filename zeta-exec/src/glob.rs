@@ -2394,3 +2394,7 @@ mod d02_unreadable;
 #[cfg(test)]
 #[path = "tests/glob_differential.rs"]
 mod glob_differential;
+
+#[cfg(test)]
+#[path = "tests/glob_qualifier_cases.rs"]
+mod glob_qualifier_cases;
