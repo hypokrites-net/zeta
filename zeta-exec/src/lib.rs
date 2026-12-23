@@ -2788,6 +2788,10 @@ impl<'a> Shell<'a> {
         ));
         self.loops += is_loop;
         self.current_shell_depth += 1;
+        // A compound command has no arguments for `$_`.
+        if has_lists(cmd) || matches!(cmd.form, Form::Subshell(_)) {
+            self.previous_arg.clear();
+        }
         let mut result = self.form(cmd, fds);
         if let Err(error) = &mut result {
             // An error in the header of a compound command is no failed
@@ -2900,10 +2904,12 @@ impl<'a> Shell<'a> {
                     self.positional.clone()
                 };
                 let mut code = 0;
+                let line = self.line;
                 for values in words.chunks(names.len()) {
                     for (i, name) in names.iter().enumerate() {
                         let value = values.get(i).cloned().unwrap_or_default();
                         if self.options.contains_id(opt!("xtrace")) {
+                            self.line = line;
                             self.trace_line(&[name.as_bytes(), b"=", &value].concat(), fds)?;
                         }
                         self.assign(name, Data::Scalar(value), false, fds)?;
@@ -3003,6 +3009,7 @@ impl<'a> Shell<'a> {
                         }
                         self.trace_line(&line, fds)?;
                     }
+                    self.previous_arg = args.last().cloned().unwrap_or_default();
                     let status = self.function_scope(None, location, &args, fds, trace, |sh| {
                         let source =
                             std::mem::replace(&mut sh.source, line_source(definition, body));
@@ -3015,7 +3022,6 @@ impl<'a> Shell<'a> {
                         sh.line = line;
                         Ok(result)
                     });
-                    self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
                 let keys = self.expand_words(names, fds).map_err(|error| Fault {
@@ -3499,7 +3505,9 @@ impl<'a> Shell<'a> {
             self.suppress_error = ErrorSuppression::Exit;
         }
         let outer_defer_exit = std::mem::replace(&mut self.defer_exit, true);
+        let underscore = self.previous_arg.clone();
         let mut status = work(self);
+        self.previous_arg = underscore;
         self.suppress_error = suppression;
         self.eval_context.pop();
         // zsh endtrapscope: only a native EXIT trap ends with the frame.
@@ -3882,7 +3890,7 @@ impl<'a> Shell<'a> {
         }
         let code = match args {
             [] => self.last,
-            [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
+            [n] => self.math_operand(n)? as i32,
             _ => {
                 return Err(Fault {
                     builtin: builtins::BuiltinId::lookup(name).map(|id| id.name()),

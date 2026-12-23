@@ -1934,6 +1934,9 @@ impl Shell<'_> {
         {
             self.move_command()?;
         }
+        let scalar = prefix
+            .last()
+            .is_some_and(|(_, value, _)| matches!(value, Value::Scalar(_)));
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
@@ -2050,6 +2053,9 @@ impl Shell<'_> {
         if words.is_empty() && !assign_trace.is_empty() {
             self.trace_line(&std::mem::take(assign_trace), fds)?;
         }
+        if words.is_empty() && scalar {
+            self.previous_arg.clear();
+        }
         Ok(())
     }
     /// Whether the command name stands for an external command.
@@ -2140,6 +2146,20 @@ impl Shell<'_> {
         external: &mut bool,
         context: Option<&Command<'_>>,
     ) -> Result<Stage> {
+        // `$_` is the last argument from now on, also in a function or a file
+        // that this runs. The operands behind an assignment are no arguments.
+        let last = cmd
+            .declaration
+            .iter()
+            .map_while(|operand| match operand {
+                Operand::Word(word) => Some(word),
+                Operand::Assign(_) => None,
+            })
+            .last()
+            .or_else(|| cmd.words.last());
+        if let Some(last) = last {
+            self.previous_arg.clone_from(last);
+        }
         if cmd.words.is_empty() && !cmd.nullcmd {
             return Ok(Stage::Finished(self.substitution_status.unwrap_or(0)));
         }
@@ -2164,7 +2184,7 @@ impl Shell<'_> {
                 .declarations(name, cmd.declaration, fds)
                 .map(Stage::Finished);
         }
-        let result = if let [name] = cmd.words.as_slice()
+        if let [name] = cmd.words.as_slice()
             && cmd.precommand.is_none()
             && cmd.exec.is_none()
             && !cmd.login
@@ -2190,11 +2210,7 @@ impl Shell<'_> {
                 external,
                 context,
             )
-        };
-        if let Some(last) = cmd.words.last() {
-            self.previous_arg = last.clone();
         }
-        result
     }
     fn declarations(
         &mut self,
@@ -3003,6 +3019,18 @@ impl Shell<'_> {
                     ))
                 });
             }
+            // An element makes its array, as an assignment does, and takes none of
+            // the attributes.
+            if target != name
+                && !flags.contains(['a', 'A', 'n', 'T'])
+                && p.reference_depth.is_none()
+                && matches!(value, Some((Initializer::Value(Data::Scalar(_)), _)))
+                && self.get(name).is_none()
+                && let Some((data, append)) = value
+            {
+                self.initialize(&target, data, append, fds, false)?;
+                continue;
+            }
             if p.readonly
                 && !special
                 && (value.is_some()
@@ -3740,7 +3768,7 @@ impl Shell<'_> {
             Id::Continue | Id::Break => {
                 let n = match args {
                     [] => 1,
-                    [n] => self.math(&String::from_utf8_lossy(n))?.integer(),
+                    [n] => self.math_operand(n)?,
                     _ => return Err(Fault::error("too many arguments")),
                 };
                 if n <= 0 || self.loops == 0 {
@@ -3751,13 +3779,11 @@ impl Shell<'_> {
                     } else {
                         "not in for, while, until, select, or repeat loop".into()
                     };
-                    self.jump = Some(if self.in_eval {
-                        Jump::EndEval
-                    } else if self.editor.is_some() {
-                        Jump::Unsupported
+                    if self.editor.is_some() && !self.in_eval {
+                        self.jump = Some(Jump::Unsupported);
                     } else {
-                        Jump::Exit
-                    });
+                        self.abort_expansion();
+                    }
                     return Err(Fault {
                         builtin: Some(name),
                         ..Fault::error(message)
@@ -3923,7 +3949,7 @@ impl Shell<'_> {
                 Id::Read => !args
                     .iter()
                     .any(|arg| arg.starts_with(b"-") && arg.contains(&b'A')),
-                Id::Let => true,
+                Id::Let | Id::Shift => true,
                 Id::Unset => error.code != 0,
                 // A special builtin fails with the assignment.
                 Id::Set => self.options.contains_id(opt!("posixbuiltins")),
@@ -5010,6 +5036,17 @@ impl Shell<'_> {
         self.assign_unchecked("OPTARG", argument, fds)?;
         Ok(0)
     }
+    /// The number that a builtin takes. An error in it ends the script.
+    pub(super) fn math_operand(&mut self, word: &[u8]) -> Result<i64> {
+        match self.math(&String::from_utf8_lossy(word)) {
+            Ok(number) => Ok(number.integer()),
+            Err(error) => Err(Fault {
+                code: 0,
+                ends_list: true,
+                ..error
+            }),
+        }
+    }
     fn shift(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let from_end = args.first().is_some_and(|s| s == b"-p");
         let mut args = &args[usize::from(from_end)..];
@@ -5024,7 +5061,7 @@ impl Shell<'_> {
                 value.as_ref().map(params::Value::data),
                 Some(Data::Array(_))
             ) {
-                count = self.math(&first)?.integer();
+                count = self.math_operand(first.as_bytes())?;
                 args = tail;
             }
         }
@@ -5589,7 +5626,6 @@ impl Shell<'_> {
                             "-nt" | "-ot" | "-ef" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
                         )
                     {
-                        self.line = self.source_line(right).unwrap_or(self.line);
                         return Err(Fault {
                             code: 2,
                             ..Fault::error(format!("unknown condition: {operator}"))

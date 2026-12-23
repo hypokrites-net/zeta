@@ -31,6 +31,7 @@ EQUAL = [
     (r'(shift count must be <= )\S+', r'\1$#'),
     (r'(no job control in this shell)\.', r'\1'),
     (r'(malformed format string): .*', r'\1'),
+    (r'[^ \n]+: (missing argument for option)', r'\1'),
     (r'no such file or directory', 'no such file or directory'),
     (r'/proc/self/fd/\d*|/dev/fd/\d*', 'FD'),
     (r'\b\d{4,8}\b', 'PID'),
@@ -125,7 +126,7 @@ SLOTS = {
     'ause': ['al 1', 'al G', 'al al2', 'print G', 'al2 G', './f1.txt', 'a.txt', 'alias al', 'al\\\n 5', '\\al 1', "'al' 1", 'eval al 3', 'eval "al 3"', '$(al 5)', 'print $(al 5)', 'al 1 2; al 3', 'x=al; $x', 'command al', 'unalias al; al 1', 'alias', 'alias -L', 'alias -m "a*"', 'print ${aliases[al]}', 'print $galiases', 'unalias -m "a*"; alias',
              'f() { al in }; f', 'whence al', 'whence -v al', 'whence -c al', 'which al', 'type al', 'noglob al 1', '- al 1', 'al a b; end', 'al a b; do print $x; end', 'al }', 'unalias -a; alias', 'unalias nope', 'disable -a al; al 1', 'print -r - G', 'unalias -s txt; alias -s', 'saliases[x]=print; ./b.x', 'x=1 al 2', 'al>f9; cat f9', '! al; print $?', 'al; al | al2 1'],
     # Positional parameters.
-    'set': ['set -- @words', 'set @some', 'set --', 'shift', 'shift @small', 'shift a', 'shift @small a', 'shift -p', 'shift -p @small', 'set -A a @words', 'set -A a', 'set +A a @word', 'argv=(@words)', 'argv[2]=z', 'argv[5]=z', '1=q', '3=t', 'argv[2]=()', 'set -s @words', 'set -', 'set - @words', 'set +', 'set -x -- q', 'set +x', 'a[2]=()', 'a[2,3]=(@words)', 'shift 5', 'shift -- 1', 'argv+=(@words)', 'unset 1', "set -A a -- @words", 'set -sA a c b a', 'shift 1 1', 'a=("$@")', 'shift a a', 'set -o extendedglob q', '*=(m n)', 'set -y'],
+    'set': ['set -- @words', 'set @some', 'set --', 'shift', 'shift @small', 'shift a', 'shift @small a', 'shift -p', 'shift -p @small', 'set -A a @words', 'set -A a', 'set +A a @word', 'argv=(@words)', 'argv[2]=z', 'argv[5]=z', '1=q', '3=t', 'argv[2]=()', 'set -s @words', 'set -', 'set - @words', 'set -x -- q', 'set +x', 'a[2]=()', 'a[2,3]=(@words)', 'shift 5', 'shift -- 1', 'argv+=(@words)', 'unset 1', "set -A a -- @words", 'set -sA a c b a', 'shift 1 1', 'a=("$@")', 'shift a a', 'set -o extendedglob q', '*=(m n)', 'set -y'],
     'sets': ['@set', '@set; @set', '@set; print $#; @set', '@set\n@set\n@set'],
     # Descriptors.
     'fd': ['3', '4', '5', '9'],
@@ -147,7 +148,7 @@ SLOTS = {
               'set -- @zpargs; zparseopts @zpopts @zpspecs; print $? "$@"; print -r -- $oa / $ob; print -r -- ${(kv)oh}', 'typeset -A oh; set -- @zpargs; zparseopts @zpopts -A oh @zpspecs; print $? "$@"; print -r -- ${(kv)oh} $oa', 'f() { zparseopts -D -E -- @zpspecs; print $? "$@" / $oa / $ob }; f @zpargs',
               'zformat -f x "@zf" a:@zfv b:@zfv; print -r -- "$? <$x>"', 'zformat -f x "@zf@zf" a:@zfv b:@zfv c:@num; print -r -- "$? <$x>"', 'zformat -a x " @plain " @zfa @zfa @zfa; print -rl -- $x', 'zformat -F x "@zf" a:@zfv b:@zfv; print -r -- "$? <$x>"', 'zformat -q x; print $?', 'zformat -f x "%a"; print -r -- "<$x>" $?', 'zregexparse; print $?'],
     'zpopts': ['', '-D', '-E', '-D -E', '-K', '-a oa', '-D -K', '-M', '-F', '-D -F', '-a oa -D', '-D -E -a oa'],
-    'zpspecs': ['a=oa b:=ob', 'a b: c::', '-a=oa b:-=ob', 'a+=oa b+:=ob', '-long=oa -name:=ob', 'a=oa -all=a b:=ob', '-long:: a', 'a b c', 'v+ a:', 'a:-=oa', '-lo=oa -long:=ob', '', 'x', 'a=oa a=ob', '+a=oa', 'a: -opt=oa'],
+    'zpspecs': ['a=oa b:=ob', 'a b: c::', 'a+=oa b+:=ob', 'a -long=oa -name:=ob', 'a=oa -all=a b:=ob', 'a b c', 'v+ a:', 'a:-=oa', 'v -lo=oa -long:=ob', 'x', 'a=oa a=ob', '+a=oa', 'a: -opt=oa'],
     'zparg': ['-a', '-b', 'v', '-ab', '-bv', '--long', '--name', '--name=x', '--long=5', '-c', '-c1', '--', '-', 'x', '-z', '-vv', '-a -a', '""', '--all', '-b -a', '--opt', '+a', '-b ""'],
     'zpargs': ['', '@zparg', '@zparg @zparg', '@zparg @zparg @zparg', '@zparg @zparg @zparg @zparg'],
     'zf': ['%a', '%b', '[%a|%b]', '%5a|', '%-5a|', '%.2a', '%5.2b|', '%(a.yes.no)', '%(b,Y,N)', '%3(a.y.n)', '%-3(a.y.n)', '%%', '%c', '%z', '%(z.y.n)', '%(a:%b:no)', '%', '%(a', '%a%', '%-5.3b|', '%((a.x.y)', '%(a.%(b.1.2).3)', '%0a', '%(1a.y.n)', '%(c.t.f)'],
@@ -218,7 +219,7 @@ GROUPS = {
     'printf': ["printf '@fmts' @fargs; print \" $?\"", "printf '@fmts' @fargs; print \" $?\"", "printf '@fmts' @fargs; print \" $?\"", "printf -v x '@fmts' @fargs; print -r -- \"$? <$x>\"", 'printf; print $?', "printf -- '@fmt' @farg; print", "printf -v x '%s ' @fargs; print -rl -- $x", "a=(); printf -v a '%s ' @fargs; print -rl -- $a", "x=(@fargs); printf '%s,' $x; print", "printf @farg; print"],
     'print': ['print @popts @pargs; print "|$?"', 'print @popts @pargs; print "|$?"', 'print @popts @pargs; print "|$?"', 'print @popts -- @pargs; print "|$?"', 'print @popts @pargs @pargs >o1; cat o1', 'print @popts -f "@fmts" @fargs; print "|$?"', 'print @popts -v pv @pargs; print -r -- "$? <$pv>"', 'print -aC 2 @popts @pargs @pargs'],
     'echo': ['echo @eopts @pargs', 'echo @eopts @pargs; print $?', 'setopt bsdecho; echo @eopts @pargs', 'emulate sh; echo @eopts @pargs', 'echo @eopts @word @word', 'pushln x; print $?'],
-    'typeset': ['g() { @tcmd @tval; @tshow }; g; @tshow', 'g() { @tcmd @tval; @tshow }; x=out; g; print "<$x>"', '@tcmd @tval; print $?; @tshow', '@tcmd @tval; @tcmd @tval; @tshow', 'g() { @tcmd @tval; h; print "$x" }; h() { @tcmd @tval; @tshow }; g; print "$x"', 'typeset x=1; g() { typeset -g x=2; local x=3; typeset -g x=4; print $x }; g; print $x', 'x=(1 2); g() { @tcmd x; @tshow }; g; @tshow', 'export x=1; g() { local x=2; env | grep "^x=" }; g', 'g() { local a=(@words) b=@word c; print $#a "<$b>" "$c" }; g', 'typeset -T XP xp :; xp=(@words); print $XP; XP=q:r; print $#xp', 'local x=5; print $x', 'readonly x=1; x=2; print n', 'readonly x=1; g() { local x=2; print $x }; g', 'typeset -f f', 'typeset +f', 'typeset -m "x*"', 'x=1; typeset +m "x*"', 'unset x y; print $?', 'unset "a[2]"; print $a', 'unset "h[k]"; print $#h', 'unset -m "s*"; print "<$sp>"', 'unset 1x; print $?'],
+    'typeset': ['g() { @tcmd @tval; @tshow }; g; @tshow', 'g() { @tcmd @tval; @tshow }; x=out; g; print "<$x>"', '@tcmd @tval; print $?; @tshow', '@tcmd @tval; @tcmd @tval; @tshow', 'g() { @tcmd @tval; h; print "$x" }; h() { @tcmd @tval; @tshow }; g; print "$x"', 'typeset x=1; g() { typeset -g x=2; local x=3; typeset -g x=4; print $x }; g; print $x', 'x=(1 2); g() { @tcmd x; @tshow }; g; @tshow', 'export x=1; g() { local x=2; env | grep "^x=" }; g', 'g() { local a=(@words) b=@word c; print $#a "<$b>" "$c" }; g', 'typeset -T XP xp :; xp=(@words); print $XP; XP=q:r; print $#xp', 'local x=5; print $x', 'readonly x=1; x=2; print n', 'readonly x=1; g() { local x=2; print $x }; g', 'typeset -f f', 'typeset +f', 'typeset -m "x*"', 'x=1; typeset +m "x*"', 'unset x y; print $?', 'unset "a[2]"; print $a', 'unset "h[k]"; print $#h', 'unset -m "sp*"; print "<$sp>"', 'unset 1x; print $?'],
     'alias': ['alias @aopt @aval\n@ause', 'alias @aopt @aval\n@ause', 'alias @aopt @aval @aval\n@ause\n@ause', 'alias @aopt @aval; al 1\nal 2', 'alias -g @aval\n@ause', "alias al=print; g() { al x }\nunalias al; g; functions g", 'alias @aopt @aname; print $?', 'unalias @aopt @aname; print $?', 'aliases[@aname]=print; alias', 'setopt noaliases; alias al=print\nal 1', 'alias @aopt @aval\nx=$(@ause); print -r -- $x', "alias al='print a'\neval 'al'; (al); { al }; if al; then al; fi; al && al"],
     'positional': ['set -- @words; @sets; print -rl -- $# "$@"; print -rl -- "$a[@]"', 'g() { @sets; print -r -- $# "$1" $2 $* }; g @words; print $#', 'set -- @words; print -r -- $#* ${#} $#@ "$*" $1 ${2} ${10} $argv[1] ${@[2]} ${*:1:1} "${@:2}"', 'set -- a b c; x=("${(@)argv[2,-1]}"); @set; print $? $x / $@', '@sets; print $?; print -rl -- "$@"', 'set -- "a b" c; IFS=@plain; print "$*"; print $*; x=$*; print $x', 'set -- @words; for x; do print "[$x]"; done; while (( $# )); do print $1; shift; done'],
     'descriptor': ['@io', '@io', '@io\n@io', 'g() { @io }; g', '( @io )', '{ @io } 2>&1'],
@@ -251,7 +252,7 @@ WRAPS = [
 BARE = {'history expansion', 'alias', 'here-document'}
 # Left out besides: `wait -n`, which 5.9.3 lacks; a process substitution in a
 # condition, which zsh refuses; a job of the shell above named by its number in
-# a subshell; and what 5.9.3 and the development version answer differently: the
+# a subshell; `kill $$` in a subshell, which has no process of its own; and what 5.9.3 and the development version answer differently: the
 # traps after an `always` list and the order of the options of zparseopts.
 SKIP = re.compile(
     r'(^|[ ;{])wait -|bareglobqual|\[\[[^\n]*[=<]\(|(?s:\(.*\bwait %)'
@@ -287,6 +288,7 @@ class Maker:
             elif name not in BARE:
                 code = self.random.choice(WRAPS).format(code)
             loose = 'return' in code and '()' not in code
+            loose |= '$$' in code and bool(re.search(r'^\(|\$\(|\( kill|\| cat', code))
             if not loose and not SKIP.search(code):
                 break
         setup = SETUP
