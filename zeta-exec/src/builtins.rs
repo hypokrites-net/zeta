@@ -2245,9 +2245,6 @@ impl Shell<'_> {
         one_per_line: bool,
         named: bool,
     ) -> Result<()> {
-        if self.parameter_autoload(name) || self.omits_printed_special(name) {
-            return Ok(());
-        }
         let show_base = !p.hide_special
             && params::special_type(name).is_some_and(params::SpecialType::numeric)
             && !(named && name == "SHLVL");
