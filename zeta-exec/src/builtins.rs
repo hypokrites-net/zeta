@@ -1566,11 +1566,7 @@ impl Shell<'_> {
                 let (key, add) = item
                     .key
                     .ok_or_else(|| Fault::error("bad [key]=value syntax for associative array"))?;
-                let entry = map.entry(key).or_default();
-                if !add {
-                    entry.clear();
-                }
-                entry.extend(item.value);
+                map.set_or_append(key, &item.value, add);
             }
         } else {
             let mut values = if append && matches!(p.data, Data::Array(_)) {
@@ -3049,7 +3045,7 @@ impl Shell<'_> {
             p.unique = (p.unique || flags.contains('U')) && !remove.contains('U');
             if flags.contains('A') {
                 if !matches!(p.data, Data::Association(_)) {
-                    p.data = Data::association(BTreeMap::new());
+                    p.data = Data::user_association(params::Association::new_hashed());
                 }
             } else if flags.contains('a') && !matches!(p.data, Data::Array(_)) {
                 p.data = Data::Array(vec![]);

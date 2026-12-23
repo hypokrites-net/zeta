@@ -114,7 +114,7 @@ impl Want {
     }
 
     /// The words that an association gives.
-    pub(super) fn words(self, map: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<Vec<u8>> {
+    pub(super) fn words(self, map: &params::Association) -> Vec<Vec<u8>> {
         let keys = matches!(self, Self::Keys | Self::Both);
         let values = self != Self::Keys;
         map.iter()
@@ -606,7 +606,7 @@ impl Shell<'_> {
     /// Whether a search of an association finds an entry.
     pub(super) fn finds_entry(
         &mut self,
-        map: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+        map: Arc<params::Association>,
         sub: &str,
         fds: &Descriptors,
     ) -> Result<bool> {
@@ -640,7 +640,7 @@ impl Shell<'_> {
 
     fn association_subscript(
         &mut self,
-        map: Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
+        map: Arc<params::Association>,
         sub: &str,
         want: Want,
         fds: &Descriptors,
@@ -663,7 +663,7 @@ impl Shell<'_> {
         let limit = if many { usize::MAX } else { 1 };
         if matches!(search, 'k' | 'K') {
             let key = self.association_key(sub, fds)?;
-            let mut selected = BTreeMap::new();
+            let mut selected = Vec::new();
             for (k, v) in map.iter() {
                 let hit = if pattern::plain(k) {
                     k == &key
@@ -671,14 +671,14 @@ impl Shell<'_> {
                     self.compile_pattern(k).is_ok_and(|pat| pat.matches(&key))
                 };
                 if hit {
-                    selected.insert(k.clone(), v.clone());
+                    selected.push((k.clone(), v.clone()));
                     if !many {
                         break;
                     }
                 }
             }
             return Ok(Some(if many || !selected.is_empty() {
-                Data::association(selected)
+                Data::user_association(map.subset(selected))
             } else {
                 Data::default()
             }));
@@ -689,11 +689,12 @@ impl Shell<'_> {
             let first = map.values().next().cloned().unwrap_or_default();
             return Ok(Some(Data::Scalar(first)));
         };
-        let map = Arc::unwrap_or_clone(map).into_iter();
         let by_value = matches!(search, 'r' | 'R');
-        let selected: BTreeMap<_, _> = map
+        let selected: Vec<_> = map
+            .iter()
             .filter(|(field, value)| pattern.matches(if by_value { value } else { field }))
             .take(limit)
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         // Uppercase searches return a collection even for zero hits.
         // RC_EXPAND_PARAM distinguishes that from an empty scalar.
@@ -702,9 +703,9 @@ impl Shell<'_> {
         }
         Ok(Some(
             if by_value || matches!(want, Want::Values | Want::Both) {
-                Data::association(selected)
+                Data::user_association(map.subset(selected))
             } else {
-                Data::Array(selected.into_keys().collect())
+                Data::Array(selected.into_iter().map(|(k, _)| k).collect())
             },
         ))
     }

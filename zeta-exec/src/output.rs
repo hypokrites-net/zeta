@@ -227,7 +227,7 @@ pub(super) fn decode_escapes(arg: &[u8], out: &mut Vec<u8>, mode: EscapeMode<'_>
                     n as u8
                 }
                 _ => {
-                    if mode != EscapeMode::Print && !bindkey {
+                    if !emacs || flags.is_some() && c.is_ascii_digit() {
                         out.push(b'\\');
                     }
                     c

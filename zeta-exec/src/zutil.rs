@@ -615,17 +615,25 @@ impl Shell<'_> {
         if let Some(p) = assoc
             && (!flags.contains('K') || !map.is_empty())
         {
+            // zsh writes the options from the last one described to the first.
+            let mut ordered = params::Association::new_hashed();
             if flags.contains('K')
                 && let Some(Data::Association(old)) = self.get(p)
             {
-                let mut defaults = Arc::unwrap_or_clone(old);
-                defaults.extend(map);
-                map = defaults;
+                for (key, value) in Arc::unwrap_or_clone(old).into_ordered() {
+                    ordered.insert(key, value);
+                }
+            }
+            for spec in listed.iter().rev() {
+                let key = format!("-{}", spec.name).into_bytes();
+                if let Some(value) = map.remove(&key) {
+                    ordered.insert(key, value);
+                }
             }
             self.store_param(
                 p,
                 Parameter {
-                    data: Data::association(map),
+                    data: Data::user_association(ordered),
                     ..self.current(p)
                 },
                 fds,
