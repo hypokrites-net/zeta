@@ -1191,6 +1191,7 @@ fn condition_word<'a>(cond: &Condition<'a>) -> Option<&'a str> {
 /// the operator, to an empty text and to the number 0.
 fn condition_after_error(cond: &Condition<'_>) -> bool {
     match cond {
+        Condition::Not(inner) => !condition_after_error(inner),
         Condition::Prefix { operator, .. } => *operator == "-z",
         Condition::Binary { operator, .. } => {
             matches!(*operator, "-eq" | "-le" | "-ge" | "!=")

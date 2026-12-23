@@ -11712,3 +11712,52 @@ fn arithmetic_creates_fixed_point_floats() {
         )
     );
 }
+
+#[test]
+fn negated_prefix_condition_and_bang_cases_match_zsh() {
+    let (status, out, err) = eval("[[ ! -prefix a ]]; print $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            0,
+            "",
+            "zsh:1: condition can only be used in completion function\n"
+        )
+    );
+    let (status, out, err) = eval("[[ -prefix a ]]; print $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            1,
+            "",
+            "zsh:1: condition can only be used in completion function\n"
+        )
+    );
+    for (source, expected) in [
+        ("[[ -z '!' ]]", 1),
+        (r"[[ -z \! ]]", 1),
+        ("[[ a = ! ]]", 1),
+        ("[[ ! -z a ]]", 0),
+        ("[ -z ! ]", 1),
+        ("test -n !", 0),
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (expected, "", ""),
+            "{source}"
+        );
+    }
+    for source in [
+        "if [[ a = a ]] { print a } else { print b }",
+        "if (true) { print a }",
+        "if { true } { print a }",
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "a\n", ""),
+            "{source}"
+        );
+    }
+}
