@@ -3305,7 +3305,7 @@ impl Shell<'_> {
             && let Data::Association(map) = data
         {
             let mut keys = Vec::new();
-            for (k, v) in Arc::unwrap_or_clone(map) {
+            for (k, v) in Arc::unwrap_or_clone(map).into_ordered() {
                 keys.push(k);
                 if flags.contains('v') {
                     keys.push(v);
@@ -3471,14 +3471,13 @@ impl Shell<'_> {
                             parameter.justification = None;
                             parameter.number = params::Numeric::None;
                             parameter.numeric_value = None;
-                            parameter.data = Data::association(
-                                pairs
-                                    .as_chunks::<2>()
-                                    .0
-                                    .iter()
-                                    .map(|pair| (pair[0].clone(), pair[1].clone()))
-                                    .collect(),
-                            );
+                            parameter.data = {
+                                let mut map = params::Association::new_hashed();
+                                for pair in pairs.as_chunks::<2>().0 {
+                                    map.insert(pair[0].clone(), pair[1].clone());
+                                }
+                                Data::user_association(map)
+                            };
                             shell.store_param(target, parameter, fds)
                         })?;
                     } else {
@@ -4037,7 +4036,7 @@ impl Shell<'_> {
         let mut fields = match data {
             Data::Association(map) if flags.contains('k') => {
                 let mut v = vec![];
-                for (key, value) in Arc::unwrap_or_clone(map) {
+                for (key, value) in Arc::unwrap_or_clone(map).into_ordered() {
                     v.push(key);
                     if flags.contains('v') {
                         v.push(value);

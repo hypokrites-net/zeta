@@ -300,11 +300,280 @@ impl std::ops::Index<&str> for Variables {
     }
 }
 
+// zsh hash table order (Src/hashtable.c, Src/params.c): 17 buckets, front insert, rebuild to 4x at 2*size entries.
+const ZSH_HASH_INITIAL_BUCKETS: usize = 17;
+
+/// Hash a key the way zsh does on metafied bytes (`0x00` and `0x83..=0xa2` escaped as `0x83, b ^ 0x20`).
+fn zsh_hash_key(key: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    let mut feed = |b: u8| {
+        hash = hash.wrapping_add((hash << 5).wrapping_add(u32::from(b)));
+    };
+    for &b in key {
+        if b == 0 || (0x83..=0xa2).contains(&b) {
+            feed(0x83);
+            feed(b ^ 0x20);
+        } else {
+            feed(b);
+        }
+    }
+    hash
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HashOrder {
+    buckets: usize,
+    next_seq: u64,
+    // Each key holds (precomputed zsh hash, insertion sequence); larger sequence comes first in a bucket.
+    meta: BTreeMap<Vec<u8>, (u32, u64)>,
+}
+
+impl Default for HashOrder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HashOrder {
+    pub(crate) fn new() -> Self {
+        Self {
+            buckets: ZSH_HASH_INITIAL_BUCKETS,
+            next_seq: 0,
+            meta: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: Vec<u8>) {
+        if self.meta.contains_key(&key) {
+            return;
+        }
+        let hash = zsh_hash_key(&key);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.meta.insert(key, (hash, seq));
+        if self.meta.len() == self.buckets * 2 {
+            self.expand();
+        }
+    }
+
+    fn remove(&mut self, key: &[u8]) {
+        self.meta.remove(key);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Vec<u8>) -> bool) {
+        self.meta.retain(|k, _| keep(k));
+    }
+
+    fn clear(&mut self) {
+        self.buckets = ZSH_HASH_INITIAL_BUCKETS;
+        self.next_seq = 0;
+        self.meta.clear();
+    }
+
+    fn expand(&mut self) {
+        let old_buckets = self.buckets;
+        let mut items: Vec<(Vec<u8>, u32, u64)> = self
+            .meta
+            .iter()
+            .map(|(k, &(h, s))| (k.clone(), h, s))
+            .collect();
+        items.sort_unstable_by_key(|&(_, h, s)| (h as usize % old_buckets, std::cmp::Reverse(s)));
+        self.buckets *= 4;
+        self.next_seq = 0;
+        for (k, h, _) in items {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.meta.insert(k, (h, seq));
+        }
+    }
+
+    fn ordered_keys(&self) -> Vec<&Vec<u8>> {
+        let buckets = self.buckets;
+        let mut items: Vec<(&Vec<u8>, usize, u64)> = self
+            .meta
+            .iter()
+            .map(|(k, &(h, s))| (k, h as usize % buckets, s))
+            .collect();
+        items.sort_unstable_by_key(|&(_, b, s)| (b, std::cmp::Reverse(s)));
+        items.into_iter().map(|(k, _, _)| k).collect()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Association {
+    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Present for user associative arrays (zsh hash table order); `None` for specials.
+    order: Option<HashOrder>,
+}
+
+impl PartialEq for Association {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl std::ops::Deref for Association {
+    type Target = BTreeMap<Vec<u8>, Vec<u8>>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl Association {
+    pub(crate) fn new_hashed() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: Some(HashOrder::new()),
+        }
+    }
+
+    pub(crate) fn new_sorted(map: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        Self { map, order: None }
+    }
+
+    pub(crate) fn empty_like(&self) -> Self {
+        if self.order.is_some() {
+            Self::new_hashed()
+        } else {
+            Self::new_sorted(BTreeMap::new())
+        }
+    }
+
+    pub(crate) fn is_hashed(&self) -> bool {
+        self.order.is_some()
+    }
+
+    /// Build a subset keeping this association's exact bucket layout and entry order.
+    pub(crate) fn subset(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+        let mut map = BTreeMap::new();
+        for (k, v) in entries {
+            map.insert(k, v);
+        }
+        let order = self.order.clone().map(|mut order| {
+            order.retain(|k| map.contains_key(k));
+            order
+        });
+        Self { map, order }
+    }
+
+    pub(crate) fn iter(&self) -> std::vec::IntoIter<(&Vec<u8>, &Vec<u8>)> {
+        let items: Vec<_> = match &self.order {
+            Some(order) => order
+                .ordered_keys()
+                .into_iter()
+                .filter_map(|k| self.map.get_key_value(k))
+                .collect(),
+            None => self.map.iter().collect(),
+        };
+        items.into_iter()
+    }
+
+    pub(crate) fn keys(&self) -> std::vec::IntoIter<&Vec<u8>> {
+        let keys: Vec<_> = match &self.order {
+            Some(order) => order
+                .ordered_keys()
+                .into_iter()
+                .filter(|k| self.map.contains_key(*k))
+                .collect(),
+            None => self.map.keys().collect(),
+        };
+        keys.into_iter()
+    }
+
+    pub(crate) fn values(&self) -> std::vec::IntoIter<&Vec<u8>> {
+        let values: Vec<_> = match &self.order {
+            Some(order) => order
+                .ordered_keys()
+                .into_iter()
+                .filter_map(|k| self.map.get(k))
+                .collect(),
+            None => self.map.values().collect(),
+        };
+        values.into_iter()
+    }
+
+    pub(crate) fn sorted_iter(&self) -> std::collections::btree_map::Iter<'_, Vec<u8>, Vec<u8>> {
+        self.map.iter()
+    }
+
+    pub(crate) fn into_values_ordered(self) -> Vec<Vec<u8>> {
+        match self.order {
+            Some(order) => {
+                let mut map = self.map;
+                order
+                    .ordered_keys()
+                    .into_iter()
+                    .filter_map(|k| map.remove(k))
+                    .collect()
+            }
+            None => self.map.into_values().collect(),
+        }
+    }
+
+    pub(crate) fn into_ordered(self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        match self.order {
+            Some(order) => {
+                let mut map = self.map;
+                order
+                    .ordered_keys()
+                    .into_iter()
+                    .filter_map(|k| map.remove_entry(k))
+                    .collect()
+            }
+            None => self.map.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) -> Option<Vec<u8>> {
+        if let Some(order) = &mut self.order {
+            order.insert(key.clone());
+        }
+        self.map.insert(key, value)
+    }
+
+    pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        if let Some(order) = &mut self.order {
+            order.remove(key);
+        }
+        self.map.remove(key)
+    }
+
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&Vec<u8>, &mut Vec<u8>) -> bool) {
+        self.map.retain(|k, v| f(k, v));
+        if let Some(order) = &mut self.order {
+            let map = &self.map;
+            order.retain(|k| map.contains_key(k));
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        if let Some(order) = &mut self.order {
+            order.clear();
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &[u8]) -> Option<&mut Vec<u8>> {
+        self.map.get_mut(key)
+    }
+
+    pub(crate) fn set_or_append(&mut self, key: Vec<u8>, value: &[u8], append: bool) {
+        if let Some(order) = &mut self.order {
+            order.insert(key.clone());
+        }
+        let entry = self.map.entry(key).or_default();
+        if !append {
+            entry.clear();
+        }
+        entry.extend(value);
+    }
+}
+
 #[derive(PartialEq, Clone, Debug)]
 pub(crate) enum Data {
     Scalar(Vec<u8>),
     Array(Vec<Vec<u8>>),
-    Association(Arc<BTreeMap<Vec<u8>, Vec<u8>>>),
+    Association(Arc<Association>),
 }
 impl Default for Data {
     fn default() -> Self {
@@ -313,6 +582,9 @@ impl Default for Data {
 }
 impl Data {
     pub(super) fn association(entries: BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
+        Self::Association(Arc::new(Association::new_sorted(entries)))
+    }
+    pub(super) fn user_association(entries: Association) -> Self {
         Self::Association(Arc::new(entries))
     }
     fn retain_unique(values: &mut Vec<Vec<u8>>) {
@@ -323,7 +595,7 @@ impl Data {
         match self {
             Self::Scalar(v) => vec![v],
             Self::Array(v) => v,
-            Self::Association(v) => Arc::unwrap_or_clone(v).into_values().collect(),
+            Self::Association(v) => Arc::unwrap_or_clone(v).into_values_ordered(),
         }
     }
     pub fn scalar(self) -> Vec<u8> {
@@ -2497,11 +2769,7 @@ impl Shell<'_> {
                 }) = self.variables.get_mut(name)
             {
                 let map = Arc::make_mut(map);
-                if append {
-                    map.entry(key).or_default().extend(data.scalar());
-                } else {
-                    map.insert(key, data.scalar());
-                }
+                map.set_or_append(key, &data.scalar(), append);
                 return Ok(());
             }
         }
@@ -2638,11 +2906,7 @@ impl Shell<'_> {
                         map.insert(key, n.to_string().into_bytes());
                         return self.store_param(name, param, fds);
                     }
-                    let value = map.entry(key).or_default();
-                    if !append {
-                        value.clear();
-                    }
-                    value.extend(data.scalar());
+                    map.set_or_append(key, &data.scalar(), append);
                 }
                 current => {
                     let scalar = matches!(current, Data::Scalar(_)) && self.get(name).is_some();
@@ -2679,12 +2943,12 @@ impl Shell<'_> {
                 let mut map = if append && !(param.live && set_by_entry(name)) {
                     (**old).clone()
                 } else {
-                    BTreeMap::new()
+                    old.empty_like()
                 };
                 for pair in pairs.as_chunks::<2>().0 {
                     map.insert(pair[0].clone(), pair[1].clone());
                 }
-                data = Data::association(map);
+                data = Data::user_association(map);
             } else if matches!(param.number, Numeric::None) && append {
                 data = match (&param.data, data) {
                     (Data::Scalar(old), Data::Scalar(new)) => {
@@ -3177,7 +3441,7 @@ impl Parameter {
             }
             Data::Array(v) => v.iter().map(|v| word(v)).collect::<Vec<_>>(),
             Data::Association(map) => {
-                let mut items: Vec<_> = map.iter().collect();
+                let mut items: Vec<_> = map.sorted_iter().collect();
                 if display {
                     items.sort_by_key(|(k, _)| k.first().is_some_and(u8::is_ascii_control));
                 }
