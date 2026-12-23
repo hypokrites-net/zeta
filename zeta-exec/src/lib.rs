@@ -57,6 +57,7 @@ mod netsig;
 mod params;
 mod pattern;
 mod platform;
+mod privileges;
 #[cfg(feature = "pty-driver")]
 pub use modules::{module_catalog, terminfo_colors};
 pub use netsig::start as start_signals;
@@ -148,7 +149,7 @@ enum Stage {
     Finished(i32),
     Running(platform::Child),
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Fault {
     code: i32,
     message: String,
@@ -430,6 +431,15 @@ struct Runtime {
     active_traps: u64,
     replaced: bool,
     owns_process: bool,
+    /// The IDs this shell may change. None in a shell inside another program.
+    credentials: Option<Arc<dyn privileges::Credentials>>,
+    isolation: privileges::Isolation,
+    username: privileges::Username,
+    /// Threads that collect the output of the substitutions this shell is in.
+    capture_readers: usize,
+    /// This process is there for the command that runs, and ends with it.
+    moved_command: bool,
+    identity_errors: Vec<Fault>,
     suppress_error: ErrorSuppression,
     error_handled: bool,
     /// The last function to end did so by `return`.
@@ -794,6 +804,9 @@ pub fn execute_cli_input(
         state: ShellState::Borrowed(&mut state),
         widget_refresh: None,
     };
+    if owns_process {
+        shell.own_process_ids();
+    }
     startup.apply(&mut shell, &fds)?;
     if !rcs {
         shell.options.insert_id(opt!("norcs"));
@@ -1138,6 +1151,12 @@ fn runtime_from_environment(
         active_traps: 0,
         replaced: false,
         owns_process: false,
+        credentials: None,
+        isolation: Default::default(),
+        username: Default::default(),
+        capture_readers: 0,
+        moved_command: false,
+        identity_errors: Vec::new(),
         suppress_error: ErrorSuppression::None,
         error_handled: false,
         function_returned: false,
@@ -1301,6 +1320,8 @@ impl<'a> Shell<'a> {
             )));
         }
         child.owns_process = false;
+        child.isolation = privileges::Isolation::Shared;
+        child.moved_command = false;
         child.inherited_jobs = true;
         child.ancestor_loops |= child.loops != 0;
         child.loops = 0;
@@ -2245,6 +2266,7 @@ impl<'a> Shell<'a> {
         let mut unnumbered = false;
         let mut external = false;
         let owner = self.owns_process;
+        let outer_moved = std::mem::take(&mut self.moved_command);
         let math_fds = std::mem::take(&mut self.math_fds);
         if self.math_needs_fds() {
             self.math_fds = io.fds.clone();
@@ -2514,7 +2536,10 @@ impl<'a> Shell<'a> {
             foreground_process,
             stage_usage: usage.into_iter().map(Some).collect(),
         };
-        (if finished { status } else { 1 }, info)
+        let status = if finished { status } else { 1 };
+        self.leave_moved_command(status);
+        self.moved_command = outer_moved;
+        (status, info)
     }
 
     fn form(&mut self, cmd: &'a Command<'a>, fds: &mut Descriptors) -> Result<i32> {
@@ -2522,9 +2547,11 @@ impl<'a> Shell<'a> {
             Form::Group(body) => Ok(self.list_in_place(body, fds)),
             Form::Subshell(body) => {
                 let mut child = self.subshell(false);
-                child.list(body, fds);
-                child.dispatch_trap("EXIT", fds);
-                child.close_redirections()?;
+                child.contain(fds, |child| {
+                    child.list(body, fds);
+                    child.dispatch_trap("EXIT", fds);
+                    Ok(child.close_redirections()?)
+                })?;
                 let code = child.last;
                 if child.jump == Some(Jump::Unsupported) {
                     self.jump = child.jump;

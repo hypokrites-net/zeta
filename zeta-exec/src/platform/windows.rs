@@ -849,8 +849,11 @@ pub(crate) fn protect_programs(stages: &[JobStage], protected: bool) {
 pub(crate) fn privileged() -> bool {
     false
 }
-pub(crate) fn drop_privileges() -> io::Result<()> {
-    Ok(())
+pub(crate) fn borrowed_rights() -> bool {
+    false
+}
+pub(crate) fn credentials() -> Option<Arc<dyn crate::privileges::Credentials>> {
+    None
 }
 /// Wait for a launch in progress and start no other while the guard lives.
 /// A process is created suspended: an exit before it is resumed would leave it

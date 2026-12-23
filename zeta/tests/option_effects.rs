@@ -159,6 +159,40 @@ fn privileged_outlives_the_function_that_changes_it() {
     assert_eq!(run(&["-fc", script], ""), "on\noff\n");
 }
 
+/// The IDs belong to the process. A subshell that sets them is one of its own,
+/// also in zeta, which otherwise runs it inside the shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_subshell_that_sets_its_ids_is_a_process() {
+    let script = "zmodload zsh/system; x=out
+        moved() { [[ $sysparams[pid] != $$ ]] && print moved }
+        (trap 'print bye' EXIT; EUID=$EUID; moved; x=in; print $x; exit 3)
+        print $? $x
+        y=$(EUID=$EUID; UID=$UID; moved; print a; exit 4); print $? $y
+        cat =(EGID=$EGID; moved)
+        ((EUID=$EUID; exit 5); print $?; GID=$GID; moved; exit 6); print $?
+        (unsetopt privileged; moved; exec /bin/sh -c 'exit 7'); print $?
+        moved; print $?";
+    assert_eq!(
+        run(&["-fc", script], ""),
+        "moved\nin\nbye\n3 out\n4 moved\na\nmoved\n5\nmoved\n6\nmoved\n7\n1\n"
+    );
+}
+
+/// A background job gets the attributes of these parameters, and its IDs from
+/// the process that started it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_background_job_keeps_its_ids() {
+    let home = tempdir().unwrap();
+    let script = "typeset -r EUID; typeset -x EGID; ids=$UID/$EUID/$GID/$EGID; name=$USERNAME
+        { [[ $UID/$EUID/$GID/$EGID == $ids && $USERNAME == $name ]] && print same
+          print ${(t)EUID}; EUID=$EUID } & wait $!; print $?";
+    let (out, err) = run_in(home.path(), &["-fc", script], "");
+    assert_eq!(out, "same\ninteger-readonly-special\n1\n");
+    assert!(err.ends_with("read-only variable: EUID\n"), "{err}");
+}
+
 #[test]
 fn csh_junkie_history_repeats_words_of_the_last_command() {
     for (command, expected) in [

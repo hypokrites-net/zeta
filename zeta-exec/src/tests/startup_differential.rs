@@ -467,12 +467,12 @@ fn redirected_stdin_uses_the_event_reader_and_keeps_crlf_out_of_commands() {
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     session.shell.options.remove_id(opt!("interactive"));
     let mut input = platform::file(&fds, 0).unwrap();
-    write!(
-        input,
-        "() {{\r\n{}}}\r\nprint -- $LINENO\r\n",
-        ":\r\n".repeat(2_000)
-    )
-    .unwrap();
+    // Only Windows drops the carriage returns, see the next test.
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    let script = format!("() {{\n{}}}\nprint -- $LINENO\n", ":\n".repeat(2_000));
+    input
+        .write_all(script.replace('\n', newline).as_bytes())
+        .unwrap();
     input.rewind().unwrap();
     let before = cache::file_parse_count();
     session.read_script_input().unwrap();
@@ -483,6 +483,38 @@ fn redirected_stdin_uses_the_event_reader_and_keeps_crlf_out_of_commands() {
     let mut result = String::new();
     stdout.read_to_string(&mut result).unwrap();
     assert_eq!(result, "2003\n");
+}
+
+#[test]
+fn a_carriage_return_on_standard_input_belongs_to_the_word_outside_windows() {
+    let expected = if cfg!(windows) {
+        "a\nb\n"
+    } else {
+        "a\r\nb\r\n"
+    };
+    for piped in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut fds: Descriptors = (0..3)
+            .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+            .collect();
+        if piped {
+            let (read, mut write) = platform::pipe().unwrap();
+            write.write_all(b"echo a\r\necho b\r\n").unwrap();
+            fds.insert(0, Some(Arc::new(read)));
+        } else {
+            let mut input = platform::file(&fds, 0).unwrap();
+            input.write_all(b"echo a\r\necho b\r\n").unwrap();
+            input.rewind().unwrap();
+        }
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        session.shell.options.remove_id(opt!("interactive"));
+        session.read_script_input().unwrap();
+        let mut stdout = platform::file(&fds, 1).unwrap();
+        stdout.rewind().unwrap();
+        let mut result = String::new();
+        stdout.read_to_string(&mut result).unwrap();
+        assert_eq!(result, expected, "piped: {piped}");
+    }
 }
 
 #[test]

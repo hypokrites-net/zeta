@@ -657,7 +657,8 @@ impl Interactive {
                 SourceEncoding::Utf8,
                 &self.fds,
             );
-            if buffer.ends_with(b"\r\n") {
+            // As normalize_script does for a file.
+            if cfg!(windows) && buffer.ends_with(b"\r\n") {
                 buffer.truncate(buffer.len() - 2);
                 buffer.push(b'\n');
             }
@@ -797,6 +798,7 @@ impl Interactive {
         let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
         let window = startup.window;
         s.shell.worker = Some(env::current_exe()?);
+        s.shell.own_process_ids();
         s.shell.host = Some(Default::default());
         s.prepare_input(startup, interactive, args)?;
         s.terminal = s
@@ -1248,10 +1250,15 @@ impl SessionOptions {
         ] {
             let Some(enabled) = value else { continue };
             shell
-                .option(name, enabled)
+                .option(name, enabled, fds)
                 .map_err(|e| io::Error::other(e.message))?;
         }
         for (name, enabled) in &self.options {
+            let (key, invert) = builtins::option_key(name);
+            if key == "privileged" && *enabled == invert && !shell.drop_privileges(fds, 0) {
+                // The shell has said why, and starts with the option on.
+                continue;
+            }
             // Only the command line may turn this one on.
             if builtins::option_key(name) == ("singlecommand", false) {
                 if *enabled {
@@ -1261,7 +1268,7 @@ impl SessionOptions {
             }
             // MONITOR is a request until CLI startup checks for a controlling tty.
             shell
-                .option_with_tty(name, *enabled, || true)
+                .option_with_tty(name, *enabled, fds, || true)
                 .map_err(|e| io::Error::other(e.message))?;
         }
         if self.login {
@@ -1425,6 +1432,7 @@ impl SessionOptions {
             state: ShellState::Borrowed(&mut state),
             widget_refresh: None,
         };
+        shell.own_process_ids();
         let window = self.window;
         let stdin = self.command_stdin || input_parameter.is_none();
         self.apply_input(

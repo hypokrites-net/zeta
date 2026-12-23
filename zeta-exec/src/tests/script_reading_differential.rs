@@ -187,6 +187,11 @@ const FILES: &[Case] = &[
     ("f() fi\necho a", 1, "", "s: parse error near `fi'\n"),
     ("\nf() fi", 1, "", "s: parse error near `fi'\n"),
     ("f() done\necho", 1, "", "s: parse error near `done'\n"),
+    ("echo a\nx=$(f()\nfi)\n", 1, "a\n", "s:1: parse error near `fi'\ns:2: parse error near `x=$(f()'\n"),
+    ("echo a\nf()\nfi", 1, "a\n", "s:1: parse error near `fi'\n"),
+    ("echo a\nf()\n\n", 1, "a\n", "s:2: parse error near `\\n'\n"),
+    ("echo a\nf() # c\n\nfi", 1, "a\n", "s:2: parse error near `fi'\n"),
+    ("echo a\nf()\nif x; fi", 1, "a\n", "s:3: parse error near `fi'\n"),
     ("while done\necho", 1, "", "s:1: parse error near `done'\n"),
 ];
 

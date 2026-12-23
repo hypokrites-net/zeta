@@ -79,6 +79,8 @@ fn check_substitutions(word: &str, source: &DecodedSource<'_>) -> Result<()> {
         if let Err(mut err) = parse_encoded(body, source.encoding(), Options::default()) {
             let base = body.as_ptr() as usize - source.as_ptr() as usize;
             err.offset += base;
+            err.lines_from = err.lines_from.map(|from| from + base);
+            err.expanding = true;
             err.context = Some((base, "parse error in command substitution".into()));
             return Err(err);
         }
@@ -986,6 +988,7 @@ impl<'a> Parser<'a> {
     fn function_body(&mut self, names: Option<Vec<&'a str>>) -> Result<Form<'a>> {
         let parens_form = names.is_some();
         let mut traced = false;
+        let start = self.last.map_or(self.lex.pos, |last| last.end);
         let names = if let Some(names) = names {
             names
         } else {
@@ -1004,7 +1007,7 @@ impl<'a> Parser<'a> {
         } else if parens_form {
             if !self.can_start()? {
                 let mut err = self.command_error()?;
-                err.unnumbered = true;
+                err.lines_from = Some(start);
                 return Err(err);
             }
             let start = self.peek(Command)?.start;

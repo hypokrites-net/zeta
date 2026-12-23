@@ -173,8 +173,11 @@ pub struct Error {
     pub message: String,
     /// A failed inner parse can also invalidate the enclosing word.
     pub context: Option<(usize, String)>,
-    /// zsh has no line for an error in the body of `name()`.
-    pub unnumbered: bool,
+    /// Where the line count starts anew. zsh counts the lines from `name()`
+    /// to the body from 0, and shows no line 0.
+    pub lines_from: Option<usize>,
+    /// The text was read to its end before the error showed.
+    pub expanding: bool,
     /// An unfinished substitution has no independent inner diagnostic.
     pub incomplete: bool,
     /// The offending token is a newline, so more input cannot help.
@@ -190,7 +193,8 @@ impl Error {
             offset,
             message: message.into(),
             context: None,
-            unnumbered: false,
+            lines_from: None,
+            expanding: false,
             incomplete: false,
             newline: false,
         }
@@ -209,19 +213,22 @@ impl Error {
         first_line: Option<usize>,
         by_line: bool,
     ) -> String {
-        let prefix = |end: usize| match first_line {
-            Some(first) => format!("{name}:{}", first + source[..end].matches('\n').count()),
-            None => name.to_owned(),
+        let prefix = |end: usize| {
+            let (first, start) = match (first_line, self.lines_from) {
+                (None, _) => return name.to_owned(),
+                (_, Some(start)) => (0, start),
+                (Some(first), None) => (first, 0),
+            };
+            match first + source[start..end].matches('\n').count() {
+                0 => name.to_owned(),
+                line => format!("{name}:{line}"),
+            }
         };
-        let inner = if self.unnumbered {
-            name.to_owned()
-        } else {
-            prefix(self.offset)
-        };
-        let mut out = format!("{inner}: {}", self.message);
+        let mut out = format!("{}: {}", prefix(self.offset), self.message);
         if let Some((offset, context)) = &self.context {
             // After a failed substitution zsh skips what it has read.
             let end = match source[*offset..].find('\n') {
+                _ if self.expanding => *offset,
                 Some(n) if by_line => offset + n + 1,
                 _ => source.len(),
             };

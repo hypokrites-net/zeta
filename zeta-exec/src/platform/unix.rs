@@ -1,4 +1,5 @@
 use super::*;
+use crate::privileges::{Credentials, Ids, User};
 #[cfg(target_os = "linux")]
 mod mask;
 #[cfg(target_os = "linux")]
@@ -1014,51 +1015,161 @@ pub(crate) fn lock_whole_file(file: &File) -> io::Result<bool> {
 pub(crate) fn privileged() -> bool {
     identity("UID") != identity("EUID") || identity("GID") != identity("EGID")
 }
-/// Give up the rights of a setuid or setgid program for good, group first
-/// (Src/options.c, dosetopt for PRIVILEGED).
-pub(crate) fn drop_privileges() -> io::Result<()> {
-    if !privileged() {
-        return Ok(());
-    }
-    #[cfg(not(target_os = "linux"))]
-    return Err(io::Error::other("setresuid() and friends not available"));
-    #[cfg(target_os = "linux")]
-    {
-        let (uid, gid) = (identity("UID"), identity("GID"));
-        let failed =
-            |what: &str| io::Error::other(format!("{what}: {}", io::Error::last_os_error()));
-        // SAFETY: these calls change only this process's credentials. The
-        // password entry is read before anything else can replace it.
-        unsafe {
-            if libc::setresgid(gid, gid, gid) != 0 {
-                return Err(failed("failed to change group ID"));
-            }
-            if libc::geteuid() == 0 {
-                let entry = libc::getpwuid(uid);
-                if entry.is_null() {
-                    return Err(failed("failed to get user information"));
-                }
-                if libc::initgroups((*entry).pw_name, gid) != 0 {
-                    return Err(failed("failed to set supplementary group list"));
-                }
-            }
-            if libc::setresuid(uid, uid, uid) != 0 {
-                return Err(failed("failed to change user ID"));
-            }
-            // The old rights must be out of reach.
-            if privileged() || uid != 0 && (libc::setuid(0) == 0 || libc::seteuid(0) == 0) {
-                return Err(io::Error::other("was able to restore the euid"));
-            }
-        }
-        Ok(())
-    }
+/// As above, or the process could take such rights back.
+pub(crate) fn borrowed_rights() -> bool {
+    OwnCredentials.users().borrowed() || OwnCredentials.groups().borrowed()
 }
-pub(crate) fn set_user_id(uid: u32) -> io::Result<()> {
-    // SAFETY: the caller has exclusive control of the single-threaded process.
-    if unsafe { libc::setuid(uid) } == 0 {
+/// The IDs of this process, for the shell that owns it.
+pub(crate) fn credentials() -> Option<Arc<dyn Credentials>> {
+    Some(Arc::new(OwnCredentials))
+}
+struct OwnCredentials;
+fn done(rc: libc::c_int) -> io::Result<()> {
+    if rc == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+/// Look a user up with getpwuid_r or getpwnam_r, which `find` calls with its
+/// key and the arguments it is given.
+fn find_user(
+    find: impl Fn(
+        *mut libc::passwd,
+        *mut libc::c_char,
+        libc::size_t,
+        *mut *mut libc::passwd,
+    ) -> libc::c_int,
+) -> io::Result<Option<User>> {
+    let mut buf = vec![0; 1024];
+    loop {
+        let mut entry = MaybeUninit::<libc::passwd>::uninit();
+        let mut found = ptr::null_mut();
+        let rc = find(entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut found);
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if found.is_null() {
+            // Some systems have an error for a user that does not exist.
+            return match rc {
+                0 | libc::ENOENT | libc::ESRCH => Ok(None),
+                rc => Err(io::Error::from_raw_os_error(rc)),
+            };
+        }
+        // SAFETY: on success found points to entry, whose name lies in buf.
+        // Both are copied while they live.
+        return Ok(Some(unsafe {
+            User {
+                name: CStr::from_ptr((*found).pw_name).to_bytes().to_vec(),
+                uid: (*found).pw_uid,
+                gid: (*found).pw_gid,
+            }
+        }));
+    }
+}
+// SAFETY of the calls below: they read and change this process's credentials
+// only, and libc carries a change to every thread. The pointers are to locals.
+impl Credentials for OwnCredentials {
+    #[cfg(target_os = "linux")]
+    fn users(&self) -> Ids {
+        let mut ids = Ids::all(0);
+        let rc = unsafe { libc::getresuid(&mut ids.real, &mut ids.effective, &mut ids.saved) };
+        assert_eq!(rc, 0, "getresuid");
+        ids
+    }
+    #[cfg(target_os = "linux")]
+    fn groups(&self) -> Ids {
+        let mut ids = Ids::all(0);
+        let rc = unsafe { libc::getresgid(&mut ids.real, &mut ids.effective, &mut ids.saved) };
+        assert_eq!(rc, 0, "getresgid");
+        ids
+    }
+    #[cfg(target_os = "linux")]
+    fn set_users(&self, ids: Ids) -> io::Result<()> {
+        done(unsafe { libc::setresuid(ids.real, ids.effective, ids.saved) })
+    }
+    #[cfg(target_os = "linux")]
+    fn set_groups(&self, ids: Ids) -> io::Result<()> {
+        done(unsafe { libc::setresgid(ids.real, ids.effective, ids.saved) })
+    }
+    // zsh drops nothing where these calls are missing, and says so.
+    #[cfg(not(target_os = "linux"))]
+    fn users(&self) -> Ids {
+        let (real, effective) = (identity("UID"), identity("EUID"));
+        Ids {
+            real,
+            effective,
+            saved: effective,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn groups(&self) -> Ids {
+        let (real, effective) = (identity("GID"), identity("EGID"));
+        Ids {
+            real,
+            effective,
+            saved: effective,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn set_users(&self, _: Ids) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn set_groups(&self, _: Ids) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn setuid(&self, uid: u32) -> io::Result<()> {
+        done(unsafe { libc::setuid(uid) })
+    }
+    fn seteuid(&self, uid: u32) -> io::Result<()> {
+        done(unsafe { libc::seteuid(uid) })
+    }
+    fn setgid(&self, gid: u32) -> io::Result<()> {
+        done(unsafe { libc::setgid(gid) })
+    }
+    fn setegid(&self, gid: u32) -> io::Result<()> {
+        done(unsafe { libc::setegid(gid) })
+    }
+    fn initgroups(&self, user: &[u8], gid: u32) -> io::Result<()> {
+        let user = CString::new(user)?;
+        done(unsafe { libc::initgroups(user.as_ptr(), gid as _) })
+    }
+    fn user(&self, uid: u32) -> io::Result<Option<User>> {
+        find_user(|entry, buf, len, found| unsafe { libc::getpwuid_r(uid, entry, buf, len, found) })
+    }
+    fn user_named(&self, name: &[u8]) -> io::Result<Option<User>> {
+        let name = CString::new(name)?;
+        find_user(|entry, buf, len, found| unsafe {
+            libc::getpwnam_r(name.as_ptr(), entry, buf, len, found)
+        })
+    }
+    fn alone(&self, readers: usize) -> bool {
+        std::fs::read_dir("/proc/self/task").is_ok_and(|tasks| tasks.count() == 1 + readers)
+    }
+    fn fork(&self) -> io::Result<Option<i32>> {
+        apply_deferred_terminal_modes();
+        // The caller checked that no other thread evaluates. The readers it
+        // allows for only copy a pipe into memory.
+        let pid = unsafe { libc::fork() };
+        match pid {
+            0 => return Ok(None),
+            ..0 => return Err(io::Error::last_os_error()),
+            _ => {}
+        }
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(Some(if libc::WIFSIGNALED(status) {
+            128 + libc::WTERMSIG(status)
+        } else {
+            libc::WEXITSTATUS(status)
+        }))
     }
 }
 pub(crate) fn file_access(

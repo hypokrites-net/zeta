@@ -1549,9 +1549,11 @@ impl Shell<'_> {
             } else {
                 "equalsubst".into()
             });
-            child.last = child.evaluate_substitution(code, &output)?;
-            child.dispatch_trap("EXIT", &output);
-            child.close_redirections()?;
+            child.contain(&output, |child| {
+                child.last = child.evaluate_substitution(code, &output)?;
+                child.dispatch_trap("EXIT", &output);
+                Ok(child.close_redirections()?)
+            })?;
             let name = word::directory_bytes(&path);
             self.substitution_files.push(Arc::new(path));
             return Ok(name);
@@ -1601,9 +1603,12 @@ impl Shell<'_> {
             }
             child.options.remove_id(opt!("cshnullcmd"));
         }
-        child.last = child.evaluate_substitution(code, &cloned)?;
-        child.dispatch_trap("EXIT", &cloned);
-        child.close_redirections()?;
+        child.capture_readers += 1;
+        child.contain(&cloned, |child| {
+            child.last = child.evaluate_substitution(code, &cloned)?;
+            child.dispatch_trap("EXIT", &cloned);
+            Ok(child.close_redirections()?)
+        })?;
         let status = child.last;
         self.substitution_status = Some(status);
         drop(child);
