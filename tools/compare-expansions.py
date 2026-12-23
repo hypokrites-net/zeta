@@ -8,12 +8,12 @@ to run by hand; no test uses it. The order of an association, prompts and
 printf are left out: the association here has one entry.
 """
 
-import argparse
-import collections
 import random
 import re
 import subprocess
 import tempfile
+
+import compare_shells
 
 SETUP = r'''s="a b:c  d"; t="Foo-bar_baz.TXT"; e=""; p="/usr/lib/x.y.z"
 a=(b a "c d" "" a B 10 9); n=(3 10 2); typeset -A h=(k1 "v 1"); u="é界x"
@@ -131,15 +131,12 @@ def run(shell, lines, folder):
     done = subprocess.run(
         [shell, '-f', '-c', '\n'.join(parts)], cwd=folder, stdin=subprocess.DEVNULL,
         capture_output=True, timeout=300,
-        env={'HOME': folder, 'PATH': folder, 'LC_ALL': 'C.UTF-8', 'TERM': 'xterm'},
+        env=compare_shells.environment(folder, folder),
     )
     streams = []
     for raw in (done.stdout, done.stderr):
-        text = raw.decode('utf8', 'replace').replace('zeta:', 'zsh:')
-        # ${(P)x} of a number can name the shell itself.
-        text = text.replace(shell, 'SHELL')
         answers = {}
-        for part in text.split('@@')[1:]:
+        for part in compare_shells.text(raw, shell).split('@@')[1:]:
             number, _, answer = part.partition('\n')
             answers[int(number)] = answer
         streams.append(answers)
@@ -148,17 +145,10 @@ def run(shell, lines, folder):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    parser.add_argument('seed', type=int)
-    parser.add_argument('count', type=int)
-    parser.add_argument('zsh')
-    parser.add_argument('zeta')
-    parser.add_argument('--show', help='print the lines of this group, or "all"')
-    parser.add_argument('--limit', type=int, default=40)
-    options = parser.parse_args()
+    options = compare_shells.options(__doc__)
     maker = Maker(options.seed)
     lines = list(enumerate(maker.line() for _ in range(options.count)))
-    found = collections.defaultdict(list)
+    found = compare_shells.groups()
     with tempfile.TemporaryDirectory() as folder:
         for start in range(0, len(lines), 200):
             block = lines[start:start + 200]
@@ -168,12 +158,7 @@ def main():
                 pair = left[number], right[number]
                 if pair[0] != pair[1]:
                     found[group(line, pair)].append((line, *pair))
-    for name, entries in sorted(found.items(), key=lambda item: -len(item[1])):
-        print(f'{len(entries):5} {name}')
-        if options.show in (name, 'all'):
-            for line, zsh, zeta in sorted(entries, key=lambda e: len(e[0]))[:options.limit]:
-                print(f'      {line}\n        zsh  {zsh}\n        zeta {zeta}')
-    print(f'{sum(map(len, found.values())):5} of {options.count} differ')
+    compare_shells.report(found, options, options.count)
 
 
 if __name__ == '__main__':

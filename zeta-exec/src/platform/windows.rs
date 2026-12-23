@@ -1809,6 +1809,54 @@ pub(crate) fn cooked_input(file: &File) -> Option<u32> {
         .then_some(mode)
 }
 
+/// The console of this process, whatever its descriptors are. A console
+/// without a window, as a service or a build has, belongs to no user.
+pub(crate) fn terminal_input() -> Option<File> {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    // SAFETY: the call takes no arguments.
+    if unsafe { GetConsoleWindow() }.is_null() {
+        return None;
+    }
+    let console = File::options().read(true).write(true).open("CONIN$");
+    console.ok()
+}
+
+/// A console that gives keys at once or does not show them, until dropped.
+pub(crate) struct KeyInput(File, u32);
+
+impl KeyInput {
+    /// None where `file` is no console.
+    pub(crate) fn start(file: &File, silent: bool, keys: bool) -> Option<Self> {
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, GetConsoleMode, SetConsoleMode,
+        };
+        let mut mode = 0;
+        // SAFETY: the file owns the handle and mode is writable.
+        if unsafe { GetConsoleMode(file.as_raw_handle(), &mut mode) } == 0 {
+            return None;
+        }
+        let input = Self(file.try_clone().ok()?, mode);
+        // The console echoes only whole lines.
+        if keys {
+            mode &= !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+        } else if silent {
+            mode &= !ENABLE_ECHO_INPUT;
+        }
+        // SAFETY: the file owns the handle.
+        unsafe { SetConsoleMode(file.as_raw_handle(), mode) };
+        Some(input)
+    }
+}
+
+impl Drop for KeyInput {
+    fn drop(&mut self) {
+        // SAFETY: the file owns the handle and the mode was read from it.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleMode(self.0.as_raw_handle(), self.1)
+        };
+    }
+}
+
 pub(crate) fn console_key(file: &File) -> io::Result<Option<(u16, u16, u16, u32)>> {
     use windows_sys::Win32::{
         Foundation::WAIT_TIMEOUT,

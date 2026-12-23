@@ -356,7 +356,7 @@ impl History {
         }
     }
     fn insert(&mut self, command: &[u8], start: u64, injected: bool) -> Option<usize> {
-        if command.trim_ascii().is_empty() {
+        if !injected && command.trim_ascii().is_empty() {
             if command.starts_with(b" ") {
                 self.discard_temporary();
             }
@@ -379,7 +379,9 @@ impl History {
         } else {
             command.to_vec()
         };
+        // `print -s` keeps a repeated line.
         let duplicate = !temporary
+            && !injected
             && (self.settings.ignore_dups || self.settings.ignore_all_dups)
             && self
                 .entries
@@ -389,7 +391,7 @@ impl History {
         if duplicate {
             self.discard_last();
         }
-        if self.settings.ignore_all_dups && !temporary {
+        if self.settings.ignore_all_dups && !temporary && !injected {
             std::sync::Arc::make_mut(&mut self.entries)
                 .retain(|e| !equal_command(&e.command, &command));
         }

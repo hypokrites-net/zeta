@@ -1075,7 +1075,7 @@ mod sleep;
 mod stat;
 mod system;
 mod terminfo;
-pub(super) use services::{fixed_zone, format_time};
+pub(super) use services::{fixed_zone, format_time, format_time_signed};
 
 /// Where zmodload lists. With its output closed it lists nothing, and still
 /// loads the modules named.

@@ -468,6 +468,14 @@ impl<'a> Parser<'a, '_, '_> {
                         .shell
                         .subscript(value, sub, &Descriptors::new())?
                         .unwrap_or_default();
+                } else if self.shell.options.contains_id(opt!("ksharrays")) {
+                    value = match value {
+                        Data::Array(items) => {
+                            Data::Scalar(items.into_iter().next().unwrap_or_default())
+                        }
+                        Data::Association(table) => self.shell.implicit_element(&table),
+                        scalar => scalar,
+                    };
                 }
                 let bytes = value.scalar();
                 self.shell.math(&String::from_utf8_lossy(&bytes))
@@ -595,11 +603,21 @@ impl<'a> Parser<'a, '_, '_> {
             };
             Operand::Number(Int(i64::from(code)))
         } else if let Some(tail) = self.rest.strip_prefix('(') {
+            if skip(tail).is_empty() {
+                return Err(bad("')' expected"));
+            }
             self.rest = tail;
             let n = self.expr(1, active, depth + 1)?;
             self.rest = skip(self.rest);
             if self.rest.starts_with(':') {
                 return Err(self.stray_colon(depth));
+            }
+            if self
+                .rest
+                .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '(' | '.' | '#'))
+            {
+                let multibyte = self.shell.options.contains_id(opt!("multibyte"));
+                return Err(expected("operator", self.rest, multibyte));
             }
             self.rest = self
                 .rest
@@ -865,11 +883,21 @@ impl Shell<'_> {
     }
 
     fn expand_math(&mut self, expr: &str, fds: &Descriptors) -> Result<(Number, OutputFormat)> {
+        let text = self.math_source(expr, fds)?;
+        self.math_output(&text)
+    }
+
+    /// The text of an expression with its substitutions done.
+    pub(super) fn math_source<'t>(
+        &mut self,
+        expr: &'t str,
+        fds: &Descriptors,
+    ) -> Result<std::borrow::Cow<'t, str>> {
         if !expr
             .bytes()
             .any(|b| matches!(b, b'$' | b'`' | b'"' | b'\'' | b'\\'))
         {
-            return self.parse_math(expr);
+            return Ok(expr.into());
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let mut word = String::from(" ");
@@ -904,7 +932,8 @@ impl Shell<'_> {
             .map(|field| field.bytes)
             .collect::<Vec<_>>()
             .join(&b' ');
-        self.math_output(&String::from_utf8_lossy(&bytes))
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(text.strip_prefix(' ').unwrap_or(&text).to_owned().into())
     }
     /// Whether a math function takes its argument as text.
     fn takes_text(&self, name: &str) -> bool {
@@ -1028,6 +1057,9 @@ impl Shell<'_> {
             let v = p.expr(1, true, 0)?;
             p.rest = skip(p.rest);
             if let Some(e) = invalid_character(p.rest) {
+                // The value in front of it is read first, and may be wrong too.
+                let v = p.resolve(v, true)?;
+                p.value(&v, true)?;
                 return Err(e);
             }
             if !p.rest.is_empty() {

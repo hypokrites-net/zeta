@@ -323,11 +323,8 @@ fn run(
             match session
                 .submit_with(&buffer, count == 0, |line| {
                     let mut err = io::stderr().lock();
-                    if err.is_terminal() {
-                        err.write_all(line)?;
-                        writeln!(err)?;
-                    }
-                    Ok(())
+                    err.write_all(line)?;
+                    writeln!(err)
                 })
                 .map_err(io_error)?
             {

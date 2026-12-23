@@ -70,6 +70,11 @@ impl<'a> Parser<'a> {
         let right = self.peek(Pattern)?;
         let comparison = matches!(op.raw, "<" | ">");
         let operand = right.kind == Kind::Word && right.raw != "]]";
+        // The lexer of zsh reads no pattern after `<` and `>`.
+        if comparison && operand && right.raw.starts_with('(') {
+            let raw = &right.raw[..1];
+            return Err(self.unexpected(Token { raw, ..right }));
+        }
         if comparison && !operand {
             return Err(self.unexpected(right));
         }

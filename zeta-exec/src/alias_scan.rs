@@ -813,17 +813,14 @@ impl Cursor {
     }
 }
 
+/// Of the precommand modifiers only `nocorrect` is a reserved word: what
+/// follows `noglob` or `command` is no longer the place of a command.
 fn keeps_command(raw: &str) -> bool {
     matches!(
         raw,
         "!" | "coproc"
             | "time"
-            | "noglob"
-            | "exec"
-            | "command"
-            | "builtin"
             | "nocorrect"
-            | "-"
             | "if"
             | "elif"
             | "then"

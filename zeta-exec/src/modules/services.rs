@@ -84,7 +84,7 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
-fn format_time_signed(
+pub(crate) fn format_time_signed(
     format: &[u8],
     sec: i64,
     ns: u64,
@@ -852,10 +852,22 @@ impl Shell<'_> {
         if local {
             kind.push_str("-local");
         }
+        if let Some(p) = p {
+            p.push_layout(&mut kind);
+        }
         if clock || table.is_some_and(|t| t.readonly) || frozen || p.is_some_and(|p| p.readonly) {
             kind.push_str("-readonly");
         }
-        if unique {
+        if p.is_some_and(|p| p.tagged) {
+            kind.push_str("-tag");
+        }
+        if p.is_some_and(|p| p.tied_to.is_some()) {
+            kind.push_str("-tied");
+        }
+        if p.is_some_and(|p| p.exported) {
+            kind.push_str("-export");
+        }
+        if unique || p.is_some_and(|p| p.unique) {
             kind.push_str("-unique");
         }
         if hidden_special && !self.unhidden_specials.contains(name)
@@ -1042,9 +1054,7 @@ impl Shell<'_> {
             }
             "keymaps" => Data::Array(self.keymaps.names().map(|s| s.as_bytes().into()).collect()),
             "history" => Data::association(
-                self.history
-                    .entries()
-                    .iter()
+                self.earlier_events()
                     .map(|e| (e.number.to_string().into_bytes(), e.command.clone()))
                     .collect(),
             ),
@@ -1060,7 +1070,13 @@ impl Shell<'_> {
                         } else {
                             &frame.source
                         };
-                        format!("{file}:{line}").into_bytes()
+                        // An eval keeps the line before its text begins.
+                        let shown = usize::from(
+                            name == "funcsourcetrace"
+                                && !frame.function
+                                && *frame.name == *b"(eval)",
+                        );
+                        format!("{file}:{}", line + shown).into_bytes()
                     })
                     .collect(),
             ),
