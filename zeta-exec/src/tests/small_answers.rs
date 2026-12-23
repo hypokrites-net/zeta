@@ -18,6 +18,18 @@ fn autoload_m_lists_matching_functions() {
         )
     );
 
+    // With a flag nothing is listed, and those not yet loaded take it.
+    let (status, out, err) =
+        eval("f() { :; }; autoload fa; autoload -Um 'f*'; print $?; functions fa");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            0,
+            "0\nfa () {\n\t# undefined\n\tbuiltin autoload -XU\n}\n",
+            ""
+        )
+    );
+
     let (status, out, err) = eval("autoload -m 'a*'; print $?");
     assert_eq!((status.last, out.as_str(), err.as_str()), (0, "0\n", ""));
 }
@@ -35,11 +47,19 @@ fn bare_redirection_sets_last_argument() {
     let (status, out, err) = eval_at("f() { :; }; : a b; NULLCMD=f; > out; print $_", dir.path());
     assert_eq!((status.last, out.as_str(), err.as_str()), (0, "f\n", ""));
 
-    let (status, out, err) = eval_at(": a b; < /dev/null; print $_", dir.path());
-    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "b\n", ""));
-
-    let (status, out, err) = eval_at(": a b; 2> /dev/null; print $_", dir.path());
-    assert_eq!((status.last, out.as_str(), err.as_str()), (0, "b\n", ""));
+    for (script, want) in [
+        (": a b; < /dev/null; print $_", "more\n"),
+        (": a b; 2> /dev/null; print $_", "cat\n"),
+        (": a b; 3< /dev/null; print $_", "more\n"),
+        (": a b; < /dev/null > out; print $_", "cat\n"),
+    ] {
+        let (status, out, err) = eval_at(script, dir.path());
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, want, ""),
+            "{script}"
+        );
+    }
 }
 
 #[test]

@@ -11751,8 +11751,8 @@ fn negated_prefix_condition_and_bang_cases_match_zsh() {
     }
     for source in [
         "if [[ a = a ]] { print a } else { print b }",
-        "if (true) { print a }",
-        "if { true } { print a }",
+        "if (true) { print a }\n",
+        "if { true } { print a }\n",
     ] {
         let (status, out, err) = eval(source);
         assert_eq!(

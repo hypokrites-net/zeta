@@ -9,7 +9,9 @@ impl<'a> Parser<'a> {
         self.expect(Command, "if")?;
         loop {
             let condition = self.list(&["then"])?;
-            let plain_brace = self.last.is_some_and(|t| self.keyword(t.syntax()) == "fi");
+            let plain_brace = self
+                .last
+                .is_some_and(|t| matches!(self.keyword(t.syntax()), "fi" | "done"));
             let braced = !plain_brace && self.peek(Command)?.raw == "{";
             let body = if self.eat(Command, "then")? {
                 self.list(&[
@@ -91,7 +93,9 @@ impl<'a> Parser<'a> {
             &["do"]
         };
         let condition = self.list(stops)?;
-        let plain_brace = self.last.is_some_and(|t| self.keyword(t.syntax()) == "fi");
+        let plain_brace = self
+            .last
+            .is_some_and(|t| matches!(self.keyword(t.syntax()), "fi" | "done"));
         Ok(Form::While {
             until,
             condition,

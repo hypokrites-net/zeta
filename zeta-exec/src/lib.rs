@@ -2751,12 +2751,10 @@ impl<'a> Shell<'a> {
                     .then(|| b":".to_vec());
                 if let Some(command) = shnull.or(readcmd).or(nullcmd) {
                     prepared.words.push(command);
-                } else if cmd
-                    .redirections
-                    .iter()
-                    .any(|r| !r.operator.starts_with('<') && matches!(r.fd, None | Some("1")))
-                {
-                    prepared.nullcmd_arg = self.get("NULLCMD").map(Data::scalar);
+                } else {
+                    let reads = matches!(cmd.redirections.as_slice(), [r] if r.operator == "<");
+                    let name = if reads { "READNULLCMD" } else { "NULLCMD" };
+                    prepared.nullcmd_arg = self.get(name).map(Data::scalar);
                 }
             }
             // The trace goes to the standard error that the command replaces.

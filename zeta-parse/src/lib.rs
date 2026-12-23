@@ -1033,7 +1033,7 @@ impl<'a> Parser<'a> {
                 end: Terminator::Sync,
             }]
         } else if self.lex.options.short_loops {
-            self.short_body()?
+            self.short_body(false)?
         } else {
             return Err(self.command_error()?);
         };

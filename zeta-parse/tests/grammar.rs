@@ -128,14 +128,15 @@ fn short_form_braces_are_rejected_after_if_fi_condition() {
     for bad in [
         "if if false; then :; fi { print a } else { print b }",
         "while if true; then false; fi { print a }",
+        "if for x in 1; do :; done { print a }\n",
     ] {
         let error = parse(bad).unwrap_err();
         assert_eq!(error.message, "parse error near `}'", "{bad}");
     }
     for ok in [
         "if [[ a = a ]] { print a } else { print b }",
-        "if (true) { print a }",
-        "if { true } { print a }",
+        "if (true) { print a }\n",
+        "if { true } { print a }\n",
     ] {
         parse(ok).unwrap_or_else(|e| panic!("{ok}: {e:?}"));
     }
