@@ -207,14 +207,13 @@ impl Shell<'_> {
             return read(Read::Text(self.positional.get(place)?));
         }
         let data = &self.own_parameter(short.name)?.data;
-        let words =
-            |values: &[Vec<u8>]| separate && !self.options.contains_id(opt!("rcexpandparam"));
+        let words = separate && !self.options.contains_id(opt!("rcexpandparam"));
         match (short.form, data, short.sub) {
             (Form::Value, Data::Scalar(text), None) => read(Read::Text(text)),
-            (Form::Value, Data::Array(values), None) if !quoted && words(values) => {
+            (Form::Value, Data::Array(values), None) if !quoted && words => {
                 read(Read::Words(values))
             }
-            (Form::Value, Data::Array(values), Some("@")) if quoted && words(values) => {
+            (Form::Value, Data::Array(values), Some("@")) if quoted && words => {
                 read(Read::Words(values))
             }
             (Form::Value, Data::Array(values), Some(sub)) => {
