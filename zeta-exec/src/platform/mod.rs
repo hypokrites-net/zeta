@@ -412,6 +412,11 @@ impl<'a> ReadAhead<'a> {
     /// have no size, and some give one byte when asked for one.
     pub(crate) fn new(file: &'a File) -> Option<Self> {
         let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
+        // There a pipe passes for a file, with a size and a position.
+        #[cfg(windows)]
+        if !windows::is_disk_file(file) {
+            return None;
+        }
         let start = io::Seek::stream_position(&mut { file }).ok()?;
         (start < meta.len()).then(|| Self {
             file,
