@@ -3630,13 +3630,17 @@ impl Shell<'_> {
                     } else {
                         "not in for, while, until, select, or repeat loop".into()
                     };
-                    self.jump = Some(if self.in_eval {
-                        Jump::EndEval
-                    } else if self.editor.is_some() {
-                        Jump::Unsupported
+                    if self.loops == 0 && n > 0 {
+                        self.abort_expansion();
                     } else {
-                        Jump::Exit
-                    });
+                        self.jump = Some(if self.in_eval {
+                            Jump::EndEval
+                        } else if self.editor.is_some() {
+                            Jump::Unsupported
+                        } else {
+                            Jump::Exit
+                        });
+                    }
                     return Err(Fault {
                         builtin: Some(name),
                         ..Fault::error(message)
