@@ -2252,7 +2252,7 @@ impl Shell<'_> {
                 );
             }
             let ascii = self.ascii_locale();
-            let mut out = platform::file(fds, 1)?;
+            let mut out = io::BufWriter::new(platform::file(fds, 1)?);
             for name in selected {
                 if changing_trace {
                     let f = self.functions.get_mut(&name).unwrap();
@@ -2267,6 +2267,7 @@ impl Shell<'_> {
                 }
                 out.write_all(b"\n")?;
             }
+            out.flush()?;
             return Ok(missing.into());
         }
         let posix = self.options.contains_id(opt!("posixbuiltins"));
@@ -4756,7 +4757,11 @@ impl Shell<'_> {
         let mut count = 1;
         if let Some((first, tail)) = args.split_first() {
             let first = String::from_utf8_lossy(first);
-            if !matches!(self.get(&first), Some(Data::Array(_))) {
+            let value = self.get_value(&first);
+            if !matches!(
+                value.as_ref().map(params::Value::data),
+                Some(Data::Array(_))
+            ) {
                 count = self.math(&first)?.integer();
                 args = tail;
             }
@@ -4769,6 +4774,9 @@ impl Shell<'_> {
         let positional = [b"argv".to_vec()];
         for arg in if args.is_empty() { &positional } else { args } {
             let name = String::from_utf8_lossy(arg);
+            if self.shift_own(&name, count, from_end) {
+                continue;
+            }
             let Some(Data::Array(mut values)) = self.get(&name) else {
                 continue;
             };
@@ -6261,9 +6269,20 @@ impl Shell<'_> {
                 .flatten()
         });
         let mut buffered_line = false;
+        let mut ahead = input.and_then(platform::ReadAhead::new);
         while count.is_none_or(|n| chars < n) {
             let mut b = [0];
-            if let Some(input) = input
+            if ahead.is_some() {
+                // A file is always ready. A trap may read from it too.
+                if self.polls_signals() && self.signal_ready() {
+                    drop(ahead.take());
+                    self.pending_signals(fds);
+                    if self.jump.is_some() {
+                        return Ok(self.last);
+                    }
+                    ahead = input.and_then(platform::ReadAhead::new);
+                }
+            } else if let Some(input) = input
                 && !buffered_line
                 && (self.polls_signals() || timeout.is_some())
             {
@@ -6284,7 +6303,12 @@ impl Shell<'_> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let result = if let Some(mut file) = input {
+            let result = if let Some(ahead) = &mut ahead {
+                ahead.byte().map(|byte| {
+                    b[0] = byte.unwrap_or_default();
+                    usize::from(byte.is_some())
+                })
+            } else if let Some(mut file) = input {
                 #[cfg(windows)]
                 if let Some(line) = &mut silent_line {
                     match line.read_byte(file) {
@@ -6367,6 +6391,7 @@ impl Shell<'_> {
             }
             escaped = false;
         }
+        drop(ahead);
         if query {
             let yes = matches!(&*bytes, b"y" | b"Y");
             bytes = if yes { b"y".into() } else { b"n".into() };

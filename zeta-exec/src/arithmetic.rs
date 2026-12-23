@@ -2,6 +2,11 @@
 // Paul Falstad's zsh notice applies. See LICENSE.md.
 use super::*;
 
+mod compiled;
+pub(super) use compiled::decimal;
+#[cfg(test)]
+pub(crate) use compiled::without_trees;
+
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum Number {
     Int(i64),
@@ -737,21 +742,26 @@ impl<'a> Parser<'a, '_, '_> {
 }
 impl Shell<'_> {
     pub fn math_word(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
-        self.math_word_output(expr, fds).map(|(value, _)| value)
+        if let Some(result) = self.kept(expr, true) {
+            return result;
+        }
+        self.expand_math(expr, fds).map(|(value, _)| value)
     }
 
     pub(super) fn math_text(&mut self, expr: &str, fds: &Descriptors) -> Result<String> {
-        let (value, format) = self.math_word_output(expr, fds)?;
+        let (value, format) = match self.kept(expr, true) {
+            Some(result) => (result?, OutputFormat::default()),
+            None => self.expand_math(expr, fds)?,
+        };
         Ok(format.text(self, value))
     }
 
-    fn math_word_output(
-        &mut self,
-        expr: &str,
-        fds: &Descriptors,
-    ) -> Result<(Number, OutputFormat)> {
-        if !expr.contains(['$', '\x60', '"', '\'', '\\']) {
-            return self.math_output(expr);
+    fn expand_math(&mut self, expr: &str, fds: &Descriptors) -> Result<(Number, OutputFormat)> {
+        if !expr
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'`' | b'"' | b'\'' | b'\\'))
+        {
+            return self.parse_math(expr);
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let mut word = String::from(" ");
@@ -840,6 +850,17 @@ impl Shell<'_> {
     }
 
     fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
+        if let Some(value) = compiled::decimal(text.as_bytes()) {
+            self.last_math = Int(value);
+            return Ok((Int(value), OutputFormat::default()));
+        }
+        if let Some(result) = self.kept(text, false) {
+            return result.map(|number| (number, OutputFormat::default()));
+        }
+        self.parse_math(text)
+    }
+
+    fn parse_math(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         let trimmed = text.trim_matches(blank);
         if trimmed.is_empty() {
             return Ok((Int(0), OutputFormat::default()));
@@ -852,7 +873,8 @@ impl Shell<'_> {
         // Numeric assignments often feed decimal text back into arithmetic.
         // The parser still handles octal, overflow and every compound expression.
         let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-        if !(digits.starts_with('0') && self.options.contains_id(opt!("octalzeroes")))
+        if digits.starts_with(|c: char| c.is_ascii_digit())
+            && !(digits.starts_with('0') && self.options.contains_id(opt!("octalzeroes")))
             && let Ok(value) = trimmed.parse::<i64>()
         {
             let number = Int(value);
@@ -861,9 +883,9 @@ impl Shell<'_> {
         }
         self.math_depth += 1;
         let result = (|| {
+            let c = self.options.contains_id(opt!("cprecedences"));
             #[cfg(test)]
             EXPRESSION_PARSES.set(EXPRESSION_PARSES.get() + 1);
-            let c = self.options.contains_id(opt!("cprecedences"));
             if let Some(e) = invalid_character(trimmed) {
                 return Err(e);
             }
@@ -912,8 +934,9 @@ mod tests {
             dir.path(),
         );
         assert_eq!((status.last, out.as_str(), err.as_str()), (0, "55\n", ""));
-        // Initializer, eleven conditions, ten increments and ten loop bodies.
-        assert_eq!(EXPRESSION_PARSES.get() - before, 32);
+        // The initializer, and the condition, the increment and the body twice:
+        // once for the value and once for the tree that then serves them.
+        assert_eq!(EXPRESSION_PARSES.get() - before, 7);
     }
 
     #[test]

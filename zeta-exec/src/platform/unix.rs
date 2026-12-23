@@ -2031,6 +2031,18 @@ pub(crate) fn directory_stamp(path: &Path) -> Result<Option<u64>, ()> {
     Ok(Some(hasher.finish()))
 }
 
+/// Whether the directory last changed long enough ago that its next change
+/// gets another time. The kernel's file times move in steps of up to 10 ms.
+#[cfg(target_os = "linux")]
+pub(crate) fn directory_settled(path: &Path) -> bool {
+    path.metadata()
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|time| {
+            time.elapsed()
+                .is_ok_and(|age| age > std::time::Duration::from_millis(100))
+        })
+}
+
 /// Every Linux directory has a usable stamp (see `directory_stamp`).
 #[cfg(target_os = "linux")]
 pub(crate) fn stamped_volume(_: &Path) -> bool {

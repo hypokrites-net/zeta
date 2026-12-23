@@ -4585,7 +4585,8 @@ mod substitution_routes {
         sh.environment.worker_probe = Some(Arc::new(|args, _, fds, _, _| {
             let state = args[1].to_str().unwrap().parse().unwrap();
             let mut inherited = fds.clone();
-            inherited.insert(31, inherited[&9].clone());
+            let file = inherited[&9].clone();
+            inherited.insert(31, file);
             assert_eq!(execute_worker_with(state, inherited, false).unwrap(), 0);
             Err(io::Error::other("simulated worker launch"))
         }));

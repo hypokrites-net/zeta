@@ -1,6 +1,6 @@
 // Follows zsh Src/subst.c (prefork, paramsubst and command substitution).
 // Paul Falstad's zsh notice applies. See LICENSE.md.
-use super::{subscript::Want, *};
+use super::{own, subscript::Want, *};
 use std::{
     io::Read,
     path::Path,
@@ -2000,6 +2000,44 @@ impl Shell<'_> {
             let mut glob_subst = matches!(c, '$' | '`')
                 && quote.is_none()
                 && self.options.contains_id(opt!("globsubst"));
+            if c == '$'
+                && !glob_subst
+                && (quoted || mode != Mode::SplitOperand)
+                && let Some((read, length)) =
+                    self.read_own(tail, quoted, mode == Mode::Argument && !assignment_value)
+            {
+                i += length;
+                match read {
+                    own::Read::Text(text) => {
+                        field.bytes.extend_from_slice(text);
+                        field.keep |= quoted;
+                    }
+                    own::Read::Count(n) => {
+                        field.bytes.extend(n.to_string().bytes());
+                        field.keep |= quoted;
+                    }
+                    // An unquoted empty element still ends the word that it
+                    // stands in. Alone it is no word, like any empty field
+                    // that nothing keeps.
+                    own::Read::Words(values) => {
+                        let mut words = values.iter();
+                        if let Some(first) = words.next() {
+                            field.bytes.extend_from_slice(first);
+                            field.keep |= quoted;
+                        }
+                        let next = fields.len();
+                        fields.extend(words.map(|word| Field {
+                            bytes: word.clone(),
+                            syntax: vec![],
+                            keep: quoted,
+                        }));
+                        if fields.len() > next {
+                            first_split.get_or_insert(next);
+                        }
+                    }
+                }
+                continue;
+            }
             let mut values = if c == '$' && tail.starts_with('(') || c == '`' {
                 let content = if c == '`' {
                     let mut code = String::new();
@@ -2066,7 +2104,10 @@ impl Shell<'_> {
                         );
                     let mut n = prefix + self.name_len(&tail[prefix..]);
                     if !self.options.contains_id(opt!("ksharrays")) {
-                        if tail[n..].starts_with('[') {
+                        // A positional parameter has no subscript.
+                        if tail[n..].starts_with('[')
+                            && !tail[prefix..].starts_with(|c: char| c.is_ascii_digit())
+                        {
                             let end = n + subscript_end(&tail[n..], self.encoding)?;
                             if self.leaves_subscript(
                                 &tail[prefix..n],

@@ -7,12 +7,15 @@ use tempfile::tempdir;
 
 #[cfg(windows)]
 mod a01_precommands;
+mod arithmetic_differential;
 mod assignment_subscript_differential;
 #[path = "tests/builtin_differential.rs"]
 mod builtin_differential;
 mod builtins_differential;
 mod empty_command_words;
+mod inshell_differential;
 mod option_errors;
+mod parameter_differential;
 mod quotes_alias_readonly_differential;
 mod script_reading_differential;
 mod special_types;
@@ -1988,6 +1991,84 @@ fn multibyte_read_consumes_exact_delimiters_and_character_counts() {
         0,
         "¤alpha\nβ\n«»\ntail\na\né\nc\n",
     );
+}
+
+/// `read` takes a file in pieces, but whoever shares the file finds it where
+/// the last byte that was used ends.
+#[test]
+fn read_leaves_the_file_after_the_bytes_it_used() {
+    let dir = tempdir().unwrap();
+    let run = |script: &str| {
+        let (status, out, err) = eval_at(script, dir.path());
+        assert_eq!((status.last, err.as_str()), (0, ""), "{script}");
+        out
+    };
+    // 2,000 lines of 10 bytes, more than one piece.
+    let lines: String = (0..2000).map(|n| format!("line {n:04}\n")).collect();
+    fs::write(dir.path().join("lines"), &lines).unwrap();
+    fs::write(dir.path().join("open"), "one\ntwo").unwrap();
+    fs::write(dir.path().join("empty"), "").unwrap();
+    assert_eq!(
+        run(
+            "integer n; while read -r l; do [[ $l = \"line ${(l:4::0:)n}\" ]] || print $l
+             (( n++ )); done < lines; print $n"
+        ),
+        "2000\n"
+    );
+    assert_eq!(
+        run(
+            "{ read a; read -k 5 b; read -d 0 c; read -r -k1 d; read e; } < lines
+             print -l $a $b \"$c\" $d $e"
+        ),
+        "line 0000\nline \n\n0\n01\n"
+    );
+    // Two descriptors of one opened file, and two of one file opened twice.
+    assert_eq!(
+        run(
+            "exec 3<lines 4<&3 5<lines; read -u3 a; read -u4 b; read -u3 c; read -u5 d
+             exec 3<&- 4<&- 5<&-; print -l $a $b $c $d"
+        ),
+        "line 0000\nline 0001\nline 0002\nline 0000\n"
+    );
+    assert_eq!(
+        run(
+            "{ read a; b=$(read x; print $x); (read y; print $y); read c; } < lines
+             print -l $a $b $c"
+        ),
+        "line 0002\nline 0000\nline 0001\nline 0003\n"
+    );
+    assert_eq!(
+        run(
+            "{ read a; print $?; read b; print $? $b; read c; print $?; } < open
+             read d < empty; print $?"
+        ),
+        "0\n1 two\n1\n1\n"
+    );
+    // What is written next goes behind what was read, and what is written
+    // behind the end is read next.
+    fs::write(dir.path().join("both"), "one\ntwo\nthree\n").unwrap();
+    assert_eq!(
+        run(
+            "exec 3<>both; read -u3 a; print -u3 -n TWO; read -u3 b; read -u3 c
+             read -u3 d; print -u3 four; print -r -- more >> both; read -u3 e
+             exec 3<&-; print -l $a \"<$b>\" $c $e; print -r -- \"$(<both)\""
+        ),
+        "one\n<>\nthree\nmore\none\nTWO\nthree\nfour\nmore\n"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            run("{ read a; head -c 10; read b; } < lines; print -l $a $b | tail -n 1"),
+            "line 0001\nline 0002\n"
+        );
+        // A file without a size: some of those give their text only byte by
+        // byte, or once.
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            run("{ read a b; read c d; } < /proc/self/status; print -l $a $c"),
+            "Name:\nUmask:\n"
+        );
+    }
 }
 
 #[test]

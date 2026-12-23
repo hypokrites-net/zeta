@@ -340,7 +340,119 @@ pub(crate) fn calendar_field(tm: &libc::tm, conversion: char) -> Option<String> 
     (len > 0).then(|| String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
-pub(crate) type Descriptors = BTreeMap<i32, Option<Arc<File>>>;
+type OpenFiles = BTreeMap<i32, Option<Arc<File>>>;
+
+/// The files of a command by descriptor. Every command has a table of its own,
+/// and few change it: the copies share one until then.
+#[derive(Clone, Default)]
+pub(crate) struct Descriptors(Option<Arc<OpenFiles>>);
+
+impl Descriptors {
+    pub(crate) fn new() -> Self {
+        Self(None)
+    }
+    /// Let go of the files. The other copies keep theirs.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+impl std::ops::Deref for Descriptors {
+    type Target = OpenFiles;
+    fn deref(&self) -> &OpenFiles {
+        static EMPTY: OpenFiles = BTreeMap::new();
+        self.0.as_deref().unwrap_or(&EMPTY)
+    }
+}
+impl std::ops::DerefMut for Descriptors {
+    fn deref_mut(&mut self) -> &mut OpenFiles {
+        Arc::make_mut(self.0.get_or_insert_default())
+    }
+}
+impl FromIterator<(i32, Option<Arc<File>>)> for Descriptors {
+    fn from_iter<T: IntoIterator<Item = (i32, Option<Arc<File>>)>>(files: T) -> Self {
+        Self(Some(Arc::new(files.into_iter().collect())))
+    }
+}
+impl<const N: usize> From<[(i32, Option<Arc<File>>); N]> for Descriptors {
+    fn from(files: [(i32, Option<Arc<File>>); N]) -> Self {
+        files.into_iter().collect()
+    }
+}
+impl<'a> IntoIterator for &'a Descriptors {
+    type Item = (&'a i32, &'a Option<Arc<File>>);
+    type IntoIter = std::collections::btree_map::Iter<'a, i32, Option<Arc<File>>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl IntoIterator for Descriptors {
+    type Item = (i32, Option<Arc<File>>);
+    type IntoIter = std::collections::btree_map::IntoIter<i32, Option<Arc<File>>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
+            .into_iter()
+    }
+}
+
+/// Reads a regular file byte by byte without a system call for each. Whoever
+/// shares the file finds its position after the last byte taken, once this is
+/// dropped.
+pub(crate) struct ReadAhead<'a> {
+    file: &'a File,
+    /// Where `bytes` begin in the file.
+    start: u64,
+    bytes: Vec<u8>,
+    used: usize,
+}
+
+impl<'a> ReadAhead<'a> {
+    /// None for what is no plain file with bytes to come. The files of /proc
+    /// have no size, and some give one byte when asked for one.
+    pub(crate) fn new(file: &'a File) -> Option<Self> {
+        let meta = file.metadata().ok().filter(|meta| meta.is_file())?;
+        // There a pipe passes for a file, with a size and a position.
+        #[cfg(windows)]
+        if !windows::is_disk_file(file) {
+            return None;
+        }
+        let start = io::Seek::stream_position(&mut { file }).ok()?;
+        (start < meta.len()).then(|| Self {
+            file,
+            start,
+            bytes: Vec::new(),
+            used: 0,
+        })
+    }
+
+    /// The next byte. None at the end of the file.
+    pub(crate) fn byte(&mut self) -> io::Result<Option<u8>> {
+        if self.used == self.bytes.len() {
+            let size = if self.bytes.is_empty() { 512 } else { 8192 };
+            let mut bytes = vec![0; size];
+            let start = self.start + self.used as u64;
+            #[cfg(unix)]
+            let n = std::os::unix::fs::FileExt::read_at(self.file, &mut bytes, start)?;
+            #[cfg(windows)]
+            let n = std::os::windows::fs::FileExt::seek_read(self.file, &mut bytes, start)?;
+            bytes.truncate(n);
+            if n == 0 {
+                return Ok(None);
+            }
+            (self.start, self.bytes, self.used) = (start, bytes, 0);
+        }
+        self.used += 1;
+        Ok(Some(self.bytes[self.used - 1]))
+    }
+}
+
+impl Drop for ReadAhead<'_> {
+    fn drop(&mut self) {
+        let position = self.start + self.used as u64;
+        let _ = io::Seek::seek(&mut self.file, io::SeekFrom::Start(position));
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct FileOpen {
@@ -1033,7 +1145,7 @@ pub(crate) use os::DirectoryWatch;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use unix::UNWATCHED;
 #[cfg(target_os = "linux")]
-pub(crate) use unix::{directory_stamp, stamped_volume};
+pub(crate) use unix::{directory_settled, directory_stamp, stamped_volume};
 #[cfg(windows)]
 pub(crate) use windows::{directory_stamp, stamped_volume};
 #[cfg(not(any(windows, target_os = "linux")))]

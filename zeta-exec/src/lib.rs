@@ -52,6 +52,7 @@ pub mod history;
 mod limits;
 mod noexec;
 mod output;
+mod own;
 pub use noexec::check_noexec;
 mod netsig;
 mod params;
@@ -605,6 +606,55 @@ enum ErrorSuppression {
     None,
     Exit,
     ExitAndReturn,
+}
+
+/// A command that runs in the shell, with the descriptors it was given.
+fn in_shell(cmd: &Command<'_>) -> bool {
+    cmd.redirections.is_empty()
+        && (has_lists(cmd) || matches!(cmd.form, Form::Test(_) | Form::Arithmetic(_)))
+}
+
+/// A compound command whose lists see to ERR_EXIT and ERR_RETURN.
+fn has_lists(cmd: &Command<'_>) -> bool {
+    matches!(
+        cmd.form,
+        Form::Group(_)
+            | Form::Always { .. }
+            | Form::If { .. }
+            | Form::Case { .. }
+            | Form::For { .. }
+            | Form::Select { .. }
+            | Form::While { .. }
+            | Form::Repeat { .. }
+    )
+}
+
+/// The word whose line is the command's.
+fn command_token<'a>(cmd: &Command<'a>) -> Option<&'a str> {
+    match &cmd.form {
+        Form::Simple(parts) => parts
+            .iter()
+            .find_map(|p| match p {
+                Part::Word(w) => Some(*w),
+                Part::Assignment { name, .. } => Some(*name),
+                _ => None,
+            })
+            .or_else(|| cmd.redirections.first().map(|r| r.target)),
+        Form::Arithmetic(expr) => Some(*expr),
+        Form::For {
+            header: Iteration::Words { names, .. },
+            ..
+        } => names.first().copied(),
+        Form::For {
+            header: Iteration::Arithmetic([init, ..]),
+            ..
+        } => Some(*init),
+        Form::Select { name, .. } => Some(*name),
+        Form::Repeat { count, .. } => Some(*count),
+        Form::Case { subject, .. } => Some(*subject),
+        Form::Test(cond) => condition_word(cond),
+        _ => None,
+    }
 }
 
 fn empty_scope() -> Shared<HashMap<String, Saved>> {
@@ -1908,7 +1958,7 @@ impl<'a> Shell<'a> {
                         self.suppress_error = ErrorSuppression::ExitAndReturn;
                     }
                     self.error_handled = false;
-                    let checked_in_body = self.eval_pipeline(pipe, effective).checked_in_body;
+                    let checked_in_body = self.eval_pipeline(pipe, effective);
                     self.pending_signals(effective);
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
@@ -2000,7 +2050,20 @@ impl<'a> Shell<'a> {
         true
     }
 
-    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
+    /// Whether a compound command's lists saw to ERR_EXIT and ERR_RETURN.
+    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> bool {
+        // What runs in the shell itself starts no job to report on.
+        if let [cmd] = pipe.commands.as_slice()
+            && in_shell(cmd)
+            && pipe.prefix != Some(Prefix::Coproc)
+            && self.jump.is_none()
+        {
+            let (code, checked_in_body) = self.command_scope(|shell| shell.compound(cmd, fds));
+            self.pipeline.clear();
+            self.pipeline.push(code);
+            self.finish_pipeline(pipe, fds);
+            return checked_in_body;
+        }
         // Every command passes here: look before resolving a parameter.
         let limited = ["REPORTTIME", "REPORTMEMORY"]
             .iter()
@@ -2020,7 +2083,7 @@ impl<'a> Shell<'a> {
         {
             let _ = self.finish_timing(pipe, &info, start, Some(limits), fds);
         }
-        info
+        info.checked_in_body
     }
 
     fn eval_pipeline_inner(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
@@ -2035,7 +2098,10 @@ impl<'a> Shell<'a> {
             (_, [cmd]) => {
                 let (code, command_info) = self.command(cmd, fds.clone(), Connected::new(), false);
                 info = command_info;
-                Ok(vec![code])
+                let mut statuses = std::mem::take(&mut self.pipeline);
+                statuses.clear();
+                statuses.push(code);
+                Ok(statuses)
             }
             _ if self.monitor_foreground()
                 && self.script.documents.is_empty()
@@ -2058,6 +2124,12 @@ impl<'a> Shell<'a> {
             Ok(statuses) => statuses,
             Err(e) => vec![self.report(e, fds, None)],
         };
+        self.finish_pipeline(pipe, fds);
+        info
+    }
+
+    /// The status of a pipeline whose commands have ended.
+    fn finish_pipeline(&mut self, pipe: &Pipeline<'_>, fds: &Descriptors) {
         self.autoload_notices(fds, self.line);
         let last = if self.options.contains_id(opt!("pipefail")) {
             self.pipeline
@@ -2084,9 +2156,9 @@ impl<'a> Shell<'a> {
             let exiting = matches!(self.jump, Some(Jump::Exit | Jump::ExpansionExit));
             platform::exit_continuation(if exiting { self.last } else { 0 });
         }
-        info
     }
 
+    #[inline(never)]
     fn stages(
         &mut self,
         pipe: &'a Pipeline<'a>,
@@ -2279,6 +2351,12 @@ impl<'a> Shell<'a> {
         connected: Connected,
         pipe_err: bool,
     ) -> (i32, PipelineInfo) {
+        self.command_scope(|shell| shell.command_inner(cmd, fds, connected, pipe_err))
+    }
+
+    /// What a command substitutes ends with the command.
+    #[inline]
+    fn command_scope<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         let files = self.substitution_files.len();
         #[cfg(windows)]
         let outputs = self.output_spools.0.len();
@@ -2287,7 +2365,7 @@ impl<'a> Shell<'a> {
             self.substitution_pipes.len(),
             self.output_substitutions.count(),
         );
-        let result = self.command_inner(cmd, fds, connected, pipe_err);
+        let result = run(self);
         #[cfg(windows)]
         self.finish_output_spools(outputs);
         self.substitution_files.truncate(files);
@@ -2300,6 +2378,8 @@ impl<'a> Shell<'a> {
         result
     }
 
+    // Its frame is large. What does not need it should not pay for it.
+    #[inline(never)]
     fn command_inner(
         &mut self,
         cmd: &'a Command<'a>,
@@ -2315,30 +2395,7 @@ impl<'a> Shell<'a> {
         let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
-        let token = match &cmd.form {
-            Form::Simple(parts) => parts
-                .iter()
-                .find_map(|p| match p {
-                    Part::Word(w) => Some(*w),
-                    Part::Assignment { name, .. } => Some(*name),
-                    _ => None,
-                })
-                .or_else(|| cmd.redirections.first().map(|r| r.target)),
-            Form::Arithmetic(expr) => Some(*expr),
-            Form::For {
-                header: Iteration::Words { names, .. },
-                ..
-            } => names.first().copied(),
-            Form::For {
-                header: Iteration::Arithmetic([init, ..]),
-                ..
-            } => Some(*init),
-            Form::Select { name, .. } => Some(*name),
-            Form::Repeat { count, .. } => Some(*count),
-            Form::Case { subject, .. } => Some(*subject),
-            Form::Test(cond) => condition_word(cond),
-            _ => None,
-        };
+        let token = command_token(cmd);
         if let Some(line) = token.and_then(|w| self.source_line(w)) {
             self.line = line;
         }
@@ -2511,32 +2568,7 @@ impl<'a> Shell<'a> {
                     result
                 }
                 None => {
-                    let is_loop = usize::from(matches!(
-                        cmd.form,
-                        Form::For { .. }
-                            | Form::Select { .. }
-                            | Form::While { .. }
-                            | Form::Repeat { .. }
-                    ));
-                    self.loops += is_loop;
-                    self.current_shell_depth += 1;
-                    let mut result = self.form(cmd, &mut io.fds);
-                    if let Err(error) = &mut result {
-                        // An error in the header of a compound command is no
-                        // failed command that the list could go on from.
-                        match cmd.form {
-                            Form::For { .. } | Form::Select { .. } | Form::Repeat { .. } => {
-                                error.ends_list = true;
-                            }
-                            Form::Case { .. } => {
-                                error.ends_list = true;
-                                error.code = 0;
-                            }
-                            _ => {}
-                        }
-                    }
-                    self.current_shell_depth -= 1;
-                    self.loops -= is_loop;
+                    let result = self.enter_form(cmd, &mut io.fds);
                     if matches!(&cmd.form, Form::Function { names, .. } if names.is_empty())
                         && let Ok(code) = result
                     {
@@ -2561,27 +2593,9 @@ impl<'a> Shell<'a> {
         }
         // A completed compound body has already applied errexit/errreturn to
         // its lists. A setup fault or a failure in a larger pipeline is new.
-        let checked_in_body = result.is_ok()
-            && matches!(
-                cmd.form,
-                Form::Group(_)
-                    | Form::Always { .. }
-                    | Form::If { .. }
-                    | Form::Case { .. }
-                    | Form::For { .. }
-                    | Form::Select { .. }
-                    | Form::While { .. }
-                    | Form::Repeat { .. }
-            );
+        let checked_in_body = result.is_ok() && has_lists(cmd);
         let stage = result.unwrap_or_else(|e| {
-            unnumbered |= e.ends_list && self.is_stdin_event();
-            Stage::Finished(
-                if unnumbered || self.is_stdin_event() && self.can_resume_input() {
-                    self.report_at(e, &io.fds, 0)
-                } else {
-                    self.report(e, &io.fds, token)
-                },
-            )
+            Stage::Finished(self.report_command(e, &io.fds, token, unnumbered))
         });
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
@@ -2628,6 +2642,83 @@ impl<'a> Shell<'a> {
         self.leave_moved_command(status);
         self.moved_command = outer_moved;
         (status, info)
+    }
+
+    /// `command_inner` for what `in_shell` accepts: nothing to expand before
+    /// it starts, no descriptor to open or to close, and no process of its own.
+    #[inline(never)]
+    fn compound(&mut self, cmd: &'a Command<'a>, fds: &Descriptors) -> (i32, bool) {
+        let token = command_token(cmd);
+        if let Some(line) = token.and_then(|w| self.source_line(w)) {
+            self.line = line;
+        }
+        let outer_moved = std::mem::take(&mut self.moved_command);
+        let math_fds = std::mem::take(&mut self.math_fds);
+        if self.math_needs_fds() {
+            self.math_fds = fds.clone();
+        }
+        let outer_redirections = std::mem::take(&mut self.command_redirections);
+        // Lists see to what `exec` changes in the descriptors between two
+        // commands. A condition has no list.
+        let mut own = None;
+        let result = match &cmd.form {
+            Form::Arithmetic(expr) => {
+                self.current_shell_depth += 1;
+                let result = self.arithmetic_status(expr, fds);
+                self.current_shell_depth -= 1;
+                result
+            }
+            _ => self.enter_form(cmd, own.insert(fds.clone())),
+        };
+        let fds = own.as_ref().unwrap_or(fds);
+        self.command_redirections = outer_redirections;
+        self.math_fds = math_fds;
+        let checked_in_body = result.is_ok() && has_lists(cmd);
+        let status = result.unwrap_or_else(|e| self.report_command(e, fds, token, false));
+        self.leave_moved_command(status);
+        self.moved_command = outer_moved;
+        (status, checked_in_body)
+    }
+
+    fn report_command(
+        &mut self,
+        error: Fault,
+        fds: &Descriptors,
+        token: Option<&str>,
+        unnumbered: bool,
+    ) -> i32 {
+        if unnumbered || self.is_stdin_event() && (error.ends_list || self.can_resume_input()) {
+            self.report_at(error, fds, 0)
+        } else {
+            self.report(error, fds, token)
+        }
+    }
+
+    fn enter_form(&mut self, cmd: &'a Command<'a>, fds: &mut Descriptors) -> Result<i32> {
+        let is_loop = usize::from(matches!(
+            cmd.form,
+            Form::For { .. } | Form::Select { .. } | Form::While { .. } | Form::Repeat { .. }
+        ));
+        self.loops += is_loop;
+        self.current_shell_depth += 1;
+        let mut result = self.form(cmd, fds);
+        if let Err(error) = &mut result {
+            // An error in the header of a compound command is no failed
+            // command that the list could go on from.
+            match cmd.form {
+                Form::For { .. } | Form::Select { .. } | Form::Repeat { .. } => {
+                    error.ends_list = true;
+                }
+                Form::Case { .. } => {
+                    error.ends_list = true;
+                    error.code = 0;
+                }
+                _ => {}
+            }
+        }
+        self.current_shell_depth -= 1;
+        self.loops -= is_loop;
+        result
     }
 
     fn form(&mut self, cmd: &'a Command<'a>, fds: &mut Descriptors) -> Result<i32> {
@@ -2854,14 +2945,7 @@ impl<'a> Shell<'a> {
                 }
                 Ok(0)
             }
-            Form::Arithmetic(expr) => self
-                .math_word(expr, fds)
-                .map(|v| i32::from(!v.truth()))
-                .map_err(|e| Fault {
-                    code: 2,
-                    ends_list: false,
-                    ..e
-                }),
+            Form::Arithmetic(expr) => self.arithmetic_status(expr, fds),
             Form::Repeat { count, body } => {
                 // The count is an ordinary word, unlike the text of `((`.
                 let n = self
@@ -3076,6 +3160,16 @@ impl<'a> Shell<'a> {
             }
             Form::Simple(_) => unreachable!("simple command already prepared"),
         }
+    }
+
+    fn arithmetic_status(&mut self, expr: &str, fds: &Descriptors) -> Result<i32> {
+        self.math_word(expr, fds)
+            .map(|v| i32::from(!v.truth()))
+            .map_err(|e| Fault {
+                code: 2,
+                ends_list: false,
+                ..e
+            })
     }
 
     fn loop_math(&mut self, expr: &str, fds: &mut Descriptors) -> Result<arithmetic::Number> {

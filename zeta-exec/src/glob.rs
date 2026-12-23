@@ -1086,8 +1086,21 @@ impl Cursor {
     }
 
     fn child(&self, name: &[u8]) -> Result<Self> {
-        let mut child = self.clone();
-        child.path.push(word::native(name)?);
+        let mut path = PathBuf::with_capacity(self.path.as_os_str().len() + name.len() + 1);
+        path.push(&self.path);
+        path.push(word::native(name)?);
+        let mut text = Vec::with_capacity(self.name.len() + name.len() + 1);
+        text.extend_from_slice(&self.name);
+        let mut child = Self {
+            path,
+            name: text,
+            segment: self.segment,
+            ancestors: self.ancestors.clone(),
+            resume_descent: self.resume_descent,
+            #[cfg(windows)]
+            metadata: self.metadata.clone(),
+            edited: self.edited,
+        };
         if !child.name.is_empty()
             && !child.name.ends_with(b"/")
             && !(cfg!(windows) && child.name.len() == 2 && child.name[1] == b':')
@@ -1497,6 +1510,9 @@ impl Shell<'_> {
             || !matches!(segments.last(), Some(Segment::Wild(_)))
             || groups.iter().any(Qualifiers::needs_metadata);
         let mut matches = vec![];
+        let recurses = segments
+            .iter()
+            .any(|segment| matches!(segment, Segment::Recursive(_)));
         let mut names = HashSet::new();
         let now = self.wall_secs();
         'scan: while let Some((mut here, resume)) = todo.pop() {
@@ -1561,11 +1577,14 @@ impl Shell<'_> {
                         continue 'scan;
                     }
                 }
-                if names.contains(&here.name) {
-                    continue;
+                // Without `**` each entry is met once.
+                if recurses {
+                    if names.contains(&here.name) {
+                        continue;
+                    }
+                    charge(&mut budget.retained, here.name.len() + size_of::<Vec<u8>>())?;
+                    names.insert(here.name.clone());
                 }
-                charge(&mut budget.retained, here.name.len() + size_of::<Vec<u8>>())?;
-                names.insert(here.name.clone());
                 let mut access = [None; 2];
                 for group in groups {
                     if !group.needs_metadata()
