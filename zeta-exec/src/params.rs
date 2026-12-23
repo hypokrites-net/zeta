@@ -643,6 +643,28 @@ pub(crate) enum Numeric {
     Scientific(usize),
 }
 
+impl Numeric {
+    /// The text of a float parameter that holds this finite value.
+    pub(super) fn write_float(self, value: f64, text: &mut Vec<u8>) {
+        text.clear();
+        // Nothing is ever refused by a vector.
+        let _ = match self {
+            Self::Scientific(digits) => {
+                let _ = write!(text, "{value:.*e}", digits.saturating_sub(1));
+                let end = text.iter().rposition(|&b| b == b'e').unwrap_or(text.len());
+                let exponent = std::str::from_utf8(&text[end..])
+                    .ok()
+                    .and_then(|e| e.strip_prefix('e')?.parse::<i32>().ok())
+                    .unwrap_or(0);
+                text.truncate(end);
+                write!(text, "e{exponent:+03}")
+            }
+            Self::Fixed(digits) => write!(text, "{value:.digits$}"),
+            Self::None | Self::Integer(_) => unreachable!("not floating point"),
+        };
+    }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) struct Justification {
     pub left: bool,
@@ -2776,20 +2798,17 @@ impl Shell<'_> {
                     Numeric::Integer(_) => arithmetic::Number::Int(n.integer()),
                     _ => arithmetic::Number::Float(n.float()),
                 });
-                let value = match param.number {
-                    Numeric::Integer(base) => self.integer_text(n.integer(), base, true),
-                    Numeric::Fixed(_) | Numeric::Scientific(_) if !n.float().is_finite() => {
-                        n.text()
+                data = Data::Scalar(match param.number {
+                    Numeric::Integer(base) => {
+                        self.integer_text(n.integer(), base, true).into_bytes()
                     }
-                    Numeric::Fixed(p) => format!("{:.*}", p, n.float()),
-                    Numeric::Scientific(p) => {
-                        let s = format!("{:.*e}", p.saturating_sub(1), n.float());
-                        let (mantissa, exp) = s.split_once('e').unwrap_or((&s, "0"));
-                        format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap_or(0))
+                    _ if !n.float().is_finite() => n.text().into_bytes(),
+                    number => {
+                        let mut text = vec![];
+                        number.write_float(n.float(), &mut text);
+                        text
                     }
-                    Numeric::None => unreachable!(),
-                };
-                data = Data::Scalar(value.into_bytes());
+                });
             }
             match name {
                 "HISTSIZE" | "SAVEHIST" if !param.hide_special => {
