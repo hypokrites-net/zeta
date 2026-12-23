@@ -497,6 +497,35 @@ impl Editor {
         self.replaying = true;
         Some(change.keys.clone())
     }
+    /// Whether `parameter` or `set` knows this name.
+    pub(crate) fn has_parameter(name: &str) -> bool {
+        matches!(
+            name,
+            "POSTDISPLAY"
+                | "PENDING"
+                | "KEYS_QUEUED_COUNT"
+                | "region_highlight"
+                | "BUFFER"
+                | "LBUFFER"
+                | "RBUFFER"
+                | "CURSOR"
+                | "MARK"
+                | "HISTNO"
+                | "NUMERIC"
+                | "REGION_ACTIVE"
+                | "ZLE_RECURSIVE"
+                | "SUFFIX_ACTIVE"
+                | "SUFFIX_START"
+                | "SUFFIX_END"
+                | "CUTBUFFER"
+                | "UNDO_CHANGE_NO"
+                | "PREBUFFER"
+                | "WIDGET"
+                | "LASTWIDGET"
+                | "KEYMAP"
+                | "KEYS"
+        )
+    }
     pub(crate) fn parameter(&self, name: &str) -> Option<Parameter> {
         let l = &self.line;
         let s: String = match name {

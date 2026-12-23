@@ -437,6 +437,24 @@ const SPECIAL_PARAMETERS: &[&str] = &[
     "EPOCHREALTIME",
 ];
 
+/// Whether the shell itself reads, computes or watches a parameter of this
+/// name. The editor and the modules know the names of their own.
+pub(super) fn special_name(name: &str) -> bool {
+    special_type(name).is_some()
+        || SPECIAL_PARAMETERS.contains(&name)
+        || readonly_special(name)
+        || !prompt_names(name).is_empty()
+        || path_scalar(name).is_some()
+        || special_tie_partner(name).is_some()
+        || privileges::is_identity(name)
+        || name.starts_with("ZFTP_")
+        || name.starts_with("ZCURSES_")
+        || matches!(
+            name,
+            "KEYTIMEOUT" | "watch" | "WATCH" | "CURSOR_FORM" | "ZSH_DEBUG_CMD" | "ERRNO" | "TZ"
+        )
+}
+
 // The fork's PM_READONLY_SPECIAL parameters, including the punctuation
 // aliases. A local declared with -h has ordinary parameter semantics.
 pub(super) fn readonly_special(name: &str) -> bool {

@@ -382,6 +382,11 @@ fn feature(kind: char, name: &str) -> Option<(usize, usize)> {
     Some((module, id))
 }
 
+/// Whether a module gives a parameter of this name a meaning.
+pub(super) fn has_parameter(name: &str) -> bool {
+    feature('p', name).is_some()
+}
+
 pub(crate) fn module_id(name: &str) -> Option<usize> {
     CATALOG.binary_search_by_key(&name, |m| m.0).ok()
 }

@@ -2,6 +2,10 @@
 // Paul Falstad's zsh notice applies. See LICENSE.md.
 use super::*;
 
+mod compiled;
+#[cfg(test)]
+pub(crate) use compiled::without_trees;
+
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum Number {
     Int(i64),
@@ -750,8 +754,17 @@ impl Shell<'_> {
         expr: &str,
         fds: &Descriptors,
     ) -> Result<(Number, OutputFormat)> {
-        if !expr.contains(['$', '\x60', '"', '\'', '\\']) {
+        if !expr
+            .bytes()
+            .any(|b| matches!(b, b'$' | b'`' | b'"' | b'\'' | b'\\'))
+        {
             return self.math_output(expr);
+        }
+        if let Some(tree) =
+            compiled::tree(expr, self.options.contains_id(opt!("cprecedences")), true)
+            && let Some(result) = self.evaluate_tree(&tree)
+        {
+            return result.map(|number| (number, OutputFormat::default()));
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let mut word = String::from(" ");
@@ -852,18 +865,24 @@ impl Shell<'_> {
         // Numeric assignments often feed decimal text back into arithmetic.
         // The parser still handles octal, overflow and every compound expression.
         let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
-        if !(digits.starts_with('0') && self.options.contains_id(opt!("octalzeroes")))
+        if digits.starts_with(|c: char| c.is_ascii_digit())
+            && !(digits.starts_with('0') && self.options.contains_id(opt!("octalzeroes")))
             && let Ok(value) = trimmed.parse::<i64>()
         {
             let number = Int(value);
             self.last_math = number;
             return Ok((number, OutputFormat::default()));
         }
+        let c = self.options.contains_id(opt!("cprecedences"));
+        if let Some(tree) = compiled::tree(text, c, false)
+            && let Some(result) = self.evaluate_tree(&tree)
+        {
+            return result.map(|number| (number, OutputFormat::default()));
+        }
         self.math_depth += 1;
         let result = (|| {
             #[cfg(test)]
             EXPRESSION_PARSES.set(EXPRESSION_PARSES.get() + 1);
-            let c = self.options.contains_id(opt!("cprecedences"));
             if let Some(e) = invalid_character(trimmed) {
                 return Err(e);
             }
@@ -912,8 +931,9 @@ mod tests {
             dir.path(),
         );
         assert_eq!((status.last, out.as_str(), err.as_str()), (0, "55\n", ""));
-        // Initializer, eleven conditions, ten increments and ten loop bodies.
-        assert_eq!(EXPRESSION_PARSES.get() - before, 32);
+        // The initializer, and the condition, the increment and the body twice:
+        // once for the value and once for the tree that then serves them.
+        assert_eq!(EXPRESSION_PARSES.get() - before, 7);
     }
 
     #[test]

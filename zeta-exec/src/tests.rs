@@ -7,6 +7,7 @@ use tempfile::tempdir;
 
 #[cfg(windows)]
 mod a01_precommands;
+mod arithmetic_differential;
 mod assignment_subscript_differential;
 #[path = "tests/builtin_differential.rs"]
 mod builtin_differential;
