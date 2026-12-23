@@ -231,6 +231,8 @@ fn highlight_contexts_and_clearing() {
         ("", b"v\t ", "violet "),
         ("", b"abc\0\x02", "\x1b[7mc"),
         ("", b"abc\0\x02\x14", "abc"),
+        // An active region does not take letters for the visual keymap.
+        ("", b"abc\0\x02x", "abx\x1b[7mc"),
         ("", b"abc\x18\x18", "\x1b[7mabc"),
         ("", b"abc\x12b", "a\x1b[4mb"),
         ("", b"abc\x12b\x07", "abc"),
