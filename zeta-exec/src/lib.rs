@@ -132,6 +132,10 @@ impl Jump {
     fn exits(self) -> bool {
         matches!(self, Self::Exit | Self::ExpansionExit)
     }
+    /// Whether a command whose words did this does not run.
+    fn ends_command(self) -> bool {
+        !matches!(self, Self::Return | Self::Break(_) | Self::Continue(_))
+    }
     fn is_expansion_error(self) -> bool {
         matches!(
             self,
@@ -2161,6 +2165,13 @@ impl<'a> Shell<'a> {
         info
     }
 
+    /// An error in the words or the assignments of a command ends the list.
+    fn preparation_failed(&mut self, error: &Fault) {
+        if !error.fatal && !error.keep_command_list && self.jump.is_none() {
+            self.abort_expansion();
+        }
+    }
+
     /// The status of a pipeline whose commands have ended.
     fn finish_pipeline(&mut self, pipe: &Pipeline<'_>, fds: &Descriptors) {
         self.autoload_notices(fds, self.line);
@@ -2458,37 +2469,35 @@ impl<'a> Shell<'a> {
                     self.math_fds = io.fds.clone();
                 }
             }
+            let has_redirects = !cmd.redirections.is_empty();
+            let mut prefix = Vec::new();
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
-                    self.prepare(
-                        parts,
-                        !cmd.redirections.is_empty(),
-                        &io.fds,
-                        &mut temporary,
-                        &mut temporary_hash,
-                    )
-                    .inspect_err(|e| {
-                        unnumbered = self.is_stdin_event();
-                        if !e.fatal && !e.keep_command_list && self.jump.is_none() {
-                            self.abort_expansion();
-                        }
-                    })?,
+                    self.prepare_words(parts, &io.fds)
+                        .and_then(|(mut prepared, assignments)| {
+                            if has_redirects && !assignment_redirects {
+                                // These wait until the files are open.
+                                prefix = assignments;
+                            } else {
+                                self.assign_prefix(
+                                    &mut prepared,
+                                    assignments,
+                                    has_redirects,
+                                    &io.fds,
+                                    &mut temporary,
+                                    &mut temporary_hash,
+                                )?;
+                            }
+                            Ok(prepared)
+                        })
+                        .inspect_err(|e| {
+                            unnumbered = self.is_stdin_event();
+                            self.preparation_failed(e);
+                        })?,
                 ),
                 _ => None,
             };
-            if matches!(
-                self.jump,
-                Some(
-                    Jump::Exit
-                        | Jump::DeferredExit(_)
-                        | Jump::ErrReturn { .. }
-                        | Jump::EndEval
-                        | Jump::ExpansionExit
-                        | Jump::Funcnest
-                        | Jump::EndInput
-                        | Jump::Unsupported
-                )
-            ) {
+            if self.jump.is_some_and(Jump::ends_command) {
                 return Ok(Stage::Finished(self.last));
             }
             if let Some(prepared) = &mut words
@@ -2517,10 +2526,16 @@ impl<'a> Shell<'a> {
                     prepared.words.push(command);
                 }
             }
+            // The trace goes to the standard error that the command replaces.
+            let mut trace_fds = None;
             if let Some(prepared) = &words
                 && self.options.contains_id(opt!("xtrace"))
             {
-                self.trace_simple(prepared, &io.fds)?;
+                if prefix.is_empty() {
+                    self.trace_simple(prepared, &io.fds)?;
+                } else {
+                    trace_fds = Some(io.fds.clone());
+                }
             }
             let source_trace = words.as_ref().is_some_and(|cmd| {
                 cmd.words
@@ -2568,6 +2583,31 @@ impl<'a> Shell<'a> {
                         }
                     })?;
                     self.command_redirections.clone_from(&io.changed);
+                }
+            }
+            if let Some(prepared) = &mut words
+                && !prefix.is_empty()
+            {
+                if self.math_needs_fds() {
+                    self.math_fds = io.fds.clone();
+                }
+                self.assign_prefix(
+                    prepared,
+                    prefix,
+                    has_redirects,
+                    &io.fds,
+                    &mut temporary,
+                    &mut temporary_hash,
+                )
+                .inspect_err(|e| {
+                    unnumbered = self.is_stdin_event();
+                    self.preparation_failed(e);
+                })?;
+                if self.jump.is_some_and(Jump::ends_command) {
+                    return Ok(Stage::Finished(self.last));
+                }
+                if let Some(fds) = &trace_fds {
+                    self.trace_simple(prepared, fds)?;
                 }
             }
             if pipe_err {

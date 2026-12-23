@@ -705,7 +705,12 @@ pub(super) struct Prepared {
     pub(super) precommand: Option<&'static str>,
     /// Prefix assignments as xtrace shows them before the command's own line.
     assign_trace: Vec<u8>,
+    /// Whether its words, and with GLOB_ASSIGN its assignments, name files.
+    generate: bool,
+    declaring: bool,
 }
+/// The assignments before a command: name, value and whether it is `+=`.
+pub(super) type Prefix<'p, 'w> = Vec<(&'p str, &'p Value<'w>, bool)>;
 
 enum DirectoryOutput {
     None,
@@ -1649,6 +1654,18 @@ impl Shell<'_> {
         saved: &mut HashMap<String, Saved>,
         saved_hash: &mut Option<commands::CommandTable>,
     ) -> Result<Prepared> {
+        let (mut prepared, prefix) = self.prepare_words(parts, fds)?;
+        self.assign_prefix(&mut prepared, prefix, has_redirects, fds, saved, saved_hash)?;
+        Ok(prepared)
+    }
+
+    /// The words of a command, and the assignments before it, which are made
+    /// after its redirections.
+    pub(super) fn prepare_words<'p, 'w>(
+        &mut self,
+        parts: &'p [Part<'w>],
+        fds: &Descriptors,
+    ) -> Result<(Prepared, Prefix<'p, 'w>)> {
         self.substitution_status = None;
         let mut prefix = vec![];
         let mut words = vec![];
@@ -1855,14 +1872,47 @@ impl Shell<'_> {
             }
         }
         group.finish()?;
-        // Prefix assignment RHSs expand in order after command arguments.
-        // A redirect-only exec keeps its descriptors but normally restores
-        // prefix assignments. A bare exec has assignment-only semantics.
-        let mut assign_trace = vec![];
+        let prepared = Prepared {
+            assign_trace: Vec::new(),
+            exec,
+            words,
+            declaration,
+            reserved_declaration,
+            nullcmd: parts.is_empty(),
+            precommand,
+            login,
+            generate,
+            declaring,
+        };
+        Ok((prepared, prefix))
+    }
+
+    /// Prefix assignment RHSs expand in order after command arguments.
+    /// A redirect-only exec keeps its descriptors but normally restores
+    /// prefix assignments. A bare exec has assignment-only semantics.
+    pub(super) fn assign_prefix(
+        &mut self,
+        prepared: &mut Prepared,
+        prefix: Prefix<'_, '_>,
+        has_redirects: bool,
+        fds: &Descriptors,
+        saved: &mut HashMap<String, Saved>,
+        saved_hash: &mut Option<commands::CommandTable>,
+    ) -> Result<()> {
+        let Prepared {
+            assign_trace,
+            exec,
+            words,
+            precommand,
+            generate,
+            declaring,
+            ..
+        } = prepared;
+        let (precommand, generate, declaring) = (*precommand, *generate, *declaring);
         // POSIX_BUILTINS keeps an assignment before a special builtin or a function;
         // before a function it is exported too.
         let posix_prefix = !prefix.is_empty() && self.options.contains_id(opt!("posixbuiltins"));
-        let special = posix_prefix && self.special_builtin(&words, precommand, exec.is_some());
+        let special = posix_prefix && self.special_builtin(words, precommand, exec.is_some());
         let function = posix_prefix
             && !special
             && !matches!(precommand, Some("command" | "builtin" | "exec"))
@@ -1874,7 +1924,7 @@ impl Shell<'_> {
         // An external command's assignments are made in the child: an error
         // there fails this command alone.
         let in_child =
-            temporary && !declaring && exec.is_none() && self.runs_child(&words, precommand);
+            temporary && !declaring && exec.is_none() && self.runs_child(words, precommand);
         if in_child
             && self.moves_command(
                 prefix
@@ -1938,7 +1988,7 @@ impl Shell<'_> {
                 // Trace the expanded RHS only. Reading the parameter after a
                 // subscript assignment would expose unrelated elements.
                 // exec.c's addvars ends every assignment with a space.
-                let line = &mut assign_trace;
+                let line = &mut *assign_trace;
                 line.extend_from_slice(name.as_bytes());
                 line.extend_from_slice(if append { b"+=" } else { b"=" });
                 match &data {
@@ -1998,18 +2048,9 @@ impl Shell<'_> {
         // Assignments alone make one trace line; before a command they share
         // a prompt and the command's line repeats it.
         if words.is_empty() && !assign_trace.is_empty() {
-            self.trace_line(&std::mem::take(&mut assign_trace), fds)?;
+            self.trace_line(&std::mem::take(assign_trace), fds)?;
         }
-        Ok(Prepared {
-            assign_trace,
-            exec,
-            words,
-            declaration,
-            reserved_declaration,
-            nullcmd: parts.is_empty(),
-            precommand,
-            login,
-        })
+        Ok(())
     }
     /// Whether the command name stands for an external command.
     pub(super) fn runs_child(&self, words: &[Vec<u8>], precommand: Option<&str>) -> bool {
@@ -2054,10 +2095,16 @@ impl Shell<'_> {
                 }
             }
         }
+        let mut line = words.join(&b' ');
         if !cmd.assign_trace.is_empty() {
-            self.trace_write(&cmd.assign_trace, false, fds)?;
+            if self.runs_child(&cmd.words, cmd.precommand) {
+                // The child that makes these has written the prompt.
+                line.splice(..0, cmd.assign_trace.iter().copied());
+            } else {
+                self.trace_write(&cmd.assign_trace, false, fds)?;
+            }
         }
-        self.trace_line(&words.join(&b' '), fds)
+        self.trace_line(&line, fds)
     }
     pub(super) fn trace_line(&mut self, line: &[u8], fds: &Descriptors) -> Result<()> {
         self.trace_write(line, true, fds)
