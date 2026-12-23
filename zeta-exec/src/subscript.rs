@@ -292,6 +292,8 @@ impl Words<'_> {
     }
 }
 
+const OPERAND_MISSING: &str = "bad math expression: operand expected at end of string";
+
 /// One side of a subscript.
 struct Side<'a> {
     flags: Flags<'a>,
@@ -341,14 +343,25 @@ impl Shell<'_> {
         }
         let mut end = match last {
             Some(last) => {
-                let (flags, expr) = Flags::split(last);
+                let next = params::subscript_range(last);
+                let overlong = next.is_some();
+                let (flags, expr) = Flags::split(next.map_or(last, |(last, _)| last));
                 let side = Side {
                     flags,
                     expr,
                     last: true,
                     alone: false,
                 };
-                self.position(data, &side, fds)?.0
+                let end = self.position(data, &side, fds)?.0;
+                if overlong {
+                    // The parameter as a whole stands for the odd subscript.
+                    return Ok(Reach {
+                        start: 0,
+                        end: -1,
+                        kind: Kind::Range,
+                    });
+                }
+                end
             }
             None => word_end.unwrap_or(start),
         };
@@ -372,11 +385,26 @@ impl Shell<'_> {
     }
 
     fn integer(&mut self, expr: &str, fds: &Descriptors) -> Result<i64> {
+        let (expr, rest) = params::index_expression(expr);
         let text = self.scalar_in_mode(expr, fds, expansion::Mode::HereDoc)?;
         let text = String::from_utf8_lossy(&text);
         // A comma from an expansion ends the expression and makes no range.
         let first = params::subscript_range(&text).map_or(&*text, |(first, _)| first);
-        Ok(self.math_argument(first)?.integer())
+        let Some(rest) = rest else {
+            return Ok(self.math_argument(first)?.integer());
+        };
+        self.scalar_in_mode(rest, fds, expansion::Mode::HereDoc)?;
+        let found = if first.is_empty() {
+            Err(Fault::error(OPERAND_MISSING))
+        } else {
+            self.math_argument(first)
+        };
+        match found {
+            Err(error) if error.message == OPERAND_MISSING => Err(Fault::error(format!(
+                "bad math expression: operand expected at `{rest}'"
+            ))),
+            found => Ok(found?.integer()),
+        }
     }
 
     /// One endpoint, counted from one, and where a word ends.

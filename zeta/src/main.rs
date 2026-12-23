@@ -360,9 +360,9 @@ fn run(
         (false, _) => unreachable!("script operands were handled above"),
     };
     let source = decode_source(&bytes);
-    let ast =
-        parse(&source).map_err(|err| (1, err.diagnostic(&name, &source, !args.is_empty())))?;
     if check || dump {
+        let ast =
+            parse(&source).map_err(|err| (1, err.diagnostic(&name, &source, !args.is_empty())))?;
         inspect(&ast, &source, &name)
     } else {
         let input = if stdin_input || args.len() == 1 {
@@ -371,7 +371,7 @@ fn run(
             zeta_exec::CliInput::Command
         };
         startup
-            .execute(&ast, &source, &name, positional, interactive, input)
+            .execute(&source, &name, positional, interactive, input)
             .map_err(io_error)
     }
 }

@@ -74,7 +74,6 @@ impl FunctionTree {
 
 pub(super) struct FileSyntax {
     pub line: usize,
-    pub preceding_lines: usize,
     pub message: String,
 }
 pub(super) struct CompiledFile {
@@ -136,7 +135,6 @@ impl Shell<'_> {
         }
         let tree = tree.map_err(|e| FileSyntax {
             line: 1 + source[..e.offset].bytes().filter(|&b| b == b'\n').count(),
-            preceding_lines: source[..e.offset].lines().count(),
             message: e.message,
         });
         Ok(CompiledFile { bytes, tree })
@@ -1031,6 +1029,16 @@ pub(crate) fn job_item_text(item: &ListItem<'_>, documents: &Documents) -> Strin
             t.pipeline(pipe);
         }
     })
+}
+
+/// The commands that the shell runs next, on one line and in full.
+pub(crate) fn event_text(script: &Script<'_>) -> (String, String) {
+    let short = job_text(&script.documents, |t| t.list(&script.list));
+    let mut documents = script.documents.iter().map(Some).collect::<Vec<_>>();
+    let mut full = String::new();
+    list_text(&script.list, "\t", 0, &mut documents, &mut full);
+    let full = full.strip_prefix('\n').map(str::to_owned).unwrap_or(full);
+    (short, full)
 }
 
 /// The text of one pipeline as a job.

@@ -951,18 +951,20 @@ pub(super) fn numeric_cmp(a: &[u8], b: &[u8], signed: bool) -> std::cmp::Orderin
 }
 
 pub(super) fn magic(s: &[u8], extended: bool) -> bool {
-    active_magic(s, extended, 0)
+    active_magic(s, extended, false, 0)
 }
-fn active_magic(s: &[u8], extended: bool, mask: u16) -> bool {
+fn active_magic(s: &[u8], extended: bool, ksh: bool, mask: u16) -> bool {
     let mut iter = s.iter().copied().enumerate();
     while let Some((i, c)) = iter.next() {
         if c == b'\\' {
             iter.next();
+        } else if ksh && c == b'(' && i > 0 && b"?*+!@".contains(&s[i - 1]) {
+            return true;
         } else if crate::pattern::disabled(mask, c as char) {
             continue;
-        } else if b"*?[(".contains(&c)
+        } else if b"*?[(|".contains(&c)
             || c == b'<' && zeta_lex::numeric_glob_len(&s[i..]).is_some()
-            || extended && (b"#^".contains(&c) || c == b'~' && i > 0 && i + 1 < s.len())
+            || extended && b"#^".contains(&c)
         {
             return true;
         }
@@ -1125,7 +1127,11 @@ impl Shell<'_> {
             ext,
             self.options.contains_id(opt!("kshglob")),
         );
-        if start.is_none() && !active_magic(&source, ext, self.disabled.patterns) {
+        let inactive = self.inactive_patterns();
+        let ksh = self.options.contains_id(opt!("kshglob"));
+        if (start.is_none() || crate::pattern::disabled(inactive, '('))
+            && !active_magic(&source, ext, ksh, inactive)
+        {
             out.push(bytes);
             return Ok(());
         }
@@ -1335,7 +1341,7 @@ impl Shell<'_> {
     ) -> std::result::Result<Vec<GlobMatch>, ScanError> {
         let sections = exclusions(
             source,
-            ext && !crate::pattern::disabled(self.disabled.patterns, '~'),
+            ext && !crate::pattern::disabled(self.inactive_patterns(), '~'),
         );
         let mut source = sections[0];
         let mut native_flags = Flags::filename();
@@ -1351,8 +1357,8 @@ impl Shell<'_> {
         };
         let flag_end = |part: &[u8]| {
             if ext
-                && !crate::pattern::disabled(self.disabled.patterns, '(')
-                && !crate::pattern::disabled(self.disabled.patterns, '#')
+                && !crate::pattern::disabled(self.inactive_patterns(), '(')
+                && !crate::pattern::disabled(self.inactive_patterns(), '#')
                 && (part.starts_with(b"(#") || native_flags.ksh && part.starts_with(b"@(#"))
             {
                 part.iter().position(|&b| b == b')')
@@ -1410,7 +1416,7 @@ impl Shell<'_> {
             .filter(|s| !s.is_empty())
             .collect();
         let mut segments = vec![];
-        let stars = !crate::pattern::disabled(self.disabled.patterns, '*');
+        let stars = !crate::pattern::disabled(self.inactive_patterns(), '*');
         let short = self.options.contains_id(opt!("globstarshort"));
         for (i, mut part) in parts.iter().copied().enumerate() {
             if stars && part.starts_with(b"**") {

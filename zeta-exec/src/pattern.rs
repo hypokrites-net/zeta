@@ -169,6 +169,16 @@ pub(crate) struct Pattern {
 pub(super) const OPERATORS: [&str; 15] = [
     "|", "~", "(", "?", "*", "[", "<", "^", "#", "?(", "*(", "+(", "!(", r"\!(", "@(",
 ];
+
+impl Runtime {
+    /// The pattern operators that `disable -p` or an option turns off.
+    /// SH_GLOB leaves a bare parenthesis literal.
+    pub(super) fn inactive_patterns(&self) -> u16 {
+        let bare_group = self.options.contains_id(opt!("shglob"));
+        self.disabled.patterns | u16::from(bare_group) << 2
+    }
+}
+
 pub(super) fn disabled(mask: u16, c: char) -> bool {
     mask != 0
         && OPERATORS[..9]
@@ -1189,7 +1199,7 @@ impl Pattern {
         // Dynamic character classes embed the current IFS or WORDCHARS. Other
         // named classes are static and can reuse their compiled patterns.
         let Some(shell) = shell.filter(|sh| {
-            sh.disabled.patterns == 0 && source.len() <= 1024 && !has_dynamic_class(source)
+            sh.inactive_patterns() == 0 && source.len() <= 1024 && !has_dynamic_class(source)
         }) else {
             return Self::parse(source, extended, flags, shell);
         };
@@ -1205,7 +1215,7 @@ impl Pattern {
     fn parse(source: &[u8], extended: bool, flags: Flags, shell: Option<&Runtime>) -> Result<Self> {
         key_span!(PatternCompile);
         let mut parser = Parser {
-            disabled: shell.map_or(0, |sh| sh.disabled.patterns),
+            disabled: shell.map_or(0, Runtime::inactive_patterns),
             shell,
             chars: chars(source),
             at: 0,

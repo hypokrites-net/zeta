@@ -4,7 +4,9 @@ mod correction;
 mod tests;
 use super::*;
 use history::{Action, Expansion, History, Settings};
+use script_file::{EventSource, incomplete_syntax, recovery_end};
 use std::{ffi::OsStr, path::Path};
+use zeta_parse::DecodedSource;
 
 pub enum InputResult {
     Complete,
@@ -23,12 +25,33 @@ static EMPTY: Script<'static> = Script {
     documents: Vec::new(),
 };
 
-fn incomplete_event(bytes: &[u8], source: &str, parsed: &zeta_parse::Result<Script<'_>>) -> bool {
+fn incomplete_event(
+    bytes: &[u8],
+    source: &DecodedSource<'_>,
+    options: zeta_parse::Options,
+    parsed: &zeta_parse::Result<Script<'_>>,
+) -> bool {
     continued_line(bytes)
         || match parsed {
-            Ok(ast) => ast.documents.iter().any(|doc| !doc.terminated),
+            Ok(ast) => {
+                ast.documents.iter().any(|doc| !doc.terminated)
+                    || source.ends_with('\n') && ends_inside_event(source, options)
+            }
             Err(err) => incomplete_syntax(source, err),
         }
+}
+
+/// Whether the last command of a text that parses could still go on, as after
+/// `||` or `function name`.
+fn ends_inside_event(source: &DecodedSource<'_>, options: zeta_parse::Options) -> bool {
+    let mut rest: &str = source;
+    while let Ok(event) = zeta_parse::parse_event(rest, source.encoding(), options) {
+        rest = &rest[event.end..];
+        if rest.is_empty() {
+            return !event.newline;
+        }
+    }
+    false
 }
 
 fn continued_line(bytes: &[u8]) -> bool {
@@ -36,46 +59,7 @@ fn continued_line(bytes: &[u8]) -> bool {
     line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
-fn incomplete_syntax(source: &str, err: &zeta_parse::Error) -> bool {
-    err.offset >= source.trim_end().len()
-        || err.message.starts_with("unmatched")
-        || err.message.starts_with("closing")
-}
-
-fn recovery_end(text: &str, err: &zeta_parse::Error) -> usize {
-    if err.message == "parse error near `\\n'" && text[..err.offset].ends_with('\n') {
-        return err.offset;
-    }
-    text[err.offset..]
-        .find('\n')
-        .map_or(text.len(), |n| err.offset + n + 1)
-}
-
-struct EventSource<'a>(&'a str, SourceEncoding);
-
-impl ParseSource for EventSource<'_> {
-    fn source(&self) -> (&str, SourceEncoding) {
-        (self.0, self.1)
-    }
-}
-
-impl<'a> EventSource<'a> {
-    fn parse_event(
-        &self,
-        options: zeta_parse::Options,
-        raw_end: Option<usize>,
-    ) -> zeta_parse::Result<(Script<'_>, &'a str, usize)> {
-        if let Some(end) = raw_end {
-            parse_file_input(|| zeta_parse::parse_with(self, options))
-                .map(|script| (script, self.0, end))
-        } else {
-            parse_file_input(|| zeta_parse::parse_event(self.0, self.1, options))
-                .map(|event| (event.script, &self.0[..event.end], event.end))
-        }
-    }
-}
-
-fn parse_file_input<T>(parse: impl FnOnce() -> T) -> T {
+pub(super) fn parse_file_input<T>(parse: impl FnOnce() -> T) -> T {
     cache::FILE_PARSES.set(cache::file_parse_count() + 1);
     parse()
 }
@@ -95,14 +79,13 @@ impl Shell<'_> {
                 return Ok(());
             }
         };
-        let bytes = if compiled.is_some() {
-            Vec::new()
-        } else {
+        let mut text = ScriptText::new(Vec::new());
+        if compiled.is_none() {
             let Ok(file) = std::fs::File::open(native) else {
                 return Ok(());
             };
-            zeta_lex::normalize_script(zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES)?)
-        };
+            text = ScriptText::open(file)?;
+        }
         let outer = std::mem::take(&mut self.eval_context);
         let line = self.line;
         let context = if compiled.is_some() {
@@ -112,7 +95,11 @@ impl Shell<'_> {
         };
         let (result, _) = self.with_file_context(context, &label, None, |shell| {
             let Some(tree) = compiled else {
-                return shell.read_rc_events(&bytes, &label, fds);
+                let end = shell.run_file(&mut text, None, &label, fds)?;
+                if !end.executed && !end.failed {
+                    shell.last = 0;
+                }
+                return Ok(());
             };
             let revision = shell.fd_revision;
             let options = shell.parser_options();
@@ -134,88 +121,13 @@ impl Shell<'_> {
         result
     }
 
-    fn read_rc_events(
-        &mut self,
-        bytes: &[u8],
-        label: &str,
-        fds: &mut Descriptors,
-    ) -> io::Result<()> {
-        let decoded = zeta_parse::decode_source(bytes);
-        let mut remaining: &str = &decoded;
-        let encoding = decoded.encoding();
-        let mut first_line = 1;
-        let mut executed = false;
-        while !remaining.is_empty() {
-            let options = self.parser_options();
-            let expanded = match self.expand_event(remaining, encoding, options, first_line) {
-                Ok(expanded) => expanded,
-                Err(err) => {
-                    writeln!(
-                        platform::file(fds, 2)?,
-                        "{label}:{first_line}: {}",
-                        err.message
-                    )?;
-                    self.last = err.code;
-                    return Ok(());
-                }
-            };
-            let input = EventSource(
-                expanded.as_ref().map_or(remaining, |(text, _)| text),
-                encoding,
-            );
-            let event = input.parse_event(options, expanded.as_ref().map(|(_, end)| *end));
-            let (script, text, end) = match event {
-                Ok(event) => event,
-                Err(err) => {
-                    let text = expanded.as_ref().map_or(remaining, |(text, _)| text);
-                    let line = first_line + text[..err.offset].matches('\n').count();
-                    writeln!(platform::file(fds, 2)?, "{label}:{line}: {}", err.message)?;
-                    return Ok(());
-                }
-            };
-            if !script.list.is_empty() {
-                executed = true;
-                let revision = self.fd_revision;
-                if let Err(err) = self.evaluate_script(
-                    &script,
-                    &EventSource(text, encoding),
-                    label,
-                    fds,
-                    Some(first_line),
-                    options,
-                ) {
-                    writeln!(
-                        platform::file(fds, 2)?,
-                        "{label}:{first_line}: {}",
-                        err.message
-                    )?;
-                    self.last = err.code;
-                }
-                self.update_descriptors(revision, fds);
-                if self.jump.is_some() {
-                    break;
-                }
-            }
-            first_line += remaining[..end].matches('\n').count();
-            remaining = &remaining[end..];
-        }
-        if !executed {
-            self.last = 0;
-        }
-        Ok(())
-    }
-
-    fn expand_event(
+    pub(super) fn expand_event(
         &self,
         source: &str,
         encoding: SourceEncoding,
         options: zeta_parse::Options,
         line: usize,
     ) -> Result<Option<(String, usize)>> {
-        if !self.has_aliases(source) {
-            return Ok(None);
-        }
-
         // Expansion can supply grammar tokens. Give the scanner a bounded
         // prefix and grow it geometrically if those tokens span more lines.
         let mut end = 0;
@@ -527,6 +439,35 @@ impl Shell<'_> {
         }
     }
 
+    /// Tell the preexec functions about the commands that run next: the line
+    /// from the history, a short text and the full text.
+    pub(super) fn preexec(
+        &mut self,
+        line: &[u8],
+        script: &Script<'_>,
+        encoding: SourceEncoding,
+        fds: &Descriptors,
+    ) {
+        if !self.functions.contains_key(b"preexec".as_slice())
+            && !self.variables.contains_key("preexec_functions")
+        {
+            return;
+        }
+        let (short, full) = functions::event_text(script);
+        self.run_hook(
+            "preexec",
+            &[
+                line.to_vec(),
+                word::bytes(&short, encoding),
+                word::bytes(&full, encoding),
+            ],
+            fds,
+        );
+        if self.jump.is_some_and(|jump| !jump.exits()) {
+            self.jump = None;
+        }
+    }
+
     pub(super) fn run_hook(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) {
         // sched and watch run from this hook, ahead of the user's precmd functions.
         if name == "precmd" {
@@ -544,7 +485,7 @@ impl Shell<'_> {
         for hook in hooks {
             if self.functions.contains_key(&hook) {
                 match self.call_function(&hook, args, fds) {
-                    Ok(0) if self.jump.is_none() => {}
+                    Ok(_) if self.jump.is_none() => {}
                     Ok(_) => break,
                     Err(error) => {
                         self.report(error, fds, None);
@@ -652,85 +593,46 @@ impl Interactive {
         if self.exited() {
             return Ok(());
         }
-        let start = file.stream_position()?;
-        let raw = zeta_lex::read_bounded(&mut file, zeta_lex::MAX_SOURCE_BYTES)?;
-        let crlf = raw.windows(2).any(|pair| pair == b"\r\n");
-        let normalized;
-        let bytes = if crlf {
-            normalized = raw
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &b)| (b != b'\r' || raw.get(i + 1) != Some(&b'\n')).then_some(b))
-                .collect::<Vec<_>>();
-            normalized.as_slice()
-        } else {
-            raw.as_slice()
-        };
-        let decoded = zeta_parse::decode_source(bytes);
-        let encoding = decoded.encoding();
-        let mut remaining: &str = &decoded;
-        let mut raw_offset = 0;
-        let mut line = 1;
-        while !remaining.is_empty() && !self.exited() {
+        let mut text = ScriptText::standard_input(&file)?;
+        while !self.exited()
+            && let Some(upcoming) = text.upcoming()
+        {
+            let encoding = text.encoding();
+            let source: &str = &upcoming;
             let options = self.shell.parser_options();
-            let expanded = match self.shell.expand_event(remaining, encoding, options, line) {
-                Ok(expanded) => expanded,
+            let line = text.line();
+            let mut reading = match self
+                .shell
+                .read_event(source, encoding, line, &mut text.watch)
+            {
+                Ok(reading) => reading,
                 Err(err) => {
                     self.shell.last = self.shell.report_at(err, &self.fds, line);
                     return Ok(());
                 }
             };
-            let input = EventSource(
-                expanded.as_ref().map_or(remaining, |(text, _)| text),
-                encoding,
-            );
-            let parsed = input.parse_event(options, expanded.as_ref().map(|(_, end)| *end));
-            let end = match &parsed {
-                Ok((_, _, end)) => *end,
-                Err(_) if let Some((_, end)) = expanded.as_ref() => *end,
-                Err(err) => recovery_end(remaining, err),
-            };
-            let event = &remaining[..end];
-            let lines = event.matches('\n').count();
-            raw_offset += if crlf {
-                // The parser stops on a physical newline or at EOF.
-                if end == remaining.len() {
-                    raw.len() - raw_offset
-                } else {
-                    raw[raw_offset..]
-                        .split_inclusive(|&b| b == b'\n')
-                        .take(lines)
-                        .map(<[u8]>::len)
-                        .sum()
-                }
-            } else if encoding == SourceEncoding::Utf8 {
-                end
-            } else {
-                event.chars().count()
-            };
-            let position = start + raw_offset as u64;
+            let (parsed, input, length) = reading.event(source);
+            if text.follow(length) {
+                continue;
+            }
+            self.shell
+                .show_input(&source[..length], encoding, &self.fds);
+            text.advance(length);
+            let position = text.position();
             file.seek(SeekFrom::Start(position))?;
             match parsed {
-                Ok((script, text, _)) => {
-                    if matches!(
-                        self.run_script_event(
-                            &script,
-                            &EventSource(text, encoding),
-                            line,
-                            options
-                        )?,
-                        InputResult::Exit
-                    ) {
+                Ok(script) => {
+                    let input = EventSource(input, encoding);
+                    let result = self.run_script_event(&script, &input, line, options)?;
+                    if matches!(result, InputResult::Exit) {
                         return Ok(());
                     }
                 }
-                Err(err) => self.report_stdin_syntax(&err)?,
+                Err(err) => self.report_stdin_syntax(&err, input)?,
             }
-            line += lines;
-            remaining = &remaining[end..];
             if file.stream_position()? != position {
                 // A command consumed its own input from the same descriptor.
-                return self.read_streaming_script_input(file, line);
+                return self.read_streaming_script_input(file, text.line());
             }
         }
         Ok(())
@@ -745,11 +647,18 @@ impl Interactive {
         let mut reader = io::BufReader::with_capacity(1, file);
         let mut buffer = Vec::new();
         while !self.exited() {
+            let read = buffer.len();
             let count = reader.read_until(b'\n', &mut buffer)?;
             if count == 0 && buffer.is_empty() {
                 break;
             }
-            if buffer.ends_with(b"\r\n") {
+            self.shell.show_input(
+                &String::from_utf8_lossy(&buffer[read..]),
+                SourceEncoding::Utf8,
+                &self.fds,
+            );
+            // As normalize_script does for a file.
+            if cfg!(windows) && buffer.ends_with(b"\r\n") {
                 buffer.truncate(buffer.len() - 2);
                 buffer.push(b'\n');
             }
@@ -783,13 +692,13 @@ impl Interactive {
         let source = zeta_parse::decode_source(&input);
         let options = self.shell.parser_options();
         let parsed = zeta_parse::parse_with(&source, options);
-        if !eof && incomplete_event(bytes, &source, &parsed) {
+        if !eof && incomplete_event(bytes, &source, options, &parsed) {
             return Ok(InputResult::Continue);
         }
         let script = match parsed {
             Ok(ast) => ast,
             Err(e) => {
-                self.report_stdin_syntax(&e)?;
+                self.report_stdin_syntax(&e, &source)?;
                 return Ok(if eof {
                     InputResult::Exit
                 } else {
@@ -800,8 +709,9 @@ impl Interactive {
         self.run_script_event(&script, &source, first_line, options)
     }
 
-    fn report_stdin_syntax(&mut self, error: &zeta_parse::Error) -> io::Result<()> {
-        writeln!(platform::file(&self.fds, 2)?, "zsh: {}", error.message)?;
+    fn report_stdin_syntax(&mut self, error: &zeta_parse::Error, text: &str) -> io::Result<()> {
+        let report = error.report("zsh", text, None, true);
+        writeln!(platform::file(&self.fds, 2)?, "{report}")?;
         if self.shell.last == 0 {
             self.shell.last = 1;
         }
@@ -820,6 +730,12 @@ impl Interactive {
             return Ok(InputResult::Complete);
         }
         let revision = self.shell.fd_revision;
+        self.shell
+            .preexec(b"", script, source.source().1, &self.fds);
+        self.shell.update_descriptors(revision, &mut self.fds);
+        if self.exited() {
+            return Ok(InputResult::Exit);
+        }
         if let Err(e) =
             self.shell
                 .evaluate_script(script, source, "zsh", &self.fds, Some(first_line), options)
@@ -829,7 +745,10 @@ impl Interactive {
         }
         self.shell.update_descriptors(revision, &mut self.fds);
         Ok(
-            if self.exited() || self.shell.options.contains_id(opt!("singlecommand")) {
+            if self.exited()
+                || self.shell.jump == Some(Jump::Return)
+                || self.shell.options.contains_id(opt!("singlecommand"))
+            {
                 InputResult::Exit
             } else {
                 InputResult::Complete
@@ -923,7 +842,6 @@ impl Interactive {
         let mut shell = Shell {
             script: &EMPTY,
             source: "",
-            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),
@@ -1171,11 +1089,7 @@ impl Interactive {
         }
         display(None)?;
         let revision = sh.fd_revision;
-        sh.run_hook(
-            "preexec",
-            &[line.to_vec(), line.to_vec(), line.to_vec()],
-            &self.fds,
-        );
+        sh.preexec(&line, &script, source.encoding(), &self.fds);
         sh.update_descriptors(revision, &mut self.fds);
         if matches!(sh.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             return Ok(InputResult::Exit);
@@ -1183,7 +1097,6 @@ impl Interactive {
         let mut nested = Shell {
             script: &script,
             source: &source,
-            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: options,
@@ -1370,17 +1283,15 @@ impl SessionOptions {
         Ok(())
     }
 
-    /// Run a command or script in the standalone CLI process.
+    /// Run the command string of the standalone CLI process.
     pub fn execute(
         self,
-        script: &Script<'_>,
-        source: &impl ParseSource,
+        source: &zeta_parse::DecodedSource<'_>,
         name: &str,
         args: &[std::ffi::OsString],
         interactive: bool,
         input: CliInput,
     ) -> io::Result<i32> {
-        let (src, encoding) = source.source();
         let process_name = (self.command_stdin
             || matches!(input, CliInput::Stdin | CliInput::CommandWithProcessName))
         .then(|| self.process_name.clone().or_else(|| env::args_os().next()))
@@ -1392,9 +1303,10 @@ impl SessionOptions {
             args,
         );
         let input_parameter = match input {
-            CliInput::Command | CliInput::CommandWithProcessName => {
-                Some(("ZSH_EXECUTION_STRING", word::bytes(src, encoding)))
-            }
+            CliInput::Command | CliInput::CommandWithProcessName => Some((
+                "ZSH_EXECUTION_STRING",
+                word::bytes(source, source.encoding()),
+            )),
             CliInput::Script => Some(("ZSH_SCRIPT", name.as_bytes().to_vec())),
             CliInput::Stdin => None,
         };
@@ -1406,8 +1318,7 @@ impl SessionOptions {
         if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
             state.eval_context = vec!["cmdarg".into()];
         }
-        Self::finish_cli(
-            script,
+        Self::finish_command(
             source,
             name,
             interactive,
@@ -1488,25 +1399,16 @@ impl SessionOptions {
             .into_iter()
             .flat_map(env::split_paths);
         let path = commands::script_path(&state.cwd, file, search_path).ok_or_else(missing)?;
-        let bytes = zeta_parse::read_script(&path).map_err(|_| missing())?;
-        let source = zeta_parse::decode_source(&bytes);
-        let options = state.parser_options();
-        let script = zeta_parse::parse_with(&source, options)
-            .map_err(|e| (1, e.diagnostic(&name, &source, true)))?;
+        let file = std::fs::File::open(&path).map_err(|_| missing())?;
+        let mut text = ScriptText::open(file).map_err(|_| missing())?;
         if let Some(inspect) = inspect {
+            let source = text.decoded();
+            let options = state.parser_options();
+            let script = zeta_parse::parse_with(&source, options)
+                .map_err(|e| (1, e.diagnostic(&name, &source, true)))?;
             return inspect(&script, &source, &name);
         }
-        state.file_input = true;
-        Self::finish_cli(
-            &script,
-            &source,
-            &name,
-            interactive,
-            &mut state,
-            fds,
-            Path::new("/etc"),
-        )
-        .map_err(io_error)
+        Self::finish_file(&mut text, &name, &mut state, fds, Path::new("/etc")).map_err(io_error)
     }
 
     pub(super) fn start_cli<T>(
@@ -1522,7 +1424,6 @@ impl SessionOptions {
         let mut shell = Shell {
             script: &EMPTY,
             source: "",
-            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),
@@ -1580,6 +1481,97 @@ impl SessionOptions {
         Ok(())
     }
 
+    /// Run a script file and end the shell.
+    pub(super) fn finish_file(
+        text: &mut ScriptText,
+        name: &str,
+        state: &mut Runtime,
+        mut fds: Descriptors,
+        etc: &Path,
+    ) -> io::Result<i32> {
+        state.file_input = true;
+        let mut shell = Shell {
+            script: &EMPTY,
+            source: "",
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding: SourceEncoding::Utf8,
+            name,
+            state: ShellState::Borrowed(state),
+            widget_refresh: None,
+        };
+        if !shell.exits() {
+            let end = shell.run_file(text, None, name, &mut fds)?;
+            if end.failed && shell.last == 0 {
+                shell.last = 1;
+            }
+        }
+        shell.end_input();
+        shell.end_cli(fds, etc)
+    }
+
+    /// Run a command string and end the shell. The startup files have settled
+    /// the options and aliases that count for the whole text.
+    pub(super) fn finish_command(
+        source: &zeta_parse::DecodedSource<'_>,
+        name: &str,
+        interactive: bool,
+        state: &mut Runtime,
+        fds: Descriptors,
+        etc: &Path,
+    ) -> io::Result<i32> {
+        if matches!(state.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+            return Self::finish_cli(&EMPTY, "", name, interactive, state, fds, etc);
+        }
+        let encoding = source.encoding();
+        let shell = Shell {
+            script: &EMPTY,
+            source: "",
+            line_index: None,
+            first_line: 1,
+            parse_options: Default::default(),
+            encoding,
+            name,
+            state: ShellState::Borrowed(state),
+            widget_refresh: None,
+        };
+        if shell.options.contains_id(opt!("verbose")) {
+            shell.show_input(&format!("{}\n", &**source), encoding, &fds);
+        }
+        let expanded = if shell.has_aliases(source) {
+            alias_scan::expand(&shell, source, encoding, (name, 1))
+        } else {
+            Ok(None)
+        };
+        let options = shell.parser_options();
+        let failure = match expanded {
+            Ok(expanded) => {
+                let input = EventSource(expanded.as_deref().unwrap_or(source), encoding);
+                match zeta_parse::parse_with(&input, options) {
+                    Ok(script) => {
+                        return Self::finish_cli(
+                            &script,
+                            &input,
+                            name,
+                            interactive,
+                            state,
+                            fds,
+                            etc,
+                        );
+                    }
+                    Err(error) => error.diagnostic(name, input.0, true),
+                }
+            }
+            Err(error) => format!("{name}:1: {}", error.message),
+        };
+        if let Ok(mut err) = platform::file(&fds, 2) {
+            let _ = writeln!(err, "{failure}");
+        }
+        state.last = 1;
+        Self::finish_cli(&EMPTY, "", name, interactive, state, fds, etc)
+    }
+
     fn finish_cli(
         script: &Script<'_>,
         source: &(impl ParseSource + ?Sized),
@@ -1591,13 +1583,12 @@ impl SessionOptions {
     ) -> io::Result<i32> {
         // Noninteractive shells never source logout files.
         if !interactive {
-            return Ok(run(script, source, name, state, fds).last);
+            return Ok(run_with(script, source, name, state, fds, false).last);
         }
         let (src, encoding) = source.source();
         let mut shell = Shell {
             script,
             source: src,
-            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: Default::default(),
@@ -1606,32 +1597,62 @@ impl SessionOptions {
             state: ShellState::Borrowed(state),
             widget_refresh: None,
         };
-        let script_file = shell.file_input;
-        if !matches!(shell.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
+        if !script.list.is_empty() && !shell.exits() {
             let revision = shell.fd_revision;
-            let result = if shell.has_aliases(src) {
-                shell.evaluate(&word::bytes(src, encoding), name, &fds)
-            } else {
-                shell.evaluate_script(script, source, name, &fds, Some(1), shell.parser_options())
-            };
+            let result =
+                shell.evaluate_script(script, source, name, &fds, Some(1), shell.parser_options());
             shell.last = match result {
                 Ok(status) => status,
                 Err(err) => shell.report_at(err, &fds, 1),
             };
             shell.update_descriptors(revision, &mut fds);
         }
-        if script_file {
-            shell.end_input();
-        }
-        shell.exit_files(&mut fds, etc)?;
-        shell.hangup_jobs(&fds);
+        shell.end_cli(fds, etc)
+    }
+}
+
+impl Shell<'_> {
+    pub(super) fn exits(&self) -> bool {
+        self.jump.is_some_and(Jump::exits)
+    }
+
+    fn end_cli(&mut self, mut fds: Descriptors, etc: &Path) -> io::Result<i32> {
+        self.exit_files(&mut fds, etc)?;
+        self.hangup_jobs(&fds);
         drop(fds);
-        Ok(if shell.close_redirections().is_err() {
+        Ok(if self.close_redirections().is_err() {
             1
         } else {
-            shell.last
+            self.last
         })
     }
+}
+
+/// Run `source` as the script file `name`.
+#[cfg(test)]
+pub(crate) fn run_script(source: &str, name: &str, state: &mut Runtime, fds: Descriptors) -> i32 {
+    let mut text = ScriptText::new(source.as_bytes().to_vec());
+    SessionOptions::finish_file(&mut text, name, state, fds, Path::new("no-etc")).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn run_script_file(
+    file: std::fs::File,
+    name: &str,
+    state: &mut Runtime,
+    fds: Descriptors,
+) -> i32 {
+    let mut text = ScriptText::open(file).unwrap();
+    SessionOptions::finish_file(&mut text, name, state, fds, Path::new("no-etc")).unwrap()
+}
+
+/// Run `source` as `zsh -c` does.
+#[cfg(test)]
+pub(crate) fn run_command(source: &str, name: &str, state: &mut Runtime, fds: Descriptors) -> i32 {
+    state.eval_context = vec!["cmdarg".into()];
+    let source = zeta_parse::decode_source(source.as_bytes());
+    let etc = Path::new("no-etc");
+    SessionOptions::finish_command(&source, name, false, state, fds, etc).unwrap()
 }
 
 #[cfg(test)]

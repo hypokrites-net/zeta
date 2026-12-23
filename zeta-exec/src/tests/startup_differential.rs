@@ -159,7 +159,6 @@ fn check(case: Case<'_>, expected: Outcome) {
         session.close_at(&etc).unwrap()
     } else {
         let source = zeta_parse::decode_source(case.body.as_bytes());
-        let script = zeta_parse::parse(&source).unwrap();
         let stdin = startup.command_stdin;
         let mut fds = session.fds;
         let mut shell = session.shell;
@@ -181,17 +180,13 @@ fn check(case: Case<'_>, expected: Outcome) {
         if matches!(input, CliInput::Command | CliInput::CommandWithProcessName) {
             shell.eval_context = vec!["cmdarg".into()];
         }
-        shell.file_input = input == CliInput::Script;
-        SessionOptions::finish_cli(
-            &script,
-            &source,
-            name,
-            interactive,
-            &mut shell.state,
-            fds,
-            &etc,
-        )
-        .unwrap()
+        let state = &mut shell.state;
+        if input == CliInput::Script {
+            let mut text = ScriptText::new(case.body.as_bytes().to_vec());
+            SessionOptions::finish_file(&mut text, name, state, fds, &etc).unwrap()
+        } else {
+            SessionOptions::finish_command(&source, name, interactive, state, fds, &etc).unwrap()
+        }
     };
     let capture = |fd| {
         let mut file = platform::file(&fds, fd).unwrap();
@@ -447,7 +442,12 @@ fn startup_reads_a_large_event_and_many_short_events_in_linear_work() {
         let before = cache::file_parse_count();
         session
             .shell
-            .read_rc_events(input.as_bytes(), "startup", &mut fds)
+            .run_file(
+                &mut ScriptText::new(input.into_bytes()),
+                None,
+                "startup",
+                &mut fds,
+            )
             .unwrap();
         assert_eq!(session.shell.last, 0);
         let parses = cache::file_parse_count() - before;
@@ -467,12 +467,12 @@ fn redirected_stdin_uses_the_event_reader_and_keeps_crlf_out_of_commands() {
     let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     session.shell.options.remove_id(opt!("interactive"));
     let mut input = platform::file(&fds, 0).unwrap();
-    write!(
-        input,
-        "() {{\r\n{}}}\r\nprint -- $LINENO\r\n",
-        ":\r\n".repeat(2_000)
-    )
-    .unwrap();
+    // Only Windows drops the carriage returns, see the next test.
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    let script = format!("() {{\n{}}}\nprint -- $LINENO\n", ":\n".repeat(2_000));
+    input
+        .write_all(script.replace('\n', newline).as_bytes())
+        .unwrap();
     input.rewind().unwrap();
     let before = cache::file_parse_count();
     session.read_script_input().unwrap();
@@ -483,6 +483,38 @@ fn redirected_stdin_uses_the_event_reader_and_keeps_crlf_out_of_commands() {
     let mut result = String::new();
     stdout.read_to_string(&mut result).unwrap();
     assert_eq!(result, "2003\n");
+}
+
+#[test]
+fn a_carriage_return_on_standard_input_belongs_to_the_word_outside_windows() {
+    let expected = if cfg!(windows) {
+        "a\nb\n"
+    } else {
+        "a\r\nb\r\n"
+    };
+    for piped in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut fds: Descriptors = (0..3)
+            .map(|fd| (fd, Some(Arc::new(tempfile().unwrap()))))
+            .collect();
+        if piped {
+            let (read, mut write) = platform::pipe().unwrap();
+            write.write_all(b"echo a\r\necho b\r\n").unwrap();
+            fds.insert(0, Some(Arc::new(read)));
+        } else {
+            let mut input = platform::file(&fds, 0).unwrap();
+            input.write_all(b"echo a\r\necho b\r\n").unwrap();
+            input.rewind().unwrap();
+        }
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        session.shell.options.remove_id(opt!("interactive"));
+        session.read_script_input().unwrap();
+        let mut stdout = platform::file(&fds, 1).unwrap();
+        stdout.rewind().unwrap();
+        let mut result = String::new();
+        stdout.read_to_string(&mut result).unwrap();
+        assert_eq!(result, expected, "piped: {piped}");
+    }
 }
 
 #[test]

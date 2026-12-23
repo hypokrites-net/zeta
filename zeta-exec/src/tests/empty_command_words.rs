@@ -47,7 +47,6 @@ fn empty_loops_preserve_the_interrupt_status() {
         let mut shell = Shell {
             script: &script,
             source,
-            script_aliases: None,
             line_index: None,
             first_line: 1,
             parse_options: state.parser_options(),
