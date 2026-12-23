@@ -173,7 +173,14 @@ impl Variables {
         self.put(name, Arc::new(value)).map(Arc::unwrap_or_clone)
     }
     /// Give a preset `FPATH` an entry like that of any parameter.
+    #[inline]
     fn store_preset(&mut self, name: &str) {
+        if name == "FPATH" {
+            self.store_fpath(name);
+        }
+    }
+    #[cold]
+    fn store_fpath(&mut self, name: &str) {
         if let Some(preset) = self.0.as_ref().and_then(|table| table.preset(name)) {
             let value = preset.parameter().1.clone();
             self.put(name.to_owned(), value);

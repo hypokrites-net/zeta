@@ -769,6 +769,7 @@ impl<'s> Evaluator<'_, 's> {
         }
     }
 
+    #[inline(never)]
     fn reach_element(&mut self, place: &Place, index: &Index, read: bool) -> Option<Reached> {
         let (exists, association) = match self.shell.variables.get(&place.name) {
             Some(p) if place.plain && p.stands_alone() => {
@@ -829,6 +830,7 @@ impl<'s> Evaluator<'_, 's> {
         text.into()
     }
 
+    #[inline(never)]
     fn call(&mut self, call: &Call) -> Outcome {
         let name = &*call.name;
         let text = self.text(&call.text);
@@ -919,6 +921,11 @@ impl<'s> Evaluator<'_, 's> {
                 };
             }
         }
+        self.read_other(place, reached)
+    }
+
+    #[inline(never)]
+    fn read_other(&mut self, place: &Place, reached: Reached) -> Outcome {
         let target = self.target(place, reached);
         let forced = self.shell.options.contains_id(opt!("forcefloat"));
         let result = match self.shell.read_place(&target) {
@@ -943,6 +950,11 @@ impl<'s> Evaluator<'_, 's> {
         {
             return if read { value } else { stored.into() };
         }
+        self.write_other(place, reached, n, read)
+    }
+
+    #[inline(never)]
+    fn write_other(&mut self, place: &Place, reached: Reached, n: Number, read: bool) -> Outcome {
         let reached = match reached {
             Reached::Nothing => match self.reach(place, false) {
                 Some(reached) => reached,
@@ -972,6 +984,11 @@ impl<'s> Evaluator<'_, 's> {
                 return n.into();
             }
         }
+        self.apply_other(op, left, right)
+    }
+
+    #[inline(never)]
+    fn apply_other(&mut self, op: Op, left: Outcome, right: Outcome) -> Outcome {
         let result = left.number().binary(op.text(), right.number());
         self.outcome(result)
     }
@@ -1050,15 +1067,7 @@ impl<'s> Evaluator<'_, 's> {
                 let test = some!(self.eval(test)).truth();
                 self.eval(if test { yes } else { no })
             }
-            Node::Sequence(left, right) => {
-                if let Node::Value(place) = &**left {
-                    let right = some!(self.right(right, place));
-                    some!(self.eval(left));
-                    return right;
-                }
-                some!(self.eval(left));
-                self.eval(right)
-            }
+            Node::Sequence(left, right) => self.sequence(left, right),
             Node::Set(place, value) => {
                 let n = some!(self.eval(value));
                 let reached = reach!(place, false);
@@ -1075,22 +1084,46 @@ impl<'s> Evaluator<'_, 's> {
                     self.write(place, reached, n, true)
                 }
             }
-            Node::UpdateLogic(and, place, value) => {
-                let reached = reach!(place, true);
-                let left = some!(self.read(place, reached));
-                let n = self.logic(*and, left, value);
-                self.write(place, reached, n, true)
-            }
+            Node::UpdateLogic(and, place, value) => self.update_logic(*and, place, value),
         }
+    }
+
+    #[inline(never)]
+    fn sequence(&mut self, left: &Node, right: &Node) -> Outcome {
+        if let Node::Value(place) = left {
+            let right = some!(self.right(right, place));
+            some!(self.eval(left));
+            return right;
+        }
+        some!(self.eval(left));
+        self.eval(right)
+    }
+
+    #[inline(never)]
+    fn update_logic(&mut self, and: bool, place: &Place, value: &Node) -> Outcome {
+        let Some(reached) = self.reach(place, true) else {
+            return FAILURE;
+        };
+        let left = some!(self.read(place, reached));
+        let n = self.logic(and, left, value);
+        self.write(place, reached, n, true)
     }
 
     /// The right side of an operator whose left side is read after it. zsh
     /// forgets that a parameter could not be read when a subscript follows.
+    #[inline]
     fn right(&mut self, right: &Node, left: &Place) -> Outcome {
+        if left.index.is_none() {
+            return self.eval(right);
+        }
+        self.right_of_index(right, left)
+    }
+
+    #[inline(never)]
+    fn right_of_index(&mut self, right: &Node, left: &Place) -> Outcome {
         let value = self.eval(right);
         if value.kind == FAILED
             && matches!(right, Node::Value(_))
-            && left.index.is_some()
             && self.shell.get(&left.name).is_some()
         {
             let fault = self.fault.take().expect("a failed evaluation has a fault");
@@ -1122,6 +1155,7 @@ impl<'s> Evaluator<'_, 's> {
 impl Shell<'_> {
     /// Give a number to a parameter that is nothing but its table entry. None
     /// when an attribute, an option or the lack of a value asks for more.
+    #[inline(always)]
     fn set_plain_number(&mut self, name: &str, n: Number) -> Option<Number> {
         for option in [
             opt!("warnnestedvar"),
@@ -1211,7 +1245,7 @@ impl Shell<'_> {
         }
         let depth = self.math_depth;
         if depth == 0 {
-            FORMAT.set(OutputFormat::PLAIN);
+            self.math_format = OutputFormat::PLAIN;
         }
         self.math_depth += 1;
         let mut evaluator = Evaluator {

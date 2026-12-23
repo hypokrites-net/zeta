@@ -25,11 +25,6 @@ thread_local! {
     static LAST_BASE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-thread_local! {
-    /// What `[#16]` asked for, in the expression under way or one inside it.
-    static FORMAT: std::cell::Cell<OutputFormat> = const { std::cell::Cell::new(OutputFormat::PLAIN) };
-}
-
 /// The base of the last constant that named one, in the expression under way
 /// or, outside of one, in the last expression.
 pub(super) fn last_base() -> Option<u32> {
@@ -362,21 +357,22 @@ fn precedence(op: &str, c: bool) -> u8 {
     };
     if c { as_c } else { zsh }
 }
+/// What `[#16]` asks for.
 #[derive(Clone, Copy)]
-struct OutputFormat {
-    base: Option<u32>,
+pub(super) struct OutputFormat {
+    base: Option<u8>,
     prefix: bool,
-    group: usize,
+    group: u32,
 }
 impl OutputFormat {
-    const PLAIN: Self = Self {
+    pub(super) const PLAIN: Self = Self {
         base: None,
         prefix: true,
         group: 0,
     };
 
     fn text(&self, shell: &Shell<'_>, n: Number) -> String {
-        let base = self.base.unwrap_or(10);
+        let base = self.base.map_or(10, u32::from);
         let n = if self.base.is_some() {
             Int(n.integer())
         } else {
@@ -406,8 +402,8 @@ impl OutputFormat {
         };
         let mut output = String::new();
         for (i, c) in text.char_indices() {
-            if (start < i && i < point && (point - i).is_multiple_of(self.group))
-                || (point + 1 < i && i < end && (i - point - 1).is_multiple_of(self.group))
+            if (start < i && i < point && (point - i).is_multiple_of(self.group as usize))
+                || (point + 1 < i && i < end && (i - point - 1).is_multiple_of(self.group as usize))
             {
                 output.push('_');
             }
@@ -578,7 +574,7 @@ impl<'a> Machine<'a, '_, '_> {
             return Ok(Some(Token::Number(found.number)));
         }
         let invalid = || Fault::error("bad output format specification");
-        let mut format = FORMAT.get();
+        let mut format = self.shell.math_format;
         let mut rest = self.rest.strip_prefix('#').ok_or_else(invalid)?;
         let bare = rest.starts_with('#');
         rest = &rest[usize::from(bare)..];
@@ -586,7 +582,7 @@ impl<'a> Machine<'a, '_, '_> {
         if digit(rest) {
             let (base, tail) = count(rest)?;
             rest = tail;
-            format.base = Some(base as u32);
+            format.base = Some(base as u8);
             format.prefix = !bare;
             if !(2..=36).contains(&base) {
                 wrong = Some(if bare { -base } else { base });
@@ -600,7 +596,7 @@ impl<'a> Machine<'a, '_, '_> {
             if digit(rest) {
                 let (group, tail) = count(rest)?;
                 rest = tail;
-                format.group = usize::try_from(group).unwrap_or(0);
+                format.group = u32::try_from(group).unwrap_or(0);
             }
         }
         self.rest = rest.strip_prefix(']').ok_or_else(invalid)?;
@@ -609,7 +605,7 @@ impl<'a> Machine<'a, '_, '_> {
                 "invalid base (must be 2 to 36 inclusive): {base}"
             )));
         }
-        FORMAT.set(format);
+        self.shell.math_format = format;
         Ok(None)
     }
 
@@ -1057,9 +1053,14 @@ impl Shell<'_> {
     #[inline]
     pub(super) fn math_notices(&mut self, fds: &Descriptors) {
         if !self.math_notices.is_empty() {
-            for (notice, line) in std::mem::take(&mut self.math_notices) {
-                self.report_at(notice, fds, line);
-            }
+            self.print_math_notices(fds);
+        }
+    }
+
+    #[cold]
+    fn print_math_notices(&mut self, fds: &Descriptors) {
+        for (notice, line) in std::mem::take(&mut self.math_notices) {
+            self.report_at(notice, fds, line);
         }
     }
 
@@ -1235,7 +1236,7 @@ impl Shell<'_> {
             }
             p.data = Data::default();
             p.number = match n {
-                Int(_) => params::Numeric::Integer(FORMAT.get().base.unwrap_or(10)),
+                Int(_) => params::Numeric::Integer(self.math_format.base.map_or(10, u32::from)),
                 Float(_) => params::Numeric::Fixed(params::DEFAULT_FLOAT_PRECISION),
             };
             self.store_param(place, p, &Descriptors::new())?;
@@ -1243,7 +1244,7 @@ impl Shell<'_> {
         let base = place.split('[').next().unwrap_or(place);
         let typed = self.math_parameter(base, |p| p.number != params::Numeric::None);
         let text = if !typed {
-            FORMAT.get().text(self, n)
+            self.math_format.text(self, n)
         } else {
             n.exact_text()
         };
@@ -1397,7 +1398,7 @@ impl Shell<'_> {
             Some(result) => result?,
             None => self.expand_math(expr, fds)?,
         };
-        Ok(FORMAT.get().text(self, value))
+        Ok(self.math_format.text(self, value))
     }
 
     fn expand_math(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
@@ -1474,7 +1475,7 @@ impl Shell<'_> {
         if let Some(value) = compiled::decimal(text.as_bytes()) {
             if self.math_depth == 0 {
                 set_last_base(None);
-                FORMAT.set(OutputFormat::PLAIN);
+                self.math_format = OutputFormat::PLAIN;
             }
             let number = if self.options.contains_id(opt!("forcefloat")) {
                 Float(value as f64)
@@ -1509,7 +1510,7 @@ impl Shell<'_> {
 
     fn parse_math(&mut self, text: &str) -> Result<Number> {
         if self.math_depth == 0 {
-            FORMAT.set(OutputFormat::PLAIN);
+            self.math_format = OutputFormat::PLAIN;
         }
         let (number, rest, _) = self.math_level(text, WHOLE)?;
         leftover(rest)?;
