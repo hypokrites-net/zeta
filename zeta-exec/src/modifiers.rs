@@ -133,7 +133,7 @@ impl Substitution {
         let delim = raw
             .chars()
             .next()
-            .ok_or_else(|| Fault::error("invalid substitution modifier"))?;
+            .ok_or_else(|| Fault::error("bad substitution"))?;
         let field = |s: &str| {
             let mut escaped = false;
             s.char_indices().find_map(|(i, c)| {
@@ -143,7 +143,7 @@ impl Substitution {
             })
         };
         let raw = &raw[delim.len_utf8()..];
-        let end = field(raw).ok_or_else(|| Fault::error("invalid substitution modifier"))?;
+        let end = field(raw).ok_or_else(|| Fault::error("bad substitution"))?;
         let from = raw[..end].to_owned();
         let raw = &raw[end + delim.len_utf8()..];
         let (to, rest) =

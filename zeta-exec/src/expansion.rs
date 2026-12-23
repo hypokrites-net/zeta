@@ -393,6 +393,19 @@ fn numeric_index(
     Ok(Some((sub, end)))
 }
 
+/// Whether zsh forgets an error that it reported for what stands in front of
+/// `rest`: it does when it begins to read a subscript or an offset, or the
+/// `named` parameter of an assignment.
+fn forgets_error(rest: &str, named: bool) -> bool {
+    if [":=", "::=", "="].iter().any(|op| rest.starts_with(op)) {
+        return named;
+    }
+    let Some(tail) = rest.strip_prefix(':') else {
+        return rest.starts_with('[');
+    };
+    tail.starts_with(|c: char| !c.is_ascii_alphabetic() && !"&-+?#%/|*^".contains(c))
+}
+
 fn scalar_length(bytes: &[u8], multibyte: bool) -> usize {
     if !multibyte {
         return bytes.len();
@@ -696,6 +709,12 @@ const FIELD_COUNT: usize = 100_000;
 #[derive(Default)]
 struct ParameterSyntax {
     nested: bool,
+    /// What a nested `(P)` makes: the name of a parameter, and maybe more,
+    /// which takes the place of the nested expansion.
+    reference: Option<Vec<Vec<u8>>>,
+    /// The length of the text that such a reference begins. What stands in
+    /// front are flags and signs, and it may lack a name.
+    renamed: Option<usize>,
     /// Text evaluated by `(e)` is read like text in double quotes, even when
     /// its expansions are split as unquoted ones.
     evaluated: bool,
@@ -1240,9 +1259,9 @@ pub fn quote_bytes(s: &[u8]) -> Vec<u8> {
 
 fn needs_backslash(b: u8, initial: bool, extended: bool) -> bool {
     b.is_ascii_whitespace()
-        || b"\\\"'`$&|;()<>*?[]{}".contains(&b)
-        || extended && b"^#~".contains(&b)
-        || initial && b"~=#".contains(&b)
+        || b"\\\"'`$&|;()<>*?[]{}^#".contains(&b)
+        || extended && b == b'~'
+        || initial && b"~=".contains(&b)
 }
 
 pub(crate) fn minimal_quotes(word: &[u8], extended: bool) -> Vec<u8> {
@@ -2771,6 +2790,7 @@ impl Shell<'_> {
         if expr.starts_with(char::is_whitespace) || expr.starts_with(['|', '{']) {
             return self.nofork(expr, quoted, mode, fds);
         }
+        let whole = expr;
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
         let quotes_stay = explicitly_quoted || syntax.evaluated;
@@ -3002,7 +3022,8 @@ impl Shell<'_> {
         // before they are split.
         let mut apart = split_words && self.ifs().is_empty();
         let mut suppress_split = false;
-        loop {
+        let renamed = syntax.renamed.take();
+        while renamed.is_none_or(|length| expr.len() > length) {
             if let Some(name) = expr.strip_prefix("^^") {
                 syntax.cross = false;
                 expr = name;
@@ -3048,6 +3069,11 @@ impl Shell<'_> {
                 && (!name.starts_with(':') || name.starts_with(":-"))
         });
         let exists = expr.starts_with('+') && expr.len() > 1;
+        let (length, exists) = match renamed {
+            Some(name) if expr.len() > name => (expr.starts_with('#'), expr.starts_with('+')),
+            Some(_) => (false, false),
+            None => (length, exists),
+        };
         if length || exists {
             expr = &expr[1..];
         }
@@ -3086,7 +3112,9 @@ impl Shell<'_> {
                     && !expr.starts_with(":-")
                     && !expr.starts_with(":|")
                     && !expr.starts_with(":*")
-                    && unbraced_modifiers(expr) == 0)
+                    && unbraced_modifiers(expr) == 0
+                    && !(renamed.is_some()
+                        && (expr.is_empty() || expr.starts_with(|c| "+-:=%#?/[".contains(c)))))
         {
             return Err(Fault::error("bad substitution"));
         }
@@ -3178,6 +3206,14 @@ impl Shell<'_> {
         // a word all the same.
         let mut solid = false;
         let mut absent = Data::default();
+        let mut settled = None;
+        if rest.starts_with('[')
+            && !(nested || command || history_lookup || keyed_table)
+            && subscript::changes_something(rest)
+        {
+            let end = subscript_end(rest, self.encoding)?;
+            settled = self.settled(name, &rest[1..end - 1], fds).transpose();
+        }
         let mut value = if history_lookup {
             let sub = if rest.starts_with('[') {
                 let end = subscript_end(rest, self.encoding)?;
@@ -3263,13 +3299,6 @@ impl Shell<'_> {
         } else if nested {
             self.expand_depth += 1;
             let inner = &name[2..name.len() - 1];
-            // zsh: a nested ${(P)name} names the target parameter, so an outer
-            // subscript selects from it even inside double quotes.
-            let reference = rest.starts_with('[')
-                && !quoted_nested
-                && inner.strip_prefix("(P)").is_some_and(|n| {
-                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                });
             let mut inner_syntax = ParameterSyntax {
                 nested: true,
                 evaluated: quotes_stay,
@@ -3278,14 +3307,42 @@ impl Shell<'_> {
             };
             let result = self.parameter(
                 inner,
-                !reference && (explicitly_quoted || quoted_nested),
+                explicitly_quoted || quoted_nested,
                 Mode::Argument,
                 fds,
                 &mut inner_syntax,
                 "",
             );
             self.expand_depth -= 1;
-            let result = result?;
+            let result = match result {
+                Err(error) => self.forgive(error, rest, false).map(|()| Data::default())?,
+                Ok(result) => result,
+            };
+            if let Some(words) = inner_syntax.reference {
+                if words.len() > 1 {
+                    return Err(Fault::error(if flags.contains('P') {
+                        "bad substitution"
+                    } else {
+                        "parameter name reference used with array"
+                    }));
+                }
+                let reference = words.concat();
+                let reference = String::from_utf8_lossy(&reference);
+                // As in zsh the whole is read again. What the reference has
+                // behind the name is text and nothing else.
+                let flags = whole.len() - expr.len() - usize::from(quoted_nested);
+                let mut again = whole[..flags].to_owned();
+                let start = again.len();
+                for c in reference.chars() {
+                    if "$`\\\"}".contains(c) || !quotes_stay && "'{".contains(c) {
+                        again.push('\\');
+                    }
+                    again.push(c);
+                }
+                again.push_str(rest);
+                syntax.renamed = Some(again.len() - start);
+                return self.parameter(&again, explicitly_quoted, mode, fds, syntax, after_brace);
+            }
             solid = inner_syntax.keeps.is_some() && matches!(result, Data::Array(_));
             Some(result)
         } else if command {
@@ -3329,12 +3386,24 @@ impl Shell<'_> {
                     indexed = true;
                     target = &expr[..n + end];
                     rest = &rest[end..];
-                    let reach = self.reach(data, sub, Want::Default, fds)?;
-                    if params::overlong_subscript(sub) {
-                        return Err(Fault::error("bad substitution"));
+                    let reach = match settled.take() {
+                        Some(Err(error)) => Err(error),
+                        Some(Ok(sub)) => self.reach(data, &sub, Want::Default, fds),
+                        None => self.reach(data, sub, Want::Default, fds),
+                    };
+                    match reach {
+                        Err(error) => {
+                            self.forgive(error, rest, true)?;
+                            None
+                        }
+                        Ok(_) if params::overlong_subscript(sub) => {
+                            return Err(Fault::error("bad substitution"));
+                        }
+                        Ok(reach) => {
+                            absent = reach.absent(data);
+                            reach.read(data)
+                        }
                     }
-                    absent = reach.absent(data);
-                    reach.read(data)
                 } else {
                     value.map(params::Value::into_data)
                 }
@@ -3352,7 +3421,7 @@ impl Shell<'_> {
         let mut end_of_name = None;
         if indirect && nested && !defer_indirect {
             let end;
-            (nested_name, end, value) = self.indirect_value(value, keys_only, false, fds)?;
+            (nested_name, end, value) = self.indirect_value(value, keys_only, fds)?;
             target = &nested_name;
             end_of_name = Some(end);
         }
@@ -3395,6 +3464,7 @@ impl Shell<'_> {
                     Some(_) => subscript::searches(sub),
                     None => false,
                 };
+            let named = !temporary && !flags.contains('P');
             let in_array = temporary && matches!(&value, Some(Data::Array(_)));
             if in_array && rest[end..].starts_with([':', '[']) {
                 selected_from = match &value {
@@ -3436,18 +3506,40 @@ impl Shell<'_> {
                 })
             } else if let Some(v) = value {
                 let keyed = matches!(v, Data::Association(_));
-                let found =
-                    self.subscript_as(v, sub, Want::from_flags(&flags), fds, &mut absent)?;
+                // The flags reach a parameter, not the words that a nested
+                // expansion left.
+                let want = if nested || command {
+                    Want::Default
+                } else {
+                    Want::from_flags(&flags)
+                };
+                let found = match settled.take() {
+                    Some(Err(error)) => Err(error),
+                    Some(Ok(sub)) => self.subscript_as(v, &sub, want, fds, &mut absent),
+                    None => self.subscript_as(v, sub, want, fds, &mut absent),
+                };
+                let found = match found {
+                    Err(error) => {
+                        self.forgive(error, rest, named)?;
+                        selected_from = None;
+                        None
+                    }
+                    Ok(found) => found,
+                };
                 if !keyed && params::overlong_subscript(sub) {
                     return Err(Fault::error("bad substitution"));
                 }
                 found
             } else {
                 // The indexes of an unset parameter are evaluated all the same.
-                self.reach(&Data::default(), sub, Want::from_flags(&flags), fds)?;
+                let reach = self.reach(&Data::default(), sub, Want::from_flags(&flags), fds);
+                if let Err(error) = reach {
+                    self.forgive(error, rest, named)?;
+                }
                 if params::overlong_subscript(sub) {
                     return Err(Fault::error("bad substitution"));
                 }
+                absent = Data::default();
                 None
             };
             solid = false;
@@ -3464,7 +3556,7 @@ impl Shell<'_> {
         }
         if indirect && !nested && !defer_indirect {
             let end;
-            (indirect_name, end, value) = self.indirect_value(value, keys_only, false, fds)?;
+            (indirect_name, end, value) = self.indirect_value(value, keys_only, fds)?;
             target = &indirect_name;
             end_of_name = Some(end);
         }
@@ -3559,6 +3651,9 @@ impl Shell<'_> {
             _ => Mode::Scalar,
         };
         let mut expands = false;
+        // An array that has no such part keeps the empty word that stands for
+        // it: zsh searches the text of the parameter then, not the words.
+        let untouched = !set && matches!(data, Data::Array(_));
         let default_op = ["::=", ":-", ":=", ":?", ":+", "-", "=", "?", "+"]
             .into_iter()
             .find(|op| rest.starts_with(op));
@@ -3820,7 +3915,7 @@ impl Shell<'_> {
             let pattern = compile_match(self, &pattern)?;
             let array = matches!(data, Data::Array(_));
             let mut fields = data.fields();
-            for value in &mut fields {
+            for value in fields.iter_mut().filter(|_| !untouched) {
                 let subject = pattern::Subject::new(value);
                 if self
                     .match_at(&pattern, &subject, 0, pattern::End::Full, fds)?
@@ -3843,6 +3938,10 @@ impl Shell<'_> {
             let array = matches!(data, Data::Array(_));
             let mut selected = Vec::new();
             for value in data.fields() {
+                if untouched {
+                    selected.push(value);
+                    continue;
+                }
                 let matched = self.match_pattern(&p, &value, fds)?;
                 if flags.contains(['B', 'E', 'N']) || !array && flags.contains('R') {
                     let subject = pattern::Subject::new(&value);
@@ -3890,7 +3989,7 @@ impl Shell<'_> {
             }
             let scalar = matches!(&data, Data::Scalar(_));
             let mut values = data.fields();
-            for value in &mut values {
+            for value in values.iter_mut().filter(|_| !untouched) {
                 let subject = pattern::Subject::new(value);
                 let count = subject.len();
                 let replacement_end = if flags.contains('S') {
@@ -4132,9 +4231,23 @@ impl Shell<'_> {
                         .unwrap_or('\u{f8ff}')
                 });
                 // An extension and unquoting are made anew from the bare text.
-                solid &= !rest.split(':').any(|text| text.starts_with(['e', 'Q']));
-                emptied.extend(values.iter().map(|value| !value.is_empty()));
+                // An empty word that was quoted is a mark in zsh, which is text
+                // to the modifiers. The word stays as long as it has the mark.
+                let mut empty = Vec::new();
+                if solid {
+                    empty.extend(values.iter().map(Vec::is_empty));
+                }
+                for (value, _) in values.iter_mut().zip(&empty).filter(|(_, empty)| **empty) {
+                    value.extend(EMPTY_WORD.encode_utf8(&mut [0; 4]).bytes());
+                }
                 self.apply_modifiers(rest, &mut values, operand, inserted, fds)?;
+                for (value, empty) in values.iter_mut().zip(&empty) {
+                    let marked = *empty && has_marker(value, EMPTY_WORD);
+                    if marked {
+                        *value = without_marker(value, EMPTY_WORD);
+                    }
+                    emptied.push(!marked);
+                }
                 // What a replacement inserts is expanded with the text around it,
                 // except in the one word that double quotes make.
                 inserted = inserted.filter(|&c| values.iter().any(|v| has_marker(v, c)));
@@ -4188,7 +4301,13 @@ impl Shell<'_> {
             let mut values = data.fields();
             let ascii = multibyte && self.ascii_locale();
             for v in &mut values {
-                match self.math(&String::from_utf8_lossy(v)).map(|n| n.integer()) {
+                let notices = self.math_notices.len();
+                let code = self.math(&String::from_utf8_lossy(v)).map(|n| n.integer());
+                // Without X nothing that is wrong with the number is reported.
+                if !flags.contains('X') {
+                    self.math_notices.truncate(notices);
+                }
+                match code {
                     Ok(n) if n >= 0 && (!ascii || n <= 127) => {
                         if multibyte
                             && n > 127
@@ -4347,7 +4466,10 @@ impl Shell<'_> {
         if single || splits || quoted_offset || join.is_some() {
             listed = array;
         }
-        for Field { bytes: field, .. } in &mut fields {
+        for Field {
+            bytes: field, keep, ..
+        } in &mut fields
+        {
             if flags.contains('C') {
                 let mut out = Vec::new();
                 let mut start = true;
@@ -4404,10 +4526,14 @@ impl Shell<'_> {
             if quote_level < 0 {
                 *field = unquote(field, flags.contains('X'))?;
             }
+            // These make a new text of the word, without the mark.
+            *keep &= !flags.contains(['%', 'Q']);
             if quote_level > 0 {
                 let extended = self.options.contains_id(opt!("extendedglob"));
                 *field = match quoting {
                     Quoting::None => std::mem::take(field),
+                    // The mark of an empty word needs no quotes.
+                    Quoting::Backslash if *keep => Vec::new(),
                     Quoting::Backslash => quote_around(field, inserted, |text, start| {
                         if start {
                             quote_parameter(text, extended, "")
@@ -4473,6 +4599,7 @@ impl Shell<'_> {
                     field.extend(quoted);
                 }
             }
+            *keep &= !flags.contains(['V', 'b']);
             if flags.contains('V') {
                 let mut visible = vec![];
                 for ch in params::characters(field) {
@@ -4697,14 +4824,8 @@ impl Shell<'_> {
             Data::Scalar(fields.into_iter().flat_map(|field| field.bytes).collect())
         };
         if defer_indirect {
-            let (name, end, value) = self.indirect_value(Some(data), keys_only, true, fds)?;
-            return match value {
-                Some(value) => Ok(value),
-                None if self.options.contains_id(opt!("nounset")) => {
-                    Err(self.missing_parameter(&name[..end]))
-                }
-                None => Ok(Data::default()),
-            };
+            syntax.reference = Some(data.fields());
+            return Ok(Data::default());
         }
         Ok(data)
     }
@@ -4792,6 +4913,15 @@ impl Shell<'_> {
         Ok(Some(text.into_bytes()))
     }
 
+    /// Go on after an error that zsh forgets because of what follows.
+    fn forgive(&mut self, error: Fault, rest: &str, named: bool) -> Result<()> {
+        if error.fatal || self.jump.is_some() || !forgets_error(rest, named) {
+            return Err(error);
+        }
+        self.forget(error);
+        Ok(())
+    }
+
     /// The words of a plain value, and which of them stay when they are empty.
     fn parameter_words(
         mut data: Data,
@@ -4837,12 +4967,8 @@ impl Shell<'_> {
         &mut self,
         value: Option<Data>,
         keys_only: bool,
-        inner: bool,
         fds: &Descriptors,
     ) -> Result<(String, usize, Option<Data>)> {
-        if inner && matches!(&value, Some(Data::Array(names)) if names.len() > 1) {
-            return Err(Fault::error("parameter name reference used with array"));
-        }
         // A name reference is parsed as a parameter token. Text following
         // that token in a joined nested expansion is outside the reference.
         let sep = self.join_separator();
@@ -4859,10 +4985,6 @@ impl Shell<'_> {
         let k = &raw[..end];
         let tail = &raw[end..];
         let mut name_end = end;
-        // The rest of the outer expansion follows the name directly.
-        if inner && !tail.is_empty() && !tail.starts_with('[') {
-            return Err(Fault::error("bad substitution"));
-        }
         let value = if tail.starts_with('[') {
             let length = subscript_end(tail, self.encoding)?;
             name_end += length;
@@ -4984,8 +5106,15 @@ impl Shell<'_> {
     ) -> Result<()> {
         let mut budget = FIELD_BYTES;
         let extended = self.options.contains_id(opt!("extendedglob"));
-        while let Some(raw) = rest.strip_prefix(':') {
-            let (prefix, raw) = ModifierPrefix::parse(raw)?;
+        while let Some(whole) = rest.strip_prefix(':') {
+            // zsh goes back to the colon and names what stands behind it.
+            let unknown = || {
+                Fault::error(match whole.chars().next() {
+                    Some(c) => format!("unrecognized modifier `{c}'"),
+                    None => "unrecognized modifier".into(),
+                })
+            };
+            let (prefix, raw) = ModifierPrefix::parse(whole)?;
             let repeat = match prefix.repetition {
                 Repetition::UntilStable => usize::MAX,
                 Repetition::Count(expr) => {
@@ -4996,11 +5125,7 @@ impl Shell<'_> {
                 }
                 Repetition::Once => 1,
             };
-            let m = raw
-                .as_bytes()
-                .first()
-                .copied()
-                .ok_or_else(|| Fault::error("unrecognized modifier"))?;
+            let m = raw.as_bytes().first().copied().ok_or_else(unknown)?;
             let (substitution, components, tail) = if matches!(m, b's' | b'S' | b'&') {
                 let (sub, tail) = modifiers::Substitution::parse(raw)?;
                 (
@@ -5023,10 +5148,7 @@ impl Shell<'_> {
                 };
                 (None, components, &raw[1 + count..])
             } else {
-                return Err(Fault::error(format!(
-                    "unrecognized modifier `{}'",
-                    char::from(m)
-                )));
+                return Err(unknown());
             };
             rest = tail;
             if let Some(substitution) = &substitution
@@ -5037,7 +5159,15 @@ impl Shell<'_> {
                 substitution.apply(self, values, fds, false, active)?;
                 continue;
             }
+            let by_words = prefix.words.is_some();
             let mut transform = |v: &mut Vec<u8>| -> Result<()> {
+                // The mark names no file, and unquoting takes it away.
+                if matches!(m, b'A' | b'P' | b'Q') && v.ends_with(EMPTY_WORD_BYTES) {
+                    v.truncate(v.len() - EMPTY_WORD_BYTES.len());
+                    if v.is_empty() && m != b'Q' {
+                        v.push(b'.');
+                    }
+                }
                 #[cfg(windows)]
                 if b"PAahtre".contains(&m) {
                     v.iter_mut()
@@ -5069,8 +5199,9 @@ impl Shell<'_> {
                         }
                         b'l' => *v = convert_case(v, false),
                         b'u' => *v = convert_case(v, true),
-                        // Unlike (q), this leaves an empty value as it is.
-                        b'q' if v.is_empty() => {}
+                        // Unlike (q), this leaves an empty value as it is, but
+                        // not the empty word that `w` finds at the end.
+                        b'q' if v.is_empty() && !by_words => {}
                         b'q' => {
                             *v = quote_around(v, active, |text, start| {
                                 if start {
@@ -5174,6 +5305,10 @@ fn has_marker(value: &[u8], marker: char) -> bool {
     let marker = marker.encode_utf8(&mut buffer).as_bytes();
     value.windows(marker.len()).any(|bytes| bytes == marker)
 }
+
+/// Stands for an empty word that was quoted while modifiers work on it.
+const EMPTY_WORD: char = '\u{f8fe}';
+const EMPTY_WORD_BYTES: &[u8] = "\u{f8fe}".as_bytes();
 
 /// The pieces of `value` between the marks.
 fn marked_parts(value: &[u8], marker: char) -> Vec<&[u8]> {
@@ -5285,8 +5420,13 @@ impl WordSeparator {
         transform: &mut impl FnMut(&mut Vec<u8>) -> Result<()>,
     ) -> Result<Vec<u8>> {
         let mut result = Vec::new();
-        // Preserve the separators. Empty spans have no word to transform,
-        // even when the modifier itself quotes empty strings.
+        // A separator at the end has one more word behind it, an empty one.
+        let open_end = match self {
+            Self::Whitespace => tail.last().is_some_and(u8::is_ascii_whitespace),
+            Self::Literal(s) => !s.is_empty() && tail.ends_with(s.as_bytes()),
+        };
+        // Preserve the separators. Other empty spans have no word to
+        // transform, even when the modifier itself quotes empty strings.
         while !tail.is_empty() {
             let (end, width) = match self {
                 Self::Whitespace => tail
@@ -5310,6 +5450,11 @@ impl WordSeparator {
             result.extend(word);
             result.extend_from_slice(&tail[end..end + width]);
             tail = &tail[end + width..];
+        }
+        if open_end {
+            let mut word = Vec::new();
+            transform(&mut word)?;
+            result.extend(word);
         }
         Ok(result)
     }

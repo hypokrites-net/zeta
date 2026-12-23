@@ -30,7 +30,7 @@ mod logins;
 // Rust's float_gamma API is still unstable. Use the C math runtime and
 // avoid lgamma's shared signgam on Unix.
 #[allow(unsafe_code)]
-pub(crate) fn gamma(x: f64, logarithmic: bool) -> f64 {
+mod math {
     #[cfg_attr(unix, link(name = "m"))]
     unsafe extern "C" {
         fn tgamma(x: f64) -> f64;
@@ -38,19 +38,72 @@ pub(crate) fn gamma(x: f64, logarithmic: bool) -> f64 {
         fn lgamma(x: f64) -> f64;
         #[cfg(unix)]
         fn lgamma_r(x: f64, sign: *mut libc::c_int) -> f64;
+        fn erf(x: f64) -> f64;
+        fn erfc(x: f64) -> f64;
+        fn ilogb(x: f64) -> i32;
+        fn logb(x: f64) -> f64;
+        fn nextafter(x: f64, y: f64) -> f64;
+        fn scalbn(x: f64, n: i32) -> f64;
+        #[cfg_attr(windows, link_name = "_jn")]
+        fn jn(n: i32, x: f64) -> f64;
+        #[cfg_attr(windows, link_name = "_yn")]
+        fn yn(n: i32, x: f64) -> f64;
     }
-    // SAFETY: all floating-point inputs are accepted and the sign output
-    // points to writable storage for the duration of the call.
-    unsafe {
-        if !logarithmic {
-            return tgamma(x);
+
+    thread_local! {
+        /// The sign that the last lgamma left out, C's signgam.
+        static SIGN: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn gamma(x: f64, logarithmic: bool) -> f64 {
+        // SAFETY: all floating-point inputs are accepted and the sign output
+        // points to writable storage for the duration of the call.
+        unsafe {
+            if !logarithmic {
+                return tgamma(x);
+            }
+            let odd = x < 0.0 && x.floor() != x && x.floor() % 2.0 != 0.0;
+            SIGN.set(if odd { -1 } else { 1 });
+            #[cfg(windows)]
+            return lgamma(x);
+            #[cfg(unix)]
+            return lgamma_r(x, &mut 0);
         }
-        #[cfg(windows)]
-        return lgamma(x);
-        #[cfg(unix)]
-        return lgamma_r(x, &mut 0);
+    }
+
+    pub(crate) fn gamma_sign() -> i64 {
+        SIGN.get()
+    }
+
+    pub(crate) fn error_function(x: f64, complement: bool) -> f64 {
+        // SAFETY: all floating-point inputs are accepted.
+        unsafe { if complement { erfc(x) } else { erf(x) } }
+    }
+
+    /// The binary exponent as a number and as an integer.
+    pub(crate) fn exponent(x: f64) -> (f64, i32) {
+        // SAFETY: all floating-point inputs are accepted.
+        unsafe { (logb(x), ilogb(x)) }
+    }
+
+    pub(crate) fn next_after(x: f64, to: f64) -> f64 {
+        // SAFETY: all floating-point inputs are accepted.
+        unsafe { nextafter(x, to) }
+    }
+
+    /// `x` times two to the power of `n`.
+    pub(crate) fn scale(x: f64, n: i32) -> f64 {
+        // SAFETY: all inputs are accepted.
+        unsafe { scalbn(x, n) }
+    }
+
+    /// The Bessel functions of the first kind, or of the second.
+    pub(crate) fn bessel(second: bool, order: i32, x: f64) -> f64 {
+        // SAFETY: all inputs are accepted.
+        unsafe { if second { yn(order, x) } else { jn(order, x) } }
     }
 }
+pub(crate) use math::{bessel, error_function, exponent, gamma, gamma_sign, next_after, scale};
 #[allow(unsafe_code)]
 pub(crate) mod pcre;
 #[allow(unsafe_code)]
