@@ -3518,8 +3518,14 @@ impl Shell<'_> {
             offset_words = offset.then_some(words);
         }
         let mut quoted_offset = false;
-        // Only a word that nothing changes is still told from an empty text.
-        solid &= rest.is_empty();
+        // Patterns and sets work on the bare text, where an empty word is no
+        // longer told from no word.
+        solid &= match rest.strip_prefix(':') {
+            Some(set) if set.starts_with(['|', '*']) => self.get(&set[1..]).is_none(),
+            other => !other.unwrap_or(rest).starts_with(['#', '%', '/']),
+        };
+        // The words that modifiers emptied; those empty before keep their mark.
+        let mut emptied = Vec::new();
         // The mark in front of what a replacement of `:s` puts to work.
         let mut inserted = None;
         let context = match mode {
@@ -4078,6 +4084,7 @@ impl Shell<'_> {
                     offset_words = Some(slice);
                 } else {
                     data = if scalar {
+                        solid = false;
                         Data::Scalar(slice.concat())
                     } else {
                         Data::Array(slice)
@@ -4099,6 +4106,9 @@ impl Shell<'_> {
                         })
                         .unwrap_or('\u{f8ff}')
                 });
+                // An extension and unquoting are made anew from the bare text.
+                solid &= !rest.split(':').any(|text| text.starts_with(['e', 'Q']));
+                emptied.extend(values.iter().map(|value| !value.is_empty()));
                 self.apply_modifiers(rest, &mut values, operand, inserted, fds)?;
                 // What a replacement inserts is expanded with the text around it,
                 // except in the one word that double quotes make.
@@ -4153,12 +4163,7 @@ impl Shell<'_> {
             let mut values = data.fields();
             let ascii = multibyte && self.ascii_locale();
             for v in &mut values {
-                let number = if v.iter().all(u8::is_ascii_whitespace) {
-                    Ok(0)
-                } else {
-                    self.math(&String::from_utf8_lossy(v)).map(|n| n.integer())
-                };
-                match number {
+                match self.math(&String::from_utf8_lossy(v)).map(|n| n.integer()) {
                     Ok(n) if n >= 0 && (!ascii || n <= 127) => {
                         if multibyte
                             && n > 127
@@ -4226,6 +4231,7 @@ impl Shell<'_> {
         if array && fields.is_empty() && spread == Spread::Joinable && !rc_expand {
             fields.push(Vec::new());
             array = false;
+            solid = false;
         } else if fields.len() == 1 {
             array = false;
         }
@@ -4287,8 +4293,9 @@ impl Shell<'_> {
         }
         let mut fields: Vec<Field> = fields
             .into_iter()
-            .map(|bytes| Field {
-                keep: solid && bytes.is_empty(),
+            .enumerate()
+            .map(|(i, bytes)| Field {
+                keep: solid && bytes.is_empty() && emptied.get(i) != Some(&true),
                 bytes,
                 syntax: Vec::new(),
             })
