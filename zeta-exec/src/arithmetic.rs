@@ -360,6 +360,24 @@ impl<'a> Parser<'a, '_, '_> {
         }
         bad("':' without '?'")
     }
+    /// Resolve an unflagged array subscript expression now.
+    fn resolve(&mut self, v: Operand<'a>, active: bool) -> Result<Operand<'a>> {
+        let Operand::Variable(ref name) = v else {
+            return Ok(v);
+        };
+        if active
+            && let Some((base, index)) = name.split_once('[')
+            && !subscript::has_flags(index)
+            && params::subscript_range(index).is_none()
+            && params::index_expression(index).1.is_none()
+            && !matches!(self.shell.get(base), Some(Data::Association(_)))
+        {
+            let index = &index[..index.len() - 1];
+            let index = self.shell.math_argument(index)?.integer();
+            return Ok(Operand::Variable(format!("{base}[{index}]").into()));
+        }
+        Ok(v)
+    }
     fn value(&mut self, v: &Operand<'a>, active: bool) -> Result<Number> {
         if !active {
             return Ok(Int(0));
@@ -528,6 +546,7 @@ impl<'a> Parser<'a, '_, '_> {
         } else if let Some(op @ ("++" | "--" | "!" | "~" | "+" | "-")) = operator(self.rest) {
             self.rest = &self.rest[op.len()..];
             let v = self.expr(16, active, depth + 1)?;
+            let v = self.resolve(v, active)?;
             let n = self.value(&v, active)?;
             Operand::Number(match op {
                 "+" => n,
@@ -610,6 +629,7 @@ impl<'a> Parser<'a, '_, '_> {
                 if !skip(self.rest).starts_with(')') {
                     loop {
                         let arg = self.expr(2, active, depth + 1)?;
+                        let arg = self.resolve(arg, active)?;
                         args.push(self.value(&arg, active)?);
                         let Some(tail) = skip(self.rest).strip_prefix(',') else {
                             break;
@@ -646,25 +666,18 @@ impl<'a> Parser<'a, '_, '_> {
                 if active && name.ends_with("[]") {
                     return Err(Fault::error("invalid subscript"));
                 }
-                if active
-                    && let Some((base, index)) = name.split_once('[')
-                    && !subscript::has_flags(index)
-                    && params::subscript_range(index).is_none()
-                    && params::index_expression(index).1.is_none()
-                    && !matches!(self.shell.get(base), Some(Data::Association(_)))
-                {
-                    let index = &index[..index.len() - 1];
-                    let index = self.shell.math_argument(index)?.integer();
-                    Operand::Variable(format!("{base}[{index}]").into())
-                } else {
-                    Operand::Variable(name.into())
-                }
+                Operand::Variable(name.into())
             } else {
-                Operand::Number(constant(
+                let number = constant(
                     &text[..end],
                     self.rest,
                     self.shell.options.contains_id(opt!("octalzeroes")),
-                )?)
+                )?;
+                Operand::Number(if self.shell.options.contains_id(opt!("forcefloat")) {
+                    Float(number.float())
+                } else {
+                    number
+                })
             }
         };
         loop {
@@ -677,9 +690,11 @@ impl<'a> Parser<'a, '_, '_> {
                 break;
             }
             self.rest = &self.rest[op.len()..];
-            let left = if op == "=" {
+            let defer = p == 2 && !matches!(op, "&&=" | "||=");
+            let left = if defer {
                 Int(0)
             } else {
+                lhs = self.resolve(lhs, active)?;
                 self.value(&lhs, active)?
             };
             if matches!(op, "++" | "--") {
@@ -705,7 +720,9 @@ impl<'a> Parser<'a, '_, '_> {
                     .strip_prefix(':')
                     .ok_or_else(|| bad("':' expected"))?;
                 let no = self.expr(p, active && !left.truth(), depth + 1)?;
-                lhs = Operand::Number(self.value(if left.truth() { &yes } else { &no }, active)?);
+                let chosen = if left.truth() { yes } else { no };
+                let chosen = self.resolve(chosen, active)?;
+                lhs = Operand::Number(self.value(&chosen, active)?);
                 continue;
             }
             let evaluate = active
@@ -715,7 +732,17 @@ impl<'a> Parser<'a, '_, '_> {
                 evaluate,
                 depth + 1,
             )?;
+            let right = self.resolve(right, evaluate)?;
             let rhs = self.value(&right, evaluate)?;
+            let left = if defer && op != "=" {
+                lhs = self.resolve(lhs, active)?;
+                self.value(&lhs, active)?
+            } else {
+                if defer {
+                    lhs = self.resolve(lhs, active)?;
+                }
+                left
+            };
             let (left, rhs) = if self.shell.options.contains_id(opt!("forcefloat"))
                 && matches!(op, "+" | "-" | "*" | "/" | "%" | "**")
             {
@@ -851,8 +878,13 @@ impl Shell<'_> {
 
     fn math_output(&mut self, text: &str) -> Result<(Number, OutputFormat)> {
         if let Some(value) = compiled::decimal(text.as_bytes()) {
-            self.last_math = Int(value);
-            return Ok((Int(value), OutputFormat::default()));
+            let number = if self.options.contains_id(opt!("forcefloat")) {
+                Float(value as f64)
+            } else {
+                Int(value)
+            };
+            self.last_math = number;
+            return Ok((number, OutputFormat::default()));
         }
         if let Some(result) = self.kept(text, false) {
             return result.map(|number| (number, OutputFormat::default()));
@@ -877,7 +909,11 @@ impl Shell<'_> {
             && !(digits.starts_with('0') && self.options.contains_id(opt!("octalzeroes")))
             && let Ok(value) = trimmed.parse::<i64>()
         {
-            let number = Int(value);
+            let number = if self.options.contains_id(opt!("forcefloat")) {
+                Float(value as f64)
+            } else {
+                Int(value)
+            };
             self.last_math = number;
             return Ok((number, OutputFormat::default()));
         }
@@ -910,6 +946,7 @@ impl Shell<'_> {
                     bad(&format!("operator expected at `{rest}'"))
                 });
             }
+            let v = p.resolve(v, true)?;
             Ok((p.value(&v, true)?, p.format))
         })();
         self.math_depth -= 1;
@@ -1165,5 +1202,76 @@ mod tests {
                 "{prefix}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn t1909_small_math_answers_match_zsh() {
+        use super::without_trees;
+
+        let dir = tempfile::tempdir().unwrap();
+        let both = |script: &str| {
+            let a = eval_at(script, dir.path());
+            let b = without_trees(|| eval_at(script, dir.path()));
+            assert_eq!(
+                (a.1.as_str(), a.2.as_str()),
+                (b.1.as_str(), b.2.as_str()),
+                "{script}"
+            );
+            a
+        };
+
+        // 1. Right side is evaluated before subscript side effect (both parser and compiled tree).
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(1 2 3); i=1; (( a[i++] += i )); print -r -- $a $i; done");
+        assert_eq!(out, "2 2 3 2\n2 2 3 2\n2 2 3 2\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // Unchanged subscript update cases.
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(1 2 3); i=1; (( a[i++] += 10 )); print -r -- $a $i; done");
+        assert_eq!(out, "11 2 3 2\n11 2 3 2\n11 2 3 2\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(10 2 3); i=1; a[i++]+=5; print -r -- $a $i; done");
+        assert_eq!(out, "105 2 3 2\n105 2 3 2\n105 2 3 2\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // 2. FORCE_FLOAT makes plain numbers floats too (both parser and compiled tree).
+        let (_, out, err) = both(
+            "setopt forcefloat; for k in 1 2 3; do print -r -- $(( 7/2 )) $(( 3 )) $(( 1e3 )); done",
+        );
+        assert_eq!(out, "3.5 3. 1000.\n3.5 3. 1000.\n3.5 3. 1000.\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // 3. FORCE_FLOAT in scalar assignment from arithmetic expansion.
+        let (_, out, err) =
+            both("setopt forcefloat; for k in 1 2 3; do x=$(( 4 )); print -r -- $x; done");
+        assert_eq!(out, "4.\n4.\n4.\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // Unchanged: integer target truncates float result under FORCE_FLOAT.
+        let (_, out, err) = both(
+            "setopt forcefloat; for k in 1 2 3; do integer n=$(( 5/2 )); print -r -- $n; done",
+        );
+        assert_eq!(out, "2\n2\n2\n", "{err}");
+        assert!(err.is_empty(), "{err}");
+
+        // A plain assignment and a substituted number go the same way.
+        let (_, out, err) =
+            both("for k in 1 2 3; do a=(7 8 9); i=1; (( a[i++] = i )); print -r -- $a $i; done");
+        assert_eq!(out, "1 8 9 2\n1 8 9 2\n1 8 9 2\n", "{err}");
+        let (_, out, err) =
+            both("setopt forcefloat; j=4; for k in 1 2 3; do print -r -- $(( 0 , $j )); done");
+        assert_eq!(out, "4.\n4.\n4.\n", "{err}");
+        let (_, out, err) = both("a=(7 8 9); i=1; (( a[i++] )); print -r -- $i $(( a[i++] )) $i");
+        assert_eq!(out, "2 8 3\n", "{err}");
+
+        // The development suites C01arith and B08shift keep these two answers.
+        for script in ["let '1/0'; print $?", "let '2+'; print $?"] {
+            assert_eq!(eval_at(script, dir.path()).1, "2\n", "{script}");
+        }
+        let (_, _, err) = eval_at("a=(1 2); shift 5 a", dir.path());
+        assert!(err.contains("shift count must be <= ${#a}"), "{err}");
     }
 }
