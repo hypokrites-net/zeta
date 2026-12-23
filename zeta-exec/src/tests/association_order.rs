@@ -70,3 +70,12 @@ fn builtins_fill_a_table_in_the_order_that_zsh_does() {
          blksize nlink size rdev mode mtime inode blocks device atime uid link ctime gid\n",
     );
 }
+
+#[test]
+fn a_table_that_a_module_gave_goes_on_in_that_order() {
+    expect(
+        "zmodload zsh/zselect; zselect -A r -w 1; r[one]=1; r[two]=2; r[three]=3; r[four]=4; print -r -- ${(k)r}",
+        0,
+        "one four two three 1\n",
+    );
+}
