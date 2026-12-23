@@ -1134,6 +1134,7 @@ impl Shell<'_> {
         let Some(index) = index else {
             let bytes = match data {
                 Data::Array(values) if ksh => values.into_iter().next().unwrap_or_default(),
+                Data::Association(table) if ksh => self.implicit_element(&table).scalar(),
                 data => data.scalar(),
             };
             let n = self.math_text_value(&bytes)?;
@@ -1402,11 +1403,23 @@ impl Shell<'_> {
     }
 
     fn expand_math(&mut self, expr: &str, fds: &Descriptors) -> Result<Number> {
+        match self.math_source(expr, fds)? {
+            std::borrow::Cow::Borrowed(text) => self.parse_math(text),
+            std::borrow::Cow::Owned(text) => self.math(&text),
+        }
+    }
+
+    /// The text of an expression with its substitutions done.
+    pub(super) fn math_source<'t>(
+        &mut self,
+        expr: &'t str,
+        fds: &Descriptors,
+    ) -> Result<std::borrow::Cow<'t, str>> {
         if !expr
             .bytes()
             .any(|b| matches!(b, b'$' | b'`' | b'"' | b'\'' | b'\\'))
         {
-            return self.parse_math(expr);
+            return Ok(expr.into());
         }
         // Leading space keeps unary '~' in arithmetic context during substitution.
         let mut word = String::from(" ");
@@ -1441,7 +1454,8 @@ impl Shell<'_> {
             .map(|field| field.bytes)
             .collect::<Vec<_>>()
             .join(&b' ');
-        self.math(&String::from_utf8_lossy(&bytes))
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(text.strip_prefix(' ').unwrap_or(&text).to_owned().into())
     }
     /// Whether a math function takes its argument as text.
     fn takes_text(&self, name: &str) -> bool {

@@ -638,6 +638,11 @@ enum Operand<T = Vec<u8>> {
     Word(T),
     Assign(Assignment),
 }
+
+fn listed_assignment(p: &Parameter, name: &str) -> Vec<u8> {
+    p.assignment_text(name, false, true)
+}
+
 #[derive(Default)]
 pub(super) struct ExecOptions {
     pub argv0: Option<Vec<u8>>,
@@ -705,7 +710,12 @@ pub(super) struct Prepared {
     pub(super) precommand: Option<&'static str>,
     /// Prefix assignments as xtrace shows them before the command's own line.
     assign_trace: Vec<u8>,
+    /// Whether its words, and with GLOB_ASSIGN its assignments, name files.
+    generate: bool,
+    declaring: bool,
 }
+/// The assignments before a command: name, value and whether it is `+=`.
+pub(super) type Prefix<'p, 'w> = Vec<(&'p str, &'p Value<'w>, bool)>;
 
 enum DirectoryOutput {
     None,
@@ -1298,6 +1308,37 @@ impl Shell<'_> {
         }) && self.modules.available('b', "private")
     }
 
+    /// `unset -m`: the error of one that may not go ends the script, and leaves
+    /// the status alone.
+    fn unset_matching(&mut self, patterns: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        let mut found = false;
+        let mut status = 0;
+        for source in patterns {
+            let Ok(pattern) = self.compile_pattern(source) else {
+                let text = String::from_utf8_lossy(source);
+                self.warn_builtin("unset", format!("bad pattern : {text}"), fds);
+                status = 1;
+                continue;
+            };
+            let names = self
+                .parameter_names()
+                .into_iter()
+                .filter(|name| pattern.matches(name.as_bytes()))
+                .map(String::from)
+                .collect::<Vec<_>>();
+            found |= !names.is_empty();
+            for name in names {
+                self.unset_parameter(&name, None, fds)
+                    .map_err(|error| Fault {
+                        code: 0,
+                        ends_list: true,
+                        ..error
+                    })?;
+            }
+        }
+        Ok(if found { status } else { 1 })
+    }
+
     fn unset_parameter(
         &mut self,
         name: &str,
@@ -1416,7 +1457,7 @@ impl Shell<'_> {
         } else {
             if (name == "SHLVL"
                 || params::terminal_dimension(name)
-                || !params::prompt_names(name).is_empty()
+                || !self.scalar_aliases(name).is_empty()
                 || self.credentials.is_some() && privileges::is_identity(name))
                 && !p.hide_special
             {
@@ -1441,7 +1482,7 @@ impl Shell<'_> {
             self.unset_tied_peer(name, &p);
             self.mark_colon_tie_absent(name);
             let storage = params::path_scalar(name).unwrap_or(name);
-            if name == "NULLCMD"
+            if params::has_default(name)
                 || (modules::table_parameter(name).is_some() || p.hide_special)
                     && self.scopes.iter().any(|scope| scope.contains_key(name))
             {
@@ -1618,6 +1659,18 @@ impl Shell<'_> {
         saved: &mut HashMap<String, Saved>,
         saved_hash: &mut Option<commands::CommandTable>,
     ) -> Result<Prepared> {
+        let (mut prepared, prefix) = self.prepare_words(parts, fds)?;
+        self.assign_prefix(&mut prepared, prefix, has_redirects, fds, saved, saved_hash)?;
+        Ok(prepared)
+    }
+
+    /// The words of a command, and the assignments before it, which are made
+    /// after its redirections.
+    pub(super) fn prepare_words<'p, 'w>(
+        &mut self,
+        parts: &'p [Part<'w>],
+        fds: &Descriptors,
+    ) -> Result<(Prepared, Prefix<'p, 'w>)> {
         self.substitution_status = None;
         let mut prefix = vec![];
         let mut words = vec![];
@@ -1824,14 +1877,47 @@ impl Shell<'_> {
             }
         }
         group.finish()?;
-        // Prefix assignment RHSs expand in order after command arguments.
-        // A redirect-only exec keeps its descriptors but normally restores
-        // prefix assignments. A bare exec has assignment-only semantics.
-        let mut assign_trace = vec![];
+        let prepared = Prepared {
+            assign_trace: Vec::new(),
+            exec,
+            words,
+            declaration,
+            reserved_declaration,
+            nullcmd: parts.is_empty(),
+            precommand,
+            login,
+            generate,
+            declaring,
+        };
+        Ok((prepared, prefix))
+    }
+
+    /// Prefix assignment RHSs expand in order after command arguments.
+    /// A redirect-only exec keeps its descriptors but normally restores
+    /// prefix assignments. A bare exec has assignment-only semantics.
+    pub(super) fn assign_prefix(
+        &mut self,
+        prepared: &mut Prepared,
+        prefix: Prefix<'_, '_>,
+        has_redirects: bool,
+        fds: &Descriptors,
+        saved: &mut HashMap<String, Saved>,
+        saved_hash: &mut Option<commands::CommandTable>,
+    ) -> Result<()> {
+        let Prepared {
+            assign_trace,
+            exec,
+            words,
+            precommand,
+            generate,
+            declaring,
+            ..
+        } = prepared;
+        let (precommand, generate, declaring) = (*precommand, *generate, *declaring);
         // POSIX_BUILTINS keeps an assignment before a special builtin or a function;
         // before a function it is exported too.
         let posix_prefix = !prefix.is_empty() && self.options.contains_id(opt!("posixbuiltins"));
-        let special = posix_prefix && self.special_builtin(&words, precommand, exec.is_some());
+        let special = posix_prefix && self.special_builtin(words, precommand, exec.is_some());
         let function = posix_prefix
             && !special
             && !matches!(precommand, Some("command" | "builtin" | "exec"))
@@ -1843,7 +1929,7 @@ impl Shell<'_> {
         // An external command's assignments are made in the child: an error
         // there fails this command alone.
         let in_child =
-            temporary && !declaring && exec.is_none() && self.runs_child(&words, precommand);
+            temporary && !declaring && exec.is_none() && self.runs_child(words, precommand);
         if in_child
             && self.moves_command(
                 prefix
@@ -1853,6 +1939,9 @@ impl Shell<'_> {
         {
             self.move_command()?;
         }
+        let scalar = prefix
+            .last()
+            .is_some_and(|(_, value, _)| matches!(value, Value::Scalar(_)));
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
@@ -1907,7 +1996,7 @@ impl Shell<'_> {
                 // Trace the expanded RHS only. Reading the parameter after a
                 // subscript assignment would expose unrelated elements.
                 // exec.c's addvars ends every assignment with a space.
-                let line = &mut assign_trace;
+                let line = &mut *assign_trace;
                 line.extend_from_slice(name.as_bytes());
                 line.extend_from_slice(if append { b"+=" } else { b"=" });
                 match &data {
@@ -1967,18 +2056,12 @@ impl Shell<'_> {
         // Assignments alone make one trace line; before a command they share
         // a prompt and the command's line repeats it.
         if words.is_empty() && !assign_trace.is_empty() {
-            self.trace_line(&std::mem::take(&mut assign_trace), fds)?;
+            self.trace_line(&std::mem::take(assign_trace), fds)?;
         }
-        Ok(Prepared {
-            assign_trace,
-            exec,
-            words,
-            declaration,
-            reserved_declaration,
-            nullcmd: parts.is_empty(),
-            precommand,
-            login,
-        })
+        if words.is_empty() && scalar {
+            self.previous_arg.clear();
+        }
+        Ok(())
     }
     /// Whether the command name stands for an external command.
     pub(super) fn runs_child(&self, words: &[Vec<u8>], precommand: Option<&str>) -> bool {
@@ -2023,10 +2106,16 @@ impl Shell<'_> {
                 }
             }
         }
+        let mut line = words.join(&b' ');
         if !cmd.assign_trace.is_empty() {
-            self.trace_write(&cmd.assign_trace, false, fds)?;
+            if self.runs_child(&cmd.words, cmd.precommand) {
+                // The child that makes these has written the prompt.
+                line.splice(..0, cmd.assign_trace.iter().copied());
+            } else {
+                self.trace_write(&cmd.assign_trace, false, fds)?;
+            }
         }
-        self.trace_line(&words.join(&b' '), fds)
+        self.trace_line(&line, fds)
     }
     pub(super) fn trace_line(&mut self, line: &[u8], fds: &Descriptors) -> Result<()> {
         self.trace_write(line, true, fds)
@@ -2046,11 +2135,13 @@ impl Shell<'_> {
         else {
             return Ok(());
         };
-        out.write_all(prefix.as_bytes())?;
-        out.write_all(line)?;
+        // In one piece, for the commands of a pipeline write at the same time.
+        let mut text = prefix.into_bytes();
+        text.extend(line);
         if newline {
-            writeln!(out)?;
+            text.push(b'\n');
         }
+        out.write_all(&text)?;
         Ok(())
     }
     pub(super) fn execute_simple(
@@ -2060,6 +2151,20 @@ impl Shell<'_> {
         external: &mut bool,
         context: Option<&Command<'_>>,
     ) -> Result<Stage> {
+        // `$_` is the last argument from now on, also in a function or a file
+        // that this runs. The operands behind an assignment are no arguments.
+        let last = cmd
+            .declaration
+            .iter()
+            .map_while(|operand| match operand {
+                Operand::Word(word) => Some(word),
+                Operand::Assign(_) => None,
+            })
+            .last()
+            .or_else(|| cmd.words.last());
+        if let Some(last) = last {
+            self.previous_arg.clone_from(last);
+        }
         if cmd.words.is_empty() && !cmd.nullcmd {
             return Ok(Stage::Finished(self.substitution_status.unwrap_or(0)));
         }
@@ -2084,7 +2189,7 @@ impl Shell<'_> {
                 .declarations(name, cmd.declaration, fds)
                 .map(Stage::Finished);
         }
-        let result = if let [name] = cmd.words.as_slice()
+        if let [name] = cmd.words.as_slice()
             && cmd.precommand.is_none()
             && cmd.exec.is_none()
             && !cmd.login
@@ -2110,12 +2215,119 @@ impl Shell<'_> {
                 external,
                 context,
             )
-        };
-        if let Some(last) = cmd.words.last() {
-            self.previous_arg = last.clone();
         }
-        result
     }
+    pub(crate) fn default_names(&self) -> impl Iterator<Item = &str> {
+        let defaults: &[&str] = params::DEFAULT_NAMES;
+        defaults
+            .iter()
+            .copied()
+            .chain([
+                "HISTCHARS",
+                "histchars",
+                "PROMPT",
+                "prompt",
+                "PROMPT2",
+                "PROMPT3",
+                "PROMPT4",
+                "PS1",
+                "PS2",
+                "PS3",
+                "PS4",
+                "TTYIDLE",
+            ])
+            .filter(|&name| {
+                self.emulation == "zsh" && !self.variables.get(name).is_some_and(|p| p.unset)
+            })
+    }
+
+    fn list_attributes(
+        &mut self,
+        attributes: &str,
+        names_only: bool,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        // Include computed parameters and both halves of lazily installed ties.
+        let mut names = self
+            .parameter_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        names.extend(
+            [
+                "!", "#", "$", "*", "-", "?", "@", "ARGC", "EGID", "EUID", "GID", "UID", "HOME",
+                "LOGNAME", "OPTIND", "PPID", "TTYIDLE", "status", "signals",
+            ]
+            .map(str::to_owned),
+        );
+        for &(scalar, array) in params::SPECIAL_TIES {
+            if self.startup_path_ties && !self.colon_ties_absent.contains(scalar) {
+                self.ensure_colon_tie(scalar);
+                names.insert(scalar.into());
+                names.insert(array.into());
+            }
+        }
+        let mut out = io::BufWriter::new(platform::file(fds, 1)?);
+        for name in names {
+            let name = name.as_str();
+            if self.table_parameter(name).is_some() {
+                continue;
+            }
+            let mut p = self.current(name);
+            if p.unset && p.reference_depth.is_none() {
+                continue;
+            }
+            if !p.hide_special {
+                match name {
+                    "pipestatus" => p.data = self.get(name).unwrap_or_default(),
+                    "signals" if self.emulation != "zsh" && !self.variables.contains_key(name) => {
+                        p.data = Data::Array(
+                            signals::NAMES
+                                .iter()
+                                .map(|s| s.as_bytes().to_vec())
+                                .collect(),
+                        );
+                    }
+                    "HOME" | "LOGNAME" | "OLDPWD" | "PATH" | "PWD"
+                        if !self.variables.contains_key(name) =>
+                    {
+                        p.exported = true
+                    }
+                    _ => {}
+                }
+            }
+            if !attributes.chars().any(|flag| {
+                p.has_attribute(flag)
+                    && !(flag == 'T' && params::readonly_special(name) && !p.hide_special)
+            }) {
+                continue;
+            }
+            let quoted = if name == "!" {
+                vec![b'!']
+            } else {
+                params::declaration_word(name.as_bytes())
+            };
+            if names_only {
+                out.write_all(&quoted)?;
+            } else {
+                if !p.hide_special
+                    && matches!(
+                        name,
+                        "PWD" | "OLDPWD" | "HISTSIZE" | "SAVEHIST" | "RANDOM" | "SECONDS"
+                    )
+                    && let Some(data) = self.get(name)
+                {
+                    p.data = data;
+                    p.numeric_value = None;
+                }
+                out.write_all(&p.assignment_text(&String::from_utf8_lossy(&quoted), false, false))?;
+            }
+            writeln!(out)?;
+        }
+        out.flush()?;
+        Ok(0)
+    }
+
     fn declarations(
         &mut self,
         mut kind: &'static str,
@@ -2159,7 +2371,8 @@ impl Shell<'_> {
         let mut keys = vec![];
         let mut names_only = false;
         let mut tie_separator = None;
-        for arg in args {
+        let mut args = args.into_iter().peekable();
+        while let Some(arg) = args.next() {
             match arg {
                 Operand::Word(v)
                     if options
@@ -2172,8 +2385,16 @@ impl Shell<'_> {
                         options = false;
                         continue;
                     }
-                    let end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
-                    if end < s.len() {
+                    let mut end = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
+                    if end == s.len()
+                        && let Some(Operand::Word(next)) = args.peek()
+                        && next.first().is_some_and(u8::is_ascii_digit)
+                        && let Some(at) = s.find(['E', 'F', 'L', 'R', 'Z', 'i'])
+                    {
+                        // The first letter that takes a number takes the next
+                        // word, and the letters after it are lost.
+                        end = at + 1;
+                    } else if end < s.len() {
                         let amount = s[end..]
                             .parse::<usize>()
                             .map_err(|_| Fault::error("invalid precision"))?
@@ -2285,6 +2506,23 @@ impl Shell<'_> {
             flags.retain(|c| c != 'p');
         }
         if keys.is_empty() {
+            let implicit = match kind {
+                "integer" => "i",
+                "float" => "E",
+                "readonly" => "r",
+                "export" => "x",
+                _ => "",
+            };
+            let mut attributes = implicit.to_owned();
+            attributes.extend(
+                flags
+                    .chars()
+                    .chain(remove.chars())
+                    .filter(|c| "aiEFALRZlurtxUhTHn".contains(*c)),
+            );
+            if !attributes.is_empty() && !flags.contains('p') && kind != "private" {
+                return self.list_attributes(&attributes, names_only || !remove.is_empty(), fds);
+            }
             let inherited = self
                 .environment
                 .names()
@@ -2294,6 +2532,7 @@ impl Shell<'_> {
                 .keys()
                 .map(String::as_str)
                 .chain(inherited)
+                .chain(self.default_names())
                 .collect();
             for name in names {
                 let inherited;
@@ -2369,7 +2608,7 @@ impl Shell<'_> {
                         writeln!(out)?;
                         continue;
                     }
-                    if kind == "typeset" {
+                    if matches!(kind, "typeset" | "local") {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         let description = p.type_description(name, local);
                         let mut out = platform::file(fds, 1)?;
@@ -2377,7 +2616,7 @@ impl Shell<'_> {
                             writeln!(out, "{description}")?;
                         } else {
                             out.write_all(description.strip_suffix(name).unwrap_or("").as_bytes())?;
-                            out.write_all(&p.assignment_text(name, false, true))?;
+                            out.write_all(&listed_assignment(p, name))?;
                             writeln!(out)?;
                         }
                         continue;
@@ -2389,6 +2628,7 @@ impl Shell<'_> {
                     )?;
                 }
             }
+            return Ok(0);
         }
         if (flags == "m" && remove.is_empty() || remove == "m" && flags.is_empty())
             && !keys.is_empty()
@@ -2411,7 +2651,7 @@ impl Shell<'_> {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
                         writeln!(out, "{}", p.type_description(name, local))?;
                     } else if !p.hide_value {
-                        out.write_all(&p.assignment_text(name, false, true))?;
+                        out.write_all(&listed_assignment(&p, name))?;
                         out.write_all(b"\n")?;
                     }
                 }
@@ -2590,11 +2830,7 @@ impl Shell<'_> {
                     }
                     status = self.report_at(
                         Fault {
-                            builtin: Some(if kind == "private" {
-                                "private"
-                            } else {
-                                "typeset"
-                            }),
+                            builtin: Some(invoked),
                             ..Fault::error(format!("no such variable: {name}"))
                         },
                         fds,
@@ -2653,7 +2889,7 @@ impl Shell<'_> {
                 || kind == "export"
                 || kind == "readonly" && posix
                 || !matches!(kind, "local" | "private")
-                    && flags.contains('x')
+                    && (flags.contains('x') || remove.contains('x'))
                     && !remove.contains('g')
                     && self.options.contains_id(opt!("globalexport"));
             let new_local = !global && self.scopes.last().is_some_and(|s| !s.contains_key(name));
@@ -2797,9 +3033,9 @@ impl Shell<'_> {
                             .is_none_or(|scope| scope.get(name).is_some_and(|s| s.private)))
                 && self.get(name).is_some()
             {
-                if !self.options.contains_id(opt!("typesetsilent")) && !p.hide_value {
+                if !self.options.contains_id(opt!("typesetsilent")) {
                     let mut out = platform::file(fds, 1)?;
-                    out.write_all(&p.assignment_text(name, false, true))?;
+                    out.write_all(&listed_assignment(&p, name))?;
                     writeln!(out)?;
                 }
                 continue;
@@ -2823,6 +3059,7 @@ impl Shell<'_> {
                     "{target}: reference variable cannot be an array"
                 )));
             }
+            let readonly = kind == "readonly" || flags.contains('r');
             if !self.scopes.is_empty() && !global {
                 // An unhidden special stays special, and readonly, when made local.
                 if module_special
@@ -2841,7 +3078,10 @@ impl Shell<'_> {
                             .copied()
                             .find(|&cmd| cmd == kind)
                             .or_else(|| (kind == "private").then_some("private")),
-                        ..Fault::error(format!("{target}: can't create local array elements"))
+                        ..Fault::error(format!(
+                            "{target}: can't create {} array elements",
+                            if readonly { "readonly" } else { "local" }
+                        ))
                     });
                 }
                 if new_local {
@@ -2896,7 +3136,32 @@ impl Shell<'_> {
                         value.is_none() && self.options.contains_id(opt!("typesettounset"));
                 }
             }
-            let readonly = kind == "readonly" || flags.contains('r');
+            if target != name && (readonly || numeric_declaration) && p.reference_depth.is_none() {
+                return Err(Fault {
+                    ends_list: true,
+                    builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
+                    ..Fault::error(format!(
+                        "{target}: {}",
+                        if readonly {
+                            "can't create readonly array elements"
+                        } else {
+                            "inconsistent array element or slice assignment"
+                        }
+                    ))
+                });
+            }
+            // An element makes its array, as an assignment does, and takes none of
+            // the attributes.
+            if target != name
+                && !flags.contains(['a', 'A', 'n', 'T'])
+                && p.reference_depth.is_none()
+                && matches!(value, Some((Initializer::Value(Data::Scalar(_)), _)))
+                && self.get(name).is_none()
+                && let Some((data, append)) = value
+            {
+                self.initialize(&target, data, append, fds, false)?;
+                continue;
+            }
             if p.readonly
                 && !special
                 && (value.is_some()
@@ -2945,6 +3210,19 @@ impl Shell<'_> {
                     Numeric::Scientific(_) => remove.contains('E') || integer_declaration,
                     Numeric::None => numeric_declaration,
                 };
+            // Another type starts afresh.
+            if changes_type && numeric_declaration && special_type.is_none() {
+                p.case = None;
+                p.justification = None;
+                p.tagged = false;
+            }
+            if changes_type && value.is_none() && special_type.is_none() && p.tied_to.is_none() {
+                if numeric_declaration && !matches!(p.data, Data::Scalar(_)) {
+                    p.data = Data::Scalar(b"0".into());
+                } else if flags.contains('a') && matches!(p.data, Data::Association(_)) {
+                    p.data = Data::Array(Vec::new());
+                }
+            }
             p.hide_attribute =
                 (flags.contains('h') || p.hide_attribute && !changes_type) && !remove.contains('h');
             if flags.contains('n') {
@@ -3090,9 +3368,11 @@ impl Shell<'_> {
                 p.case = Some(true);
             }
             if flags.contains(['L', 'R', 'Z']) {
+                // -R ends the other two, which may be together.
+                let old = p.justification.as_ref().filter(|_| !flags.contains('R'));
                 p.justification = Some(params::Justification {
-                    left: flags.contains('L'),
-                    zero: flags.contains('Z'),
+                    left: flags.contains('L') || old.is_some_and(|old| old.left),
+                    zero: flags.contains('Z') || old.is_some_and(|old| old.zero),
                     width,
                 });
             } else if remove.contains(['L', 'R', 'Z']) {
@@ -3157,6 +3437,10 @@ impl Shell<'_> {
                 });
             }
             let declaring = std::mem::replace(&mut self.declaring, true);
+            // The subscripts of an array are read before anything is assigned.
+            let array = value
+                .as_ref()
+                .is_some_and(|(v, _)| matches!(v, Initializer::Indexed(_)));
             let set = if let Some((v, append)) = value {
                 self.initialize(&target, v, append, fds, false)
             } else if let Some(default) = default {
@@ -3168,6 +3452,7 @@ impl Shell<'_> {
             // zsh does not look at the result of the first assignment.
             set.map_err(|error| Fault {
                 code: if error.ends_list
+                    && !array
                     && created
                     && (new_local || special_type.is_none())
                     && target == name
@@ -3621,7 +3906,7 @@ impl Shell<'_> {
             Id::Continue | Id::Break => {
                 let n = match args {
                     [] => 1,
-                    [n] => self.math(&String::from_utf8_lossy(n))?.integer(),
+                    [n] => self.math_operand(n)?,
                     _ => return Err(Fault::error("too many arguments")),
                 };
                 if n <= 0 || self.loops == 0 {
@@ -3632,13 +3917,7 @@ impl Shell<'_> {
                     } else {
                         "not in for, while, until, select, or repeat loop".into()
                     };
-                    self.jump = Some(if self.in_eval {
-                        Jump::EndEval
-                    } else if self.editor.is_some() {
-                        Jump::Unsupported
-                    } else {
-                        Jump::Exit
-                    });
+                    self.abort_expansion();
                     return Err(Fault {
                         builtin: Some(name),
                         ..Fault::error(message)
@@ -3671,8 +3950,13 @@ impl Shell<'_> {
             Id::Getln => self.read_builtin("getln", args, fds),
             Id::Ttyctl => self.ttyctl(args, fds),
             Id::Set | Id::Setopt | Id::Unsetopt => self.set_options(name, args, fds),
-            Id::Unset if args.first().is_some_and(|a| a == b"-f") => {
-                self.unhash(id, &args[1..], fds)
+            Id::Unset
+                if args
+                    .iter()
+                    .take_while(|a| a.starts_with(b"-") && a.len() > 1 && *a != b"--")
+                    .any(|a| a.contains(&b'f')) =>
+            {
+                self.unhash(id, args, fds)
             }
             Id::Unset => {
                 let mut indirect = true;
@@ -3680,33 +3964,20 @@ impl Shell<'_> {
                 let mut args = args;
                 while let Some((flag, rest)) = args.split_first() {
                     match flag.as_slice() {
-                        b"-n" => indirect = false,
-                        b"-m" => patterns = true,
-                        b"-v" => {}
                         b"--" => {
                             args = rest;
                             break;
+                        }
+                        [b'-', letters @ ..] if !letters.is_empty() => {
+                            indirect &= !letters.contains(&b'n');
+                            patterns |= letters.contains(&b'm');
                         }
                         _ => break,
                     }
                     args = rest;
                 }
-                let targets;
                 if patterns {
-                    let patterns = args
-                        .iter()
-                        .map(|s| self.compile_pattern(s))
-                        .collect::<Result<Vec<_>>>()?;
-                    targets = self
-                        .parameter_names()
-                        .into_iter()
-                        .filter(|name| patterns.iter().any(|p| p.matches(name.as_bytes())))
-                        .map(|name| name.as_bytes().to_vec())
-                        .collect::<Vec<_>>();
-                    if targets.is_empty() {
-                        return Ok(1);
-                    }
-                    args = &targets;
+                    return self.unset_matching(args, fds);
                 }
                 for arg in args {
                     let n = String::from_utf8_lossy(arg);
@@ -3714,10 +3985,7 @@ impl Shell<'_> {
                         .split_once('[')
                         .map_or((&*n, None), |(n, i)| (n, i.strip_suffix(']')));
                     let open = index.is_none() && name.len() != n.len();
-                    if open
-                        || !params::nameable(name)
-                        || !zeta_lex::base_identifier(name) && !patterns
-                    {
+                    if open || !params::nameable(name) || !zeta_lex::base_identifier(name) {
                         self.abort_expansion();
                         return Err(Fault {
                             builtin: Some("unset"),
@@ -3785,8 +4053,17 @@ impl Shell<'_> {
                 };
                 // funcstack names this frame `(eval)` even when evallineno
                 // keeps the outer script name for error lines.
-                let (file, line) = self.file_location(self.line);
-                self.push_frame(b"(eval)", (file, line.saturating_sub(1)), false);
+                let (mut file, line) = self.file_location(self.line);
+                let zero = self.argzero.clone();
+                if self.callstack.is_empty() {
+                    file = String::from_utf8_lossy(&zero).as_ref().into();
+                }
+                self.push_frame(
+                    b"(eval)",
+                    (file, line.saturating_sub(1)),
+                    false,
+                    Some(&zero),
+                );
                 let result = self.evaluate(&args.join(&b' '), name, fds);
                 self.callstack.pop();
                 self.eval_line = saved_line;
@@ -3811,7 +4088,8 @@ impl Shell<'_> {
                 Id::Read => !args
                     .iter()
                     .any(|arg| arg.starts_with(b"-") && arg.contains(&b'A')),
-                Id::Let | Id::Unset => true,
+                Id::Let | Id::Shift => true,
+                Id::Unset => error.code != 0,
                 // A special builtin fails with the assignment.
                 Id::Set => self.options.contains_id(opt!("posixbuiltins")),
                 _ => matches!(name, "zstat" | "stat"),
@@ -3851,15 +4129,19 @@ impl Shell<'_> {
                         Some(std::path::Component::Normal(_) | std::path::Component::CurDir)
                     );
                 let nested = operand.components().count() > 1;
-                let label = |path: &std::path::Path| {
-                    if nested { native } else { path.as_os_str() }
-                        .to_string_lossy()
-                        .into_owned()
+                // The name in messages is the operand, behind the element of
+                // $path that has the file.
+                let label = |element: Option<&std::path::Path>| match element {
+                    Some(element) if !nested && element != std::path::Path::new(".") => {
+                        format!("{}/{}", element.display(), native.to_string_lossy())
+                    }
+                    _ => native.to_string_lossy().into_owned(),
                 };
+                let mut element = None;
                 // A name with a slash finds the compiled form alone too.
                 let mut compiled = None;
                 if explicit || name == "source" && direct.is_file() {
-                    compiled = self.sourced(&direct, &label(&direct), fds)?;
+                    compiled = self.sourced(&direct, &label(None), fds)?;
                 }
                 let path = if compiled.is_some()
                     || explicit && (!search || direct.is_file())
@@ -3867,22 +4149,26 @@ impl Shell<'_> {
                 {
                     direct
                 } else {
-                    let found = self
+                    let (folder, found) = self
                         .environment
                         .search_path()
-                        .map(|p| self.cwd.join(p).join(native))
-                        .find(|p| p.is_file())
+                        .map(|p| {
+                            let file = self.cwd.join(&p).join(native);
+                            (p, file)
+                        })
+                        .find(|(_, file)| file.is_file())
                         .ok_or_else(|| {
                             Fault::path(&native.to_string_lossy(), io::ErrorKind::NotFound.into())
                         })?;
-                    compiled = self.sourced(&found, &label(&found), fds)?;
+                    compiled = self.sourced(&found, &label(Some(&folder)), fds)?;
+                    element = Some(folder);
                     found
                 };
                 // zsh reads a directory as an empty file.
                 if compiled.is_none() && path.is_dir() {
                     return Ok(0);
                 }
-                let label = label(&path);
+                let label = label(element.as_deref());
                 let code = if compiled.is_some() {
                     ScriptText::new(Vec::new())
                 } else {
@@ -3949,10 +4235,13 @@ impl Shell<'_> {
         let mut all = name == "where";
         let mut options = !command;
         let mut kind = false;
+        let mut definition = false;
         let mut external = false;
         let mut symlinks = None;
         let mut status = 0;
-        let mut named = false;
+        let mut found = false;
+        let mut patterned = false;
+        let mut operands = Vec::new();
         let mut indent = "\t".to_string();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -3976,7 +4265,9 @@ impl Shell<'_> {
                 }
                 all |= n.contains('a');
                 kind |= n.contains('w');
+                definition |= n.contains('f');
                 external |= n.contains('p');
+                patterned |= n.contains('m');
                 if n.contains('S') {
                     symlinks = Some(true);
                 } else if n.contains('s') {
@@ -3985,7 +4276,39 @@ impl Shell<'_> {
                 continue;
             }
             options = false;
-            named = true;
+            operands.push(arg.clone());
+        }
+        let style = Whence {
+            definition,
+            verbose,
+            csh,
+            kind,
+            command,
+            symlinks,
+            indent,
+        };
+        if patterned {
+            let builtin = builtin.unwrap_or("whence");
+            let (patterns, failed) = self.operand_patterns(builtin, &operands, fds);
+            status = failed;
+            operands.clear();
+            for pattern in patterns {
+                for (name, category, detail) in self.whence_matches(&pattern, external) {
+                    found = true;
+                    if all && category == "command" {
+                        operands.push(name);
+                    } else {
+                        self.whence_line(&name, category, detail, &style, fds)?;
+                    }
+                }
+            }
+            if !all || operands.is_empty() {
+                return Ok(status | i32::from(!found));
+            }
+        }
+        for arg in &operands {
+            let n = String::from_utf8_lossy(arg);
+            let external = external || patterned;
             let mut matches = Vec::new();
             if !external
                 && (self.aliases.contains_key(arg) || self.global_aliases.contains_key(arg))
@@ -4050,122 +4373,196 @@ impl Shell<'_> {
                 status = 1;
                 matches.push(("none", None));
             }
-            let ascii = self.ascii_locale();
-            let mut out = platform::file(fds, 1)?;
             for (category, detail) in matches {
-                if category == "suffix alias"
-                    && let Some(suffix) = &detail
-                {
-                    if kind || verbose || csh {
-                        out.write_all(suffix)?;
-                    }
-                    if kind {
-                        writeln!(out, ": suffix alias")?;
-                        continue;
-                    }
-                    if csh {
-                        out.write_all(b": suffix aliased to ")?;
-                    } else if verbose {
-                        out.write_all(b" is a suffix alias for ")?;
-                    }
-                    out.write_all(&self.suffix_aliases[suffix])?;
-                    writeln!(out)?;
-                } else if kind && category == "alias" && self.global_aliases.contains_key(arg) {
-                    writeln!(out, "{n}: global alias")?;
-                } else if kind {
-                    writeln!(out, "{n}: {category}")?;
-                } else if category == "none" {
-                    if verbose || csh {
-                        writeln!(out, "{n} not found")?;
-                    }
-                } else if let Some(p) = detail {
-                    if verbose && category == "hashed" {
-                        write!(out, "{n} is hashed to ")?;
-                    } else if verbose {
-                        write!(out, "{n} is ")?;
-                    }
-                    out.write_all(&p)?;
-                    if let Some(all) = symlinks {
-                        let mut current = self.cwd.join(word::native(&p)?);
-                        let mut seen = HashSet::new();
-                        while let Ok(next) = std::fs::read_link(&current) {
-                            if seen.len() >= 64 || !seen.insert(current.clone()) {
-                                status = 1;
-                                break;
-                            }
-                            current.pop();
-                            current.push(next);
-                            if !all {
-                                let Ok(target) = platform::physical_path(&current) else {
-                                    break;
-                                };
-                                current = target;
-                            }
-                            out.write_all(b" -> ")?;
-                            out.write_all(&word::directory_bytes(&current))?;
-                            if !all {
-                                break;
-                            }
-                        }
-                    }
-                    writeln!(out)?;
-                } else if category == "alias" && (command || verbose || csh) {
-                    let global = self.global_aliases.contains_key(arg);
-                    let value = self
-                        .aliases
-                        .get(arg)
-                        .unwrap_or_else(|| &self.global_aliases[arg]);
-                    if command && !verbose {
-                        let prefix = if global { "alias -g " } else { "alias " };
-                        Self::write_alias(self.options, &mut out, prefix, arg, value)?;
-                        continue;
-                    } else if csh {
-                        write!(out, "{n}: aliased to ")?;
-                    } else if global {
-                        write!(out, "{n} is a global alias for ")?;
-                    } else {
-                        write!(out, "{n} is an alias for ")?;
-                    }
-                    out.write_all(value)?;
-                    writeln!(out)?;
-                } else if verbose && category == "reserved" {
-                    writeln!(out, "{n} is a reserved word")?;
-                } else if verbose && category == "function" {
-                    use functions::FunctionKind;
-                    match &self.functions[arg].kind {
-                        FunctionKind::Pending { .. } => {
-                            writeln!(out, "{n} is an autoload shell function")?;
-                        }
-                        FunctionKind::Defined(Definition { location, .. })
-                        | FunctionKind::Body { location, .. } => {
-                            write!(out, "{n} is a shell function")?;
-                            if !location.0.is_empty() {
-                                out.write_all(b" from ")?;
-                                out.write_all(&expansion::display_quoted(
-                                    location.0.as_bytes(),
-                                    self.options.contains("extendedglob"),
-                                    self.options.contains("rcquotes"),
-                                ))?;
-                            }
-                            writeln!(out)?;
-                        }
-                    }
-                } else if verbose {
-                    writeln!(out, "{n} is a shell {category}")?;
-                } else if csh && category == "builtin" {
-                    writeln!(out, "{n}: shell built-in command")?;
-                } else if csh && category == "reserved" {
-                    writeln!(out, "{n}: shell reserved word")?;
-                } else if csh && category == "function" {
-                    self.functions[arg].print_definition(arg, &indent, ascii, &mut out)?;
-                    writeln!(out)?;
-                } else {
-                    writeln!(out, "{n}")?;
-                }
+                found = true;
+                status |= self.whence_line(arg, category, detail, &style, fds)?;
             }
         }
         // Nothing asked for is nothing found.
-        Ok(if named { status } else { 1 })
+        Ok(if found { status } else { 1 })
+    }
+
+    /// What `whence -m` finds: aliases, reserved words, functions, builtins
+    /// and commands, each kind by name.
+    fn whence_matches(&self, pattern: &pattern::Pattern, external: bool) -> Vec<Meaning> {
+        let mut found = Vec::new();
+        let mut add = |category, mut names: Vec<Vec<u8>>| {
+            names.retain(|name| pattern.matches(name));
+            names.sort();
+            names.dedup();
+            found.extend(names.into_iter().map(|name| (name, category, None)));
+        };
+        if !external {
+            let names = self.aliases.keys().chain(self.global_aliases.keys());
+            add("alias", names.cloned().collect());
+            let words = zeta_lex::KEYWORDS.iter().filter(|word| {
+                !DECLARATIONS.contains(word)
+                    && zeta_lex::reserved_word(word)
+                    && self.disabled.words & zeta_lex::keyword_bit(word) == 0
+            });
+            add("reserved", words.map(|w| w.as_bytes().to_vec()).collect());
+            add("function", self.functions.keys().cloned().collect());
+            let builtins = BUILTINS
+                .iter()
+                .chain(DECLARATIONS)
+                .copied()
+                .chain(self.modules.builtin_names())
+                .map(|name| name.as_bytes().to_vec())
+                .filter(|name| !self.disabled.builtins.contains(name));
+            add("builtin", builtins.collect());
+        }
+        let commands = self
+            .command_paths()
+            .into_iter()
+            .filter(|(name, _)| pattern.matches(name))
+            .collect::<BTreeMap<_, _>>();
+        found.extend(commands.into_iter().map(|(name, path)| {
+            let category = if self.explicit_hash(&name).is_some() {
+                "hashed"
+            } else {
+                "command"
+            };
+            (name, category, Some(path))
+        }));
+        found
+    }
+
+    /// Describe one thing that a name stands for. Gives a status.
+    fn whence_line(
+        &mut self,
+        arg: &[u8],
+        category: &'static str,
+        detail: Option<Vec<u8>>,
+        style: &Whence,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let &Whence {
+            definition,
+            verbose,
+            csh,
+            kind,
+            command,
+            symlinks,
+            ref indent,
+        } = style;
+        let n = String::from_utf8_lossy(arg);
+        let ascii = self.ascii_locale();
+        let mut out = platform::file(fds, 1)?;
+        let mut status = 0;
+        if category == "function" && (definition || csh && !kind && !verbose) {
+            self.functions[arg].print_definition(arg, indent, ascii, &mut out)?;
+            writeln!(out)?;
+        } else if category == "suffix alias"
+            && let Some(suffix) = &detail
+        {
+            if kind || verbose || csh {
+                out.write_all(suffix)?;
+            }
+            if kind {
+                writeln!(out, ": suffix alias")?;
+                return Ok(0);
+            }
+            if csh {
+                out.write_all(b": suffix aliased to ")?;
+            } else if verbose {
+                out.write_all(b" is a suffix alias for ")?;
+            }
+            out.write_all(&self.suffix_aliases[suffix])?;
+            writeln!(out)?;
+        } else if kind && category == "alias" && self.global_aliases.contains_key(arg) {
+            writeln!(out, "{n}: global alias")?;
+        } else if kind {
+            writeln!(out, "{n}: {category}")?;
+        } else if category == "none" {
+            if verbose || csh {
+                writeln!(out, "{n} not found")?;
+            }
+        } else if let Some(p) = detail {
+            if verbose && category == "hashed" {
+                let shown = fc::nice_line(n.as_bytes());
+                out.write_all(&shown)?;
+                write!(out, " is hashed to ")?;
+            } else if verbose {
+                write!(out, "{n} is ")?;
+            }
+            out.write_all(&p)?;
+            if let Some(all) = symlinks {
+                let mut current = self.cwd.join(word::native(&p)?);
+                let mut seen = HashSet::new();
+                loop {
+                    let next = if all {
+                        link_target(&current)
+                    } else {
+                        platform::physical_path(&current).ok()
+                    };
+                    let Some(next) = next.filter(|next| *next != current) else {
+                        break;
+                    };
+                    if seen.len() >= 64 || !seen.insert(current) {
+                        status = 1;
+                        break;
+                    }
+                    out.write_all(b" -> ")?;
+                    out.write_all(&word::directory_bytes(&next))?;
+                    current = next;
+                    if !all {
+                        break;
+                    }
+                }
+            }
+            writeln!(out)?;
+        } else if category == "alias" {
+            let global = self.global_aliases.contains_key(arg);
+            let value = self
+                .aliases
+                .get(arg)
+                .unwrap_or_else(|| &self.global_aliases[arg]);
+            if command && !verbose {
+                let prefix = if global { "alias -g " } else { "alias " };
+                Self::write_alias(self.options, &mut out, prefix, arg, value)?;
+                return Ok(0);
+            } else if csh {
+                let kind = if global { "globally " } else { "" };
+                write!(out, "{n}: {kind}aliased to ")?;
+            } else if verbose && global {
+                write!(out, "{n} is a global alias for ")?;
+            } else if verbose {
+                write!(out, "{n} is an alias for ")?;
+            }
+            out.write_all(value)?;
+            writeln!(out)?;
+        } else if verbose && category == "reserved" {
+            writeln!(out, "{n} is a reserved word")?;
+        } else if verbose && category == "function" {
+            use functions::FunctionKind;
+            match &self.functions[arg].kind {
+                FunctionKind::Pending { .. } => {
+                    writeln!(out, "{n} is an autoload shell function")?;
+                }
+                FunctionKind::Defined(Definition { location, .. })
+                | FunctionKind::Body { location, .. } => {
+                    write!(out, "{n} is a shell function")?;
+                    if !location.0.is_empty() {
+                        out.write_all(b" from ")?;
+                        out.write_all(&expansion::display_quoted(
+                            location.0.as_bytes(),
+                            self.options.contains("extendedglob"),
+                            self.options.contains("rcquotes"),
+                        ))?;
+                    }
+                    writeln!(out)?;
+                }
+            }
+        } else if verbose {
+            writeln!(out, "{n} is a shell {category}")?;
+        } else if csh && category == "builtin" {
+            writeln!(out, "{n}: shell built-in command")?;
+        } else if csh && category == "reserved" {
+            writeln!(out, "{n}: shell reserved word")?;
+        } else {
+            writeln!(out, "{n}")?;
+        }
+        Ok(status)
     }
     pub(super) fn default_aliases() -> SharedMap<Vec<u8>, Vec<u8>> {
         static TABLE: std::sync::LazyLock<SharedMap<Vec<u8>, Vec<u8>>> =
@@ -4568,9 +4965,9 @@ impl Shell<'_> {
             if listing {
                 out.write_all(b"hash -d ")?;
             }
-            out.write_all(&expansion::quote_bytes(name))?;
+            out.write_all(&params::declaration_word(name))?;
             out.write_all(b"=")?;
-            out.write_all(&expansion::quote_bytes(value))?;
+            out.write_all(&params::declaration_word(value))?;
             writeln!(out)?;
             Ok(())
         };
@@ -4767,17 +5164,28 @@ impl Shell<'_> {
         let Some((option, argument)) = parsed else {
             return Ok(1);
         };
-        if let Some(warning) = warning {
-            self.report_at(Fault::error(warning), fds, self.line);
-        }
-        self.assign_unchecked("OPTARG", argument, fds)?;
         self.assign(
             &String::from_utf8_lossy(target),
             Data::Scalar(option),
             false,
             fds,
         )?;
+        if let Some(warning) = warning {
+            self.report_at(Fault::error(warning), fds, self.line);
+        }
+        self.assign_unchecked("OPTARG", argument, fds)?;
         Ok(0)
+    }
+    /// The number that a builtin takes. An error in it ends the script.
+    pub(super) fn math_operand(&mut self, word: &[u8]) -> Result<i64> {
+        match self.math(&String::from_utf8_lossy(word)) {
+            Ok(number) => Ok(number.integer()),
+            Err(error) => Err(Fault {
+                code: 0,
+                ends_list: true,
+                ..error
+            }),
+        }
     }
     fn shift(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let from_end = args.first().is_some_and(|s| s == b"-p");
@@ -4793,7 +5201,7 @@ impl Shell<'_> {
                 value.as_ref().map(params::Value::data),
                 Some(Data::Array(_))
             ) {
-                count = self.math(&first)?.integer();
+                count = self.math_operand(first.as_bytes())?;
                 args = tail;
             }
         }
@@ -5286,13 +5694,7 @@ impl Shell<'_> {
                     }
                     self.cond_note(&[&text]);
                 }
-                let result = self.test(&args, None, fds);
-                if matches!(&result, Err(f) if matches!(f.code, 2 | 3))
-                    && let Some(line) = arguments.first().and_then(|w| self.source_line(w))
-                {
-                    self.line = line;
-                }
-                result
+                self.test(&args, None, fds)
             }
             Condition::Binary {
                 left,
@@ -5351,7 +5753,6 @@ impl Shell<'_> {
                         return Ok((left.as_slice() == source.as_ref()) != (*operator == "!="));
                     }
                     let pattern = self.compile_pattern(&source).map_err(|mut error| {
-                        self.line = self.source_line(right).unwrap_or(self.line);
                         self.abort_expansion();
                         error.code = 2;
                         error
@@ -5365,7 +5766,6 @@ impl Shell<'_> {
                             "-nt" | "-ot" | "-ef" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
                         )
                     {
-                        self.line = self.source_line(right).unwrap_or(self.line);
                         return Err(Fault {
                             code: 2,
                             ..Fault::error(format!("unknown condition: {operator}"))
@@ -5480,134 +5880,87 @@ impl Shell<'_> {
         Ok(())
     }
 
+    /// `test` and `[` with a builtin's name, one part of `[[ ]]` without.
     fn test(
         &mut self,
         mut args: &[Vec<u8>],
         builtin: Option<&'static str>,
         fds: &Descriptors,
     ) -> Result<bool> {
-        if builtin.is_none() {
+        let Some(name) = builtin else {
             return self.test_atom(args, builtin, fds);
-        }
-        let invalid = |builtin, message| Fault {
-            code: 2,
-            builtin,
-            ..Fault::error(message)
         };
-        match args {
-            [op] if op == b"-t" => {
-                return self.test_atom(&[op.clone(), b"1".to_vec()], builtin, fds);
-            }
-            [op, _] if matches!(op.as_slice(), b"-a" | b"-o") => {
-                return Err(invalid(builtin, "too many arguments".to_owned()));
-            }
-            [op, _] if op == b"(" => {
-                return Err(invalid(builtin, "argument expected".to_owned()));
-            }
-            [lhs, rhs] if !lhs.starts_with(b"-") && condition_binary(rhs) => {
-                return Err(invalid(
-                    None,
-                    format!(
-                        "parse error: condition expected: {}",
-                        String::from_utf8_lossy(lhs)
-                    ),
-                ));
-            }
-            [_, _] => {
-                return self.test_atom(args, builtin, fds).map_err(|mut error| {
-                    if error.message.starts_with("unknown condition: ") {
-                        error.builtin = builtin;
-                    }
-                    error
-                });
-            }
-            [] | [_] => return self.test_atom(args, builtin, fds),
-            _ => {}
+        if args.is_empty() {
+            return Ok(false);
         }
-        // bin_test: four arguments led by "!" negate the three-argument test.
-        if args.len() == 4 && args[0] == b"!" {
-            return Ok(!self.test(&args[1..], builtin, fds)?);
+        // Src/builtin.c bin_test: parentheses around one or two words, and
+        // "!" before three.
+        let count = args.len();
+        let mut inverted = false;
+        if (count == 3 && !test_words::is_binary(&args[1]) || count == 4)
+            && args[0] == b"("
+            && args[count - 1] == b")"
+        {
+            args = &args[1..count - 1];
         }
-        let parse_error = |message: &str| invalid(builtin, message.to_owned());
-        if args.len() > 16_384 {
-            return Err(parse_error("test expression too large"));
+        if count == 4 && args[0] == b"!" {
+            inverted = true;
+            args = &args[1..];
         }
-        // Finish each conjunction before merging it into the disjunction.
-        // Each '(' saves one outer pair plus its pending negation.
-        let mut groups = Vec::new();
-        let (mut any, mut all) = (false, true);
-        loop {
-            let mut invert = false;
-            let mut value = loop {
-                let Some(first) = args.first() else {
-                    return Err(parse_error("argument expected"));
-                };
-                let binary = args.len() >= 3 && condition_binary(&args[1]);
-                let width = if binary {
-                    3
-                } else if first == b"!"
-                    && args.len() > 1
-                    // par_cond_2: "! -a ..." and "! -o ..." take "!" as a string.
-                    && !(args.len() > 2 && matches!(args[1].as_slice(), b"-a" | b"-o"))
-                {
-                    invert = !invert;
-                    args = &args[1..];
-                    continue;
-                } else if first == b"(" {
-                    if groups.len() == 256 {
-                        return Err(parse_error("test expression too deep"));
+        // The usual form needs no more reading.
+        if args.len() == 3 && test_words::is_binary(&args[1]) {
+            return Ok(self.test_atom(args, builtin, fds)? != inverted);
+        }
+        let posix = self.options.contains_id(opt!("posixbuiltins"));
+        let test = test_words::parse(args, posix, name)?;
+        Ok(self.test_words(&test, name, fds)? != inverted)
+    }
+
+    fn test_words(
+        &mut self,
+        test: &test_words::Test<'_>,
+        builtin: &'static str,
+        fds: &Descriptors,
+    ) -> Result<bool> {
+        use test_words::Test;
+        match test {
+            Test::Any(tests) => {
+                let mut last = Ok(false);
+                for (i, test) in tests.iter().enumerate() {
+                    last = self.test_words(test, builtin, fds);
+                    match &last {
+                        Ok(false) => {}
+                        // An option that does not exist is as good as false.
+                        Err(error) if error.code == 3 && i + 1 < tests.len() => {
+                            let text = String::from_utf8_lossy(error.message.as_bytes());
+                            self.warn_builtin(builtin, text.into_owned(), fds);
+                        }
+                        _ => break,
                     }
-                    groups.push((any, all, invert));
-                    (any, all, invert) = (false, true, false);
-                    args = &args[1..];
-                    continue;
-                } else if first == b")" {
-                    return Err(parse_error("unexpected closing parenthesis"));
-                } else if args.len() >= 2
-                    && matches!(first.as_slice(), [b'-', op] if b"abcdefghknoprstuvwxzLONGS".contains(op))
-                {
-                    if matches!(first.as_slice(), b"-a" | b"-o") {
-                        return Err(parse_error("too many arguments"));
-                    }
-                    2
-                } else {
-                    if args.len() >= 3 && !matches!(args[1].as_slice(), b"-a" | b"-o" | b")") {
-                        return Err(invalid(
-                            None,
-                            format!("condition expected: {}", String::from_utf8_lossy(&args[1])),
-                        ));
-                    }
-                    1
-                };
-                let atom = self.test_atom(&args[..width], builtin, fds)?;
-                args = &args[width..];
-                break atom;
-            };
-            loop {
-                all &= value ^ invert;
-                let Some(next) = args.first() else {
-                    return if groups.is_empty() {
-                        Ok(any || all)
-                    } else {
-                        Err(parse_error("closing parenthesis expected"))
-                    };
-                };
-                args = &args[1..];
-                match next.as_slice() {
-                    b"-a" => break,
-                    b"-o" => {
-                        any |= all;
-                        all = true;
-                        break;
-                    }
-                    b")" => {
-                        value = any || all;
-                        (any, all, invert) = groups
-                            .pop()
-                            .ok_or_else(|| parse_error("unexpected closing parenthesis"))?;
-                    }
-                    _ => return Err(parse_error("too many arguments")),
                 }
+                last
+            }
+            Test::All(tests) => {
+                for test in tests {
+                    if !self.test_words(test, builtin, fds)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Test::Not(test) => Ok(!self.test_words(test, builtin, fds)?),
+            Test::Atom(words) => {
+                if let [left, b"=~", right] = words.as_slice() {
+                    let pcre = self.options.contains_id(opt!("rematchpcre"));
+                    return if pcre && self.modules.require('C', "pcre-match") {
+                        self.pcre_condition(left, right, fds)
+                    } else {
+                        self.modules.require('C', "regex-match");
+                        self.regex_condition(left, right, fds)
+                    };
+                }
+                let words = words.iter().map(|word| word.to_vec()).collect::<Vec<_>>();
+                self.test_atom(&words, Some(builtin), fds)
             }
         }
     }
@@ -5788,6 +6141,7 @@ impl Shell<'_> {
                     _ => {
                         return Err(Fault {
                             code: 2,
+                            builtin,
                             ..Fault::error(format!("unknown condition: {}", text(op)))
                         });
                     }
@@ -5849,8 +6203,11 @@ impl Shell<'_> {
                     if builtin.is_none() {
                         return self.math(&value);
                     }
-                    value
-                        .trim_ascii_start()
+                    let digits = value.trim_ascii_start();
+                    if digits.is_empty() {
+                        return Ok(arithmetic::Number::Int(0));
+                    }
+                    digits
                         .parse::<i64>()
                         .map(arithmetic::Number::Int)
                         .map_err(|_| Fault {
@@ -5874,18 +6231,16 @@ impl Shell<'_> {
                 )?
                 .truth())
             }
-            _ => {
-                if builtin.is_some()
-                    && args.len() > 2
-                    && matches!(args[0].as_slice(), [b'-', op] if b"abcdefghknoprstuvwxzLONGS".contains(op))
-                {
-                    return Err(Fault {
-                        code: 2,
-                        builtin,
-                        ..Fault::error("too many arguments")
-                    });
-                }
-                Err(Fault::error("invalid test expression"))
+            [first, rest @ ..] => {
+                let name = match rest {
+                    [op, _] if op.starts_with(b"-") => op,
+                    _ => first,
+                };
+                Err(Fault {
+                    code: 2,
+                    builtin,
+                    ..Fault::error(format!("unknown condition: {}", text(name)))
+                })
             }
         }
     }
@@ -6017,6 +6372,7 @@ impl Shell<'_> {
         let (mut raw, mut array, mut echo, mut assign, mut query) =
             (getln, false, false, true, false);
         let (mut comp_words, mut comp_line, mut comp_pos) = (false, false, false);
+        let (mut silent, mut named, mut wait) = (false, false, None);
         while let Some((arg, tail)) = args.split_first() {
             let Some(mut flags) = arg.strip_prefix(b"-") else {
                 break;
@@ -6040,53 +6396,55 @@ impl Shell<'_> {
                     b'c' => comp_words = true,
                     b'l' => comp_line = true,
                     b'n' => comp_pos = true,
-                    b'p' => fd = -1,
+                    b'p' => {
+                        fd = -1;
+                        named = true;
+                    }
                     b'E' => echo = true,
                     b'e' => {
                         echo = true;
                         assign = false;
                     }
-                    b't' => {
-                        let value = if !rest.is_empty() {
-                            Some(rest)
-                        } else if let Some((v, t)) = args.split_first()
-                            && v.first().is_some_and(|b| b.is_ascii_digit() || *b == b'.')
-                        {
-                            args = t;
-                            Some(v.as_slice())
-                        } else {
-                            None
-                        };
-                        let seconds = if let Some(v) = value {
-                            String::from_utf8_lossy(v)
-                                .parse::<f64>()
-                                .map_err(|_| Fault::error("invalid timeout"))?
-                        } else {
-                            0.0
-                        };
-                        timeout = Some(
-                            std::time::Duration::try_from_secs_f64(seconds)
-                                .map_err(|_| Fault::error("invalid timeout"))?,
-                        );
-                        break;
-                    }
+                    b's' => silent = true,
                     b'q' => {
                         query = true;
                         count = Some(1);
                     }
-                    b'd' | b'u' | b'k' => {
+                    // A number may follow in the word or as the next one.
+                    b't' | b'k' => {
+                        let digit = |v: &[u8]| v.first().is_some_and(u8::is_ascii_digit);
+                        let value = if digit(rest) {
+                            flags = b"";
+                            Some(rest)
+                        } else if let Some((v, tail)) = args.split_first()
+                            && digit(v)
+                        {
+                            args = tail;
+                            flags = b"";
+                            Some(v.as_slice())
+                        } else {
+                            None
+                        };
+                        if f == b't' {
+                            wait = Some(value);
+                            continue;
+                        }
+                        count = Some(match value.map(String::from_utf8_lossy) {
+                            None => 1,
+                            Some(text) => text.parse::<usize>().map_err(|_| Fault {
+                                builtin: Some(cmd),
+                                ..Fault::error(format!("number expected after -k: {text}"))
+                            })?,
+                        });
+                    }
+                    b'd' | b'u' => {
                         let val: &[u8] = if !rest.is_empty() {
                             rest
-                        } else if f == b'k'
-                            && !args
-                                .first()
-                                .is_some_and(|a| a.iter().all(u8::is_ascii_digit))
-                        {
-                            b"1"
                         } else {
-                            let (v, t) = args
-                                .split_first()
-                                .ok_or_else(|| Fault::error("option argument required"))?;
+                            let (v, t) = args.split_first().ok_or_else(|| Fault {
+                                builtin: Some(cmd),
+                                ..Fault::error(format!("argument expected: -{}", f as char))
+                            })?;
                             args = t;
                             v
                         };
@@ -6104,25 +6462,57 @@ impl Shell<'_> {
                                 delim = val.get(..size).unwrap_or(b"\0");
                             }
                             b'u' => {
-                                fd = String::from_utf8_lossy(val)
-                                    .parse()
-                                    .ok()
-                                    .filter(|&n| n >= 0)
-                                    .ok_or_else(|| Fault::error("invalid descriptor"))?
+                                named = true;
+                                let text = String::from_utf8_lossy(val);
+                                fd = if text == "p" {
+                                    -1
+                                } else {
+                                    text.parse().map_err(|_| Fault {
+                                        builtin: Some(cmd),
+                                        ..Fault::error(format!("number expected after -u: {text}"))
+                                    })?
+                                }
                             }
-                            _ => {
-                                count = Some(
-                                    String::from_utf8_lossy(val)
-                                        .parse::<usize>()
-                                        .map_err(|_| Fault::error("invalid count"))?,
-                                )
-                            }
+                            _ => unreachable!(),
                         }
                         break;
                     }
-                    _ => return Err(Fault::error(format!("read: bad option: {}", f as char))),
+                    _ => {
+                        return Err(Fault {
+                            builtin: Some(cmd),
+                            ..Fault::error(format!("bad option: -{}", f as char))
+                        });
+                    }
                 }
             }
+        }
+        // A first word `?text` is a prompt and no name.
+        let mut prompt = None;
+        if let Some((first, tail)) = args.split_first()
+            && let Some(at) = first.iter().position(|&b| b == b'?')
+        {
+            prompt = Some(&first[at + 1..]);
+            if at == 0 {
+                args = tail;
+            }
+        }
+        let default = if array { "reply" } else { "REPLY" };
+        let mut names: Vec<String> = args
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        match names.first_mut() {
+            None => names.push(default.into()),
+            Some(name) if prompt.is_some() && args[0].contains(&b'?') => {
+                name.truncate(name.find('?').unwrap_or(name.len()));
+            }
+            Some(_) => {}
+        }
+        if array && names.len() > 1 {
+            return Err(Fault {
+                builtin: Some(cmd),
+                ..Fault::error("only one array argument allowed")
+            });
         }
         if comp_words || comp_line || comp_pos {
             if !self.editor.as_ref().is_some_and(|e| e.in_completion()) {
@@ -6131,21 +6521,6 @@ impl Shell<'_> {
                     ..Fault::error("option valid only in functions called from completion")
                 });
             }
-            let default = if array { "reply" } else { "REPLY" };
-            let names: Vec<String> = if args.is_empty() {
-                vec![default.into()]
-            } else {
-                args.iter()
-                    .map(|a| {
-                        let text = String::from_utf8_lossy(a);
-                        match text.split_once('?') {
-                            Some(("", _)) => default.into(),
-                            Some((name, _)) => name.into(),
-                            None => text.into_owned(),
-                        }
-                    })
-                    .collect()
-            };
             if comp_pos {
                 let ksh = self.options.contains_id(opt!("ksharrays"));
                 let value = if comp_words {
@@ -6231,12 +6606,42 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
-        if let Some(prompt) = args
-            .first()
-            .and_then(|a| a.iter().position(|&b| b == b'?').map(|i| &a[i + 1..]))
-            && self.options.contains_id(opt!("interactive"))
+        // Keys come from the terminal, whatever descriptor 0 is.
+        let terminal = if count.is_some() && !named && self.editor.is_none() {
+            let own = fds.get(&0).and_then(Option::as_deref);
+            if own.is_some_and(std::io::IsTerminal::is_terminal) {
+                own.map(std::fs::File::try_clone).transpose()?
+            } else if let Some(terminal) = platform::terminal_input() {
+                Some(terminal)
+            } else {
+                platform::file(fds, 2)?.write_all(b"not interactive and can't open terminal\n")?;
+                return Ok(1);
+            }
+        } else {
+            None
+        };
+        if let Some(prompt) = prompt
+            && (count.is_some()
+                || self.options.contains_id(opt!("interactive"))
+                || fds
+                    .get(&0)
+                    .and_then(Option::as_deref)
+                    .is_some_and(std::io::IsTerminal::is_terminal))
         {
             platform::file(fds, 2)?.write_all(prompt)?;
+        }
+        if let Some(value) = wait {
+            let seconds = match value {
+                None => 0.0,
+                Some(text) => match self.math(&String::from_utf8_lossy(text))? {
+                    arithmetic::Number::Int(seconds) => seconds as f64,
+                    arithmetic::Number::Float(seconds) => seconds,
+                },
+            };
+            timeout = Some(
+                std::time::Duration::try_from_secs_f64(seconds.max(0.0))
+                    .unwrap_or(std::time::Duration::MAX),
+            );
         }
         let coprocess;
         let popped = if from_stack {
@@ -6246,21 +6651,6 @@ impl Shell<'_> {
         };
         if from_stack && popped.is_none() {
             if assign {
-                let default = if array { "reply" } else { "REPLY" };
-                let names: Vec<String> = if args.is_empty() {
-                    vec![default.into()]
-                } else {
-                    args.iter()
-                        .map(|a| {
-                            let text = String::from_utf8_lossy(a);
-                            match text.split_once('?') {
-                                Some(("", _)) => default.into(),
-                                Some((name, _)) => name.into(),
-                                None => text.into_owned(),
-                            }
-                        })
-                        .collect()
-                };
                 if array {
                     self.read_assign(&names[0], Data::Array(vec![]), fds)?;
                 } else {
@@ -6277,8 +6667,19 @@ impl Shell<'_> {
         } else if fd == -1 {
             coprocess = self.coprocess_fd(false)?;
             Some(coprocess.as_ref())
+        } else if terminal.is_some() {
+            terminal.as_ref()
         } else {
             fds.get(&fd).and_then(Option::as_deref)
+        };
+        // `-s` hides what is typed; keys and another delimiter need no Enter.
+        let keys = match input {
+            Some(input)
+                if self.editor.is_none() && (silent || count.is_some() || delim != b"\n") =>
+            {
+                platform::KeyInput::start(input, silent, count.is_some() || delim != b"\n")
+            }
+            _ => None,
         };
         let started = std::time::Instant::now();
         let mut protected = vec![];
@@ -6328,7 +6729,9 @@ impl Shell<'_> {
                 let quantum = std::time::Duration::from_millis(25);
                 match platform::ready(input, remaining.map_or(quantum, |d| d.min(quantum))) {
                     Ok(true) => {}
-                    Ok(false) if timeout.is_some_and(|d| started.elapsed() >= d) => return Ok(1),
+                    Ok(false) if timeout.is_some_and(|d| started.elapsed() >= d) => {
+                        return Ok(1 + i32::from(query));
+                    }
                     Ok(false) => continue,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e.into()),
@@ -6377,6 +6780,11 @@ impl Shell<'_> {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
             }
+            // A console that gives keys at once sends Enter as a carriage return.
+            #[cfg(windows)]
+            if b[0] == b'\r' && keys.is_some() && !cooked {
+                b[0] = b'\n';
+            }
             let c = b[0];
             // A cooked Windows console consumes the whole line of key events
             // on the first one-byte read. PeekConsoleInput cannot see the
@@ -6423,75 +6831,144 @@ impl Shell<'_> {
             escaped = false;
         }
         drop(ahead);
+        drop(keys);
+        let mut yes = false;
         if query {
-            let yes = matches!(&*bytes, b"y" | b"Y");
+            yes = matches!(&*bytes, b"y" | b"Y");
             bytes = if yes { b"y".into() } else { b"n".into() };
-            ended = !yes;
         }
-        let default = if array { "reply" } else { "REPLY" };
-        let names = if args.is_empty() {
-            vec![default.into()]
-        } else {
-            args.iter()
-                .map(|a| {
-                    let text = String::from_utf8_lossy(a);
-                    match text.split_once('?') {
-                        Some(("", _)) => default.into(),
-                        Some((name, _)) => name.into(),
-                        None => text.into_owned(),
-                    }
-                })
-                .collect()
-        };
-        let ifs = self.ifs();
-        let parts = expansion::field_ranges(&bytes, &ifs, &protected);
-        if array {
+        if count.is_some() {
             if echo {
-                for v in &parts {
-                    let mut out = platform::file(fds, 1)?;
-                    out.write_all(&bytes[v.clone()])?;
-                    writeln!(out)?;
-                }
+                platform::file(fds, 1)?.write_all(&bytes)?;
             }
             if assign {
-                self.read_assign(
-                    &names[0],
-                    Data::Array(parts.into_iter().map(|r| bytes[r].to_vec()).collect()),
-                    fds,
-                )?;
+                self.read_assign(&names[0], Data::Scalar(bytes), fds)?;
             }
-        } else {
-            for (i, name) in names.iter().enumerate() {
-                let v = if count.is_some() {
-                    bytes.clone()
-                } else if i + 1 == names.len() {
-                    let start = parts.get(i).map_or(bytes.len(), |r| r.start);
-                    let mut end = bytes.len();
-                    while end > start
-                        && !protected[end - 1]
-                        && matches!(bytes[end - 1], b' ' | b'\t' | b'\n')
-                        && ifs.contains(&bytes[end - 1])
-                    {
-                        end -= 1;
-                    }
-                    bytes[start..end].to_vec()
-                } else {
-                    parts
-                        .get(i)
-                        .map_or_else(Vec::new, |r| bytes[r.clone()].to_vec())
-                };
-                if echo {
-                    let mut out = platform::file(fds, 1)?;
-                    out.write_all(&v)?;
-                    writeln!(out)?;
-                }
-                if assign {
-                    self.read_assign(name, Data::Scalar(v), fds)?;
-                }
+            return Ok(match (query, ended) {
+                (true, true) => 2,
+                (true, false) => i32::from(!yes),
+                (false, ended) => i32::from(ended),
+            });
+        }
+        let ifs = self.ifs();
+        let fields = (!array).then_some(names.len());
+        let parts = read_fields(&bytes, &ifs, &protected, multibyte, fields);
+        if echo {
+            let mut out = platform::file(fds, 1)?;
+            for part in &parts {
+                out.write_all(&bytes[part.clone()])?;
+                writeln!(out)?;
+            }
+        }
+        if assign && array {
+            let values = parts.into_iter().map(|r| bytes[r].to_vec()).collect();
+            self.read_assign(&names[0], Data::Array(values), fds)?;
+        } else if assign {
+            for (name, part) in names.iter().zip(parts) {
+                self.read_assign(name, Data::Scalar(bytes[part].to_vec()), fds)?;
             }
         }
         Ok(i32::from(ended))
     }
+}
+
+/// Where the characters of a text are. A byte that is part of none is one.
+fn characters(text: &[u8], multibyte: bool) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at;
+        let width = if !multibyte || text.get(at)?.is_ascii() {
+            1
+        } else {
+            let chunk = text[at..].utf8_chunks().next()?;
+            chunk.valid().chars().next().map_or(1, char::len_utf8)
+        };
+        at += width;
+        (start < text.len()).then_some(start..at)
+    })
+}
+
+/// How `read` cuts a line (bin_read in Src/builtin.c). A separator that is no
+/// white space ends a field even at the end of the line, so the array has an
+/// empty one behind it. With `count` names the last one takes the rest.
+fn read_fields(
+    line: &[u8],
+    ifs: &[u8],
+    protected: &[bool],
+    multibyte: bool,
+    count: Option<usize>,
+) -> Vec<std::ops::Range<usize>> {
+    let units = |text| characters(text, multibyte);
+    let blank = |b: u8| matches!(b, b' ' | b'\t' | b'\n');
+    // White space that IFS lists twice in a row separates like a colon.
+    let mut white = Vec::new();
+    let mut other = Vec::new();
+    let mut separators = units(ifs).peekable();
+    while let Some(range) = separators.next() {
+        let c = &ifs[range];
+        if !blank(c[0]) || separators.next_if(|next| ifs[next.clone()] == *c).is_some() {
+            other.push(c);
+        } else {
+            white.push(c);
+        }
+    }
+    let mut fields = Vec::new();
+    // Whether a separator now stands for an empty field.
+    let mut first = true;
+    let mut rest = units(line).peekable();
+    let mut ended = false;
+    while !ended && count.is_none_or(|n| fields.len() + 1 < n) {
+        let mut field: Option<std::ops::Range<usize>> = None;
+        let mut close = None;
+        ended = true;
+        for range in rest.by_ref() {
+            let c = &line[range.clone()];
+            if !protected[range.start] {
+                let is_white = white.contains(&c);
+                if is_white || other.contains(&c) {
+                    let ends = field.is_some() || !is_white && first;
+                    first |= !is_white;
+                    if ends {
+                        close = Some(range.start);
+                        ended = false;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            first = false;
+            field = Some(field.map_or(range.start, |f| f.start)..range.end);
+        }
+        let end = close.unwrap_or(line.len());
+        fields.push(field.unwrap_or(end..end));
+    }
+    let Some(count) = count else {
+        return fields;
+    };
+    fields.resize(count - 1, line.len()..line.len());
+    // The last name: no separators before it, no white space behind it.
+    let mut start = line.len();
+    while let Some(range) = rest.next_if(|range| {
+        let c = &line[range.clone()];
+        if protected[range.start] {
+            return false;
+        }
+        if white.contains(&c) {
+            return true;
+        }
+        !std::mem::replace(&mut first, true) && other.contains(&c)
+    }) {
+        start = range.end;
+    }
+    if let Some(range) = rest.peek() {
+        start = range.start;
+    }
+    let mut end = line.len();
+    while end > start && white.contains(&&line[end - 1..end]) {
+        end -= 1;
+    }
+    fields.push(start..end);
+    fields
 }
 
 #[derive(Clone, Default)]
@@ -6503,6 +6980,35 @@ pub(super) struct Disabled {
     pub global: SharedMap<Vec<u8>, Vec<u8>>,
     pub suffix: SharedMap<Vec<u8>, Vec<u8>>,
     pub functions: functions::Functions,
+}
+
+/// A name, the kind of thing that it stands for, and where that is.
+type Meaning = (Vec<u8>, &'static str, Option<Vec<u8>>);
+
+/// How `whence` and its other names describe what they find.
+struct Whence {
+    /// Print a function, with `-f` and in the csh form.
+    definition: bool,
+    verbose: bool,
+    csh: bool,
+    kind: bool,
+    command: bool,
+    /// Show where symbolic links lead: at once, or every step.
+    symlinks: Option<bool>,
+    indent: String,
+}
+
+/// The path with its last component followed by one link, in a real folder.
+fn link_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let real = |path: &std::path::Path| {
+        let folder = platform::physical_path(path.parent()?).ok()?;
+        Some(folder.join(path.file_name()?))
+    };
+    let path = real(path)?;
+    match std::fs::read_link(&path) {
+        Ok(target) => real(&path.parent()?.join(target)),
+        Err(_) => Some(path),
+    }
 }
 
 impl Runtime {
@@ -6786,25 +7292,6 @@ impl Shell<'_> {
         }
         Ok(status)
     }
-}
-
-fn condition_binary(op: &[u8]) -> bool {
-    matches!(
-        op,
-        b"=" | b"=="
-            | b"!="
-            | b"<"
-            | b">"
-            | b"-eq"
-            | b"-ne"
-            | b"-lt"
-            | b"-le"
-            | b"-gt"
-            | b"-ge"
-            | b"-nt"
-            | b"-ot"
-            | b"-ef"
-    )
 }
 
 fn sort_set_operands(values: &mut [Vec<u8>], ascending: Option<bool>) {
@@ -7121,6 +7608,246 @@ mod tests {
         );
         assert_eq!(out, "literal\n1\nshadow\n", "{err}");
         assert_eq!(status.last, 0);
+    }
+
+    #[test]
+    fn whence_function_definitions_take_precedence_over_output_modes() {
+        let (status, out, err) = crate::tests::eval(
+            "path=(); hash tool=target; f(){ print a }; \
+             whence -f f; whence -fv f; whence -cf f; whence -fw f; \
+             whence -f print tool; whence f",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            concat!(
+                "f () {\n\tprint a\n}\n",
+                "f () {\n\tprint a\n}\n",
+                "f () {\n\tprint a\n}\n",
+                "f () {\n\tprint a\n}\n",
+                "print\ntarget\nf\n",
+            )
+        );
+    }
+
+    #[test]
+    fn attribute_listings_select_specials_and_user_parameters() {
+        for (script, expected) in [
+            (
+                "typeset +r",
+                "!\n'#'\n'$'\n'*'\n-\n'?'\n@\nARGC\nHISTCMD\nLINENO\nPPID\nTTYIDLE\nZSH_EVAL_CONTEXT\nZSH_SUBSHELL\nstatus\nzsh_eval_context\n",
+            ),
+            (
+                "typeset +T",
+                "CDPATH\nFIGNORE\nFPATH\nMAILPATH\nMANPATH\nMODULE_PATH\nPATH\nPSVAR\ncdpath\nfignore\nfpath\nmailpath\nmanpath\nmodule_path\npath\npsvar\n",
+            ),
+            ("float; typeset -U; typeset -l; typeset -A", ""),
+            (
+                "typeset -aU z=(a a); typeset -l y=YES; local -Ul; typeset +U",
+                "y=YES\nz=( a )\nz\n",
+            ),
+            (
+                "typeset -A m=(a b); typeset -A; local +A",
+                "m=( [a]=b )\nm\n",
+            ),
+            ("float f=1; float; typeset +E", "f=1.000000000e+00\nf\n"),
+            ("typeset -F f=1; float; typeset +F", "f\n"),
+            (
+                "typeset -H v=1; typeset v; typeset +H; typeset -H",
+                "v=1\nv\nv\n",
+            ),
+        ] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!((status.last, err.as_str()), (0, ""), "{script}");
+            assert_eq!(out, expected, "{script}");
+        }
+        for script in ["integer", "typeset -i", "local -i"] {
+            let (_, out, err) = crate::tests::eval(script);
+            assert!(
+                err.is_empty() && out.starts_with("!=0\n'#'=0\n'$'="),
+                "{script}"
+            );
+            assert!(out.contains("\n'?'=0\nARGC=0\nCOLUMNS="));
+            assert!(out.contains("\nEGID="));
+        }
+        let (_, out, _) = crate::tests::eval("typeset -a");
+        assert!(out.starts_with("'*'=(  )\n@=(  )\nargv=(  )\ncdpath=(  )\n"));
+        let (_, out, _) = crate::tests::eval("readonly");
+        assert!(out.starts_with("!=0\n'#'=0\n'$'="));
+        for script in ["export", "typeset -x"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = new_runtime("zsh", dir.path().into(), &[]);
+            state.environment.set("INHERITED_VALUE", "ok".as_ref());
+            let (_, out, _) =
+                crate::tests::eval_in(&format!("export myvar='a b'; {script}"), state);
+            assert!(out.lines().any(|line| line == "INHERITED_VALUE=ok"));
+            for name in ["HOME", "LOGNAME", "OLDPWD", "PATH", "PWD", "SHLVL"] {
+                assert!(
+                    out.lines()
+                        .any(|line| line.starts_with(&format!("{name}="))),
+                    "{script} {name}"
+                );
+            }
+            assert!(out.lines().any(|line| line == "myvar='a b'"));
+            assert!(!out.contains("integer SHLVL="));
+        }
+    }
+
+    #[test]
+    fn declaration_print_groups_flags_and_omits_hidden_values() {
+        let (status, out, err) = crate::tests::eval(
+            "typeset -A -Z4 P=(1 2); typeset -Z4 -i v=1; typeset -R5 -u var1=foo
+             typeset -aU A; typeset -H h=1; typeset -Ha q=(a b); typeset -p P v var1 A h q
+             typeset -rxi8 e=9; typeset -Z5 -L j=003; typeset -A m=(); typeset -p e j m; typeset A m
+             typeset -TH B b=(1); typeset -p B b",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            "typeset -AZ4 P=( [1]=2 )\ntypeset -iZ4 v=1\ntypeset -R5 -u var1=foo\ntypeset -aU A=(  )\ntypeset h\ntypeset -a q\nexport -i8 -r e=9\ntypeset -L5 -Z5 j=003\ntypeset -A m=( )\nA=(  )\nm=( )\ntypeset -T B b\ntypeset -aT B b\n"
+        );
+    }
+
+    #[test]
+    fn type_words_come_in_the_order_of_zsh() {
+        let (_, out, _) = crate::tests::eval(
+            "typeset -H v=1; typeset -uH w=1; typeset -Haht a=(1); typeset -xUhT B b
+             print ${(t)v} ${(t)w} ${(t)a} ${(t)B} ${(t)b}",
+        );
+        assert_eq!(
+            out,
+            "scalar-hideval scalar-upper-hideval array-tag-hide-hideval scalar-tied-export-unique-hide array-tied-unique-hide\n"
+        );
+    }
+
+    #[test]
+    fn declaration_errors_name_the_builtin_and_stop_bad_assignments() {
+        for cmd in ["float", "readonly -h"] {
+            let (status, _, err) = crate::tests::eval(&format!("{cmd} -p w"));
+            assert_eq!(status.last, 1);
+            assert_eq!(
+                err,
+                format!(
+                    "zsh:{}:1: no such variable: w\n",
+                    cmd.split_whitespace().next().unwrap()
+                )
+            );
+        }
+        for (script, message) in [
+            (
+                "typeset w=( [k]=v ); print no",
+                "bad subscript for direct array assignment: k",
+            ),
+            (
+                "f() { local w=( [k]=v ); print no }; f",
+                "bad subscript for direct array assignment: k",
+            ),
+            ("typeset w=( [1+]=v ); print no", "bad math expression:"),
+        ] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!((status.last, out.as_str()), (1, ""), "{script}");
+            assert!(err.contains(message), "{err}");
+        }
+        for script in ["typeset -i8 w='a b'; print no", "typeset -i w=1+; print no"] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!((status.last, out.as_str()), (0, ""), "{script}");
+            assert!(err.contains("bad math expression:"), "{err}");
+        }
+    }
+
+    #[test]
+    fn local_lists_attributes_and_quotes_values() {
+        let (status, out, err) = crate::tests::eval(
+            r"integer zi=3; float zg=1.5; za=(1 2); typeset -A zh=(a 1)
+              readonly zr=1; export ze=2; zq=$'a\tb'; local
+              f() { integer zb=2; local -a zc=(1 2); local -r zd=5; local -x zE=1; local }; f",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert!(out.lines().any(|line| line.starts_with("integer COLUMNS=")));
+        let lines: Vec<_> = out
+            .lines()
+            .filter(|line| {
+                let binding = line.split_once('=').map_or(*line, |(left, _)| left);
+                [
+                    "za", "ze", "zg", "zh", "zi", "zq", "zr", "zE", "zb", "zc", "zd",
+                ]
+                .contains(&binding.split_whitespace().last().unwrap_or(""))
+            })
+            .collect();
+        let globals = [
+            "array za=( 1 2 )",
+            "ze=2",
+            "float zg=1.500000000e+00",
+            "association zh=( [a]=1 )",
+            "integer zi=3",
+            "zq=$'a\\tb'",
+            "readonly zr=1",
+        ];
+        assert_eq!(
+            lines,
+            [
+                globals.as_slice(),
+                &[
+                    "local exported zE=1",
+                    globals[0],
+                    "integer local zb=2",
+                    "array local zc=( 1 2 )",
+                    "local readonly zd=5",
+                ],
+                &globals[1..],
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
+    fn declaration_listings_space_empty_tied_arrays() {
+        let (status, out, err) = crate::tests::eval(
+            "typeset -T TT tt=(); plain=(); typeset tt plain; typeset -m tt; typeset -p tt; local",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.contains("tt=") || line.contains("plain="))
+                .collect::<Vec<_>>(),
+            [
+                "tt=(  )",
+                "plain=(  )",
+                "tt=(  )",
+                "typeset -aT TT tt=(  )",
+                "array plain=(  )",
+                "array tied TT tt=(  )",
+            ]
+        );
+    }
+
+    #[test]
+    fn print_skips_the_second_dash_in_options_only() {
+        for (script, expected) in [
+            ("print --l one two", (0, "one\ntwo\n", "")),
+            ("print --long=5", (1, "", "zsh:print:1: bad option: -g\n")),
+            (
+                "print -r --x",
+                (1, "", "zsh:print:1: argument expected: -x\n"),
+            ),
+            ("print -- --l", (0, "--l\n", "")),
+            ("print - --y", (0, "--y\n", "")),
+            ("print -R --l", (0, "--l\n", "")),
+            ("print -f --x", (0, "--x", "")),
+            ("print --f%s -- --x", (0, "--x", "")),
+            ("print -R -f%s --l", (0, "-f%s --l\n", "")),
+            ("print --1 x", (1, "", "zsh:print:1: bad option: -1\n")),
+            ("print -1 x", (0, "-1 x\n", "")),
+            ("print one --l", (0, "one --l\n", "")),
+            ("echo --x", (0, "--x\n", "")),
+        ] {
+            let (status, out, err) = crate::tests::eval(script);
+            assert_eq!(
+                (status.last, out.as_str(), err.as_str()),
+                expected,
+                "{script}"
+            );
+        }
     }
 
     #[test]

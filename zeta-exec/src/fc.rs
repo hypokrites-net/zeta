@@ -8,11 +8,22 @@ pub(super) struct Context {
     history: History,
     parameters: HashMap<String, Saved>,
     active: Option<usize>,
+    /// `fc -ap`: the function depth whose end pops this history.
+    depth: Option<usize>,
+}
+
+/// The numbers of the line that is being edited or run and of the newest one
+/// (`curline.histnum` and `curhist` in Src/hist.c).
+#[derive(Clone, Copy)]
+struct Now {
+    line: i64,
+    newest: i64,
 }
 
 struct Flags<'a> {
     options: Vec<u8>,
     editor: Option<&'a [u8]>,
+    date: Option<&'a [u8]>,
     args: &'a [Vec<u8>],
 }
 impl<'a> Flags<'a> {
@@ -23,6 +34,7 @@ impl<'a> Flags<'a> {
             _ => vec![],
         };
         let mut editor = None;
+        let mut date = None;
         while let Some((arg, tail)) = args.split_first() {
             if arg == b"--" {
                 args = tail;
@@ -36,19 +48,24 @@ impl<'a> Flags<'a> {
             }
             args = tail;
             for (i, &b) in flags.iter().enumerate() {
-                if b == b'e' {
-                    editor = Some(if i + 1 < flags.len() {
+                if matches!(b, b'e' | b't') {
+                    let value = if i + 1 < flags.len() {
                         &flags[i + 1..]
                     } else {
-                        let (e, rest) = args
-                            .split_first()
-                            .ok_or_else(|| Fault::error("argument expected: -e"))?;
+                        let (value, rest) = args.split_first().ok_or_else(|| {
+                            Fault::error(format!("argument expected: -{}", char::from(b)))
+                        })?;
                         args = rest;
-                        e
-                    });
+                        value
+                    };
+                    if b == b'e' {
+                        editor = Some(value);
+                    } else {
+                        date = Some(value);
+                    }
                     break;
                 }
-                if !b"lnrdfiEDspPRWAI".contains(&b) {
+                if !b"lnrdfiEDspPRWAIaLm".contains(&b) {
                     return Err(Fault::error(format!("bad option: -{}", char::from(b))));
                 }
                 options.push(b);
@@ -57,64 +74,93 @@ impl<'a> Flags<'a> {
         Ok(Self {
             options,
             editor,
+            date,
             args,
         })
     }
+    /// The number `count` lines before `number` (addhistnum in Src/hist.c).
+    fn before(entries: &[history::Entry], number: i64, count: usize, foreign: bool) -> i64 {
+        let Some(at) = entries.iter().rposition(|e| e.number as i64 <= number) else {
+            return 0;
+        };
+        let count = count - usize::from(entries[at].number as i64 != number);
+        if count == 0 {
+            return entries[at].number as i64;
+        }
+        entries[..at]
+            .iter()
+            .rev()
+            .filter(|e| foreign || !e.foreign)
+            .nth(count - 1)
+            .map_or(entries[0].number as i64 - 1, |e| e.number as i64)
+    }
+
     fn select<'e>(
         &self,
         entries: &'e [history::Entry],
-        active: Option<usize>,
+        now: Now,
         args: &[Vec<u8>],
     ) -> Result<Vec<&'e history::Entry>> {
         let list = self.has(b'l');
-        let candidates = || entries.iter().filter(|e| Some(e.number) != active);
-        let number = |s: &[u8]| -> Result<usize> {
+        let number = |s: &[u8]| -> Result<i64> {
             let text = String::from_utf8_lossy(s);
-            if let Ok(i) = text.parse::<i64>() {
-                if i >= 0 {
-                    return Ok(i as usize);
-                }
-                return candidates()
-                    .rev()
-                    .filter(|e| !e.foreign && active.is_none_or(|n| e.number < n))
-                    .nth(usize::try_from(i.unsigned_abs() - 1).unwrap_or(usize::MAX))
-                    .map(|e| e.number)
-                    .ok_or_else(|| Fault::error(format!("no such event: {text}")));
+            let trimmed = text.trim_start();
+            let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+            let digits = &digits[..digits
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(digits.len())];
+            let value = digits.parse::<i64>().unwrap_or(0);
+            if value != 0 || s.starts_with(b"0") {
+                return Ok(if trimmed.starts_with('-') {
+                    let count = usize::try_from(value).unwrap_or(usize::MAX);
+                    Self::before(entries, now.line, count, false).max(0)
+                } else {
+                    value
+                });
             }
-            candidates()
+            // The newest line of the list is the one that is being run.
+            entries
+                .iter()
                 .rev()
+                .filter(|e| (e.number as i64) < now.newest)
                 .find(|e| !e.foreign && e.command.starts_with(s))
-                .map(|e| e.number)
+                .map(|e| e.number as i64)
                 .ok_or_else(|| Fault::error(format!("event not found: {text}")))
         };
-        let latest = candidates().next_back().map_or(1, |e| e.number);
-        let default_first = if list {
-            candidates().rev().take(16).last().map_or(1, |e| e.number)
+        let first = args.first().map(|s| number(s)).transpose()?;
+        let last = args.get(1).map(|s| number(s)).transpose()?;
+        let oldest = entries.first().map_or(1, |e| e.number as i64);
+        let mut last = last.unwrap_or(if list && first.is_none_or(|n| n < now.newest) {
+            let last = if now.line == now.newest {
+                Self::before(entries, now.newest, 1, true)
+            } else {
+                now.newest
+            };
+            last.max(oldest)
         } else {
-            candidates()
-                .rev()
-                .find(|e| active.is_none_or(|n| e.number < n))
-                .map_or(1, |e| e.number)
-        };
-        let mut first = args.first().map_or(Ok(default_first), |s| number(s))?;
-        let mut last = args
-            .get(1)
-            .map_or(Ok(if list { latest.max(first) } else { first }), |s| {
-                number(s)
-            })?;
-        if self.has(b'r') {
-            std::mem::swap(&mut first, &mut last);
-        }
-        if !list
-            && let Some(n) = active
-            && last >= n
-        {
-            last = n.saturating_sub(1);
+            first.unwrap_or(-1)
+        });
+        let mut first = first.unwrap_or_else(|| {
+            let foreign = !self.has(b'L');
+            let first = if list {
+                Self::before(entries, now.newest, 16, foreign)
+            } else {
+                Self::before(entries, now.line, 1, foreign)
+            }
+            .max(1);
+            last = last.max(first);
+            first
+        });
+        if !list && last >= now.newest {
+            last = now.newest - 1;
             if first > last {
                 return Err(Fault::error(
                     "current history line would recurse endlessly, aborted",
                 ));
             }
+        }
+        if self.has(b'r') {
+            std::mem::swap(&mut first, &mut last);
         }
         if !list && first > last {
             return Err(Fault::error(
@@ -123,7 +169,7 @@ impl<'a> Flags<'a> {
         }
         let mut selected = entries
             .iter()
-            .filter(|e| (first.min(last)..=first.max(last)).contains(&e.number))
+            .filter(|e| (first.min(last)..=first.max(last)).contains(&(e.number as i64)))
             .collect::<Vec<_>>();
         if selected.is_empty() {
             return Err(Fault::error(if first == last {
@@ -143,6 +189,34 @@ impl<'a> Flags<'a> {
     }
 }
 
+/// Control characters of a listed line as nicezputs of Src/utils.c shows them.
+pub(super) fn nice_line(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    for chunk in line.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\n' => out.extend_from_slice(b"\\n"),
+                '\t' => out.extend_from_slice(b"\\t"),
+                '\0'..'\x20' => out.extend_from_slice(&[b'^', c as u8 + 0x40]),
+                '\x7f' => out.extend_from_slice(b"^?"),
+                '\u{80}'..='\u{9f}' => {
+                    out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+                }
+                _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            }
+        }
+        for &b in chunk.invalid() {
+            out.extend_from_slice(b"\\M-");
+            match b & 0x7f {
+                c @ 0..0x20 => out.extend_from_slice(&[b'^', c + 0x40]),
+                0x7f => out.extend_from_slice(b"^?"),
+                c => out.push(c),
+            }
+        }
+    }
+    out
+}
+
 fn local_stamp(start: u64, flags: &Flags) -> Option<String> {
     let (year, month, day, hour, min) = platform::local_date(start)?;
     let date = if flags.has(b'i') {
@@ -158,7 +232,12 @@ fn local_stamp(start: u64, flags: &Flags) -> Option<String> {
 }
 
 impl Shell<'_> {
-    fn push_history(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    fn push_history(
+        &mut self,
+        args: &[Vec<u8>],
+        depth: Option<usize>,
+        fds: &Descriptors,
+    ) -> Result<i32> {
         if args.len() > 3 {
             return Err(Fault::error("too many arguments"));
         }
@@ -219,6 +298,7 @@ impl Shell<'_> {
             history,
             parameters,
             active,
+            depth,
         });
         for (name, bytes) in [
             ("HISTSIZE", size.to_string().into_bytes()),
@@ -259,9 +339,51 @@ impl Shell<'_> {
             }
         }
     }
+    /// Drop the histories that `fc -ap` started in a function that has ended.
+    pub(super) fn pop_function_history(&mut self) -> Result<()> {
+        while self
+            .history_stack
+            .last()
+            .is_some_and(|c| c.depth.is_some_and(|depth| depth > self.function_depth))
+        {
+            self.pop_history()?;
+        }
+        Ok(())
+    }
+    /// The line that is being run and the newest one. A script has no line of
+    /// its own in the list; between two typed lines the next one counts.
+    fn history_now(&self) -> Now {
+        let newest = self.history.number as i64;
+        match self.active_event {
+            Some(line) => Now {
+                line: line as i64,
+                newest: newest.max(line as i64),
+            },
+            None if self.options.contains_id(opt!("interactive"))
+                && self.options.contains_id(opt!("shinstdin")) =>
+            {
+                Now {
+                    line: newest + 1,
+                    newest: newest + 1,
+                }
+            }
+            None => Now { line: 0, newest },
+        }
+    }
+    /// What `$history` lists: the current event is not in it.
+    pub(super) fn earlier_events(&self) -> impl DoubleEndedIterator<Item = &history::Entry> {
+        let newest = self.history_number();
+        self.history
+            .entries()
+            .iter()
+            .filter(move |event| (event.number as i64) < newest)
+    }
+    pub(super) fn history_number(&self) -> i64 {
+        self.history_now().newest
+    }
     pub(super) fn pop_history(&mut self) -> Result<i32> {
         if self.history_stack.is_empty() {
-            return Err(Fault::error("no history stack"));
+            return Ok(1);
         }
         if self.options.contains_id(opt!("interactive")) {
             self.history.save()?;
@@ -277,7 +399,8 @@ impl Shell<'_> {
         let flags = Flags::parse(name, args)?;
         self.history_settings()?;
         if flags.has(b'p') {
-            return self.push_history(flags.args, fds);
+            let depth = flags.has(b'a').then_some(self.function_depth);
+            return self.push_history(flags.args, depth, fds);
         }
         if flags.has(b'P') {
             if !flags.args.is_empty() {
@@ -288,11 +411,19 @@ impl Shell<'_> {
             }
             return self.pop_history();
         }
+        let mut args = flags.args;
+        let mut pattern = None;
+        if flags.has(b'm')
+            && let Some((source, tail)) = args.split_first()
+        {
+            pattern = Some(
+                self.compile_pattern(source)
+                    .map_err(|_| Fault::error("invalid match pattern"))?,
+            );
+            args = tail;
+        }
         if flags.options.iter().any(|b| b"RWA".contains(b)) {
-            if flags.args.len() > 1 {
-                return Err(Fault::error("too many arguments"));
-            }
-            let path = match flags.args.first() {
+            let path = match args.first() {
                 Some(s) => Some(self.cwd.join(word::native(s)?)),
                 None => self.history.settings.file.clone(),
             };
@@ -320,20 +451,25 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
-        let mut args = flags.args;
         let mut substitutions = vec![];
         while let Some((a, tail)) = args.split_first() {
             let Some(i) = a.iter().position(|&b| b == b'=') else {
                 break;
             };
             if i == 0 {
-                return Err(Fault::error("invalid replacement pattern"));
+                return Err(Fault::error(format!(
+                    "invalid replacement pattern: {}",
+                    String::from_utf8_lossy(a)
+                )));
             }
             substitutions.push((&a[..i], &a[i + 1..]));
             args = tail;
         }
         if args.len() > 2 {
-            return Err(Fault::error("too many arguments"));
+            return Err(Fault {
+                builtin: Some("fc"),
+                ..Fault::error("too many arguments")
+            });
         }
         let list = flags.has(b'l');
         // Only the shell that edits: `$(fc -l)` in a widget reads the history.
@@ -344,18 +480,25 @@ impl Shell<'_> {
         {
             return Err(Fault::error("no interactive history within ZLE"));
         }
-        if !list && args.is_empty() && self.history.entries().is_empty() {
-            return Err(Fault::error(
-                "current history line would recurse endlessly, aborted",
-            ));
-        }
-        let selected = flags.select(self.history.entries(), self.active_event, args)?;
+        let zone = self
+            .get("TZ")
+            .and_then(|v| modules::fixed_zone(&v.scalar()));
+        let selected = flags
+            .select(self.history.entries(), self.history_now(), args)
+            .map_err(|fault| Fault {
+                builtin: Some("fc"),
+                ..fault
+            })?;
         let mut commands = vec![];
-        let mut matched = substitutions.is_empty();
+        let mut shown = false;
         for e in selected {
-            if flags.has(b'I') && e.imported {
+            if flags.has(b'I') && e.imported
+                || flags.has(b'L') && e.foreign
+                || pattern.as_ref().is_some_and(|p| !p.matches(&e.command))
+            {
                 continue;
             }
+            shown |= substitutions.is_empty();
             let mut line = e.command.clone();
             for &(old, new) in &substitutions {
                 let mut rest = &line[..];
@@ -363,7 +506,7 @@ impl Shell<'_> {
                 while let Some(i) = rest.windows(old.len()).position(|s| s == old) {
                     result.extend_from_slice(&rest[..i]);
                     result.extend_from_slice(new);
-                    matched = true;
+                    shown = true;
                     rest = &rest[i + old.len()..];
                 }
                 result.extend_from_slice(rest);
@@ -374,7 +517,11 @@ impl Shell<'_> {
                 if !flags.has(b'n') {
                     write!(out, "{:5}{} ", e.number, if e.foreign { '*' } else { ' ' })?;
                 }
-                if flags.options.iter().any(|b| b"dfiE".contains(b))
+                if let Some(format) = flags.date {
+                    let date =
+                        modules::format_time_signed(format, e.start as i64, 0, zone.as_ref())?;
+                    write!(out, "{date}  ")?;
+                } else if flags.options.iter().any(|b| b"dfiE".contains(b))
                     && let Some(date) = local_stamp(e.start, &flags)
                 {
                     write!(out, "{date}  ")?;
@@ -382,20 +529,24 @@ impl Shell<'_> {
                 if flags.has(b'D') {
                     write!(out, "{}:{:02}  ", e.elapsed / 60, e.elapsed % 60)?;
                 }
-                for b in line {
-                    match b {
-                        b'\n' => out.write_all(b"\\n")?,
-                        b'\t' => out.write_all(b"\\t")?,
-                        _ => out.write_all(&[b])?,
-                    }
-                }
+                out.write_all(&nice_line(&line))?;
                 writeln!(out)?;
             } else {
                 commands.push(line);
             }
         }
-        if !matched {
-            return Err(Fault::error("no substitutions performed"));
+        if !shown {
+            let message = if !substitutions.is_empty() {
+                "no substitutions performed"
+            } else if pattern.is_some() || flags.has(b'L') || flags.has(b'I') {
+                "no matching events found"
+            } else {
+                return Ok(1);
+            };
+            return Err(Fault {
+                builtin: Some("fc"),
+                ..Fault::error(message)
+            });
         }
         if list {
             return Ok(0);
@@ -430,6 +581,9 @@ impl Shell<'_> {
                 code.pop();
             }
         }
+        let mut echo = code.clone();
+        echo.push(b'\n');
+        crate::redirect::write_fd(self, fds, 2, &echo)?;
         if self.options.contains_id(opt!("interactive")) {
             self.history.remove_current(active);
             self.active_event = self.history.record(&code, history::now());
@@ -477,30 +631,42 @@ mod tests {
             history.record(command, 1).unwrap();
         }
         let entries = history.entries();
+        let now = |line| Now { line, newest: line };
         let input = args(&[]);
         let list = Flags::parse("history", &input).unwrap();
         let numbers =
             |selected: Vec<&history::Entry>| selected.iter().map(|e| e.number).collect::<Vec<_>>();
         assert_eq!(
-            numbers(list.select(entries, Some(4), &[]).unwrap()),
+            numbers(list.select(entries, now(4), &[]).unwrap()),
             vec![1, 2, 3]
         );
         assert_eq!(
-            numbers(list.select(entries, Some(4), &args(&["-2", "-1"])).unwrap()),
+            numbers(list.select(entries, now(4), &args(&["-2", "-1"])).unwrap()),
             vec![2, 3]
         );
         assert_eq!(
-            numbers(list.select(entries, None, &args(&["al", "2"])).unwrap()),
+            numbers(list.select(entries, now(5), &args(&["al", "2"])).unwrap()),
             vec![3, 2]
         );
-        assert!(list.select(entries, None, &args(&["missing"])).is_err());
-        assert!(list.select(entries, None, &args(&["-99"])).is_err());
-        assert!(list.select(&[], None, &[]).is_err());
-        let execute = Flags::parse("fc", &input).unwrap();
-        assert!(execute.select(entries, Some(4), &args(&["4"])).is_err());
-        assert!(execute.select(entries, None, &args(&["3", "1"])).is_err());
+        assert!(list.select(entries, now(5), &args(&["missing"])).is_err());
         assert_eq!(
-            numbers(execute.select(entries, Some(4), &[]).unwrap()),
+            numbers(list.select(entries, now(5), &args(&["-99"])).unwrap()),
+            vec![1, 2, 3, 4]
+        );
+        // A script has no line of its own: `fc -l -1` counts from before the
+        // first line and `fc -l al` leaves the newest one out.
+        let script = Now { line: 0, newest: 4 };
+        assert_eq!(
+            numbers(list.select(entries, script, &args(&["-1"])).unwrap()),
+            vec![1, 2, 3, 4]
+        );
+        assert!(list.select(entries, script, &args(&["delta"])).is_err());
+        assert!(list.select(&[], now(1), &[]).is_err());
+        let execute = Flags::parse("fc", &input).unwrap();
+        assert!(execute.select(entries, now(4), &args(&["4"])).is_err());
+        assert!(execute.select(entries, now(5), &args(&["3", "1"])).is_err());
+        assert_eq!(
+            numbers(execute.select(entries, now(4), &[]).unwrap()),
             vec![3]
         );
     }
@@ -512,7 +678,7 @@ mod tests {
             Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
         let shell = &mut session.shell;
         let fds = &session.fds;
-        assert!(shell.pop_history().is_err());
+        assert_eq!(shell.pop_history().unwrap(), 1);
         assert!(shell.fc("fc", &args(&["-p", "", "bad"]), fds).is_err());
         assert!(shell.fc("fc", &args(&["-P", "extra"]), fds).is_err());
         assert!(shell.fc("fc", &args(&["=value"]), fds).is_err());

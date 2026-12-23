@@ -1388,6 +1388,9 @@ mod tests {
             "LOGCHECK",
             "WATCHFMT",
             "USER",
+            // Read where they are used; the default stands until one is stored.
+            "LISTMAX",
+            "TIMEFMT",
         ];
         let plain: Vec<_> = out
             .lines()

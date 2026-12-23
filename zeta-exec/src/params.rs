@@ -741,7 +741,7 @@ pub(super) fn startup_specials(
             },
         ));
     }
-    for (name, default) in [("COLUMNS", 0), ("LINES", 0), ("MAILCHECK", 60)] {
+    for (name, default) in [("COLUMNS", 0), ("LINES", 0)] {
         let imported = environment.get(name);
         let size = imported.map_or(default, |v| imported_integer(v.as_encoded_bytes()));
         specials.push((
@@ -931,22 +931,113 @@ pub(super) fn readonly_special(name: &str) -> bool {
     )
 }
 
-// Use the terminal's last access time when one of the shell's standard
-// descriptors is a tty. The fork reports -1 without a terminal.
-fn tty_idle() -> Option<u64> {
+// Resolve the terminal only for a read of TTY or TTYIDLE.
+#[cfg(unix)]
+fn terminal() -> Option<std::fs::File> {
+    use std::{io::IsTerminal, os::fd::AsFd};
+    let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
+    [input.as_fd(), output.as_fd(), error.as_fd()]
+        .into_iter()
+        .filter_map(|fd| fd.try_clone_to_owned().ok().map(std::fs::File::from))
+        .find(IsTerminal::is_terminal)
+}
+
+fn tty_name() -> Option<Vec<u8>> {
     #[cfg(unix)]
     {
-        use std::{io::IsTerminal, os::fd::AsFd};
-        let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
-        let tty = [input.as_fd(), output.as_fd(), error.as_fd()]
-            .into_iter()
-            .filter_map(|fd| fd.try_clone_to_owned().ok().map(std::fs::File::from))
-            .find(IsTerminal::is_terminal)?;
-        let accessed = tty.metadata().ok()?.accessed().ok()?;
-        Some(accessed.elapsed().ok()?.as_secs())
+        let path = platform::DirectoryAnchor::Open(terminal()?).locate().ok()?;
+        Some(word::directory_bytes(&path))
     }
-    #[cfg(not(unix))]
-    None
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        (io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal())
+            .then(|| b"CON".to_vec())
+    }
+}
+
+impl Shell<'_> {
+    fn tty_idle(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            let accessed = terminal()?.metadata().ok()?.accessed().ok()?;
+            Some(accessed.elapsed().unwrap_or_default().as_secs())
+        }
+        #[cfg(windows)]
+        {
+            if self.emulation != "zsh" {
+                return None;
+            }
+            tty_name()?;
+            // Console handles have no access time. The shell timestamps a
+            // submitted line when it receives the key accepting that line.
+            let event = self
+                .active_event
+                .and_then(|number| self.history.get(number));
+            Some(event.map_or_else(
+                || self.seconds.elapsed().as_secs(),
+                |entry| history::now().saturating_sub(entry.start),
+            ))
+        }
+    }
+}
+
+pub(super) const FUNCNEST: usize = 500;
+
+pub(super) fn temp_prefix(dir: PathBuf) -> Vec<u8> {
+    dir.join("zsh").into_os_string().into_encoded_bytes()
+}
+
+enum Initial {
+    Integer(i64),
+    Text(&'static str),
+    Temporary,
+    Terminal,
+    Account,
+    Signals,
+}
+
+// Generate the listing and lookup together. A stored binding (including an
+// explicit unset) always wins. No shell needs a copy of the table at startup.
+macro_rules! defaults {
+    ($($name:literal => $value:expr),* $(,)?) => {
+        pub(super) const DEFAULT_NAMES: &[&str] = &[$($name),*];
+        fn initial(name: &str) -> Option<Initial> {
+            use Initial::*;
+            Some(match name {
+                $($name => $value,)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+defaults! {
+    "FUNCNEST" => Integer(FUNCNEST as i64),
+    "KEYTIMEOUT" => Integer(40),
+    "LISTMAX" => Integer(100),
+    "MAILCHECK" => Integer(60),
+    "TRY_BLOCK_ERROR" => Integer(-1),
+    "TRY_BLOCK_INTERRUPT" => Integer(-1),
+    "OPTIND" => Integer(1),
+    "KEYBOARD_HACK" => Text(""),
+    "OPTARG" => Text(""),
+    "NULLCMD" => Text("cat"),
+    "READNULLCMD" => Text("more"),
+    "SPROMPT" => Text("zsh: correct '%R' to '%r' [nyae]? "),
+    "TIMEFMT" => Text("%J  %U user %S system %P cpu %*E total"),
+    "TMPPREFIX" => Temporary,
+    "TTY" => Terminal,
+    "VENDOR" => Text(if cfg!(target_os = "linux") { "pc" } else { env::consts::ARCH }),
+    "WORDCHARS" => Text("*?_-.[]~=/&;!#$%^(){}<>"),
+    "HOME" => Account,
+    "LOGNAME" => Account,
+    "USERNAME" => Account,
+    "signals" => Signals,
+}
+
+pub(super) fn has_default(name: &str) -> bool {
+    initial(name).is_some()
 }
 
 pub(super) const DEFAULT_FLOAT_PRECISION: usize = 10;
@@ -1235,19 +1326,20 @@ pub(super) fn prompt_names(name: &str) -> &'static [&'static str] {
     }
 }
 
+pub(super) const SPECIAL_TIES: &[(&str, &str)] = &[
+    ("PATH", "path"),
+    ("FPATH", "fpath"),
+    ("MANPATH", "manpath"),
+    ("CDPATH", "cdpath"),
+    ("MODULE_PATH", "module_path"),
+    ("FIGNORE", "fignore"),
+    ("MAILPATH", "mailpath"),
+    ("PSVAR", "psvar"),
+];
+
 /// The other half of a special tied pair, as zsh 5.9 pairs them.
 pub(super) fn special_tie_partner(name: &str) -> Option<&'static str> {
-    const PAIRS: [(&str, &str); 8] = [
-        ("PATH", "path"),
-        ("FPATH", "fpath"),
-        ("MANPATH", "manpath"),
-        ("CDPATH", "cdpath"),
-        ("MODULE_PATH", "module_path"),
-        ("FIGNORE", "fignore"),
-        ("MAILPATH", "mailpath"),
-        ("PSVAR", "psvar"),
-    ];
-    PAIRS.iter().find_map(|&(s, a)| match name {
+    SPECIAL_TIES.iter().find_map(|&(s, a)| match name {
         _ if name == s => Some(a),
         _ if name == a => Some(s),
         _ => None,
@@ -1359,6 +1451,16 @@ impl Shell<'_> {
         result
     }
 
+    // Like the prompt aliases, HISTCHARS and histchars share text but keep
+    // their own declaration, scope and unset flags.
+    pub(super) fn scalar_aliases(&self, name: &str) -> &'static [&'static str] {
+        if self.emulation == "zsh" && matches!(name, "HISTCHARS" | "histchars") {
+            &["HISTCHARS", "histchars"]
+        } else {
+            prompt_names(name)
+        }
+    }
+
     pub(crate) fn next_random(&mut self) -> u32 {
         self.random = self.random.wrapping_mul(1103515245).wrapping_add(12345);
         (self.random >> 16) & 32767
@@ -1415,7 +1517,7 @@ impl Shell<'_> {
         if let Some(db) = self.variables.get(name).and_then(|p| p.database.as_ref()) {
             return db.read().ok().map(Value::Computed);
         }
-        if !prompt_names(name).is_empty() {
+        if !self.scalar_aliases(name).is_empty() {
             let p = self.current(name);
             return (!p.unset)
                 .then(|| Value::Computed(if format { p.expanded_value() } else { p.data }));
@@ -1486,19 +1588,6 @@ impl Shell<'_> {
             {
                 (if name == "HISTSIZE" { 30 } else { 0 }).to_string()
             }
-            "OPTIND" if !self.variables.contains_key(name) => "1".into(),
-            "KEYTIMEOUT" | "WORDCHARS"
-                if self.options.contains_id(opt!("interactive"))
-                    && !self.variables.contains_key(name)
-                    && self.environment.get(name).is_none() =>
-            {
-                match name {
-                    "KEYTIMEOUT" => "40",
-                    "WORDCHARS" => "*?_-.[]~=/&;!#$%^(){}<>",
-                    _ => "",
-                }
-                .into()
-            }
             "SECONDS" => {
                 let elapsed = self.seconds_offset + self.seconds.elapsed().as_secs_f64();
                 match self.current(name).number {
@@ -1536,9 +1625,13 @@ impl Shell<'_> {
                         }
                     })
                     .or_else(|| {
-                        self.environment
-                            .get(name)
-                            .map(|s| Value::Computed(Data::Scalar(s.as_encoded_bytes().into())))
+                        if let Some(initial) = self.initial_binding(name) {
+                            computed(self.imported_or_default(name, Some(initial)).data)
+                        } else {
+                            self.environment
+                                .get(name)
+                                .map(|s| Value::Computed(Data::Scalar(s.as_encoded_bytes().into())))
+                        }
                     });
             }
         };
@@ -1634,7 +1727,7 @@ impl Shell<'_> {
             };
         }
         Saved {
-            parameter: if prompt_names(name).is_empty() {
+            parameter: if self.scalar_aliases(name).is_empty() {
                 self.variables.shared(storage).cloned()
             } else {
                 Some(Arc::new(self.current(name)))
@@ -1697,7 +1790,7 @@ impl Shell<'_> {
             self.environment.remove(&storage);
         }
         if let Some(v) = entry.parameter {
-            self.update_prompt_peers(&storage, &v);
+            self.update_scalar_aliases(&storage, &v);
             self.variables.put(storage.into_owned(), v);
         } else {
             self.variables.remove(&storage);
@@ -2154,17 +2247,16 @@ impl Shell<'_> {
                 }
             }
         }
-        self.update_prompt_peers(name, &param);
+        self.update_scalar_aliases(name, &param);
         self.variables.insert(name.to_owned(), param);
         if name == "CURSOR_FORM" && self.editor.is_some() {
             self.cursor_context_changed()?;
         }
         Ok(())
     }
-    // The prompt names expose the same text but each binding keeps its own flags.
-    fn update_prompt_peers(&mut self, name: &str, param: &Parameter) {
+    fn update_scalar_aliases(&mut self, name: &str, param: &Parameter) {
         if !param.hide_special {
-            for &peer in prompt_names(name) {
+            for &peer in self.scalar_aliases(name) {
                 if peer != name {
                     let mut p = self.current(peer);
                     if !p.hide_special {
@@ -2194,13 +2286,12 @@ impl Shell<'_> {
                     })
                     .collect()
             }
-            "HISTCMD" => self
-                .active_event
-                .unwrap_or(self.history.number + 1)
-                .to_string(),
+            "HISTCMD" => self.history_number().to_string(),
             "LINENO" => self.line.to_string(),
             "PPID" => self.parent_pid.to_string(),
-            "TTYIDLE" => tty_idle().map_or_else(|| "-1".into(), |seconds| seconds.to_string()),
+            "TTYIDLE" => self
+                .tty_idle()
+                .map_or_else(|| "-1".into(), |seconds| seconds.to_string()),
             "ZSH_SUBSHELL" => self.subshell_level.to_string(),
             "ZSH_EVAL_CONTEXT" => self.eval_context.join(":"),
             "zsh_eval_context" => {
@@ -2234,13 +2325,83 @@ impl Shell<'_> {
         self.environment.set("PS4", &value);
     }
 
+    fn initial_binding(&self, name: &str) -> Option<Initial> {
+        if self.emulation == "zsh"
+            || matches!(name, "OPTIND" | "MAILCHECK" | "USERNAME")
+            || self.options.contains_id(opt!("interactive"))
+                && matches!(name, "KEYTIMEOUT" | "WORDCHARS")
+        {
+            initial(name)
+        } else {
+            None
+        }
+    }
+
+    fn imported_or_default(&self, name: &str, initial: Option<Initial>) -> Parameter {
+        let inherited = self.environment.get(name);
+        let mut p = Parameter {
+            exported: inherited.is_some(),
+            ..Default::default()
+        };
+        if let Some(Initial::Integer(default)) = initial {
+            let n = inherited.map_or(default, |s| imported_integer(s.as_encoded_bytes()));
+            p.number = Numeric::Integer(10);
+            p.numeric_value = Some(arithmetic::Number::Int(n));
+            p.data = Data::Scalar(n.to_string().into_bytes());
+        } else if let Some(value) = inherited {
+            p.data = Data::Scalar(value.as_encoded_bytes().into());
+        } else {
+            p.data = match initial {
+                Some(Initial::Text(text)) => Data::Scalar(text.as_bytes().into()),
+                Some(Initial::Temporary) => {
+                    #[cfg(windows)]
+                    let dir = env::temp_dir();
+                    #[cfg(unix)]
+                    let dir = PathBuf::from(std::path::MAIN_SEPARATOR_STR).join("tmp");
+                    Data::Scalar(temp_prefix(dir))
+                }
+                Some(Initial::Terminal) => Data::Scalar(tty_name().unwrap_or_default()),
+                Some(Initial::Account) if self.emulation != "zsh" => Data::Scalar(
+                    self.environment
+                        .get("USER")
+                        .unwrap_or_default()
+                        .as_encoded_bytes()
+                        .into(),
+                ),
+                Some(Initial::Account) => {
+                    p.exported = name != "USERNAME";
+                    let user = self
+                        .username()
+                        .or_else(|| {
+                            platform::id_name(self.identity("UID"), false).map(String::into_bytes)
+                        })
+                        .unwrap_or_default();
+                    Data::Scalar(if name == "HOME" {
+                        platform::user_home(&user).unwrap_or_default()
+                    } else {
+                        user
+                    })
+                }
+                Some(Initial::Signals) => Data::Array(
+                    std::iter::once(b"EXIT".to_vec())
+                        .chain(signals::listed_signals().map(|(_, name)| name.into_bytes()))
+                        .chain([b"ZERR".to_vec(), b"DEBUG".to_vec()])
+                        .collect(),
+                ),
+                _ => Data::default(),
+            };
+        }
+        p
+    }
+
     pub fn current(&self, name: &str) -> Parameter {
-        let prompts = prompt_names(name);
+        let prompts = self.scalar_aliases(name);
         if let Some(&storage) = prompts.first() {
             return self.variables.get(name).cloned().unwrap_or_else(|| {
                 let default = match storage {
                     "PS1" if self.options.contains_id(opt!("interactive")) => "%m%# ",
                     "PS2" if self.options.contains_id(opt!("interactive")) => "%_> ",
+                    "HISTCHARS" => "!^#",
                     "PS3" => "?# ",
                     "PS4" => "+%N:%i> ",
                     _ => "",
@@ -2428,16 +2589,11 @@ impl Shell<'_> {
             });
             return p;
         }
-        let mut p = self.variables.get(name).cloned().unwrap_or_else(|| {
-            let env = self.environment.get(name);
-            let default: &[u8] = if name == "OPTIND" { b"1" } else { b"" };
-            let value = env.map_or(default, |s| s.as_encoded_bytes());
-            Parameter {
-                data: Data::Scalar(value.to_vec()),
-                exported: env.is_some(),
-                ..Default::default()
-            }
-        });
+        let mut p = self
+            .variables
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.imported_or_default(name, self.initial_binding(name)));
         if p.number == Numeric::None && special_type(name).is_some_and(SpecialType::numeric) {
             p.number = Numeric::Integer(10);
         }
@@ -2757,7 +2913,7 @@ impl Shell<'_> {
                 && !p.unset
                 && !p.completion_state
                 && p.database.is_none()
-        }) && prompt_names(name).is_empty()
+        }) && self.scalar_aliases(name).is_empty()
             && path_scalar(name).is_none()
             && name != "argv"
             && !readonly_special(name)
@@ -3099,6 +3255,11 @@ impl Shell<'_> {
                 param.numeric_value = None;
             }
             if let Data::Association(old) = &param.data {
+                if matches!(data, Data::Scalar(_)) && self.options.contains_id(opt!("ksharrays")) {
+                    return Err(Fault::ends_list(format!(
+                        "{name}: attempt to set associative array to scalar"
+                    )));
+                }
                 let pairs = data.fields();
                 if !pairs.len().is_multiple_of(2) {
                     return Err(Fault::ends_list(
@@ -3319,15 +3480,17 @@ fn named_directory_path(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {
-    if !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|b| !b.is_ascii_control() && !b" \t\n\\'\"`$*?[](){}|;&<>!#~^=".contains(b))
-    {
-        return bytes.to_vec();
-    }
     if bytes.is_empty() {
         return b"''".into();
+    }
+    if let Some(nice) = functions::nice_quote(bytes, false) {
+        return nice;
+    }
+    if !bytes
+        .iter()
+        .any(|b| b" \\'\"`$*?[](){}|;&<>!#~^=".contains(b))
+    {
+        return bytes.to_vec();
     }
     // As quotedzputs writes it: without empty quotes beside a quote.
     let mut out = Vec::new();
@@ -3347,7 +3510,10 @@ impl Parameter {
     /// Whether this is a special parameter that `unset` left without a value.
     /// It is not listed, though it is special again once it is assigned.
     pub(super) fn is_unset_special(&self, name: &str) -> bool {
-        self.unset && !self.declared && !self.hide_special && special_type(name).is_some()
+        self.unset
+            && !self.declared
+            && !self.hide_special
+            && (special_type(name).is_some() || has_default(name))
     }
     fn expanded_value(&self) -> Data {
         let Data::Scalar(raw) = &self.data else {
@@ -3409,6 +3575,29 @@ impl Parameter {
         }
         Data::Scalar(value)
     }
+    pub(super) fn has_attribute(&self, flag: char) -> bool {
+        match flag {
+            'a' => matches!(self.data, Data::Array(_)),
+            'A' => matches!(self.data, Data::Association(_)),
+            'i' => matches!(self.number, Numeric::Integer(_)),
+            'E' => matches!(self.number, Numeric::Scientific(_)),
+            'F' => matches!(self.number, Numeric::Fixed(_)),
+            'L' => self.justification.is_some_and(|j| j.left),
+            'R' => self.justification.is_some_and(|j| !j.left && !j.zero),
+            'Z' => self.justification.is_some_and(|j| j.zero),
+            'l' => self.case == Some(false),
+            'u' => self.case == Some(true),
+            'r' => self.readonly,
+            't' => self.tagged,
+            'T' => self.tied_to.is_some(),
+            'U' => self.unique,
+            'x' => self.exported,
+            'h' => self.hide_attribute,
+            'H' => self.hide_value,
+            'n' => self.reference_depth.is_some(),
+            _ => false,
+        }
+    }
     pub fn type_description(&self, name: &str, local: bool) -> String {
         let mut words = vec![];
         match self.number {
@@ -3467,71 +3656,34 @@ impl Parameter {
         command: &str,
         peer: Option<&Parameter>,
     ) -> Vec<u8> {
-        let mut flags = String::new();
-        match self.data {
-            Data::Array(_) => flags.push('a'),
-            Data::Association(_) => flags.push('A'),
-            _ => {}
-        }
-        if self.reference_depth.is_some() {
-            flags.push('n');
-        }
-        if self.readonly && command != "readonly" {
-            flags.push('r');
-        }
-        if let Some(case) = self.case {
-            flags.push(if case { 'u' } else { 'l' });
-        }
-        if self.hide_special {
-            flags.push('h');
-        }
-        if self.hide_value {
-            flags.push('H');
-        }
-        if self.tagged {
-            flags.push('t');
-        }
-        if self.unique {
-            flags.push('U');
-        }
-        if self.exported && command != "export" {
-            flags.push('x');
-        }
-        if peer.is_some() {
-            flags.push('T');
-        }
-        match self.number {
-            Numeric::Integer(base) => {
-                flags.push('i');
-                if base != 10 {
-                    flags.push_str(&base.to_string());
-                }
-            }
-            // zsh never lists a float's precision, only its form.
-            Numeric::Fixed(_) => flags.push('F'),
-            Numeric::Scientific(_) => flags.push('E'),
-            _ => {}
-        }
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
-        if let Some(j) = self.justification {
-            out.push(b'-');
-            if matches!(self.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
-                // Floats share the dash with the justification: -FL6.
-                out.extend(flags.bytes());
-                flags.clear();
+        // Parameter type order. A numeric argument terminates its option group.
+        for flag in "aiEFALRZlurtxUhTn".chars() {
+            let enabled = match flag {
+                'h' => self.hide_special,
+                'T' => peer.is_some(),
+                'r' if command == "readonly" => false,
+                'x' if command == "export" => false,
+                _ => self.has_attribute(flag),
+            };
+            if !enabled {
+                continue;
             }
-            if j.left {
-                out.push(b'L');
+            if out.last() == Some(&b' ') {
+                out.push(b'-');
             }
-            if j.zero || !j.left {
-                out.push(if j.zero { b'Z' } else { b'R' });
+            out.push(flag as u8);
+            let amount = match (flag, self.number, self.justification) {
+                ('i', Numeric::Integer(base), _) if base != 10 => Some(base as usize),
+                ('L' | 'R' | 'Z', _, Some(j)) => Some(j.width),
+                _ => None,
+            };
+            if let Some(n) = amount {
+                out.extend(format!("{n} ").bytes());
             }
-            out.extend(format!("{} ", j.width).bytes());
         }
-        if !flags.is_empty() {
-            out.push(b'-');
-            out.extend(flags.bytes());
+        if out.last() != Some(&b' ') {
             out.push(b' ');
         }
         if let (Some(other), Some((peer_name, sep))) = (peer, &self.tied_to) {
@@ -3542,13 +3694,7 @@ impl Parameter {
             };
             out.extend(scalar.bytes());
             out.push(b' ');
-            // zsh lists an empty tied array as `name=(  )`.
-            if matches!(&array.data, Data::Array(fields) if fields.is_empty()) && !one_per_line {
-                out.extend(array_name.bytes());
-                out.extend(b"=(  )");
-            } else {
-                out.extend(array.assignment_text(array_name, one_per_line, false));
-            }
+            out.extend(array.assignment_text(array_name, one_per_line, false));
             if *sep != b':' {
                 out.push(b' ');
                 out.extend(declaration_word(if *sep == 0 {
@@ -3562,9 +3708,26 @@ impl Parameter {
         }
         out
     }
-    pub fn assignment_text(&self, name: &str, one_per_line: bool, display: bool) -> Vec<u8> {
+    /// How a value is laid out, as `${(t)x}` and `$parameters` name it.
+    pub fn push_layout(&self, text: &mut String) {
+        if let Some(j) = &self.justification {
+            if j.left {
+                text.push_str("-left");
+            }
+            if j.zero {
+                text.push_str("-right_zeros");
+            } else if !j.left {
+                text.push_str("-right_blanks");
+            }
+        }
+        if let Some(upper) = self.case {
+            text.push_str(if upper { "-upper" } else { "-lower" });
+        }
+    }
+    /// `shown`: the parameter was asked for by its name, so a hidden value shows too.
+    pub fn assignment_text(&self, name: &str, one_per_line: bool, shown: bool) -> Vec<u8> {
         let mut out = name.as_bytes().to_vec();
-        if self.unset {
+        if self.unset || self.hide_value && !shown {
             return out;
         }
         out.push(b'=');
@@ -3583,54 +3746,25 @@ impl Parameter {
             out.extend(format!("{sign}{text}").bytes());
             return out;
         }
-        let word = |v: &[u8]| {
-            // A NUL between printable bytes is a $'...' \C-@ escape. Any other
-            // control, including a value that is only NUL, stays in the caret
-            // form so a later listing can show '^@' and '\t'.
-            if !display && v.contains(&0) {
-                return expansion::dollar_quote(v, true);
-            }
-            if display
-                && v.contains(&0)
-                && v.iter().any(|b| !b.is_ascii_control())
-                && v.iter().all(|b| *b == 0 || !b.is_ascii_control())
-            {
-                return expansion::dollar_quote(v, true);
-            }
-            let quoted = declaration_word(v);
-            if !display {
-                return quoted;
-            }
-            let mut text = vec![];
-            for b in quoted {
-                match b {
-                    b'\t' => text.extend(b"\\t"),
-                    b'\n' => text.extend(b"\\n"),
-                    127 => text.extend(b"^?"),
-                    0..32 => text.extend([b'^', b + 64]),
-                    _ => text.push(b),
-                }
-            }
-            text
-        };
+        let word = declaration_word;
         let items = match &self.data {
             Data::Scalar(v) => {
                 out.extend(word(v));
                 return out;
             }
             Data::Array(v) => v.iter().map(|v| word(v)).collect::<Vec<_>>(),
-            Data::Association(map) => {
-                let mut items: Vec<_> = map.sorted_iter().collect();
-                if display {
-                    items.sort_by_key(|(k, _)| k.first().is_some_and(u8::is_ascii_control));
-                }
-                items
-                    .into_iter()
-                    .map(|(k, v)| [&b"["[..], &word(k), b"]=", &word(v)].concat())
-                    .collect()
-            }
+            Data::Association(map) => map
+                .sorted_iter()
+                .map(|(k, v)| [&b"["[..], &word(k), b"]=", &word(v)].concat())
+                .collect(),
         };
         out.push(b'(');
+        if items.is_empty() && !one_per_line {
+            out.extend(match self.data {
+                Data::Array(_) => &b"  "[..],
+                _ => b" ",
+            });
+        }
         for item in &items {
             out.extend(if one_per_line { &b"\n  "[..] } else { b" " });
             out.extend(item);
@@ -3700,3 +3834,256 @@ mod e01_warn_posix;
 #[cfg(test)]
 #[path = "tests/e03posix.rs"]
 mod e03posix;
+#[cfg(test)]
+mod fresh_shell {
+    use super::*;
+
+    fn run(script: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime_from_environment("zsh", dir.path().into(), &[], Default::default());
+        for key in ["HOME", "LOGNAME", "USERNAME", "signals", "FUNCNEST"] {
+            assert!(state.environment.get(key).is_none(), "{key}");
+        }
+        let (status, out, err) = crate::tests::eval_in(script, state);
+        assert_eq!((status.last, err.as_str()), (0, ""), "{script}");
+        out
+    }
+
+    #[test]
+    fn repeated_arithmetic_reads_and_stores_a_default() {
+        for (script, want) in [
+            (
+                "for i in 1 2 3; do (( x = LISTMAX + i )); done; print $x",
+                "103\n",
+            ),
+            (
+                "for i in 1 2 3; do (( LISTMAX += 1 )); done; print $LISTMAX ${(t)LISTMAX}",
+                "103 integer\n",
+            ),
+            (
+                "for i in 1 2 3; do (( LISTMAX = 2.5 )); done; print $LISTMAX",
+                "2\n",
+            ),
+        ] {
+            assert_eq!(run(script), want, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_default_is_among_the_names_of_the_shell() {
+        let out = run(
+            "print ${(k)parameters[(I)(LISTMAX|signals|NULLCMD)]}; unset -m 'LIST*'; print ${+LISTMAX}${parameters[LISTMAX]}",
+        );
+        let mut names: Vec<_> = out.lines().next().unwrap().split(' ').collect();
+        names.sort_unstable();
+        assert_eq!(names, ["LISTMAX", "NULLCMD", "signals"]);
+        assert_eq!(out.lines().nth(1), Some("0"));
+    }
+
+    #[test]
+    fn inherited_values_and_lazy_account_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime_from_environment("zsh", dir.path().into(), &[], Default::default());
+        assert_eq!(
+            state.environment.get("OLDPWD"),
+            state.environment.get("PWD")
+        );
+        for key in [
+            "HOME",
+            "LOGNAME",
+            "USERNAME",
+            "signals",
+            "FUNCNEST",
+            "KEYTIMEOUT",
+            "TTY",
+        ] {
+            assert!(!state.variables.contains_key(key), "{key}");
+        }
+        let (_, out, err) = crate::tests::eval_in(
+            "print -r -- $USERNAME; print -r -- $LOGNAME; print -r -- $HOME; print -r -- $TMPPREFIX; print -r -- $VENDOR",
+            state,
+        );
+        assert!(err.is_empty());
+        let mut values = out.lines();
+        let user = platform::id_name(platform::identity("UID"), false).unwrap_or_default();
+        assert_eq!(values.next(), Some(user.as_str()));
+        assert_eq!(values.next(), Some(user.as_str()));
+        let home = platform::user_home(user.as_bytes()).unwrap_or_default();
+        assert_eq!(values.next().unwrap().as_bytes(), home);
+        #[cfg(windows)]
+        let temp = env::temp_dir();
+        #[cfg(unix)]
+        let temp = PathBuf::from(std::path::MAIN_SEPARATOR_STR).join("tmp");
+        assert_eq!(
+            values.next().unwrap().as_bytes(),
+            temp.join("zsh").as_os_str().as_encoded_bytes()
+        );
+        assert_eq!(
+            values.next(),
+            Some(if cfg!(target_os = "linux") {
+                "pc"
+            } else {
+                env::consts::ARCH
+            })
+        );
+
+        let mut env = platform::Environment::default();
+        for (name, value) in [
+            ("HOME", "home"),
+            ("USERNAME", "user"),
+            ("LOGNAME", "log"),
+            ("OLDPWD", "old"),
+            ("LISTMAX", "19"),
+        ] {
+            env.set(name, value.as_ref());
+        }
+        let state = runtime_from_environment("zsh", dir.path().into(), &[], env);
+        let (_, out, err) = crate::tests::eval_in(
+            "print $HOME $USERNAME $LOGNAME $OLDPWD $LISTMAX ${(t)LISTMAX}",
+            state,
+        );
+        assert_eq!(
+            (out.as_str(), err.as_str()),
+            ("home user log old 19 integer-export\n", "")
+        );
+    }
+
+    #[test]
+    fn values_and_types() {
+        let mut script = String::new();
+        let mut expected = String::new();
+        for (kind, entries) in [
+            (
+                "integer-special",
+                &[
+                    ("FUNCNEST", "500"),
+                    ("TRY_BLOCK_ERROR", "-1"),
+                    ("TRY_BLOCK_INTERRUPT", "-1"),
+                    ("OPTIND", "1"),
+                ][..],
+            ),
+            (
+                "integer",
+                &[
+                    ("KEYTIMEOUT", "40"),
+                    ("LISTMAX", "100"),
+                    ("MAILCHECK", "60"),
+                ],
+            ),
+            ("integer-readonly-special", &[("HISTCMD", "0")]),
+            (
+                "scalar-special",
+                &[
+                    ("HISTCHARS", "!^#"),
+                    ("histchars", "!^#"),
+                    ("KEYBOARD_HACK", ""),
+                    ("OPTARG", ""),
+                    ("NULLCMD", "cat"),
+                    ("READNULLCMD", "more"),
+                    ("PROMPT3", "?# "),
+                    ("PS3", "?# "),
+                    ("PROMPT4", "+%N:%i> "),
+                    ("PS4", "+%N:%i> "),
+                    ("PROMPT", ""),
+                    ("PROMPT2", ""),
+                    ("PS1", ""),
+                    ("PS2", ""),
+                    ("prompt", ""),
+                    ("SPROMPT", "zsh: correct '%R' to '%r' [nyae]? "),
+                    ("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>"),
+                ],
+            ),
+            (
+                "scalar",
+                &[("TIMEFMT", "%J  %U user %S system %P cpu %*E total")],
+            ),
+        ] {
+            for &(name, value) in entries {
+                script.push_str(&format!(
+                    "print -r -- \"{name} ${{+{name}}} ${{(t){name}}} [${{{name}}}]\"\n"
+                ));
+                expected.push_str(&format!("{name} 1 {kind} [{value}]\n"));
+            }
+        }
+        assert_eq!(run(&script), expected);
+        assert_eq!(
+            run("print ${(t)HOME} ${(t)pipestatus} ${(t)argv} ${(t)0} ${(t)IFS} ${(t)OLDPWD}"),
+            "scalar-export-special array-special array-special scalar-special scalar-special scalar-export\n"
+        );
+        assert_eq!(
+            run("print ${+TTY} ${+TTYIDLE} ${+VENDOR} ${+TMPPREFIX} ${+USERNAME} ${+LOGNAME}"),
+            "1 1 1 1 1 1\n"
+        );
+    }
+
+    #[test]
+    fn defaults_follow_scope_and_unset() {
+        assert_eq!(
+            run(
+                r#"f() { local KEYTIMEOUT=9 FUNCNEST=7 histchars=abc; print $KEYTIMEOUT $FUNCNEST $HISTCHARS }
+            f
+            print $KEYTIMEOUT $FUNCNEST $HISTCHARS
+            KEYTIMEOUT=2+3; print $KEYTIMEOUT
+            unset KEYTIMEOUT FUNCNEST TIMEFMT OPTARG
+            print ${+KEYTIMEOUT} ${+FUNCNEST} ${+TIMEFMT} ${+OPTARG}
+            KEYTIMEOUT=abc; print ${(t)KEYTIMEOUT} $KEYTIMEOUT"#
+            ),
+            "9 7 abc\n40 500 !^#\n5\n0 0 0 0\nscalar abc\n"
+        );
+        // A default is listed until it is unset.
+        let listed = |script: &str| run(script).lines().any(|line| line == "integer LISTMAX");
+        assert!(listed("typeset +"));
+        assert!(!listed("unset LISTMAX; typeset +"));
+        assert_eq!(
+            run(
+                "unset LISTMAX; print \"[${(k)parameters[(I)LISTMAX]}] ${(t)USERNAME} ${(t)LOGNAME}\""
+            ),
+            "[] scalar-special scalar-export\n"
+        );
+        for mode in ["sh", "ksh"] {
+            assert_eq!(
+                run(&format!(
+                    "emulate {mode}; print ${{+FUNCNEST}} ${{+LISTMAX}} ${{+signals}} \"[${{(k)parameters[(I)LISTMAX]}}]\""
+                )),
+                "0 0 0 []\n"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_parameters_agree() {
+        let out = run(r#"print -r -- "[$TTY]" "$TTYIDLE""#);
+        let (name, idle) = out.trim_end().rsplit_once(' ').unwrap();
+        let idle = idle.parse::<i64>().unwrap();
+        if name == "[]" {
+            assert_eq!(idle, -1);
+        } else {
+            assert!(idle >= 0);
+        }
+    }
+
+    #[test]
+    fn signal_array_and_listing_agree() {
+        assert_eq!(
+            run(
+                "f() { local -a signals=(one two); print $signals }; f; print $signals[1]; signals=(custom); print $signals"
+            ),
+            "one two\nEXIT\ncustom\n"
+        );
+        let out = run(
+            "print ${+signals} ${(t)signals} $#signals $signals; typeset -a; unset signals; print ${+signals}; typeset +a",
+        );
+        let (first, rest) = out.split_once('\n').unwrap();
+        let names = first.strip_prefix("1 array 65 ").unwrap();
+        assert!(names.starts_with("EXIT HUP INT QUIT "));
+        assert!(names.contains("SYS RTMIN RTMIN+1 "));
+        assert!(names.ends_with("RTMAX-1 RTMAX ZERR DEBUG"));
+        let (before, after) = rest.split_once("\n0\n").unwrap();
+        assert!(
+            before
+                .lines()
+                .any(|line| line == format!("signals=( {names} )"))
+        );
+        assert!(!after.lines().any(|line| line == "signals"));
+    }
+}

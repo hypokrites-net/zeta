@@ -139,10 +139,10 @@ fn selection(
         begin.unwrap_or(last)
     };
     let begin = begin.unwrap_or(usize::from(star));
-    if ranges.is_empty() && begin == 0 && end == 0 {
-        return Ok(vec![]);
-    }
     let bad = || "no such word in event".to_owned();
+    if ranges.is_empty() {
+        return Err(bad());
+    }
     if begin == 0 && end == last {
         return Ok(line.to_vec());
     }
@@ -504,16 +504,44 @@ impl History {
     }
     /// Expand a complete interactive input event without adding it to the list.
     pub fn expand(&mut self, line: &[u8], verify: bool, cwd: &Path) -> Result<Expansion> {
-        self.expand_input(line, verify, cwd, false)
+        self.expand_input(line, verify, cwd, false, &mut Vec::new())
             .map_err(|message| message.unwrap_or_else(|| "no previous substitution".into()))
     }
-    /// A failed quick substitution can have no diagnostic.
+    /// A failed quick substitution can have no diagnostic. `out` gets the text
+    /// around the event that failed, which the history keeps: it goes on as
+    /// written, without the character that ended the name of a missing event.
+    /// It is empty where fewer than two words stood before the event.
     pub(crate) fn expand_input(
         &mut self,
         line: &[u8],
         verify: bool,
         cwd: &Path,
         comments: bool,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<Expansion, Option<String>> {
+        let mut input = Input(line);
+        let result = self.expand_text(line, &mut input, verify, cwd, comments, out);
+        if let Err(message) = &result {
+            let words = out.split(u8::is_ascii_whitespace);
+            if words.filter(|word| !word.is_empty()).count() < 2 {
+                out.clear();
+                return result;
+            }
+            let missing = message.as_ref().is_some_and(|message| {
+                message.starts_with("event not found: ") || message.starts_with("no such event: ")
+            });
+            out.extend_from_slice(input.0.get(usize::from(missing)..).unwrap_or_default());
+        }
+        result
+    }
+    fn expand_text<'l>(
+        &mut self,
+        line: &'l [u8],
+        input: &mut Input<'l>,
+        verify: bool,
+        cwd: &Path,
+        comments: bool,
+        out: &mut Vec<u8>,
     ) -> std::result::Result<Expansion, Option<String>> {
         let mut literal =
             if line.windows(2).any(|s| s == b"<<") || comments && line.contains(&b'#') {
@@ -523,8 +551,7 @@ impl History {
             }
             .into_iter()
             .peekable();
-        let mut input = Input(line);
-        let mut out = input.take(|b| b == b' ').to_vec();
+        out.extend_from_slice(input.take(|b| b == b' '));
         let mut changed = false;
         // File cursors are keyed by canonical paths. The empty path identifies
         // the in-memory list, so fc -p and cloned histories keep independent
@@ -561,13 +588,13 @@ impl History {
             }
             modifiers.force_pattern = false;
             let value = modifiers.replace(
-                &mut input,
+                input,
                 &e.command,
                 b'^',
                 false,
                 refs.search.needle.take().as_deref(),
             )?;
-            out.extend(modifiers.apply(value, &mut input, cwd, &mut refs.search)?);
+            out.extend(modifiers.apply(value, input, cwd, &mut refs.search)?);
             changed = true;
         }
         let mut quote_mode = 0;
@@ -636,8 +663,8 @@ impl History {
                 continue;
             }
             let braces = input.eat(b'{');
-            let value = self.event(&mut input, &mut refs, &out)?;
-            let value = modifiers.apply(value, &mut input, cwd, &mut refs.search)?;
+            let value = self.event(input, &mut refs, out)?;
+            let value = modifiers.apply(value, input, cwd, &mut refs.search)?;
             if braces && !input.eat(b'}') {
                 return Err(Some("'}' expected".into()));
             }
@@ -651,7 +678,7 @@ impl History {
         self.substitution = modifiers.sub;
         self.substitution_pattern = modifiers.force_pattern;
         Ok(Expansion {
-            line: out,
+            line: std::mem::take(out),
             changed,
             action: if changed && verify {
                 Action::Recall

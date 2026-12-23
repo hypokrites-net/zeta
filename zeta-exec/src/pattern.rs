@@ -1434,20 +1434,28 @@ impl Shell<'_> {
             Some(self),
         )
     }
-    pub(super) fn match_word_pattern(
+    /// A pattern as written, expanded.
+    pub(super) fn word_pattern<'t>(
         &mut self,
-        raw: &str,
+        raw: &'t str,
+        fds: &Descriptors,
+    ) -> Result<std::borrow::Cow<'t, [u8]>> {
+        Ok(if plain(raw.as_bytes()) {
+            raw.as_bytes().into()
+        } else {
+            self.pattern_argument(raw, fds)?.into()
+        })
+    }
+    pub(super) fn match_pattern_source(
+        &mut self,
+        source: &[u8],
         subject: &[u8],
         fds: &Descriptors,
     ) -> Result<bool> {
-        if plain(raw.as_bytes()) {
-            return Ok(raw.as_bytes() == subject);
-        }
-        let source = self.pattern_argument(raw, fds)?;
-        if plain(&source) {
+        if plain(source) {
             return Ok(source == subject);
         }
-        let pattern = self.compile_pattern(&source)?;
+        let pattern = self.compile_pattern(source)?;
         self.match_pattern(&pattern, subject, fds)
     }
     pub fn match_pattern(

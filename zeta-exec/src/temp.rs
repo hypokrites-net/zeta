@@ -196,7 +196,8 @@ pub(crate) mod tests {
             check_denials(folder, || {
                 let (status, _, err) = crate::tests::eval_at(script, dir.path());
                 assert!(status.last == 0 || !err.is_empty(), "{script}");
-                err
+                // `fc` shows the command that it runs.
+                err.strip_prefix("print one\n").unwrap_or(&err).to_owned()
             });
         }
     }

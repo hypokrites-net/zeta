@@ -232,6 +232,8 @@ pub(super) struct Prompt<'a> {
     pub jobs: usize,
     pub stack_depth: usize,
     pub source_line: usize,
+    /// How many `%I` an eval has shown: each takes one from its line number.
+    pub eval_lines: Option<std::cell::Cell<usize>>,
     pub tty: &'a str,
     pub zone: Option<(i64, String)>,
     pub highlights: Option<&'a std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
@@ -362,7 +364,11 @@ impl Prompt<'_> {
                     let _ = write!(s, "{}", self.stack_depth);
                 }
                 Some('I') => {
-                    let _ = write!(s, "{}", self.source_line);
+                    let shown = self
+                        .eval_lines
+                        .as_ref()
+                        .map_or(0, |n| n.replace(n.get() + 1));
+                    let _ = write!(s, "{}", self.source_line.saturating_sub(shown));
                 }
                 Some('^') => {
                     let count = num
@@ -380,7 +386,8 @@ impl Prompt<'_> {
                     );
                 }
                 Some('i') => {
-                    let _ = write!(s, "{}", self.line);
+                    let shown = self.eval_lines.as_ref().map_or(0, std::cell::Cell::get);
+                    let _ = write!(s, "{}", self.line.saturating_sub(shown));
                 }
                 Some('v') => {
                     let n = num.unwrap_or(1).max(1);

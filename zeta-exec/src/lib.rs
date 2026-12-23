@@ -72,8 +72,177 @@ mod script_file;
 pub use limits::limited_exec;
 mod signals;
 mod temp;
+mod test_words;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod control_status_tests {
+    use super::tests::{eval, eval_at, expect};
+
+    #[test]
+    fn return_without_a_caller_exits_through_the_exit_trap() {
+        for body in [
+            "return 3",
+            "if true; then return 3; fi",
+            "eval 'return 3'",
+            "{ return 3 } always { print inner }",
+        ] {
+            expect(
+                &format!("{{ {body} }} always {{ print t }}; print end"),
+                3,
+                "",
+            );
+        }
+        expect(
+            "trap 'print T' EXIT; { return 3 } always { print t }",
+            3,
+            "T\n",
+        );
+        expect("({ return 3 } always { print t }); print $?", 0, "3\n");
+        expect(
+            "x=$({ return 3 } always { print t }); print $? $x",
+            0,
+            "3\n",
+        );
+    }
+
+    #[test]
+    fn return_to_a_caller_runs_cleanup() {
+        let body = "{ return 3 } always { print t }; print end";
+        expect(&format!("f() {{ {body} }}; f; print $?"), 0, "t\n3\n");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("body"), body).unwrap();
+        let (status, out, err) = eval_at(". ./body; print $?", dir.path());
+        assert_eq!((status.last, out.as_str(), err.as_str()), (0, "t\n3\n", ""));
+    }
+
+    #[test]
+    fn return_at_a_prompt_does_not_leave_the_shell() {
+        for (options, expected) in [
+            (&["interactive", "shinstdin"][..], "t\n"),
+            (&["interactive"], ""),
+            (&["shinstdin"], ""),
+        ] {
+            let mut shell = super::new_runtime("zsh", std::env::temp_dir(), &[]);
+            for option in options {
+                shell.options.insert(option);
+            }
+            let (status, out, _) = super::tests::eval_in("{ return 3 } always { print t }", shell);
+            assert_eq!((status.last, out.as_str()), (3, expected), "{options:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_loop_control_is_a_clearable_error() {
+        for command in ["break", "continue"] {
+            for (script, code, output) in [
+                (
+                    "{ CMD } always { print t$TRY_BLOCK_ERROR }; print end",
+                    1,
+                    "t1\n",
+                ),
+                (
+                    "{ CMD } always { print t$TRY_BLOCK_ERROR; TRY_BLOCK_ERROR=0 }; print end",
+                    0,
+                    "t1\nend\n",
+                ),
+                ("trap 'print T' EXIT; CMD; print end", 1, ""),
+                ("trap 'print T' EXIT; true | CMD; print end", 1, ""),
+            ] {
+                let source = script.replace("CMD", command);
+                let (status, out, err) = eval(&source);
+                assert_eq!((status.last, out.as_str()), (code, output), "{source}");
+                assert!(
+                    err.contains("not in for, while, until, select, or repeat loop"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_count_that_is_not_positive_is_a_clearable_error_too() {
+        for (script, code, output) in [
+            (
+                "{ break 0 } always { print t$TRY_BLOCK_ERROR }; print end",
+                1,
+                "t1\n",
+            ),
+            (
+                "for x in 1 2; do { continue -1 } always { TRY_BLOCK_ERROR=0 }; print in; done; print end",
+                0,
+                "in\nin\nend\n",
+            ),
+            ("eval 'break 0; print no'; print end $?", 0, "end 1\n"),
+            ("f() { break 0; print no }; f; print end", 1, ""),
+        ] {
+            let (status, out, err) = eval(script);
+            assert_eq!((status.last, out.as_str()), (code, output), "{script}");
+            assert!(err.contains("argument is not positive"), "{err}");
+        }
+    }
+
+    #[test]
+    fn return_in_a_trap_of_the_script_ends_it_with_its_status() {
+        for script in [
+            "trap 'return 5' ZERR; false; print end",
+            "trap 'eval \"return 5\"' ZERR; false; print end",
+            "trap '{ return 5 } always { print t }' ZERR; false; print end",
+        ] {
+            let (status, out, _) = eval(script);
+            assert_eq!((status.last, out.as_str()), (5, ""), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_job_in_the_background_leaves_pipestatus() {
+        for start in ["coproc true", "coproc true | x=1", ": &"] {
+            let sep = if start.ends_with('&') { "" } else { ";" };
+            // Unit tests have no worker program: only what is printed counts.
+            let (_, out, _) = eval(&format!("true | false; {start}{sep} print $? $pipestatus"));
+            assert_eq!(out.get(1..), Some(" 0 1\n"), "{start}");
+        }
+    }
+
+    #[test]
+    fn standalone_expressions_and_assignments_preserve_pipestatus() {
+        for (cmd, code) in [("x=1", 0), ("[[ a = b ]]", 1), ("(( 0 ))", 1)] {
+            expect(
+                &format!("{cmd}; print $? $pipestatus"),
+                0,
+                &format!("{code}\n"),
+            );
+            expect(
+                &format!("true | false; {cmd}; print $? $pipestatus"),
+                0,
+                &format!("{code} 0 1\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn only_assignment_tails_drop_out_of_pipeline_status() {
+        for (pipe, result) in [
+            ("false | x=1", "1 1\n"),
+            ("exit 4 | x=1", "4 4\n"),
+            ("true | false | x=1", "1 0 1\n"),
+            ("trap 'print T' ZERR; exit 4 | x=1", "T\n4 0\n"),
+            ("trap 'false | true' ZERR; exit 4 | x=1", "4 1 0\n"),
+            ("(exit 4) | [[ a = a ]]", "0 4 0\n"),
+            ("(exit 4) | (( 1 ))", "0 4 0\n"),
+        ] {
+            expect(&format!("{pipe}; print $? $pipestatus"), 0, result);
+        }
+        expect("false | x=1; print $x", 0, "1\n");
+        // sh runs the last part in a process of its own.
+        expect(
+            "emulate sh; false | x=1; print $? ${pipestatus[@]}",
+            0,
+            "0 1 0\n",
+        );
+    }
+}
 mod timing;
 mod version;
 pub use version::{
@@ -130,6 +299,10 @@ enum ExitTraps {
 impl Jump {
     fn exits(self) -> bool {
         matches!(self, Self::Exit | Self::ExpansionExit)
+    }
+    /// Whether a command whose words did this does not run.
+    fn ends_command(self) -> bool {
+        !matches!(self, Self::Return | Self::Break(_) | Self::Continue(_))
     }
     fn is_expansion_error(self) -> bool {
         matches!(
@@ -455,6 +628,11 @@ struct Runtime {
     identity_errors: Vec<Fault>,
     suppress_error: ErrorSuppression,
     error_handled: bool,
+    /// The next list is the command of a background job. Its status is seen to
+    /// where the job is waited for.
+    job_command: bool,
+    /// What TRAPEXIT returned, unless it was 0.
+    exit_trap_status: Option<i32>,
     /// The last function to end did so by `return`.
     function_returned: bool,
     jobs: jobs::Table,
@@ -561,6 +739,7 @@ struct Runtime {
     environment: platform::Environment,
     last: i32,
     pipeline: Vec<i32>,
+    zerr_pipeline: Option<Vec<i32>>,
     jump: Option<Jump>,
     depth: usize,
     calls: usize,
@@ -584,6 +763,9 @@ struct Runtime {
     cleanup_status: Option<CleanupStatus>,
     in_eval: bool,
     eval_line: Option<usize>,
+    /// The file that is being read (scriptfilename in Src/init.c), once a
+    /// function or a sourced file runs. Functions defined now are from it.
+    script_file: Option<std::sync::Arc<str>>,
     eval_context: Vec<std::borrow::Cow<'static, str>>,
     stdin_event: bool,
     file_input: bool,
@@ -619,6 +801,11 @@ enum ErrorSuppression {
 fn in_shell(cmd: &Command<'_>) -> bool {
     cmd.redirections.is_empty()
         && (has_lists(cmd) || matches!(cmd.form, Form::Test(_) | Form::Arithmetic(_)))
+}
+
+fn assignment_only(cmd: &Command<'_>) -> bool {
+    matches!(&cmd.form, Form::Simple(parts) if !parts.is_empty()
+        && parts.iter().all(|part| matches!(part, Part::Assignment { .. })))
 }
 
 /// A compound command whose lists see to ERR_EXIT and ERR_RETURN.
@@ -1071,6 +1258,10 @@ fn runtime_from_environment(
         }
     }
     environment.set("PWD", cwd.as_os_str());
+    if environment.get("OLDPWD").is_none() {
+        environment.set("OLDPWD", cwd.as_os_str());
+    }
+    let old_cwd = environment.get("OLDPWD").map(PathBuf::from);
     let mut variables = params::Variables::default();
     // IFS starts at the shell default even when supplied in the environment.
     environment.remove("IFS");
@@ -1109,34 +1300,20 @@ fn runtime_from_environment(
             },
         );
     }
-    for (key, value) in [
-        (
-            "HOST",
-            zle::host_name(
-                &environment
-                    .get("COMPUTERNAME")
-                    .unwrap_or_default()
-                    .to_string_lossy(),
-            ),
-        ),
-        (
-            "USERNAME",
-            environment
-                .get("USER")
+    if environment.get("HOST").is_none() {
+        let host = zle::host_name(
+            &environment
+                .get("COMPUTERNAME")
                 .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        ),
-    ] {
-        if environment.get(key).is_none() {
-            variables.insert(
-                key.into(),
-                Parameter {
-                    data: Data::Scalar(value.into_bytes()),
-                    ..Default::default()
-                },
-            );
-        }
+                .to_string_lossy(),
+        );
+        variables.insert(
+            "HOST".into(),
+            Parameter {
+                data: Data::Scalar(host.into_bytes()),
+                ..Default::default()
+            },
+        );
     }
     // Integer imports consume a numeric prefix without evaluating shell arithmetic.
     let level = params::imported_integer(
@@ -1231,6 +1408,8 @@ fn runtime_from_environment(
         identity_errors: Vec::new(),
         suppress_error: ErrorSuppression::None,
         error_handled: false,
+        job_command: false,
+        exit_trap_status: None,
         function_returned: false,
         jobs: jobs::Table::default(),
         substitutions: jobs::Table::default(),
@@ -1272,7 +1451,7 @@ fn runtime_from_environment(
         active_event: None,
         cwd,
         cwd_anchor: None,
-        old_cwd: env::var_os("OLDPWD").map(PathBuf::from),
+        old_cwd,
         dir_stack: Default::default(),
         started_homeless,
         disabled: Default::default(),
@@ -1328,7 +1507,8 @@ fn runtime_from_environment(
         substitution_status: None,
         environment,
         last: 0,
-        pipeline: vec![0],
+        pipeline: Vec::new(),
+        zerr_pipeline: None,
         jump: None,
         depth: 0,
         calls: 0,
@@ -1343,6 +1523,7 @@ fn runtime_from_environment(
         cleanup_status: None,
         in_eval: false,
         eval_line: None,
+        script_file: None,
         subshell_level: 0,
         eval_context: vec!["toplevel".into()],
         stdin_event: false,
@@ -1556,7 +1737,8 @@ impl<'a> Shell<'a> {
         {
             self.argzero = argzero.into();
         }
-        self.push_frame(path.as_bytes(), (path.into(), 0), false);
+        self.push_frame(path.as_bytes(), (path.into(), 0), false, None);
+        let script_file = self.script_file.replace(path.into());
         self.eval_context.push(context.into());
         // zsh source(): the file is not standard input for its duration.
         let stdin = self.options.remove_id(opt!("shinstdin"));
@@ -1569,6 +1751,7 @@ impl<'a> Shell<'a> {
         }
         self.eval_context.pop();
         self.callstack.pop();
+        self.script_file = script_file;
         self.argzero = saved;
         self.in_eval = in_eval;
         self.loops = loops;
@@ -1866,6 +2049,16 @@ impl<'a> Shell<'a> {
         let revision = self.fd_revision;
         self.permanent_fds.insert(fd, (revision, file));
     }
+    /// The body of a loop. An error in it is the status of the loop, also after
+    /// a command that returned 0.
+    fn loop_body(&mut self, body: &'a List<'a>, fds: &mut Descriptors) -> i32 {
+        let code = self.list_in_place(body, fds);
+        if self.jump.is_some_and(Jump::is_expansion_error) {
+            1
+        } else {
+            code
+        }
+    }
     fn leave_loop(&mut self) -> bool {
         self.jump = match self.jump {
             None => return false,
@@ -1899,6 +2092,7 @@ impl<'a> Shell<'a> {
         if list.is_empty() {
             return 0;
         }
+        let job_command = std::mem::take(&mut self.job_command);
         let top_level = self.script.list.as_ptr_range().contains(&list.as_ptr());
         let file_input = top_level
             && self.depth == 1
@@ -1950,7 +2144,6 @@ impl<'a> Shell<'a> {
                     Ok(()) => 0,
                     Err(e) => self.report(e, effective, None),
                 };
-                self.pipeline = vec![self.last];
                 continue;
             }
             for (i, (op, pipe)) in std::iter::once((None, &item.first))
@@ -1971,16 +2164,20 @@ impl<'a> Shell<'a> {
                     let funcnest = self.jump == Some(Jump::Funcnest);
                     if self.last != 0
                         && !checked_in_body
+                        && !job_command
                         && self.suppress_error != ErrorSuppression::ExitAndReturn
                         && (self.active_traps & !signals::SIGNAL_TRAPS == 0 || funcnest)
                         && !self.error_handled
                         && (self.jump.is_none()
                             || self.jump.is_some_and(Jump::is_expansion_error)
                             || self.jump == Some(Jump::Return)
-                                && self.options.contains_id(opt!("errexit")))
+                                && (self.options.contains_id(opt!("errexit"))
+                                    || self.calls != 0
+                                        && (self.traps.get("ZERR").is_some()
+                                            || self.has_trap_function("ZERR"))))
                     {
                         let allow_exit = self.suppress_error == ErrorSuppression::None;
-                        let trapped = allow_exit && self.dispatch_trap("ZERR", effective);
+                        let trapped = allow_exit && self.dispatch_zerr(effective);
                         // Let the caller check source's status 126 unless ZERR
                         // already handled the failing function call.
                         self.error_handled = !funcnest || trapped;
@@ -2045,6 +2242,20 @@ impl<'a> Shell<'a> {
         self.last
     }
 
+    // Trap dispatch restores the interrupted status. ZERR keeps $? but
+    // commands in its handler can replace pipestatus.
+    fn dispatch_zerr(&mut self, fds: &Descriptors) -> bool {
+        if !self.has_any_traps() || self.active_traps != 0 {
+            return false;
+        }
+        self.zerr_pipeline = Some(self.pipeline.clone());
+        let trapped = self.dispatch_trap("ZERR", fds);
+        if let Some(statuses) = self.zerr_pipeline.take() {
+            self.pipeline = statuses;
+        }
+        trapped
+    }
+
     fn prepare_debug(&mut self, source: &str) -> bool {
         if self.active_traps != 0
             || !self.has_any_traps()
@@ -2067,9 +2278,7 @@ impl<'a> Shell<'a> {
             && self.jump.is_none()
         {
             let (code, checked_in_body) = self.command_scope(|shell| shell.compound(cmd, fds));
-            self.pipeline.clear();
-            self.pipeline.push(code);
-            self.finish_pipeline(pipe, fds);
+            self.finish_single(pipe, cmd, code, fds);
             return checked_in_body;
         }
         // Every command passes here: look before resolving a parameter.
@@ -2102,14 +2311,19 @@ impl<'a> Shell<'a> {
             return info;
         }
         let result = match (&pipe.prefix, pipe.commands.as_slice()) {
-            (Some(Prefix::Coproc), _) => self.start_coprocess(pipe, fds),
+            (Some(Prefix::Coproc), _) => {
+                // Nothing has ended yet: pipestatus keeps the last pipeline's.
+                let code = match self.start_coprocess(pipe, fds) {
+                    Ok(_) => 0,
+                    Err(e) => self.report(e, fds, None),
+                };
+                self.finish_pipeline(pipe, code, fds);
+                return info;
+            }
             (_, [cmd]) => {
                 let (code, command_info) = self.command(cmd, fds.clone(), Connected::new(), false);
-                info = command_info;
-                let mut statuses = std::mem::take(&mut self.pipeline);
-                statuses.clear();
-                statuses.push(code);
-                Ok(statuses)
+                self.finish_single(pipe, cmd, code, fds);
+                return command_info;
             }
             _ if self.monitor_foreground()
                 && self.script.documents.is_empty()
@@ -2129,16 +2343,19 @@ impl<'a> Shell<'a> {
             }
         };
         self.pipeline = match result {
-            Ok(statuses) => statuses,
+            Ok(mut statuses) => {
+                // The shell performs a trailing assignment, but it adds
+                // no process to the job whose status we report.
+                if !self.last_stage_in_subshell(pipe)
+                    && statuses.len() == pipe.commands.len()
+                    && pipe.commands.last().is_some_and(assignment_only)
+                {
+                    statuses.pop();
+                }
+                statuses
+            }
             Err(e) => vec![self.report(e, fds, None)],
         };
-        self.finish_pipeline(pipe, fds);
-        info
-    }
-
-    /// The status of a pipeline whose commands have ended.
-    fn finish_pipeline(&mut self, pipe: &Pipeline<'_>, fds: &Descriptors) {
-        self.autoload_notices(fds, self.line);
         let last = if self.options.contains_id(opt!("pipefail")) {
             self.pipeline
                 .iter()
@@ -2149,6 +2366,37 @@ impl<'a> Shell<'a> {
         } else {
             self.pipeline.last().copied().unwrap_or(0)
         };
+        self.finish_pipeline(pipe, last, fds);
+        info
+    }
+
+    /// An error in the words or the assignments of a command ends the list.
+    fn preparation_failed(&mut self, error: &Fault) {
+        if !error.fatal && !error.keep_command_list && self.jump.is_none() {
+            self.abort_expansion();
+        }
+    }
+
+    fn finish_single(
+        &mut self,
+        pipe: &Pipeline<'_>,
+        cmd: &Command<'_>,
+        code: i32,
+        fds: &Descriptors,
+    ) {
+        if !matches!(cmd.form, Form::Test(_) | Form::Arithmetic(_)) && !assignment_only(cmd) {
+            self.pipeline.clear();
+            self.pipeline.push(code);
+        }
+        self.finish_pipeline(pipe, code, fds);
+    }
+
+    fn finish_pipeline(&mut self, pipe: &Pipeline<'_>, last: i32, fds: &Descriptors) {
+        self.autoload_notices(fds, self.line);
+        let state = &mut **self;
+        if let Some(statuses) = &mut state.zerr_pipeline {
+            statuses.clone_from(&state.pipeline);
+        }
         self.last = if self.jump == Some(Jump::Unsupported) {
             1
         } else if pipe.prefix == Some(Prefix::Not) && self.jump.is_none() {
@@ -2403,7 +2651,7 @@ impl<'a> Shell<'a> {
         let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
         let mut io = Redirections::new(fds, connected);
-        let token = command_token(cmd);
+        let mut token = command_token(cmd);
         if let Some(line) = token.and_then(|w| self.source_line(w)) {
             self.line = line;
         }
@@ -2420,57 +2668,70 @@ impl<'a> Shell<'a> {
         }
         // Restore the caller's set after nested commands replace it.
         let outer_redirections = std::mem::take(&mut self.command_redirections);
-        let assignment_redirects = !defining
-            && !cmd.redirections.is_empty()
-            && matches!(&cmd.form, Form::Simple(parts) if !parts.is_empty()
-                && parts.iter().all(|part| matches!(part, Part::Assignment { .. })));
+        let assignment_redirects = !cmd.redirections.is_empty() && assignment_only(cmd);
         let result = (|| {
+            // Setup faults belong to the shell at the start of the command.
+            // Once setup succeeds, command diagnostics use the new descriptors.
+            let inherited = (pipe_err || !cmd.redirections.is_empty()).then(|| io.fds.clone());
+            let mut setup_failed = |io: &mut Redirections| {
+                if let Some(fds) = &inherited {
+                    io.fds.clone_from(fds);
+                }
+                token = Some(cmd.source);
+            };
             if assignment_redirects {
                 self.isolate_early();
-                io.apply(self, &cmd.redirections)?;
+                io.apply(self, &cmd.redirections)
+                    .inspect_err(|_| setup_failed(&mut io))?;
                 self.command_redirections.clone_from(&io.changed);
                 if self.math_needs_fds() {
                     self.math_fds = io.fds.clone();
                 }
             }
+            let has_redirects = !cmd.redirections.is_empty();
+            let mut prefix = Vec::new();
             let mut words = match &cmd.form {
                 Form::Simple(parts) => Some(
-                    self.prepare(
-                        parts,
-                        !cmd.redirections.is_empty(),
-                        &io.fds,
-                        &mut temporary,
-                        &mut temporary_hash,
-                    )
-                    .inspect_err(|e| {
-                        unnumbered = self.is_stdin_event();
-                        if !e.fatal && !e.keep_command_list && self.jump.is_none() {
-                            self.abort_expansion();
-                        }
-                    })?,
+                    self.prepare_words(parts, &io.fds)
+                        .and_then(|(mut prepared, assignments)| {
+                            if has_redirects && !assignment_redirects {
+                                // These wait until the files are open.
+                                prefix = assignments;
+                            } else {
+                                self.assign_prefix(
+                                    &mut prepared,
+                                    assignments,
+                                    has_redirects,
+                                    &io.fds,
+                                    &mut temporary,
+                                    &mut temporary_hash,
+                                )?;
+                            }
+                            Ok(prepared)
+                        })
+                        .inspect_err(|e| {
+                            unnumbered = self.is_stdin_event();
+                            self.preparation_failed(e);
+                        })?,
                 ),
                 _ => None,
             };
             self.math_notices(&io.fds);
-            if matches!(
-                self.jump,
-                Some(
-                    Jump::Exit
-                        | Jump::DeferredExit(_)
-                        | Jump::ErrReturn { .. }
-                        | Jump::EndEval
-                        | Jump::ExpansionExit
-                        | Jump::Funcnest
-                        | Jump::EndInput
-                        | Jump::Unsupported
-                )
-            ) {
+            if self.jump.is_some_and(Jump::ends_command) {
                 return Ok(Stage::Finished(self.last));
             }
             if let Some(prepared) = &mut words
                 && prepared.nullcmd
             {
-                let nullcmd = self.get("NULLCMD").map(Data::scalar);
+                // Keep the implicit stream copy in-process. Only an explicitly
+                // configured command should launch a program.
+                let configured = |shell: &mut Shell<'_>, name: &str| {
+                    (shell.variables.contains_key(name) || shell.environment.get(name).is_some())
+                        .then(|| shell.get(name))
+                        .flatten()
+                        .map(Data::scalar)
+                };
+                let nullcmd = configured(self, "NULLCMD");
                 if self.options.contains_id(opt!("cshnullcmd"))
                     || self.variables.get("NULLCMD").is_some_and(|p| p.unset)
                     || nullcmd.as_ref().is_some_and(Vec::is_empty)
@@ -2478,9 +2739,7 @@ impl<'a> Shell<'a> {
                     return Err(Fault::error("redirection with no command"));
                 }
                 let readcmd = if matches!(cmd.redirections.as_slice(), [r] if r.operator == "<") {
-                    self.get("READNULLCMD")
-                        .map(Data::scalar)
-                        .filter(|v| !v.is_empty())
+                    configured(self, "READNULLCMD").filter(|v| !v.is_empty())
                 } else {
                     None
                 };
@@ -2493,10 +2752,16 @@ impl<'a> Shell<'a> {
                     prepared.words.push(command);
                 }
             }
+            // The trace goes to the standard error that the command replaces.
+            let mut trace_fds = None;
             if let Some(prepared) = &words
                 && self.options.contains_id(opt!("xtrace"))
             {
-                self.trace_simple(prepared, &io.fds)?;
+                if prefix.is_empty() {
+                    self.trace_simple(prepared, &io.fds)?;
+                } else {
+                    trace_fds = Some(io.fds.clone());
+                }
             }
             let source_trace = words.as_ref().is_some_and(|cmd| {
                 cmd.words
@@ -2534,6 +2799,7 @@ impl<'a> Shell<'a> {
                         ..error
                     });
                     applied.inspect_err(|_| {
+                        setup_failed(&mut io);
                         if self.options.contains_id(opt!("posixbuiltins"))
                             && !self.options.contains_id(opt!("interactive"))
                             && words
@@ -2546,9 +2812,35 @@ impl<'a> Shell<'a> {
                     self.command_redirections.clone_from(&io.changed);
                 }
             }
-            if pipe_err {
-                io.pipe_stderr()?;
+            if let Some(prepared) = &mut words
+                && !prefix.is_empty()
+            {
+                if self.math_needs_fds() {
+                    self.math_fds = io.fds.clone();
+                }
+                self.assign_prefix(
+                    prepared,
+                    prefix,
+                    has_redirects,
+                    &io.fds,
+                    &mut temporary,
+                    &mut temporary_hash,
+                )
+                .inspect_err(|e| {
+                    unnumbered = self.is_stdin_event();
+                    self.preparation_failed(e);
+                })?;
+                if self.jump.is_some_and(Jump::ends_command) {
+                    return Ok(Stage::Finished(self.last));
+                }
+                if let Some(fds) = &trace_fds {
+                    self.trace_simple(prepared, fds)?;
+                }
             }
+            if pipe_err {
+                io.pipe_stderr().inspect_err(|_| setup_failed(&mut io))?;
+            }
+            drop(inherited);
             if let Some(prepared) = &words
                 && prepared.exec.is_some()
                 && prepared.words.is_empty()
@@ -2742,6 +3034,10 @@ impl<'a> Shell<'a> {
         ));
         self.loops += is_loop;
         self.current_shell_depth += 1;
+        // A compound command has no arguments for `$_`.
+        if has_lists(cmd) || matches!(cmd.form, Form::Subshell(_)) {
+            self.previous_arg.clear();
+        }
         let mut result = self.form(cmd, fds);
         if let Err(error) = &mut result {
             // An error in the header of a compound command is no failed
@@ -2832,7 +3128,7 @@ impl<'a> Shell<'a> {
                     if (code == 0) == *until {
                         break;
                     }
-                    result = self.list_in_place(body, fds);
+                    result = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -2854,12 +3150,17 @@ impl<'a> Shell<'a> {
                     self.positional.clone()
                 };
                 let mut code = 0;
+                let line = self.line;
                 for values in words.chunks(names.len()) {
                     for (i, name) in names.iter().enumerate() {
                         let value = values.get(i).cloned().unwrap_or_default();
+                        if self.options.contains_id(opt!("xtrace")) {
+                            self.line = line;
+                            self.trace_line(&[name.as_bytes(), b"=", &value].concat(), fds)?;
+                        }
                         self.assign(name, Data::Scalar(value), false, fds)?;
                     }
-                    code = self.list_in_place(body, fds);
+                    code = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -2873,7 +3174,7 @@ impl<'a> Shell<'a> {
                 self.loop_math(init, fds)?;
                 let mut status = 0;
                 while test.trim().is_empty() || self.loop_math(test, fds)?.truth() {
-                    status = self.list_in_place(body, fds);
+                    status = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -2882,16 +3183,38 @@ impl<'a> Shell<'a> {
                 Ok(status)
             }
             Form::Case { subject, arms } => {
+                self.substitution_status = None;
                 let subject = self.scalar(subject, fds)?;
+                if let Some(status) = self.substitution_status.take() {
+                    self.last = status;
+                }
                 let mut fall_through = false;
                 let mut result = 0;
+                let tracing = self.options.contains_id(opt!("xtrace"));
                 for arm in arms {
                     let mut matches = fall_through;
-                    for pattern in &arm.patterns {
+                    let mut trace = (tracing && !matches)
+                        .then(|| [b"case ".as_slice(), &subject, b" ("].concat());
+                    for (i, pattern) in arm.patterns.iter().enumerate() {
                         if matches {
                             break;
                         }
-                        matches = self.match_word_pattern(pattern, &subject, fds)?;
+                        self.substitution_status = None;
+                        let pattern = self.word_pattern(pattern, fds)?;
+                        if let Some(status) = self.substitution_status.take() {
+                            self.last = status;
+                        }
+                        if let Some(line) = &mut trace {
+                            if i > 0 {
+                                line.extend_from_slice(b" | ");
+                            }
+                            line.extend_from_slice(&pattern);
+                        }
+                        matches = self.match_pattern_source(&pattern, &subject, fds)?;
+                    }
+                    if let Some(mut line) = trace {
+                        line.push(b')');
+                        self.trace_line(&line, fds)?;
                     }
                     if matches {
                         result = self.list_in_place(&arm.body, fds);
@@ -2916,7 +3239,10 @@ impl<'a> Shell<'a> {
                     ..Default::default()
                 };
                 let line = self.source_line(definition).unwrap_or(1);
-                let location = self.file_location(line);
+                let mut location = self.file_location(line);
+                if let Some(file) = &self.script_file {
+                    location.0 = file.clone();
+                }
                 if names.is_empty() {
                     let args = self.expand_words(arguments, fds)?;
                     self.line = line;
@@ -2929,6 +3255,7 @@ impl<'a> Shell<'a> {
                         }
                         self.trace_line(&line, fds)?;
                     }
+                    self.previous_arg = args.last().cloned().unwrap_or_default();
                     let status = self.function_scope(None, location, &args, fds, trace, |sh| {
                         let source =
                             std::mem::replace(&mut sh.source, line_source(definition, body));
@@ -2941,9 +3268,9 @@ impl<'a> Shell<'a> {
                         sh.line = line;
                         Ok(result)
                     });
-                    self.previous_arg = args.last().cloned().unwrap_or_default();
                     return status;
                 }
+                self.previous_arg.clear();
                 let keys = self.expand_words(names, fds).map_err(|error| Fault {
                     ends_list: true,
                     ..error
@@ -2997,7 +3324,7 @@ impl<'a> Shell<'a> {
                     .integer();
                 let mut status = 0;
                 for _ in 0..n {
-                    status = self.list_in_place(body, fds);
+                    status = self.loop_body(body, fds);
                     if self.leave_loop() {
                         break;
                     }
@@ -3078,6 +3405,11 @@ impl<'a> Shell<'a> {
                 self.restore_one("TRY_BLOCK_ERROR", saved_error);
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
+                }
+                // An error that the cleanup did not clear outlives its `return`.
+                if error && jump.is_some() {
+                    self.jump = jump;
+                    return Ok(code);
                 }
                 if self.jump.is_none() || matches!(jump, Some(Jump::DeferredExit(_))) {
                     self.jump = jump;
@@ -3193,7 +3525,7 @@ impl<'a> Shell<'a> {
                             code: status,
                             ..error
                         })?;
-                    result = self.list_in_place(body, fds);
+                    result = self.loop_body(body, fds);
                     if self.leave_loop() {
                         return Ok(result);
                     }
@@ -3204,17 +3536,31 @@ impl<'a> Shell<'a> {
     }
 
     fn arithmetic_status(&mut self, expr: &str, fds: &Descriptors) -> Result<i32> {
-        self.math_word(expr, fds)
-            .map(|v| i32::from(!v.truth()))
-            .map_err(|e| Fault {
-                code: 2,
-                ends_list: false,
-                ..e
+        let value = if self.options.contains_id(opt!("xtrace")) {
+            self.math_source(expr, fds).and_then(|text| {
+                self.trace_line(&[b"(( ", text.as_bytes(), b" ))"].concat(), fds)?;
+                self.math(&text)
             })
+        } else {
+            self.math_word(expr, fds)
+        };
+        value.map(|v| i32::from(!v.truth())).map_err(|e| Fault {
+            code: 2,
+            ends_list: false,
+            ..e
+        })
     }
 
     fn loop_math(&mut self, expr: &str, fds: &mut Descriptors) -> Result<arithmetic::Number> {
-        self.loop_header(fds, |sh, fds| sh.math_word(expr, fds))
+        let tracing = self.options.contains_id(opt!("xtrace"));
+        self.loop_header(fds, |sh, fds| {
+            if !tracing {
+                return sh.math_word(expr, fds);
+            }
+            let text = sh.math_source(expr, fds)?;
+            sh.trace_line(text.as_bytes(), fds)?;
+            sh.math(&text)
+        })
     }
 
     // Loop headers run outside list_items. User math functions in arithmetic
@@ -3253,9 +3599,24 @@ impl<'a> Shell<'a> {
         }
         (self.name.into(), line)
     }
-    fn push_frame(&mut self, name: &[u8], source: SourceLocation, function: bool) {
-        let caller = self.file_location(self.line);
-        let caller_function = (self.name.into(), self.line);
+    fn push_frame(
+        &mut self,
+        name: &[u8],
+        source: SourceLocation,
+        function: bool,
+        zero: Option<&[u8]>,
+    ) {
+        let mut caller = self.file_location(self.line);
+        let mut caller_function = (self.name.into(), self.line);
+        if self.callstack.is_empty() {
+            self.script_file.get_or_insert_with(|| caller.0.clone());
+            // A function or an eval outside of all others is called from $0.
+            if let Some(zero) = zero {
+                let zero = String::from_utf8_lossy(zero);
+                caller.0 = zero.as_ref().into();
+                caller_function.0 = caller.0.clone();
+            }
+        }
         self.callstack.push(CallFrame {
             caller_function,
             name: name.into(),
@@ -3292,7 +3653,7 @@ impl<'a> Shell<'a> {
                 .get("FUNCNEST")
                 .and_then(|v| v.to_str()?.parse().ok())
         };
-        if self.calls >= limit.unwrap_or(500).min(500) {
+        if self.calls >= limit.unwrap_or(params::FUNCNEST).min(params::FUNCNEST) {
             let sourced_or_trapped = self
                 .eval_context
                 .iter()
@@ -3348,7 +3709,7 @@ impl<'a> Shell<'a> {
             self.options.remove_id(opt!("warnnestedvar"));
         }
         let emulation = self.emulation;
-        self.push_frame(name.unwrap_or(b"(anon)"), location, true);
+        self.push_frame(name.unwrap_or(b"(anon)"), location, true, Some(&zero));
         let optind = (self.variables.contains_key("OPTIND")
             || self.environment.get("OPTIND").is_some())
         .then(|| self.snapshot("OPTIND"));
@@ -3391,7 +3752,9 @@ impl<'a> Shell<'a> {
             self.suppress_error = ErrorSuppression::Exit;
         }
         let outer_defer_exit = std::mem::replace(&mut self.defer_exit, true);
+        let underscore = self.previous_arg.clone();
         let mut status = work(self);
+        self.previous_arg = underscore;
         self.suppress_error = suppression;
         self.eval_context.pop();
         // zsh endtrapscope: only a native EXIT trap ends with the frame.
@@ -3544,6 +3907,14 @@ impl<'a> Shell<'a> {
             }
             self.last = code;
             self.dispatch_trap("EXIT", fds);
+            // `return` with another status from TRAPEXIT is an error to the
+            // caller.
+            if let Some(code) = self.exit_trap_status.take()
+                && matches!(self.jump, None | Some(Jump::Return))
+            {
+                self.last = code;
+                self.abort_expansion();
+            }
             status = Ok(self.last);
             self.traps.remove("EXIT");
             self.functions.remove(b"TRAPEXIT".as_slice());
@@ -3760,13 +4131,24 @@ impl<'a> Shell<'a> {
         if name == "logout" && !self.options.contains_id(opt!("login")) {
             return Err(self.abort_builtin(Some("logout"), "not login shell"));
         }
-        let is_exit = matches!(name, "exit" | "bye" | "logout");
+        // Functions and current-shell substitutions have a local scope.
+        // Sourced files also accept a return, even through eval,
+        // and so does a line typed at a prompt: it must not end the shell.
+        let at_prompt = self.options.contains_id(opt!("interactive"))
+            && self.options.contains_id(opt!("shinstdin"));
+        let is_exit = name != "return"
+            || !at_prompt
+                && self.scopes.is_empty()
+                && !self
+                    .eval_context
+                    .iter()
+                    .any(|context| matches!(context.as_ref(), "file" | "filecode"));
         if is_exit && self.warn_jobs(fds)? {
             return Ok(1);
         }
         let code = match args {
             [] => self.last,
-            [n] => self.math(&String::from_utf8_lossy(n))?.integer() as i32,
+            [n] => self.math_operand(n)? as i32,
             _ => {
                 return Err(Fault {
                     builtin: builtins::BuiltinId::lookup(name).map(|id| id.name()),

@@ -159,7 +159,7 @@ fn print_flags_and_ordered_pairs() {
     ];
     for &(pairs, out, status, err) in groups {
         for flags in pairs.split_ascii_whitespace() {
-            let mut cmd = String::from("COLUMNS=0; print");
+            let mut cmd = String::from("COLUMNS=80; print");
             for flag in flags.chars() {
                 cmd.push_str(" -");
                 cmd.push(flag);
@@ -438,7 +438,7 @@ fn option_and_numeric_boundaries() {
         ("printf '%d' 123456789012345678901234567890", b"-1363962815083169260", 0, "zsh:1: number truncated after 22 digits: 123456789012345678901234567890\n"),
         ("print -m'[0-9]' one 2 three 4", b"", 1, "zsh:print:1: bad option: -[\n"),
         ("Infinity=4; printf '%.1f %F %g %E %.1f' Infinity nan NaN -inf -0.0", b"inf ", 1, "zsh:printf:1: %F: invalid directive\n"),
-        ("COLUMNS=0; print -c a bb c", b"a   bb  c\n", 0, ""),
+        ("COLUMNS=80; print -c a bb c", b"a   bb  c\n", 0, ""),
         ("print -b '\\q\\c\\z'", b"qcz\n", 0, ""),
         ("print -m -o 'a*' az ab cz", b"ab az\n", 0, ""),
         ("print -m -p", b"", 1, "zsh:print:1: no pattern specified\n"),

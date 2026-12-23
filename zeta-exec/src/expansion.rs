@@ -259,10 +259,7 @@ fn temp_prefix_file(cwd: &Path, prefix: Option<&[u8]>) -> Result<tempfile::Named
     let bytes = match prefix {
         Some(p) => p,
         None => {
-            default = std::env::temp_dir()
-                .join("zsh")
-                .into_os_string()
-                .into_encoded_bytes();
+            default = params::temp_prefix(std::env::temp_dir());
             &default
         }
     };
@@ -2694,6 +2691,16 @@ impl Shell<'_> {
             Data::Scalar(bytes)
         })
     }
+    /// What KSH_ARRAYS takes from a table without a subscript: ksh's `[0]`, or
+    /// the first element.
+    pub(super) fn implicit_element(&self, table: &params::Association) -> Data {
+        Data::Scalar(if self.emulation == "ksh" {
+            table.get(b"0".as_slice()).cloned().unwrap_or_default()
+        } else {
+            table.values().next().cloned().unwrap_or_default()
+        })
+    }
+
     fn parameter_table(&mut self, name: &str, keys_only: bool) -> Option<Data> {
         if keys_only
             && name == "mapfile"
@@ -2720,23 +2727,39 @@ impl Shell<'_> {
                 .collect();
             return self.subscript(Data::Array(values), sub, fds);
         }
-        let pattern = if sub.is_empty() {
+        let by_number = sub.starts_with("(I)");
+        let pattern = if sub.is_empty() || matches!(sub, "@" | "*") {
             None
+        } else if !sub.starts_with('(') {
+            // One event is found by its number, the current one too.
+            let key = self.scalar(sub, fds)?;
+            let event = std::str::from_utf8(&key)
+                .ok()
+                .and_then(|number| self.history.get(number.parse().ok()?));
+            return Ok(event.map(|event| {
+                Data::Scalar(if flags.contains('k') && !flags.contains('v') {
+                    key
+                } else {
+                    event.command.clone()
+                })
+            }));
         } else {
             let key = self
                 .parameter_pattern(&sub[3..], fds, PatternUse::Subscript)?
                 .0;
             Some(self.compile_pattern(&key)?)
         };
-        let keys = flags.contains('k');
-        let values = !keys || flags.contains('v');
+        let keys = flags.contains('k') || by_number && !flags.contains('v');
+        let values = flags.contains('v') || !keys;
         let mut fields = Vec::new();
-        for event in self.history.entries().iter().rev() {
-            if pattern.as_ref().is_some_and(|p| !p.matches(&event.command)) {
+        for event in self.earlier_events().rev() {
+            let number = event.number.to_string().into_bytes();
+            let text = if by_number { &number } else { &event.command };
+            if pattern.as_ref().is_some_and(|p| !p.matches(text)) {
                 continue;
             }
             if keys {
-                fields.push(event.number.to_string().into_bytes());
+                fields.push(number);
             }
             if values {
                 fields.push(event.command.clone());
@@ -3173,10 +3196,9 @@ impl Shell<'_> {
         let direct_keys = keys_only && !flags.contains('P');
         let mut target = name;
         let history_lookup = name == "history"
-            && (rest.starts_with("[(r)")
-                || rest.starts_with("[(R)")
-                || (!flags.contains('t')
-                    && (rest.is_empty() || rest.starts_with("[@]") || rest.starts_with("[*]"))))
+            && (["[(r)", "[(R)", "[(I)"].iter().any(|s| rest.starts_with(s))
+                || rest.starts_with('[') && !rest.starts_with("[(")
+                || (!flags.contains('t') && rest.is_empty()))
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name);
         let mut indexed = false;
@@ -3193,7 +3215,7 @@ impl Shell<'_> {
             settled = self.settled(name, &rest[1..end - 1], fds).transpose();
         }
         let mut value = if history_lookup {
-            let sub = if rest.starts_with("[(") {
+            let sub = if rest.starts_with('[') {
                 let end = subscript_end(rest, self.encoding)?;
                 let sub = &rest[1..end - 1];
                 target = &expr[..n + end];
@@ -3388,7 +3410,8 @@ impl Shell<'_> {
             } else if flags.contains('P') && !syntax.nested {
                 self.indirect_parameter_name(name)
             } else {
-                self.parameter_table(name, direct_keys)
+                let first = self.options.contains_id(opt!("ksharrays")) && !rest.starts_with('[');
+                self.parameter_table(name, direct_keys && !first)
             }
         };
         let indirect = flags.contains('P');
@@ -3420,9 +3443,12 @@ impl Shell<'_> {
             && !rest.starts_with('[')
             && self.options.contains_id(opt!("ksharrays"))
             && !matches!(name, "@" | "*")
-            && let Some(Data::Array(v)) = &value
         {
-            value = v.first().cloned().map(Data::Scalar);
+            match &value {
+                Some(Data::Array(v)) => value = v.first().cloned().map(Data::Scalar),
+                Some(Data::Association(table)) => value = Some(self.implicit_element(table)),
+                _ => {}
+            }
         }
         // What a nested expansion, (t) or a first subscript yields is set, even
         // when a further subscript finds nothing in it.
@@ -4849,24 +4875,12 @@ impl Shell<'_> {
         if self.scopes.iter().any(|s| s.contains_key(name)) {
             text.push_str("-local");
         }
-        if let Some(j) = param.justification {
-            if j.left {
-                text.push_str("-left");
-            }
-            if j.zero {
-                text.push_str("-right_zeros");
-            } else if !j.left {
-                text.push_str("-right_blanks");
-            }
-        }
-        if let Some(upper) = param.case {
-            text.push_str(if upper { "-upper" } else { "-lower" });
-        }
+        param.push_layout(&mut text);
         if special || param.readonly {
             text.push_str("-readonly");
         }
-        if param.hide_attribute {
-            text.push_str("-hide");
+        if param.tagged {
+            text.push_str("-tag");
         }
         if param.tied_to.is_some()
             || special && matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context")
@@ -4879,10 +4893,19 @@ impl Shell<'_> {
         if param.unique {
             text.push_str("-unique");
         }
+        if param.hide_attribute {
+            text.push_str("-hide");
+        }
+        if param.hide_value {
+            text.push_str("-hideval");
+        }
         if special
             || param.database.is_some()
             || !param.hide_special
-                && params::special_type(name).is_some_and(params::SpecialType::numeric)
+                && (params::special_type(name).is_some_and(params::SpecialType::numeric)
+                    || self.emulation == "zsh"
+                        && (params::special_type(name).is_some()
+                            || matches!(name, "argv" | "pipestatus")))
             || self.is_path_tie(name)
         {
             text.push_str("-special");
@@ -5654,10 +5677,6 @@ pub(super) fn unquote(s: &[u8], strict: bool) -> Result<Vec<u8>> {
         return Ok(s.to_vec());
     }
     Ok(out)
-}
-
-pub fn field_ranges(s: &[u8], ifs: &[u8], escaped: &[bool]) -> Vec<std::ops::Range<usize>> {
-    split_ranges(s, ifs, escaped, false, true)
 }
 
 fn split_ranges(
