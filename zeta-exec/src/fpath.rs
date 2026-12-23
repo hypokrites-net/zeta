@@ -1123,6 +1123,19 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_found_late_must_stay_trusted_too() {
+        let tmp = trusted_tempdir();
+        let (late, _, preset) = preset_shells(tmp.path());
+        let script = "autoload +X is-at-least && print loaded";
+        let loads = || crate::tests::eval_in(script, late.clone()).1 == "loaded\n";
+        assert!(loads() && preset.searched());
+        let misc = tmp.path().join("zsh-src/Functions/Misc");
+        make_untrusted(&misc);
+        fs::write(misc.join("is-at-least"), []).unwrap();
+        assert!(!loads());
+    }
+
+    #[test]
     fn a_preset_fpath_changes_like_any_parameter() {
         let tmp = trusted_tempdir();
         let (late, early, _) = preset_shells(tmp.path());
