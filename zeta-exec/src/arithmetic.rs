@@ -3,6 +3,7 @@
 use super::*;
 
 mod compiled;
+pub(super) use compiled::decimal;
 #[cfg(test)]
 pub(crate) use compiled::without_trees;
 

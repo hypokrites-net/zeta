@@ -9,10 +9,7 @@
 //! compares all three. Everything else is looked up again on each evaluation:
 //! options, parameters, their types and scopes.
 use super::*;
-use crate::{
-    modules,
-    params::{Numeric, Parameter},
-};
+use crate::params::{Numeric, Parameter};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -172,15 +169,6 @@ pub(super) struct Tree {
     word: bool,
     dollars: Vec<Dollar>,
     root: Node,
-}
-
-/// Whether the shell gives this name no meaning of its own, so that a set
-/// parameter of this name is nothing but its table entry.
-pub(super) fn plain_name(name: &str) -> bool {
-    params::identifier(name)
-        && !params::special_name(name)
-        && !zle::Editor::has_parameter(name)
-        && !modules::has_parameter(name)
 }
 
 /// The parser of the parent module without a shell. It gives up on anything
@@ -355,7 +343,7 @@ impl Compiler<'_> {
             self.rest = &text[end..];
             return Some(Term::Place(Place {
                 name: name.into(),
-                plain: plain_name(name),
+                plain: own::plain_name(name),
                 index,
             }));
         }
@@ -433,13 +421,13 @@ impl Compiler<'_> {
         let dollar = if inside == "#" {
             Dollar::Count
         } else if let Some(name) = inside.strip_prefix('#') {
-            if !plain_name(name) {
+            if !own::plain_name(name) {
                 return None;
             }
             Dollar::Length(name.into(), braced)
         } else if digits(inside) {
             Dollar::Positional(inside.parse::<usize>().ok()?.checked_sub(1)?)
-        } else if plain_name(inside) {
+        } else if own::plain_name(inside) {
             Dollar::Name(inside.into())
         } else {
             return None;
@@ -581,7 +569,7 @@ fn digits(bytes: &[u8]) -> Option<i64> {
 }
 
 /// The same with a sign.
-pub(super) fn decimal(bytes: &[u8]) -> Option<i64> {
+pub(crate) fn decimal(bytes: &[u8]) -> Option<i64> {
     match bytes.strip_prefix(b"-") {
         Some(rest) => digits(rest).map(|n| -n),
         None => digits(bytes),
@@ -608,11 +596,6 @@ fn write_decimal(bytes: &mut Vec<u8>, value: i64) {
 }
 
 impl Parameter {
-    /// A set parameter whose value nothing but itself holds.
-    fn stands_alone(&self) -> bool {
-        !self.unset && self.reference_depth.is_none()
-    }
-
     fn arithmetic_value(&self) -> Option<Number> {
         if !self.stands_alone() {
             return None;
@@ -1110,13 +1093,13 @@ mod tests {
                 *name != "m"
                     && !values.contains(name)
                     && !environment.iter().any(|e| e.eq_ignore_ascii_case(name))
-                    && plain_name(name)
+                    && own::plain_name(name)
             })
             .collect();
         assert!(plain.is_empty(), "{plain:?}");
         assert!(out.lines().count() > 80, "{out}");
         for name in ["i", "REPLY", "total_2", "_x"] {
-            assert!(plain_name(name), "{name}");
+            assert!(own::plain_name(name), "{name}");
         }
     }
 

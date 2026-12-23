@@ -52,6 +52,7 @@ pub mod history;
 mod limits;
 mod noexec;
 mod output;
+mod own;
 pub use noexec::check_noexec;
 mod netsig;
 mod params;

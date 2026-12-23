@@ -4756,7 +4756,11 @@ impl Shell<'_> {
         let mut count = 1;
         if let Some((first, tail)) = args.split_first() {
             let first = String::from_utf8_lossy(first);
-            if !matches!(self.get(&first), Some(Data::Array(_))) {
+            let value = self.get_value(&first);
+            if !matches!(
+                value.as_ref().map(params::Value::data),
+                Some(Data::Array(_))
+            ) {
                 count = self.math(&first)?.integer();
                 args = tail;
             }
@@ -4769,6 +4773,9 @@ impl Shell<'_> {
         let positional = [b"argv".to_vec()];
         for arg in if args.is_empty() { &positional } else { args } {
             let name = String::from_utf8_lossy(arg);
+            if self.shift_own(&name, count, from_end) {
+                continue;
+            }
             let Some(Data::Array(mut values)) = self.get(&name) else {
                 continue;
             };

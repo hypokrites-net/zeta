@@ -20,6 +20,8 @@ struct Table {
 struct Entry {
     hash: u32,
     name: Arc<String>,
+    /// Only the script gives this name a meaning.
+    own: bool,
     value: Arc<Parameter>,
 }
 
@@ -73,6 +75,13 @@ impl Variables {
         let (bucket, at) = table.find(name)?;
         Some(&table.buckets[bucket][at].value)
     }
+    /// A set parameter of the script's own, whose value is its entry here.
+    pub(super) fn own(&self, name: &str) -> Option<&Parameter> {
+        let table = self.0.as_deref()?;
+        let (bucket, at) = table.find(name)?;
+        let entry = &table.buckets[bucket][at];
+        (entry.own && entry.value.stands_alone()).then_some(&*entry.value)
+    }
     pub(super) fn contains_key(&self, name: &str) -> bool {
         self.get(name).is_some()
     }
@@ -110,9 +119,12 @@ impl Variables {
             }
             *table = larger;
         }
+        let hash = name_hash(&name);
+        let name = Arc::new(name);
         table.add(Entry {
-            hash: name_hash(&name),
-            name: Arc::new(name),
+            hash,
+            own: own::known_plain_name(&name, hash),
+            name,
             value,
         });
         None
@@ -138,9 +150,26 @@ impl Variables {
         name: &str,
         test: impl FnOnce(&Parameter) -> bool,
     ) -> Option<&mut Parameter> {
+        self.entry_mut(name, |entry| test(&entry.value))
+    }
+    /// The same for a parameter of the script's own.
+    pub(super) fn own_mut(
+        &mut self,
+        name: &str,
+        test: impl FnOnce(&Parameter) -> bool,
+    ) -> Option<&mut Parameter> {
+        self.entry_mut(name, |entry| {
+            entry.own && entry.value.stands_alone() && test(&entry.value)
+        })
+    }
+    fn entry_mut(
+        &mut self,
+        name: &str,
+        test: impl FnOnce(&Entry) -> bool,
+    ) -> Option<&mut Parameter> {
         let table = self.0.as_mut()?;
         let (bucket, at) = table.find(name)?;
-        if !test(&table.buckets[bucket][at].value) {
+        if !test(&table.buckets[bucket][at]) {
             return None;
         }
         let bucket = &mut Arc::make_mut(table).buckets[bucket];
@@ -1889,6 +1918,10 @@ impl Shell<'_> {
         fds: &Descriptors,
         kind: Option<&str>,
     ) -> Result<()> {
+        let mut data = data;
+        if self.write_own(target, &mut data, append) {
+            return Ok(());
+        }
         let base = target.split('[').next().unwrap();
         if !self.variables.contains_key(base) {
             self.modules.revive_parameter(base);
@@ -2151,6 +2184,27 @@ impl Shell<'_> {
         Ok(())
     }
 
+    /// Whether `name` is an association that only holds its entries: writing
+    /// one of them concerns nothing else in the shell.
+    fn plain_association(&self, name: &str) -> bool {
+        self.variables.get(name).is_some_and(|p| {
+            matches!(p.data, Data::Association(_))
+                && !p.readonly
+                && !p.unset
+                && !p.live
+                && !p.completion_state
+                && !p.exported
+                && p.database.is_none()
+                && p.tied_to.is_none()
+                && p.reference_depth.is_none()
+        }) && !self.options.contains_id(opt!("allexport"))
+            && prompt_names(name).is_empty()
+            && path_scalar(name).is_none()
+            && name != "argv"
+            && !readonly_special(name)
+            && (self.editor.is_none() || !crate::zle::Editor::has_parameter(name))
+    }
+
     fn assign_direct(
         &mut self,
         target: &str,
@@ -2298,50 +2352,30 @@ impl Shell<'_> {
             }
             return Ok(());
         }
-        // A simple subscript cannot run commands or rebind the array. Update
-        // an ordinary stored association without copying every unrelated entry.
-        if let Some(key) = index.map(|s| s.strip_prefix("(e)").unwrap_or(s))
-            && !key.is_empty()
-            && key
-                .trim_start_matches('$')
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && !key.strip_prefix('$').is_some_and(|n| {
-                self.variables
-                    .get(n)
-                    .is_some_and(|p| p.reference_depth.is_some())
-            })
-            && !matches!(data, Data::Array(_))
-            && !self.options.contains_id(opt!("allexport"))
-            && let Some(p) = self.variables.get(name)
-            && !p.readonly
-            && !p.unset
-            && !p.live
-            && !p.completion_state
-            && p.database.is_none()
-            && !p.exported
-            && p.tied_to.is_none()
-            && matches!(p.data, Data::Association(_))
-            && prompt_names(name).is_empty()
-            && path_scalar(name).is_none()
-            && name != "argv"
-            && !readonly_special(name)
-            && self
-                .editor
-                .as_ref()
-                .is_none_or(|editor| editor.parameter(name).is_none())
+        // One entry of an ordinary association is written in place: a copy
+        // of the table for each would make filling it quadratic. The key is
+        // expanded first and may itself assign, so the table is looked at again.
+        if let Some(sub) = index
+            && !matches!(sub, "*" | "@")
+            && matches!(data, Data::Scalar(_))
+            && self.plain_association(name)
+            && !subscript::searches(sub)
         {
-            let key = self.association_key(key, fds)?;
-            let Data::Association(map) = &mut self.variables.get_mut(name).unwrap().data else {
-                unreachable!()
-            };
-            let map = Arc::make_mut(map);
-            if append {
-                map.entry(key).or_default().extend(data.scalar());
-            } else {
-                map.insert(key, data.scalar());
+            let key = self.association_key(subscript::without_flags(sub), fds)?;
+            if self.plain_association(name)
+                && let Some(Parameter {
+                    data: Data::Association(map),
+                    ..
+                }) = self.variables.get_mut(name)
+            {
+                let map = Arc::make_mut(map);
+                if append {
+                    map.entry(key).or_default().extend(data.scalar());
+                } else {
+                    map.insert(key, data.scalar());
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         let mut param = self.for_update(name)?;
         if matches!(name, "HISTSIZE" | "SAVEHIST" | "ZLE_RPROMPT_INDENT") && !param.hide_special {

@@ -371,7 +371,30 @@ pub(super) fn table_parameter(name: &str) -> Option<TableParameter> {
     })
 }
 
+/// The lengths, below 64, of the parameter names of the modules by their first
+/// byte. Almost every name of a script is refused by them.
+static PARAMETER_LENGTHS: [u64; 256] = {
+    let mut lengths = [0; 256];
+    let mut i = 0;
+    while i < FEATURE_COUNT {
+        let spec = INDEX.by_name[i].0.as_bytes();
+        if spec[0] == b'p' {
+            assert!(spec.len() > 2 && spec.len() - 2 < 64);
+            lengths[spec[2] as usize] |= 1 << (spec.len() - 2);
+        }
+        i += 1;
+    }
+    lengths
+};
+
 fn feature(kind: char, name: &str) -> Option<(usize, usize)> {
+    if kind == 'p'
+        && name.as_bytes().first().is_none_or(|&first| {
+            name.len() >= 64 || PARAMETER_LENGTHS[first as usize] & 1 << name.len() == 0
+        })
+    {
+        return None;
+    }
     let pos = INDEX
         .by_name
         .binary_search_by(|&(spec, _, _)| {

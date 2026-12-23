@@ -14,6 +14,7 @@ mod builtin_differential;
 mod builtins_differential;
 mod empty_command_words;
 mod option_errors;
+mod parameter_differential;
 mod quotes_alias_readonly_differential;
 mod script_reading_differential;
 mod special_types;
