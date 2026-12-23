@@ -6233,7 +6233,7 @@ fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
         list
     "#,
         0,
-        "array scalar-hideval scalar-local array-special\nvals=( red blue )\n",
+        "array scalar-hideval scalar-local array-tied-special\nvals=( red blue )\n",
     );
 }
 

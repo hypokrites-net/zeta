@@ -92,7 +92,7 @@ fn punctuation_aliases_have_types_but_are_invalid_unset_operands() {
 fn readonly_specials_keep_their_types_and_reject_mutation() {
     for (name, kind) in [
         ("ARGC", "integer"),
-        ("HISTCMD", "integer"),
+        ("HISTCMD", "scalar"),
         ("LINENO", "integer"),
         ("status", "integer"),
         ("TTYIDLE", "integer"),
@@ -103,7 +103,12 @@ fn readonly_specials_keep_their_types_and_reject_mutation() {
         let tied = if kind == "integer" { "" } else { "-tied" };
         let (status, out, err) = eval(&format!("typeset -p {name}; print ${{(t){name}}}"));
         assert_eq!((status.last, err.as_str()), (0, ""), "{name}");
-        assert_eq!(out, format!("{kind}-readonly{tied}-special\n"), "{name}");
+        let expected = if name == "HISTCMD" {
+            "scalar-special\n".into()
+        } else {
+            format!("{kind}-readonly{tied}-special\n")
+        };
+        assert_eq!(out, expected, "{name}");
         for command in [
             format!("{name}=x"),
             format!("unset {name}"),

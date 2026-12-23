@@ -639,6 +639,14 @@ enum Operand<T = Vec<u8>> {
     Assign(Assignment),
 }
 
+fn listing_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if matches!(name, "#" | "$" | "*" | "?") {
+        format!("'{name}'").into()
+    } else {
+        name.into()
+    }
+}
+
 fn listed_assignment(p: &Parameter, name: &str) -> Vec<u8> {
     p.assignment_text(name, false, true)
 }
@@ -1323,11 +1331,15 @@ impl Shell<'_> {
             let names = self
                 .parameter_names()
                 .into_iter()
-                .filter(|name| pattern.matches(name.as_bytes()))
+                .filter(|name| params::identifier(name) && pattern.matches(name.as_bytes()))
                 .map(String::from)
                 .collect::<Vec<_>>();
             found |= !names.is_empty();
             for name in names {
+                // ARGC aliases the positional count, which has no binding to unset.
+                if name == "ARGC" && !self.variables.contains_key(&name) {
+                    continue;
+                }
                 self.unset_parameter(&name, None, fds)
                     .map_err(|error| Fault {
                         code: 0,
@@ -2217,115 +2229,70 @@ impl Shell<'_> {
             )
         }
     }
-    pub(crate) fn default_names(&self) -> impl Iterator<Item = &str> {
-        let defaults: &[&str] = params::DEFAULT_NAMES;
-        defaults
-            .iter()
-            .copied()
-            .chain([
-                "HISTCHARS",
-                "histchars",
-                "PROMPT",
-                "prompt",
-                "PROMPT2",
-                "PROMPT3",
-                "PROMPT4",
-                "PS1",
-                "PS2",
-                "PS3",
-                "PS4",
-                "TTYIDLE",
-            ])
-            .filter(|&name| {
-                self.emulation == "zsh" && !self.variables.get(name).is_some_and(|p| p.unset)
-            })
+    fn omits_printed_special(&self, name: &str) -> bool {
+        // A localized read-only special has its own declaration to print.
+        params::readonly_special(name)
+            && !self.variables.get(name).is_some_and(|p| p.hide_special)
+            && !self.scopes.iter().any(|scope| scope.contains_key(name))
     }
 
-    fn list_attributes(
-        &mut self,
-        attributes: &str,
-        names_only: bool,
-        fds: &Descriptors,
-    ) -> Result<i32> {
-        // Include computed parameters and both halves of lazily installed ties.
-        let mut names = self
-            .parameter_names()
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<std::collections::BTreeSet<_>>();
-        names.extend(
-            [
-                "!", "#", "$", "*", "-", "?", "@", "ARGC", "EGID", "EUID", "GID", "UID", "HOME",
-                "LOGNAME", "OPTIND", "PPID", "TTYIDLE", "status", "signals",
-            ]
-            .map(str::to_owned),
-        );
-        for &(scalar, array) in params::SPECIAL_TIES {
-            if self.startup_path_ties && !self.colon_ties_absent.contains(scalar) {
-                self.ensure_colon_tie(scalar);
-                names.insert(scalar.into());
-                names.insert(array.into());
-            }
+    /// Render the printed declaration for a selected binding.
+    fn write_printed_declaration(
+        &self,
+        out: &mut impl Write,
+        name: &str,
+        mut p: Parameter,
+        one_per_line: bool,
+        named: bool,
+    ) -> Result<()> {
+        if self.parameter_autoload(name) || self.omits_printed_special(name) {
+            return Ok(());
         }
-        let mut out = io::BufWriter::new(platform::file(fds, 1)?);
-        for name in names {
-            let name = name.as_str();
-            if self.table_parameter(name).is_some() {
-                continue;
+        let show_base = !p.hide_special
+            && params::special_type(name).is_some_and(params::SpecialType::numeric)
+            && !(named && name == "SHLVL");
+        if let Some(table) = self.table_parameter(name) {
+            if table.readonly {
+                return Ok(());
             }
-            let mut p = self.current(name);
-            if p.unset && p.reference_depth.is_none() {
-                continue;
-            }
-            if !p.hide_special {
-                match name {
-                    "pipestatus" => p.data = self.get(name).unwrap_or_default(),
-                    "signals" if self.emulation != "zsh" && !self.variables.contains_key(name) => {
-                        p.data = Data::Array(
-                            signals::NAMES
-                                .iter()
-                                .map(|s| s.as_bytes().to_vec())
-                                .collect(),
-                        );
-                    }
-                    "HOME" | "LOGNAME" | "OLDPWD" | "PATH" | "PWD"
-                        if !self.variables.contains_key(name) =>
-                    {
-                        p.exported = true
-                    }
-                    _ => {}
-                }
-            }
-            if !attributes.chars().any(|flag| {
-                p.has_attribute(flag)
-                    && !(flag == 'T' && params::readonly_special(name) && !p.hide_special)
-            }) {
-                continue;
-            }
-            let quoted = if name == "!" {
-                vec![b'!']
-            } else {
-                params::declaration_word(name.as_bytes())
-            };
-            if names_only {
-                out.write_all(&quoted)?;
-            } else {
-                if !p.hide_special
-                    && matches!(
-                        name,
-                        "PWD" | "OLDPWD" | "HISTSIZE" | "SAVEHIST" | "RANDOM" | "SECONDS"
-                    )
-                    && let Some(data) = self.get(name)
-                {
-                    p.data = data;
-                    p.numeric_value = None;
-                }
-                out.write_all(&p.assignment_text(&String::from_utf8_lossy(&quoted), false, false))?;
-            }
-            writeln!(out)?;
+            p.hide_special = true;
+            p.unset = true;
+        } else if p.hide_special
+            && !params::readonly_special(name)
+            && modules::table_parameter(name).is_none()
+            && !self
+                .scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(name))
+                .is_some_and(|entry| entry.private)
+        {
+            p.hide_special = false;
         }
-        out.flush()?;
-        Ok(0)
+        let local = self.scopes.iter().any(|scope| scope.contains_key(name))
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.parameter(name).is_some());
+        let command = if p.exported && local {
+            "local"
+        } else if !local && !self.scopes.is_empty() {
+            "typeset -g"
+        } else if p.exported && matches!(p.data, Data::Scalar(_)) {
+            "export"
+        } else {
+            "typeset"
+        };
+        let peer = self.listed_tied_peer(name, &p);
+        out.write_all(&p.listed_declaration(
+            name,
+            one_per_line,
+            command,
+            peer.as_deref(),
+            show_base,
+        ))?;
+        writeln!(out)?;
+        Ok(())
     }
 
     fn declarations(
@@ -2520,114 +2487,102 @@ impl Shell<'_> {
                     .chain(remove.chars())
                     .filter(|c| "aiEFALRZlurtxUhTHn".contains(*c)),
             );
-            if !attributes.is_empty() && !flags.contains('p') && kind != "private" {
-                return self.list_attributes(&attributes, names_only || !remove.is_empty(), fds);
-            }
-            let inherited = self
-                .environment
-                .names()
-                .filter(|_| kind == "export" && flags.contains('p'));
-            let names: std::collections::BTreeSet<_> = self
-                .variables
-                .keys()
-                .map(String::as_str)
-                .chain(inherited)
-                .chain(self.default_names())
+            let declarations = flags.contains('p');
+            let names_only = names_only || !remove.is_empty();
+            let mut out = io::BufWriter::new(platform::file(fds, 1)?);
+            let names: Vec<_> = self
+                .parameter_names()
+                .into_iter()
+                .map(str::to_owned)
                 .collect();
-            for name in names {
-                let inherited;
-                let p = if let Some(p) = self.variables.get(name) {
-                    p
-                } else {
-                    inherited = self.current(name);
-                    &inherited
-                };
-                if p.unset && p.hide_special
-                    || p.is_unset_special(name)
-                    || flags.contains('p') && params::readonly_special(name) && !p.hide_special
+            for name in &names {
+                let name = name.as_str();
+                if posix && !params::identifier(name) {
+                    continue;
+                }
+                if kind == "private"
+                    && !self
+                        .scopes
+                        .last()
+                        .is_some_and(|scope| scope.get(name).is_some_and(|entry| entry.private))
                 {
                     continue;
                 }
-                if (!flags.contains('x') && kind != "export" || p.exported)
-                    && (!flags.contains('r') && kind != "readonly" || p.readonly)
-                    && (!flags.contains('n') || p.reference_depth.is_some())
-                    && (kind != "private"
-                        || self
-                            .scopes
-                            .last()
-                            .is_some_and(|s| s.get(name).is_some_and(|e| e.private)))
-                {
-                    if flags.contains('n') {
-                        let mut out = platform::file(fds, 1)?;
-                        out.write_all(&p.assignment_text(name, false, false))?;
-                        writeln!(out)?;
+                let quoted = listing_name(name);
+                if self.parameter_autoload(name) {
+                    if attributes.is_empty() && !declarations {
+                        writeln!(out, "undefined {quoted}")?;
+                    }
+                    continue;
+                }
+                if !declarations && !attributes.is_empty() && self.table_parameter(name).is_some() {
+                    continue;
+                }
+                if declarations && self.omits_printed_special(name) {
+                    continue;
+                }
+                let mut p = self.listed_parameter(name, attributes.is_empty() && !names_only);
+                if p.unset && (p.is_unset_special(name) || p.hide_special && !p.declared) {
+                    continue;
+                }
+                if declarations {
+                    if kind == "export" && !p.exported
+                        || kind == "readonly" && !p.readonly
+                        || flags.contains('x') && !p.exported
+                        || flags.contains('r') && !p.readonly
+                        || flags.contains('n') && p.reference_depth.is_none()
+                    {
                         continue;
                     }
-                    if flags.contains('p') {
-                        if posix_listing
-                            && match p.data {
-                                Data::Array(_) => !flags.contains('a'),
-                                Data::Association(_) => !flags.contains('A'),
-                                Data::Scalar(_) => false,
-                            }
-                        {
+                    if !attributes.is_empty() && !names_only {
+                        self.populate_listing_value(name, &mut p);
+                    }
+                    if posix_listing {
+                        if match p.data {
+                            Data::Array(_) => !flags.contains('a'),
+                            Data::Association(_) => !flags.contains('A'),
+                            Data::Scalar(_) => false,
+                        } {
                             continue;
                         }
-                        let mut out = platform::file(fds, 1)?;
-                        if posix_listing {
-                            write!(out, "{kind} ")?;
-                            out.write_all(&p.assignment_text(name, precision == Some(1), false))?;
-                        } else if matches!(kind, "export" | "readonly") {
-                            let p = self.current(name);
-                            let local = self.scopes.iter().any(|scope| scope.contains_key(name));
-                            let command = if local && p.exported {
-                                "local"
-                            } else if p.exported && matches!(p.data, Data::Scalar(_)) {
-                                "export"
-                            } else if !local && !self.scopes.is_empty() {
-                                "typeset -g"
-                            } else {
-                                "typeset"
-                            };
-                            let peer = self.listed_tied_peer(name, &p);
-                            out.write_all(&p.declaration(
-                                name,
-                                precision == Some(1),
-                                command,
-                                peer.as_deref(),
-                            ))?;
-                        } else {
-                            let peer = self.listed_tied_peer(name, p);
-                            out.write_all(&p.declaration(
-                                name,
-                                precision == Some(1),
-                                kind,
-                                peer.as_deref(),
-                            ))?;
-                        }
+                        write!(out, "{kind} ")?;
+                        out.write_all(&p.assignment_text(name, precision == Some(1), false))?;
                         writeln!(out)?;
+                    } else {
+                        self.write_printed_declaration(
+                            &mut out,
+                            name,
+                            p,
+                            precision == Some(1),
+                            false,
+                        )?;
+                    }
+                } else if !attributes.is_empty() {
+                    if p.unset && p.reference_depth.is_none()
+                        || !attributes.chars().any(|flag| p.has_attribute(flag))
+                    {
                         continue;
                     }
-                    if matches!(kind, "typeset" | "local") {
-                        let local = self.scopes.iter().any(|s| s.contains_key(name));
-                        let description = p.type_description(name, local);
-                        let mut out = platform::file(fds, 1)?;
-                        if names_only || p.unset || p.hide_value {
-                            writeln!(out, "{description}")?;
-                        } else {
-                            out.write_all(description.strip_suffix(name).unwrap_or("").as_bytes())?;
-                            out.write_all(&listed_assignment(p, name))?;
-                            writeln!(out)?;
-                        }
-                        continue;
+                    if names_only {
+                        writeln!(out, "{quoted}")?;
+                    } else {
+                        self.populate_listing_value(name, &mut p);
+                        out.write_all(&p.assignment_text(&quoted, false, false))?;
+                        writeln!(out)?;
                     }
-                    writeln!(
-                        platform::file(fds, 1)?,
-                        "{name}={}",
-                        String::from_utf8_lossy(&p.data.clone().scalar())
-                    )?;
+                } else if matches!(kind, "typeset" | "local" | "private") {
+                    let local = self.scopes.iter().any(|scope| scope.contains_key(name));
+                    let description = p.type_description(name, local);
+                    out.write_all(description.strip_suffix(name).unwrap_or("").as_bytes())?;
+                    if names_only || p.unset || p.hide_value {
+                        writeln!(out, "{quoted}")?;
+                    } else {
+                        out.write_all(&listed_assignment(&p, &quoted))?;
+                        writeln!(out)?;
+                    }
                 }
             }
+            out.flush()?;
             return Ok(0);
         }
         if (flags == "m" && remove.is_empty() || remove == "m" && flags.is_empty())
@@ -2637,28 +2592,42 @@ impl Shell<'_> {
             let mut out = platform::file(fds, 1)?;
             for (spec, _) in keys {
                 let pattern = self.compile_pattern(spec.as_bytes())?;
-                for name in self
+                let names: Vec<_> = self
                     .parameter_names()
                     .into_iter()
-                    .filter(|n| pattern.matches(n.as_bytes()))
-                {
-                    let mut p = self.current(name);
+                    .filter(|name| pattern.matches(name.as_bytes()))
+                    .map(str::to_owned)
+                    .collect();
+                for name in &names {
+                    let quoted = listing_name(name);
+                    if self.parameter_autoload(name) {
+                        if remove == "m" {
+                            writeln!(out, "undefined {quoted}")?;
+                        } else {
+                            writeln!(out, "{quoted}")?;
+                        }
+                        continue;
+                    }
+                    let mut p = self.listed_parameter(name, remove != "m");
                     p.hide_special |= self.table_parameter(name).is_some();
                     if p.unset && !(remove == "m" && p.declared) {
                         continue;
                     }
                     if remove == "m" {
                         let local = self.scopes.iter().any(|s| s.contains_key(name));
-                        writeln!(out, "{}", p.type_description(name, local))?;
+                        let description = p.type_description(name, local);
+                        let attributes = description.strip_suffix(name).unwrap_or("");
+                        writeln!(out, "{attributes}{quoted}")?;
                     } else if !p.hide_value {
-                        out.write_all(&listed_assignment(&p, name))?;
+                        out.write_all(&listed_assignment(&p, &quoted))?;
                         out.write_all(b"\n")?;
                     }
                 }
             }
             return Ok(0);
         }
-        if flags.contains('m') {
+        let pattern_declaration = flags.contains('m') || remove.contains('m');
+        if pattern_declaration {
             let mut matched = std::collections::BTreeSet::new();
             for (spec, value) in keys {
                 if value.is_some() {
@@ -2668,7 +2637,10 @@ impl Shell<'_> {
                 matched.extend(
                     self.parameter_names()
                         .into_iter()
-                        .filter(|n| params::identifier(n) && pattern.matches(n.as_bytes()))
+                        .filter(|n| {
+                            pattern.matches(n.as_bytes())
+                                && (flags.contains('p') || params::identifier(n))
+                        })
                         .map(str::to_owned),
                 );
             }
@@ -2677,8 +2649,10 @@ impl Shell<'_> {
             keys = matched
                 .into_iter()
                 .filter(|n| {
-                    hide || params::path_scalar(n)
-                        .is_none_or(|upper| !self.environment.names().any(|v| v == upper))
+                    flags.contains('p')
+                        || hide
+                        || params::path_scalar(n)
+                            .is_none_or(|upper| !self.environment.names().any(|v| v == upper))
                 })
                 .map(|n| (n, None))
                 .collect();
@@ -2691,6 +2665,7 @@ impl Shell<'_> {
                 });
             }
             flags.retain(|c| c != 'm');
+            remove.retain(|c| c != 'm');
         }
         let builtin = DECLARATIONS
             .iter()
@@ -2783,14 +2758,13 @@ impl Shell<'_> {
         let mut status = 0;
         for (target, value) in keys {
             let name = target.split('[').next().unwrap();
-            if flags.contains('p')
-                && params::readonly_special(name)
-                && !self.variables.get(name).is_some_and(|p| p.hide_special)
-            {
-                // The fork omits read-only specials even when named explicitly.
+            if flags.contains('p') && self.omits_printed_special(name) {
                 continue;
             }
-            if !params::identifier(name) || !flags.contains('p') && !params::nameable(name) {
+            if !params::identifier(name)
+                && !(flags.contains('p') && self.has_listed_parameter(name))
+                || !flags.contains('p') && !params::nameable(name)
+            {
                 return Err(invalid_name(name));
             }
             if value.as_ref().is_some_and(|(_, append)| *append) {
@@ -2817,14 +2791,33 @@ impl Shell<'_> {
                 }
                 continue;
             }
-            self.ensure_colon_tie(name);
-            let mut p = self.current(name);
-            let table = self.table_parameter(name);
-            if flags.contains('p') {
-                if p.is_unset_special(name) && self.variables.contains_key(name) {
+            if self.parameter_autoload(name) {
+                if pattern_declaration
+                    && !flags.contains('p')
+                    && (flags.contains(['a', 'A', 'i', 'E', 'F', 'T', 'n'])
+                        || remove.contains(['a', 'A', 'i', 'E', 'F', 'T', 'n']))
+                {
+                    return Err(Fault {
+                        builtin: Some(invoked),
+                        ..Fault::error(format!("{name}: can't change type of autoloaded parameter"))
+                    });
+                }
+                if pattern_declaration || flags.contains('p') {
                     continue;
                 }
-                if !self.variables.contains_key(name) && self.get(name).is_none() {
+            }
+            if flags.contains('p') {
+                if self
+                    .variables
+                    .get(name)
+                    .is_some_and(|p| p.is_unset_special(name))
+                {
+                    continue;
+                }
+                if !self.variables.contains_key(name)
+                    && !self.has_listed_parameter(name)
+                    && self.get(name).is_none()
+                {
                     if self.scopes.iter().any(|scope| scope.contains_key(name)) {
                         continue;
                     }
@@ -2838,53 +2831,19 @@ impl Shell<'_> {
                     );
                     continue;
                 }
-                // The values of the zsh/parameter specials belong to their
-                // module: zsh lists the writable ones without a value.
-                if let Some(table) = table {
-                    if table.readonly {
-                        continue;
-                    }
-                    p.hide_special = true;
-                    p.unset = true;
-                } else if p.hide_special
-                    && !params::readonly_special(name)
-                    && modules::table_parameter(name).is_none()
-                    && !self
-                        .scopes
-                        .iter()
-                        .rev()
-                        .find_map(|s| s.get(name))
-                        .is_some_and(|s| s.private)
-                {
-                    // Ordinary and shadowed writable parameters omit -h in 5.9.3.
-                    p.hide_special = false;
-                }
-                let mut out = platform::file(fds, 1)?;
-                // zsh makes the zle parameters at the widget's own level.
-                let local = self.scopes.last().is_some_and(|s| s.contains_key(name))
-                    || self
-                        .editor
-                        .as_ref()
-                        .is_some_and(|e| e.parameter(name).is_some());
-                let command = if p.exported && local {
-                    "local"
-                } else if p.exported && matches!(p.data, Data::Scalar(_)) {
-                    "export"
-                } else if !local && !self.scopes.is_empty() {
-                    "typeset -g"
-                } else {
-                    "typeset"
-                };
-                let peer = self.listed_tied_peer(name, &p);
-                out.write_all(&p.declaration(
+                let p = self.listed_parameter(name, true);
+                self.write_printed_declaration(
+                    &mut platform::file(fds, 1)?,
                     name,
+                    p,
                     precision == Some(1),
-                    command,
-                    peer.as_deref(),
-                ))?;
-                writeln!(out)?;
+                    !pattern_declaration,
+                )?;
                 continue;
             }
+            self.ensure_colon_tie(name);
+            let mut p = self.current(name);
+            let table = self.table_parameter(name);
             let global = flags.contains('g')
                 || kind == "export"
                 || kind == "readonly" && posix
@@ -3119,12 +3078,30 @@ impl Shell<'_> {
                         p.data = Data::Scalar(id.to_string().into_bytes());
                         p.numeric_value = Some(arithmetic::Number::Int(id.into()));
                     }
-                    // A local numeric special starts with the outer value.
+                    // Numbers tied to shell state retain that state's value.
                     p = if !special && special_type.is_some_and(params::SpecialType::numeric) {
+                        let reset = !privileges::is_identity(name)
+                            && !matches!(
+                                name,
+                                "COLUMNS"
+                                    | "LINES"
+                                    | "HISTSIZE"
+                                    | "SAVEHIST"
+                                    | "RANDOM"
+                                    | "SECONDS"
+                            );
                         Parameter {
-                            data: p.data,
+                            data: if reset {
+                                Data::Scalar(b"0".to_vec())
+                            } else {
+                                p.data
+                            },
                             number: p.number,
-                            numeric_value: p.numeric_value,
+                            numeric_value: if reset {
+                                Some(arithmetic::Number::Int(0))
+                            } else {
+                                p.numeric_value
+                            },
                             ..Default::default()
                         }
                     } else if special {
@@ -5428,23 +5405,32 @@ impl Shell<'_> {
         names_only: bool,
         fds: &Descriptors,
     ) -> Result<i32> {
-        let Ok(mut out) = platform::file(fds, 1) else {
+        let Ok(out) = platform::file(fds, 1) else {
             return Ok(0);
         };
-        for name in self.parameter_names() {
-            let parameter = self.current(name);
+        let mut out = io::BufWriter::new(out);
+        let names: Vec<_> = self
+            .parameter_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for name in &names {
+            let quoted = listing_name(name);
+            let parameter = self.listed_parameter(name, !names_only);
             if arrays_only && !matches!(parameter.data, Data::Array(_)) {
                 continue;
             }
             if names_only || parameter.hide_value || parameter.unset {
-                out.write_all(&expansion::quote_bytes(name.as_bytes()))?;
+                out.write_all(quoted.as_bytes())?;
             } else {
-                out.write_all(&parameter.assignment_text(name, false, true))?;
+                out.write_all(&parameter.assignment_text(&quoted, false, true))?;
             }
             out.write_all(b"\n")?;
         }
+        out.flush()?;
         Ok(0)
     }
+
     fn replace_positionals(&mut self, mut args: Vec<Vec<u8>>, sort: Option<bool>) {
         sort_set_operands(&mut args, sort);
         self.positional = Arc::new(args);
@@ -7637,7 +7623,7 @@ mod tests {
             ),
             (
                 "typeset +T",
-                "CDPATH\nFIGNORE\nFPATH\nMAILPATH\nMANPATH\nMODULE_PATH\nPATH\nPSVAR\ncdpath\nfignore\nfpath\nmailpath\nmanpath\nmodule_path\npath\npsvar\n",
+                "CDPATH\nFIGNORE\nFPATH\nMAILPATH\nMANPATH\nMODULE_PATH\nPATH\nPSVAR\nZSH_EVAL_CONTEXT\ncdpath\nfignore\nfpath\nmailpath\nmanpath\nmodule_path\npath\npsvar\nzsh_eval_context\n",
             ),
             ("float; typeset -U; typeset -l; typeset -A", ""),
             (
@@ -7689,6 +7675,138 @@ mod tests {
             assert!(out.lines().any(|line| line == "myvar='a b'"));
             assert!(!out.contains("integer SHLVL="));
         }
+    }
+
+    #[test]
+    fn fresh_parameter_listings_share_specials_and_autoloads() {
+        let (status, out, err) = fresh_listing("typeset +");
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert!(out.starts_with("integer 10 readonly !\ninteger 10 readonly '#'\ninteger 10 readonly '$'\narray readonly '*'\nreadonly -\n0\ninteger 10 readonly '?'\narray readonly @\ninteger 10 readonly ARGC\ntied cdpath CDPATH\ninteger 10 COLUMNS\nCPUTYPE\ninteger 10 EGID\n"), "{out}");
+        for line in [
+            "integer KEYTIMEOUT",
+            "integer 10 readonly LINENO",
+            "array tied CDPATH cdpath",
+            "array readonly tied ZSH_EVAL_CONTEXT zsh_eval_context",
+        ] {
+            assert!(out.lines().any(|row| row == line), "{line}");
+        }
+
+        let (status, out, err) = fresh_listing(
+            "typeset -m 'a*'; typeset +m 'c*'; typeset -m 'c*'; typeset -pm 'c*';
+             typeset -T; zmodload -e zsh/parameter; print $?",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        for line in [
+            "aliases",
+            "undefined commands",
+            "commands",
+            "array tied CDPATH cdpath",
+            "cdpath=(  )",
+            "typeset -aT CDPATH cdpath=(  )",
+            "ZSH_EVAL_CONTEXT=cmdarg",
+            "zsh_eval_context=( cmdarg )",
+        ] {
+            assert!(out.lines().any(|row| row == line), "{line}: {out}");
+        }
+        assert!(out.ends_with("1\n"));
+        let (status, out, err) = fresh_listing("typeset -i -m 'a*'");
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (
+                1,
+                "",
+                "zsh:typeset:1: aliases: can't change type of autoloaded parameter\n"
+            )
+        );
+    }
+
+    #[test]
+    fn declarations_and_set_list_computed_parameters() {
+        let (status, out, err) = fresh_listing("typeset -p; f() { typeset -p EUID; }; f");
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        for line in [
+            "typeset -T CDPATH cdpath=(  )",
+            "typeset -aT CDPATH cdpath=(  )",
+            "typeset -i LISTMAX=100",
+            "typeset -i MAILCHECK=60",
+        ] {
+            assert!(out.lines().any(|row| row == line), "{line}");
+        }
+        assert!(out.lines().any(|row| row.starts_with("export -i10 SHLVL=")));
+        assert!(
+            out.lines()
+                .any(|row| row.starts_with("export -T PATH path="))
+        );
+        assert!(
+            out.lines()
+                .any(|row| row.starts_with("typeset -aT PATH path="))
+        );
+        assert!(out.ends_with(&format!(
+            "typeset -g -i10 EUID={}\n",
+            platform::identity("EUID")
+        )));
+        assert!(!out.contains(" aliases"));
+        assert!(!out.contains(" LINENO="));
+
+        let (_, out, err) = fresh_listing("set; print end-of-list; print -l -- ${(k)parameters}");
+        assert!(err.is_empty(), "{err}");
+        let (set, keys) = out.split_once("end-of-list\n").unwrap();
+        for line in [
+            "CDPATH=''",
+            "cdpath=(  )",
+            "ZSH_EVAL_CONTEXT=cmdarg",
+            "0=zsh",
+            "aliases=''",
+            "terminfo=''",
+            "termcap=''",
+            "keymaps=''",
+            "zsh_scheduled_events=''",
+            "watch=''",
+        ] {
+            assert!(set.lines().any(|row| row == line), "{line}");
+        }
+        let names: Vec<_> = set
+            .lines()
+            .map(|row| row.split_once('=').unwrap().0.trim_matches('\''))
+            .collect();
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut keys: Vec<_> = keys.lines().collect();
+        keys.sort_unstable();
+        assert_eq!(names, keys);
+    }
+
+    #[test]
+    fn global_euid_keeps_its_declaration_when_type_changes_are_refused() {
+        let id = platform::identity("EUID");
+        for flag in ["-ga", "-a"] {
+            let script = format!("f() {{ typeset -p EUID; typeset {flag} EUID; }}; f");
+            let (status, out, err) = fresh_listing(&script);
+            assert_eq!(status.last, 1);
+            assert_eq!(out, format!("typeset -g -i10 EUID={id}\n"));
+            assert_eq!(
+                err,
+                "f:typeset: EUID: can't change type of a special parameter\n"
+            );
+        }
+    }
+
+    #[test]
+    fn printed_declarations_include_localized_readonly_specials() {
+        let (status, out, err) =
+            fresh_listing("typeset -p status; f() { local status; typeset -p status; }; f");
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "typeset -i10 -r status=0\n", "")
+        );
+    }
+
+    fn fresh_listing(script: &str) -> (Status, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut environment = platform::Environment::default();
+        environment.set("PATH", "bin".as_ref());
+        let mut state = runtime_from_environment("zsh", dir.path().into(), &[], environment);
+        state.eval_context = vec!["cmdarg".into()];
+        crate::tests::eval_in(script, state)
     }
 
     #[test]
@@ -7761,7 +7879,10 @@ mod tests {
               f() { integer zb=2; local -a zc=(1 2); local -r zd=5; local -x zE=1; local }; f",
         );
         assert_eq!((status.last, err.as_str()), (0, ""));
-        assert!(out.lines().any(|line| line.starts_with("integer COLUMNS=")));
+        assert!(
+            out.lines()
+                .any(|line| line.starts_with("integer 10 COLUMNS="))
+        );
         let lines: Vec<_> = out
             .lines()
             .filter(|line| {

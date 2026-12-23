@@ -103,12 +103,13 @@ impl Variables {
     pub(super) fn fpath(&self) -> Option<&Arc<fpath::Preset>> {
         self.0.as_ref()?.fpath.as_ref()
     }
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.iter().map(|(name, _)| name)
+    }
     fn table(&mut self) -> &mut Arc<Table> {
         self.0
             .get_or_insert_with(|| Arc::new(Table::new(FEWEST_BUCKETS)))
-    }
-    pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
-        self.iter().map(|(k, _)| k)
     }
     /// In the order of the names.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Parameter)> {
@@ -938,7 +939,7 @@ impl Shell<'_> {
         }
         #[cfg(windows)]
         {
-            if self.emulation != "zsh" {
+            if !self.startup_path_ties && self.emulation != "zsh" {
                 return None;
             }
             tty_name()?;
@@ -1527,6 +1528,11 @@ impl Shell<'_> {
                 return computed(Data::Scalar(user));
             }
             "_" => return computed(Data::Scalar(self.previous_arg.clone())),
+            "ERRNO"
+                if !self.variables.contains_key(name) && self.environment.get(name).is_none() =>
+            {
+                self.module_errno().to_string()
+            }
             "pipestatus" => {
                 return computed(Data::Array(
                     self.pipeline
@@ -2277,8 +2283,17 @@ impl Shell<'_> {
         self.environment.set("PS4", &value);
     }
 
+    pub(super) fn default_names(&self) -> impl Iterator<Item = &str> {
+        DEFAULT_NAMES
+            .iter()
+            .copied()
+            .filter(|name| self.initial_binding(name).is_some())
+    }
+
     fn initial_binding(&self, name: &str) -> Option<Initial> {
-        if self.emulation == "zsh"
+        // Changing options with `emulate` does not replace startup bindings.
+        if self.startup_path_ties
+            || self.emulation == "zsh"
             || matches!(name, "OPTIND" | "MAILCHECK" | "USERNAME")
             || self.options.contains_id(opt!("interactive"))
                 && matches!(name, "KEYTIMEOUT" | "WORDCHARS")
@@ -2313,13 +2328,15 @@ impl Shell<'_> {
                     Data::Scalar(temp_prefix(dir))
                 }
                 Some(Initial::Terminal) => Data::Scalar(tty_name().unwrap_or_default()),
-                Some(Initial::Account) if self.emulation != "zsh" => Data::Scalar(
-                    self.environment
-                        .get("USER")
-                        .unwrap_or_default()
-                        .as_encoded_bytes()
-                        .into(),
-                ),
+                Some(Initial::Account) if !self.startup_path_ties && self.emulation != "zsh" => {
+                    Data::Scalar(
+                        self.environment
+                            .get("USER")
+                            .unwrap_or_default()
+                            .as_encoded_bytes()
+                            .into(),
+                    )
+                }
                 Some(Initial::Account) => {
                     p.exported = name != "USERNAME";
                     let user = self
@@ -2564,6 +2581,53 @@ impl Shell<'_> {
             p.numeric_value = Some(arithmetic::Number::Int(i64::from(id)));
         }
         p
+    }
+
+    /// Read the backing value of a binding already selected for listing.
+    pub(super) fn listed_parameter(&mut self, name: &str, values: bool) -> Parameter {
+        if self.parameter_autoload(name) {
+            return Parameter::default();
+        }
+        self.ensure_colon_tie(name);
+        let mut p = self.current(name);
+        if name == "pipestatus" && !p.hide_special {
+            p.data = Data::Array(Vec::new());
+        }
+        if values {
+            self.populate_listing_value(name, &mut p);
+        }
+        p
+    }
+
+    pub(super) fn populate_listing_value(&mut self, name: &str, p: &mut Parameter) {
+        if p.hide_special || p.unset {
+            return;
+        }
+        if name == "pipestatus" {
+            p.data = Data::Array(
+                self.pipeline
+                    .iter()
+                    .map(|n| n.to_string().into_bytes())
+                    .collect(),
+            );
+        } else if matches!(
+            name,
+            "0" | "_" | "ERRNO" | "PWD" | "OLDPWD" | "HISTSIZE" | "SAVEHIST" | "RANDOM" | "SECONDS"
+        ) && let Some(data) = self.get(name)
+        {
+            p.data = data;
+            p.numeric_value = None;
+        } else if !self.variables.contains_key(name)
+            && self.table_parameter(name).is_none()
+            && self.modules.available('p', name)
+            && matches!(
+                name,
+                "termcap" | "terminfo" | "widgets" | "keymaps" | "langinfo"
+            )
+            && let Some(data) = self.module_parameter(name)
+        {
+            p.data = data;
+        }
     }
 
     pub fn assign(
@@ -3550,7 +3614,7 @@ impl Parameter {
         match self.number {
             Numeric::Integer(base) => {
                 words.push("integer".to_owned());
-                if base != 10 {
+                if self.shows_integer_base(name, base) {
                     words.push(base.to_string());
                 }
             }
@@ -3603,6 +3667,17 @@ impl Parameter {
         command: &str,
         peer: Option<&Parameter>,
     ) -> Vec<u8> {
+        self.listed_declaration(name, one_per_line, command, peer, false)
+    }
+
+    pub(super) fn listed_declaration(
+        &self,
+        name: &str,
+        one_per_line: bool,
+        command: &str,
+        peer: Option<&Parameter>,
+        show_base: bool,
+    ) -> Vec<u8> {
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
         // Parameter type order. A numeric argument terminates its option group.
@@ -3622,7 +3697,7 @@ impl Parameter {
             }
             out.push(flag as u8);
             let amount = match (flag, self.number, self.justification) {
-                ('i', Numeric::Integer(base), _) if base != 10 => Some(base as usize),
+                ('i', Numeric::Integer(base), _) if base != 10 || show_base => Some(base as usize),
                 ('L' | 'R' | 'Z', _, Some(j)) => Some(j.width),
                 _ => None,
             };
@@ -3654,6 +3729,9 @@ impl Parameter {
             out.extend(self.assignment_text(name, one_per_line, false));
         }
         out
+    }
+    fn shows_integer_base(&self, name: &str, base: u32) -> bool {
+        base != 10 || !self.hide_special && special_type(name).is_some_and(SpecialType::numeric)
     }
     /// How a value is laid out, as `${(t)x}` and `$parameters` name it.
     pub fn push_layout(&self, text: &mut String) {
@@ -3893,12 +3971,7 @@ mod fresh_shell {
         for (kind, entries) in [
             (
                 "integer-special",
-                &[
-                    ("FUNCNEST", "500"),
-                    ("TRY_BLOCK_ERROR", "-1"),
-                    ("TRY_BLOCK_INTERRUPT", "-1"),
-                    ("OPTIND", "1"),
-                ][..],
+                &[("TRY_BLOCK_INTERRUPT", "-1"), ("OPTIND", "1")][..],
             ),
             (
                 "integer",
@@ -3908,15 +3981,15 @@ mod fresh_shell {
                     ("MAILCHECK", "60"),
                 ],
             ),
-            ("integer-readonly-special", &[("HISTCMD", "0")]),
             (
                 "scalar-special",
                 &[
-                    ("HISTCHARS", "!^#"),
+                    ("HISTCMD", "0"),
+                    ("FUNCNEST", "500"),
+                    ("TRY_BLOCK_ERROR", "-1"),
                     ("histchars", "!^#"),
                     ("KEYBOARD_HACK", ""),
                     ("OPTARG", ""),
-                    ("NULLCMD", "cat"),
                     ("READNULLCMD", "more"),
                     ("PROMPT3", "?# "),
                     ("PS3", "?# "),
@@ -3933,7 +4006,11 @@ mod fresh_shell {
             ),
             (
                 "scalar",
-                &[("TIMEFMT", "%J  %U user %S system %P cpu %*E total")],
+                &[
+                    ("HISTCHARS", "!^#"),
+                    ("NULLCMD", "cat"),
+                    ("TIMEFMT", "%J  %U user %S system %P cpu %*E total"),
+                ],
             ),
         ] {
             for &(name, value) in entries {
@@ -3952,6 +4029,43 @@ mod fresh_shell {
             run("print ${+TTY} ${+TTYIDLE} ${+VENDOR} ${+TMPPREFIX} ${+USERNAME} ${+LOGNAME}"),
             "1 1 1 1 1 1\n"
         );
+    }
+
+    #[test]
+    fn parameter_types_agree_with_the_parameters_table() {
+        for (name, kind) in [
+            ("HISTCMD", "scalar-special"),
+            ("HISTSIZE", "scalar-special"),
+            ("FUNCNEST", "scalar-special"),
+            ("TRY_BLOCK_ERROR", "scalar-special"),
+            ("HISTCHARS", "scalar"),
+            ("NULLCMD", "scalar"),
+            ("TTY", "scalar"),
+            ("signals", "scalar"),
+        ] {
+            assert_eq!(
+                run(&format!("print $parameters[{name}] ${{(t){name}}}")),
+                format!("{kind} {kind}\n"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            run("f() { local FUNCNEST; print $FUNCNEST; }; f; print $FUNCNEST"),
+            "0\n500\n"
+        );
+    }
+
+    #[test]
+    fn parameter_entry_does_not_read_unrelated_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = runtime_from_environment("zsh", dir.path().into(), &[], Default::default());
+        let fpath = state.variables.fpath().unwrap().clone();
+        let (_, out, err) = crate::tests::eval_in(
+            "print $parameters[LISTMAX]; print $parameters[no_such_binding]",
+            state,
+        );
+        assert_eq!((out.as_str(), err.as_str()), ("integer\n\n", ""));
+        assert!(!fpath.searched());
     }
 
     #[test]
@@ -3981,10 +4095,18 @@ mod fresh_shell {
         for mode in ["sh", "ksh"] {
             assert_eq!(
                 run(&format!(
-                    "emulate {mode}; print ${{+FUNCNEST}} ${{+LISTMAX}} ${{+signals}} \"[${{(k)parameters[(I)LISTMAX]}}]\""
+                    "emulate {mode}; print $NULLCMD $LISTMAX $FUNCNEST; print ${{+signals}} \"[${{(k)parameters[(I)LISTMAX]}}]\""
                 )),
-                "0 0 0 []\n"
+                "cat 100 500\n1 [LISTMAX]\n"
             );
+            let dir = tempfile::tempdir().unwrap();
+            let mut state =
+                runtime_from_environment("zsh", dir.path().into(), &[], Default::default());
+            state.startup_path_ties = false;
+            state.emulation = mode;
+            let (_, out, err) =
+                crate::tests::eval_in("print ${+NULLCMD} ${+LISTMAX} ${+FUNCNEST}", state);
+            assert_eq!((out.as_str(), err.as_str()), ("0 0 0\n", ""));
         }
     }
 
@@ -4012,7 +4134,7 @@ mod fresh_shell {
             "print ${+signals} ${(t)signals} $#signals $signals; typeset -a; unset signals; print ${+signals}; typeset +a",
         );
         let (first, rest) = out.split_once('\n').unwrap();
-        let names = first.strip_prefix("1 array 65 ").unwrap();
+        let names = first.strip_prefix("1 scalar 65 ").unwrap();
         assert!(names.starts_with("EXIT HUP INT QUIT "));
         assert!(names.contains("SYS RTMIN RTMIN+1 "));
         assert!(names.ends_with("RTMAX-1 RTMAX ZERR DEBUG"));
