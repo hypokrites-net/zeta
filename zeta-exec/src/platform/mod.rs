@@ -98,14 +98,14 @@ pub(crate) enum ReadEvent {
 #[cfg(test)]
 pub(crate) use logins::FixtureLogins;
 pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
+pub(crate) use os::{borrowed_rights, credentials, privileged};
 pub(crate) use os::{check_access, file_access, id_name, identity, identity_name, user_groups};
-pub(crate) use os::{drop_privileges, privileged};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::lock_whole_file;
 #[cfg(unix)]
 pub(crate) use unix::{
     ShellTerminal, exit_continuation, fork_continuation, fork_substitution,
-    release_worker_descriptors, set_user_id, single_threaded, start_monitor, substitution_fd,
+    release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
 pub(crate) struct ShellTerminal;
@@ -892,8 +892,10 @@ pub(crate) fn spawn(
                 .map(|(id, [soft, hard])| format!("{id},{soft},{hard}"))
                 .collect::<Vec<_>>()
                 .join(";");
+            let ids = crate::privileges::ids_text();
             let mut wrapped = vec![
                 OsStr::new("--zeta-limited-exec"),
+                OsStr::new(&ids),
                 OsStr::new(&limits),
                 candidate.as_os_str(),
                 argzero,

@@ -1856,6 +1856,15 @@ impl Shell<'_> {
         // there fails this command alone.
         let in_child =
             temporary && !declaring && exec.is_none() && self.runs_child(&words, precommand);
+        if in_child
+            && self.moves_command(
+                prefix
+                    .iter()
+                    .map(|(name, ..)| name.split('[').next().unwrap()),
+            )
+        {
+            self.move_command()?;
+        }
         for (name, value, append) in prefix {
             let data = match value {
                 Value::Scalar(raw) if generate && self.options.contains_id(opt!("globassign")) => {
@@ -3127,7 +3136,11 @@ impl Shell<'_> {
             self.declaring = declaring;
             // zsh does not look at the result of the first assignment.
             set.map_err(|error| Fault {
-                code: if error.ends_list && created && target == name {
+                code: if error.ends_list
+                    && created
+                    && (new_local || special_type.is_none())
+                    && target == name
+                {
                     0
                 } else {
                     error.code
@@ -4922,13 +4935,13 @@ impl Shell<'_> {
                         } else {
                             std::borrow::Cow::Borrowed(flags.as_str())
                         };
-                        if let Err(error) = self.option(&name, enable) {
+                        if let Err(error) = self.option(&name, enable, fds) {
                             status = self.option_error(cmd, error, fds)?;
                         }
                         break;
                     }
                     let error = match self.option_letter(f) {
-                        Some(name) if self.option(name, enable).is_ok() => continue,
+                        Some(name) if self.option(name, enable, fds).is_ok() => continue,
                         None if f == 'r' => format!("can't change option: -{f}"),
                         Some(_) => format!("can't change option: -{f}"),
                         None => format!("bad option: -{f}"),
@@ -4947,10 +4960,10 @@ impl Shell<'_> {
                     for key in OPTION_NAMES {
                         let (name, _) = option_name(key);
                         if pattern.matches(name.as_bytes()) {
-                            let _ = self.option(name, cmd == "setopt");
+                            let _ = self.option(name, cmd == "setopt", fds);
                         }
                     }
-                } else if let Err(error) = self.option(&s, cmd == "setopt") {
+                } else if let Err(error) = self.option(&s, cmd == "setopt", fds) {
                     status = self.option_error(cmd, error, fds)?;
                 }
             }
@@ -5060,8 +5073,8 @@ impl Shell<'_> {
         ) || std::str::from_utf8(name).is_ok_and(|n| DECLARATIONS.contains(&n))
     }
 
-    pub(super) fn option(&mut self, name: &str, enable: bool) -> Result<()> {
-        self.option_with_tty(name, enable, || {
+    pub(super) fn option(&mut self, name: &str, enable: bool, fds: &Descriptors) -> Result<()> {
+        self.option_with_tty(name, enable, fds, || {
             platform::current_terminal_modes().is_some()
         })
     }
@@ -5070,6 +5083,7 @@ impl Shell<'_> {
         &mut self,
         name: &str,
         mut enable: bool,
+        fds: &Descriptors,
         has_tty: impl FnOnce() -> bool,
     ) -> Result<()> {
         let normalized = name.to_ascii_lowercase().replace('_', "");
@@ -5107,10 +5121,8 @@ impl Shell<'_> {
             self.set_line_mode(key == "vi");
             return Ok(());
         }
-        if key == "privileged" && !enable {
-            platform::drop_privileges().map_err(|error| {
-                Fault::error(format!("PRIVILEGED: can't drop privileges; {error}"))
-            })?;
+        if key == "privileged" && !enable && !self.drop_privileges(fds, self.line) {
+            return Err(Fault::error(format!("can't change option: {name}")));
         }
         if enable {
             self.options.insert(key);

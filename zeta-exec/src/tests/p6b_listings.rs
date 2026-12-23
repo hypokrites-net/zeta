@@ -111,9 +111,9 @@ fn readonly_tie_rejects_an_array_initializer() {
 
 #[test]
 fn uid_failure_prevents_command_dispatch() {
-    let (_, out, err) = eval("UID=-1 print lost; print status:$?; UID=$UID print same");
-    assert_eq!(out, "status:1\nsame\n");
-    assert!(err.contains("failed to change user ID: "), "{err}");
+    let (status, out, err) = eval("UID=$UID print same; UID=-1 print lost; print lost too");
+    assert_eq!((status.last, out.as_str()), (1, "same\n"));
+    assert_eq!(err, "zsh:1: failed to change user ID: invalid argument\n");
 }
 
 #[test]

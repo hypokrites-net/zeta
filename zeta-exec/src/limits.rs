@@ -94,9 +94,12 @@ const APPLIED: u32 = 1 << 31;
 #[cfg(target_os = "linux")]
 pub fn limited_exec(args: &[OsString]) -> io::Error {
     let invalid = || io::Error::other("invalid limited exec arguments");
-    let [limits, path, name, argv @ ..] = args else {
+    let [ids, limits, path, name, argv @ ..] = args else {
         return invalid();
     };
+    if let Err(e) = crate::privileges::adopt_text(ids.to_str().unwrap_or("")) {
+        return e;
+    }
     if let Err(e) = apply_child_limits(limits.to_str().unwrap_or(""), platform::set_limit) {
         return e;
     }
@@ -664,6 +667,19 @@ fn symbolic_mask(mut mask: u32, arg: &[u8]) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_with_limits_needs_the_shells_ids() {
+        // No process has this ID, and no call sets it.
+        let ids = [u32::MAX.to_string().as_str(); 4].join(",");
+        let limit = format!("{},0,0", RESOURCES[0].id | APPLIED);
+        for ids in [ids.as_str(), "", "1,2,3"] {
+            let args = [ids, limit.as_str(), "/no/such/command", "command"].map(OsString::from);
+            let error = limited_exec(&args);
+            assert_ne!(error.kind(), io::ErrorKind::NotFound, "{ids}: {error}");
+        }
+    }
 
     fn check_table(source: &str, expected: &str) {
         let dir = tempfile::tempdir().unwrap();
