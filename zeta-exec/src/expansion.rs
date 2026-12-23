@@ -2703,6 +2703,18 @@ impl Shell<'_> {
 
     fn parameter_table(&mut self, name: &str, keys_only: bool) -> Option<Data> {
         if keys_only
+            && name == "parameters"
+            && !self.variables.contains_key(name)
+            && self.modules.resolve('p', name)
+        {
+            return Some(Data::association(
+                self.parameter_names()
+                    .into_iter()
+                    .map(|name| (name.as_bytes().to_vec(), Vec::new()))
+                    .collect(),
+            ));
+        }
+        if keys_only
             && name == "mapfile"
             && !self.variables.contains_key(name)
             && self.modules.resolve('p', name)
@@ -3183,6 +3195,7 @@ impl Shell<'_> {
                 | "builtins"
                 | "widgets"
                 | "options"
+                | "parameters"
                 | "mapfile"
                 | "terminfo"
                 | ".zle.hlgroups"
@@ -3234,6 +3247,9 @@ impl Shell<'_> {
             } else {
                 let key = self.association_key(literal.unwrap_or(sub), fds)?;
                 let entry = match table {
+                    "parameters" => std::str::from_utf8(&key)
+                        .ok()
+                        .and_then(|name| self.parameter_entry_type(name)),
                     "commands" => self.command_parameter(&key),
                     "aliases" => self.aliases.get(&key).cloned(),
                     "functions" => self.functions.get(&key).map(|f| {
@@ -3426,7 +3442,7 @@ impl Shell<'_> {
             end_of_name = Some(end);
         }
         if direct_type {
-            value = self.parameter_type(name, value.as_ref())?.map(Data::Scalar);
+            value = self.parameter_type(name, value.as_ref()).map(Data::Scalar);
             rest = after_name;
         }
         let mut spread = if name == "@" {
@@ -3578,9 +3594,7 @@ impl Shell<'_> {
             };
             if describes {
                 let name = target.split('[').next().unwrap().to_owned();
-                value = self
-                    .parameter_type(&name, value.as_ref())?
-                    .map(Data::Scalar);
+                value = self.parameter_type(&name, value.as_ref()).map(Data::Scalar);
             }
         }
         // From here on the steps and their order are those of paramsubst in
@@ -4831,86 +4845,22 @@ impl Shell<'_> {
     }
 
     /// What `(t)` says of the parameter `name`, whose value is `data`.
-    fn parameter_type(&mut self, name: &str, data: Option<&Data>) -> Result<Option<Vec<u8>>> {
-        let mut name = name.to_owned();
-        if self
-            .variables
-            .get(&name)
-            .is_some_and(|p| p.reference_depth.is_some())
-            && let (referent, None) = self.reference_binding(&name)?
-            && self.table_parameter(&referent).is_some()
-        {
-            name = referent;
-        }
-        let name = name.as_str();
+    fn parameter_type(&self, name: &str, data: Option<&Data>) -> Option<Vec<u8>> {
         // Only a declaration gives an unset parameter a type.
         if data.is_none() && !self.variables.get(name).is_some_and(|p| p.declared) {
-            return Ok(None);
+            return None;
         }
-        if self.curses_parameter(name) {
-            let param = self.current(name);
-            return Ok(Some(
-                self.binding_type(name, Some(&param), false).into_bytes(),
-            ));
-        }
-        if self.table_parameter(name).is_some()
-            || !self.variables.contains_key(name)
-                && self.modules.available('p', name)
-                && matches!(name, "EPOCHSECONDS" | "EPOCHREALTIME" | "epochtime")
+        // A reference to a live table has the table's type in (t).
+        if self
+            .variables
+            .get(name)
+            .is_some_and(|p| p.reference_depth.is_some())
+            && let Ok((target, None)) = self.reference_binding(name)
+            && self.table_parameter(&target).is_some()
         {
-            return Ok(Some(self.binding_type(name, None, false).into_bytes()));
+            return Some(self.listed_binding_type(&target).into_bytes());
         }
-        let param = self.current(name);
-        let special = params::readonly_special(name) && !param.hide_special;
-        let kind = match if special { Some(&param.data) } else { data } {
-            Some(Data::Association(_)) => "association",
-            Some(Data::Array(_)) => "array",
-            _ => match param.number {
-                params::Numeric::None => "scalar",
-                params::Numeric::Integer(_) => "integer",
-                _ => "float",
-            },
-        };
-        let mut text = kind.to_owned();
-        if self.scopes.iter().any(|s| s.contains_key(name)) {
-            text.push_str("-local");
-        }
-        param.push_layout(&mut text);
-        if special || param.readonly {
-            text.push_str("-readonly");
-        }
-        if param.tagged {
-            text.push_str("-tag");
-        }
-        if param.tied_to.is_some()
-            || special && matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context")
-        {
-            text.push_str("-tied");
-        }
-        if param.exported {
-            text.push_str("-export");
-        }
-        if param.unique {
-            text.push_str("-unique");
-        }
-        if param.hide_attribute {
-            text.push_str("-hide");
-        }
-        if param.hide_value {
-            text.push_str("-hideval");
-        }
-        if special
-            || param.database.is_some()
-            || !param.hide_special
-                && (params::special_type(name).is_some_and(params::SpecialType::numeric)
-                    || self.emulation == "zsh"
-                        && (params::special_type(name).is_some()
-                            || matches!(name, "argv" | "pipestatus")))
-            || self.is_path_tie(name)
-        {
-            text.push_str("-special");
-        }
-        Ok(Some(text.into_bytes()))
+        Some(self.listed_binding_type(name).into_bytes())
     }
 
     /// Go on after an error that zsh forgets because of what follows.
