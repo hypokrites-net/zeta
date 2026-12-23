@@ -1439,6 +1439,7 @@ impl Shell<'_> {
                 self.named_dirs.remove(name.as_bytes());
             }
             self.unset_tied_peer(name, &p);
+            self.mark_colon_tie_absent(name);
             let storage = params::path_scalar(name).unwrap_or(name);
             if name == "NULLCMD"
                 || (modules::table_parameter(name).is_some() || p.hide_special)
@@ -1873,6 +1874,7 @@ impl Shell<'_> {
             };
             let base = name.split('[').next().unwrap();
             if temporary {
+                self.revive_colon_tie(base);
                 let storage = params::path_scalar(base).unwrap_or(base);
                 if matches!(storage, "PATH" | "PATHEXT") && saved_hash.is_none() {
                     *saved_hash = Some(std::mem::take(&mut self.command_cache));
@@ -1880,6 +1882,16 @@ impl Shell<'_> {
                 saved
                     .entry(storage.to_owned())
                     .or_insert_with(|| self.snapshot(storage));
+                if let Some(peer) = self
+                    .variables
+                    .get(base)
+                    .and_then(|p| p.tied_to.as_ref())
+                    .map(|(peer, _)| peer.clone())
+                {
+                    saved
+                        .entry(peer.clone())
+                        .or_insert_with(|| self.snapshot(&peer));
+                }
                 // exec.c's ADDVAR_EXPORT unsets the old parameter under KSH_ARRAYS
                 // after expanding the RHS, so a whole array can be shadowed by a scalar.
                 if !declaring
@@ -2569,6 +2581,7 @@ impl Shell<'_> {
                 }
                 continue;
             }
+            self.ensure_colon_tie(name);
             let mut p = self.current(name);
             let table = self.table_parameter(name);
             if flags.contains('p') {
@@ -2836,12 +2849,30 @@ impl Shell<'_> {
                     });
                 }
                 if new_local {
+                    self.ensure_colon_tie(name);
+                    p = self.current(name);
                     let mut saved = self.snapshot(name);
                     saved.private = kind == "private";
                     self.scopes
                         .last_mut()
                         .unwrap()
                         .insert(name.to_owned(), saved);
+                    // A local of one half of a colon-tied special locals both.
+                    if params::colon_tied_pair(name).is_some()
+                        && let Some((peer, sep)) = p.tied_to.clone()
+                    {
+                        let peer_saved = (!self.scopes.last().unwrap().contains_key(&peer))
+                            .then(|| self.snapshot(&peer));
+                        if let Some(peer_saved) = peer_saved {
+                            self.scopes
+                                .last_mut()
+                                .unwrap()
+                                .insert(peer.clone(), peer_saved);
+                            let mut other = self.current(&peer);
+                            other.tied_to = Some((name.to_owned(), sep));
+                            self.variables.insert(peer, other);
+                        }
+                    }
                     // A local ID is the process's own, also after `unset`.
                     if p.is_unset_special(name)
                         && self.credentials.is_some()
