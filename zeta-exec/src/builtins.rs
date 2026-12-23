@@ -4242,11 +4242,7 @@ impl Shell<'_> {
 
     /// What `whence -m` finds: aliases, reserved words, functions, builtins
     /// and commands, each kind by name.
-    fn whence_matches(
-        &self,
-        pattern: &pattern::Pattern,
-        external: bool,
-    ) -> Vec<(Vec<u8>, &'static str, Option<Vec<u8>>)> {
+    fn whence_matches(&self, pattern: &pattern::Pattern, external: bool) -> Vec<Meaning> {
         let mut found = Vec::new();
         let mut add = |category, mut names: Vec<Vec<u8>>| {
             names.retain(|name| pattern.matches(name));
@@ -5768,6 +5764,10 @@ impl Shell<'_> {
             inverted = true;
             args = &args[1..];
         }
+        // The usual form needs no more reading.
+        if args.len() == 3 && test_words::is_binary(&args[1]) {
+            return Ok(self.test_atom(args, builtin, fds)? != inverted);
+        }
         let posix = self.options.contains_id(opt!("posixbuiltins"));
         let test = test_words::parse(args, posix, name)?;
         Ok(self.test_words(&test, name, fds)? != inverted)
@@ -6729,6 +6729,22 @@ impl Shell<'_> {
     }
 }
 
+/// Where the characters of a text are. A byte that is part of none is one.
+fn characters(text: &[u8], multibyte: bool) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let start = at;
+        let width = if !multibyte || text.get(at)?.is_ascii() {
+            1
+        } else {
+            let chunk = text[at..].utf8_chunks().next()?;
+            chunk.valid().chars().next().map_or(1, char::len_utf8)
+        };
+        at += width;
+        (start < text.len()).then_some(start..at)
+    })
+}
+
 /// How `read` cuts a line (bin_read in Src/builtin.c). A separator that is no
 /// white space ends a field even at the end of the line, so the array has an
 /// empty one behind it. With `count` names the last one takes the rest.
@@ -6739,31 +6755,15 @@ fn read_fields(
     multibyte: bool,
     count: Option<usize>,
 ) -> Vec<std::ops::Range<usize>> {
-    let units = |text: &[u8]| -> Vec<std::ops::Range<usize>> {
-        let mut found = Vec::new();
-        let mut at = 0;
-        while at < text.len() {
-            let width = if multibyte {
-                let chunk = text[at..].utf8_chunks().next().unwrap();
-                chunk.valid().chars().next().map_or(1, char::len_utf8)
-            } else {
-                1
-            };
-            found.push(at..at + width);
-            at += width;
-        }
-        found
-    };
+    let units = |text| characters(text, multibyte);
     let blank = |b: u8| matches!(b, b' ' | b'\t' | b'\n');
     // White space that IFS lists twice in a row separates like a colon.
     let mut white = Vec::new();
     let mut other = Vec::new();
-    let mut separators = units(ifs).into_iter().peekable();
+    let mut separators = units(ifs).peekable();
     while let Some(range) = separators.next() {
         let c = &ifs[range];
-        if !blank(c[0]) {
-            other.push(c);
-        } else if separators.next_if(|next| ifs[next.clone()] == *c).is_some() {
+        if !blank(c[0]) || separators.next_if(|next| ifs[next.clone()] == *c).is_some() {
             other.push(c);
         } else {
             white.push(c);
@@ -6772,7 +6772,7 @@ fn read_fields(
     let mut fields = Vec::new();
     // Whether a separator now stands for an empty field.
     let mut first = true;
-    let mut rest = units(line).into_iter().peekable();
+    let mut rest = units(line).peekable();
     let mut ended = false;
     while !ended && count.is_none_or(|n| fields.len() + 1 < n) {
         let mut field: Option<std::ops::Range<usize>> = None;
@@ -6838,6 +6838,9 @@ pub(super) struct Disabled {
     pub suffix: SharedMap<Vec<u8>, Vec<u8>>,
     pub functions: functions::Functions,
 }
+
+/// A name, the kind of thing that it stands for, and where that is.
+type Meaning = (Vec<u8>, &'static str, Option<Vec<u8>>);
 
 /// How `whence` and its other names describe what they find.
 struct Whence {
