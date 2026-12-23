@@ -1686,7 +1686,7 @@ mod tests {
     fn control_operations_and_conditions() {
         let dir = tempfile::tempdir().unwrap();
         let fds: Descriptors = (0..3)
-            .map(|i| (i, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|i| (i, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         let sh = &mut session.shell;
@@ -1738,7 +1738,7 @@ mod tests {
     fn rules_name_shell_objects_alternatives_and_affixes() {
         let dir = tempfile::tempdir().unwrap();
         let fds: Descriptors = (0..3)
-            .map(|i| (i, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|i| (i, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         std::fs::write(dir.path().join("sub/inside"), b"").unwrap();

@@ -1,10 +1,11 @@
 use super::*;
+use crate::tests::tempfile;
 use std::{
     ffi::OsString,
     fs,
     io::{Read, Seek},
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 // Recorded with the 5.9.999 fork in a fresh directory, TERM=dumb, LC_ALL=C,
 // HOME=ZDOTDIR=home, ENV=envrc, and ZLE off for stdin.

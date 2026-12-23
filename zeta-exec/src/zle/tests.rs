@@ -1,12 +1,13 @@
 use super::*;
 use crate::Data;
+use crate::tests::tempfile;
 use std::{
     collections::VecDeque,
     fs,
     io::{Read, Seek},
     sync::Arc,
 };
-use tempfile::{tempdir, tempfile};
+use tempfile::tempdir;
 
 #[derive(Default)]
 struct Scripted {

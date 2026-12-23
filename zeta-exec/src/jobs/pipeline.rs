@@ -829,7 +829,7 @@ mod tests {
             ]),
         };
         let shell = Scripted(12, Mutex::new([Stopped(19), Done(33)].into()));
-        let mut file = tempfile::tempfile().unwrap();
+        let mut file = crate::tests::tempfile().unwrap();
         let job = Superjob::new(
             Box::new(pipeline),
             Box::new(shell),
@@ -863,7 +863,7 @@ mod tests {
 
     #[test]
     fn monitored_child_waits_for_the_last_relay_byte() {
-        let mut output = tempfile::tempfile().unwrap();
+        let mut output = crate::tests::tempfile().unwrap();
         let mut writer = output.try_clone().unwrap();
         let (release, gate) = mpsc::channel();
         let relays = PendingRelays::simulated(move || {
@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(job.statuses(), [1, 0]);
         job.pipefail = false;
         assert_eq!(job.event(false).unwrap(), Some(JobState::Done(0)));
-        let mut stderr = tempfile::tempfile().unwrap();
+        let mut stderr = crate::tests::tempfile().unwrap();
         let fds = Descriptors::from([(2, Some(Arc::new(stderr.try_clone().unwrap())))]);
         job.report_relay_error(Some(&fds));
         stderr.rewind().unwrap();

@@ -858,7 +858,7 @@ mod tests {
         let path = dir.path().join("s");
         std::fs::write(&path, script).unwrap();
         let mut fds: Descriptors = (0..3)
-            .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         let mut env = platform::Environment::default();
         env.set("ZETA_NO_CACHE", "1".as_ref());

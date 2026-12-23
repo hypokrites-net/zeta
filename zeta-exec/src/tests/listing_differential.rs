@@ -56,7 +56,7 @@ fn listing_differential() {
                 fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
                 symlink("plain.txt", dir.path().join("link.txt")).unwrap();
             }
-            let stderr = Arc::new(tempfile::tempfile().unwrap());
+            let stderr = Arc::new(crate::tests::tempfile().unwrap());
             let fds: Descriptors = (0..3)
                 .map(|fd| {
                     (
@@ -64,7 +64,7 @@ fn listing_differential() {
                         Some(if fd == 2 {
                             stderr.clone()
                         } else {
-                            Arc::new(tempfile::tempfile().unwrap())
+                            Arc::new(crate::tests::tempfile().unwrap())
                         }),
                     )
                 })

@@ -381,7 +381,7 @@ fn alt_keys_keep_the_escape_conpty_folded_into_them() {
 #[cfg(test)]
 #[test]
 fn terminal_writes_reach_the_stamp_file_in_order() {
-    let mut file = tempfile::tempfile().unwrap();
+    let mut file = crate::tests::tempfile().unwrap();
     let mut console = Console::default();
     console.stamps = Some((file.try_clone().unwrap(), Vec::new()));
     let begin = performance_nanos();

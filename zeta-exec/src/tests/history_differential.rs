@@ -20,7 +20,7 @@ fn check(
         fs::write(dir.path().join("in"), bytes).unwrap();
     }
     let fds: Descriptors = (0..3)
-        .map(|fd| (fd, Some(Arc::new(tempfile::tempfile().unwrap()))))
+        .map(|fd| (fd, Some(Arc::new(crate::tests::tempfile().unwrap()))))
         .collect();
     let mut shell = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     shell.disable_editor();

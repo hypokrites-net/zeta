@@ -50,7 +50,12 @@ fn replay(reply: &[u8]) -> Interactive {
 
 fn session() -> Interactive {
     let fds = (0..3)
-        .map(|fd| (fd, Some(std::sync::Arc::new(tempfile::tempfile().unwrap()))))
+        .map(|fd| {
+            (
+                fd,
+                Some(std::sync::Arc::new(crate::tests::tempfile().unwrap())),
+            )
+        })
         .collect();
     Interactive::with_io(std::env::current_dir().unwrap(), fds, false).unwrap()
 }

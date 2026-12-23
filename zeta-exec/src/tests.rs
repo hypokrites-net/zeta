@@ -4021,7 +4021,9 @@ fn command_default_path_and_lookup_options_compose_after_expansion() {
     );
 }
 
-fn tempfile() -> std::io::Result<std::fs::File> {
+/// Every test takes its files without a name from here. In a temporary
+/// folder with many directories the crate's own function fails now and then.
+pub(crate) fn tempfile() -> std::io::Result<std::fs::File> {
     crate::temp::another_name(tempfile::tempfile)
 }
 

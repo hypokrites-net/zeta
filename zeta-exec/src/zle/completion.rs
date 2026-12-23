@@ -3558,7 +3558,7 @@ mod y01 {
     ) -> Vec<(String, String, String)> {
         let dir = tempfile::tempdir().unwrap();
         let fds: Descriptors = (0..3)
-            .map(|i| (i, Some(Arc::new(tempfile::tempfile().unwrap()))))
+            .map(|i| (i, Some(Arc::new(crate::tests::tempfile().unwrap()))))
             .collect();
         let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         let sh = &mut session.shell;
