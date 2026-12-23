@@ -2636,9 +2636,11 @@ impl<'a> Shell<'a> {
         let result = (|| {
             // Setup faults belong to the shell at the start of the command.
             // Once setup succeeds, command diagnostics use the new descriptors.
-            let inherited = io.fds.clone();
+            let inherited = (pipe_err || !cmd.redirections.is_empty()).then(|| io.fds.clone());
             let mut setup_failed = |io: &mut Redirections| {
-                io.fds = inherited.clone();
+                if let Some(fds) = &inherited {
+                    io.fds.clone_from(fds);
+                }
                 token = Some(cmd.source);
             };
             if assignment_redirects {
