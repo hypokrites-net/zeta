@@ -4764,9 +4764,6 @@ impl Shell<'_> {
         if param.tagged {
             text.push_str("-tag");
         }
-        if param.hide_attribute {
-            text.push_str("-hide");
-        }
         if param.tied_to.is_some()
             || special && matches!(name, "ZSH_EVAL_CONTEXT" | "zsh_eval_context")
         {
@@ -4777,6 +4774,12 @@ impl Shell<'_> {
         }
         if param.unique {
             text.push_str("-unique");
+        }
+        if param.hide_attribute {
+            text.push_str("-hide");
+        }
+        if param.hide_value {
+            text.push_str("-hideval");
         }
         if special
             || param.database.is_some()

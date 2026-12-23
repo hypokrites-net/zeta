@@ -10639,7 +10639,7 @@ fn typeset_attrs_readonly_status() {
     expect(
         "integer n=7; readonly n; export n; typeset -p n",
         0,
-        "export -ri n=7\n",
+        "export -ir n=7\n",
     );
     for command in [
         "n=8",

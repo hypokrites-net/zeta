@@ -1203,19 +1203,20 @@ pub(super) fn prompt_names(name: &str) -> &'static [&'static str] {
     }
 }
 
+pub(super) const SPECIAL_TIES: &[(&str, &str)] = &[
+    ("PATH", "path"),
+    ("FPATH", "fpath"),
+    ("MANPATH", "manpath"),
+    ("CDPATH", "cdpath"),
+    ("MODULE_PATH", "module_path"),
+    ("FIGNORE", "fignore"),
+    ("MAILPATH", "mailpath"),
+    ("PSVAR", "psvar"),
+];
+
 /// The other half of a special tied pair, as zsh 5.9 pairs them.
 pub(super) fn special_tie_partner(name: &str) -> Option<&'static str> {
-    const PAIRS: [(&str, &str); 8] = [
-        ("PATH", "path"),
-        ("FPATH", "fpath"),
-        ("MANPATH", "manpath"),
-        ("CDPATH", "cdpath"),
-        ("MODULE_PATH", "module_path"),
-        ("FIGNORE", "fignore"),
-        ("MAILPATH", "mailpath"),
-        ("PSVAR", "psvar"),
-    ];
-    PAIRS.iter().find_map(|&(s, a)| match name {
+    SPECIAL_TIES.iter().find_map(|&(s, a)| match name {
         _ if name == s => Some(a),
         _ if name == a => Some(s),
         _ => None,
@@ -3360,6 +3361,29 @@ impl Parameter {
         }
         Data::Scalar(value)
     }
+    pub(super) fn has_attribute(&self, flag: char) -> bool {
+        match flag {
+            'a' => matches!(self.data, Data::Array(_)),
+            'A' => matches!(self.data, Data::Association(_)),
+            'i' => matches!(self.number, Numeric::Integer(_)),
+            'E' => matches!(self.number, Numeric::Scientific(_)),
+            'F' => matches!(self.number, Numeric::Fixed(_)),
+            'L' => self.justification.is_some_and(|j| j.left),
+            'R' => self.justification.is_some_and(|j| !j.left && !j.zero),
+            'Z' => self.justification.is_some_and(|j| j.zero),
+            'l' => self.case == Some(false),
+            'u' => self.case == Some(true),
+            'r' => self.readonly,
+            't' => self.tagged,
+            'T' => self.tied_to.is_some(),
+            'U' => self.unique,
+            'x' => self.exported,
+            'h' => self.hide_attribute,
+            'H' => self.hide_value,
+            'n' => self.reference_depth.is_some(),
+            _ => false,
+        }
+    }
     pub fn type_description(&self, name: &str, local: bool) -> String {
         let mut words = vec![];
         match self.number {
@@ -3418,71 +3442,34 @@ impl Parameter {
         command: &str,
         peer: Option<&Parameter>,
     ) -> Vec<u8> {
-        let mut flags = String::new();
-        match self.data {
-            Data::Array(_) => flags.push('a'),
-            Data::Association(_) => flags.push('A'),
-            _ => {}
-        }
-        if self.reference_depth.is_some() {
-            flags.push('n');
-        }
-        if self.readonly && command != "readonly" {
-            flags.push('r');
-        }
-        if let Some(case) = self.case {
-            flags.push(if case { 'u' } else { 'l' });
-        }
-        if self.hide_special {
-            flags.push('h');
-        }
-        if self.hide_value {
-            flags.push('H');
-        }
-        if self.tagged {
-            flags.push('t');
-        }
-        if self.unique {
-            flags.push('U');
-        }
-        if self.exported && command != "export" {
-            flags.push('x');
-        }
-        if peer.is_some() {
-            flags.push('T');
-        }
-        match self.number {
-            Numeric::Integer(base) => {
-                flags.push('i');
-                if base != 10 {
-                    flags.push_str(&base.to_string());
-                }
-            }
-            // zsh never lists a float's precision, only its form.
-            Numeric::Fixed(_) => flags.push('F'),
-            Numeric::Scientific(_) => flags.push('E'),
-            _ => {}
-        }
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
-        if let Some(j) = self.justification {
-            out.push(b'-');
-            if matches!(self.number, Numeric::Fixed(_) | Numeric::Scientific(_)) {
-                // Floats share the dash with the justification: -FL6.
-                out.extend(flags.bytes());
-                flags.clear();
+        // Parameter type order. A numeric argument terminates its option group.
+        for flag in "aiEFALRZlurtxUhTn".chars() {
+            let enabled = match flag {
+                'h' => self.hide_special,
+                'T' => peer.is_some(),
+                'r' if command == "readonly" => false,
+                'x' if command == "export" => false,
+                _ => self.has_attribute(flag),
+            };
+            if !enabled {
+                continue;
             }
-            if j.left {
-                out.push(b'L');
+            if out.last() == Some(&b' ') {
+                out.push(b'-');
             }
-            if j.zero || !j.left {
-                out.push(if j.zero { b'Z' } else { b'R' });
+            out.push(flag as u8);
+            let amount = match (flag, self.number, self.justification) {
+                ('i', Numeric::Integer(base), _) if base != 10 => Some(base as usize),
+                ('L' | 'R' | 'Z', _, Some(j)) => Some(j.width),
+                _ => None,
+            };
+            if let Some(n) = amount {
+                out.extend(format!("{n} ").bytes());
             }
-            out.extend(format!("{} ", j.width).bytes());
         }
-        if !flags.is_empty() {
-            out.push(b'-');
-            out.extend(flags.bytes());
+        if out.last() != Some(&b' ') {
             out.push(b' ');
         }
         if let (Some(other), Some((peer_name, sep))) = (peer, &self.tied_to) {
@@ -3493,13 +3480,7 @@ impl Parameter {
             };
             out.extend(scalar.bytes());
             out.push(b' ');
-            // zsh lists an empty tied array as `name=(  )`.
-            if matches!(&array.data, Data::Array(fields) if fields.is_empty()) && !one_per_line {
-                out.extend(array_name.bytes());
-                out.extend(b"=(  )");
-            } else {
-                out.extend(array.assignment_text(array_name, one_per_line));
-            }
+            out.extend(array.assignment_text(array_name, one_per_line, false));
             if *sep != b':' {
                 out.push(b' ');
                 out.extend(declaration_word(if *sep == 0 {
@@ -3509,7 +3490,7 @@ impl Parameter {
                 }));
             }
         } else {
-            out.extend(self.assignment_text(name, one_per_line));
+            out.extend(self.assignment_text(name, one_per_line, false));
         }
         out
     }
@@ -3529,9 +3510,10 @@ impl Parameter {
             text.push_str(if upper { "-upper" } else { "-lower" });
         }
     }
-    pub fn assignment_text(&self, name: &str, one_per_line: bool) -> Vec<u8> {
+    /// `shown`: the parameter was asked for by its name, so a hidden value shows too.
+    pub fn assignment_text(&self, name: &str, one_per_line: bool, shown: bool) -> Vec<u8> {
         let mut out = name.as_bytes().to_vec();
-        if self.unset {
+        if self.unset || self.hide_value && !shown {
             return out;
         }
         out.push(b'=');
@@ -3554,6 +3536,12 @@ impl Parameter {
                 .collect(),
         };
         out.push(b'(');
+        if items.is_empty() && !one_per_line {
+            out.extend(match self.data {
+                Data::Array(_) => &b"  "[..],
+                _ => b" ",
+            });
+        }
         for item in &items {
             out.extend(if one_per_line { &b"\n  "[..] } else { b" " });
             out.extend(item);
