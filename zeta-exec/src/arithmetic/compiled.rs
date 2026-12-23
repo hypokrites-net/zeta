@@ -1360,20 +1360,20 @@ mod tests {
     #[test]
     fn a_loop_over_floats_and_functions_is_parsed_once() {
         let dir = tempfile::tempdir().unwrap();
-        let parses = |rounds: usize| {
-            let before = EXPRESSION_PARSES.get();
+        let counts = || (EXPRESSION_PARSES.get(), SPELLED_OPERATORS.get());
+        let work = |rounds: usize| {
+            TREES.with_borrow_mut(Vec::clear);
+            let before = counts();
             let script = format!(
                 "zmodload zsh/mathfunc; float s=0; for ((i = 1; i <= {rounds}; i++)); do
                      ((s += sqrt(i) * 1.5)); done; print $((s > 1))"
             );
             let (status, out, err) = eval_at(&script, dir.path());
             assert_eq!((status.last, &*out, &*err), (0, "1\n", ""));
-            EXPRESSION_PARSES.get() - before
+            let after = counts();
+            (after.0 - before.0, after.1 - before.1)
         };
-        TREES.with_borrow_mut(Vec::clear);
-        let few = parses(4);
-        TREES.with_borrow_mut(Vec::clear);
-        assert_eq!(parses(400), few);
+        assert_eq!(work(400), work(4));
     }
 
     /// The parameter is changed where it lies: its text keeps its memory.
