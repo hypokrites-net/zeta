@@ -6854,8 +6854,8 @@ struct Whence {
 }
 
 /// The path with its last component followed by one link, in a real folder.
-fn link_target(path: &Path) -> Option<std::path::PathBuf> {
-    let real = |path: &Path| {
+fn link_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let real = |path: &std::path::Path| {
         let folder = platform::physical_path(path.parent()?).ok()?;
         Some(folder.join(path.file_name()?))
     };
