@@ -140,8 +140,8 @@ fn selection(
     };
     let begin = begin.unwrap_or(usize::from(star));
     let bad = || "no such word in event".to_owned();
-    if ranges.is_empty() && begin == 0 && end == 0 {
-        return Ok(vec![]);
+    if ranges.is_empty() {
+        return Err(bad());
     }
     if begin == 0 && end == last {
         return Ok(line.to_vec());
@@ -510,6 +510,7 @@ impl History {
     /// A failed quick substitution can have no diagnostic. `out` gets the text
     /// around the event that failed, which the history keeps: it goes on as
     /// written, without the character that ended the name of a missing event.
+    /// It is empty where fewer than two words stood before the event.
     pub(crate) fn expand_input(
         &mut self,
         line: &[u8],
@@ -521,6 +522,11 @@ impl History {
         let mut input = Input(line);
         let result = self.expand_text(line, &mut input, verify, cwd, comments, out);
         if let Err(message) = &result {
+            let words = out.split(u8::is_ascii_whitespace);
+            if words.filter(|word| !word.is_empty()).count() < 2 {
+                out.clear();
+                return result;
+            }
             let missing = message.as_ref().is_some_and(|message| {
                 message.starts_with("event not found: ") || message.starts_with("no such event: ")
             });

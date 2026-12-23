@@ -1017,9 +1017,7 @@ impl Interactive {
                         sh.report(Fault::error(message), &self.fds, None);
                     }
                     sh.last = sh.last.max(1);
-                    // One word alone is not worth keeping.
-                    let words = read.split(u8::is_ascii_whitespace);
-                    if words.filter(|word| !word.is_empty()).count() > 1 {
+                    if !read.is_empty() {
                         sh.history.record(&read, history::now());
                     }
                     return Ok(InputResult::Complete);

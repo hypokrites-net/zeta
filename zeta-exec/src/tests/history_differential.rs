@@ -86,6 +86,23 @@ fn lines_with_a_failed_event() {
     ] {
         check(script, None, 0, out, err, None);
     }
+    // Only words before the event make the line worth keeping.
+    check(
+        "print a b\n!zz c d\nprint !zz c d\n^x^y^ c d\nfc -l",
+        None,
+        0,
+        "a b\n    1  print a b\n",
+        "zsh: event not found: zz\nzsh: event not found: zz\nzsh: substitution failed\n",
+        None,
+    );
+    check(
+        "print a b\n!#\n!# z\nfc -l",
+        None,
+        0,
+        "a b\n    1  print a b\n",
+        "zsh: no such word in event\nzsh: no such word in event\n",
+        None,
+    );
     // A blank event has no words.
     check(
         "print -s ''\nprint x!!:*y",
