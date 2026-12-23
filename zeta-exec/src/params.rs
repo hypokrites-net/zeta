@@ -271,6 +271,7 @@ fn many_variables_are_found_after_the_table_grew() {
         assert!(vars.get(&name(i)) == expected[i % 3].as_ref());
     }
     assert_eq!(vars.iter().count(), 2000);
+    assert_eq!(vars.0.as_ref().unwrap().len, 2000);
     assert!(vars.keys().is_sorted());
 }
 
@@ -2193,7 +2194,6 @@ impl Shell<'_> {
                 && !p.unset
                 && !p.completion_state
                 && p.database.is_none()
-                && p.tied_to.is_none()
         }) && prompt_names(name).is_empty()
             && path_scalar(name).is_none()
             && name != "argv"

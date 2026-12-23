@@ -13,6 +13,7 @@ mod assignment_subscript_differential;
 mod builtin_differential;
 mod builtins_differential;
 mod empty_command_words;
+mod inshell_differential;
 mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;

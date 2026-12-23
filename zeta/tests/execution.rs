@@ -88,6 +88,40 @@ fn a_trap_reads_on_where_the_interrupted_read_is() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "8\n", "{output:?}");
 }
 
+/// What runs in the shell itself still becomes a job when it is told to.
+/// The answers are those of zsh 5.9.3.
+#[test]
+fn compound_commands_run_beside_the_shell() {
+    for (script, expected) in [
+        (
+            "coproc { read -r x; print -r -- \"got $x\" }; print -p hi; read -rp y; print -r -- $y; coproc (( 1 )); wait; print -r -- $?",
+            "got hi\n0\n",
+        ),
+        (
+            "coproc { print -r -- out }; read -rp y; coproc [[ -n $y ]]; wait $!; print -r -- $? $y",
+            "0 out\n",
+        ),
+        (
+            "x=1; { x=2; (( x++ )) } & wait; print -r -- $x; (( x++ )) | while read -r l; do :; done; print -r -- $x; true | (( x++ )); print -r -- $x; true | { x=9 }; print -r -- $x; { x=10 } | true; print -r -- $x",
+            "1\n1\n2\n9\n9\n",
+        ),
+        (
+            "(( 1 )) & wait $!; print -r -- $?; (( 0 )) & wait $!; print -r -- $?; [[ a = b ]] & wait $!; print -r -- $?; { return 5 } & wait $!; print -r -- $?",
+            "0\n1\n1\n5\n",
+        ),
+    ] {
+        let output = shell_command().args(["-fc", script]).output().unwrap();
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&output.stdout).as_ref(),
+                String::from_utf8_lossy(&output.stderr).as_ref()
+            ),
+            (expected, ""),
+            "{script}"
+        );
+    }
+}
+
 fn shell_command() -> Command {
     thread_local! { static HOME: tempfile::TempDir = tempdir().unwrap(); }
     HOME.with(|home| {
