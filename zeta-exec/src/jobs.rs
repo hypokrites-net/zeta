@@ -3604,7 +3604,10 @@ mod tests {
         let Data::Association(states) = table.parameter("jobstates") else {
             panic!()
         };
-        (*states).clone()
+        states
+            .sorted_iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     #[test]

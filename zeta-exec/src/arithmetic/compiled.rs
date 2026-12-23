@@ -405,7 +405,7 @@ impl Compiler<'_> {
             return None;
         }
         self.rest = &text[end..];
-        let (number, base) = constant(literal, self.rest, false).ok()?;
+        let (number, base) = constant(literal, self.rest, false, true).ok()?;
         self.based |= base.is_some();
         Some(Term::Node(Node::Number(number, base)))
     }

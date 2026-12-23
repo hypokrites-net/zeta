@@ -9,6 +9,7 @@ use tempfile::tempdir;
 mod a01_precommands;
 mod arithmetic_differential;
 mod assignment_subscript_differential;
+mod association_order;
 #[path = "tests/builtin_differential.rs"]
 mod builtin_differential;
 mod builtins_differential;
@@ -1819,7 +1820,7 @@ fn d07_replacement_occurrences_anchors_and_empty_input() {
         print ${(BEN)s#*} ${(SBEN)s%%*} ${(SI:2:BEN)s#?}
         print "[${s/*/a}][${s//*/b}][${s/#%*/c}][${s/?/d}][${(I:2:)s/*/e}]""#,
         0,
-        "🙂X🙂🙂 🙂🙂X🙂\nXß X🙂猫ß éY é猫🙂Y\nZ é猫🙂猫ß\n+é+猫+🙂+猫+ß é+猫+🙂+猫+ß\n[][][][][]\n1 1 0 1 1 0 1 1 0\n[a][b][c][][]\n",
+        "🙂X🙂🙂 🙂🙂X🙂\nXß X🙂猫ß éY é猫🙂Y\nZ é猫🙂猫ß\n+é+猫+🙂+猫+ß é+猫+🙂+猫+ß\n[][][][][]\n1 1 0 1 1 0 1 1 0\n[a][b][c][][e]\n",
     );
 }
 
@@ -2433,7 +2434,7 @@ fn quoted_nested_indirect_reference_takes_the_outer_subscript() {
         r#"typeset -A o; o=(b 1 x 2); n=o; a=(p q r); m=a
            print -r -- "<${${(P)n}[x]}>" "<${(q-)${(P)n}[b]}>" "<${${(P)m}[2]}>" "<${${a}[2]}>" "<${${(P)n}}>""#,
         0,
-        "<2> <1> <q> < > <1 2>\n",
+        "<2> <1> <q> < > <2 1>\n",
     );
 }
 
@@ -7303,7 +7304,7 @@ fn completion_expansions_preserve_literal_tildes_keys_and_quoted_array_fields() 
 }
 
 #[test]
-fn indirect_expansion_drops_an_unset_name_so_a_path_stays_literal() {
+fn indirect_expansion_of_a_path_in_an_array_product() {
     let dir = tempdir().unwrap();
     fs::create_dir_all(dir.path().join("A(B)/C")).unwrap();
     let (status, out, err) = eval_at(
@@ -7321,10 +7322,16 @@ fn indirect_expansion_drops_an_unset_name_so_a_path_stays_literal() {
         "#,
         dir.path(),
     );
-    assert_eq!(status.last, 0, "{out}{err}");
-    assert!(out.starts_with("count:0\n"), "{out}{err}");
-    assert!(out.contains("child\n"), "{out}{err}");
-    assert!(!out.contains("kept:/\n"), "{out}");
+    // As in zsh 5.9.3 the rest of the word stays. A path with a drive, which
+    // Completion's _path_files tries here, leaves no word.
+    if cfg!(windows) {
+        assert_eq!(status.last, 0, "{out}{err}");
+        assert!(out.starts_with("count:0\n"), "{out}{err}");
+        assert!(out.contains("child\n"), "{out}{err}");
+        assert!(!out.contains("kept:/\n"), "{out}");
+    } else {
+        assert_eq!(out, "count:1\nkept:/\n", "{err}");
+    }
 }
 
 #[test]
@@ -11021,7 +11028,7 @@ fn userdirs_and_usergroups_show_the_system_accounts() {
     let Some(Data::Association(homes)) = p.session.shell.get("userdirs") else {
         panic!("userdirs is an association");
     };
-    assert_eq!(*homes, platform::user_homes());
+    assert_eq!(*homes.shared(), platform::user_homes());
     #[cfg(unix)]
     if let Some(user) = platform::id_name(platform::identity("UID"), false) {
         assert!(homes.contains_key(user.as_bytes()), "{user}");

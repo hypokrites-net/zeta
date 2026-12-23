@@ -144,6 +144,36 @@ fn skip(text: &str) -> &str {
 fn bad(detail: &str) -> Fault {
     Fault::error(format!("bad math expression: {detail}"))
 }
+/// What was expected where `text` stands. Ten characters of it are shown.
+fn expected(what: &str, text: &str, multibyte: bool) -> Fault {
+    let text = text.trim_start();
+    let end = if multibyte {
+        text.char_indices().nth(10).map(|(at, _)| at)
+    } else {
+        (10..text.len()).find(|&at| text.is_char_boundary(at))
+    };
+    bad(&match end {
+        _ if text.is_empty() => format!("{what} expected at end of string"),
+        Some(end) => format!("{what} expected at `{}...'", &text[..end]),
+        None => format!("{what} expected at `{text}'"),
+    })
+}
+/// The length of the floating point number that `text` starts with.
+fn float_length(text: &str) -> usize {
+    let digits = |from: usize| text[from..].bytes().take_while(u8::is_ascii_digit).count();
+    let mut end = digits(0);
+    if text[end..].starts_with('.') {
+        end += 1 + digits(end + 1);
+    }
+    if text[end..].starts_with(['e', 'E']) {
+        let sign = usize::from(text[end + 1..].starts_with(['+', '-']));
+        let exponent = digits(end + 1 + sign);
+        if exponent > 0 {
+            end += 1 + sign + exponent;
+        }
+    }
+    end
+}
 // A character the zsh math lexer has no token for ends the expression
 // there; matheval reports the leftover as an invalid character.
 fn invalid_character(text: &str) -> Option<Fault> {
@@ -155,7 +185,7 @@ fn invalid_character(text: &str) -> Option<Fault> {
         || c == '.' && chars.next().is_some_and(|d| d.is_ascii_digit());
     (!lexed).then(|| bad(&format!("invalid character: {c}")))
 }
-fn constant(text: &str, rest: &str, octal: bool) -> Result<(Number, Option<u32>)> {
+fn constant(text: &str, rest: &str, octal: bool, multibyte: bool) -> Result<(Number, Option<u32>)> {
     let text = text.replace('_', "");
     let mut negative = false;
     let (base, digits, explicit_base) = if let Some((radix, digits)) = text.split_once('#') {
@@ -174,6 +204,11 @@ fn constant(text: &str, rest: &str, octal: bool) -> Result<(Number, Option<u32>)
     } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
         (2, digits, Some(2))
     } else if text.contains(['.', 'e', 'E']) {
+        let end = float_length(&text);
+        if end > 0 && end < text.len() {
+            let left = format!("{}{rest}", &text[end..]);
+            return Err(expected("operator", &left, multibyte));
+        }
         return text
             .parse()
             .map(|f| (Float(f), None))
@@ -189,10 +224,8 @@ fn constant(text: &str, rest: &str, octal: bool) -> Result<(Number, Option<u32>)
         )));
     }
     if let Some((i, _)) = digits.char_indices().find(|(_, c)| !c.is_digit(base)) {
-        return Err(bad(&format!(
-            "operator expected at `{}{rest}'",
-            &digits[i..]
-        )));
+        let left = format!("{}{rest}", &digits[i..]);
+        return Err(expected("operator", &left, multibyte));
     }
     u64::from_str_radix(digits, base)
         .map(|n| {
@@ -500,6 +533,10 @@ impl<'a> Parser<'a, '_, '_> {
         }
         Ok(n)
     }
+    fn multibyte(&self) -> bool {
+        self.shell.options.contains_id(opt!("multibyte"))
+    }
+
     fn expr(&mut self, min: u8, active: bool, depth: usize) -> Result<Operand<'a>> {
         if depth > 100 {
             return Err(bad("expression nested too deeply"));
@@ -619,11 +656,7 @@ impl<'a> Parser<'a, '_, '_> {
                 end = i + c.len_utf8();
             }
             if end == 0 {
-                return Err(if text.is_empty() {
-                    bad("operand expected at end of string")
-                } else {
-                    bad(&format!("operand expected at `{text}'"))
-                });
+                return Err(expected("operand", text, self.multibyte()));
             }
             // Like zsh, reserve these names by emulation, independently of POSIX_IDENTIFIERS.
             let special_floats = self.shell.emulation != "sh";
@@ -705,6 +738,7 @@ impl<'a> Parser<'a, '_, '_> {
                     &text[..end],
                     self.rest,
                     self.shell.options.contains_id(opt!("octalzeroes")),
+                    self.multibyte(),
                 )?;
                 if base.is_some() {
                     set_last_base(base);
@@ -740,7 +774,7 @@ impl<'a> Parser<'a, '_, '_> {
                     .rest
                     .starts_with(|c: char| c == '_' || c == '(' || c.is_alphanumeric())
                 {
-                    return Err(bad(&format!("operator expected at `{}'", self.rest)));
+                    return Err(expected("operator", self.rest, self.multibyte()));
                 }
                 self.set(
                     &lhs,
@@ -752,9 +786,15 @@ impl<'a> Parser<'a, '_, '_> {
             }
             if op == "?" {
                 let yes = self.expr(1, active && left.truth(), depth + 1)?;
-                self.rest = skip(self.rest)
-                    .strip_prefix(':')
-                    .ok_or_else(|| bad("':' expected"))?;
+                let rest = skip(self.rest);
+                self.rest = rest.strip_prefix(':').ok_or_else(|| {
+                    // An operand cannot follow the one before it.
+                    if rest.starts_with(|c: char| c == '_' || c == '(' || c.is_alphanumeric()) {
+                        expected("operator", rest, self.multibyte())
+                    } else {
+                        bad("':' expected")
+                    }
+                })?;
                 let no = self.expr(p, active && !left.truth(), depth + 1)?;
                 let chosen = if left.truth() { yes } else { no };
                 let chosen = self.resolve(chosen, active)?;
@@ -900,18 +940,19 @@ impl Shell<'_> {
     /// The number in a subscript, which cannot be left out.
     pub(super) fn math_argument(&mut self, text: &str) -> Result<Number> {
         let operand = skip(text);
+        let multibyte = self.options.contains_id(opt!("multibyte"));
         if text.is_empty() {
             return Err(bad("empty string"));
         }
         if operand.starts_with(['\'', '\\', '`']) {
-            return Err(bad(&format!("operand expected at `{operand}'")));
+            return Err(expected("operand", operand, multibyte));
         }
         if operand.is_empty() {
             let quotes = text.trim_start_matches(char::is_whitespace);
             return Err(if quotes.is_empty() {
                 bad("operand expected at end of string")
             } else {
-                bad(&format!("operand expected at `{quotes}'"))
+                expected("operand", quotes, multibyte)
             });
         }
         self.math(text)
@@ -996,7 +1037,7 @@ impl Shell<'_> {
                 } else if rest.starts_with(')') {
                     bad("unexpected ')'")
                 } else {
-                    bad(&format!("operator expected at `{rest}'"))
+                    expected("operator", rest, p.multibyte())
                 });
             }
             let v = p.resolve(v, true)?;
