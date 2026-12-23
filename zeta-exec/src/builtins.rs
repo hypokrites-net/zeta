@@ -1385,7 +1385,8 @@ impl Shell<'_> {
             }
             match &mut p.data {
                 Data::Association(map) => {
-                    Arc::make_mut(map).remove(&self.scalar(index, fds)?);
+                    // The key is taken as it stands.
+                    Arc::make_mut(map).remove(&word::bytes(index, self.encoding));
                 }
                 data => {
                     if self.get(name).is_none() {
@@ -1478,6 +1479,7 @@ impl Shell<'_> {
             Initializer::Indexed(items) => items,
         };
         self.with_reference(name, |s, n| s.initialize_indexed(n, items, append, fds))
+            .map_err(Fault::of_assignment)
     }
 
     fn initialize_indexed(
@@ -1707,9 +1709,13 @@ impl Shell<'_> {
                         operands.extend(fields.map(Operand::Word));
                         continue;
                     }
-                    operands.push(Operand::Assign(
-                        self.assignment_value(name, value, *append, fds)?,
-                    ));
+                    let mut assign = self.assignment_value(name, value, *append, fds)?;
+                    if name.contains(['\'', '"', '\\']) {
+                        // A declaration takes the name as an ordinary word.
+                        let name = self.scalar(name, fds)?;
+                        assign.name = String::from_utf8_lossy(&name).into_owned();
+                    }
+                    operands.push(Operand::Assign(assign));
                 }
                 Part::Assignment {
                     name,
@@ -1931,10 +1937,10 @@ impl Shell<'_> {
                     error.keep_command_list |= in_child;
                     error.ends_list &= !in_child;
                     if exec.is_some() && !words.is_empty() {
-                        self.jump = Some(Jump::Exit);
+                        self.exit_without_traps();
                     }
                     if special && !self.options.contains_id(opt!("interactive")) {
-                        self.jump = Some(Jump::Exit);
+                        self.exit_without_traps();
                     }
                     error
                 })?;
@@ -2442,7 +2448,46 @@ impl Shell<'_> {
             }
             flags.retain(|c| c != 'm');
         }
+        let builtin = DECLARATIONS
+            .iter()
+            .copied()
+            .find(|&cmd| cmd == kind)
+            .or_else(|| (kind == "private").then_some("private"));
+        // What names no parameter: a digit in front, or anything else.
+        let invalid_name = |name: &str| Fault {
+            builtin,
+            ..Fault::ends_list(if name.starts_with(|c: char| c.is_ascii_digit()) {
+                format!("not an identifier: {name}")
+            } else {
+                format!("not valid in this context: {name}")
+            })
+        };
         let tie = if flags.contains('T') {
+            if keys.len() == 2 && !flags.contains('p') {
+                let array = |i: usize| {
+                    let value = keys[i].1.as_ref()?;
+                    Some(!matches!(value.0, Initializer::Value(Data::Scalar(_))))
+                };
+                let (scalar, name) = (&keys[0].0, &keys[1].0);
+                let failure = if keys[0].1.as_ref().is_some_and(|(_, append)| *append) {
+                    return Err(invalid_name(&format!("{scalar}+")));
+                } else if array(0) == Some(true) {
+                    Fault::error(format!("first argument of tie must be scalar: {scalar}"))
+                } else if array(1) == Some(false) {
+                    Fault::error(format!("second argument of tie must be array: {name}"))
+                } else if scalar == name {
+                    Fault::ends_list(format!("can't tie a variable to itself: {scalar}"))
+                } else if scalar.contains('[') || name.contains('[') {
+                    Fault::ends_list(format!("can't tie array elements: {scalar}"))
+                } else if array(0).is_some() && array(1).is_some() {
+                    Fault::ends_list(format!("only one tied parameter can have value: {scalar}"))
+                } else {
+                    Fault::error("")
+                };
+                if !failure.message.is_empty() {
+                    return Err(Fault { builtin, ..failure });
+                }
+            }
             if keys.len() != 2 {
                 return Err(Fault {
                     builtin: DECLARATIONS
@@ -2502,14 +2547,11 @@ impl Shell<'_> {
                 continue;
             }
             if !params::identifier(name) {
-                if name.starts_with('{') && name.ends_with('}') {
-                    return Err(Fault {
-                        builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
-                        ..Fault::error(format!("not valid in this context: {name}"))
-                    });
-                }
-                let builtin = DECLARATIONS.iter().copied().find(|&cmd| cmd == kind);
-                return Err(self.abort_builtin(builtin, format!("not an identifier: {name}")));
+                return Err(invalid_name(name));
+            }
+            if value.as_ref().is_some_and(|(_, append)| *append) {
+                // A declaration knows no `+=`: the plus belongs to the name.
+                return Err(invalid_name(&format!("{target}+")));
             }
             // A module's clock special lives outside `variables`; its hide flag
             // is all `typeset [+-]h` may change.
@@ -2607,6 +2649,7 @@ impl Shell<'_> {
                     && !remove.contains('g')
                     && self.options.contains_id(opt!("globalexport"));
             let new_local = !global && self.scopes.last().is_some_and(|s| !s.contains_key(name));
+            let created = new_local || p.unset || !self.variables.contains_key(name);
             if let Some(scope) = self.scopes.last() {
                 // private creates a new binding. An ordinary local at this
                 // level cannot be promoted, and specials require explicit -h.
@@ -3062,6 +3105,17 @@ impl Shell<'_> {
             } else {
                 self.store_param(name, p, fds)?;
             }
+            // zsh makes the local copy of a special parameter read-only first.
+            if new_local
+                && readonly
+                && value.is_some()
+                && (special_type.is_some() || unhidden && params::path_scalar(name).is_some())
+            {
+                return Err(Fault {
+                    code: 0,
+                    ..Fault::read_only(name)
+                });
+            }
             let declaring = std::mem::replace(&mut self.declaring, true);
             let set = if let Some((v, append)) = value {
                 self.initialize(&target, v, append, fds, false)
@@ -3071,7 +3125,15 @@ impl Shell<'_> {
                 Ok(())
             };
             self.declaring = declaring;
-            set?;
+            // zsh does not look at the result of the first assignment.
+            set.map_err(|error| Fault {
+                code: if error.ends_list && created && target == name {
+                    0
+                } else {
+                    error.code
+                },
+                ..error
+            })?;
             if readonly && table.is_some() {
                 let (_, unique) = self.modules.table_marks(name);
                 self.modules.mark_table(name, true, unique);
@@ -3732,7 +3794,8 @@ impl Shell<'_> {
                 let native = word::native(file)?;
                 let direct = word::file_path(&self.cwd, native);
                 let operand = std::path::Path::new(native);
-                let explicit = operand.file_name() != Some(native);
+                let explicit = operand.file_name() != Some(native)
+                    && !["", ".", ".."].iter().any(|name| native == *name);
                 let search = self.options.contains_id(opt!("pathdirs"))
                     && matches!(
                         operand.components().next(),
@@ -3766,6 +3829,10 @@ impl Shell<'_> {
                     compiled = self.sourced(&found, &label(&found), fds)?;
                     found
                 };
+                // zsh reads a directory as an empty file.
+                if compiled.is_none() && path.is_dir() {
+                    return Ok(0);
+                }
                 let label = label(&path);
                 let code = if compiled.is_some() {
                     Vec::new()
@@ -4125,8 +4192,7 @@ impl Shell<'_> {
         Ok(())
     }
     pub(super) fn builtin_location(&self, builtin: Option<&str>) -> SourceLocation {
-        let function = self.callstack.last().is_some_and(|frame| frame.function);
-        let stdin = self.options.contains_id(opt!("shinstdin")) && !function;
+        let stdin = self.reads_stdin();
         let mut name = self.name.to_owned();
         if let Some(builtin) = builtin {
             if stdin {
@@ -4534,6 +4600,18 @@ impl Shell<'_> {
             }
         })
     }
+    /// getopts sets the shell's own OPTIND and OPTARG, read-only or not.
+    fn assign_unchecked(&mut self, name: &str, value: Vec<u8>, fds: &Descriptors) -> Result<()> {
+        let frozen = self
+            .variables
+            .get_mut(name)
+            .is_some_and(|param| std::mem::take(&mut param.readonly));
+        let result = self.assign(name, Data::Scalar(value), false, fds);
+        if frozen && let Some(param) = self.variables.get_mut(name) {
+            param.readonly = true;
+        }
+        result
+    }
     fn getopts(&mut self, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut posix = self.options.contains_id(opt!("posixbuiltins"));
         while let Some((option, rest)) = args.split_first() {
@@ -4566,7 +4644,7 @@ impl Shell<'_> {
             .unwrap_or(0);
         if index == 0 {
             index = 1;
-            self.assign("OPTIND", Data::Scalar(b"1".into()), false, fds)?;
+            self.assign_unchecked("OPTIND", b"1".into(), fds)?;
             self.optchar = 0;
         }
         let argv = if explicit.is_empty() {
@@ -4635,12 +4713,7 @@ impl Shell<'_> {
             }
             parsed = Some((option, argument));
         }
-        self.assign(
-            "OPTIND",
-            Data::Scalar(index.to_string().into_bytes()),
-            false,
-            fds,
-        )?;
+        self.assign_unchecked("OPTIND", index.to_string().into_bytes(), fds)?;
         self.optchar = cursor;
         let Some((option, argument)) = parsed else {
             return Ok(1);
@@ -4648,7 +4721,7 @@ impl Shell<'_> {
         if let Some(warning) = warning {
             self.report_at(Fault::error(warning), fds, self.line);
         }
-        self.assign("OPTARG", Data::Scalar(argument), false, fds)?;
+        self.assign_unchecked("OPTARG", argument, fds)?;
         self.assign(
             &String::from_utf8_lossy(target),
             Data::Scalar(option),
@@ -5552,6 +5625,12 @@ impl Shell<'_> {
                     return Ok(false);
                 }
                 let sub = &rest[..close];
+                if sub.is_empty() {
+                    return Err(Fault {
+                        code: 0,
+                        ..Fault::ends_list("invalid subscript")
+                    });
+                }
                 let Some(data) = self.get(base) else {
                     return Ok(false);
                 };

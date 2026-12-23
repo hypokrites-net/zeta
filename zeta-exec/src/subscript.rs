@@ -313,9 +313,6 @@ impl Shell<'_> {
     ) -> Result<Reach> {
         let range = params::subscript_range(sub);
         let (first, last) = range.map_or((sub, None), |(first, last)| (first, Some(last)));
-        if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
-            return Err(Fault::error("invalid subscript"));
-        }
         let (flags, expr) = Flags::split(first);
         let number = if matches!(data, Data::Array(_)) {
             want.number(&flags)
@@ -375,11 +372,11 @@ impl Shell<'_> {
     }
 
     fn integer(&mut self, expr: &str, fds: &Descriptors) -> Result<i64> {
-        let text = self.scalar(expr, fds)?;
+        let text = self.scalar_in_mode(expr, fds, expansion::Mode::HereDoc)?;
         let text = String::from_utf8_lossy(&text);
         // A comma from an expansion ends the expression and makes no range.
         let first = params::subscript_range(&text).map_or(&*text, |(first, _)| first);
-        Ok(self.math(first)?.integer())
+        Ok(self.math_argument(first)?.integer())
     }
 
     /// One endpoint, counted from one, and where a word ends.
@@ -572,7 +569,7 @@ impl Shell<'_> {
                 .0);
         }
         Ok(self
-            .scalar(expr, fds)?
+            .scalar_in_mode(expr, fds, expansion::Mode::HereDoc)?
             .into_iter()
             .flat_map(|byte| [b'\\', byte])
             .collect())

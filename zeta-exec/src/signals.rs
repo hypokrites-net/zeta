@@ -465,6 +465,10 @@ impl Shell<'_> {
     fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
         if matches!(sig, "KILL" | "STOP")
             || self.replaced
+            // An error that unwinds the shell takes its EXIT traps along.
+            || sig == "EXIT"
+                && (self.exit_traps == ExitTraps::Skipped
+                    || self.jump.is_some_and(Jump::is_expansion_error))
             || self.active_traps == 0 && !self.has_any_traps()
             || self.active_traps != 0 && matches!(sig, "DEBUG" | "ZERR")
         {
@@ -528,18 +532,15 @@ impl Shell<'_> {
         self.eval_context.pop();
         self.active_traps = outer;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
+        let failed = self.jump.is_some_and(Jump::is_expansion_error);
         if matches!(self.jump, None | Some(Jump::Funcnest))
-            || sig == "ZERR" && self.jump.is_some_and(Jump::is_expansion_error)
+            || matches!(sig, "ZERR" | "EXIT") && failed
         {
             // A failed EXIT handler supplies the status on normal completion.
             // An exit already in progress keeps its chosen status.
             let explicit_exit = matches!(jump, Some(Jump::Exit | Jump::DeferredExit(_)))
                 && self.explicit_exit_status.is_some();
-            self.last = if sig == "EXIT"
-                && self.jump == Some(Jump::Funcnest)
-                && !explicit_exit
-                && self.emulation != "sh"
-            {
+            self.last = if sig == "EXIT" && failed && !explicit_exit && self.emulation != "sh" {
                 1
             } else {
                 status

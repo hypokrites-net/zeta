@@ -379,8 +379,11 @@ struct Padding {
     once: Vec<Vec<u8>>,
 }
 
-fn numeric_index(rest: &str) -> Result<Option<(&str, usize)>> {
-    let end = balanced(rest, '[', ']')?;
+fn numeric_index(
+    rest: &str,
+    encoding: zeta_parse::SourceEncoding,
+) -> Result<Option<(&str, usize)>> {
+    let end = subscript_end(rest, encoding)?;
     let sub = &rest[1..end - 1];
     if matches!(sub, "*" | "@")
         || sub.starts_with('(')
@@ -585,6 +588,42 @@ pub fn balanced(s: &str, open: char, close: char) -> Result<usize> {
     Err(Fault::error("bad substitution"))
 }
 
+/// The end of the subscript that `s` starts with, brackets included. As in
+/// zsh's dquote_parse, quotes are ordinary characters here and brackets and
+/// parentheses pair up, unless a backslash or a substitution hides them.
+pub(super) fn subscript_end(s: &str, encoding: zeta_parse::SourceEncoding) -> Result<usize> {
+    let invalid = || Fault::ends_list("invalid subscript");
+    // Most subscripts hold nothing that could hide their bracket.
+    let end = s.find(']').ok_or_else(invalid)?;
+    if !s[1..end].contains(['\\', '`', '$', '[', '(', ')']) {
+        return Ok(end + 1);
+    }
+    let (mut brackets, mut parens) = (0usize, 0usize);
+    let mut i = 1;
+    while let Some(c) = s[i..].chars().next() {
+        match c {
+            '\\' => i += s[i + 1..].chars().next().map_or(0, char::len_utf8),
+            '`' | '$' if c == '`' || s[i + 1..].starts_with(['(', '{', '[']) => {
+                let end = if s[i + 1..].starts_with('{') {
+                    zeta_parse::quoted_part_end(&s[i..], encoding)
+                } else {
+                    zeta_parse::word_part_end(&s[i..], encoding)
+                };
+                i += end.map_err(|_| invalid())?;
+                continue;
+            }
+            '[' => brackets += 1,
+            '(' => parens += 1,
+            ')' => parens = parens.checked_sub(1).ok_or_else(invalid)?,
+            ']' if (brackets, parens) == (0, 0) => return Ok(i + 1),
+            ']' => brackets = brackets.checked_sub(1).ok_or_else(invalid)?,
+            _ => {}
+        }
+        i += c.len_utf8();
+    }
+    Err(invalid())
+}
+
 /// Length after the dollar of a `${..}` in double quotes.
 fn quoted_expansion_end(s: &str, encoding: zeta_parse::SourceEncoding) -> Result<usize> {
     // Most expansions hold nothing that could hide their brace.
@@ -600,15 +639,12 @@ fn quoted_expansion_end(s: &str, encoding: zeta_parse::SourceEncoding) -> Result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode<'a> {
+pub(super) enum Mode {
     Argument,
     Prompt,
     HereDoc,
     EvalArgument,
     Scalar,
-    /// The replacement of `:s` with the text it replaces, and whether the
-    /// expansion stands in double quotes.
-    ModifierReplacement(&'a [u8], bool),
     /// The word of a parameter expansion in double quotes: single quotes are
     /// ordinary characters and double quotes only group. In the text of a
     /// here-document (`here`) a backslash does not escape a double quote.
@@ -627,9 +663,9 @@ pub(super) enum Mode<'a> {
     Pattern,
 }
 
-impl Mode<'_> {
+impl Mode {
     fn operand(self, quoted: bool, evaluated: bool) -> Self {
-        if quoted || self == Mode::Arithmetic {
+        if quoted {
             Self::QuotedOperand {
                 here: matches!(
                     self,
@@ -1402,7 +1438,7 @@ impl Shell<'_> {
         &mut self,
         word: &str,
         fds: &Descriptors,
-        mode: Mode<'_>,
+        mode: Mode,
     ) -> Result<Vec<u8>> {
         let mut fields = self.fields(word, fds, mode)?.into_iter();
         let mut value = fields.next().map(|f| f.bytes).unwrap_or_default();
@@ -1714,6 +1750,7 @@ impl Shell<'_> {
             Mode::Pattern
                 | Mode::Prompt
                 | Mode::HereDoc
+                | Mode::Arithmetic
                 | Mode::EvalArgument
                 | Mode::EvalOperand
                 | Mode::QuotedModifier
@@ -1802,13 +1839,16 @@ impl Shell<'_> {
         let operand = match mode {
             Mode::QuotedOperand { here } => Some(!here),
             Mode::EvalOperand => Some(false),
-            Mode::ModifierReplacement(_, true) | Mode::QuotedModifier => Some(true),
+            Mode::QuotedModifier => Some(true),
             _ => None,
         };
         let mut grouped = false;
         let evaluated = matches!(mode, Mode::EvalArgument | Mode::EvalOperand);
-        let literal_quotes =
-            operand.is_some() || matches!(mode, Mode::Prompt | Mode::HereDoc | Mode::EvalArgument);
+        let literal_quotes = operand.is_some()
+            || matches!(
+                mode,
+                Mode::Prompt | Mode::HereDoc | Mode::Arithmetic | Mode::EvalArgument
+            );
         let mut quote = literal_quotes.then_some('"');
         let mut i = 0;
         while i < raw.len() {
@@ -1834,19 +1874,6 @@ impl Shell<'_> {
             i += c.len_utf8();
             let tail = &raw[i..];
             let field = fields.last_mut().unwrap();
-            // Only ampersands in the modifier source stand for the match.
-            // Bytes produced by an expansion or inserted here stay literal.
-            if let Mode::ModifierReplacement(matched, _) = mode {
-                if c == '&' {
-                    field.bytes.extend_from_slice(matched);
-                    continue;
-                }
-                if c == '\\' && tail.starts_with(['&', '\\']) {
-                    field.bytes.push(tail.as_bytes()[0]);
-                    i += 1;
-                    continue;
-                }
-            }
             if operand.is_some() && c == '"' {
                 grouped = !grouped;
                 continue;
@@ -1885,20 +1912,13 @@ impl Shell<'_> {
                 && (quote.is_none()
                     || tail.starts_with(['$', '`', '\\', '\n'])
                     || match operand {
-                        Some(_)
-                            if matches!(
-                                mode,
-                                Mode::ModifierReplacement(..) | Mode::QuotedModifier
-                            ) =>
-                        {
-                            true
-                        }
+                        Some(_) if mode == Mode::QuotedModifier => true,
                         Some(_) if grouped => tail.starts_with('"'),
                         Some(escaped_quote) => {
                             tail.starts_with('}') || escaped_quote && tail.starts_with('"')
                         }
                         None => {
-                            !matches!(mode, Mode::HereDoc | Mode::EvalArgument)
+                            !matches!(mode, Mode::HereDoc | Mode::Arithmetic | Mode::EvalArgument)
                                 && tail.starts_with('"')
                         }
                     })
@@ -1913,7 +1933,6 @@ impl Shell<'_> {
             }
             if c == '#'
                 && mode == Mode::Arithmetic
-                && quote.is_none()
                 && let Some(key) = tail.strip_prefix("#\\")
             {
                 let (number, used) = zeta_lex::heredoc::escaped_character(key, self.encoding)
@@ -2020,7 +2039,7 @@ impl Shell<'_> {
             {
                 let braced = tail.starts_with('{');
                 let (expr, n) = if braced {
-                    let n = if quote.is_some() || mode == Mode::Arithmetic {
+                    let n = if quote.is_some() {
                         quoted_expansion_end(&raw[i - 1..], self.encoding)?
                     } else {
                         balanced(tail, '{', '}')?
@@ -2040,7 +2059,7 @@ impl Shell<'_> {
                     let mut n = prefix + self.name_len(&tail[prefix..]);
                     if !self.options.contains_id(opt!("ksharrays")) {
                         if tail[n..].starts_with('[') {
-                            n += balanced(&tail[n..], '[', ']')?;
+                            n += subscript_end(&tail[n..], self.encoding)?;
                         }
                         // Unbraced $name:t is a history modifier. KSHARRAYS keeps
                         // the colon for ${name:offset}, which is in-brace only.
@@ -2342,66 +2361,86 @@ impl Shell<'_> {
         fds: &Descriptors,
         mode: PatternUse,
     ) -> Result<(Vec<u8>, &'s str)> {
-        if mode == PatternUse::Word {
-            return Ok((self.pattern_argument(raw, fds)?, ""));
-        }
-        let mut out = Vec::new();
-        let mut start = 0;
+        let PatternUse::Replacement { quoted } = mode else {
+            return Ok((
+                if mode == PatternUse::Word {
+                    self.pattern_argument(raw, fds)?
+                } else {
+                    self.subscript_pattern(raw, fds)?
+                },
+                "",
+            ));
+        };
         let mut end = 0;
         while end < raw.len() {
             let tail = &raw[end..];
-            if matches!(mode, PatternUse::Replacement { .. }) && tail.starts_with('/') {
+            if tail.starts_with('/') {
                 break;
             }
-            let quoted = tail.starts_with(['\'', '"', '\\']) || tail.starts_with("$'");
             if let Some(after) = tail.strip_prefix('$') {
                 let name = self.name_len(after);
                 if name > 0 && after[name..].starts_with('[') {
-                    end += 1 + name + balanced(&after[name..], '[', ']')?;
+                    end += 1 + name + subscript_end(&after[name..], self.encoding)?;
                     continue;
                 }
             }
-            // A double quote in a subscript pattern is key data, even when
-            // the enclosing double quotes have removed its escape.
-            if mode == PatternUse::Subscript && tail.starts_with('"') {
-                out.extend(self.scalar(&raw[start..end], fds)?);
-                out.push(b'"');
-                end += 1;
-                start = end;
-                continue;
-            }
-            if mode == (PatternUse::Replacement { quoted: true }) && tail.starts_with('\'') {
+            if quoted && tail.starts_with('\'') {
                 end += 1;
                 continue;
             }
-            let length = zeta_parse::word_part_end(tail, self.encoding)
+            end += zeta_parse::word_part_end(tail, self.encoding)
                 .map_err(|e| Fault::error(e.message))?;
-            if quoted && mode == PatternUse::Subscript {
-                if tail.starts_with("\\\"") {
-                    out.extend(self.scalar(&raw[start..end], fds)?);
-                    out.extend_from_slice(b"\\\\\"");
-                    start = end + length;
-                    end = start;
+        }
+        let pattern = self.pattern_argument(&raw[..end], fds)?;
+        Ok((pattern, raw[end..].strip_prefix('/').unwrap_or("")))
+    }
+
+    /// The pattern of a subscript that searches. It is expanded like text in
+    /// double quotes and its quotes are ordinary characters. A backslash
+    /// protects only what a pattern could give a meaning.
+    fn subscript_pattern(&mut self, raw: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+        let text = self.scalar_in_mode(raw, fds, Mode::HereDoc)?;
+        let mut out = Vec::with_capacity(text.len());
+        let mut bytes = text.into_iter().peekable();
+        while let Some(byte) = bytes.next() {
+            if byte == b'\\' {
+                out.push(b'\\');
+                match bytes.next_if(|b| br"\<>()|^#~[]*?=-!".contains(b)) {
+                    Some(next) => out.push(next),
+                    None => out.push(b'\\'),
+                }
+            } else {
+                out.push(byte);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The key of a subscript in double quotes without the backslashes in
+    /// front of its double quotes.
+    fn unescaped_quotes(&self, sub: &str) -> Result<String> {
+        let mut out = String::new();
+        let mut i = 0;
+        while let Some(c) = sub[i..].chars().next() {
+            let start = i;
+            i += match c {
+                '\\' if sub[i + 1..].starts_with('"') => {
+                    out.push('"');
+                    i += 2;
                     continue;
                 }
-                out.extend(self.scalar(&raw[start..end], fds)?);
-                for byte in self.scalar(&tail[..length], fds)? {
-                    if pattern::META.contains(&byte) && !tail.starts_with(r"\\") {
-                        out.push(b'\\');
-                    }
-                    out.push(byte);
+                '\\' => 1 + sub[i + 1..].chars().next().map_or(0, char::len_utf8),
+                '$' if sub[i + 1..].starts_with('(') => {
+                    zeta_parse::word_part_end(&sub[i..], self.encoding)
+                        .map_err(|e| Fault::error(e.message))?
                 }
-                start = end + length;
-            }
-            end += length;
+                c => c.len_utf8(),
+            };
+            out.push_str(&sub[start..i]);
         }
-        if matches!(mode, PatternUse::Replacement { .. }) {
-            out = self.pattern_argument(&raw[..end], fds)?;
-        } else {
-            out.extend(self.scalar(&raw[start..end], fds)?);
-        }
-        Ok((out, raw[end..].strip_prefix('/').unwrap_or("")))
+        Ok(out)
     }
+
     fn nofork(&mut self, expr: &str, quoted: bool, mode: Mode, fds: &Descriptors) -> Result<Data> {
         let split =
             !quoted && mode == Mode::Argument && self.options.contains_id(opt!("shwordsplit"));
@@ -2414,7 +2453,7 @@ impl Shell<'_> {
             let sub = &name[base.len()..];
             if !params::identifier(base)
                 || !expr[end..].starts_with(char::is_whitespace)
-                || !sub.is_empty() && balanced(sub, '[', ']').ok() != Some(sub.len())
+                || !sub.is_empty() && subscript_end(sub, self.encoding).ok() != Some(sub.len())
             {
                 return Err(Fault::error("bad substitution"));
             }
@@ -2597,8 +2636,7 @@ impl Shell<'_> {
         }
         let explicitly_quoted = quoted;
         let quoted = quoted || mode != Mode::Argument;
-        // Arithmetic is read like text in double quotes.
-        let quotes_stay = explicitly_quoted || mode == Mode::Arithmetic || syntax.evaluated;
+        let quotes_stay = explicitly_quoted || syntax.evaluated;
         let operand = mode.operand(explicitly_quoted, syntax.evaluated);
         let mut flags = String::new();
         let mut extended_match = false;
@@ -2848,6 +2886,12 @@ impl Shell<'_> {
                 .strip_prefix('"')
                 .ok_or_else(|| Fault::error("bad substitution"))?;
         }
+        // Only an unquoted `[]` can name the empty key.
+        if (quotes_stay || matches!(mode, Mode::Arithmetic | Mode::HereDoc))
+            && rest.starts_with("[]")
+        {
+            return Err(Fault::ends_list("invalid subscript"));
+        }
         if flags.contains('t')
             && !flags.contains(['P', '!'])
             && !(nested || command || length || exists)
@@ -2858,7 +2902,7 @@ impl Shell<'_> {
             let whole = format!("(t){name}");
             let mut text = self.parameter(&whole, quoted, mode, fds, &mut syntax, "")?;
             while rest.starts_with('[') {
-                let end = balanced(rest, '[', ']')?;
+                let end = subscript_end(rest, self.encoding)?;
                 text = self
                     .subscript(text, &rest[1..end - 1], fds)?
                     .unwrap_or_default();
@@ -2920,7 +2964,7 @@ impl Shell<'_> {
         let mut absent = Data::default();
         let mut value = if history_lookup {
             let sub = if rest.starts_with("[(") {
-                let end = balanced(rest, '[', ']')?;
+                let end = subscript_end(rest, self.encoding)?;
                 let sub = &rest[1..end - 1];
                 target = &expr[..n + end];
                 rest = &rest[end..];
@@ -2930,7 +2974,7 @@ impl Shell<'_> {
             };
             self.history_scan(sub, &flags, fds)?
         } else if keyed_table {
-            let end = balanced(rest, '[', ']')?;
+            let end = subscript_end(rest, self.encoding)?;
             let sub = &rest[1..end - 1];
             let literal = sub.strip_prefix("(e)").filter(|_| !flags.contains('k'));
             if literal.is_none() && (sub.starts_with('(') || matches!(sub, "*" | "@")) {
@@ -3069,7 +3113,7 @@ impl Shell<'_> {
                 }
                 if let Some(data @ (Data::Scalar(_) | Data::Array(_))) = data
                     && rest.starts_with('[')
-                    && let Some((sub, end)) = numeric_index(rest)?
+                    && let Some((sub, end)) = numeric_index(rest, self.encoding)?
                 {
                     indexed = true;
                     target = &expr[..n + end];
@@ -3108,21 +3152,17 @@ impl Shell<'_> {
             value = v.first().cloned().map(Data::Scalar);
         }
         while rest.starts_with('[') {
-            let end = balanced(rest, '[', ']')?;
+            let end = subscript_end(rest, self.encoding)?;
             let sub = &rest[1..end - 1];
-            // The surrounding double quotes consume one layer of escaping.
+            // The surrounding double quotes consume the escape of a double
+            // quote in a key.
             let unescaped;
             let sub = if explicitly_quoted
                 && matches!(value, Some(Data::Association(_)))
                 && sub.contains("\\\"")
+                && !subscript::searches(sub)
             {
-                // Keep nested lookups quoted until their own brackets have
-                // been parsed. An unescaped quote could hide the closing ].
-                unescaped = if sub.starts_with('$') {
-                    format!("\"{sub}\"")
-                } else {
-                    sub.replace("\\\"", "\"")
-                };
+                unescaped = self.unescaped_quotes(sub)?;
                 unescaped.as_str()
             } else {
                 sub
@@ -3136,7 +3176,7 @@ impl Shell<'_> {
                 && !sub.starts_with('(')
                 && let Some(Data::Association(map)) = &value
             {
-                let key = self.scalar(sub, fds)?;
+                let key = self.association_key(sub, fds)?;
                 map.get(&key).map(|v| {
                     // (kv) asks for both, and the key is known.
                     Data::Scalar(if flags.contains('v') { v.clone() } else { key })
@@ -3260,7 +3300,22 @@ impl Shell<'_> {
                     if words.len() <= 1 {
                         Data::Scalar(words.pop().unwrap_or_default())
                     } else {
+                        separate = true;
                         Data::Array(words)
+                    }
+                } else if matches!(kind, b'+' | b'-') {
+                    // The words of the default reach the flags as an array.
+                    let mode = if quotes_stay { operand } else { nested_mode };
+                    let mut words: Vec<_> = self
+                        .fields(&rest[op.len()..], fds, mode)?
+                        .into_iter()
+                        .map(|f| f.bytes)
+                        .collect();
+                    if words.len() > 1 {
+                        separate = true;
+                        Data::Array(words)
+                    } else {
+                        Data::Scalar(words.pop().unwrap_or_default())
                     }
                 } else {
                     Data::Scalar(self.scalar_in_mode(&rest[op.len()..], fds, operand)?)
@@ -3275,11 +3330,13 @@ impl Shell<'_> {
                     if self.jump.is_none() {
                         // eval swallows EndEval. An interactive ${name?} still
                         // ends the rest of the input line that called eval.
-                        self.jump = Some(if self.options.contains_id(opt!("interactive")) {
-                            Jump::EndInput
+                        if self.options.contains_id(opt!("interactive")) {
+                            self.jump = Some(Jump::EndInput);
+                        } else if self.subshell_level > 0 {
+                            self.exit_without_traps();
                         } else {
-                            Jump::Exit
-                        });
+                            self.exit_in_place();
+                        }
                     }
                     return Err(Fault::error(format!("{name}: {message}")));
                 }
@@ -3439,9 +3496,34 @@ impl Shell<'_> {
             && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '&')
         {
             // zsh reads a letter after the colon as a history-style modifier chain.
-            let array = matches!(data, Data::Array(_));
+            if explicitly_quoted && !separate && !length && !matches!(data, Data::Scalar(_)) {
+                data = Data::Scalar(data.fields().join(self.join_separator().as_slice()));
+            }
+            let mut array = matches!(data, Data::Array(_));
             let mut values = data.fields();
-            self.apply_modifiers(rest, &mut values, operand, fds)?;
+            // What a replacement inserts is expanded with the text around it,
+            // except in the one word that double quotes make.
+            let expands = !quotes_stay || syntax.nested || array && separate;
+            let active = (expands && rest.contains(['$', '`', '&'])).then(|| {
+                ('\u{e000}'..='\u{f8ff}')
+                    .find(|&c| {
+                        let text = c.to_string();
+                        !rest.contains(c)
+                            && !values
+                                .iter()
+                                .any(|v| v.windows(3).any(|v| v == text.as_bytes()))
+                    })
+                    .unwrap_or('\u{f8ff}')
+            });
+            self.apply_modifiers(rest, &mut values, operand, active, fds)?;
+            if let Some(active) = active {
+                let mut words = Vec::new();
+                for value in values {
+                    words.extend(self.replaced(value, active, quoted, fds)?);
+                }
+                values = words;
+                array |= values.len() > 1;
+            }
             data = if array {
                 Data::Array(values)
             } else {
@@ -3451,6 +3533,8 @@ impl Shell<'_> {
             let (off, len) = offset
                 .split_once(':')
                 .map_or((offset, None), |(o, l)| (o, Some(l)));
+            // Single quotes stay here without double quotes around them too.
+            let operand = if quotes_stay { operand } else { Mode::HereDoc };
             let off = self.scalar_in_mode(off, fds, operand)?;
             let mut offset = self.math(&String::from_utf8_lossy(&off))?.integer();
             let scalar = matches!(data, Data::Scalar(_));
@@ -4221,7 +4305,7 @@ impl Shell<'_> {
         let tail = &raw[end..];
         let mut name_end = end;
         let value = if tail.starts_with('[') {
-            let length = balanced(tail, '[', ']')?;
+            let length = subscript_end(tail, self.encoding)?;
             name_end += length;
             let index = &tail[1..length - 1];
             if matches!(k, "mapfile" | ".zle.sgr" | ".zle.esc")
@@ -4263,11 +4347,74 @@ impl Shell<'_> {
         decoded
     }
 
+    pub(super) fn part_end(&self, text: &str) -> Result<usize> {
+        zeta_parse::word_part_end(text, self.encoding).map_err(|e| Fault::error(e.message))
+    }
+
+    /// Expand what stands behind `active` in the result of a modifier. A name
+    /// goes on into the text that follows the replacement.
+    fn replaced(
+        &mut self,
+        value: Vec<u8>,
+        active: char,
+        quoted: bool,
+        fds: &Descriptors,
+    ) -> Result<Vec<Vec<u8>>> {
+        let source = zeta_parse::decode_source(&value);
+        let marker = active.to_string();
+        // Without valid UTF-8 the bytes of the marker are characters.
+        let marker = if source.contains(active) {
+            marker
+        } else {
+            marker.bytes().map(char::from).collect()
+        };
+        if !source.contains(&marker) {
+            drop(source);
+            return Ok(vec![value]);
+        }
+        let mut word = String::new();
+        let quote = |word: &mut String, text: &str| {
+            for c in text.chars() {
+                if !c.is_alphanumeric() && c != '_' {
+                    word.push_str(if c == '\n' { "$'\\n" } else { "\\" });
+                }
+                if c == '\n' {
+                    word.push('\'');
+                } else {
+                    word.push(c);
+                }
+            }
+        };
+        let mut parts = source.split(marker.as_str());
+        quote(&mut word, parts.next().unwrap_or_default());
+        for part in parts {
+            let after = part.strip_prefix('$').unwrap_or_default();
+            let end = if part.starts_with('`') || after.starts_with(['(', '{', '[']) {
+                self.part_end(part)?
+            } else {
+                let mut end = part.len() - after.len() + self.name_len(after);
+                if end > 1 && part[end..].starts_with('[') {
+                    end += subscript_end(&part[end..], self.encoding)?;
+                }
+                if end > 1 {
+                    end += unbraced_modifiers(&part[end..]);
+                }
+                end
+            };
+            word.push_str(&part[..end]);
+            quote(&mut word, &part[end..]);
+        }
+        let mode = if quoted { Mode::Scalar } else { Mode::Argument };
+        let (fields, _) = self.word_fields(&word, fds, mode, 0)?;
+        Ok(fields.into_iter().map(|field| field.bytes).collect())
+    }
+
     fn apply_modifiers(
         &mut self,
         mut rest: &str,
         values: &mut [Vec<u8>],
         operand: Mode,
+        active: Option<char>,
         fds: &Descriptors,
     ) -> Result<()> {
         let mut budget = FIELD_BYTES;
@@ -4321,7 +4468,7 @@ impl Shell<'_> {
             {
                 // Prepare the substitution once for an array. Even an empty
                 // array updates the expression reused by the next :s// or :&.
-                substitution.apply(self, values, fds, false)?;
+                substitution.apply(self, values, fds, false, active)?;
                 continue;
             }
             let mut transform = |v: &mut Vec<u8>| -> Result<()> {
@@ -4347,6 +4494,7 @@ impl Shell<'_> {
                             std::slice::from_mut(v),
                             fds,
                             false,
+                            active,
                         )?,
                         b'c' => {
                             if let Some(command) = self.command_parameter(v) {

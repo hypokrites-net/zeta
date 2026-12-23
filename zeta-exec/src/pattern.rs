@@ -1347,7 +1347,8 @@ impl Shell<'_> {
                     ((state.pos + base) as isize - 1).to_string().into_bytes(),
                 ),
             ] {
-                self.assign(name, Data::Scalar(value), false, fds)?;
+                self.assign(name, Data::Scalar(value), false, fds)
+                    .map_err(Fault::in_capture)?;
             }
         }
         if !state.groups.is_empty() {
@@ -1367,7 +1368,8 @@ impl Shell<'_> {
                 }
             }
             for (name, values) in [("match", matches), ("mbegin", begins), ("mend", ends)] {
-                self.assign(name, Data::Array(values), false, fds)?;
+                self.assign(name, Data::Array(values), false, fds)
+                    .map_err(Fault::in_capture)?;
             }
         }
         Ok(Some(state.pos))

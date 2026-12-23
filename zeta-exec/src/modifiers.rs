@@ -169,12 +169,82 @@ impl Substitution {
         self
     }
 
-    fn mode(&self) -> expansion::Mode<'static> {
+    fn mode(&self) -> expansion::Mode {
         if self.quoted {
             expansion::Mode::QuotedModifier
         } else {
             expansion::Mode::Scalar
         }
+    }
+
+    /// The text of one side without its quotes. As in zsh it is not expanded
+    /// here: in double quotes a dollar is an ordinary character, otherwise it
+    /// stands behind `active` and the result of the modifiers is expanded.
+    /// `matched` replaces the ampersands.
+    fn text(
+        &self,
+        shell: &Shell<'_>,
+        raw: &str,
+        matched: Option<&[u8]>,
+        active: Option<char>,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let (mut single, mut double) = (false, false);
+        let mut i = 0;
+        while let Some(c) = raw[i..].chars().next() {
+            let start = i;
+            i += c.len_utf8();
+            let mut part = &raw[start..i];
+            match c {
+                '\'' if single => {
+                    single = false;
+                    continue;
+                }
+                '&' if let Some(matched) = matched => {
+                    out.extend_from_slice(matched);
+                    continue;
+                }
+                '\\' if matched.is_some() && raw[i..].starts_with(['&', '\\']) => {
+                    part = &raw[i..i + 1];
+                    i += 1;
+                }
+                _ if single => {}
+                '\'' if !self.quoted && !double => {
+                    single = true;
+                    continue;
+                }
+                '"' => {
+                    double = !double;
+                    continue;
+                }
+                '\\' if double && !raw[i..].starts_with(['$', '`', '"', '\\']) => {}
+                '\\' => {
+                    let Some(next) = raw[i..].chars().next() else {
+                        break;
+                    };
+                    i += next.len_utf8();
+                    part = &raw[i - next.len_utf8()..i];
+                }
+                '$' if !self.quoted && !double && raw[i..].starts_with('\'') => {
+                    i = start + shell.part_end(&raw[start..])?;
+                    let text = &raw[start + 2..i - 1];
+                    out.extend(zeta_lex::heredoc::dollar_quoted_bytes(text, shell.encoding));
+                    continue;
+                }
+                '$' | '`' => {
+                    if let Some(active) = active {
+                        word::push(&mut out, active, shell.encoding);
+                    }
+                    if c == '`' || raw[i..].starts_with(['(', '{', '[']) {
+                        i = start + shell.part_end(&raw[start..])?;
+                        part = &raw[start..i];
+                    }
+                }
+                _ => {}
+            }
+            out.extend(word::bytes(part, shell.encoding));
+        }
+        Ok(out)
     }
 
     pub fn apply(
@@ -183,6 +253,7 @@ impl Substitution {
         fields: &mut [Vec<u8>],
         fds: &Descriptors,
         filename: bool,
+        active: Option<char>,
     ) -> Result<()> {
         let reuse = self.from.is_empty();
         let (to, force_pattern) = if self.again {
@@ -215,8 +286,10 @@ impl Substitution {
             source[prefix..].to_vec()
         } else if filename {
             word::bytes(&self.from[prefix..], shell.encoding)
-        } else {
+        } else if pattern {
             shell.scalar_in_mode(&self.from[prefix..], fds, self.mode())?
+        } else {
+            self.text(shell, &self.from[prefix..], None, None)?
         };
         lhs.extend_from_slice(&literal);
         shell.history.substitution = Some((lhs, word::bytes(&to, shell.encoding)));
@@ -229,7 +302,7 @@ impl Substitution {
                 shell,
                 field,
                 fds,
-                filename,
+                (filename, active),
                 (&to, &literal),
                 pat.as_ref().map(|p| (p, start, end)),
             )?;
@@ -242,7 +315,7 @@ impl Substitution {
         shell: &mut Shell<'_>,
         input: &mut Vec<u8>,
         fds: &Descriptors,
-        filename: bool,
+        (filename, active): (bool, Option<char>),
         (to, literal): (&str, &[u8]),
         pattern: Option<(&pattern::Pattern, bool, bool)>,
     ) -> Result<()> {
@@ -307,11 +380,7 @@ impl Substitution {
                     if let Some(replacement) = &filename_replacement {
                         out.extend_from_slice(replacement);
                     } else {
-                        out.extend(shell.scalar_in_mode(
-                            to,
-                            fds,
-                            expansion::Mode::ModifierReplacement(needle, self.quoted),
-                        )?);
+                        out.extend(self.text(shell, to, Some(needle), active)?);
                     }
                     rest = &rest[i + needle.len()..];
                     if !self.global {

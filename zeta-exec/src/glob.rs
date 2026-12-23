@@ -855,7 +855,7 @@ fn modify(
             }
             Modifier::Path(m, count) => path_modifier(&mut name, *m, *count, shell)?,
             Modifier::Substitute(sub) => {
-                sub.apply(shell, std::slice::from_mut(&mut name), fds, true)?;
+                sub.apply(shell, std::slice::from_mut(&mut name), fds, true, None)?;
             }
         }
     }

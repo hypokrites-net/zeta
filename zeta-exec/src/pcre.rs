@@ -258,7 +258,8 @@ impl Shell<'_> {
         if spans.is_empty() {
             return Ok(false);
         }
-        self.publish_captures(text, &spans, true, fds)?;
+        self.publish_captures(text, &spans, true, fds)
+            .map_err(Fault::in_capture)?;
         self.pcre_names(&code, text, &spans, ".pcre.match", fds)?;
         Ok(true)
     }

@@ -593,17 +593,16 @@ pub(super) fn subscript_range(sub: &str) -> Option<(&str, &str)> {
     if !sub.contains(',') {
         return None;
     }
-    let mut quote = None;
+    let mut command = false;
     let mut depth = 0usize;
     let mut chars = sub.char_indices();
     while let Some((i, c)) = chars.next() {
-        if c == '\\' && quote != Some('\'') {
+        if c == '\\' {
             chars.next();
-        } else if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() {
+        } else if c == '\x60' {
+            command = !command;
+        } else if !command {
             match c {
-                '\'' | '"' | '\x60' => quote = Some(c),
                 '[' | '{' | '(' => depth += 1,
                 ']' | '}' | ')' => depth = depth.saturating_sub(1),
                 ',' if depth == 0 => return Some((&sub[..i], &sub[i + 1..])),
@@ -1693,8 +1692,10 @@ impl Shell<'_> {
         }
         let mut p = self.variables.get(name).cloned().unwrap_or_else(|| {
             let env = self.environment.get(name);
+            let default: &[u8] = if name == "OPTIND" { b"1" } else { b"" };
+            let value = env.map_or(default, |s| s.as_encoded_bytes());
             Parameter {
-                data: Data::Scalar(env.map_or_else(Vec::new, |s| s.as_encoded_bytes().to_vec())),
+                data: Data::Scalar(value.to_vec()),
                 exported: env.is_some(),
                 ..Default::default()
             }
@@ -1779,6 +1780,7 @@ impl Shell<'_> {
                     return s.set_reference(n, data, s.current(n), fds);
                 }
                 s.assign_direct(&format!("{n}{}", &target[base.len()..]), data, append, fds)
+                    .map_err(Fault::of_assignment)
             });
         }
         let created = kind.is_some() && self.creates_global(base);
@@ -1792,7 +1794,8 @@ impl Shell<'_> {
                 fds,
             );
         }
-        self.assign_direct(target, data, append, fds)?;
+        self.assign_direct(target, data, append, fds)
+            .map_err(Fault::of_assignment)?;
         if created {
             self.warn_create_global(base, fds);
         }
@@ -2011,12 +2014,20 @@ impl Shell<'_> {
                 name,
                 Some(
                     sub.strip_suffix(']')
-                        .ok_or_else(|| Fault::error("invalid subscript"))?,
+                        .ok_or_else(|| Fault::ends_list(format!("not an identifier: {target}")))?,
                 ),
             )
         } else {
             (target, None)
         };
+        // The subscript has to end where the name does.
+        if index == Some("")
+            || index.is_some()
+                && expansion::subscript_end(&target[name.len()..], self.encoding).ok()
+                    != Some(target.len() - name.len())
+        {
+            return Err(Fault::ends_list(format!("not an identifier: {target}")));
+        }
         if index.is_none()
             && let Ok(i) = name.parse::<usize>()
         {
@@ -2045,7 +2056,7 @@ impl Shell<'_> {
             if readonly_special(name) {
                 self.abort_expansion();
             }
-            return Err(Fault::error(format!("not an identifier: {target}")));
+            return Err(Fault::ends_list(format!("not an identifier: {target}")));
         }
         if matches!(
             name,
@@ -2091,7 +2102,7 @@ impl Shell<'_> {
             }
             let pairs = data.fields();
             if !pairs.len().is_multiple_of(2) {
-                return Err(Fault::error(
+                return Err(Fault::ends_list(
                     "bad set of key/value pairs for associative array",
                 ));
             }
@@ -2121,7 +2132,7 @@ impl Shell<'_> {
             } else {
                 let pairs = data.fields();
                 if !pairs.len().is_multiple_of(2) {
-                    return Err(Fault::error(
+                    return Err(Fault::ends_list(
                         "bad set of key/value pairs for associative array",
                     ));
                 }
@@ -2337,7 +2348,7 @@ impl Shell<'_> {
             if let Data::Association(old) = &param.data {
                 let pairs = data.fields();
                 if !pairs.len().is_multiple_of(2) {
-                    return Err(Fault::error(
+                    return Err(Fault::ends_list(
                         "bad set of key/value pairs for associative array",
                     ));
                 }
@@ -2484,13 +2495,13 @@ impl Shell<'_> {
 
     /// The bounds of a plain numeric subscript, counted from zero.
     pub(super) fn indices(&mut self, sub: &str, len: usize) -> Result<(i64, i64)> {
-        let (first, last) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
-        if first.trim().is_empty() || last.is_some_and(|s| s.trim().is_empty()) {
+        if sub.is_empty() {
             return Err(Fault::error("invalid subscript"));
         }
+        let (first, last) = subscript_range(sub).map_or((sub, None), |(a, b)| (a, Some(b)));
         let ksh = self.options.contains_id(opt!("ksharrays"));
         let mut position = |expr: &str| -> Result<i64> {
-            let n = self.math(expr)?.integer();
+            let n = self.math_argument(expr)?.integer();
             Ok(if ksh && n >= 0 {
                 n.saturating_add(1)
             } else {
@@ -2506,31 +2517,39 @@ impl Shell<'_> {
         Ok((index(start), index(end)))
     }
     pub(super) fn association_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
-        // A subscript consumes escapes for paired delimiters and substitutions.
-        // Other escaped characters, including wildcards, keep their backslash.
-        if !sub.contains(['\\', '"']) || sub.starts_with('$') || sub.starts_with("\"$") {
-            return self.scalar(sub, fds);
+        // Quotes belong to the key. Only a backslash in front of a bracket
+        // goes; the rest is expanded like text in double quotes.
+        if !sub.contains('\\') {
+            return self.scalar_in_mode(sub, fds, expansion::Mode::HereDoc);
         }
-        let mut spelling = String::new();
-        let mut chars = sub.chars();
-        while let Some(c) = chars.next() {
-            if c == '"' {
-                spelling.push('\\');
-            }
-            spelling.push(c);
-            if c == '\\'
-                && let Some(next) = chars.next()
-            {
-                if !"[]{}()\\$\x60\n".contains(next) {
-                    spelling.push('\\');
+        let mut text = String::new();
+        let mut nested = 0usize;
+        let mut i = 0;
+        while let Some(c) = sub[i..].chars().next() {
+            let start = i;
+            i += c.len_utf8();
+            match c {
+                '\\' => {
+                    let next = sub[i..].chars().next();
+                    i += next.map_or(0, char::len_utf8);
+                    // Inside further brackets the backslash stays.
+                    if nested == 0 && next.is_some_and(|c| "[](){}".contains(c)) {
+                        text.push_str(&sub[start + 1..i]);
+                        continue;
+                    }
                 }
-                if next == '"' {
-                    spelling.push('\\');
+                '$' if sub[i..].starts_with('(') => {
+                    i = start
+                        + zeta_parse::word_part_end(&sub[start..], self.encoding)
+                            .map_err(|e| Fault::error(e.message))?;
                 }
-                spelling.push(next);
+                '[' => nested += 1,
+                ']' => nested = nested.saturating_sub(1),
+                _ => {}
             }
+            text.push_str(&sub[start..i]);
         }
-        self.scalar(&spelling, fds)
+        self.scalar_in_mode(&text, fds, expansion::Mode::HereDoc)
     }
 }
 
@@ -2555,18 +2574,21 @@ pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {
     {
         return bytes.to_vec();
     }
-    if bytes == b"'" {
-        return b"\\'".into();
+    if bytes.is_empty() {
+        return b"''".into();
     }
-    let mut out = vec![b'\''];
-    for &b in bytes {
-        if b == b'\'' {
-            out.extend(b"'\\''");
-        } else {
-            out.push(b);
+    // As quotedzputs writes it: without empty quotes beside a quote.
+    let mut out = Vec::new();
+    for (i, part) in bytes.split(|&b| b == b'\'').enumerate() {
+        if i > 0 {
+            out.extend(b"\\'");
+        }
+        if !part.is_empty() {
+            out.push(b'\'');
+            out.extend(part);
+            out.push(b'\'');
         }
     }
-    out.push(b'\'');
     out
 }
 impl Parameter {
