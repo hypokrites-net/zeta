@@ -176,11 +176,11 @@ fn unset_by_pattern_follows_references() {
 fn messages_show_control_characters_of_names() {
     let shown = r"a^[]0;b^G\n\tc";
     let name = r"n=$'a\e]0;b\a\n\tc'; ";
-    // The systems have their own words for a file that is not there.
+    // Windows has its own words for a name that no file can have.
     for (code, end) in [
         ("cd $n", format!(": {shown}\n")),
         ("print <$n", format!(": {shown}\n")),
-        ("$n", format!("zsh:1: command not found: {shown}\n")),
+        ("$n", format!(": {shown}\n")),
         (
             "print -r -- *$n",
             format!("zsh:1: no matches found: *{shown}\n"),
