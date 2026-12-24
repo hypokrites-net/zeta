@@ -6,6 +6,10 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 static PENDING: AtomicU32 = AtomicU32::new(0);
+/// Counts the interrupts, for the subshells that run in this process. Only
+/// the shell with the handlers takes them out of PENDING.
+static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+const INT: u32 = 1 << 2;
 #[cfg(unix)]
 pub(crate) fn clear_pending() {
     PENDING.store(0, Ordering::Relaxed);
@@ -16,6 +20,9 @@ pub(crate) fn pending() -> bool {
 
 pub(crate) fn queue(sig: i32) {
     if (1..32).contains(&sig) {
+        if 1 << sig == INT {
+            INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+        }
         PENDING.fetch_or(1 << sig, Ordering::Relaxed);
     }
 }
@@ -197,6 +204,79 @@ impl Shell<'_> {
         true
     }
 
+    /// The interrupts that a new subshell has nothing to do with, or None if
+    /// no shell of this process has handlers. One that is still pending counts.
+    pub(super) fn interrupts_before(&self) -> Option<u32> {
+        self.interrupts.or_else(|| {
+            self.host.as_ref().map(|_| {
+                let pending = PENDING.load(Ordering::Relaxed) & INT != 0;
+                INTERRUPTS
+                    .load(Ordering::Relaxed)
+                    .wrapping_sub(u32::from(pending))
+            })
+        })
+    }
+
+    pub(super) fn interrupt_waits(&self) -> bool {
+        self.interrupted() || self.host.is_some() && PENDING.load(Ordering::Relaxed) & INT != 0
+    }
+
+    fn interrupted(&self) -> bool {
+        self.interrupts
+            .is_some_and(|seen| seen != INTERRUPTS.load(Ordering::Relaxed))
+    }
+
+    /// ^C is for every process of the job, so for each subshell that zsh would
+    /// have forked. One without a trap ends; the shell around it finds the
+    /// interrupt still pending.
+    fn subshell_interrupt(&mut self, fds: &Descriptors) -> Option<i32> {
+        if !self.interrupted() || self.jump.is_some_and(Jump::exits) {
+            return None;
+        }
+        self.interrupts = Some(INTERRUPTS.load(Ordering::Relaxed));
+        if self.traps.get("INT").is_some_and(Vec::is_empty) {
+            return None;
+        }
+        // Src/exec.c, entersubsh: in an interactive shell a subshell does not
+        // take over TRAPINT. The shell calls it.
+        let trapped =
+            self.traps.contains_key("INT") || !self.options.contains_id(opt!("interactive"));
+        if !(trapped && self.run_trap("INT", fds, true)) {
+            self.interrupts = None;
+            self.last = 130;
+            self.exit_without_traps();
+        }
+        Some(2)
+    }
+
+    /// After a subshell that ran in this process. With job control only the
+    /// subshell gets ^C, so if it went on the shell goes on too.
+    pub(super) fn settle_interrupt(&self, before: Option<u32>, child: &Runtime) {
+        if self.host.is_some()
+            && self.options.contains_id(opt!("monitor"))
+            && self.options.contains_id(opt!("interactive"))
+            && child.interrupts.is_some()
+            && child.interrupts != before
+        {
+            PENDING.fetch_and(!INT, Ordering::Relaxed);
+        }
+    }
+
+    /// Src/jobs.c, update_job: a job with the terminal is in a process group
+    /// of its own, so the signals of the keys never reach the shell. When one
+    /// of them ended the job, the shell acts as if it had got it too.
+    fn job_interrupt(&mut self, fds: &Descriptors) -> Option<i32> {
+        let sig = self.job_interrupted.take()?;
+        let name = NAMES[sig as usize];
+        if self.jump.is_some() || self.traps.get(name).is_some_and(Vec::is_empty) {
+            return None;
+        }
+        if !self.run_trap(name, fds, true) {
+            self.jump = Some(Jump::TrapInterrupt);
+        }
+        Some(sig)
+    }
+
     pub(super) fn signal_pid(&self, fallback: u32) -> u32 {
         #[cfg(windows)]
         if let Some(target) = &self.signal_target {
@@ -213,20 +293,29 @@ impl Shell<'_> {
         self.host.is_some()
     }
 
+    /// Whether a builtin that waits has to look for signals meanwhile.
+    pub(super) fn interruptible(&self) -> bool {
+        self.polls_signals() || self.interrupts.is_some()
+    }
+
     pub(super) fn signal_ready(&self) -> bool {
+        if self.interrupted() {
+            return true;
+        }
         #[cfg(windows)]
         if self.signal_target.is_some() {
             return self.polls_signals();
         }
-        pending()
+        self.interrupts.is_none() && pending()
     }
 
     pub(super) fn child_environment(&self) -> platform::Environment {
         #[cfg(unix)]
         {
             let mut env = self.environment.clone();
-            env.ignore_interrupt = self.traps.get("INT").is_some_and(Vec::is_empty);
-            env.ignore_quit = self.traps.get("QUIT").is_some_and(Vec::is_empty);
+            env.ignored_signals = self.ignored_signals();
+            env.ignore_interrupt = env.ignored_signals & 1 << libc::SIGINT != 0;
+            env.ignore_quit = env.ignored_signals & 1 << libc::SIGQUIT != 0;
             for (&sig, ignore) in &mut env.substitution_dispositions {
                 *ignore = self
                     .traps
@@ -246,6 +335,35 @@ impl Shell<'_> {
             env
         }
     }
+    /// The signals that a command starts with as ignored: those with an empty
+    /// trap, and what the shell itself was started with. An interactive shell
+    /// starts its commands afresh (Src/init.c, init_signals), and a background
+    /// job is a subshell without traps.
+    #[cfg(unix)]
+    fn ignored_signals(&self) -> u32 {
+        let interactive = self.options.contains_id(opt!("interactive"));
+        let background =
+            self.environment.background_job && !self.options.contains_id(opt!("posixtraps"));
+        let mut ignored = if interactive || background {
+            0
+        } else {
+            self.environment.inherited_ignores
+        };
+        for (n, sig) in NAMES.iter().enumerate().skip(1) {
+            if let Some(body) = self.traps.get(sig) {
+                let kept = body.is_empty()
+                    && !background
+                    && !matches!(*sig, "CHLD" | "WINCH")
+                    // Src/exec.c, entersubsh.
+                    && !(interactive && *sig == "TERM");
+                ignored = ignored & !(1 << n) | u32::from(kept) << n;
+            } else if self.has_trap_function(sig) {
+                ignored &= !(1 << n);
+            }
+        }
+        // Job control's own signals always have their default action.
+        ignored & !(1 << libc::SIGTSTP | 1 << libc::SIGTTIN | 1 << libc::SIGTTOU)
+    }
     pub(super) fn initialize_signals(&self) -> io::Result<()> {
         for sig in [
             "QUIT", "INT", "TERM", "TSTP", "TTIN", "TTOU", "CHLD", "WINCH",
@@ -262,6 +380,7 @@ impl Shell<'_> {
         let Some(host) = self.process_host.take() else {
             return;
         };
+        self.interrupts = None;
         clear_pending();
         if self.options.contains_id(opt!("interactive")) {
             for sig in [libc::SIGINT, libc::SIGTERM] {
@@ -327,7 +446,8 @@ impl Shell<'_> {
                 }
             }
             let curses = self.curses_handles_signal(sig);
-            if (matches!(sig, "INT" | "QUIT") || curses)
+            // zsh keeps its own handlers for these two, whatever the trap.
+            if (!matches!(sig, "CHLD" | "WINCH") || curses)
                 && self.traps.get(sig).is_some_and(Vec::is_empty)
             {
                 host.ignore(n as i32)?;
@@ -340,6 +460,10 @@ impl Shell<'_> {
             {
                 host.ignore(n as i32)?;
             } else if interactive && matches!(sig, "INT" | "CHLD" | "WINCH") {
+                #[cfg(windows)]
+                if sig == "INT" {
+                    platform::heed_interrupts()?;
+                }
                 host.watch(n as i32)?;
             } else {
                 host.unwatch(n as i32);
@@ -374,7 +498,7 @@ impl Shell<'_> {
             {
                 return Ok(host.ignore(sig as i32)?);
             }
-            if matches!(name, "INT" | "QUIT") && ignored {
+            if ignored && !matches!(name, "CHLD" | "WINCH") {
                 host.ignore(sig as i32)?;
             } else {
                 host.watch(sig as i32)?;
@@ -681,6 +805,12 @@ impl Shell<'_> {
         PENDING.fetch_or(held, Ordering::Relaxed);
     }
     pub(super) fn pending_signals(&mut self, fds: &Descriptors) -> Option<i32> {
+        if let Some(sig) = self
+            .job_interrupt(fds)
+            .or_else(|| self.subshell_interrupt(fds))
+        {
+            return Some(sig);
+        }
         #[cfg(windows)]
         if let Some(target) = self.signal_target.clone() {
             let mut caught = None;
@@ -754,7 +884,7 @@ impl Shell<'_> {
                 let guarded = self.in_startup_files && self.options.contains_id(opt!("privileged"));
                 self.jump = Some(
                     if sig == "INT" && self.options.contains_id(opt!("interactive")) && !guarded {
-                        Jump::Return
+                        Jump::TrapInterrupt
                     } else {
                         Jump::Exit
                     },
@@ -932,8 +1062,8 @@ trap 'trace+=start$n; if (( ++n == 1 )); then kill -TERM $$; fi; trace+=end$n' T
         sh.options.insert_id(opt!("interactive"));
         for (startup, privileged, jump) in [
             (true, true, Jump::Exit),
-            (true, false, Jump::Return),
-            (false, true, Jump::Return),
+            (true, false, Jump::TrapInterrupt),
+            (false, true, Jump::TrapInterrupt),
         ] {
             sh.jump = None;
             sh.in_startup_files = startup;

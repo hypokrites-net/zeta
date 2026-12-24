@@ -367,7 +367,7 @@ impl Shell<'_> {
 
     /// The other threads of the process that evaluate nothing: they copy a
     /// pipe, wait for a job, or wait until this one has done its part.
-    fn threads(&self) -> usize {
+    pub(super) fn threads(&self) -> usize {
         self.helpers + self.crossed + self.persistent_relays.count() + jobs::reapers()
     }
 

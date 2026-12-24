@@ -272,6 +272,88 @@ impl<'a> Shell<'a> {
         Ok((platform::process_status(child.last), child.jump))
     }
 }
+#[cfg(target_os = "linux")]
+impl<'a> Shell<'a> {
+    /// With job control a subshell in the foreground is a job like any program:
+    /// ^C ends it with all it runs, and ^Z stops it. None where it has to run in
+    /// the shell's own process, because other threads are at work there.
+    pub(crate) fn foreground_subshell(
+        &mut self,
+        cmd: &'a Command<'a>,
+        body: &'a List<'a>,
+        fds: &Descriptors,
+    ) -> Option<Result<i32>> {
+        if !self.monitor_foreground() || !self.owns_process || self.editor.is_some() {
+            return None;
+        }
+        let ids = self.credentials.clone()?;
+        self.finish_standby_launches();
+        crate::commands::finish_searches();
+        if !ids.alone(self.threads()) {
+            return None;
+        }
+        platform::apply_deferred_terminal_modes();
+        // The subshell waits until it has the terminal, for its keys.
+        let (handed, hold) = io::pipe().ok()?;
+        let hold = std::cell::Cell::new(Some(hold));
+        let run = |child: &mut Self, fds: Descriptors| {
+            child.lead_job()?;
+            drop(hold.take());
+            Superjob::wait_subjob(handed);
+            child.last_command = crate::last_command(body)
+                .map(|cmd| (std::ptr::from_ref(cmd) as usize, child.subshell_level));
+            child.list(body, &fds);
+            child.dispatch_trap("EXIT", &fds);
+            Ok(child.close_redirections()?)
+        };
+        let child = self
+            .subshell(false)
+            .start_stage(&*ids, &mut None, fds.clone(), run)
+            .ok()?;
+        let child = platform::Child::leading_group(child);
+        let text = functions::job_command_text(cmd, &self.script.documents);
+        // The subshell itself is no compound command that stops half-way.
+        self.current_shell_depth -= 1;
+        let take = |pid| {
+            let tty = Foreground::take(pid);
+            drop(hold.take());
+            tty
+        };
+        let status = |_: &_, state| match state {
+            JobState::Stopped(sig) => 128 + sig,
+            _ => state.exit_status().unwrap_or(1),
+        };
+        let result = self.foreground_with(child, &text, Some(fds), take, status);
+        self.current_shell_depth += 1;
+        self.restore_frozen_tty();
+        Some(result.map_err(Into::into))
+    }
+
+    /// Go on as the first process of a job of its own.
+    fn lead_job(&mut self) -> Result<()> {
+        platform::lead_group()?;
+        self.owns_process = true;
+        if let Some(host) = &self.host {
+            let mut host = host.lock().unwrap();
+            for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                host.reset(sig)?;
+            }
+            // Src/exec.c, entersubsh: these end the subshell even if a trap
+            // function of the shell is there for them.
+            for (sig, name) in [
+                (libc::SIGINT, "INT"),
+                (libc::SIGQUIT, "QUIT"),
+                (libc::SIGTERM, "TERM"),
+            ] {
+                if !self.traps.contains_key(name) {
+                    host.reset(sig)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The file through which the last stage of a pipeline hands its variables back.
 fn state_file() -> io::Result<std::fs::File> {
     let mut file = temp::unnamed()?;
@@ -622,7 +704,10 @@ impl Shell<'_> {
         let mut child_fds = fds.clone();
         child_fds.insert(0, Some(Arc::new(input)));
         child_fds.insert(1, Some(Arc::new(output)));
-        let group = self.launch_pipeline(p, &child_fds)?;
+        self.environment.background_job = true;
+        let group = self.launch_pipeline(p, &child_fds);
+        self.environment.background_job = false;
+        let group = group?;
         if group.pid() == 0 {
             return Ok(group.statuses());
         }

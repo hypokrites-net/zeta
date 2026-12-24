@@ -178,7 +178,7 @@ impl Shell<'_> {
                 }
                 return Ok(0);
             }
-            if self.polls_signals() && self.signal_ready() {
+            if self.interruptible() && self.signal_ready() {
                 self.pending_signals(fds);
                 if self.jump.is_some() {
                     return Ok(self.last);

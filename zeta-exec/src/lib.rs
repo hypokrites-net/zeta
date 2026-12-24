@@ -624,6 +624,11 @@ struct Runtime {
     /// The signal handlers of the process that a subshell runs in.
     #[cfg(unix)]
     process_host: Option<signals::Host>,
+    /// The interrupts this subshell has seen, if it runs in a shell's process
+    /// without handlers of its own.
+    interrupts: Option<u32>,
+    /// SIGINT or SIGQUIT ended the job that had the terminal.
+    job_interrupted: Option<i32>,
     in_startup_files: bool,
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
@@ -635,6 +640,8 @@ struct Runtime {
     active_traps: u64,
     replaced: bool,
     owns_process: bool,
+    /// The command that this process ends with, and the subshell it is in.
+    last_command: Option<(usize, u32)>,
     /// The IDs this shell may change. None in a shell inside another program.
     credentials: Option<Arc<dyn privileges::Credentials>>,
     isolation: privileges::Isolation,
@@ -1225,6 +1232,24 @@ fn condition_after_error(cond: &Condition<'_>) -> bool {
     }
 }
 
+/// The command that a list ends with, if nothing else depends on its end.
+fn last_command<'a>(mut list: &'a List<'a>) -> Option<&'a Command<'a>> {
+    loop {
+        let item = list.last()?;
+        let pipe = item.rest.last().map_or(&item.first, |(_, p)| p);
+        let [last] = pipe.commands.as_slice() else {
+            return None;
+        };
+        if item.end != Terminator::Sync || pipe.prefix.is_some() {
+            return None;
+        }
+        match &last.form {
+            Form::Group(body) if last.redirections.is_empty() => list = body,
+            _ => return Some(last),
+        }
+    }
+}
+
 // A final external command in -c can replace the shell, including through
 // final groups and subshells. A pipeline or pending command needs a parent.
 fn ends_command_string(mut list: &List<'_>, cmd: &Command<'_>) -> bool {
@@ -1417,6 +1442,8 @@ fn runtime_from_environment(
         host: None,
         #[cfg(unix)]
         process_host: None,
+        interrupts: None,
+        job_interrupted: None,
         in_startup_files: false,
         #[cfg(windows)]
         signal_target: None,
@@ -1428,6 +1455,7 @@ fn runtime_from_environment(
         active_traps: 0,
         replaced: false,
         owns_process: false,
+        last_command: None,
         credentials: None,
         isolation: Default::default(),
         username: Default::default(),
@@ -1608,6 +1636,7 @@ impl<'a> Shell<'a> {
         {
             child.process_host = child.host.take().or(child.process_host.take());
         }
+        child.interrupts = self.interrupts_before();
         child.host = None;
         #[cfg(windows)]
         {
@@ -1633,9 +1662,14 @@ impl<'a> Shell<'a> {
         if keep_traps {
             child.traps.remove("EXIT");
         } else {
+            let posix = self.options.contains_id(opt!("posixtraps"));
             child
                 .traps
-                .retain_by(|sig, _| sig == "ZERR" || sig == "DEBUG");
+                .retain_by(|sig, body| jobs::substitution_trap(sig, body, posix));
+            #[cfg(unix)]
+            {
+                child.environment.inherited_ignores = 0;
+            }
         }
         child.functions.remove(b"TRAPEXIT".as_slice());
         child.options.remove_id(opt!("monitor"));
@@ -2098,7 +2132,8 @@ impl<'a> Shell<'a> {
     /// a command that returned 0.
     fn loop_body(&mut self, body: &'a List<'a>, fds: &mut Descriptors) -> i32 {
         let code = self.list_in_place(body, fds);
-        if self.jump.is_some_and(Jump::is_expansion_error) {
+        if self.jump.is_some_and(Jump::is_expansion_error) && self.jump != Some(Jump::TrapInterrupt)
+        {
             1
         } else {
             code
@@ -2241,7 +2276,12 @@ impl<'a> Shell<'a> {
                             && self.options.contains_id(opt!("errexit"))
                             && matches!(
                                 self.jump,
-                                None | Some(Jump::Return | Jump::Funcnest | Jump::EndEval)
+                                None | Some(
+                                    Jump::Return
+                                        | Jump::Funcnest
+                                        | Jump::EndEval
+                                        | Jump::TrapInterrupt
+                                )
                             )
                         {
                             if funcnest && let Some(status) = self.explicit_exit_status {
@@ -2459,7 +2499,10 @@ impl<'a> Shell<'a> {
         }
         self.last = if self.jump == Some(Jump::Unsupported) {
             1
-        } else if pipe.prefix == Some(Prefix::Not) && self.jump.is_none() {
+        } else if pipe.prefix == Some(Prefix::Not)
+            && self.jump.is_none()
+            && self.job_interrupted.is_none()
+        {
             i32::from(last == 0)
         } else {
             last
@@ -2602,6 +2645,14 @@ impl<'a> Shell<'a> {
             self.options.contains_id(opt!("beep")),
             self.options.contains_id(opt!("rmstarwait")),
         )?)
+    }
+
+    /// Whether nothing is left to do in this process after `cmd`, so that the
+    /// command can take its place and get the signals of the keys alone.
+    fn ends_process(&self, cmd: &Command<'_>) -> bool {
+        self.last_command == Some((std::ptr::from_ref(cmd) as usize, self.subshell_level))
+            && self.calls == self.fork_calls
+            && !self.has_any_traps()
     }
 
     /// End the shell at once: of the functions left behind only the innermost
@@ -2780,6 +2831,10 @@ impl<'a> Shell<'a> {
                 _ => None,
             };
             self.math_notices(&io.fds);
+            // ^C in a substitution is for the command around it too.
+            if self.interrupt_waits() {
+                self.pending_signals(&io.fds);
+            }
             if self.jump.is_some_and(Jump::ends_command) {
                 return Ok(Stage::Finished(self.last));
             }
@@ -3130,12 +3185,22 @@ impl<'a> Shell<'a> {
         match &cmd.form {
             Form::Group(body) => Ok(self.list_in_place(body, fds)),
             Form::Subshell(body) => {
+                #[cfg(target_os = "linux")]
+                if let Some(result) = self.foreground_subshell(cmd, body, fds) {
+                    return result;
+                }
                 let mut child = self.subshell(false);
+                if self.ends_process(cmd) {
+                    child.last_command = last_command(body)
+                        .map(|cmd| (std::ptr::from_ref(cmd) as usize, child.subshell_level));
+                }
+                let before = child.interrupts;
                 child.contain(fds, |child| {
                     child.list(body, fds);
                     child.dispatch_trap("EXIT", fds);
                     Ok(child.close_redirections()?)
                 })?;
+                self.settle_interrupt(before, &child);
                 let code = child.last;
                 if child.jump == Some(Jump::Unsupported) {
                     self.jump = child.jump;
@@ -3187,7 +3252,8 @@ impl<'a> Shell<'a> {
                 loop {
                     let code = self.condition_list(condition, fds);
                     if self.jump.is_some() {
-                        let error = self.jump.is_some_and(Jump::is_expansion_error);
+                        let error = self.jump.is_some_and(Jump::is_expansion_error)
+                            && self.jump != Some(Jump::TrapInterrupt);
                         if self.leave_loop() {
                             return Ok(if error && !*until { result } else { code });
                         }
@@ -3447,15 +3513,22 @@ impl<'a> Shell<'a> {
                 let mut jump = self.jump.take();
                 let interrupted = jump == Some(Jump::TrapInterrupt);
                 let error = jump.is_some_and(Jump::is_expansion_error) && !interrupted;
-                let saved_error = self.snapshot("TRY_BLOCK_ERROR");
-                self.variables.insert(
-                    "TRY_BLOCK_ERROR".into(),
-                    Parameter {
-                        data: Data::Scalar(if error { b"1" } else { b"0" }.to_vec()),
-                        number: params::Numeric::Integer(10),
-                        ..Default::default()
-                    },
-                );
+                let saved = [
+                    ("TRY_BLOCK_ERROR", error),
+                    ("TRY_BLOCK_INTERRUPT", interrupted),
+                ]
+                .map(|(name, set)| {
+                    let saved = self.snapshot(name);
+                    self.variables.insert(
+                        name.into(),
+                        Parameter {
+                            data: Data::Scalar(if set { b"1" } else { b"0" }.to_vec()),
+                            number: params::Numeric::Integer(10),
+                            ..Default::default()
+                        },
+                    );
+                    (name, saved)
+                });
                 // The block fails with an error even when the command that met
                 // it returned 0. The cleanup still sees that status.
                 if error && code == 0 {
@@ -3469,19 +3542,20 @@ impl<'a> Shell<'a> {
                 }
                 let cleanup_status = self.list_in_place(cleanup, fds);
                 self.cleanup_status = outer_pending;
-                if error
-                    && self
-                        .get("TRY_BLOCK_ERROR")
-                        .is_none_or(|value| value.scalar() == b"0")
+                let mut cleared = |name| self.get(name).is_none_or(|value| value.scalar() == b"0");
+                if error && cleared("TRY_BLOCK_ERROR")
+                    || interrupted && cleared("TRY_BLOCK_INTERRUPT")
                 {
                     jump = (jump == Some(Jump::TrapReturn)).then_some(Jump::Return);
                 }
-                self.restore_one("TRY_BLOCK_ERROR", saved_error);
+                for (name, saved) in saved {
+                    self.restore_one(name, saved);
+                }
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
                 }
                 // An error that the cleanup did not clear outlives its `return`.
-                if interrupted || error && jump.is_some() {
+                if (interrupted || error) && jump.is_some() {
                     self.jump = jump;
                     return Ok(code);
                 }
@@ -3558,6 +3632,11 @@ impl<'a> Shell<'a> {
                         let mut line = vec![];
                         let mut ch = [0u8];
                         loop {
+                            let ready = self.input_within(input, 0, std::time::Duration::MAX, fds);
+                            if self.jump.is_some() {
+                                return Ok(self.last);
+                            }
+                            ready?;
                             if std::io::Read::read(&mut input, &mut ch)? == 0 {
                                 if line.is_empty() {
                                     self.assign("REPLY", Data::default(), false, fds)?;
@@ -4186,6 +4265,7 @@ impl<'a> Shell<'a> {
                     exec.unwrap_or(&builtins::ExecOptions {
                         login: precommand == Some("-"),
                         default_path,
+                        replace: context.is_some_and(|cmd| self.ends_process(cmd)),
                         ..Default::default()
                     }),
                     context,

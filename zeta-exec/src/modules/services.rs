@@ -1896,11 +1896,7 @@ impl Shell<'_> {
                 let read = (|| -> io::Result<Option<usize>> {
                     let mut file = platform::file(fds, input)?;
                     if let Some(t) = timeout
-                        && !if self.modules.sockets.contains_key(&input) {
-                            platform::socket::ready(file, t)?
-                        } else {
-                            platform::ready(file, t)?
-                        }
+                        && !self.input_within(file, input, t, fds)?
                     {
                         return Ok(None);
                     }
@@ -1908,6 +1904,7 @@ impl Shell<'_> {
                 })();
                 match read {
                     Ok(None) => return Ok(4),
+                    Err(_) if self.jump.is_some() => return Ok(self.last),
                     Err(e) => {
                         status = self.io_failure(e);
                         -1
@@ -1968,6 +1965,42 @@ impl Shell<'_> {
             self.assign(p, scalar(n), false, fds)?;
         }
         Ok(status)
+    }
+
+    /// Wait for input. A signal runs its trap meanwhile and the wait goes on,
+    /// unless the trap or an interrupt ends the command.
+    pub(crate) fn input_within(
+        &mut self,
+        file: &std::fs::File,
+        fd: i32,
+        time: std::time::Duration,
+        fds: &Descriptors,
+    ) -> io::Result<bool> {
+        let start = std::time::Instant::now();
+        loop {
+            if self.interruptible() && self.signal_ready() {
+                self.pending_signals(fds);
+                if self.jump.is_some() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            let left = time.saturating_sub(start.elapsed());
+            let step = if self.interruptible() {
+                left.min(std::time::Duration::from_millis(25))
+            } else {
+                left
+            };
+            let ready = if self.modules.sockets.contains_key(&fd) {
+                platform::socket::ready(file, step)
+            } else {
+                platform::ready(file, step)
+            };
+            match ready {
+                Ok(false) if left > step => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                ready => return ready,
+            }
+        }
     }
 
     fn io_failure(&mut self, e: io::Error) -> i32 {

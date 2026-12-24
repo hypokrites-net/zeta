@@ -2284,7 +2284,11 @@ fn perform<T: Terminal>(
     decoder.signal_aware = shell.host.is_some();
     let signal = crate::signals::pending();
     shell.pending_signals(fds);
-    if shell.jump == Some(Jump::Return) {
+    // The status of a trap function, too, ends the line and nothing after it.
+    if matches!(
+        shell.jump,
+        Some(Jump::Return | Jump::TrapReturn | Jump::EvalTrapReturn | Jump::TrapInterrupt)
+    ) {
         shell.jump = None;
         shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
         return Ok(true);
@@ -2681,6 +2685,7 @@ fn perform<T: Terminal>(
     e.record_keys(&w);
     if w == "send-break" && e.keys == [3] {
         shell.dispatch_trap("INT", fds);
+        shell.end_line();
     }
     if matches!(
         w.trim_start_matches('.'),

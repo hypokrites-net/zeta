@@ -115,6 +115,7 @@ impl WorkerLaunch {
         let mut env = sh.child_environment();
         #[cfg(unix)]
         if substitution {
+            env.ignored_signals = 0;
             env.substitution_dispositions = substitution_dispositions(sh);
             env.ignore_interrupt =
                 async_substitution || state.ignored.iter().any(|sig| sig == "INT");
@@ -262,7 +263,7 @@ fn spawn_with_packet<T>(
 
 // zsh entersubsh resets list traps through SIGCOUNT. POSIXTRAPS preserves
 // explicit ignores, and the shell-only ZERR and DEBUG lie above SIGCOUNT.
-fn substitution_trap(name: &str, body: &[u8], posix: bool) -> bool {
+pub(super) fn substitution_trap(name: &str, body: &[u8], posix: bool) -> bool {
     matches!(name, "ZERR" | "DEBUG") || posix && body.is_empty()
 }
 
@@ -302,6 +303,8 @@ fn worker_ignores<'s>(sh: &'s Shell<'_>, substitution: bool) -> impl Iterator<It
                     substitution_trap(name, body, posix)
                 } else {
                     matches!(name.as_str(), "INT" | "QUIT")
+                        || (posix || !sh.environment.background_job)
+                            && !matches!(name.as_str(), "EXIT" | "CHLD" | "WINCH")
                 }
         })
         .map(|(name, _)| name)
@@ -2278,6 +2281,7 @@ impl Shell<'_> {
                     child.explicit_exit_status = None;
                     let posix = child.options.contains_id(opt!("posixtraps"));
                     child.environment.substitution_dispositions = substitution_dispositions(self);
+                    child.environment.inherited_ignores = 0;
                     child
                         .traps
                         .retain_by(|name, body| substitution_trap(name, body, posix));
@@ -2472,8 +2476,10 @@ impl Shell<'_> {
     /// Start a background job. BG_NICE lowers the priority of its processes.
     pub(super) fn background(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
         self.environment.lower_priority = self.options.contains_id(opt!("bgnice"));
+        self.environment.background_job = true;
         let result = self.background_job(item, fds);
         self.environment.lower_priority = false;
+        self.environment.background_job = false;
         result
     }
     fn background_job(&mut self, item: &ListItem<'_>, fds: &Descriptors) -> Result<()> {
@@ -2619,6 +2625,13 @@ impl Shell<'_> {
                     thread::sleep(Duration::from_millis(5));
                 }
             } else {
+                // The program is in the group of a shell that ^Z does not stop.
+                #[cfg(unix)]
+                if let Some(host) = self.host.as_ref().or(self.process_host.as_ref())
+                    && host.lock().unwrap().ignores(libc::SIGTSTP)
+                {
+                    child.outlast_stops();
+                }
                 child.wait_usage(true).and_then(|outcome| {
                     outcome.ok_or_else(|| io::Error::other("invalid process wait result"))
                 })
@@ -2662,6 +2675,7 @@ impl Shell<'_> {
             // (`kill -TSTP 0` in a quick child), as zsh's child takes the
             // terminal itself before it runs.
             let mut woken = false;
+            let mut nap = Duration::from_micros(200);
             loop {
                 if let Some(
                     state @ (JobState::Done(_) | JobState::Signaled(_) | JobState::Stopped(_)),
@@ -2678,7 +2692,8 @@ impl Shell<'_> {
                     if self.signal_ready() {
                         self.foreground_signals(fds);
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(nap);
+                    nap = (nap * 2).min(Duration::from_millis(5));
                 }
             }
         })();
@@ -2768,8 +2783,13 @@ impl Shell<'_> {
                 t.save(self.jobs.entries.get_mut(&new).unwrap())?;
             }
             id = Some(new);
-        } else if let Some(t) = &mut tty {
-            t.adopt();
+        } else {
+            if let Some(t) = &mut tty
+                && matches!(state, JobState::Done(_))
+            {
+                t.adopt();
+            }
+            self.job_ended(leader, &stages, state);
         }
         if let Some(fds) = trap_fds {
             self.foreground_notice(fds, id, leader, stages, state)?;
@@ -2783,6 +2803,16 @@ impl Shell<'_> {
             self.refresh_window();
         }
         Ok(value)
+    }
+    /// The process that leads the job tells how a key ended it.
+    fn job_ended(&mut self, leader: u32, stages: &[platform::JobStage], state: JobState) {
+        let state = stages
+            .iter()
+            .find(|stage| stage.pid == leader)
+            .map_or(state, |stage| stage.state);
+        if let JobState::Signaled(sig @ (2 | 3)) = state {
+            self.job_interrupted = Some(sig);
+        }
     }
     // The terminal width printjob fits a line of processes into.
     fn columns(&self) -> usize {
@@ -3156,6 +3186,8 @@ impl Shell<'_> {
                         && self.options.contains_id(opt!("monitor"))
                         && state.exit_status().is_none()
                     {
+                        // No child starts here that would bring them back.
+                        platform::user_terminal_modes();
                         take(job.pid)?
                     } else {
                         None
@@ -3176,21 +3208,33 @@ impl Shell<'_> {
                     loop {
                         match job.state(false)? {
                             JobState::Running => {
-                                if let Some(sig) = self.pending_signals(fds) {
-                                    return Ok(128 + sig);
-                                }
-                                if self.jump.is_some() {
-                                    return Ok(self.last);
+                                if tty.is_some() {
+                                    // The job keeps the terminal until it ends.
+                                    if self.signal_ready() {
+                                        self.foreground_signals(fds);
+                                    }
+                                } else {
+                                    if let Some(sig) = self.pending_signals(fds) {
+                                        return Ok(128 + sig);
+                                    }
+                                    if self.jump.is_some() {
+                                        return Ok(self.last);
+                                    }
                                 }
                                 thread::sleep(Duration::from_millis(5));
                             }
                             finished @ (JobState::Done(_) | JobState::Signaled(_)) => {
-                                if let Some(t) = &mut tty {
+                                if let Some(t) = &mut tty
+                                    && matches!(finished, JobState::Done(_))
+                                {
                                     t.adopt();
                                 }
                                 if name == "wait" {
                                     self.report_jobs(fds, false);
                                 } else {
+                                    if tty.is_some() {
+                                        self.job_ended(job.pid, &job.stages(), finished);
+                                    }
                                     self.foreground_notice(
                                         fds,
                                         Some(id),
@@ -3967,10 +4011,12 @@ mod tests {
                     expected.push_str("\nzsh: suspended  filter\n");
                     assert_eq!(result.unwrap(), 148);
                 } else {
-                    // The job ended: its terminal modes stay (update_job).
-                    trace.push("adopt");
+                    // The job ended: its terminal modes stay (update_job),
+                    // unless something killed it.
                     if state == Signaled(1) {
                         expected.push_str("zsh: hangup     filter\n");
+                    } else {
+                        trace.push("adopt");
                     }
                     assert_eq!(result.unwrap(), state.exit_status().unwrap());
                     assert_eq!(sh.jobs.count(), 0);
@@ -4477,11 +4523,8 @@ mod tests {
     fn foreground_job_keeps_its_modes_only_when_it_ended() {
         for (first, outcome, trace) in [
             (Done(0), Done(0), vec!["take", "adopt", "restore shell"]),
-            (
-                Signaled(15),
-                Signaled(15),
-                vec!["take", "adopt", "restore shell"],
-            ),
+            // What a killed program left is no use to the next one.
+            (Signaled(15), Signaled(15), vec!["take", "restore shell"]),
             // A stop of its own, even before the handoff, is reported as is.
             (
                 Stopped(20),

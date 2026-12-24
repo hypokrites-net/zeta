@@ -379,9 +379,11 @@ fn refresh_expired_stamps(directories: &[Directory]) {
     if expired.is_empty() {
         return;
     }
+    let search = Search::start();
     let spawned = std::thread::Builder::new()
         .name("zeta-path-stamps".into())
         .spawn(move || {
+            let _search = search;
             for (path, stamp, verified) in expired {
                 let unchanged = match platform::directory_stamp(&path) {
                     Ok(now) => stamp.is_some_and(|stamp| now == Some(stamp)),
@@ -617,6 +619,35 @@ impl Table {
         entries
     }
 }
+/// A thread that looks through PATH for the editor.
+#[cfg(target_os = "linux")]
+struct Search;
+#[cfg(target_os = "linux")]
+static SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+impl Search {
+    fn start() -> Self {
+        SEARCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for Search {
+    fn drop(&mut self) {
+        SEARCHES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+/// Give those threads the time to end that a slow PATH, as the Windows
+/// folders under WSL, takes: a fork needs the shell to be its only thread.
+#[cfg(target_os = "linux")]
+pub(super) fn finish_searches() {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while SEARCHES.load(std::sync::atomic::Ordering::SeqCst) != 0
+        && std::time::Instant::now() < until
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
 // Publish only over the same version; leave explicit hashes and live hits alone.
 fn publish(cache: &Mutex<Option<Table>>, original: &Shared<Vec<Directory>>, snapshot: Table) {
     if Arc::ptr_eq(&original.0, &snapshot.directories.0) {
@@ -727,9 +758,13 @@ impl Shell<'_> {
         let cache = self.command_cache.0.clone();
         let cx = ScanContext::new(self);
         let (started, ready) = std::sync::mpsc::sync_channel(0);
+        #[cfg(target_os = "linux")]
+        let search = Search::start();
         let spawned = std::thread::Builder::new()
             .name("zeta-path-prefetch".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                let _search = search;
                 let Ok(_fill) = cache.1.try_lock() else {
                     let _ = started.send(());
                     return;

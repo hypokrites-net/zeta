@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: 0BSD
+//! What ^C, ^Z and fg do in an interactive shell, typed at a terminal. The
+//! expected text is zsh 5.9.3's: set ZETA_ORACLE_ZSH to a zsh to run the same
+//! cases with it.
+//!
+//! A line prints `u''p`, `N$((1+1))` and the like, so that the text a test
+//! waits for (`up`, `N2`) is never the terminal's echo of the typed line.
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, Read, Write},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+fn oracle() -> Option<OsString> {
+    std::env::var_os("ZETA_ORACLE_ZSH")
+}
+
+fn shell() -> OsString {
+    oracle().unwrap_or_else(|| env!("CARGO_BIN_EXE_zeta").into())
+}
+
+struct Terminal<'a> {
+    input: &'a mut File,
+    output: Arc<Mutex<String>>,
+    #[cfg(unix)]
+    home: &'a std::path::Path,
+    /// The text before this place has been waited for.
+    seen: usize,
+}
+
+impl Terminal<'_> {
+    fn keys(&mut self, keys: &str) -> io::Result<()> {
+        self.input.write_all(keys.as_bytes())
+    }
+
+    /// Press `key` when what has just printed something has the terminal: the
+    /// shell gives it to a program right after its start.
+    fn key(&mut self, key: &str) -> io::Result<()> {
+        std::thread::sleep(Duration::from_millis(100));
+        self.keys(key)
+    }
+
+    fn line(&mut self, line: &str) -> io::Result<()> {
+        self.keys(line)?;
+        self.keys("\r")
+    }
+
+    /// Wait for `text` and return what came before it.
+    fn until(&mut self, text: &str) -> io::Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            {
+                let output = self.output.lock().unwrap();
+                if let Some(at) = output[self.seen..].find(text) {
+                    let before = output[self.seen..self.seen + at].to_owned();
+                    self.seen += at + text.len();
+                    return Ok(before);
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other(format!("no {text:?} in {output:?}")));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Type `line`, press `key` once it has printed `up`, and return what is
+    /// printed from there up to the status of the line, asked for at the next
+    /// prompt: the key and what it interrupts may discard waiting input.
+    fn press(&mut self, line: &str, key: &str) -> io::Result<String> {
+        self.line(line)?;
+        self.until("up")?;
+        self.key(key)?;
+        let mut text = self.until("R> ")?;
+        text.push_str(&self.status()?);
+        Ok(text)
+    }
+
+    fn status(&mut self) -> io::Result<String> {
+        self.line("print -r -- s''t=$?.")?;
+        let mut text = self.until("st=")?;
+        text.push_str("st=");
+        text.push_str(&self.until(".")?);
+        Ok(text)
+    }
+}
+
+/// Run an interactive shell at a terminal of its own, below a new folder.
+fn session(options: &[&str], drive: impl FnOnce(&mut Terminal) -> io::Result<()>) {
+    let home = tempfile::tempdir().unwrap();
+    let mut args = vec![OsStr::new("-f"), OsStr::new("-i")];
+    args.extend(options.iter().map(OsStr::new));
+    let path = home.path().as_os_str();
+    zeta_exec::drive_pty_with_args(
+        &shell(),
+        &args,
+        home.path(),
+        &[
+            ("HOME", Some(path)),
+            ("ZDOTDIR", Some(path)),
+            ("HISTFILE", None),
+            ("SHELL_UNDER_TEST", Some(&shell())),
+            ("TERM", Some(OsStr::new("xterm"))),
+        ],
+        |mut reader, input| {
+            let output = Arc::new(Mutex::new(String::new()));
+            let written = Arc::clone(&output);
+            std::thread::spawn(move || {
+                let mut bytes = [0; 4096];
+                // Linux returns EIO at slave close.
+                while let Ok(length @ 1..) = reader.read(&mut bytes) {
+                    let text = String::from_utf8_lossy(&bytes[..length]);
+                    written.lock().unwrap().push_str(&text);
+                }
+            });
+            let mut terminal = Terminal {
+                input,
+                output,
+                #[cfg(unix)]
+                home: home.path(),
+                seen: 0,
+            };
+            terminal.line("PS1='R''> '; print -r -- p''id=$$.")?;
+            terminal.until("pid=")?;
+            let pid = terminal.until(".")?;
+            let result = drive(&mut terminal).and_then(|()| terminal.line("exit 0"));
+            if result.is_err() {
+                // A shell that ^C did not reach would not leave by itself.
+                let _ = Command::new(env!("CARGO_BIN_EXE_zeta"))
+                    .args(["-fc", &format!("kill -KILL {pid}")])
+                    .status();
+            }
+            result
+        },
+    )
+    .unwrap();
+}
+
+/// ^C ends the whole line: nothing behind the interrupted command runs.
+fn assert_ended(line: &str) {
+    session(&[], |terminal| {
+        let text = terminal.press(line, "\x03")?;
+        assert!(!text.contains("N2"), "{line}: {text:?}");
+        if oracle().is_some() {
+            // Where the signal meets a builtin the status of zsh varies.
+            assert!(!text.ends_with("st=0"), "{line}: {text:?}");
+        } else {
+            assert!(text.ends_with("st=130"), "{line}: {text:?}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn an_interrupt_ends_a_subshell_and_the_line_around_it() {
+    for line in [
+        "(print u''p; while :; do :; done; print N$((1+1))); print N$((1+1))",
+        "((print u''p; while :; do :; done); print N$((1+1))) || print N$((1+1))",
+        "(print u''p; read x; print N$((1+1))); print N$((1+1))",
+        "f() { (print u''p; while :; do :; done); print N$((1+1)) }; f; print N$((1+1))",
+        "f() { $SHELL_UNDER_TEST -fc 'print u\"\"p; while :; do :; done'; print N$((1+1)) }; \
+         f; print N$((1+1))",
+        "($SHELL_UNDER_TEST -fc 'print u\"\"p; while :; do :; done'; print N$((1+1))); \
+         print N$((1+1))",
+    ] {
+        assert_ended(line);
+    }
+}
+
+#[test]
+fn a_subshell_answers_an_interrupt_with_its_own_trap() {
+    session(&[], |terminal| {
+        let text = terminal.press(
+            "(trap 'print T$((1+1)); go=1' INT; print u''p; \
+             while [[ -z $go ]]; do :; done; print N$((1+1))); print M$((1+1))",
+            "\x03",
+        )?;
+        let place = |word| {
+            text.find(word)
+                .unwrap_or_else(|| panic!("{word}: {text:?}"))
+        };
+        assert!(place("T2") < place("N2") && place("N2") < place("M2"));
+        assert!(text.ends_with("st=0"), "{text:?}");
+        terminal.line("(trap '' INT; print u''p; read x; print N$x.); print M$((1+1))")?;
+        terminal.until("up")?;
+        terminal.key("\x03")?;
+        std::thread::sleep(Duration::from_millis(300));
+        terminal.line("5")?;
+        terminal.until("N5.")?;
+        terminal.until("M2")?;
+        Ok(())
+    });
+}
+
+#[test]
+fn an_interrupt_ends_a_substitution_and_a_loop() {
+    for line in [
+        "x=$(print -u2 u''p; while :; do :; done); print N$((1+1))",
+        "print N$((1+1))$(print -u2 u''p; while :; do :; done)",
+        "print u''p; while :; do :; done",
+        "print u''p; for ((;;)); do :; done; print N$((1+1))",
+    ] {
+        assert_ended(line);
+    }
+}
+
+#[test]
+fn an_interrupt_ends_builtins_that_wait() {
+    if oracle().is_none() {
+        // zsh 5.9.3 has no sleep builtin.
+        assert_ended("zmodload zsh/sleep; print u''p; sleep 60; print N$((1+1))");
+        assert_ended("zmodload zsh/sleep; (print u''p; sleep 60; print N$((1+1)))");
+        session(&[], |terminal| {
+            let text = terminal.press(
+                "zmodload zsh/sleep; trap 'print T$((1+1))' INT; print u''p; sleep 60",
+                "\x03",
+            )?;
+            assert!(text.contains("T2") && text.ends_with("st=1"), "{text:?}");
+            Ok(())
+        });
+    }
+    assert_ended("select x in u''p; do :; done; print N$((1+1))");
+    assert_ended("zmodload zsh/system; print u''p; sysread -t 60 x; print N$((1+1))");
+}
+
+#[test]
+fn an_always_block_sees_and_can_clear_an_interrupt() {
+    session(&[], |terminal| {
+        let text = terminal.press(
+            "{ print u''p; while :; do :; done } always \
+             { print A$TRY_BLOCK_INTERRUPT }; print N$((1+1))",
+            "\x03",
+        )?;
+        assert!(text.contains("A1") && !text.contains("N2"), "{text:?}");
+        assert!(!text.ends_with("st=0"), "{text:?}");
+        let text = terminal.press(
+            "{ print u''p; while :; do :; done } always \
+             { TRY_BLOCK_INTERRUPT=0 }; print N$((1+1))",
+            "\x03",
+        )?;
+        assert!(text.contains("N2") && text.ends_with("st=0"), "{text:?}");
+        Ok(())
+    });
+}
+
+#[test]
+fn the_line_after_an_interrupted_one_runs() {
+    session(&[], |terminal| {
+        terminal.line("TRAPINT() { print T$((1+1)); return 1 }")?;
+        terminal.line("print r''eady")?;
+        terminal.until("ready")?;
+        terminal.keys("print ab''c")?;
+        terminal.until("print ab''c")?;
+        terminal.key("\x03")?;
+        terminal.until("T2")?;
+        terminal.line("print O$((1+1))")?;
+        terminal.until("O2")?;
+        Ok(())
+    });
+}
+
+#[cfg(unix)]
+mod jobs {
+    use super::*;
+
+    const SLEEP: &str = "/bin/sh -c 'echo u\"\"p; exec sleep 60'";
+
+    /// A command that waits for the file `go`.
+    const WAIT: &str = "/bin/sh -c 'echo u\"\"p; until [ -e go ]; do sleep 0.05; done'";
+
+    /// Reports whether these signals are ignored.
+    const HIT: &str = "/bin/sh -c 'for s in HUP TERM USR1 PIPE INT; \
+                       do kill -$s $$; done; echo safe'";
+
+    impl Terminal<'_> {
+        fn go(&self) -> io::Result<()> {
+            std::fs::write(self.home.join("go"), "")
+        }
+    }
+
+    fn run(script: &str) -> String {
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(shell())
+            .args(["-fc", script])
+            .env("SHELL_UNDER_TEST", shell())
+            .env("HIT", format!("{HIT}; print end"))
+            .current_dir(home.path())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn an_interrupted_job_ends_the_line() {
+        for line in [
+            format!("{SLEEP}; print N$((1+1))"),
+            format!("{SLEEP} || print N$((1+1))"),
+            format!("while :; do {SLEEP}; done; print N$((1+1))"),
+            format!("f() {{ {SLEEP}; print N$((1+1)) }}; f; print N$((1+1))"),
+            format!("{SLEEP} | /bin/cat; print N$((1+1))"),
+            format!("({SLEEP}; print N$((1+1))); print N$((1+1))"),
+            format!("({SLEEP}); print N$((1+1))"),
+        ] {
+            assert_ended(&line);
+        }
+        session(&[], |terminal| {
+            let text = terminal.press(&format!("{SLEEP}; print N$((1+1))"), "\x1c")?;
+            assert!(!text.contains("N2") && text.ends_with("st=131"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupted_job_runs_the_trap() {
+        session(&[], |terminal| {
+            let line = format!("trap 'print T$((1+1))' INT; {SLEEP}; print N$((1+1))");
+            let text = terminal.press(&line, "\x03")?;
+            assert!(text.contains("T2"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupted_job_ends_the_line_of_fg() {
+        session(&[], |terminal| {
+            terminal.line(&format!("{SLEEP} &"))?;
+            terminal.until("up")?;
+            terminal.line("print f''g; fg; print N$((1+1))")?;
+            terminal.until("fg")?;
+            terminal.until("sleep")?;
+            std::thread::sleep(Duration::from_millis(300));
+            terminal.key("\x03")?;
+            let text = terminal.status()?;
+            assert!(!text.contains("N2") && text.ends_with("st=130"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_job_that_survives_an_interrupt_leaves_the_line_alone() {
+        session(&[], |terminal| {
+            let line = "(/bin/sh -c 'x=; trap x=1 INT; echo u\"\"p; \
+                        until [ $x ]; do sleep 0.05; done; exit 5'); \
+                        print M$?; print N$((1+1))";
+            let text = terminal.press(line, "\x03")?;
+            assert!(text.contains("M5") && text.contains("N2"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_subshell_is_suspended_and_continued_as_a_job() {
+        for options in [&[][..], &["+Z"]] {
+            session(options, |terminal| {
+                let line = format!("({WAIT}; print N$((1+1)); exit 7)");
+                let text = terminal.press(&line, "\x1a")?;
+                assert!(text.contains("suspended"), "{text:?}");
+                assert!(text.ends_with("st=148"), "{text:?}");
+                assert!(!text.contains("N2"), "{text:?}");
+                terminal.go()?;
+                terminal.line("fg")?;
+                terminal.until("N2")?;
+                assert!(terminal.status()?.ends_with("st=7"));
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn a_subshell_in_the_shell_itself_goes_on_after_a_stop() {
+        if oracle().is_some() {
+            // zsh suspends it.
+            return;
+        }
+        // Two outputs keep this subshell inside the shell's own process.
+        session(&[], |terminal| {
+            terminal.line(&format!(
+                "({WAIT} >/dev/tty; print N$((1+1)) >/dev/tty) >one >two"
+            ))?;
+            terminal.until("up")?;
+            terminal.key("\x1a")?;
+            std::thread::sleep(Duration::from_millis(300));
+            terminal.go()?;
+            terminal.until("N2")?;
+            terminal.line(&format!("({SLEEP} >/dev/tty) >one >two; print N$((1+1))"))?;
+            terminal.until("up")?;
+            terminal.key("\x03")?;
+            let text = terminal.status()?;
+            assert!(!text.contains("N2") && text.ends_with("st=130"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn fg_gives_a_background_job_the_terminal_as_the_shell_found_it() {
+        session(&[], |terminal| {
+            let job = WAIT.replace("; done'", "; done; stty -a; echo e\"\"nd'");
+            terminal.line(&format!("{job} &"))?;
+            terminal.until("up")?;
+            terminal.line("print f''g; fg")?;
+            terminal.until("fg")?;
+            // zsh does not name such a job.
+            terminal.until("running")?;
+            terminal.go()?;
+            let modes = terminal.until("end")?;
+            let modes: Vec<_> = modes.split_whitespace().collect();
+            for mode in ["isig", "icanon", "echo", "icrnl", "opost"] {
+                assert!(modes.contains(&mode), "{mode}: {modes:?}");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_trapped_signal_does_not_end_fg() {
+        session(&[], |terminal| {
+            terminal.line("TRAPUSR1() { print U$((1+1)) }")?;
+            terminal.line(&format!("{WAIT} &"))?;
+            terminal.until("up")?;
+            terminal.line("(sleep 0.6; kill -USR1 $$) &!")?;
+            terminal.line("print f''g; fg; print N$((1+1))")?;
+            terminal.until("until")?;
+            std::thread::sleep(Duration::from_millis(1000));
+            assert!(!terminal.output.lock().unwrap().contains("N2"));
+            terminal.go()?;
+            terminal.until("N2")?;
+            assert!(terminal.output.lock().unwrap().contains("U2"));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_killed_program_does_not_leave_its_terminal_modes() {
+        const SHOW: &str = "/bin/sh -c 'stty -a; echo e\"\"nd'";
+        session(&[], |terminal| {
+            terminal.line("/bin/sh -c 'stty -echo -icanon -isig tostop; kill -KILL $$'")?;
+            terminal.line(SHOW)?;
+            terminal.until("speed")?;
+            let modes = terminal.until("end")?;
+            assert!(modes.contains(" echo ") && modes.contains(" icanon "));
+            if oracle().is_none() {
+                // zsh resets those two only.
+                assert!(
+                    !modes.contains("-isig") && modes.contains("-tostop"),
+                    "{modes}"
+                );
+            }
+            // One that ended keeps them, but for those the shell needs.
+            terminal.line("/bin/sh -c 'stty -echo -icanon tostop'")?;
+            terminal.line(SHOW)?;
+            terminal.until("speed")?;
+            let modes = terminal.until("end")?;
+            for mode in [" echo ", " icanon ", " tostop"] {
+                assert!(modes.contains(mode), "{mode}: {modes:?}");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_ignored_signal_is_ignored_by_commands_too() {
+        let ignore = "trap '' HUP TERM USR1 PIPE INT";
+        assert_eq!(run(&format!("{ignore}; {HIT}; print end")), "safe\nend\n");
+        // A subshell has the signals reset.
+        assert_eq!(run(&format!("{ignore}; ({HIT}); print end")), "end\n");
+        assert_eq!(run(&format!("{ignore}; {HIT} | cat")), "safe\n");
+        // Inherited by the shell, and passed on.
+        assert_eq!(
+            run(&format!("{ignore}; $SHELL_UNDER_TEST -fc $HIT")),
+            "safe\nend\n"
+        );
+        // A signal with a trap of its own is not ignored.
+        assert_eq!(run(&format!("trap : USR1; {HIT}; print end")), "end\n");
+    }
+
+    #[test]
+    fn a_trapped_signal_leaves_a_timed_sysread_waiting() {
+        assert_eq!(
+            run("zmodload zsh/system; trap 'print trap' USR1; \
+                 /bin/sh -c 'sleep 0.3; kill -USR1 '$$'; sleep 0.3; echo hi' | \
+                 sysread -t 20 x; print $? $x"),
+            "trap\n0 hi\n\n"
+        );
+    }
+}
