@@ -403,6 +403,146 @@ pub(crate) fn fixture_directory_acl(path: &Path, grants: &str) {
     create_directory_acl(path, grants).unwrap();
 }
 
+#[cfg(test)]
+mod d02_unreadable {
+    use super::*;
+    use std::{fs, os::windows::fs::symlink_dir};
+
+    struct Restore(File, Descriptor);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the original protected DACL and directory handle are still live.
+            if unsafe {
+                SetKernelObjectSecurity(self.0.as_raw_handle(), DACL_SECURITY_INFORMATION, self.1.0)
+            } == 0
+                && !std::thread::panicking()
+            {
+                panic!("restore directory ACL: {}", io::Error::last_os_error());
+            }
+        }
+    }
+
+    fn restrict(path: &Path, denied: u32) -> Restore {
+        let file = File::options()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let sid = current_sid_string().unwrap();
+        // Only this directory gets the deny ACE. Children keep their own rights.
+        let sd = Descriptor::from_sddl(&format!("D:P(D;;0x{denied:x};;;{sid})(A;OICI;FA;;;{sid})"))
+            .unwrap();
+        let mut raw = ptr::null_mut();
+        // SAFETY: GetSecurityInfo returns a LocalFree-owned descriptor. Keep
+        // WRITE_DAC on the same handle throughout the test, including unwind.
+        unsafe {
+            assert_eq!(
+                GetSecurityInfo(
+                    file.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut raw
+                ),
+                0
+            );
+            let restore = Restore(file, Descriptor(raw));
+            assert_ne!(
+                SetKernelObjectSecurity(restore.0.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            restore
+        }
+    }
+
+    #[test]
+    fn directory_listing_and_search_are_independent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut guards = vec![];
+        let mut links = true;
+        for (mode, denied) in [
+            ("000", FILE_LIST_DIRECTORY | FILE_TRAVERSE),
+            ("111", FILE_LIST_DIRECTORY),
+            ("444", FILE_TRAVERSE),
+        ] {
+            let name = format!("d{mode}");
+            let path = root.join(&name);
+            fixture_directory_acl(&path, "");
+            fs::create_dir(path.join("dir")).unwrap();
+            fs::write(path.join("file"), "").unwrap();
+            fs::write(path.join("dir/file"), "").unwrap();
+            if links {
+                match symlink_dir(name, root.join(format!("s{mode}"))) {
+                    // Developer Mode or the symlink privilege may be absent.
+                    Err(e) if e.raw_os_error() == Some(1314) && guards.is_empty() => links = false,
+                    result => result.unwrap(),
+                }
+            }
+            guards.push(restrict(&path, denied));
+            if denied & FILE_LIST_DIRECTORY != 0 {
+                assert_eq!(
+                    fs::read_dir(&path).unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+            } else {
+                fs::read_dir(&path).unwrap();
+            }
+            let traverse = File::options()
+                .access_mode(FILE_TRAVERSE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&path);
+            if denied & FILE_TRAVERSE != 0 {
+                assert_eq!(
+                    traverse.unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+            } else {
+                traverse.unwrap();
+            }
+            // SeChangeNotifyPrivilege bypasses traversal, even through d000.
+            fs::metadata(path.join("file")).unwrap();
+        }
+        let check = |pattern: &str, directories: &str, aliases: &str| {
+            let expected = if links {
+                format!("{directories} {aliases}\n")
+            } else {
+                format!("{directories}\n")
+            };
+            let (status, out, err) = crate::tests::eval_at(&format!("print -r -- {pattern}"), root);
+            assert_eq!(
+                (status.last, out, err.as_str()),
+                (0, expected, ""),
+                "{pattern}"
+            );
+        };
+        check("*/", "d000/ d111/ d444/", "s000/ s111/ s444/");
+        check("*(-/)", "d000 d111 d444", "s000 s111 s444");
+        check("*/*", "d444/dir d444/file", "s444/dir s444/file");
+        check(
+            "*/file",
+            "d000/file d111/file d444/file",
+            "s000/file s111/file s444/file",
+        );
+        check(
+            "*/dir/*",
+            "d000/dir/file d111/dir/file d444/dir/file",
+            "s000/dir/file s111/dir/file s444/dir/file",
+        );
+        drop(guards);
+        for name in ["d000", "d111", "d444"] {
+            fs::read_dir(root.join(name)).unwrap();
+        }
+        tmp.close().unwrap();
+    }
+}
+
 #[test]
 fn access_predicates_check_denials_without_opening_file_data() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1965: Windows glob tests now check listing, named lookup and nested matches under real directory ACLs, including the effect of bypass traverse checking.
 - T1932: floating-point arithmetic results format with 17 significant digits as in zsh 5.9.3 (`%.17g`, adding a trailing `.` when neither `.` nor `e` is present, and `Inf`/`-Inf`/`NaN` for non-finite values), across both the parser and compiled arithmetic trees.
 - T1959: in `[[ ]]`, a lone `!` is never accepted as the operand of a prefix condition (`[[ -z ! ]]`, `[[ -n ! ]]`, `[[ ! -z ! ]]` report a parse error near `!`), `[[ ! -prefix a ]]` negates the failed completion condition to status 0, and `if` or `while` with an `if ... fi` condition rejects a short-form braced body (``parse error near `}'``).
 - T1958: unquoted arithmetic `$((...))` inside `${...}` produces a one-element list without `IFS` splitting, as in zsh 5.9.3, so indexes, offsets and `${#$((...))}` count elements; quoted forms stay scalar.
