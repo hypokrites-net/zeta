@@ -156,6 +156,14 @@ What a user can meet. Each was tried in this version, except where the line says
 - Named references (`typeset -n`), namespaces and `zsh/random` belong to the version of zsh after 5.9.3. A part of the
   first two is there and is unfinished. Do not use them.
 
+- A completion function does not get the parameter `redirections`, and in `$((name` it is told of a command instead of an
+  expression.
+
+Completion was tried on 150 command lines that begin with 119 different words, `git`, `ssh`, `rsync`, `tar`, `make`, `grep`,
+`find`, `kill`, `systemctl`, `apt` and `pip` among them. On Linux zeta offered the same as zsh 5.9.3 on all but four of them, and there
+the difference is its own, such as an option or a parameter that only zeta has. On Windows, where many of these programs are missing or
+have fewer options, the lists were not compared with zsh.
+
 Programs compared zeta with zsh 5.9.3 on thousands of made-up scripts, and some rare differences are known that are not
 in this list. If one matters to you, please report it.
 
@@ -167,6 +175,9 @@ in this list. If one matters to you, please report it.
 - **FIFOs, device files, sticky bits.** `[[ -p ]]`, `[[ -b ]]`, `[[ -c ]]`, `[[ -S ]]`, `[[ -g ]]`, `[[ -u ]]` and `[[ -k ]]` are
   false. A FIFO that `mkfifo` of Git for Windows makes is known to the programs of Git only.
 - **`<(...)` and `>(...)`** use temporary files: the command inside ends before the one outside starts.
+- **Completions that ask a program.** The completion of `npm` comes from `npm` itself. On Windows it can end its lines with a
+  carriage return, and then it says `parse error near 'elif'`. Without the Unix tools of Git on `PATH` some lists are shorter, those of
+  `ls` and `grep` for example.
 - **Users and groups.** No `chown`, `chgrp` and `getcap`, and `~name` knows the present user only. Of `ulimit` there are
   the limits for time, memory and processes.
 - **Names of files.** Windows does not allow `\`, `|`, `*`, `?` and some others in them. Paths start with a drive letter:

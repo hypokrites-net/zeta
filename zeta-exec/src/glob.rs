@@ -809,6 +809,67 @@ impl Qualifiers {
     fn needs_metadata(&self) -> bool {
         !self.filters.is_empty() || !self.tests.is_empty()
     }
+
+    #[cfg(windows)]
+    fn needs_access(&self) -> bool {
+        let mut tests = self.filters.iter().map(|filter| &filter.test);
+        tests.any(|test| matches!(test, Test::Owner(..) | Test::Mode(_)))
+    }
+}
+
+/// Owner, group and mode of the files that come next, read by several threads
+/// at once. `compinit` asks for a thousand of them at every start.
+#[cfg(windows)]
+#[derive(Default)]
+struct RightsAhead {
+    wanted: bool,
+    known: std::collections::HashMap<PathBuf, (u32, u32, u32)>,
+    /// So many files are left before it is worth looking ahead again.
+    pause: usize,
+}
+
+#[cfg(windows)]
+impl RightsAhead {
+    const FEWEST: usize = 32;
+    const MOST: usize = 4096;
+
+    /// What is known of `path`. `ahead` gives the files after it. A file that
+    /// could not be read is left to the one who asks, with its error.
+    fn of(&mut self, path: &Path, ahead: impl FnOnce() -> Vec<PathBuf>) -> Option<(u32, u32, u32)> {
+        if let Some(rights) = self.known.remove(path) {
+            return Some(rights);
+        }
+        if !self.known.is_empty() || self.pause > 0 {
+            self.pause = self.pause.saturating_sub(1);
+            return None;
+        }
+        let mut paths = ahead();
+        paths.truncate(Self::MOST);
+        if paths.len() >= Self::FEWEST {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = paths
+                    .chunks(paths.len().div_ceil(threads))
+                    .filter_map(|part| {
+                        let worker = std::thread::Builder::new();
+                        let worker = worker.spawn_scoped(scope, move || {
+                            let read = |path: &PathBuf| {
+                                let rights = super::platform::file_rights(path).ok()?;
+                                Some((path.clone(), rights))
+                            };
+                            part.iter().filter_map(read).collect::<Vec<_>>()
+                        });
+                        worker.ok()
+                    })
+                    .collect();
+                for worker in workers {
+                    self.known.extend(worker.join().unwrap_or_default());
+                }
+            });
+        }
+        self.pause = paths.len() - self.known.len();
+        None
+    }
 }
 
 fn inode_value(_meta: &fs::Metadata, _kind: u8) -> Option<u64> {
@@ -1697,6 +1758,14 @@ impl Shell<'_> {
             || trailing
             || !matches!(segments.last(), Some(Segment::Wild(_)))
             || groups.iter().any(Qualifiers::needs_metadata);
+        // On Windows each file has to be opened for its owner and its rights.
+        #[cfg(windows)]
+        let mut rights = RightsAhead {
+            wanted: q.limit == 0
+                && groups.iter().any(Qualifiers::needs_access)
+                && groups.iter().all(|group| group.tests.is_empty()),
+            ..RightsAhead::default()
+        };
         let mut matches = vec![];
         let recurses = segments
             .iter()
@@ -1777,6 +1846,20 @@ impl Shell<'_> {
                     names.insert(here.name.clone());
                 }
                 let mut access = [None; 2];
+                #[cfg(windows)]
+                if rights.wanted && meta.as_ref().is_some_and(|meta| !meta.is_symlink()) {
+                    access[0] = rights.of(&here.path, || {
+                        let ahead = todo.iter().rev().map(|(cursor, _)| cursor);
+                        ahead
+                            .take_while(|cursor| cursor.segment >= segments.len())
+                            .filter(|cursor| {
+                                let meta = cursor.metadata.as_ref();
+                                meta.is_some_and(|meta| !meta.is_symlink())
+                            })
+                            .map(|cursor| cursor.path.clone())
+                            .collect()
+                    });
+                }
                 for (at, group) in groups.iter().enumerate() {
                     // A comma starts a new part only behind a test, so an
                     // empty part counts at the end alone: there it takes all.
@@ -2658,6 +2741,50 @@ fn glob_age_follow_reads_the_target_modification_time() {
     let (mut session, fds) = aged_shell(dir.path(), NOW);
     assert_glob(&mut session, &fds, "*(mh1N)", &["target"]);
     assert_glob(&mut session, &fds, "*(-mh1N)", &["link", "target"]);
+}
+
+#[test]
+fn owner_and_mode_are_right_for_each_of_many_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for folder in ["a", "b"] {
+        fs::create_dir(dir.path().join(folder)).unwrap();
+        for i in 100..200 {
+            fs::write(dir.path().join(format!("{folder}/{i}")), []).unwrap();
+        }
+    }
+    let code = "zmodload zsh/files; chmod 644 */*; chmod 666 a/103 a/199 b/140";
+    let (status, _, stderr) = crate::tests::eval_at(code, dir.path());
+    assert_eq!((status.last, stderr.as_str()), (0, ""));
+    let (mut shell, fds) = aged_shell(dir.path(), 0);
+    assert_glob(
+        &mut shell,
+        &fds,
+        "*/*(Nf:o+w:)",
+        &["a/103", "a/199", "b/140"],
+    );
+    assert_glob(&mut shell, &fds, "*/*(N^U)", &[]);
+    assert_eq!(glob_names(&mut shell, &fds, "*/*(NUf:o-w:)").len(), 197);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_rights_of_the_next_files_are_read_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (0..40).map(|i| dir.path().join(i.to_string())).collect();
+    for path in &paths[..39] {
+        fs::write(path, []).unwrap();
+    }
+    let mut ahead = RightsAhead::default();
+    assert_eq!(ahead.of(&paths[0], || paths[1..].to_vec()), None);
+    for path in &paths[1..39] {
+        let rights = super::platform::file_rights(path).ok();
+        assert_eq!(ahead.of(path, || unreachable!()), rights);
+    }
+    // The one that is not there is left to the one who asks.
+    assert_eq!(ahead.of(&paths[39], || unreachable!()), None);
+    // Few files are not worth it.
+    assert_eq!(ahead.of(&paths[0], || paths[1..5].to_vec()), None);
+    assert!(ahead.known.is_empty());
 }
 
 #[cfg(test)]

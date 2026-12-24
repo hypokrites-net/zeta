@@ -195,6 +195,8 @@ pub(crate) enum ReadEvent {
 #[cfg(test)]
 pub(crate) use logins::FixtureLogins;
 pub(crate) use logins::{LoginError, LoginRecord, LoginSource, host_logins};
+#[cfg(windows)]
+pub(crate) use os::file_rights;
 pub(crate) use os::{borrowed_rights, credentials, privileged};
 pub(crate) use os::{check_access, file_access, id_name, identity, identity_name, user_groups};
 #[cfg(target_os = "linux")]
