@@ -879,6 +879,7 @@ fn windows_glob_driver_uses_builtin_permissions_and_compares_real_output() {
     assert!(driver.contains("glob.tmp/secret-d000/file  glob.tmp/secret-d111/file"));
     assert!(driver.contains("glob.tmp/secret-d444/dir/file  glob.tmp/secret-s444/dir/file"));
     assert!(windows_glob_driver(compare).is_err());
+    assert!(windows_glob_driver("zmodload zsh/parameter\n").is_err());
 }
 
 fn case_blocks(output: &str) -> impl Iterator<Item = &str> {
@@ -938,6 +939,9 @@ fn windows_exceptions_keep_their_own_verdicts() {
         Outcome::Failed
     );
     assert_eq!(assess("D04parameter", failed, 2, 1).0, Outcome::Failed);
+    // A skip that the list does not know keeps the suite's own verdict.
+    let unlisted = format!("Running test: other\nTest case skipped: {SKIPPED_NA}: other\n{failed}");
+    assert_eq!(assess("D04parameter", &unlisted, 2, 1).0, Outcome::Failed);
     assert_eq!(assess("D04parameter", failed, 1, 3).0, Outcome::Failed);
     assert_eq!(assess("C02cond", failed, 1, 1).0, Outcome::Failed);
     for (suite, title) in [
