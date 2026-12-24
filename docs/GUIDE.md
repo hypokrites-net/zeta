@@ -8,7 +8,7 @@ holds for zeta too, apart from [these differences](COMPATIBILITY.md).
 
 Run `zeta` in a terminal for an interactive shell, `zeta script.zsh` to run a file, or `zeta -c 'echo hi'` to run a command string. With `-c`, the first argument after the string becomes `$0` and the rest become positional parameters.
 
-To try zeta without changing any files or reading your config:
+To try zeta without your startup files and your history:
 
 ```sh
 zeta -f                        # interactive shell, skip your startup files
@@ -19,6 +19,16 @@ zeta --help                    # all options
 ```
 
 Leave zeta with `exit`, or with `Ctrl-D` on an empty line.
+
+### What zeta writes
+
+zeta leaves your files alone, apart from the history file that you name in `HISTFILE`. It makes these of its own:
+
+- `~/.liminal/ipc`: a key for signals between shells, and on Windows a small file for each running shell,
+- `~/.cache/zeta`, on Windows `%LOCALAPPDATA%\zeta\cache`: the [cache](CACHE.md) of parsed files,
+- a file `.zeta-lock` beside the history file, and `.zcompdump` in your home folder when `compinit` runs, as with zsh.
+
+All can be deleted while no zeta runs.
 
 Use `--emulate sh` (or `ksh`, `csh`, `zsh`) before other options to start in another mode, `-l` or `--login` for a login shell, and `+Z` to disable the line editor.
 
@@ -132,7 +142,7 @@ usual ones in its folder `usr\bin`.
 - **Links:** `[[ -h ]]` and `[[ -L ]]` match symbolic links and junctions. `[[ -ef ]]` compares volume and file index (so hard links match). Automatic `fpath` discovery skips reparse points/symlinks.
 - **Folder rights and globs:** `[[ -r ]]` and `[[ -w ]]` check Windows ACLs (and the read-only attribute for `-w`), and `[[ -O ]]`/`[[ -G ]]` check owner and primary group SIDs. Because Windows normally grants `SeChangeNotifyPrivilege` (bypass traverse checking), globs for a known name like `*/file` can still find files inside a directory whose ACL denies traversal, while `*/*` still cannot list unreadable directories.
 - **Signals and `~/.liminal`:** Windows has no signals between processes, so zeta delivers them itself, with the library
-  `liminal-net`. For that it keeps a key in `~/.liminal/ipc/key`, which other programs with that library share, and while it
+  `liminal-net`. For that it keeps, on Linux too, a key in `~/.liminal/ipc/key`, which other programs with that library share, and while it
   runs a small file under `~/.liminal/ipc/signal-groups`. The file goes when the shell ends; what a killed shell leaves is
   removed by later ones. `LIMINAL_IPC_DIR` names another folder.
 - **What Windows does not have:**

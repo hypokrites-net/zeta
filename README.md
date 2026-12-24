@@ -1,8 +1,8 @@
 # zeta
 
 zeta is a command shell that behaves like [zsh](https://www.zsh.org) 5.9.3. It is written in Rust and runs on
-Windows and Linux as a native program. Scripts, startup files, completion functions and most plugins written for zsh
-work in it unchanged.
+Windows and Linux as a native program. Scripts, startup files and completion functions written for zsh work in it
+unchanged, and so do the [plugins that were tried](docs/PLUGINS.md).
 
 **This is an alpha, version 1.0.0a.** It is good enough to try, and it still has faults. Keep your present shell at
 hand, and do not give it work that you cannot repeat.
@@ -40,7 +40,7 @@ distributions, macOS and ARM computers were not tried.
 ## Building
 
 You need Rust 1.95 or newer from [rustup](https://rustup.rs) and a C compiler: on Windows the "Desktop development with
-C++" part of the Visual Studio Build Tools, on Linux `gcc` or `clang`. The first build fetches the libraries that zeta
+C++" part of the Visual Studio Build Tools, on Linux `gcc`. It was built with Rust 1.99 and 1.100. The first build fetches the libraries that zeta
 uses from crates.io.
 
 ```sh
@@ -51,7 +51,8 @@ cargo build --release --locked -p zeta
 
 ## Trying it
 
-This starts zeta without reading or changing any of your files. Leave it with `exit`.
+This starts zeta without your startup files and without your history. It leaves your files alone and makes two small
+folders of its own ([which](docs/GUIDE.md#what-zeta-writes)). Leave it with `exit`.
 
 ```sh
 target/release/zeta -f          # Linux
@@ -82,7 +83,8 @@ copy target\release\zeta.exe "$zeta\bin"
 copy -Recurse functions "$zeta\share\zeta"
 ```
 
-Then start `zeta` from that `bin`, or add the folder to your `PATH`. To remove zeta, delete what you copied.
+Then start `zeta` from that `bin`, or add the folder to your `PATH`. To remove zeta, delete what you copied
+and [what it wrote](docs/GUIDE.md#what-zeta-writes).
 To make it the shell that opens by default, and to go back, see
 [the guide](docs/GUIDE.md#7-making-zeta-the-default-shell-and-going-back).
 
