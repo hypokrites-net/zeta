@@ -138,7 +138,7 @@ fn input_modes(fd: libc::c_int, cbreak: bool, flow: bool) -> io::Result<libc::te
     unsafe {
         check(libc::tcgetattr(fd, modes.as_mut_ptr()))?;
         // Modes still deferred from the last command are the user's own.
-        let original = match crate::platform::take_deferred_terminal_modes() {
+        let mut original = match crate::platform::take_deferred_terminal_modes() {
             Some((deferred, saved)) if deferred == fd => saved,
             other => {
                 if let Some((deferred, saved)) = other {
@@ -147,6 +147,9 @@ fn input_modes(fd: libc::c_int, cbreak: bool, flow: bool) -> io::Result<libc::te
                 modes.assume_init()
             }
         };
+        // Src/Zle/zle_main.c, zsetterm: a program that left the terminal
+        // without these does not take them away from the next one.
+        original.c_lflag |= libc::ICANON | libc::ECHO;
         let mut raw = original;
         if cbreak {
             raw.c_lflag &= !(libc::ICANON | libc::ECHO);
@@ -203,7 +206,7 @@ fn widget_output_uses_the_pty_newline_mapping_in_editor_mode() {
     assert_eq!(&bytes, b"left\r\nright\r\nx\r\ny\r\n");
 }
 
-/// T503: keys typed ahead while a builtin runs between two prompts (^Z, ^S,
+/// Keys typed ahead while a builtin runs between two prompts (^Z, ^S,
 /// ^R) must reach the next prompt as input. With the user's modes restored at once, the
 /// pty's line discipline turned it into SIGTSTP and dropped the byte, and
 /// zpty-driven ZLE suites (X03, X05, X08) waited for it forever.

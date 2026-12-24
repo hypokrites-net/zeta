@@ -139,7 +139,7 @@ pub use unix::account;
 #[cfg(unix)]
 pub(crate) use unix::limit_hangup;
 #[cfg(target_os = "linux")]
-pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};
+pub(crate) use unix::{anonymous_file, lead_group, read_with_fds, send_with_fds, socket_pair};
 #[cfg(unix)]
 pub(crate) use unix::{
     child_ended, enter_terminal, fork_session, open_terminal, primary_group, reap_copies,
@@ -217,7 +217,9 @@ pub(crate) use windows::{
     check_history_replacement, create_private_history, private_history, same_history_file,
 };
 #[cfg(windows)]
-pub(crate) use windows::{console_key, cooked_input, pty_stdio, receive_fd, system_directory};
+pub(crate) use windows::{
+    console_key, cooked_input, heed_interrupts, pty_stdio, receive_fd, system_directory,
+};
 #[cfg(windows)]
 pub(crate) use windows::{
     create_cache_dir, create_cache_file, private_acl, private_cache_directory,
@@ -322,7 +324,7 @@ impl JobState {
     }
 }
 
-/// Native process ownership and events; a future Liminal Net job can implement
+/// Native process ownership and events. Another backend can implement
 /// the same interface without changing the shell's job spec or wait logic.
 pub(crate) trait JobBackend: Send + Sync {
     fn has_substitution_files(&self) -> bool {
@@ -643,6 +645,14 @@ pub(crate) struct Environment {
     #[cfg(unix)]
     pub directory: Option<Arc<DirectoryAnchor>>,
     values: Arc<BTreeMap<OsString, (OsString, OsString)>>,
+    /// Bits of the signals that a command starts with as ignored.
+    #[cfg(unix)]
+    pub ignored_signals: u32,
+    /// The same for the shell itself, for the commands of a script.
+    #[cfg(unix)]
+    pub inherited_ignores: u32,
+    /// A job in the background is starting.
+    pub background_job: bool,
     #[cfg(unix)]
     pub ignore_interrupt: bool,
     #[cfg(unix)]
@@ -699,6 +709,11 @@ impl Environment {
             #[cfg(unix)]
             directory: None,
             values: Arc::new(Self::imported(env::vars_os())),
+            #[cfg(unix)]
+            ignored_signals: 0,
+            #[cfg(unix)]
+            inherited_ignores: unix::started_ignoring(),
+            background_job: false,
             #[cfg(unix)]
             ignore_interrupt: false,
             #[cfg(unix)]
@@ -1040,7 +1055,7 @@ fn finish_driver<T>(
     }
     // Keep input open while the shell works through its last request. Closing
     // a ConPTY input pipe hangs up the console, discarding queued input, so a
-    // close right after the final line raced it (T506: status 130).
+    // close right after the final line raced it (status 130).
     let mut input = Some(input);
     let deadline = std::time::Instant::now() + timeout;
     let mut late = false;
@@ -1107,7 +1122,7 @@ fn pty_driver_keeps_input_open_until_exit_or_deadline_without_force() {
         }
         fn event(&self, _: bool) -> io::Result<Option<JobState>> {
             // The first poll comes before the deadline: input must still be
-            // open, so the shell can read its queued exit request (T506).
+            // open, so the shell can read its queued exit request.
             let polled = self.events.fetch_add(1, Ordering::SeqCst);
             assert_eq!(self.closed.load(Ordering::SeqCst), polled == 1);
             Ok((polled == 1).then_some(JobState::Done(0)))

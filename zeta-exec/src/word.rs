@@ -71,5 +71,5 @@ pub fn bytes(s: &str, encoding: SourceEncoding) -> Vec<u8> {
 }
 
 #[cfg(test)]
-#[path = "tests/p4_case_patterns.rs"]
-mod p4_case_patterns;
+#[path = "tests/case_patterns.rs"]
+mod case_patterns;

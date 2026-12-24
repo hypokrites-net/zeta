@@ -503,6 +503,15 @@ impl Shell<'_> {
             ],
             fds,
         );
+        // An error ends the hook alone, ^C the command line too.
+        if self.jump != Some(Jump::TrapInterrupt) {
+            self.end_line();
+        }
+    }
+
+    /// What ended the last thing done for a line does not end the next one,
+    /// unless it ends the shell.
+    pub(super) fn end_line(&mut self) {
         if self.jump.is_some_and(|jump| !jump.exits()) {
             self.jump = None;
         }
@@ -513,6 +522,7 @@ impl Shell<'_> {
         if name == "precmd" {
             self.before_prompt(fds);
             if self.jump.is_some() {
+                self.end_line();
                 return;
             }
         }
@@ -536,9 +546,12 @@ impl Shell<'_> {
                 }
             }
         }
-        if self.jump.is_none() && name == "precmd" {
-            self.check_mail(fds);
-            self.tell_refused_functions(fds);
+        if name == "precmd" {
+            if self.jump.is_none() {
+                self.check_mail(fds);
+                self.tell_refused_functions(fds);
+            }
+            self.end_line();
         }
         if self.jump.is_none() {
             self.last = status;
@@ -1125,6 +1138,16 @@ impl Interactive {
         mut display: impl FnMut(Option<&[u8]>) -> io::Result<()>,
     ) -> io::Result<InputResult> {
         let sh = &mut self.shell;
+        // ^C while the line was typed takes the line back.
+        sh.pending_signals(&self.fds);
+        let interrupted = sh.jump == Some(Jump::TrapInterrupt);
+        sh.end_line();
+        if sh.jump.is_some() {
+            return Ok(InputResult::Exit);
+        }
+        if interrupted {
+            return Ok(InputResult::Complete);
+        }
         let line = input.strip_suffix(b"\n").unwrap_or(input);
         if line.trim_ascii().is_empty() {
             sh.history.record(line, history::now());
@@ -1296,7 +1319,7 @@ impl Interactive {
             self.shell.pending_signals(&self.fds);
         }
         self.shell.hangup_jobs(&self.fds);
-        // With -f the fork keeps incremental writes as-is at EOF. An
+        // With -f zsh keeps incremental writes as-is at EOF. An
         // explicit fc -P still saves and compacts its history normally.
         if self.shell.options.contains_id(opt!("interactive"))
             && !self.shell.options.contains_id(opt!("norcs"))

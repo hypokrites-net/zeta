@@ -1,4 +1,4 @@
-//! Z1-PLUG. The shell loads .zshrc and runs precmd and ZLE itself.
+//! The shell loads .zshrc and runs precmd and ZLE itself.
 use crate::{build_bins, keybench, operator_bench};
 use std::{
     env,

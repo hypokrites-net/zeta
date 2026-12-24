@@ -1,5 +1,5 @@
 //! Synaptic functions (NETWORK.md §4.8): callbacks or variable functions at a synapse, applied in order to each
-//! stimulus crossing it, so the output comes out in the right logical order (R7).
+//! stimulus crossing it, so the output comes out in the right logical order.
 //!
 //! A function takes one stimulus and gives back none, one or several. It may keep state (what it holds back, the
 //! last value it passed), and a time-based one asks to be ticked (`due`, `tick`). A chain belongs to one link, and so

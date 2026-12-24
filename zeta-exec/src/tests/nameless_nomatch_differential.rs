@@ -1,5 +1,5 @@
 //! `${...}` with flags and no name, and file patterns of external commands
-//! that match nothing (T2062). The answers are those of zsh 5.9.3, recorded
+//! that match nothing. The answers are those of zsh 5.9.3, recorded
 //! with `zsh -fc` on Linux.
 
 use super::eval_at;

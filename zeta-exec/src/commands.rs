@@ -381,9 +381,11 @@ fn refresh_expired_stamps(directories: &[Directory]) {
     if expired.is_empty() {
         return;
     }
+    let search = Search::start();
     let spawned = std::thread::Builder::new()
         .name("zeta-path-stamps".into())
         .spawn(move || {
+            let _search = search;
             for (path, stamp, verified) in expired {
                 let unchanged = match platform::directory_stamp(&path) {
                     Ok(now) => stamp.is_some_and(|stamp| now == Some(stamp)),
@@ -619,6 +621,35 @@ impl Table {
         entries
     }
 }
+/// A thread that looks through PATH for the editor.
+#[cfg(target_os = "linux")]
+struct Search;
+#[cfg(target_os = "linux")]
+static SEARCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_os = "linux")]
+impl Search {
+    fn start() -> Self {
+        SEARCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for Search {
+    fn drop(&mut self) {
+        SEARCHES.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+/// Give those threads the time to end that a slow PATH, as the Windows
+/// folders under WSL, takes: a fork needs the shell to be its only thread.
+#[cfg(target_os = "linux")]
+pub(super) fn finish_searches() {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while SEARCHES.load(std::sync::atomic::Ordering::SeqCst) != 0
+        && std::time::Instant::now() < until
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
 // Publish only over the same version; leave explicit hashes and live hits alone.
 fn publish(cache: &Mutex<Option<Table>>, original: &Shared<Vec<Directory>>, snapshot: Table) {
     if Arc::ptr_eq(&original.0, &snapshot.directories.0) {
@@ -732,9 +763,13 @@ impl Shell<'_> {
         let cache = self.command_cache.0.clone();
         let cx = ScanContext::new(self);
         let (started, ready) = std::sync::mpsc::sync_channel(0);
+        #[cfg(target_os = "linux")]
+        let search = Search::start();
         let spawned = std::thread::Builder::new()
             .name("zeta-path-prefetch".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                let _search = search;
                 let Ok(_fill) = cache.1.try_lock() else {
                     let _ = started.send(());
                     return;
@@ -1067,7 +1102,7 @@ mod tests {
         assert!(err.is_empty(), "{err}");
     }
 
-    // T974b: an extensionless file marked by chmod +x through zeta (its
+    // An extensionless file marked by chmod +x through zeta (its
     // builtin or an external chmod) is executable for [[ -x ]] and $commands.
     #[cfg(windows)]
     #[test]
@@ -1168,7 +1203,7 @@ mod tests {
         }
     }
 
-    // T603: a key typed while the prompt's prefetch still lists PATH must not
+    // A key typed while the prompt's prefetch still lists PATH must not
     // wait for it (keybench gap=20 missed autosuggest requests: the first key
     // took about 40 ms, so the next keys were already pending).
     #[test]
@@ -1495,7 +1530,7 @@ mod tests {
         );
     }
 
-    // T507: every typed prefix of a command name is looked up while the line
+    // Every typed prefix of a command name is looked up while the line
     // is highlighted. Unwatched directories must rule a name out from their
     // listing (and a missing entry from its absence) without a probe each.
     #[cfg(windows)]
@@ -1528,7 +1563,7 @@ mod tests {
         assert_eq!(platform::PATH_PROBES.get(), 0);
     }
 
-    // T565: a first key typed after a pause at the prompt must not compare
+    // A first key typed after a pause at the prompt must not compare
     // every PATH directory's stamp itself.
     #[cfg(windows)]
     #[test]
@@ -1562,7 +1597,7 @@ mod tests {
         assert!(!guard.as_ref().unwrap().directories[0].can_exclude(b"ec", true));
     }
 
-    // T507: the first key must not list every PATH directory itself.
+    // The first key must not list every PATH directory itself.
     #[cfg(windows)]
     #[test]
     fn editor_prefetch_indexes_the_path_before_the_first_key() {
@@ -1655,7 +1690,7 @@ mod tests {
         }
     }
 
-    // T567: a Windows drive under WSL has no inotify. Its PATH directories are
+    // A Windows drive under WSL has no inotify. Its PATH directories are
     // listed by the prefetch before the first key, and every typed prefix of
     // a command name is ruled out by their stamps, without a listing or a
     // probe on the editor's thread.
@@ -1716,7 +1751,7 @@ mod tests {
             .retain(|p| p != dir.path());
     }
 
-    // T567: after a pause longer than STAMP_TRUST, the next key must not stat
+    // After a pause longer than STAMP_TRUST, the next key must not stat
     // every unwatched PATH directory itself. It keeps the last verdict and one
     // thread compares again; its result is used from then on.
     #[cfg(target_os = "linux")]
@@ -1765,7 +1800,7 @@ mod tests {
             .retain(|p| p != dir.path());
     }
 
-    // T575: a lookup made while a line is edited hands an expired clean
+    // A lookup made while a line is edited hands an expired clean
     // verdict to the refresh thread and keeps it, instead of comparing the
     // stamp itself on the editor's thread.
     #[cfg(target_os = "linux")]

@@ -6212,10 +6212,10 @@ impl Shell<'_> {
                             _ => m.file_type().is_socket(),
                         })
                     }
-                    // T986 (owner decision): Windows has no POSIX device types or
+                    // Windows has no POSIX device types or
                     // setuid/setgid/sticky bits, so -b -c -p -S -g -k -u stay false
                     // ("not applicable on Windows"). -O / -G map to the owner and
-                    // group SIDs (docs/1.0-COMPAT.md, "Windows file conditions").
+                    // group SIDs.
                     #[cfg(windows)]
                     b"-b" | b"-c" | b"-p" | b"-S" | b"-g" | b"-k" | b"-u" => false,
                     #[cfg(windows)]
@@ -6836,7 +6836,7 @@ impl Shell<'_> {
             let mut b = [0];
             if ahead.is_some() {
                 // A file is always ready. A trap may read from it too.
-                if self.polls_signals() && self.signal_ready() {
+                if self.interruptible() && self.signal_ready() {
                     drop(ahead.take());
                     self.pending_signals(fds);
                     if self.jump.is_some() {
@@ -6846,7 +6846,7 @@ impl Shell<'_> {
                 }
             } else if let Some(input) = input
                 && !buffered_line
-                && (self.polls_signals() || timeout.is_some())
+                && (self.interruptible() || timeout.is_some())
             {
                 if self.signal_ready() {
                     self.pending_signals(fds);
@@ -8479,16 +8479,16 @@ mod tests {
 mod a02alias;
 
 #[cfg(test)]
-#[path = "tests/p7_dev_fd.rs"]
-mod p7_dev_fd;
+#[path = "tests/dev_fd.rs"]
+mod dev_fd;
 
 #[cfg(test)]
-#[path = "tests/p6b_listings.rs"]
-mod p6b_listings;
+#[path = "tests/function_listings.rs"]
+mod function_listings;
 
 #[cfg(test)]
-#[path = "tests/p4_dot_status.rs"]
-mod p4_dot_status;
+#[path = "tests/dot_status.rs"]
+mod dot_status;
 
 #[cfg(test)]
 #[path = "tests/e01_directories.rs"]

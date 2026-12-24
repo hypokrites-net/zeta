@@ -275,7 +275,7 @@ fn local_special_parameters_follow_zsh() {
         {
             continue;
         }
-        // Windows subshells have their own Liminal Net PID (T1069).
+        // Windows subshells have a PID of their own, from liminal-net.
         if cfg!(windows) && name == "$" && context == Some("subshell") {
             continue;
         }

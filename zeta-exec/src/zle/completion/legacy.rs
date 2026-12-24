@@ -1749,14 +1749,14 @@ mod tests {
         std::fs::write(dir.path().join("surface"), b"").unwrap();
         let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
         let sh = &mut session.shell;
-        let setup = b"t1788_fn() { reply=(from$1) }; integer t1788_int=1; alias t1788_al=x";
+        let setup = b"zzq_fn() { reply=(from$1) }; integer zzq_int=1; alias zzq_al=x";
         assert_eq!(sh.evaluate(setup, "test", &fds).unwrap(), 0);
         for (rule, line, want) in [
-            (vec!["-F"], "demo t1788", vec!["t1788_fn"]),
-            (vec!["-I"], "demo t1788", vec!["t1788_int"]),
-            (vec!["-a"], "demo t1788", vec!["t1788_al"]),
-            (vec!["-FIa"], "demo t1788_a", vec!["t1788_al"]),
-            (vec!["-K", "t1788_fn"], "demo f", vec!["fromf"]),
+            (vec!["-F"], "demo zzq", vec!["zzq_fn"]),
+            (vec!["-I"], "demo zzq", vec!["zzq_int"]),
+            (vec!["-a"], "demo zzq", vec!["zzq_al"]),
+            (vec!["-FIa"], "demo zzq_a", vec!["zzq_al"]),
+            (vec!["-K", "zzq_fn"], "demo f", vec!["fromf"]),
             (vec!["-/"], "demo su", vec!["sub/"]),
             (vec!["-f", "-W", "sub"], "demo i", vec!["inside"]),
             (

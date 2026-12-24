@@ -1,4 +1,4 @@
-//! Snapshots from zsh 5.9.3 of what T1803 changed: quotes in the word of a
+//! Snapshots from zsh 5.9.3 of quotes in the word of a
 //! double-quoted expansion, aliases in `name=(...)`, assignments to read-only
 //! parameters, and ERR_RETURN with an error inside eval.
 //! To verify the snapshots, compile this file with `rustc --edition=2024`
@@ -29,7 +29,7 @@ fn main() {
     let oracle = env::var_os("ZETA_ORACLE_ZSH").expect("set ZETA_ORACLE_ZSH");
     let version = Command::new(&oracle).arg("--version").output().unwrap();
     assert!(version.status.success() && version.stdout.starts_with(b"zsh 5.9.3 "));
-    let root = env::temp_dir().join(format!("zeta-t1803-{}", std::process::id()));
+    let root = env::temp_dir().join(format!("zeta-snapshots-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let mut found = Vec::new();
     let mut total = 0;

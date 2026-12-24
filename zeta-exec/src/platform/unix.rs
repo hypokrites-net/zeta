@@ -791,6 +791,33 @@ fn duplicate_beside(fd: i32, fds: &Descriptors) -> io::Result<OwnedFd> {
     }
 }
 
+/// The signals that were ignored when this process started.
+#[cfg(target_os = "linux")]
+static STARTED_IGNORING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// Rust's runtime ignores SIGPIPE before main, so look before that.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static LOOK_AT_SIGNALS: extern "C" fn() = {
+    extern "C" fn look() {
+        let ignored = (1..32)
+            .filter(|&sig| signal_is_ignored(sig).unwrap_or(false))
+            .fold(0, |bits, sig| bits | 1 << sig);
+        STARTED_IGNORING.store(ignored, std::sync::atomic::Ordering::Relaxed);
+    }
+    look
+};
+pub(super) fn started_ignoring() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        // The reference keeps the entry in every program that this is linked into.
+        std::hint::black_box(&LOOK_AT_SIGNALS);
+        STARTED_IGNORING.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
 const CHILD_DEFAULT_SIGNALS: [i32; 7] = [
     libc::SIGPIPE,
     libc::SIGINT,
@@ -816,13 +843,15 @@ fn spawn_child(
     #[cfg(all(test, target_os = "linux"))]
     let probe = environment.probe_spawn_mask;
     let disposition = |sig: i32| match sig {
+        libc::SIGKILL | libc::SIGSTOP => None,
         libc::SIGINT => Some(environment.ignore_interrupt),
         libc::SIGQUIT => Some(environment.ignore_quit),
         _ => environment
             .substitution_dispositions
             .get(&sig)
             .copied()
-            .or_else(|| CHILD_DEFAULT_SIGNALS.contains(&sig).then_some(false)),
+            // What this process ignores may be the trap of an outer shell.
+            .or(Some(environment.ignored_signals & 1 << sig != 0)),
     };
     let replace_process = environment.replace_process;
     let lower_priority = environment.lower_priority;
@@ -1247,6 +1276,20 @@ pub(crate) fn exit_continuation(status: i32) -> ! {
 }
 
 pub(crate) struct Child(libc::pid_t);
+impl Child {
+    /// A fork of the shell that calls `lead_group`. Either side may run first.
+    pub(crate) fn leading_group(pid: u32) -> Self {
+        let pid = pid as libc::pid_t;
+        unsafe { libc::setpgid(pid, pid) };
+        Self(pid)
+    }
+}
+pub(crate) fn lead_group() -> io::Result<()> {
+    if unsafe { libc::setpgid(0, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 // A stand-in for a live worker in tests that start no process.
 #[cfg(test)]
 const TEST_PID: libc::pid_t = libc::pid_t::MAX;
@@ -1670,7 +1713,7 @@ pub(crate) fn signal_failure(_target: &str, error: io::Error) -> io::Error {
     error
 }
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
-    // Through the Liminal Net client, a POSIX pass-through here. It never takes
+    // Through the client of liminal-net, a POSIX pass-through here. It never takes
     // 0 or -1 (kill(2)'s "my group" and "everyone"); kill(2) itself does.
     let target = match pid {
         p if p > 0 => Some(liminal_net::SignalTarget::Pid(p as u32)),
@@ -2017,14 +2060,14 @@ impl Drop for Foreground {
 }
 
 /// The user's terminal modes while the editor has handed the tty back for a
-/// command but no process has started yet (T503). In that gap the tty has
+/// command but no process has started yet. In that gap the tty has
 /// the user's output modes and ^C still interrupts a builtin, but input typed
 /// ahead of the next prompt is left for the editor: no SIGTSTP for ^Z or
 /// SIGQUIT for ^\, no flow control for ^S/^Q, no line editing (^R, ^W, ^U,
-/// ^V, ^O) and no echo. A slow line acceptance (T567's PATH stamps under WSL)
+/// ^V, ^O) and no echo. A slow line acceptance (stamps of PATH directories under WSL)
 /// otherwise let the kernel take those keys. The full modes return before the
 /// shell's own thread starts a child or a builtin reads the tty, and when the
-/// editor exits. Helper threads (standby workers, T575) start processes that
+/// editor exits. Helper threads (standby workers) start processes that
 /// never read the tty, and must not hand the modes back early.
 static DEFERRED_MODES: std::sync::Mutex<
     Option<(libc::c_int, TerminalModes, std::thread::ThreadId)>,
@@ -2142,6 +2185,36 @@ pub(crate) fn restore_terminal_modes(modes: &TerminalModes) -> io::Result<()> {
     Ok(())
 }
 impl Child {
+    /// Wait for the end without taking the status. ^Z stops a program that
+    /// nobody could continue later, so it goes on at once.
+    pub(crate) fn outlast_stops(&self) {
+        loop {
+            let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+            let wait = |info: &mut MaybeUninit<libc::siginfo_t>, flags| unsafe {
+                libc::waitid(libc::P_PID, self.0 as _, info.as_mut_ptr(), flags)
+            };
+            if wait(&mut info, libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT) < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            // SAFETY: waitid filled in the record of a child.
+            let (code, sig) = unsafe {
+                let info = info.assume_init();
+                (info.si_code, info.si_status())
+            };
+            if code != libc::CLD_STOPPED {
+                return;
+            }
+            wait(&mut info, libc::WSTOPPED);
+            // Its own children stopped with it. Any other stop is not a key's.
+            if sig == libc::SIGTSTP {
+                unsafe { libc::kill(0, libc::SIGCONT) };
+            }
+        }
+    }
+
     pub(crate) fn wait_usage(
         &self,
         block: bool,

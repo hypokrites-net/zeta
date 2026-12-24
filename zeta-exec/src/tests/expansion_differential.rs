@@ -930,7 +930,7 @@ const WORD_SUBSCRIPTS: &[Case] = &[
     ("x='one:two::three:two'; printf \"<%s>\\n\" \"${x[(wIs[:])t*]}\"", 0, "<0>\n", ""),
 ];
 
-// The fork supports these flags and modifiers. The 5.9.3 oracle rejects them.
+// zsh's development version has these flags and modifiers. 5.9.3 rejects them.
 #[cfg(not(test))]
 #[rustfmt::skip]
 const FORK_EXTENSIONS: &[Case] = &[

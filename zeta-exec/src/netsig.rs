@@ -1,4 +1,4 @@
-//! zeta's signals through the Liminal Net signal client (T997b). The client is a
+//! zeta's signals through the signal client of liminal-net. The client is a
 //! POSIX pass-through on Unix (kill/killpg, the process keeps its own sigaction
 //! handlers) and delivers over the node network on Windows, where a thread takes
 //! each delivered signal and runs it like a POSIX one: the trap (queued for the
@@ -285,7 +285,7 @@ pub(crate) fn default_ignored(sig: i32) -> bool {
 }
 
 /// Sends `sig` (this system's number) to `target` through the client.
-/// `None`: the target is not a Liminal party; the caller falls back.
+/// `None`: the target is not registered with liminal-net; the caller falls back.
 pub(crate) fn send(target: SignalTarget, sig: i32) -> Option<io::Result<()>> {
     let signal = if sig == 0 {
         Signal::from_number(0)
