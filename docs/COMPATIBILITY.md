@@ -167,6 +167,7 @@ in this list. If one matters to you, please report it.
 - **Stopped jobs.** Windows has no signals to stop and continue a program. `^Z` does nothing while a program runs, and
   `kill -STOP` on a program fails with `operation not supported`. Background jobs work.
 - **Copies of a running shell.** `clone` says `not supported on this system`.
+- **Signals from a subshell to the shell.** `$$` in `( )` is a number of the subshell's own, so `(kill $$)` ends only that.
 - **FIFOs, device files, sticky bits.** `[[ -p ]]`, `[[ -b ]]`, `[[ -c ]]`, `[[ -S ]]`, `[[ -g ]]`, `[[ -u ]]` and `[[ -k ]]` are
   false. A FIFO that `mkfifo` of Git for Windows makes is known to the programs of Git only.
 - **`<(...)` and `>(...)`** use temporary files: the command inside ends before the one outside starts.

@@ -184,6 +184,14 @@
 1|0
 1|127
 2|zsh:wait:1: %2: no such job
+### { zselect -t 60 } & (wait %% 2>/dev/null; print $?; wait %% 2>/dev/null; print $?)
+= 0
+1|0
+1|127
+### (wait %% 2>/dev/null; print $?); { return 3 } & wait $!; (jobs %% 2>/dev/null; print $?)
+= 0
+1|127
+1|127
 ### setopt monitor; { zselect -t 500 } & (wait %1; print $?)
 @tty
 = 0
@@ -341,6 +349,20 @@
 1|[1] PID
 1|3
 1|[1]  + running    { zselect -t 500; }
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; sleep 5 & (jobs %sleep; print $?; kill %sleep; print $?)
+@tty
+= 0
+1|[1] PID
+1|127
+1|1
+2|zsh:jobs:1: job not found: sleep
+2|zsh:kill:1: job not found: sleep
+### setopt monitor; zmodload zsh/zpty; { zselect -t 500 } & zpty x 'jobs; wait %1; print $?'; zpty -r x; zpty -r x
+@tty
+= 2
+1|[1] PID
+1|0
 2|zsh:1: warning: 1 jobs SIGHUPed
 ### zshexit() { print bye $? }; (exit); print x
 = 0
@@ -608,6 +630,22 @@
 1|bye 3
 1|x 3
 1|bye 0
+### zshexit() { print bye $? >&2 }; print a > >(read v; print $v; exit 3); wait
+= 0
+1|a
+2|bye 3
+2|bye 0
+### zshexit() { print bye $? }; (exit 3); print x $?
+@interactive
+= 0
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? >&2 }; read v < =(print a; exit 3); print x $v
+= 0
+1|x a
+2|bye 3
+2|bye 0
 ### (kill $$; print in); print out
 @unix
 = 143
@@ -969,6 +1007,31 @@
 = 0
 1|D true && true
 1|D trap - DEBUG
+### trap 'print Z' ZERR; trap 'print D' DEBUG; { zselect -t 5; print a; false; print b } & wait $!; trap - ZERR DEBUG; print c
+= 0
+1|D
+1|D
+1|D
+1|Z
+1|D
+1|a
+1|D
+1|Z
+1|D
+1|b
+1|D
+1|c
+### unsetopt debugbeforecmd; trap 'print D' DEBUG; { zselect -t 5; print a; print b } & wait $!; trap - DEBUG; print c
+= 0
+1|D
+1|D
+1|D
+1|a
+1|D
+1|b
+1|D
+1|D
+1|c
 ### f() { print $(print $LINENO) }; f; print $(print $LINENO)
 = 0
 1|0
@@ -1094,6 +1157,10 @@
 = 0
 1|other
 1|x
+### ( { zselect -t 20; return 5 } & : $sysparams[pid]; wait %2; print $? ); print x
+= 0
+1|5
+1|x
 ### setopt monitor nocheckjobs; trap 'wait; print done' EXIT; { zselect -t 500 } & exit 3
 @tty
 = 3
@@ -1122,6 +1189,19 @@
 1|a
 1|D
 1|b
+### print -l jobs : : >s; setopt monitor; { zselect -t 500 } & . ./s; exit 3; print x
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 500; }
+2|zsh:1: you have running jobs.
+2|zsh:1: warning: 1 jobs SIGHUPed
+### print -l jobs >s; setopt monitor; { zselect -t 500 } & . ./s; exit 3; print x
+@tty
+= 3
+1|[1] PID
+1|[1]  + running    { zselect -t 500; }
+2|zsh:1: warning: 1 jobs SIGHUPed
 ### setopt monitor
 +++ { zselect -t 500 } &
 +++ jobs

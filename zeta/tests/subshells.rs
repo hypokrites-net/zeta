@@ -5,9 +5,9 @@
 //! case, `+++ ` goes on with the script, `= N` is its status (128 and the number
 //! for a signal), `1|` and `2|` are lines of its output and of its errors.
 //! `@unix` marks a case that needs processes as Unix has them, `@tty` one that
-//! needs a terminal too, `@file` one that ran there as the file `s`. PID stands
-//! for a process number. To record a case again, run it in zsh 5.9.3; never take
-//! zeta's own answer.
+//! needs a terminal too, `@interactive` one that ran there with `-i`, and `@file`
+//! one that ran there as the file `s`. PID stands for a process number. To record
+//! a case again, run it in zsh 5.9.3; never take zeta's own answer.
 mod common;
 
 use std::{
@@ -21,8 +21,8 @@ const SETUP: &str = "zmodload zsh/zselect zsh/system; ";
 struct Case {
     script: String,
     unix: bool,
-    tty: bool,
-    file: bool,
+    /// The options for a run in a terminal.
+    tty: Option<&'static str>,
     answer: (i32, String, String),
 }
 
@@ -33,8 +33,7 @@ fn cases() -> Vec<Case> {
             cases.push(Case {
                 script: script.to_owned(),
                 unix: false,
-                tty: false,
-                file: false,
+                tty: None,
                 answer: Default::default(),
             });
             continue;
@@ -49,9 +48,13 @@ fn cases() -> Vec<Case> {
         } else if let Some(text) = line.strip_prefix("2|") {
             case.answer.2 += &format!("{text}\n");
         } else {
-            case.file = line == "@file";
-            case.tty = case.file || line == "@tty";
-            case.unix = case.tty || line == "@unix";
+            case.tty = match line {
+                "@tty" => Some("-fc \"$1\" zsh"),
+                "@interactive" => Some("-fic \"$1\" zsh"),
+                "@file" => Some("-f s"),
+                _ => None,
+            };
+            case.unix = true;
         }
     }
     cases
@@ -87,8 +90,8 @@ fn answer(case: &Case) -> (i32, String, String) {
     let home = tempfile::tempdir().unwrap();
     let script = format!("{SETUP}{}", case.script);
     #[cfg(unix)]
-    if case.tty {
-        return in_terminal(&script, case.file, home.path());
+    if let Some(options) = case.tty {
+        return in_terminal(&script, options, home.path());
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_zeta"));
     common::isolate(&mut command, home.path());
@@ -122,20 +125,16 @@ fn answer(case: &Case) -> (i32, String, String) {
 
 /// The same with a terminal to control, and the two streams in files.
 #[cfg(unix)]
-fn in_terminal(script: &str, file: bool, home: &std::path::Path) -> (i32, String, String) {
+fn in_terminal(script: &str, options: &str, home: &std::path::Path) -> (i32, String, String) {
     use std::{ffi::OsStr, io::Read};
     let path = Some(home.as_os_str());
-    let start = if file {
-        std::fs::write(home.join("s"), format!("{script}\n")).unwrap();
-        "exec \"$0\" -f s >out 2>err"
-    } else {
-        "exec \"$0\" -fc \"$1\" zsh >out 2>err"
-    };
+    std::fs::write(home.join("s"), format!("{script}\n")).unwrap();
+    let start = format!("exec \"$0\" {options} >out 2>err");
     let result = zeta_exec::drive_pty_with_args(
         OsStr::new("/bin/sh"),
         &[
             OsStr::new("-c"),
-            OsStr::new(start),
+            OsStr::new(&start),
             OsStr::new(env!("CARGO_BIN_EXE_zeta")),
             OsStr::new(script),
         ],

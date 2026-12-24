@@ -2325,17 +2325,17 @@ impl<'a> Shell<'a> {
                     continue;
                 }
             }
-            if item.end != Terminator::Sync {
+            let pipes = (item.end == Terminator::Sync).then(|| {
+                std::iter::once((None, &item.first))
+                    .chain(item.rest.iter().map(|(op, p)| (Some(op), p)))
+            });
+            if pipes.is_none() {
                 self.last = match self.background(item, effective) {
                     Ok(()) => 0,
                     Err(e) => self.report(e, effective, None),
                 };
-                continue;
             }
-            for (i, (op, pipe)) in std::iter::once((None, &item.first))
-                .chain(item.rest.iter().map(|(op, p)| (Some(op), p)))
-                .enumerate()
-            {
+            for (i, (op, pipe)) in pipes.into_iter().flatten().enumerate() {
                 if self.jump.is_some() {
                     break;
                 }
