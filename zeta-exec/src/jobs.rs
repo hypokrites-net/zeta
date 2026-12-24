@@ -114,6 +114,10 @@ impl WorkerLaunch {
         #[allow(unused_mut)]
         let mut env = sh.child_environment();
         #[cfg(unix)]
+        {
+            env.directory = sh.cwd_anchor.clone();
+        }
+        #[cfg(unix)]
         if substitution {
             env.substitution_dispositions = substitution_dispositions(sh);
             env.ignore_interrupt =
@@ -1655,8 +1659,6 @@ pub fn execute_worker(fd: i32) -> io::Result<i32> {
     #[cfg(feature = "trace-keys")]
     crate::keytrace::enable();
     let fds = platform::inherited()?;
-    #[cfg(unix)]
-    platform::release_worker_descriptors(&fds);
     execute_worker_with(fd, fds, true)
 }
 
@@ -1676,8 +1678,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let mut bytes = bytes;
     if matches!(mode, ASYNC_SUBSTITUTION | MONITORED_SUBSTITUTION) {
         // A concurrent embedder can open inheritable fds right up to exec.
-        // The worker has released the original raw fds; drop any unrequested
-        // copies before restoring shell state or evaluating a command.
+        // The table owns them all; drop any unrequested ones before restoring
+        // shell state or evaluating a command.
         let mut requested = Descriptors::new();
         for _ in 0..read_number(&mut bytes)? {
             let fd = read_number(&mut bytes)? as i32;
@@ -1757,10 +1759,11 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let prelude = read_field(&mut bytes)?;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
-    let cwd = env::current_dir()?;
+    let cwd = start_directory();
     #[cfg(any(windows, target_os = "linux"))]
     let cwd = control.as_ref().map_or(cwd, |(_, _, cwd)| cwd.clone());
     let mut state = new_runtime("zsh", cwd, &[]);
+    state.stand_here();
     #[cfg(windows)]
     {
         state.zpty_worker = matches!(mode, 1 | 2);
@@ -1783,7 +1786,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
             state.variables.preset_fpath(preset);
         }
     }
-    state.worker = Some(env::current_exe()?);
+    state.worker = platform::own_program();
     state.own_process_ids();
     state.isolation = privileges::Isolation::Restoring;
     state.host = install_handlers.then(Default::default);
@@ -1862,6 +1865,11 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     }
     let reparse = worker_expands_aliases(mode);
     shell.job_command = !reparse;
+    // This process is there for the one command, as the one that zsh forks.
+    shell.job_redirections = mode == 0
+        && matches!(script.list.as_slice(), [item] if item.rest.is_empty()
+            && item.first.prefix.is_none()
+            && matches!(item.first.commands.as_slice(), [cmd] if !cmd.redirections.is_empty()));
     Ok(crate::run_with(&script, &source, "zsh", &mut shell.state, fds, reparse).last)
 }
 // A substitution body is read again when it runs, so its aliases are those
@@ -2242,6 +2250,7 @@ impl Shell<'_> {
                 &output,
                 &self.substitution_pipes,
                 group,
+                self.cwd_anchor.as_deref(),
                 |blocked, fds| {
                     // Keep the interrupted runtime alive until _exit. Its destructors
                     // own the parent's fd numbers, jobs, PTYs and temporary paths.
@@ -2263,6 +2272,9 @@ impl Shell<'_> {
                     child.coprocess = None;
                     child.pipeline_result = None;
                     child.source_trace_fd = None;
+                    if child.cwd_anchor.is_some() {
+                        child.stand_here();
+                    }
                     // The child remapped its descriptors before resuming here.
                     child.compile_dirs = Default::default();
                     child.fd_handlers = Default::default();

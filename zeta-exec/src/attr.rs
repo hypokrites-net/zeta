@@ -71,7 +71,7 @@ fn attribute_key(cmd: &'static str, attr: &[u8]) -> Result<String> {
 impl Shell<'_> {
     fn attr_path(&self, cmd: &'static str, file: &[u8]) -> Result<std::path::PathBuf> {
         word::native(file)
-            .map(|native| word::file_path(&self.cwd, native))
+            .map(|native| word::file_path(&self.place(), native))
             .map_err(|e| Fault {
                 builtin: Some(cmd),
                 ..e

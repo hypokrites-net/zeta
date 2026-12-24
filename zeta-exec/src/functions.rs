@@ -1215,14 +1215,14 @@ impl Shell<'_> {
         let native = word::native(name)?;
         let path = std::path::Path::new(native);
         if path.is_absolute() {
-            let path = self.cwd.join(path);
+            let path = self.locate(path);
             let file = fpath::open(&path, &self.automatic_fpath)?;
             return Ok((path, zwc::Code::Plain(file)));
         }
         let dirs = self.get("fpath").unwrap_or_default().fields();
         let mut refused = None;
         'dirs: for dir in dirs {
-            let base = zwc::normalize_dir(&self.cwd, std::path::Path::new(word::native(&dir)?));
+            let base = zwc::normalize_dir(&self.place(), std::path::Path::new(word::native(&dir)?));
             let plain = base.join(path);
             let mut zwc_name = name.to_vec();
             zwc_name.extend_from_slice(b".zwc");
@@ -1300,7 +1300,7 @@ impl Shell<'_> {
         let resolved;
         let lookup = match path.as_deref() {
             Some(p) if !p.is_absolute() => {
-                resolved = self.cwd.join(p);
+                resolved = self.locate(p);
                 Some(resolved.as_path())
             }
             other => other,
@@ -1811,7 +1811,7 @@ impl Shell<'_> {
                     let base = if base.is_absolute() || dir.starts_with(b"/") {
                         base.to_path_buf()
                     } else {
-                        self.cwd.join(base)
+                        self.locate(base)
                     };
                     Some(base.join(word::native(&name)?))
                 }
@@ -1902,7 +1902,7 @@ impl Shell<'_> {
             let resolved;
             let lookup = match path.as_deref() {
                 Some(p) if !p.is_absolute() => {
-                    resolved = self.cwd.join(p);
+                    resolved = self.locate(p);
                     Some(resolved.as_path())
                 }
                 other => other,

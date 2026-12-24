@@ -53,9 +53,11 @@ pub mod history;
 #[cfg(any(windows, target_os = "linux"))]
 mod limits;
 mod noexec;
+mod open_file;
 mod output;
 mod own;
 pub use noexec::{check_noexec, check_noexec_diagnostic};
+use open_file::start_directory;
 mod netsig;
 mod params;
 mod pattern;
@@ -64,6 +66,7 @@ mod privileges;
 #[cfg(feature = "pty-driver")]
 pub use modules::{module_catalog, terminfo_colors};
 pub use netsig::start as start_signals;
+pub use platform::own_descriptors;
 #[cfg(feature = "pty-driver")]
 pub use platform::suite::SuiteTree;
 #[cfg(feature = "pty-driver")]
@@ -656,6 +659,10 @@ struct Runtime {
     /// The next list is the command of a background job. Its status is seen to
     /// where the job is waited for.
     job_command: bool,
+    /// Its redirections stay. Nothing of this process needs what they replace.
+    job_redirections: bool,
+    /// The table such a command left behind.
+    job_descriptors: Option<Descriptors>,
     /// What TRAPEXIT returned, unless it was 0.
     exit_trap_status: Option<i32>,
     /// The last function to end did so by `return`.
@@ -1069,11 +1076,7 @@ pub fn execute_cli_input(
         .then(|| env::args_os().next())
         .flatten();
     let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
-    let mut state = new_runtime(
-        argzero.as_deref().unwrap_or(name),
-        env::current_dir()?,
-        args,
-    );
+    let mut state = new_runtime(argzero.as_deref().unwrap_or(name), start_directory(), args);
     let mut shell = Shell {
         script,
         source: src,
@@ -1087,6 +1090,7 @@ pub fn execute_cli_input(
     };
     if owns_process {
         shell.own_process_ids();
+        shell.stand_here();
     }
     startup.apply(&mut shell, &fds)?;
     if !rcs {
@@ -1100,7 +1104,7 @@ pub fn execute_cli_input(
         shell.options.insert_id(opt!("shinstdin"));
     }
     shell.file_input = input == CliInput::Script;
-    shell.worker = Some(env::current_exe()?);
+    shell.worker = platform::own_program();
     shell.host = Some(Default::default());
     shell.owns_process = owns_process;
     if interactive {
@@ -1160,7 +1164,7 @@ pub(crate) fn run_with(
     if !script.list.is_empty() && !shell.exits() {
         let revision = shell.fd_revision;
         if !reparse_aliases || !shell.has_aliases(source) {
-            shell.list(&script.list, &fds);
+            shell.list_in_place(&script.list, &mut fds);
         } else {
             // Startup files and worker state can define aliases after
             // the caller has parsed the command. Reparse only on substitution.
@@ -1171,14 +1175,21 @@ pub(crate) fn run_with(
                     let result = zeta_parse::parse_with(&input, opts)
                         .map_err(|err| Fault::error(err.message))
                         .and_then(|ast| {
-                            shell.evaluate_script(&ast, &input, name, &fds, Some(1), opts)
+                            shell.evaluate_script_in_place(
+                                &ast,
+                                &input,
+                                name,
+                                &mut fds,
+                                Some(1),
+                                opts,
+                            )
                         });
                     if let Err(err) = result {
                         shell.last = shell.report_at(err, &fds, 1);
                     }
                 }
                 Ok(_) => {
-                    shell.list(&script.list, &fds);
+                    shell.list_in_place(&script.list, &mut fds);
                 }
                 Err(err) => {
                     shell.last = shell.report_at(err, &fds, 1);
@@ -1439,6 +1450,8 @@ fn runtime_from_environment(
         suppress_error: ErrorSuppression::None,
         error_handled: false,
         job_command: false,
+        job_redirections: false,
+        job_descriptors: None,
         exit_trap_status: None,
         function_returned: false,
         jobs: jobs::Table::default(),
@@ -1859,6 +1872,20 @@ impl<'a> Shell<'a> {
         start_line: Option<usize>,
         parse_options: zeta_parse::Options,
     ) -> Result<i32> {
+        let fds = &mut fds.clone();
+        self.evaluate_script_in_place(script, source, name, fds, start_line, parse_options)
+    }
+    /// The same for a caller that goes on with the table the commands leave.
+    /// It holds nothing that `exec` has closed or replaced.
+    fn evaluate_script_in_place(
+        &mut self,
+        script: &Script<'_>,
+        source: &(impl ParseSource + ?Sized),
+        name: &str,
+        fds: &mut Descriptors,
+        start_line: Option<usize>,
+        parse_options: zeta_parse::Options,
+    ) -> Result<i32> {
         self.in_script(
             script,
             source,
@@ -1869,7 +1896,7 @@ impl<'a> Shell<'a> {
             |nested, fds| {
                 let list = &nested.script.list;
                 if start_line.is_some() {
-                    return Ok(nested.list(list, fds));
+                    return Ok(nested.list_in_place(list, fds));
                 }
                 let cmd = &list[0].first.commands[0];
                 let Form::Function {
@@ -1904,10 +1931,10 @@ impl<'a> Shell<'a> {
         script: &Script<'_>,
         source: &(impl ParseSource + ?Sized),
         name: &str,
-        fds: &Descriptors,
+        fds: &mut Descriptors,
         start_line: Option<usize>,
         parse_options: zeta_parse::Options,
-        run: impl FnOnce(&mut Shell<'_>, &Descriptors) -> Result<T>,
+        run: impl FnOnce(&mut Shell<'_>, &mut Descriptors) -> Result<T>,
     ) -> Result<T> {
         let newlines = source.newline_offsets();
         let (source, encoding) = source.source();
@@ -2092,6 +2119,9 @@ impl<'a> Shell<'a> {
         }
         self.fd_revision += 1;
         let revision = self.fd_revision;
+        if self.owns_process {
+            platform::mirror(fd, file.as_deref());
+        }
         self.permanent_fds.insert(fd, (revision, file));
     }
     /// The body of a loop. An error in it is the status of the loop, also after
@@ -2330,7 +2360,7 @@ impl<'a> Shell<'a> {
     }
 
     /// Whether a compound command's lists saw to ERR_EXIT and ERR_RETURN.
-    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> bool {
+    fn eval_pipeline(&mut self, pipe: &'a Pipeline<'a>, fds: &mut Descriptors) -> bool {
         // What runs in the shell itself starts no job to report on.
         if let [cmd] = pipe.commands.as_slice()
             && in_shell(cmd)
@@ -2363,7 +2393,11 @@ impl<'a> Shell<'a> {
         info.checked_in_body
     }
 
-    fn eval_pipeline_inner(&mut self, pipe: &'a Pipeline<'a>, fds: &Descriptors) -> PipelineInfo {
+    fn eval_pipeline_inner(
+        &mut self,
+        pipe: &'a Pipeline<'a>,
+        fds: &mut Descriptors,
+    ) -> PipelineInfo {
         let mut info = PipelineInfo::default();
         if pipe.commands.is_empty() {
             // No job or pipeline ran, so pipestatus still describes the previous one.
@@ -2381,7 +2415,15 @@ impl<'a> Shell<'a> {
                 return info;
             }
             (_, [cmd]) => {
-                let (code, command_info) = self.command(cmd, fds.clone(), Connected::new(), false);
+                let table = if self.job_redirections {
+                    std::mem::take(fds)
+                } else {
+                    fds.clone()
+                };
+                let (code, command_info) = self.command(cmd, table, Connected::new(), false);
+                if let Some(left) = self.job_descriptors.take() {
+                    *fds = left;
+                }
                 self.finish_single(pipe, cmd, code, fds);
                 return command_info;
             }
@@ -2709,7 +2751,8 @@ impl<'a> Shell<'a> {
         // Resolve arguments before opening files. An unsupported expansion
         // must not truncate a file as a side effect of the failed command.
         // Named functions save their redirections and open them at call time.
-        let trap_fds = self.polls_signals().then(|| fds.clone());
+        let mut trap_fds = self.polls_signals().then(|| fds.clone());
+        let keep_redirections = std::mem::take(&mut self.job_redirections);
         #[cfg(windows)]
         let exit_diagnostic = self.external_exit_diagnostic(&fds);
         let defining = matches!(&cmd.form, Form::Function { names,.. } if !names.is_empty());
@@ -2835,10 +2878,9 @@ impl<'a> Shell<'a> {
                     .first()
                     .is_some_and(|name| matches!(name.as_slice(), b"." | b"source"))
             }) && self.options.contains_id(opt!("xtrace"));
-            let parent_trace = self
-                .source_trace_fd
-                .clone()
-                .or_else(|| io.fds.get(&2).cloned().flatten());
+            let parent_trace = source_trace
+                .then(|| self.source_trace_fd.clone())
+                .and_then(|fd| fd.or_else(|| io.fds.get(&2).cloned().flatten()));
             if !defining {
                 #[cfg(windows)]
                 {
@@ -2906,6 +2948,9 @@ impl<'a> Shell<'a> {
             }
             if pipe_err {
                 io.pipe_stderr().inspect_err(|_| setup_failed(&mut io))?;
+            }
+            if keep_redirections {
+                self.keep_redirections(&io, inherited.as_ref(), &mut trap_fds);
             }
             drop(inherited);
             if let Some(prepared) = &words
@@ -2981,6 +3026,9 @@ impl<'a> Shell<'a> {
         let stage = result.unwrap_or_else(|e| {
             Stage::Finished(self.report_command(e, &io.fds, token, unnumbered))
         });
+        if keep_redirections && self.job_descriptors.is_none() {
+            self.job_descriptors = Some(io.fds.clone());
+        }
         // Once the child owns the descriptors, the launcher must release its
         // copies. A neighbour may be waiting for EOF while the child is alive.
         io.fds.clear();
@@ -3028,10 +3076,39 @@ impl<'a> Shell<'a> {
         (status, info)
     }
 
+    /// The redirections of a background job's command hold until its process
+    /// ends. `before` is the table without them.
+    fn keep_redirections(
+        &mut self,
+        io: &Redirections,
+        before: Option<&Descriptors>,
+        trap_fds: &mut Option<Descriptors>,
+    ) {
+        #[cfg(unix)]
+        let consumers = self.output_substitutions.count() != 0;
+        #[cfg(windows)]
+        let consumers = !self.output_spools.0.is_empty();
+        // Those who read what the command writes wait for the last writer, and
+        // this process waits for them.
+        if io.has_relays() || consumers {
+            self.job_descriptors = before.cloned();
+            return;
+        }
+        for &fd in &io.changed {
+            if self.owns_process {
+                platform::mirror(fd, io.fds.get(&fd).and_then(Option::as_deref));
+            }
+        }
+        if let Some(fds) = trap_fds {
+            fds.clone_from(&io.fds);
+        }
+        self.job_descriptors = Some(io.fds.clone());
+    }
+
     /// `command_inner` for what `in_shell` accepts: nothing to expand before
     /// it starts, no descriptor to open or to close, and no process of its own.
     #[inline(never)]
-    fn compound(&mut self, cmd: &'a Command<'a>, fds: &Descriptors) -> (i32, bool) {
+    fn compound(&mut self, cmd: &'a Command<'a>, fds: &mut Descriptors) -> (i32, bool) {
         let token = command_token(cmd);
         if let Some(line) = token.and_then(|w| self.source_line(w)) {
             self.line = line;
@@ -3060,8 +3137,8 @@ impl<'a> Shell<'a> {
         }
         let outer_redirections = std::mem::take(&mut self.command_redirections);
         // Lists see to what `exec` changes in the descriptors between two
-        // commands. A condition has no list.
-        let mut own = None;
+        // commands. The table is the one of the list around it: a copy here
+        // would hold what `exec` lets go.
         let result = match &cmd.form {
             Form::Arithmetic(expr) => {
                 self.current_shell_depth += 1;
@@ -3069,9 +3146,8 @@ impl<'a> Shell<'a> {
                 self.current_shell_depth -= 1;
                 result
             }
-            _ => self.enter_form(cmd, own.insert(fds.clone())),
+            _ => self.enter_form(cmd, fds),
         };
-        let fds = own.as_ref().unwrap_or(fds);
         self.command_redirections = outer_redirections;
         self.math_fds = math_fds;
         let checked_in_body = result.is_ok() && has_lists(cmd);
@@ -4391,10 +4467,14 @@ impl<'a> Shell<'a> {
             // zsh retries a relative operand from the real working
             // directory, which follows the directory if it was renamed.
             let moved = || {
-                let base = self.cwd_anchor.as_ref()?.locate().ok()?;
-                (dir.as_os_str().is_empty() && dest.is_relative())
-                    .then(|| platform::physical_directory(&base.join(&dest)).ok())
-                    .flatten()
+                if !dir.as_os_str().is_empty() || dest.is_absolute() {
+                    return None;
+                }
+                let anchor = self.cwd_anchor.as_ref()?;
+                let base = anchor.locate().ok()?;
+                platform::physical_directory(&base.join(&dest))
+                    .ok()
+                    .or_else(|| self.leave_removed_directory(&dest))
             };
             match resolve(&candidate).or_else(|e| moved().ok_or(e)) {
                 Ok(path) => {
@@ -4428,6 +4508,36 @@ impl<'a> Shell<'a> {
                 failure.unwrap_or_else(|| io::ErrorKind::NotFound.into()),
             )
         })
+    }
+
+    /// Where `dest` leads from a working directory that is gone. Its parent is
+    /// found by name, and it still is where `.` leads.
+    fn leave_removed_directory(&self, dest: &std::path::Path) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::path::Component::{CurDir, ParentDir};
+            let open = self.cwd_anchor.as_ref()?.moved_from(&self.cwd)?;
+            let up = |part: &std::path::Component<'_>| matches!(part, CurDir | ParentDir);
+            let mut parts = dest.components().peekable();
+            let mut path = self.cwd.clone();
+            let mut left = false;
+            while let Some(part) = parts.next_if(up) {
+                left |= part == ParentDir && path.pop();
+            }
+            if !left && parts.peek().is_none() {
+                return Some(path);
+            }
+            let named = platform::directory(&path.join(parts.collect::<PathBuf>()));
+            named.ok().or_else(|| {
+                let place = platform::DirectoryAnchor::open(&open.join(dest))?.locate();
+                platform::directory(&place.ok()?).ok()
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dest;
+            None
+        }
     }
 
     // Model the disappearing shell only in the child's environment, even
@@ -4534,9 +4644,23 @@ impl<'a> Shell<'a> {
         // platform/windows/exec_mark.rs); an external chmod updates it too.
         #[cfg(windows)]
         platform::mirror_external_chmod(native, &argv, &self.cwd);
-        let child =
-            platform::spawn(native, &argv, &self.cwd, fds, &environment, launch).map_err(|e| {
+        #[cfg(unix)]
+        {
+            environment.directory = self.cwd_anchor.clone();
+        }
+        let child = platform::spawn(native, &argv, &self.place(), fds, &environment, launch)
+            .map_err(|e| {
                 let missing = e.kind() == io::ErrorKind::NotFound;
+                // The command itself is not at fault.
+                if let Some(lost) = e
+                    .get_ref()
+                    .and_then(|err| err.downcast_ref::<platform::LostDirectory>())
+                {
+                    return Fault {
+                        code: 126,
+                        ..Fault::error(lost.to_string())
+                    };
+                }
                 #[cfg(windows)]
                 if let Some(interpreter) = e
                     .get_ref()

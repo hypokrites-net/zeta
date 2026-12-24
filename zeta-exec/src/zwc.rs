@@ -315,7 +315,13 @@ impl Shell<'_> {
             return Err(Fault::error("too few arguments"));
         };
         if opts.examine {
-            return examine(output_arg, inputs, &self.cwd, &self.automatic_fpath, fds);
+            return examine(
+                output_arg,
+                inputs,
+                &self.place(),
+                &self.automatic_fpath,
+                fds,
+            );
         }
         if (opts.defined || opts.autoload_sources) && self.options.contains_id(opt!("kshautoload"))
         {
@@ -325,7 +331,7 @@ impl Shell<'_> {
             };
             self.report_at(warning, fds, self.line);
         }
-        let output = digest_argument(&self.cwd, output_arg)?;
+        let output = digest_argument(&self.place(), output_arg)?;
         let entries = if opts.defined || opts.autoload_sources {
             self.compile_defined(inputs, &opts, fds)?
         } else {
@@ -337,7 +343,7 @@ impl Shell<'_> {
                     b"-k" => opts.style = Style::Ksh,
                     b"-z" => opts.style = Style::Zsh,
                     _ => {
-                        let path = absolute(&self.cwd, input)?;
+                        let path = absolute(&self.place(), input)?;
                         if path.is_dir() {
                             for file in directory_files(&path)? {
                                 let mut label = input.clone();
@@ -380,7 +386,7 @@ impl Shell<'_> {
         let mut status = 0;
         // Every file is tried. The status is that of the last one.
         for arg in args {
-            let digest = digest_argument(&self.cwd, arg)
+            let digest = digest_argument(&self.place(), arg)
                 .and_then(|path| Ok((read_digest(&path, &self.automatic_fpath, arg)?, path)));
             let (digest, path) = match digest {
                 Ok(found) => found,

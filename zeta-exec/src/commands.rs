@@ -483,10 +483,10 @@ impl Table {
         for path in sh.environment.search_path() {
             let relative = path.is_relative().then(|| path.to_owned());
             if relative.is_some() {
-                table.relative_to = Some(sh.cwd.clone());
+                table.relative_to = Some(sh.place().into_owned());
             }
             if seen.insert(path.to_owned()) {
-                let path = sh.cwd.join(path);
+                let path = sh.locate(path);
                 if table.directories.len() >= 4096
                     || table.budget.charge(path.as_os_str().len()).is_none()
                 {
@@ -569,7 +569,7 @@ impl Table {
         if Path::new(name).file_name() == Some(name) {
             if self.exhausted {
                 return sh.environment.search_path().find_map(|dir| {
-                    platform::probe_directory(&sh.cwd.join(dir), name, &sh.environment)
+                    platform::probe_directory(&sh.locate(dir), name, &sh.environment)
                 });
             }
             #[cfg(windows)]
@@ -589,7 +589,7 @@ impl Table {
                 platform::probe_directory(&dir.path, name, &sh.environment)
             });
         }
-        platform::find_executable(name, &sh.cwd, &sh.environment)
+        platform::find_executable(name, &sh.place(), &sh.environment)
     }
     fn indexed(&self, key: &[u8]) -> Option<Vec<u8>> {
         let start = self.removed.get(key).copied().unwrap_or(0);
@@ -645,17 +645,20 @@ impl Shell<'_> {
             *table = Some(next);
         }
         let t = table.as_mut().unwrap();
-        if t.relative_to.as_ref().is_some_and(|cwd| cwd != &self.cwd) {
+        if let Some(cwd) = &t.relative_to
+            && let place = self.place()
+            && *cwd != *place
+        {
             for d in t.directories.iter_mut() {
                 if let Some(relative) = d.relative.take() {
                     *d = Directory {
-                        path: self.cwd.join(&relative),
+                        path: place.join(&relative),
                         relative: Some(relative),
                         ..Default::default()
                     };
                 }
             }
-            t.relative_to = Some(self.cwd.clone());
+            t.relative_to = Some(place.into_owned());
         }
         table
     }
@@ -827,17 +830,17 @@ impl Shell<'_> {
             let mut env = self.environment.clone();
             env.use_default_path = default_path;
             env.path_dirs = self.options.contains_id(opt!("pathdirs"));
-            return platform::find_executable(name, &self.cwd, &env);
+            return platform::find_executable(name, &self.place(), &env);
         }
         let t = self.command_table().as_ref()?.clone();
         let key = name.as_encoded_bytes();
         if let Some(value) = t.named.get(key) {
-            let path = self.cwd.join(word::native(value).ok()?);
+            let path = self.locate(word::native(value).ok()?);
             if path.is_file() && platform::executable(&path, &self.environment) {
                 return Some(path);
             }
         } else if let Some(value) = t.found.get(key).cloned().or_else(|| t.indexed(key)) {
-            let path = self.cwd.join(word::native(&value).ok()?);
+            let path = self.locate(word::native(&value).ok()?);
             if t.relative_to.is_some() {
                 for dir in t
                     .directories

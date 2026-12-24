@@ -1572,7 +1572,7 @@ impl Shell<'_> {
         };
         let rooted = glob_root(source);
         let prefix = source[..rooted].to_vec();
-        let path = self.cwd.join(word::native(&prefix)?);
+        let path = self.locate(word::native(&prefix)?);
         let trailing = source.ends_with(b"/");
         let ext_repeat = ext
             && !crate::pattern::disabled(self.inactive_patterns(), '(')

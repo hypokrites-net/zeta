@@ -61,8 +61,13 @@ const OPEN: u8 = 1;
 const PIPE: u8 = 8;
 const DEVICE: u8 = 64;
 
+mod standard;
+pub(crate) use standard::mirror;
+pub use standard::own_descriptors;
+
 pub(super) fn inherited() -> io::Result<Descriptors> {
     let mut table = Descriptors::new();
+    let mut originals = Vec::new();
     let mut info = STARTUPINFOW::default();
     // SAFETY: GetStartupInfoW supplies a startup block with process lifetime.
     unsafe {
@@ -85,6 +90,7 @@ pub(super) fn inherited() -> io::Result<Descriptors> {
                 ) as HANDLE;
                 if let Some(file) = copy_inherited(handle)? {
                     table.insert(fd as i32, Some(file));
+                    originals.push(handle);
                 }
             }
         }
@@ -95,6 +101,7 @@ pub(super) fn inherited() -> io::Result<Descriptors> {
     {
         table.insert(fd as i32, copy_inherited(unsafe { GetStdHandle(id) })?);
     }
+    standard::release(originals);
     Ok(table)
 }
 fn copy_inherited(handle: HANDLE) -> io::Result<Option<Arc<File>>> {

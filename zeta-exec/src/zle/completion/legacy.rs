@@ -1047,6 +1047,7 @@ impl Shell<'_> {
         }
         for place in places {
             self.cwd = place;
+            let anchor = self.cwd_anchor.take();
             let mut run = || -> Result<Option<()>> {
                 if rule.has('f') || rule.has('/') {
                     let Some(mut names) = self.default_matches(&probe, Some('f')) else {
@@ -1074,6 +1075,7 @@ impl Shell<'_> {
             };
             let done = run();
             self.cwd = home.clone();
+            self.cwd_anchor = anchor;
             if done?.is_none() {
                 return Ok(None);
             }

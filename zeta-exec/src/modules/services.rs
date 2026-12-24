@@ -303,15 +303,17 @@ fn write_bytes(fds: &Descriptors, fd: i32, bytes: &[u8]) -> (usize, Option<io::E
     (written, None)
 }
 
+/// Open `path`, or once more the file that is open as `descriptor`.
 fn system_open(
     mut opts: platform::FileOpen,
     path: &std::path::Path,
+    descriptor: Option<&std::fs::File>,
     env: &platform::Environment,
     flags: SystemOpenFlags,
 ) -> io::Result<std::fs::File> {
     // Exclusive creation cannot follow a final symlink. Keep the platform's
     // mask and ACL handling for new files, then open existing files separately.
-    if opts.create || opts.exclusive {
+    if descriptor.is_none() && (opts.create || opts.exclusive) {
         let create = platform::FileOpen {
             exclusive: true,
             write: true,
@@ -330,7 +332,7 @@ fn system_open(
         } else {
             env
         };
-        match open_with_flags(&create, path, env, flags) {
+        match open_with_flags(&create, path, None, env, flags) {
             Ok(file) if opts.write => return Ok(file),
             Ok(_) => {}
             Err(e) if !opts.exclusive && e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -344,7 +346,7 @@ fn system_open(
         opts.truncate = false;
     }
     let flags = SystemOpenFlags { truncate, ..flags };
-    open_with_flags(&opts, path, env, flags)
+    open_with_flags(&opts, path, descriptor, env, flags)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -360,6 +362,7 @@ struct SystemOpenFlags {
 fn open_with_flags(
     opts: &platform::FileOpen,
     path: &std::path::Path,
+    descriptor: Option<&std::fs::File>,
     env: &platform::Environment,
     flags: SystemOpenFlags,
 ) -> io::Result<std::fs::File> {
@@ -382,7 +385,10 @@ fn open_with_flags(
         if flags.noatime {
             custom |= libc::O_NOATIME;
         }
-        opts.open_with_flags(path, env, custom)
+        match descriptor {
+            Some(file) => platform::reopen(file, opts, env, custom),
+            None => opts.open_with_flags(path, env, custom),
+        }
     }
     #[cfg(windows)]
     {
@@ -399,6 +405,9 @@ fn open_with_flags(
         } else {
             0
         };
+        if let Some(file) = descriptor {
+            return platform::reopen(file, opts, env, custom);
+        }
         let file = opts.open_with_flags(path, env, custom)?;
         if flags.nofollow
             && file.metadata()?.file_attributes()
@@ -1253,28 +1262,35 @@ impl Shell<'_> {
             _ => return None,
         })
     }
-    pub(crate) fn mapfile_exists(&self, key: &[u8]) -> bool {
-        self.mapfile_open(key).is_some()
+    pub(crate) fn mapfile_exists(&self, key: &[u8], fds: &Descriptors) -> bool {
+        self.mapfile_open(key, fds).is_some()
     }
-    fn mapfile_open(&self, key: &[u8]) -> Option<(std::fs::File, u64)> {
+    fn mapfile_open(&self, key: &[u8], fds: &Descriptors) -> Option<(std::fs::File, u64)> {
         if key.is_empty() {
             return None;
         }
         let native = word::native(key).ok()?;
-        let path = word::file_path(&self.cwd, native);
-        let file = std::fs::File::open(&path).ok()?;
+        let path = word::file_path(&self.place(), native);
+        let file = self.open_to_read(native, &path, fds).ok()?;
         let meta = file.metadata().ok()?;
         (!meta.is_dir()).then_some((file, meta.len()))
     }
-    pub(crate) fn mapfile_read(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let (file, _) = self.mapfile_open(key)?;
+    pub(crate) fn mapfile_read(&self, key: &[u8], fds: &Descriptors) -> Option<Vec<u8>> {
+        let (file, _) = self.mapfile_open(key, fds)?;
         zeta_lex::read_bounded(file, zeta_lex::MAX_SOURCE_BYTES).ok()
     }
-    pub(crate) fn mapfile_write(&self, key: &[u8], value: &[u8], append: bool) -> Result<()> {
+    pub(crate) fn mapfile_write(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        append: bool,
+        fds: &Descriptors,
+    ) -> Result<()> {
         if key.is_empty() {
             return Err(Fault::error("mapfile: empty filename"));
         }
-        let path = word::file_path(&self.cwd, word::native(key)?);
+        let native = word::native(key)?;
+        let path = word::file_path(&self.place(), native);
         let opts = platform::FileOpen {
             write: true,
             create: true,
@@ -1282,8 +1298,8 @@ impl Shell<'_> {
             truncate: !append,
             ..Default::default()
         };
-        let mut file = opts
-            .open(&path, &self.environment)
+        let mut file = self
+            .open_file(native, &path, &opts, fds)
             .map_err(|e| Fault::path(&String::from_utf8_lossy(key), e))?;
         file.write_all(value)
             .map_err(|e| Fault::path(&String::from_utf8_lossy(key), e))?;
@@ -1293,7 +1309,7 @@ impl Shell<'_> {
         if key.is_empty() {
             return Ok(());
         }
-        let path = word::file_path(&self.cwd, word::native(key)?);
+        let path = word::file_path(&self.place(), word::native(key)?);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1302,7 +1318,7 @@ impl Shell<'_> {
     }
     pub(crate) fn mapfile_scan(&self, keys_only: bool) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut map = BTreeMap::new();
-        let Ok(entries) = std::fs::read_dir(&self.cwd) else {
+        let Ok(entries) = std::fs::read_dir(self.place()) else {
             return map;
         };
         for entry in entries.flatten() {
@@ -1318,7 +1334,7 @@ impl Shell<'_> {
                 map.insert(name, Vec::new());
                 continue;
             }
-            let Some((file, size)) = self.mapfile_open(&name) else {
+            let Some((file, size)) = self.mapfile_open(&name, &Descriptors::new()) else {
                 continue;
             };
             // A readable name remains a key even when its value exceeds the
@@ -1806,11 +1822,18 @@ impl Shell<'_> {
             None => self.unused_descriptor(fds)?,
         };
         let operand = &args[0];
-        let path = self.cwd.join(word::native(operand)?);
+        let native = word::native(operand)?;
+        let path = self.locate(native);
         opts.read = read || !write;
         opts.write = write;
         self.modules.last_errno = 0;
-        let file = system_open(opts, &path, &self.environment, flags).map_err(|e| {
+        let opened = match self.named_descriptor(native, fds) {
+            None => system_open(opts, &path, None, &self.environment, flags),
+            Some(None) => Err(io::ErrorKind::NotFound.into()),
+            Some(Some(_)) if opts.exclusive => Err(io::ErrorKind::AlreadyExists.into()),
+            Some(file) => system_open(opts, &path, file, &self.environment, flags),
+        };
+        let file = opened.map_err(|e| {
             let errno = system::host_errno(&e);
             self.modules.last_errno = errno;
             Fault {
@@ -2314,7 +2337,7 @@ impl Shell<'_> {
                 .iter()
                 .map(|f| {
                     let native = word::native(f)?;
-                    Ok((f.clone(), Some(word::file_path(&self.cwd, native))))
+                    Ok((f.clone(), Some(word::file_path(&self.place(), native))))
                 })
                 .collect::<Result<Vec<_>>>()?
         };
@@ -2322,10 +2345,14 @@ impl Shell<'_> {
         for (label, path) in &targets {
             let info = match path {
                 Some(p) => {
-                    let meta = if follow {
-                        std::fs::metadata(p)
-                    } else {
+                    let meta = if !follow {
                         std::fs::symlink_metadata(p)
+                    } else {
+                        match self.named_descriptor(word::native(label)?, fds) {
+                            None => std::fs::metadata(p),
+                            Some(None) => Err(io::ErrorKind::NotFound.into()),
+                            Some(Some(file)) => file.metadata(),
+                        }
                     };
                     match meta {
                         Ok(meta) => stat_from_metadata(Some(p), &meta, follow),

@@ -161,17 +161,20 @@ fn open_in_child(path: &Path, opts: &FileOpen, mask: u32, custom_flags: i32) -> 
 // The callback runs after fork. It must use only async-signal-safe operations
 // and return only on failure, with errno set by execve.
 pub(super) fn spawn_in_child(
-    cwd: &std::ffi::CStr,
-    copies: &[(i32, Option<OwnedFd>)],
-    min: i32,
+    directory: &Directory,
+    remaps: &Remaps,
+    fds: &Descriptors,
     launch: Launch<'_>,
     mask: Option<u32>,
     disposition: impl Fn(i32) -> Option<bool>,
     exec: impl FnOnce(),
 ) -> io::Result<Child> {
     let (mut reader, writer) = pipe()?;
-    let errors = duplicate(writer.as_raw_fd(), min)?;
-    drop(writer);
+    let errors = if fds.contains_key(&writer.as_raw_fd()) {
+        duplicate_beside(writer.as_raw_fd(), fds)?
+    } else {
+        writer.into()
+    };
     let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
     unsafe {
         let pid = libc::fork();
@@ -195,7 +198,7 @@ pub(super) fn spawn_in_child(
             if let Some(mask) = mask {
                 libc::umask(mask);
             }
-            if libc::chdir(cwd.as_ptr()) < 0 {
+            if directory.enter() < 0 {
                 fail();
             }
             for sig in 1..32 {
@@ -216,14 +219,8 @@ pub(super) fn spawn_in_child(
                 fail();
             }
             drop(blocked);
-            for (to, from) in copies {
-                if let Some(from) = from {
-                    if libc::dup2(from.as_raw_fd(), *to) < 0 {
-                        fail();
-                    }
-                } else {
-                    libc::close(*to);
-                }
+            if remaps.apply() < 0 {
+                fail();
             }
             if let Launch::Pty(pty) = launch {
                 let fd = libc::open(pty.0.as_ptr(), libc::O_RDWR);
@@ -250,6 +247,9 @@ pub(super) fn spawn_in_child(
             return Ok(Child(pid));
         }
         Child(pid).wait()?;
+        if let Some(lost) = directory.lost() {
+            return Err(lost);
+        }
         let errno = bytes
             .try_into()
             .map_err(|_| io::Error::other("incomplete exec error"))?;
@@ -379,10 +379,14 @@ mod tests {
         let mask = host ^ 0o077;
         // Observe the real child at the exec boundary without launching a program.
         for ignore in [false, true] {
+            let fds = Descriptors::new();
             let child = spawn_in_child(
-                c".",
-                &[],
-                3,
+                &Directory {
+                    anchor: None,
+                    path: c".".into(),
+                },
+                &Remaps::plan(&fds).unwrap(),
+                &fds,
                 Launch::Inherited,
                 Some(mask),
                 |sig| {

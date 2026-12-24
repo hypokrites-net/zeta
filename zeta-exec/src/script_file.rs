@@ -39,7 +39,7 @@ pub(super) struct ScriptText {
 impl ScriptText {
     pub(super) fn open(mut file: File) -> io::Result<Self> {
         let raw = zeta_lex::read_bounded(&mut file, zeta_lex::MAX_SOURCE_BYTES)?;
-        let regular = file.metadata().is_ok_and(|m| m.is_file());
+        let regular = platform::is_small_regular_file(&file, u64::MAX);
         Ok(Self {
             file: regular.then_some(file),
             ..Self::new(raw)
@@ -427,15 +427,14 @@ impl Shell<'_> {
             let options = self.parser_options();
             let source = tree.borrow_owner();
             let revision = self.fd_revision;
-            let mut current = fds.clone();
             let run = self.in_script(
                 tree.borrow_dependent(),
                 source,
                 label,
-                &fds.clone(),
+                fds,
                 Some(1),
                 options,
-                |shell, _| Ok(shell.run_parsed(text, options, label, &mut current, &mut end)),
+                |shell, fds| Ok(shell.run_parsed(text, options, label, fds, &mut end)),
             );
             self.update_descriptors(revision, fds);
             match run {
@@ -572,9 +571,14 @@ impl Shell<'_> {
                         }
                     }
                     let input = EventSource(input, encoding);
-                    if let Err(error) =
-                        self.evaluate_script(&script, &input, label, fds, Some(line), options)
-                    {
+                    if let Err(error) = self.evaluate_script_in_place(
+                        &script,
+                        &input,
+                        label,
+                        fds,
+                        Some(line),
+                        options,
+                    ) {
                         self.last = self.report_at(error, fds, line);
                     }
                     self.update_descriptors(revision, fds);
