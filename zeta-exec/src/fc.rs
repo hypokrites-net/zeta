@@ -601,6 +601,13 @@ impl Shell<'_> {
         self.calls += 1;
         let result = self.evaluate(&code, self.name, fds);
         self.calls -= 1;
+        // Src/init.c, loop: the loop that reads the event is a subshell's last.
+        if self.subshell_level != 0 && self.jump.is_none() {
+            if let Ok(status) = result {
+                self.last = status;
+            }
+            self.exit_without_traps();
+        }
         result
     }
 }

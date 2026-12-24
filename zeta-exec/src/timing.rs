@@ -220,8 +220,11 @@ impl<'a> Shell<'a> {
             self.print_shell_time(elapsed, &usage, fds)?;
         }
 
+        let in_function = self.callstack.iter().any(|frame| frame.function);
         for (index, cmd) in pipeline.commands.iter().take(jobs).enumerate() {
-            let label = if limits.is_some() && subshell {
+            // Src/exec.c: the last command of a job in a function gets no text.
+            let unnamed = in_function && index + 1 == pipeline.commands.len();
+            let label = if unnamed || limits.is_some() && subshell {
                 String::new()
             } else if !multiple && !info.foreground_process && matches!(cmd.form, Form::Simple(_)) {
                 pipeline.source.to_owned()

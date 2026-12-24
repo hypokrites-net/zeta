@@ -317,12 +317,31 @@ impl Shell<'_> {
         Ok(())
     }
 
-    /// The last that a shell runs: the EXIT trap and, unless it is a subshell,
-    /// the zshexit functions. They see the status it ends with, and an exit in
-    /// them chooses another (Src/builtin.c, zexit).
+    /// The last that a shell runs: the EXIT trap and the zshexit functions,
+    /// these in a subshell only if it called `exit`. They see the status it ends
+    /// with, and an exit in them chooses another (Src/builtin.c, zexit).
     pub(super) fn exit_hooks(&mut self, fds: &Descriptors) {
+        let called = self.called_exit().then_some(self.last);
+        let nested = self.exiting;
+        // At the end of a `-c` string the trap comes first, and then zexit.
+        let string = self
+            .eval_context
+            .first()
+            .is_some_and(|name| name == "cmdarg");
+        let ends_jobs = self.subshell_level == 0 && !self.replaced;
+        self.exiting |= called.is_some() || self.subshell_level == 0 && !string;
+        let fds = &self.redirected_since(self.first_fd_revision, fds);
+        if ends_jobs && self.exiting {
+            self.hangup_jobs(fds);
+        }
         self.dispatch_trap("EXIT", fds);
+        if ends_jobs {
+            self.hangup_jobs(fds);
+        }
         if self.subshell_level != 0
+            && (nested
+                || self.exit_trap_status.is_some()
+                || called.is_none() && !self.trap_called_exit())
             || self.replaced
             || !self.functions.contains_key(b"zshexit".as_slice())
                 && !self.variables.contains_key("zshexit_functions")
@@ -330,6 +349,8 @@ impl Shell<'_> {
             return;
         }
         let status = self.last;
+        self.last = called.unwrap_or(status);
+        self.exiting = true;
         self.jump = None;
         self.explicit_exit_status = None;
         self.run_hook("zshexit", &[], fds);
@@ -724,6 +745,7 @@ impl Shell<'_> {
         if !self.functions.contains_key(hook) {
             return true;
         }
+        let before = self.last;
         let (code, failed) = match self.call_function(hook, args, fds) {
             Ok(code) => (code, false),
             Err(error) => (self.report(error, fds, None), true),
@@ -731,6 +753,10 @@ impl Shell<'_> {
         // The shell is ending already: `exit` only sets the status.
         if name == "zshexit" && !failed {
             self.jump = None;
+        }
+        // Each function finds the status from before the first.
+        if self.jump.is_none() {
+            self.last = before;
         }
         let ended = failed || self.jump.is_some();
         if *status == 0 {
@@ -1923,6 +1949,12 @@ impl SessionOptions {
                 shell.last = 1;
             }
         }
+        // The end of the file is an `exit` on the line after it.
+        if !shell.called_exit() {
+            let line = std::mem::replace(&mut shell.line, text.line());
+            shell.end_jobs(&fds);
+            shell.line = line;
+        }
         shell.end_input();
         shell.end_cli(fds, etc)
     }
@@ -2035,7 +2067,6 @@ impl Shell<'_> {
 
     fn end_cli(&mut self, mut fds: Descriptors, etc: &Path) -> io::Result<i32> {
         self.exit_files(&mut fds, etc)?;
-        self.hangup_jobs(&fds);
         drop(fds);
         Ok(if self.close_redirections().is_err() {
             1
