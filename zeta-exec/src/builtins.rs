@@ -1479,8 +1479,13 @@ impl Shell<'_> {
             }
             self.store_param(name, p, fds)?;
         } else {
-            if (name == "SHLVL"
-                || params::terminal_dimension(name)
+            if name == "0" && !p.hide_special {
+                return Ok(());
+            }
+            if (matches!(
+                name,
+                "SHLVL" | "HISTSIZE" | "SAVEHIST" | "SECONDS" | "RANDOM" | "_" | "pipestatus"
+            ) || params::terminal_dimension(name)
                 || !self.scalar_aliases(name).is_empty()
                 || self.credentials.is_some() && privileges::is_identity(name))
                 && !p.hide_special
@@ -1507,7 +1512,10 @@ impl Shell<'_> {
             self.mark_colon_tie_absent(name);
             let storage = params::path_scalar(name).unwrap_or(name);
             if params::has_default(name)
-                || (modules::table_parameter(name).is_some() || p.hide_special)
+                || (modules::table_parameter(name).is_some()
+                    || p.hide_special
+                    || name == "argv"
+                    || params::path_scalar(name).is_some())
                     && self.scopes.iter().any(|scope| scope.contains_key(name))
             {
                 self.variables.insert(
@@ -1985,13 +1993,17 @@ impl Shell<'_> {
             let base = name.split('[').next().unwrap();
             if temporary {
                 self.revive_colon_tie(base);
-                let storage = params::path_scalar(base).unwrap_or(base);
+                let storage = if self.variables.get(base).is_some_and(|p| p.hide_special) {
+                    base
+                } else {
+                    params::path_scalar(base).unwrap_or(base)
+                };
                 if matches!(storage, "PATH" | "PATHEXT") && saved_hash.is_none() {
                     *saved_hash = Some(std::mem::take(&mut self.command_cache));
                 }
-                saved
-                    .entry(storage.to_owned())
-                    .or_insert_with(|| self.snapshot(storage));
+                saved.entry(storage.to_owned()).or_insert_with(|| {
+                    self.snapshot_binding(storage, params::BindingScope::Prefix)
+                });
                 if let Some(peer) = self
                     .variables
                     .get(base)
@@ -2079,6 +2091,9 @@ impl Shell<'_> {
                     continue;
                 }
                 let mut p = self.current(base);
+                if base == "RANDOM" && !p.hide_special && p.exported {
+                    continue;
+                }
                 p.exported = true;
                 self.store_param(base, p, fds)?;
             }
@@ -2776,6 +2791,8 @@ impl Shell<'_> {
                 continue;
             }
             if !params::identifier(name)
+                && name != "0"
+                && !params::readonly_special(name)
                 && !((flags.contains('p') || pattern_declaration)
                     && self.has_listed_parameter(name))
                 || !flags.contains('p') && !params::nameable(name)
@@ -2987,7 +3004,7 @@ impl Shell<'_> {
                         && (special || special_type.is_some_and(params::SpecialType::numeric))
                 {
                     Some("can't change type of a special parameter")
-                } else if array && value.is_some() && !array_value && !redeclared {
+                } else if array && value.is_some() && !array_value && !redeclared && !new_local {
                     Some("inconsistent type for assignment")
                 } else {
                     None
@@ -2998,6 +3015,9 @@ impl Shell<'_> {
                         builtin: DECLARATIONS.iter().copied().find(|&cmd| cmd == kind),
                         ..Fault::error(format!("{name}: {reason}"))
                     });
+                }
+                if value.is_some() && !params::identifier(name) && name != "0" {
+                    return Err(Fault::ends_list(format!("not an identifier: {name}")));
                 }
                 if special && (value.is_some() || redeclared) {
                     self.abort_expansion();
@@ -3022,10 +3042,17 @@ impl Shell<'_> {
                             .scopes
                             .last()
                             .is_none_or(|scope| scope.get(name).is_some_and(|s| s.private)))
-                && self.get(name).is_some()
+                && if name == "RANDOM" && unhidden {
+                    !p.unset
+                } else {
+                    self.get(name).is_some()
+                }
             {
                 if !self.options.contains_id(opt!("typesetsilent")) {
                     let mut out = platform::file(fds, 1)?;
+                    if name == "RANDOM" && unhidden {
+                        self.populate_listing_value(name, &mut p);
+                    }
                     out.write_all(&listed_assignment(&p, name))?;
                     writeln!(out)?;
                 }
@@ -3078,14 +3105,20 @@ impl Shell<'_> {
                 if new_local {
                     self.ensure_colon_tie(name);
                     p = self.current_for_declaration(name);
-                    let mut saved = self.snapshot(name);
+                    let binding_scope = if hide_local {
+                        params::BindingScope::Hidden
+                    } else {
+                        params::BindingScope::Local
+                    };
+                    let mut saved = self.snapshot_binding(name, binding_scope);
                     saved.private = kind == "private";
                     self.scopes
                         .last_mut()
                         .unwrap()
                         .insert(name.to_owned(), saved);
                     // A local of one half of a colon-tied special locals both.
-                    if params::colon_tied_pair(name).is_some()
+                    if !hide_local
+                        && params::colon_tied_pair(name).is_some()
                         && let Some((peer, sep)) = p.tied_to.clone()
                     {
                         let peer_saved = (!self.scopes.last().unwrap().contains_key(&peer))
@@ -3110,18 +3143,10 @@ impl Shell<'_> {
                         p.data = Data::Scalar(id.to_string().into_bytes());
                         p.numeric_value = Some(arithmetic::Number::Int(id.into()));
                     }
-                    // Numbers tied to shell state retain that state's value.
                     p = if !special && special_type.is_some_and(params::SpecialType::numeric) {
-                        let reset = !privileges::is_identity(name)
-                            && !matches!(
-                                name,
-                                "COLUMNS"
-                                    | "LINES"
-                                    | "HISTSIZE"
-                                    | "SAVEHIST"
-                                    | "RANDOM"
-                                    | "SECONDS"
-                            );
+                        let reset = !p.readonly
+                            && !privileges::is_identity(name)
+                            && !matches!(name, "HISTSIZE" | "SAVEHIST");
                         Parameter {
                             data: if reset {
                                 Data::Scalar(b"0".to_vec())
@@ -3134,9 +3159,18 @@ impl Shell<'_> {
                             } else {
                                 p.numeric_value
                             },
+                            readonly: p.readonly,
                             ..Default::default()
                         }
-                    } else if special {
+                    } else if special
+                        || unhidden
+                            && params::special_tie_partner(name).is_some_and(|peer| {
+                                (params::path_scalar(name).is_some()
+                                    || params::path_scalar(peer).is_some())
+                                    && self.scopes.last().unwrap().contains_key(peer)
+                                    && !self.current(peer).hide_special
+                            })
+                    {
                         p
                     } else {
                         Parameter::default()
@@ -3403,16 +3437,25 @@ impl Shell<'_> {
                 self.store_single(name, p)?;
                 continue;
             }
-            let default = (numeric_declaration
+            let default = if new_local
                 && value.is_none()
-                && !special
-                && special_type != Some(params::SpecialType::Seconds))
-            .then(|| {
-                p.numeric_value.map_or_else(
-                    || p.data.clone(),
-                    |n| Data::Scalar(n.exact_text().into_bytes()),
-                )
-            });
+                && unhidden
+                && !p.readonly
+                && matches!(name, "RANDOM" | "SECONDS" | "COLUMNS" | "LINES")
+            {
+                Some(Data::Scalar(b"0".to_vec()))
+            } else {
+                (numeric_declaration
+                    && value.is_none()
+                    && !special
+                    && special_type != Some(params::SpecialType::Seconds))
+                .then(|| {
+                    p.numeric_value.map_or_else(
+                        || p.data.clone(),
+                        |n| Data::Scalar(n.exact_text().into_bytes()),
+                    )
+                })
+            };
             let table = table.filter(|_| {
                 self.scopes
                     .last()
@@ -4079,6 +4122,10 @@ impl Shell<'_> {
                 self.eval_line = saved_line;
                 self.eval_context.pop();
                 self.in_eval = outer;
+                if self.jump == Some(Jump::TrapReturn) {
+                    self.jump = Some(Jump::EvalTrapReturn);
+                    return result.map(|status| status.max(1));
+                }
                 if self.jump == Some(Jump::EndEval) {
                     self.jump = None;
                     // The error counts even when its command returned 0.

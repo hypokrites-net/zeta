@@ -259,7 +259,8 @@ fn run(
             if check {
                 status = zeta_parse::noexec_status(ast, source)
                     .map_err(|err| (1, err.diagnostic(name, source, !args.is_empty())))?;
-                zeta_exec::check_noexec(ast).map_err(|e| (1, format!("{name}: {e}")))?;
+                zeta_exec::check_noexec_diagnostic(ast, source, name, !read_stdin)
+                    .map_err(|e| (1, e))?;
             }
             if dump {
                 writeln!(stdout, "{}", ast.dump()).map_err(io_error)?;
@@ -498,6 +499,32 @@ mod tests {
         );
         assert_eq!(check(&["-fnc", "[[ '-' ]]"], b""), Ok(String::new()));
     }
+
+    #[test]
+    fn noexec_reports_bad_parameter_syntax_in_command_strings_and_stdin() {
+        // Recorded with zsh 5.9.3.
+        let script = "echo before\necho ${(X)y@}\necho after\n";
+        assert_eq!(
+            check(&["-fnc", script], b""),
+            Err((1, "zsh:2: bad substitution".into()))
+        );
+        assert_eq!(
+            check(&["-fn"], script.as_bytes()),
+            Err((1, "zsh: bad substitution".into()))
+        );
+        assert_eq!(
+            check(&["-fnc", ". ./noexec_missing"], b""),
+            Ok(String::new())
+        );
+        for literal in [r": $'literal\'${(X)y@}'", "cat <<${(X)y@}\n${(X)y@}\n"] {
+            assert_eq!(
+                check(&["-fnc", literal], b""),
+                Ok(String::new()),
+                "{literal}"
+            );
+        }
+    }
+
     #[test]
     fn version_banner_uses_the_public_build_and_keeps_compatibility_names() {
         let banner = check(&["-f", "--version"], b")").unwrap();

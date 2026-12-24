@@ -250,6 +250,8 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        #[cfg(windows)]
+        self.functions.install_group_lookup();
         // The system zshenv is unconditional, even under -f or -d.
         self.source_rc(fds, etc.join("zshenv"))?;
         if !self.options.contains_id(opt!("privileged")) {
@@ -751,7 +753,15 @@ impl Interactive {
         self.shell.update_descriptors(revision, &mut self.fds);
         Ok(
             if self.exited()
-                || self.shell.jump == Some(Jump::Return)
+                || matches!(
+                    self.shell.jump,
+                    Some(
+                        Jump::Return
+                            | Jump::TrapReturn
+                            | Jump::TrapInterrupt
+                            | Jump::EvalTrapReturn
+                    )
+                )
                 || self.shell.options.contains_id(opt!("singlecommand"))
             {
                 InputResult::Exit
