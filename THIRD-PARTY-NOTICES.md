@@ -919,8 +919,8 @@ ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF S
 
 ## liminal-net
 
-The folder `liminal-net` is a copy of a crate from <https://github.com/pcxmac-dev/liminal>, under 0BSD. Its licence is
-in [liminal-net/LICENSE](liminal-net/LICENSE).
+The folder `liminal-net` is a copy of the library `liminal-net` 0.2.5 by the Liminal authors, under 0BSD. Its licence
+is in [liminal-net/LICENSE](liminal-net/LICENSE).
 
 <!-- Written by `cargo run -p xtask -- notices` from here on. -->
 

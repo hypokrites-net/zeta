@@ -29,16 +29,17 @@ WORDS = [
     ),
     ("home folder", re.compile(r"[A-Za-z]:[/\\]+Users[/\\]+[\w.-]+|/mnt/[a-z]/Users/[\w.-]+|/home/[\w.-]+|\bOneDrive\b", re.I)),
     ("user name", re.compile(r"ciara|pcxmac|300025796", re.I)),
+    ("link to a private repository", re.compile(r"github\.com[/:]+pcxmac-dev/[\w.-]*", re.I)),
     (
         "word of our own work",
         re.compile(r"zsh-forks|\b[Tt]he fork\b(?![/-]| fallback)|\bworktrees? of\b|target-(?:z\d|gemini|codex|claude)|option-consumers|docs/T\d|1\.0-[A-Z]{3}"),
     ),
 ]
 # Where a find is right: kind, file, find. `liminal-net` is a library that zeta
-# uses, and its files say where it comes from.
+# uses, and its licence says whose it is. Its repository is not public: no link.
 ALLOWED = [
-    ("user name", r"liminal-net/(?:README\.md|LICENSE|Cargo\.toml)|THIRD-PARTY-NOTICES\.md", r"pcxmac"),
-    ("name of an agent or another program", r"liminal-net/.*", r"Liminal"),
+    ("user name", r"liminal-net/LICENSE", r"pcxmac"),
+    ("name of an agent or another program", r"liminal-net/.*|THIRD-PARTY-NOTICES\.md", r"Liminal"),
     # Homes of nobody in tests and examples.
     ("home folder", r".*", r".*[/\\](?:me|you|user|ana|test|example|project(?:-area)?)"),
     # Rows of a table in a script.
@@ -46,7 +47,7 @@ ALLOWED = [
 ]
 HASH = re.compile(r"(?<![0-9A-Za-z_#])[0-9a-f]{7,40}(?![0-9A-Za-z_])")
 # Commits of zsh that the texts name.
-ZSH_COMMITS = ("a37653f18db2cc0cc05378b3d6d21d95bcd6f7de", "b028730")
+ZSH_COMMITS = ("a37653f18db2cc0cc05378b3d6d21d95bcd6f7de", "b028730f2476139d657ff4e329ff5c9a6f9781f7")
 LINK = re.compile(r"!?\[[^\]\n]*\]\(\s*<?([^)\s>]+)>?[^)\n]*\)|^\s*\[[^\]\n]+\]:\s*<?([^\s>]+)")
 # A file named in a comment or in backticks.
 NAMED = re.compile(r"(?<![\w/.-])((?:docs|tools|functions|xtask|zeta|zeta-exec|zeta-lex|zeta-parse)/[\w./-]*\.(?:md|py|sh|rs|toml|list|tsv|txt))(?![\w*{/])")

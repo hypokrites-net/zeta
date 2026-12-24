@@ -1,9 +1,9 @@
 //! What zsh's own functions call and Windows does not have. `compdump` ends
 //! with `mv`, and `compinstall` edits a startup file with `grep`, `sed`, `cp`,
-//! `cat` and `touch`. When no program of that name is on the path, a function
-//! from the folders that zeta chose itself gets these. A command line, a script
-//! and the functions of others do not see them, and what goes beyond the few
-//! forms here is `command not found` as before.
+//! `cat` and `touch` and draws its menus with `clear`. When no program of that
+//! name is on the path, a function from the folders that zeta chose itself gets
+//! these. A command line, a script and the functions of others do not see them,
+//! and what goes beyond the few forms here is `command not found` as before.
 use crate::{Descriptors, Fault, Result, Shell, redirect, word};
 use onig::{EncodedBytes, Regex, RegexOptions, Syntax};
 use std::{fs, path::Path};
@@ -20,7 +20,7 @@ impl Shell<'_> {
     ) -> Option<Result<i32>> {
         let name = std::str::from_utf8(name).ok()?;
         let file = FILES.iter().find(|file| **file == name);
-        if file.is_none() && !["cat", "cp", "grep", "sed", "touch"].contains(&name)
+        if file.is_none() && !["cat", "clear", "cp", "grep", "sed", "touch"].contains(&name)
             || !self.in_function_of_zsh()
             || self.find_command(name.as_ref(), false).is_some()
         {
@@ -33,7 +33,9 @@ impl Shell<'_> {
             .iter()
             .map(|word| std::str::from_utf8(word).ok())
             .collect::<Option<_>>()?;
-        let done = self.text_tool(name, &words)?.and_then(|(out, status)| {
+        // `zmv -C` says `cp -- one two`.
+        let words = words.strip_prefix(&["--"]).unwrap_or(&words);
+        let done = self.text_tool(name, words)?.and_then(|(out, status)| {
             redirect::write_fd(self, fds, 1, &out)?;
             Ok(status)
         });
@@ -60,6 +62,7 @@ impl Shell<'_> {
         };
         let plain = |words: &[&str]| !words.is_empty() && !words.iter().any(|w| w.starts_with('-'));
         Some(match (name, words) {
+            ("clear", []) => Ok((b"\x1b[H\x1b[2J\x1b[3J".into(), 0)),
             ("cat", files) if plain(files) => files
                 .iter()
                 .map(|file| read(file))
@@ -349,6 +352,17 @@ mod tests {
             assert!(!dir.path().join("newx").exists());
         }
         assert!(dir.path().join("rc~").exists());
+    }
+
+    #[test]
+    fn a_screen_is_cleared_and_dashes_end_the_options() {
+        let dir = trusted_tempdir();
+        fs::write(dir.path().join("one"), "text\n").unwrap();
+        fs::write(dir.path().join("all"), "clear; cp -- one two; cat -- two").unwrap();
+        assert_eq!(
+            with_functions("autoload -Uz all; all", dir.path(), dir.path()),
+            (0, "\x1b[H\x1b[2J\x1b[3Jtext\n".into(), String::new())
+        );
     }
 
     #[test]

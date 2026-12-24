@@ -136,7 +136,21 @@ impl Node {
 
     /// One try at reaching `target`, over the synapse already open to it if there is one. It neither starts a node
     /// nor waits for one securing its data.
+    ///
+    /// A node that ends in the middle of the handshake closes the connection without a word, and so does one that
+    /// does not take this user's key. So a closed connection is tried once more: after an end nobody answers any
+    /// more, or the node's successor does; a wrong key is refused again.
     pub(crate) async fn reach_once(&self, target: &Target) -> Result<Reached, NetError> {
+        match self.connect_once(target).await {
+            Err(e) if e.is_closed() => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.connect_once(target).await
+            }
+            other => other,
+        }
+    }
+
+    async fn connect_once(&self, target: &Target) -> Result<Reached, NetError> {
         let open = self.inner.remotes.lock().unwrap().get(target).cloned();
         if let Some(remote) = open.filter(|r| r.is_open()) {
             return Ok(Reached::Open(remote));
