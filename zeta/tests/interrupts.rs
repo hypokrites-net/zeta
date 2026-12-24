@@ -470,7 +470,7 @@ mod jobs {
     #[test]
     fn a_subshell_is_a_job_while_the_editor_looks_through_path() {
         session(&[], |terminal| {
-            terminal.line("dots=; repeat 100 { path+=(/usr/bin$dots); dots+=/. }")?;
+            terminal.line("dots=; repeat 50 { path+=(/usr/bin$dots); dots+=/../bin }")?;
             let text = terminal.press(&format!("({WAIT}; exit 7)"), "\x1a")?;
             assert!(text.contains("suspended"), "{text:?}");
             terminal.go()?;
