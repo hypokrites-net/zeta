@@ -1081,7 +1081,7 @@ mod tests {
         make_packaged_share(&share);
         make_untrusted(&share.join("5.9"));
         let functions = share.join("5.9/functions");
-        fs::create_dir(&functions).unwrap();
+        fs::create_dir_all(&functions).unwrap();
         fs::write(functions.join(MARK), []).unwrap();
         let (_, refused) = search(Some(&exe), None, None, None);
         assert_eq!(refused.unwrap().folder, functions);
