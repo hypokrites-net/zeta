@@ -46,6 +46,41 @@ impl Default for Case<'_> {
     }
 }
 
+/// `/etc` names a folder of the current drive or share on Windows, which any
+/// user may have made. Nothing in it runs, at the start or at the end.
+#[cfg(windows)]
+#[test]
+fn no_file_of_the_current_drive_is_a_system_startup_file() {
+    let dir = tempdir().unwrap();
+    let etc = dir.path().join("etc");
+    fs::create_dir(&etc).unwrap();
+    for file in [
+        "zshenv", "zprofile", "zshrc", "zlogin", "zlogout", "profile",
+    ] {
+        fs::write(etc.join(file), "print planted\n").unwrap();
+    }
+    let (_drive, root) = platform::TestDrive::new("etc", dir.path());
+    let system = platform::system_files();
+    assert!(system.as_os_str().is_empty() || system.is_absolute());
+    let run = |etc: &Path| {
+        let output = Arc::new(tempfile().unwrap());
+        let mut fds = Descriptors::new();
+        fds.insert(1, Some(output.clone()));
+        let mut session = Interactive::with_io(root.clone(), fds, false).unwrap();
+        session.shell.options.insert_id(opt!("login"));
+        session.source_input_startup(etc, true).unwrap();
+        session.close_at(etc).unwrap();
+        let mut output = &*output;
+        output.rewind().unwrap();
+        let mut text = String::new();
+        output.read_to_string(&mut text).unwrap();
+        text
+    };
+    assert!(root.join(Path::new("/etc").join("zshenv")).is_file());
+    assert_eq!(run(Path::new("/etc")), "");
+    assert_eq!(run(&etc), "planted\n".repeat(5));
+}
+
 /// Leave `plain` as it is, but older than its compiled form, which has `code`.
 fn compile_beside(root: &std::path::Path, plain: &str, code: &str) {
     let path = root.join(plain);

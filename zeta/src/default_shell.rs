@@ -9,6 +9,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use std::{
+    ffi::OsStr,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -25,8 +26,12 @@ pub struct Setup {
     /// Where the previous shell is saved.
     pub state: PathBuf,
     pub user: String,
-    /// The absolute path of the zeta binary to register.
+    /// The user ID of `user`.
+    pub uid: u32,
+    /// The absolute path of the zeta binary to register, without links.
     pub shell: PathBuf,
+    /// The owner and mode of a file or folder. Tests give made-up ones.
+    pub owner: fn(&Path) -> io::Result<(u32, u32)>,
     /// Used only when the user has no line in `etc/passwd` (e.g. LDAP).
     pub fallback_shell: Option<String>,
     pub dry_run: bool,
@@ -100,6 +105,32 @@ impl Setup {
         Ok(text)
     }
 
+    /// Whoever can replace the binary can act as the user at the next login.
+    /// So it and every folder above it belong to root or to that user, and
+    /// nobody else can write there.
+    fn check_binary(&self) -> Result<(), (u8, String)> {
+        // Root's own files are often writable by a group too.
+        let others = if self.uid == 0 { 0o022 } else { 0o002 };
+        for path in self.shell.ancestors() {
+            let (owner, mode) =
+                (self.owner)(path).map_err(|e| (1, format!("zeta: {}: {e}", path.display())))?;
+            let reason = if owner != 0 && owner != self.uid {
+                "belongs to another user"
+            } else if mode & others != 0 {
+                "can be written by others"
+            } else {
+                continue;
+            };
+            return fail(format!(
+                "zeta: {} cannot be the login shell of {}: {} {reason}; nothing changed",
+                self.shell.display(),
+                self.user,
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// The user's current login shell, from the passwd file.
     fn current_shell(&self) -> Result<String, (u8, String)> {
         let passwd = fs::read_to_string(self.root.join("etc").join("passwd")).unwrap_or_default();
@@ -127,6 +158,7 @@ impl Setup {
 
     pub fn install(&self, runner: &mut impl Runner, out: &mut impl Write) -> Outcome {
         let zeta = self.shell_text()?;
+        self.check_binary()?;
         let shells_path = self.shells_file();
         let shells = match fs::read_to_string(&shells_path) {
             Ok(text) => text,
@@ -304,15 +336,30 @@ impl Runner for Chsh {
     }
 }
 
+/// The account to change: the one that runs zeta, whatever USER says. sudo
+/// makes that root, which is hardly what was meant, so it is refused.
+fn account(
+    uid: u32,
+    euid: u32,
+    name: Option<String>,
+    sudo_user: Option<&OsStr>,
+) -> Result<String, (u8, String)> {
+    if euid == 0 && sudo_user.is_some_and(|user| !user.is_empty()) {
+        return fail(
+            "zeta: under sudo this would change the login shell of root; \
+             run it again without sudo, nothing changed",
+        );
+    }
+    name.filter(|name| !name.is_empty())
+        .ok_or_else(|| (1, format!("zeta: no account has the user ID {uid}")))
+}
+
 /// Runs `--install-default` or `--revert-default` for the invoking user.
 #[cfg(target_os = "linux")]
 pub fn cli(install: bool, dry_run: bool, out: &mut impl Write) -> Outcome {
-    use std::env;
-    let user = env::var("USER")
-        .or_else(|_| env::var("LOGNAME"))
-        .ok()
-        .filter(|u| !u.is_empty())
-        .ok_or_else(|| (1, "zeta: neither USER nor LOGNAME is set".to_owned()))?;
+    use std::{env, os::unix::fs::MetadataExt};
+    let (uid, euid, name) = zeta_exec::account();
+    let user = account(uid, euid, name, env::var_os("SUDO_USER").as_deref())?;
     let state = state_path(
         env::var_os("XDG_STATE_HOME").map(PathBuf::from),
         env::var_os("HOME").map(PathBuf::from),
@@ -325,7 +372,9 @@ pub fn cli(install: bool, dry_run: bool, out: &mut impl Write) -> Outcome {
         root: PathBuf::from("/"),
         state,
         user,
+        uid,
         shell,
+        owner: |path| fs::symlink_metadata(path).map(|data| (data.uid(), data.mode())),
         fallback_shell: env::var("SHELL").ok(),
         dry_run,
     };
@@ -396,7 +445,9 @@ mod tests {
                     .path()
                     .join("home/ana/.local/state/zeta/default-shell"),
                 user: "ana".into(),
+                uid: 1000,
                 shell: ZETA.into(),
+                owner: |_| Ok((0, 0o755)),
                 fallback_shell: None,
                 dry_run,
             }
@@ -617,6 +668,87 @@ mod tests {
             let mut runner = FakeRunner::default();
             assert!(run(&setup, true, &mut runner).0.is_err(), "{shell:?}");
             assert_eq!(host.shells(), "/bin/sh\n");
+        }
+    }
+
+    #[test]
+    fn the_account_is_the_one_that_runs_zeta_and_never_root_through_sudo() {
+        let ana = || Some("ana".to_owned());
+        assert_eq!(account(1000, 1000, ana(), None), Ok("ana".into()));
+        // sudo -u ana leaves the name of the caller, and is not root.
+        let caller = Some(OsStr::new("bob"));
+        assert_eq!(account(1000, 1000, ana(), caller), Ok("ana".into()));
+        let root = || Some("root".to_owned());
+        assert_eq!(account(0, 0, root(), None), Ok("root".into()));
+        let (code, message) = account(0, 0, root(), caller).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("without sudo"), "{message}");
+        let (code, message) = account(1234, 1234, None, None).unwrap_err();
+        assert_eq!(code, 1);
+        assert!(message.contains("1234"), "{message}");
+    }
+
+    #[test]
+    fn a_binary_that_others_can_replace_is_refused() {
+        type Owner = fn(&Path) -> io::Result<(u32, u32)>;
+        let of_ana: Owner = |path| {
+            let home = path.starts_with("/opt/zeta");
+            Ok((if home { 1000 } else { 0 }, 0o775))
+        };
+        let of_root: Owner = |_| Ok((0, 0o755));
+        let open_folder: Owner = |path| Ok((0, if path.ends_with("opt") { 0o757 } else { 0o755 }));
+        let group_folder: Owner = |path| Ok((0, if path.ends_with("opt") { 0o775 } else { 0o755 }));
+        let gone: Owner = |_| Err(io::ErrorKind::NotFound.into());
+        for (user, uid, owner, reason) in [
+            ("ana", 1000, of_ana, None),
+            ("ana", 1000, of_root, None),
+            ("ana", 1000, group_folder, None),
+            (
+                "ana",
+                1000,
+                open_folder,
+                Some("/opt can be written by others"),
+            ),
+            (
+                "bob",
+                1001,
+                of_ana,
+                Some("/opt/zeta/bin/zeta belongs to another user"),
+            ),
+            (
+                "root",
+                0,
+                of_ana,
+                Some("/opt/zeta/bin/zeta belongs to another user"),
+            ),
+            ("root", 0, of_root, None),
+            (
+                "root",
+                0,
+                group_folder,
+                Some("/opt can be written by others"),
+            ),
+            ("ana", 1000, gone, Some("/opt/zeta/bin/zeta: ")),
+        ] {
+            let host = Host::new("/bin/sh\n");
+            let mut setup = host.setup(false);
+            setup.user = user.into();
+            setup.uid = uid;
+            setup.owner = owner;
+            setup.fallback_shell = Some("/bin/sh".into());
+            let mut runner = FakeRunner::default();
+            let (result, out) = run(&setup, true, &mut runner);
+            if let Some(reason) = reason {
+                let (code, message) = result.unwrap_err();
+                assert_eq!(code, 1);
+                assert!(message.contains(reason), "{message}");
+                assert_eq!(host.shells(), "/bin/sh\n");
+                assert!(runner.calls.is_empty());
+                assert!(!setup.state.exists());
+            } else {
+                assert_eq!(result, Ok(0), "{user}: {out}");
+                assert_eq!(runner.calls.len(), 1);
+            }
         }
     }
 

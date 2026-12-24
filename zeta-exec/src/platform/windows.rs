@@ -2,7 +2,7 @@ use super::*;
 mod exec_mark;
 mod permissions;
 pub(crate) use exec_mark::{marked, mirror_external_chmod};
-pub(crate) use permissions::{chmod, masked_open, mkdir};
+pub(crate) use permissions::{chmod, masked_open, mkdir, system_files};
 mod limits;
 pub(crate) use limits::validate_limit;
 pub(crate) use permissions::{
@@ -402,7 +402,9 @@ impl std::error::Error for MissingInterpreter {}
 
 // As for a script without a shebang, try the shell's PATH first, then
 // the native executable on the host's PATH even after PATH was changed.
-fn script_program(program: &str, cwd: &Path, env: &Environment) -> Option<PathBuf> {
+// /bin/sh and the like are found here too, and nowhere else: a folder `bin`
+// at the root of the current drive or share belongs to whoever made it.
+pub(super) fn posix_command(program: &str, cwd: &Path, env: &Environment) -> Option<PathBuf> {
     find_executable(OsStr::new(program), cwd, env).or_else(|| {
         let mut host = env.clone();
         host.use_default_path = true;
@@ -410,30 +412,12 @@ fn script_program(program: &str, cwd: &Path, env: &Environment) -> Option<PathBu
     })
 }
 
-pub(super) fn interpreter_candidate(
-    path: PathBuf,
-    program: &str,
-    cwd: &Path,
-    env: &Environment,
-) -> PathBuf {
-    // Do not bypass an existing file, even if it cannot be executed.
-    if !matches!(path.try_exists(), Ok(false)) {
-        return path;
-    }
-    candidates(path.clone(), env)
-        .into_iter()
-        .skip(1)
-        .find(|p| p.is_file())
-        .or_else(|| script_program(program, cwd, env))
-        .unwrap_or(path)
-}
-
 // For a bare command, a single directory query can rule out every PATHEXT
 // suffix. A possible match still goes through the ordinary ranked lookup.
 pub(crate) fn find_executable(name: &OsStr, cwd: &Path, env: &Environment) -> Option<PathBuf> {
     if let Some(program) = posix_program(name) {
-        let path = interpreter_candidate(cwd.join(name), program, cwd, env);
-        return (path.is_file() && executable(&path, env)).then_some(path);
+        return posix_command(program, cwd, env)
+            .filter(|path| path.is_file() && executable(path, env));
     }
     let bare = bare_command(name, env);
     command_directories(name, cwd, env)
@@ -1043,7 +1027,7 @@ fn script_command(
         .ok()?;
     let (name, arg) = match script_header(&bytes)? {
         // zsh runs a script without a shebang with /bin/sh whatever PATH says.
-        ScriptHeader::Shell => return Some(Ok((script_program("sh", cwd, env)?, None))),
+        ScriptHeader::Shell => return Some(Ok((posix_command("sh", cwd, env)?, None))),
         ScriptHeader::Interpreter(name, arg) => {
             let line = std::str::from_utf8(bytes[2..].split(|b| *b == b'\n').next()?)
                 .ok()?
@@ -1064,14 +1048,10 @@ fn script_command(
     let native = OsStr::new(name);
     match find_executable(native, cwd, env) {
         Some(exe) => Some(Ok((exe, arg))),
-        None if posix_program(native).is_some()
-            && matches!(cwd.join(native).try_exists(), Ok(false)) =>
-        {
-            Some(Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                MissingInterpreter(name.into()),
-            )))
-        }
+        None if posix_program(native).is_some() => Some(Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            MissingInterpreter(name.into()),
+        ))),
         None => None,
     }
 }
@@ -1113,10 +1093,6 @@ fn script_retry_resolves_interpreters_and_preserves_one_argument() {
 #[test]
 fn posix_interpreter_shebang_uses_shell_path_and_preserves_argument() {
     let tmp = tempfile::tempdir().unwrap();
-    let local = tmp.path().ancestors().last().unwrap().join("usr/bin/env");
-    if local.exists() || local.with_extension("exe").exists() {
-        return;
-    }
     let mut env = Environment::default();
     env.set("PATH", tmp.path().as_os_str());
     env.set("PATHEXT", OsStr::new(".EXE"));
@@ -1139,17 +1115,66 @@ fn posix_interpreter_shebang_uses_shell_path_and_preserves_argument() {
     assert_eq!(err.to_string(), "no such file or directory: /usr/bin/env");
 }
 
+/// A name for a folder that stands where a drive does, as `subst` makes one.
+#[cfg(test)]
+pub(crate) struct TestDrive(Vec<u16>);
+#[cfg(test)]
+impl TestDrive {
+    /// Name `folder` so, and give the root of the new drive.
+    pub(crate) fn new(name: &str, folder: &Path) -> (Self, PathBuf) {
+        let label = format!("zeta-{name}-{}", std::process::id());
+        let drive = Self(wide(OsStr::new(&label)).unwrap());
+        let target = wide(folder.as_os_str()).unwrap();
+        // SAFETY: both names have their terminators.
+        let made = unsafe {
+            windows_sys::Win32::Storage::FileSystem::DefineDosDeviceW(
+                0,
+                drive.0.as_ptr(),
+                target.as_ptr(),
+            )
+        };
+        assert_ne!(made, 0);
+        (drive, PathBuf::from(format!(r"\\?\{label}\")))
+    }
+}
+#[cfg(test)]
+impl Drop for TestDrive {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Storage::FileSystem::{DDD_REMOVE_DEFINITION, DefineDosDeviceW};
+        // SAFETY: the name has its terminator.
+        unsafe { DefineDosDeviceW(DDD_REMOVE_DEFINITION, self.0.as_ptr(), ptr::null()) };
+    }
+}
+
 #[test]
-fn posix_interpreter_never_bypasses_an_existing_file() {
+fn posix_interpreters_never_come_from_the_root_of_the_current_drive() {
     let tmp = tempfile::tempdir().unwrap();
-    let cwd = tmp.path();
+    // A share that anyone can write: `/bin/sh` below it is not the shell's.
+    let share = tmp.path().join("share");
+    let tools = tmp.path().join("tools");
+    for dir in [share.join("bin"), share.join("usr/bin"), tools.clone()] {
+        std::fs::create_dir_all(&dir).unwrap();
+        for exe in ["sh.EXE", "bash.EXE", "env.EXE"] {
+            std::fs::write(dir.join(exe), []).unwrap();
+        }
+    }
+    let (_drive, root) = TestDrive::new("tools", &share);
+    assert!(root.join(Path::new("/bin").join("sh.EXE")).is_file());
     let mut env = Environment::default();
-    env.set("PATH", cwd.as_os_str());
+    env.set("PATH", tools.as_os_str());
     env.set("PATHEXT", OsStr::new(".EXE"));
-    let path = cwd.join("sh");
-    std::fs::write(cwd.join("sh.EXE"), []).unwrap();
-    std::fs::write(&path, []).unwrap();
-    assert_eq!(interpreter_candidate(path.clone(), "sh", cwd, &env), path);
+    for (name, exe) in [
+        ("/bin/sh", "sh.EXE"),
+        ("/bin/bash", "bash.EXE"),
+        ("/usr/bin/env", "env.EXE"),
+    ] {
+        let found = tools.join(exe);
+        for cwd in [&root, &share] {
+            let name = OsStr::new(name);
+            assert_eq!(find_executable(name, cwd, &env), Some(found.clone()));
+            assert_eq!(super::paths(name, cwd, &env), std::slice::from_ref(&found));
+        }
+    }
 }
 
 #[test]
@@ -2121,15 +2146,49 @@ impl Drop for Pty {
 #[derive(Default)]
 pub(crate) struct SignalHandlers(u32);
 static CONSOLE_SIGNALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The thread that runs the shell, once it watches HUP.
+static SHELL_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CONSOLE_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the console was closed, or the user signs out or shuts down.
+pub(crate) fn console_closed() -> bool {
+    CONSOLE_CLOSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// The system ends the process when this thread returns, or after some
+/// seconds. Until then the shell ends itself, as at `exit`, and this thread
+/// with it. A read that blocks the shell sees no signal, so it is cancelled.
+fn close_console() -> ! {
+    use std::{sync::atomic::Ordering::Relaxed, thread::sleep, time::Duration};
+    use windows_sys::Win32::System::{IO::CancelSynchronousIo, Threading::THREAD_TERMINATE};
+    CONSOLE_CLOSED.store(true, Relaxed);
+    crate::signals::queue(1);
+    // SAFETY: the call takes no pointers; a null result is not used below.
+    let shell = unsafe { OpenThread(THREAD_TERMINATE, 0, SHELL_THREAD.load(Relaxed)) };
+    loop {
+        // The prompt and the loops that wait for a job look every few
+        // milliseconds. Once HUP is taken, a read or write is the shell's own.
+        sleep(Duration::from_millis(200));
+        if !shell.is_null() && crate::signals::hangup_pending() {
+            // SAFETY: the handle stays open until the process ends.
+            unsafe { CancelSynchronousIo(shell) };
+        }
+    }
+}
 unsafe extern "system" fn record(event: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
     let sig = match event {
-        0 => 2,
-        1 => 3,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => 1,
+        CTRL_C_EVENT => 2,
+        CTRL_BREAK_EVENT => 3,
         _ => return 0,
     };
     let handlers = CONSOLE_SIGNALS.load(std::sync::atomic::Ordering::Relaxed);
     if handlers & (1 << sig) == 0 {
         return 0;
+    }
+    if sig == 1 {
+        close_console();
     }
     if handlers & (1 << (16 + sig)) == 0 {
         crate::signals::queue(sig);
@@ -2142,12 +2201,20 @@ impl SignalHandlers {
     }
     pub(crate) fn unwatch(&mut self, sig: i32) {
         crate::netsig::dispose(sig, false, false);
-        if !matches!(sig, 2 | 3) || self.0 & (1 << sig) == 0 {
+        if !matches!(sig, 1..=3) || self.0 & (1 << sig) == 0 {
             return;
         }
         self.0 &= !((1 << sig) | (1 << (16 + sig)));
         CONSOLE_SIGNALS.store(self.0, std::sync::atomic::Ordering::Relaxed);
         if self.0 == 0 {
+            Self::release();
+        }
+    }
+    fn release() {
+        // The system holds a lock while the handler runs, so with a closed
+        // console the call would wait until the system ends the process.
+        if !console_closed() {
+            // SAFETY: the handler is a function of this program.
             unsafe {
                 windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(record), 0);
             }
@@ -2158,8 +2225,13 @@ impl SignalHandlers {
     }
     fn set(&mut self, sig: i32, ignore: bool) -> io::Result<()> {
         crate::netsig::dispose(sig, true, ignore);
-        if !matches!(sig, 2 | 3) {
+        if !matches!(sig, 1..=3) {
             return Ok(());
+        }
+        if sig == 1 {
+            // SAFETY: the call takes no arguments.
+            let thread = unsafe { GetCurrentThreadId() };
+            SHELL_THREAD.store(thread, std::sync::atomic::Ordering::Relaxed);
         }
         if self.0 == 0
             && unsafe {
@@ -2194,9 +2266,7 @@ fn resetting_other_signals_preserves_ignored_console_events() {
 impl Drop for SignalHandlers {
     fn drop(&mut self) {
         if self.0 != 0 {
-            unsafe {
-                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(record), 0);
-            }
+            Self::release();
             CONSOLE_SIGNALS.store(0, std::sync::atomic::Ordering::Relaxed);
         }
     }

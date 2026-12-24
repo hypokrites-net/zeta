@@ -1,6 +1,7 @@
 //! Shell history, following zsh Src/hist.c. Paul Falstad's notice applies (THIRD-PARTY-NOTICES.md).
 mod expand;
 mod file;
+mod ring;
 pub use expand::{Action, Expansion};
 pub use file::WriteMode;
 use std::{
@@ -81,6 +82,9 @@ pub struct History {
     junkie: bool,
     /// HIST_BEEP: a motion that finds only copies of the line fails.
     pub(crate) beep: bool,
+    /// HIST_IGNORE_ALL_DUPS as of the last line typed. Until the next one the
+    /// events read from a file stay, repeated or not (Src/hist.c, hend).
+    pub(super) single: bool,
     /// HIST_FCNTL_LOCK
     fcntl_lock: bool,
     entries: std::sync::Arc<Vec<Entry>>,
@@ -90,6 +94,8 @@ pub struct History {
     pub(crate) substitution_pattern: bool,
     // The last observed tail identifies our position after a sibling rewrites a shared file.
     tails: HashMap<PathBuf, file::Cursor>,
+    /// Files whose events could not be read: no new file takes their place.
+    unread: HashSet<PathBuf>,
 }
 
 pub(super) fn now() -> u64 {
@@ -356,6 +362,9 @@ impl History {
         }
     }
     fn insert(&mut self, command: &[u8], start: u64, injected: bool) -> Option<usize> {
+        if !injected {
+            self.follow_option();
+        }
         if !injected && command.trim_ascii().is_empty() {
             if command.starts_with(b" ") {
                 self.discard_temporary();
@@ -379,6 +388,7 @@ impl History {
         } else {
             command.to_vec()
         };
+        let text = comparable(&command);
         // `print -s` keeps a repeated line.
         let duplicate = !temporary
             && !injected
@@ -386,14 +396,15 @@ impl History {
             && self
                 .entries
                 .last()
-                .is_some_and(|e| equal_command(&e.command, &command));
+                .is_some_and(|e| comparable(&e.command) == text);
         let written = duplicate && self.entries.last().unwrap().written;
         if duplicate {
             self.discard_last();
         }
+        // As in zsh the old event goes before the new one drops its repeats.
+        self.shrink(self.settings.size.max(1) - 1);
         if self.settings.ignore_all_dups && !temporary && !injected {
-            std::sync::Arc::make_mut(&mut self.entries)
-                .retain(|e| !equal_command(&e.command, &command));
+            std::sync::Arc::make_mut(&mut self.entries).retain(|e| comparable(&e.command) != text);
         }
         self.number += 1;
         std::sync::Arc::make_mut(&mut self.entries).push(Entry {
@@ -430,41 +441,60 @@ impl History {
         }
     }
     pub fn resize(&mut self) {
-        let mut excess = self.entries.len().saturating_sub(self.settings.size);
+        self.shrink(self.settings.size);
+    }
+    /// Remove old events until no more than `size` are left.
+    fn shrink(&mut self, size: usize) {
+        let excess = self.entries.len().saturating_sub(size);
         if excess == 0 {
             return;
         }
+        let entries = std::sync::Arc::make_mut(&mut self.entries);
         if self.settings.expire_dups_first {
-            let mut seen = HashSet::new();
-            let duplicates: HashSet<_> = self
-                .entries
-                .iter()
-                .rev()
-                .filter(|e| !seen.insert(reduce_blanks(&e.command)))
-                .map(|e| e.number)
-                .collect();
-            std::sync::Arc::make_mut(&mut self.entries).retain(|e| {
-                if excess > 0 && duplicates.contains(&e.number) {
-                    excess -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
+            let old = std::mem::take(entries);
+            let mut ring = ring::Ring::new(old, self.number, &self.settings, false);
+            for _ in 0..excess {
+                ring.expire();
+            }
+            *entries = ring.finish();
+        } else {
+            entries.drain(..excess);
         }
-        std::sync::Arc::make_mut(&mut self.entries).drain(..excess);
     }
-    pub fn deduplicate(&mut self) {
+    /// A line was typed: from now on the option counts.
+    fn follow_option(&mut self) {
+        let single = self.settings.ignore_all_dups;
+        if std::mem::replace(&mut self.single, single) != single && single {
+            self.deduplicate();
+        }
+    }
+    fn deduplicate(&mut self) {
         let mut seen = HashSet::new();
         std::sync::Arc::make_mut(&mut self.entries).reverse();
-        std::sync::Arc::make_mut(&mut self.entries)
-            .retain(|e| seen.insert(reduce_blanks(&e.command)));
+        std::sync::Arc::make_mut(&mut self.entries).retain(|e| seen.insert(comparable(&e.command)));
         std::sync::Arc::make_mut(&mut self.entries).reverse();
     }
 }
 
-fn equal_command(a: &[u8], b: &[u8]) -> bool {
-    a == b || reduce_blanks(a) == reduce_blanks(b)
+#[cfg(test)]
+thread_local! {
+    /// How many lines were made comparable: the work of finding repeats.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The text by which two events are the same (Src/hashtable.c, histstrcmp):
+/// blanks at the start do not count, and one blank is as good as several.
+fn comparable(line: &[u8]) -> Vec<u8> {
+    #[cfg(test)]
+    COMPARED.with(|count| count.set(count.get() + 1));
+    let blank = |b: &u8| matches!(b, b' ' | b'\t' | b'\n');
+    let start = line.iter().position(|b| !blank(b)).unwrap_or(line.len());
+    let mut text = line[start..].to_vec();
+    for byte in text.iter_mut().filter(|b| blank(b)) {
+        *byte = b' ';
+    }
+    text.dedup_by(|a, b| *a == b' ' && *b == b' ');
+    text
 }
 
 fn defines_function(command: &[u8]) -> bool {
@@ -626,6 +656,8 @@ mod tests {
     fn expiration_and_bidirectional_search() {
         let mut h = History::default();
         h.settings.size = 4;
+        // More than SAVEHIST other events before the repeated one save it.
+        h.settings.save = 1;
         for cmd in [b"a", b"b", b"c", b"b"] {
             h.record(cmd, 0);
         }
@@ -636,6 +668,9 @@ mod tests {
         h.record(b"d", 0);
         assert!(h.get(1).is_some());
         assert!(h.get(2).is_none());
+        h.settings.save = 0;
+        h.record(b"d", 0);
+        assert!(h.get(1).is_none());
     }
 }
 

@@ -135,6 +135,10 @@ pub(crate) fn user_terminal_modes() {
     unix::apply_deferred_terminal_modes();
 }
 #[cfg(target_os = "linux")]
+pub use unix::account;
+#[cfg(unix)]
+pub(crate) use unix::limit_hangup;
+#[cfg(target_os = "linux")]
 pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};
 #[cfg(unix)]
 pub(crate) use unix::{
@@ -143,13 +147,35 @@ pub(crate) use unix::{
 };
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{get_limit, set_limit};
-#[cfg(all(test, windows))]
-pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
 pub(crate) use windows::{
     MissingInterpreter, chmod, mirror_external_chmod, mkdir, owned, posix_program, process_ended,
     replace_open_file,
 };
+#[cfg(all(test, windows))]
+pub(crate) use windows::{STAMP_QUERIES, TestDrive};
+/// The folder of the system's startup files.
+#[cfg(unix)]
+pub(crate) fn system_files() -> &'static Path {
+    Path::new("/etc")
+}
+#[cfg(windows)]
+pub(crate) use windows::{console_closed, system_files};
+/// The shell ends on a hangup, but may be waiting for a program that it runs in
+/// its own group, as in `$(...)` and `(...)`. When it leads the group, hang up
+/// all of it. This runs in the signal handler.
+#[cfg(unix)]
+pub(crate) fn hang_up_group() {
+    unix::hang_up_group();
+}
+/// The programs of a closed console are told by the system.
+#[cfg(windows)]
+pub(crate) fn hang_up_group() {}
+/// Whether the console closed under the shell. A Unix terminal sends HUP.
+#[cfg(unix)]
+pub(crate) fn console_closed() -> bool {
+    false
+}
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {
     Ok(read_event(file, timeout)?.is_some())
 }
@@ -1239,12 +1265,9 @@ fn command_directories(name: &OsStr, cwd: &Path, environment: &Environment) -> V
 pub fn paths(name: &OsStr, cwd: &Path, environment: &Environment) -> Vec<PathBuf> {
     #[cfg(windows)]
     if let Some(program) = windows::posix_program(name) {
-        return vec![windows::interpreter_candidate(
-            cwd.join(name),
-            program,
-            cwd,
-            environment,
-        )];
+        return windows::posix_command(program, cwd, environment)
+            .into_iter()
+            .collect();
     }
     command_directories(name, cwd, environment)
         .into_iter()

@@ -278,15 +278,18 @@ impl Shell<'_> {
         )?;
         let mut fresh = History::default();
         fresh.settings = self.history.settings.clone();
+        fresh.single = self.history.single;
         fresh.settings.size = size;
         fresh.settings.save = save;
         fresh.settings.file = args
             .first()
             .filter(|s| !s.is_empty())
-            .map(|v| word::native(v).map(|s| self.locate(s)))
+            .map(|v| word::native(v).map(|s| word::file_path(&self.place(), s)))
             .transpose()?;
-        if let Some(path) = fresh.settings.file.clone() {
-            fresh.read_file(&path, false)?;
+        if let Some(path) = fresh.settings.file.clone()
+            && let Some(reason) = fresh.read_file(&path, false)?
+        {
+            self.unlocked_history(&path, reason, fds);
         }
         let parameters = ["HISTFILE", "HISTSIZE", "SAVEHIST"]
             .into_iter()
@@ -340,15 +343,14 @@ impl Shell<'_> {
         }
     }
     /// Drop the histories that `fc -ap` started in a function that has ended.
-    pub(super) fn pop_function_history(&mut self) -> Result<()> {
+    pub(super) fn pop_function_history(&mut self, fds: &Descriptors) {
         while self
             .history_stack
             .last()
             .is_some_and(|c| c.depth.is_some_and(|depth| depth > self.function_depth))
         {
-            self.pop_history()?;
+            self.pop_history(fds);
         }
-        Ok(())
     }
     /// The line that is being run and the newest one. A script has no line of
     /// its own in the list; between two typed lines the next one counts.
@@ -381,23 +383,23 @@ impl Shell<'_> {
     pub(super) fn history_number(&self) -> i64 {
         self.history_now().newest
     }
-    pub(super) fn pop_history(&mut self) -> Result<i32> {
+    pub(super) fn pop_history(&mut self, fds: &Descriptors) -> i32 {
         if self.history_stack.is_empty() {
-            return Ok(1);
+            return 1;
         }
         if self.options.contains_id(opt!("interactive")) {
-            self.history.save()?;
+            self.save_history(fds);
         }
         let ctx = self.history_stack.pop().unwrap();
         self.restore(ctx.parameters);
         self.history = ctx.history;
         self.active_event = ctx.active;
-        self.history_settings()?;
-        Ok(0)
+        self.history_settings();
+        0
     }
     pub(super) fn fc(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let flags = Flags::parse(name, args)?;
-        self.history_settings()?;
+        self.history_settings();
         if flags.has(b'p') {
             let depth = flags.has(b'a').then_some(self.function_depth);
             return self.push_history(flags.args, depth, fds);
@@ -409,7 +411,7 @@ impl Shell<'_> {
                     ..Fault::error("too many arguments")
                 });
             }
-            return self.pop_history();
+            return Ok(self.pop_history(fds));
         }
         let mut args = flags.args;
         let mut pattern = None;
@@ -429,7 +431,9 @@ impl Shell<'_> {
             };
             if let Some(p) = path {
                 if flags.has(b'R') {
-                    self.history.read_file(&p, flags.has(b'I'))?;
+                    if let Some(reason) = self.history.read_file(&p, flags.has(b'I'))? {
+                        self.unlocked_history(&p, reason, fds);
+                    }
                     if self
                         .active_event
                         .and_then(|n| self.history.get(n))
@@ -684,7 +688,7 @@ mod tests {
             Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
         let shell = &mut session.shell;
         let fds = &session.fds;
-        assert_eq!(shell.pop_history().unwrap(), 1);
+        assert_eq!(shell.pop_history(fds), 1);
         assert!(shell.fc("fc", &args(&["-p", "", "bad"]), fds).is_err());
         assert!(shell.fc("fc", &args(&["-P", "extra"]), fds).is_err());
         assert!(shell.fc("fc", &args(&["=value"]), fds).is_err());
@@ -695,7 +699,7 @@ mod tests {
         );
         assert_eq!(shell.history.settings.size, 7);
         assert_eq!(shell.history.settings.save, 3);
-        assert_eq!(shell.pop_history().unwrap(), 0);
+        assert_eq!(shell.pop_history(fds), 0);
         shell.finish_history_event();
         assert!(shell.fc("history", &[], fds).is_err());
     }

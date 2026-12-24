@@ -763,7 +763,6 @@ pub(crate) fn handle_access(file: &File) -> io::Result<(u32, u32, u32)> {
     access(file, false)
 }
 fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
-    let token = user_token()?;
     // FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY share their bits with file
     // write and append. Creating siblings cannot replace an existing child.
     let mut writes = FILE_WRITE_EA
@@ -777,6 +776,13 @@ fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
     if !ancestor {
         writes |= FILE_WRITE_DATA | FILE_APPEND_DATA;
     }
+    rights(file, writes, 1)
+}
+/// The owner class (0 the system or its administrators, 1 this user, 2 anyone
+/// else), the group and the mode. The mode is writable for others when a
+/// class above `trusted` has one of the rights in `writes`.
+fn rights(file: &File, writes: u32, trusted: u32) -> io::Result<(u32, u32, u32)> {
+    let token = user_token()?;
     // GetSecurityInfo owns the descriptor and all owner, group and ACE pointers
     // below. GetTokenInformation's self-referential buffer stays at its address.
     unsafe {
@@ -845,7 +851,7 @@ fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
                         let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
                         let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
                         if ace.Mask & writes != 0
-                            && id(sid) == 2
+                            && id(sid) > trusted
                             && IsWellKnownSid(sid, WinCreatorOwnerSid) == 0
                         {
                             mode |= 0o022;
@@ -866,6 +872,141 @@ fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
         };
         Ok((id(owner), gid.unwrap_or(u32::MAX), mode))
     }
+}
+
+/// Whether only administrators and the system can change what `path` holds.
+/// Other users may add to a folder `above` the one that counts, as they may in
+/// the stock ones, but not take it away. This user is another user here: the
+/// same account may be running without its administrator rights.
+fn kept_by_administrators(path: &Path, above: bool) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::{GENERIC_ALL, GENERIC_WRITE};
+    let mut writes = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
+    if !above {
+        writes |= FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | GENERIC_WRITE;
+    }
+    let file = File::options()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let (owner, _, mode) = rights(&file, writes, 0)?;
+    Ok(!crate::fpath::linked(&file.metadata()?) && owner == 0 && mode & 0o022 == 0)
+}
+
+/// The folder for the data of all users. The system keeps it in a place that
+/// only administrators can change. No variable of the environment counts.
+fn program_data() -> io::Result<PathBuf> {
+    use windows_sys::Win32::UI::Shell::GetAllUsersProfileDirectoryW;
+    let mut name = vec![0u16; 32768];
+    let mut size = name.len() as u32;
+    // SAFETY: the buffer is writable for `size` units and gets a terminator.
+    if unsafe { GetAllUsersProfileDirectoryW(name.as_mut_ptr(), &mut size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = name.iter().position(|&unit| unit == 0).unwrap_or(0);
+    Ok(OsString::from_wide(&name[..end]).into())
+}
+
+/// The folder of the system's startup files, `zeta` in that for program data.
+/// Its name is empty when there is none or others than administrators can
+/// change it. It is looked at once, so the reason is told once.
+pub(crate) fn system_files() -> &'static Path {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    FOUND.get_or_init(|| {
+        let found = program_data()
+            .map_err(|e| e.to_string())
+            .and_then(|dir| trusted_folder(dir.join("zeta")));
+        found.unwrap_or_else(|reason| {
+            eprintln!("zeta: the system's startup files are not read: {reason}");
+            PathBuf::new()
+        })
+    })
+}
+
+/// `dir`, or an empty name when it does not exist. The error says which part
+/// of it others than administrators can change.
+fn trusted_folder(dir: PathBuf) -> std::result::Result<PathBuf, String> {
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PathBuf::new()),
+        _ => {}
+    }
+    let check = |path: &Path, above| match kept_by_administrators(path, above) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "others than administrators can change {}",
+            path.display()
+        )),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    };
+    for path in dir.ancestors().skip(1) {
+        check(path, true)?;
+    }
+    check(&dir, false)?;
+    // A file may be older than the folder's rights.
+    let list = |e: io::Error| format!("{}: {e}", dir.display());
+    for entry in dir.read_dir().map_err(list)? {
+        check(&entry.map_err(list)?.path(), false)?;
+    }
+    Ok(dir)
+}
+
+#[test]
+fn startup_files_come_only_from_a_folder_that_administrators_keep() {
+    // The system's own folders pass, with the stock right to add beside them.
+    let system = super::system_directory().unwrap().join(r"drivers\etc");
+    assert_eq!(trusted_folder(system.clone()), Ok(system));
+    let data = program_data().unwrap();
+    assert!(kept_by_administrators(&data, true).unwrap());
+    // In the folder itself anyone may make one named zeta.
+    let reason = trusted_folder(data.clone()).unwrap_err();
+    assert!(
+        reason.ends_with(&format!("can change {}", data.display())),
+        "{reason}"
+    );
+    // A folder in order may hold what others change.
+    let users = data.parent().unwrap().join("Users");
+    if kept_by_administrators(&users, false).is_ok_and(|kept| kept) {
+        let reason = trusted_folder(users.clone()).unwrap_err();
+        assert!(
+            reason.contains(&format!("{}\\", users.display())),
+            "{reason}"
+        );
+    }
+
+    // This user made these, so an administrator must not trust them, whatever
+    // the access list says.
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, grants) in [
+        ("own", ""),
+        ("read", "(A;OICI;FR;;;WD)"),
+        ("write", "(A;OICI;FW;;;WD)"),
+    ] {
+        let dir = tmp.path().join(name);
+        fixture_directory_acl(&dir, grants);
+        std::fs::write(dir.join("zshenv"), "print planted\n").unwrap();
+        let reason = trusted_folder(dir.clone()).unwrap_err();
+        assert!(reason.contains("others than administrators"), "{reason}");
+        assert!(!kept_by_administrators(&dir.join("zshenv"), false).unwrap());
+    }
+    assert_eq!(trusted_folder(tmp.path().join("none")), Ok(PathBuf::new()));
+
+    // Its owner can give back every right that the list denies.
+    let dir = tmp.path().join("closed");
+    fixture_directory_acl(&dir, "");
+    let file = File::options()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir)
+        .unwrap();
+    let sd = Descriptor::from_sddl("D:P(A;;FR;;;WD)").unwrap();
+    // SAFETY: the handle and the descriptor live through the call.
+    let set =
+        unsafe { SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0) };
+    assert_ne!(set, 0);
+    assert!(!kept_by_administrators(&dir, false).unwrap());
 }
 
 #[test]

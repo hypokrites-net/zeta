@@ -1,5 +1,8 @@
 // Follows readhistline/readhistfile/savehistfile in zsh Src/hist.c (see THIRD-PARTY-NOTICES.md).
-use super::{Entry, History, now};
+use super::{
+    Entry, History, now,
+    ring::{Repeated, Ring},
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -37,13 +40,30 @@ pub(super) enum Cursor {
 const MAX_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_HISTORY_RECORDS: usize = 1_000_000;
 
-fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<Vec<Record>> {
+/// The records of a history file.
+#[derive(Default)]
+struct Loaded {
+    records: Vec<Record>,
+    /// The file is over a limit: these are its newest records.
+    cut: bool,
+}
+
+/// Where the first record begins that is whole in the tail of a file.
+fn first_record(tail: &[u8]) -> usize {
+    let ends = |i: &usize| tail[*i] == b'\n' && *i > 0 && tail[*i - 1] != b'\\';
+    (0..tail.len()).find(ends).map_or(tail.len(), |i| i + 1)
+}
+
+fn decode(mut source: impl Read + Seek, max_bytes: u64, max_records: usize) -> io::Result<Loaded> {
+    let size = source.seek(SeekFrom::End(0))?;
+    let mut cut = size > max_bytes;
+    source.seek(SeekFrom::Start(size.saturating_sub(max_bytes)))?;
     let mut data = Vec::new();
-    source.take(max_bytes + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > max_bytes {
-        return Err(io::ErrorKind::FileTooLarge.into());
+    source.take(max_bytes).read_to_end(&mut data)?;
+    if cut {
+        data.drain(..first_record(&data));
     }
-    let mut records = vec![];
+    let mut records = std::collections::VecDeque::new();
     let mut pending = vec![];
     for physical in data.split_inclusive(|&b| b == b'\n') {
         let line = physical.strip_suffix(b"\n").unwrap_or(physical);
@@ -85,7 +105,8 @@ fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<V
             )
         });
         if records.len() >= max_records {
-            return Err(io::ErrorKind::FileTooLarge.into());
+            records.pop_front();
+            cut = true;
         }
         let mut command = Vec::with_capacity(text.len());
         let mut bytes = text.iter().copied();
@@ -96,14 +117,17 @@ fn decode(source: impl Read, max_bytes: u64, max_records: usize) -> io::Result<V
                 b
             });
         }
-        records.push(Record {
+        records.push_back(Record {
             start,
             elapsed,
             command,
         });
         pending.clear();
     }
-    Ok(records)
+    Ok(Loaded {
+        records: records.into(),
+        cut,
+    })
 }
 
 fn encode(out: &mut impl Write, r: &Record, extended: bool) -> io::Result<()> {
@@ -134,7 +158,17 @@ struct HistoryLock {
     marker_file: Option<File>,
     /// HIST_FCNTL_LOCK: the descriptor that holds the system's lock.
     _system: Option<File>,
-    _guard: File,
+    _guard: Option<File>,
+}
+
+/// What a history file is locked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    /// Put a new file in its place.
+    Replace,
+    /// Write into the file itself.
+    Update,
 }
 
 #[cfg(unix)]
@@ -259,12 +293,17 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
 
 const STALE_LOCK: Duration = Duration::from_secs(10);
 
-fn stale_marker(marker: &Path) -> bool {
-    fs::symlink_metadata(marker)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age > STALE_LOCK)
+/// Whether a marker is stale. Waiting does not help against one from the
+/// future, as a changed clock leaves it (Src/hist.c, checklocktime).
+fn stale_marker(marker: &Path) -> io::Result<bool> {
+    let Ok(time) = fs::symlink_metadata(marker).and_then(|m| m.modified()) else {
+        return Ok(false);
+    };
+    match std::time::SystemTime::now().duration_since(time) {
+        Ok(age) => Ok(age > STALE_LOCK),
+        Err(ahead) if ahead.duration() > STALE_LOCK => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => Ok(false),
+    }
 }
 
 #[cfg(test)]
@@ -273,7 +312,41 @@ fn lock(path: &Path, append: bool) -> io::Result<HistoryLock> {
 }
 #[cfg(test)]
 fn lock_until(path: &Path, append: bool, deadline: Instant) -> io::Result<HistoryLock> {
-    lock_as(path, append, deadline, false)
+    let access = if append {
+        Access::Update
+    } else {
+        Access::Replace
+    };
+    lock_as(path, access, deadline, false)
+}
+
+/// The file beside the history that zeta's own shells lock. Reading does not
+/// make one. A file that cannot be opened, as one that a root shell left,
+/// gives no lock: the marker and the system's lock are there still.
+fn open_guard(name: &Path, access: Access) -> io::Result<Option<File>> {
+    use io::ErrorKind::{NotFound, PermissionDenied};
+    if access != Access::Read {
+        match open_regular(name, true, true) {
+            Err(e) if e.kind() == PermissionDenied => {}
+            file => return file.map(Some),
+        }
+    }
+    match open_regular(name, false, false) {
+        Err(e) if matches!(e.kind(), NotFound | PermissionDenied) => Ok(None),
+        file => file.map(Some),
+    }
+}
+
+/// Another user's history is never written, so its lock files are not made.
+#[cfg(unix)]
+fn check_owner(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(m) if m.is_file() && m.uid() != crate::platform::identity("EUID") => {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Take the system's lock on the history file itself (Src/hist.c,
@@ -295,13 +368,19 @@ fn system_lock(_: &Path, _: Instant) -> io::Result<Option<File>> {
     Ok(None)
 }
 
-fn lock_as(path: &Path, append: bool, deadline: Instant, fcntl: bool) -> io::Result<HistoryLock> {
+fn lock_as(path: &Path, access: Access, deadline: Instant, fcntl: bool) -> io::Result<HistoryLock> {
     let fcntl = fcntl && cfg!(target_os = "linux");
     let path = destination(path)?;
+    #[cfg(unix)]
+    if access != Access::Read {
+        check_owner(&path)?;
+    }
     let mut guard_name = path.as_os_str().to_owned();
     guard_name.push(".zeta-lock");
-    let guard = open_regular(Path::new(&guard_name), true, true)?;
-    acquire(&guard, deadline)?;
+    let guard = open_guard(Path::new(&guard_name), access)?;
+    if let Some(guard) = &guard {
+        acquire(guard, deadline)?;
+    }
     let mut marker = path.as_os_str().to_owned();
     marker.push(".LOCK");
     let marker = PathBuf::from(marker);
@@ -319,7 +398,7 @@ fn lock_as(path: &Path, append: bool, deadline: Instant, fcntl: bool) -> io::Res
             // Like zsh's lockhistfile, a marker untouched for more than ten
             // seconds is stale and is removed; a fresher one is waited on.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if stale_marker(&marker) {
+                if stale_marker(&marker)? {
                     match fs::remove_file(&marker) {
                         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                         _ => continue,
@@ -339,9 +418,10 @@ fn lock_as(path: &Path, append: bool, deadline: Instant, fcntl: bool) -> io::Res
         _guard: guard,
     };
     if let Some(marker) = &mut held.marker_file {
-        writeln!(marker, "{}", std::process::id())?;
+        // Nothing reads the number, and a full disk has no room for it.
+        let _ = writeln!(marker, "{}", std::process::id());
     }
-    match open_regular(&held.path, append, false) {
+    match open_regular(&held.path, access == Access::Update, false) {
         Ok(file) => {
             acquire(&file, deadline)?;
             held.file = Some(file);
@@ -393,20 +473,26 @@ fn private_temp(
             tempfile::Builder::new().make_in(parent, crate::platform::create_private_history)
         })?
     };
-    if !private_history(temp.as_file())? {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    check_private(temp.as_file())?;
     Ok(temp)
 }
 
-fn load(file: Option<&File>) -> io::Result<Vec<Record>> {
-    let Some(file) = file else {
-        return Ok(Vec::new());
-    };
-    if file.metadata()?.len() > MAX_HISTORY_BYTES {
-        return Err(io::ErrorKind::FileTooLarge.into());
+/// Check a file that was just made private. A Unix file system without modes
+/// (a Windows drive under WSL, exFAT, SMB) shows the same mode for every
+/// file: there the owner is all there is to check.
+fn check_private(file: &File) -> io::Result<()> {
+    if private_history(file)? || cfg!(unix) {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
     }
-    decode(file, MAX_HISTORY_BYTES, MAX_HISTORY_RECORDS)
+}
+
+fn load(file: Option<&File>) -> io::Result<Loaded> {
+    match file {
+        Some(file) => decode(file, MAX_HISTORY_BYTES, MAX_HISTORY_RECORDS),
+        None => Ok(Loaded::default()),
+    }
 }
 
 // On Windows an append-only handle cannot truncate. The exclusive lock lets
@@ -424,9 +510,20 @@ fn append_data(
     Ok(())
 }
 
+/// Whether the path names neither a file nor a folder.
+fn device(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => !meta.is_file() && !meta.is_dir(),
+        // Windows opens NUL and the like but has no such answer about them.
+        Err(e) => cfg!(windows) && e.raw_os_error() == Some(1),
+    }
+}
+
 impl History {
     fn import(&mut self, path: &Path, records: &[Record], incremental: bool, foreign: bool) {
-        let first = if incremental {
+        // A sharing shell's lines go on where the last reading ended. `fc -RI`
+        // reads the whole file for events that are not in the list.
+        let first = if foreign {
             self.tails
                 .get(path)
                 .and_then(|cursor| {
@@ -447,44 +544,41 @@ impl History {
         } else {
             0
         };
-        for r in &records[first..] {
-            if incremental
-                && !foreign
-                && self
-                    .entries
-                    .iter()
-                    .any(|e| super::equal_command(&e.command, &r.command))
-            {
-                continue;
-            }
-            // An imported line that repeats the previous event is not a new event.
-            if foreign
-                && self
-                    .entries
-                    .last()
-                    .is_some_and(|e| super::equal_command(&e.command, &r.command))
-            {
-                continue;
-            }
+        let new = &records[first..];
+        if !new.is_empty() {
             self.discard_temporary();
-            if self.settings.ignore_all_dups {
-                std::sync::Arc::make_mut(&mut self.entries)
-                    .retain(|e| !super::equal_command(&e.command, &r.command));
+            let repeated = match (foreign, incremental) {
+                (true, _) => Repeated::DropAfterItself,
+                (false, true) => Repeated::Drop,
+                (false, false) => Repeated::Keep,
+            };
+            let time = now();
+            let old = std::mem::take(std::sync::Arc::make_mut(&mut self.entries));
+            let mut ring = Ring::new(old, self.number, &self.settings, self.single);
+            for r in new {
+                ring.add(&r.command, repeated, |number| Entry {
+                    number,
+                    start: if r.start == 0 { time } else { r.start },
+                    elapsed: r.elapsed,
+                    injected_words: None,
+                    command: r.command.clone(),
+                    imported: true,
+                    foreign,
+                    written: true,
+                    temporary: false,
+                });
             }
-            self.number += 1;
-            std::sync::Arc::make_mut(&mut self.entries).push(Entry {
-                number: self.number,
-                start: if r.start == 0 { now() } else { r.start },
-                elapsed: r.elapsed,
-                // Fast imports from a sharing peer always split at blanks.
-                injected_words: (self.settings.lex_words && !foreign)
-                    .then(|| super::words(&r.command)),
-                command: r.command.clone(),
-                imported: true,
-                foreign,
-                written: true,
-                temporary: false,
-            });
+            let before = self.number;
+            self.number = ring.number;
+            self.entries = ring.finish().into();
+            // Fast imports from a sharing peer always split at blanks.
+            if self.settings.lex_words && !foreign {
+                for e in std::sync::Arc::make_mut(&mut self.entries) {
+                    if e.number > before {
+                        e.injected_words = Some(super::words(&e.command));
+                    }
+                }
+            }
             self.resize();
         }
         self.remember(path, records);
@@ -498,17 +592,41 @@ impl History {
             },
         );
     }
-    pub fn read_file(&mut self, path: &Path, incremental: bool) -> io::Result<()> {
+    /// Read a history file, without a lock when it cannot be locked: then the
+    /// value is the reason (Src/hist.c, readhistfile). Of an oversized file
+    /// the newest records are read.
+    pub fn read_file(&mut self, path: &Path, incremental: bool) -> io::Result<Option<io::Error>> {
+        let result = self.read_records(path, incremental);
+        if result.is_err() {
+            self.unread.insert(path.into());
+        } else {
+            self.unread.remove(path);
+        }
+        result
+    }
+    fn read_records(&mut self, path: &Path, incremental: bool) -> io::Result<Option<io::Error>> {
+        if device(path) {
+            return Ok(None);
+        }
         match fs::metadata(path) {
-            Ok(meta) if !meta.is_file() || meta.len() == 0 => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if !meta.is_file() || meta.len() == 0 => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
             _ => {}
         }
-        let held = self.lock(path, false)?;
-        let records = load(held.file.as_ref())?;
-        self.import(&held.path, &records, incremental, false);
-        Ok(())
+        match self.lock(path, Access::Read) {
+            Ok(held) => {
+                let loaded = load(held.file.as_ref())?;
+                self.import(&held.path, &loaded.records, incremental, false);
+                Ok(None)
+            }
+            Err(reason) => {
+                let path = destination(path)?;
+                let loaded = load(Some(&open_regular(&path, false, false)?))?;
+                self.import(&path, &loaded.records, incremental, false);
+                Ok(Some(reason))
+            }
+        }
     }
     pub fn write_file(
         &mut self,
@@ -533,18 +651,28 @@ impl History {
             return Ok(());
         }
         let append = mode == WriteMode::Append;
-        let held = self.lock(path, append || self.rewrite_in_place)?;
-        let mut records = if append {
+        if !append && self.unread.contains(path) {
+            return Err(io::Error::other(
+                "not replaced, as it could not be read before",
+            ));
+        }
+        let access = if append || self.rewrite_in_place {
+            Access::Update
+        } else {
+            Access::Replace
+        };
+        let held = self.lock(path, access)?;
+        let mut loaded = if append {
             load(held.file.as_ref())?
         } else {
-            vec![]
+            Loaded::default()
         };
-        self.write_locked(held, &mut records, policy, append)
+        self.write_locked(held, &mut loaded, policy, append)
     }
     fn write_locked(
         &mut self,
         mut held: HistoryLock,
-        records: &mut Vec<Record>,
+        Loaded { records, cut }: &mut Loaded,
         policy: WritePolicy,
         append: bool,
     ) -> io::Result<()> {
@@ -558,6 +686,10 @@ impl History {
             WritePolicy::Session => (append, append),
         };
         let mut prior = records.len();
+        // SAVEHIST allows more events than were read of an oversized file. A
+        // new file would lose the others: only add to the old one.
+        let partial = *cut && prior < save;
+        let compact = compact && !partial;
         // Sharing forces timestamps on fast appends only. A compacting
         // rewrite exports the retained list using EXTENDED_HISTORY.
         let extended = self.settings.extended
@@ -576,7 +708,7 @@ impl History {
         }
         // A session replacement filters duplicates even without a second pass.
         let original_prior = prior;
-        if self.save_no_dups && (compact || policy == WritePolicy::Session) {
+        if self.save_no_dups && !partial && (compact || policy == WritePolicy::Session) {
             let mut seen = std::collections::HashSet::new();
             let mut index = records.len();
             records.reverse();
@@ -641,6 +773,8 @@ impl History {
             }
             held.validate()?;
             append_data(file, &data, File::sync_data)?;
+        } else if partial {
+            return Err(io::ErrorKind::FileTooLarge.into());
         } else if self.rewrite_in_place
             && let Some(mut file) = held.file.as_ref()
             && private_history(file)?
@@ -682,32 +816,40 @@ impl History {
     /// Import shared events and append a new interactive event under one file lock.
     pub fn accept(&mut self, command: &[u8], start: u64) -> io::Result<Option<usize>> {
         let Some(path) = self
-            .settings
-            .file
-            .clone()
+            .kept_file()
             .filter(|_| self.settings.share || self.settings.incremental)
         else {
             return Ok(self.record(command, start));
         };
-        let held = self.lock(&path, self.settings.save > 0)?;
-        let mut records = load(held.file.as_ref())?;
+        let access = if self.settings.save > 0 {
+            Access::Update
+        } else {
+            Access::Read
+        };
+        let held = self.lock(&path, access)?;
+        let mut loaded = load(held.file.as_ref())?;
         let mut staged = self.clone();
+        staged.follow_option();
         if staged.settings.share {
-            staged.import(&held.path, &records, true, true);
+            staged.import(&held.path, &loaded.records, true, true);
         }
         let number = staged.record(command, start);
         if staged.settings.save > 0 {
-            staged.write_locked(held, &mut records, WritePolicy::Event, true)?;
+            staged.write_locked(held, &mut loaded, WritePolicy::Event, true)?;
         }
         *self = staged;
         Ok(number)
     }
-    fn lock(&self, path: &Path, append: bool) -> io::Result<HistoryLock> {
+    /// HISTFILE, unless it is a device such as /dev/null, which keeps nothing.
+    fn kept_file(&self) -> Option<PathBuf> {
+        self.settings.file.clone().filter(|path| !device(path))
+    }
+    fn lock(&self, path: &Path, access: Access) -> io::Result<HistoryLock> {
         let deadline = Instant::now() + Duration::from_secs(12);
-        lock_as(path, append, deadline, self.fcntl_lock)
+        lock_as(path, access, deadline, self.fcntl_lock)
     }
     pub(crate) fn append_finished(&mut self) -> io::Result<()> {
-        if let Some(path) = self.settings.file.clone()
+        if let Some(path) = self.kept_file()
             && self.entries.iter().any(|e| !e.written && !e.temporary)
         {
             self.write_history(&path, WriteMode::Append, WritePolicy::Event)?;
@@ -715,7 +857,7 @@ impl History {
         Ok(())
     }
     pub fn save(&mut self) -> io::Result<()> {
-        if let Some(path) = self.settings.file.clone() {
+        if let Some(path) = self.kept_file() {
             let append = self.settings.append || self.settings.incremental || self.settings.share;
             self.write_history(
                 &path,
@@ -837,7 +979,7 @@ mod tests {
         history.record(b"new", 1);
         assert!(
             history
-                .write_locked(held, &mut vec![], WritePolicy::Export, false)
+                .write_locked(held, &mut Loaded::default(), WritePolicy::Export, false)
                 .is_err()
         );
         assert_eq!(fs::read(path).unwrap(), b"replacement\n");
@@ -858,22 +1000,195 @@ mod tests {
     }
 
     #[test]
-    fn history_decode_limits_input_and_record_count() {
-        let mut input = io::Cursor::new(b"x\ny\nz\n");
-        assert_eq!(
-            decode(&mut input, 4, 3).unwrap_err().kind(),
-            io::ErrorKind::FileTooLarge
-        );
-        assert_eq!(input.position(), 5);
-        input.rewind().unwrap();
-        assert_eq!(
-            decode(&mut input, 6, 2).unwrap_err().kind(),
-            io::ErrorKind::FileTooLarge
-        );
-        input.rewind().unwrap();
-        assert_eq!(decode(input, 6, 3).unwrap().len(), 3);
+    fn an_oversized_history_gives_its_newest_whole_records() {
+        let commands = |text: &[u8], bytes, records| {
+            let loaded = decode(io::Cursor::new(text), bytes, records).unwrap();
+            let list: Vec<_> = loaded.records.into_iter().map(|r| r.command).collect();
+            (list, loaded.cut)
+        };
+        let text = b"one\ntwo\nand\\\nthree\nfour\n";
+        let all: Vec<&[u8]> = vec![b"one", b"two", b"and\nthree", b"four"];
+        let of = |from: usize| all[from..].iter().map(|c| c.to_vec()).collect::<Vec<_>>();
+        assert_eq!(commands(text, 24, 4), (of(0), false));
+        assert_eq!(commands(text, 23, 4), (of(1), true));
+        // The limit falls inside the event of two lines, which is left out.
+        assert_eq!(commands(text, 12, 4), (of(3), true));
+        assert_eq!(commands(text, 3, 4), (of(4), true));
+        assert_eq!(commands(text, 24, 2), (of(2), true));
     }
 
+    /// A history over the limit of records, and a session that read it.
+    fn oversized(dir: &Path, save: usize) -> (PathBuf, u64, History) {
+        let path = dir.join("hist");
+        let mut text = b"oldest\n".to_vec();
+        for n in 0..MAX_HISTORY_RECORDS {
+            writeln!(text, "{n}").unwrap();
+        }
+        fs::write(&path, &text).unwrap();
+        let mut history = session(&path, save, 5, false, false);
+        assert!(history.read_file(&path, false).unwrap().is_none());
+        let newest = (MAX_HISTORY_RECORDS - 1).to_string();
+        assert_eq!(history.entries().len(), 5);
+        assert_eq!(
+            history.entries().last().unwrap().command,
+            newest.into_bytes()
+        );
+        history.record(b"new", 1);
+        (path, text.len() as u64, history)
+    }
+
+    #[test]
+    fn an_oversized_history_is_read_and_cut_to_savehist() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _, mut history) = oversized(dir.path(), 3);
+        history.save().unwrap();
+        let kept = fs::read_to_string(&path).unwrap();
+        assert_eq!(kept, "999998\n999999\nnew\n");
+    }
+
+    #[test]
+    fn an_oversized_history_keeps_what_was_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, size, mut history) = oversized(dir.path(), usize::MAX);
+        // A file that takes no additions in place is left alone.
+        if !private_history(&File::open(&path).unwrap()).unwrap() {
+            assert!(history.save().is_err());
+            assert_eq!(fs::metadata(&path).unwrap().len(), size);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                history.save().unwrap();
+                assert_eq!(fs::metadata(&path).unwrap().len(), size + 4);
+            }
+        }
+        assert!(fs::read(&path).unwrap().starts_with(b"oldest\n0\n"));
+    }
+
+    #[test]
+    fn reading_makes_no_lock_file_and_waits_for_none_from_the_future() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        fs::write(&path, b"old\n").unwrap();
+        let mut history = session(&path, 5, 5, false, false);
+        assert!(history.read_file(&path, false).unwrap().is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let marker = dir.path().join("hist.LOCK");
+        File::create_new(&marker)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(86_400))
+            .unwrap();
+        let start = Instant::now();
+        let mut history = session(&path, 5, 5, false, false);
+        let reason = history.read_file(&path, false).unwrap().unwrap();
+        assert_eq!(reason.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(history.entries()[0].command, b"old");
+        history.record(b"new", 1);
+        assert!(history.save().is_err());
+        assert!(start.elapsed() < Duration::from_secs(8));
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_history_in_a_closed_folder_is_read_without_a_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        fs::write(&path, b"old\n").unwrap();
+        let mode = |bits| {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o500);
+        let mut history = session(&path, 5, 5, false, false);
+        let reason = history.read_file(&path, false);
+        mode(0o700);
+        let reason = reason.unwrap().unwrap();
+        assert_eq!(reason.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(history.entries()[0].command, b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_does_not_stop_reading_or_saving() {
+        use std::os::unix::fs::PermissionsExt;
+        for bits in [0o400, 0o000] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("hist");
+            fs::write(&path, b"old\n").unwrap();
+            let guard = dir.path().join("hist.zeta-lock");
+            fs::write(&guard, b"").unwrap();
+            fs::set_permissions(&guard, fs::Permissions::from_mode(bits)).unwrap();
+            let mut history = session(&path, 5, 5, false, false);
+            assert!(history.read_file(&path, false).unwrap().is_none());
+            history.record(b"new", 1);
+            history.save().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"old\nnew\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_history_is_kept_where_the_file_system_has_no_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        // Such a file system shows every file with the mode of the mount.
+        let file = crate::tests::tempfile().unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o777))
+            .unwrap();
+        assert!(!private_history(&file).unwrap());
+        check_private(&file).unwrap();
+        // The owner still counts.
+        assert!(check_private(&File::open("/dev/null").unwrap()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_keeps_no_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("null");
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        for incremental in [false, true] {
+            let mut history = session(&path, 5, 5, false, incremental);
+            history.accept(b"one", 1).unwrap();
+            history.save().unwrap();
+            assert_eq!(history.entries().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_history_that_could_not_be_read_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        fs::write(&path, b"old\n").unwrap();
+        let mut history = session(&path, 5, 5, false, false);
+        history.settings.append = false;
+        {
+            #[cfg(windows)]
+            let _held = {
+                use std::os::windows::fs::OpenOptionsExt;
+                File::options().read(true).share_mode(0).open(&path)
+            }
+            .unwrap();
+            #[cfg(unix)]
+            let mode = |bits| {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(bits)).unwrap();
+            };
+            #[cfg(unix)]
+            mode(0o000);
+            assert!(history.read_file(&path, false).is_err());
+            #[cfg(unix)]
+            mode(0o600);
+        }
+        history.record(b"new", 1);
+        assert!(history.save().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
+        history.read_file(&path, false).unwrap();
+        history.save().unwrap();
+        assert_ne!(fs::read(&path).unwrap(), b"old\n");
+    }
     #[cfg(windows)]
     #[test]
     fn replacement_stays_private_under_an_inheritable_read_grant() {
@@ -989,13 +1304,16 @@ mod tests {
         encode(&mut bytes, &r, true).unwrap();
         assert_eq!(bytes, b": 123:6;: a\\\\\n\x83\xa3\\   \n");
         assert_eq!(
-            decode(&bytes[..], 100, 1).unwrap(),
+            decode(io::Cursor::new(&bytes), 100, 1).unwrap().records,
             std::slice::from_ref(&r)
         );
         bytes.clear();
         encode(&mut bytes, &r, false).unwrap();
         assert!(bytes.starts_with(b"\\:"));
-        assert_eq!(decode(&bytes[..], 100, 1).unwrap()[0].command, r.command);
+        assert_eq!(
+            decode(io::Cursor::new(&bytes), 100, 1).unwrap().records[0].command,
+            r.command
+        );
     }
     #[test]
     fn simultaneous_appenders_do_not_lose_or_repeat_events() {
@@ -1019,7 +1337,7 @@ mod tests {
                 });
             }
         });
-        let rows = load(Some(&File::open(&path).unwrap())).unwrap();
+        let rows = load(Some(&File::open(&path).unwrap())).unwrap().records;
         assert_eq!(rows.len(), 32);
         assert_eq!(
             rows.into_iter()
@@ -1074,6 +1392,7 @@ mod tests {
         assert_eq!(
             load(Some(&File::open(&path).unwrap()))
                 .unwrap()
+                .records
                 .iter()
                 .map(|r| &*r.command)
                 .collect::<Vec<_>>(),
@@ -1113,7 +1432,7 @@ mod tests {
 
         let held = lock(&path, true).unwrap();
         let mut rows = load(held.file.as_ref()).unwrap();
-        first.import(&held.path, &rows, true, true);
+        first.import(&held.path, &rows.records, true, true);
         first.record(b"first", 3);
         assert!(matches!(lock_until(&path, true, Instant::now()),
             Err(e) if e.kind() == io::ErrorKind::TimedOut));
@@ -1212,6 +1531,38 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), input);
     }
 
+    /// Reading a history looks at each line a few times, whatever the options
+    /// and however many lines repeat others.
+    #[test]
+    fn reading_a_history_takes_no_more_work_per_line_when_it_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hist");
+        let work = |lines: usize, option: &str| {
+            let text: String = (0..lines)
+                .map(|i| format!("print {}\n", i * 7919 % (lines * 2 / 3)))
+                .collect();
+            fs::write(&path, text).unwrap();
+            let mut h = session(&path, lines / 2, lines, false, false);
+            match option {
+                "histignorealldups" => h.settings.ignore_all_dups = true,
+                "histexpiredupsfirst" => h.settings.expire_dups_first = true,
+                _ => h.settings.size = lines * 2,
+            }
+            super::super::COMPARED.set(0);
+            // As at the start, as a second `fc -R` or `fc -RI`, and as the
+            // first line typed after it.
+            h.read_file(&path, false).unwrap();
+            h.read_file(&path, option == "fc -RI").unwrap();
+            h.record(b"true", 1);
+            assert!(h.entries().len() >= lines / 2);
+            super::super::COMPARED.get()
+        };
+        for option in ["histignorealldups", "histexpiredupsfirst", "fc -RI"] {
+            let count = work(2000, option);
+            assert!((2000..=2000 * 8).contains(&count), "{option}: {count}");
+        }
+    }
+
     fn option_history(path: &Path, option: &str, enabled: bool) -> History {
         let mut h = session(path, 10, 20, false, false);
         h.configure_save_options(|name| {
@@ -1235,13 +1586,13 @@ mod tests {
         let other = open_regular(&path, true, false).unwrap();
         assert!(crate::platform::lock_whole_file(&other).unwrap());
         let soon = || Instant::now() + Duration::from_millis(60);
-        assert!(lock_as(&path, true, soon(), true).is_err());
-        let held = lock_as(&path, true, soon(), false).unwrap();
+        assert!(lock_as(&path, Access::Update, soon(), true).is_err());
+        let held = lock_as(&path, Access::Update, soon(), false).unwrap();
         assert!(dir.path().join("hist.LOCK").exists());
         drop(held);
         drop(other);
         let mut h = option_history(&path, "histfcntllock", true);
-        let held = h.lock(&path, true).unwrap();
+        let held = h.lock(&path, Access::Update).unwrap();
         assert!(!dir.path().join("hist.LOCK").exists());
         let other = open_regular(&path, true, false).unwrap();
         assert!(!crate::platform::lock_whole_file(&other).unwrap());
@@ -1252,7 +1603,7 @@ mod tests {
         h.accept(b"print a", 1).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"print a\n");
         let held = option_history(&path, "histfcntllock", false)
-            .lock(&path, true)
+            .lock(&path, Access::Update)
             .unwrap();
         assert!(dir.path().join("hist.LOCK").exists());
         drop(held);
@@ -1377,6 +1728,7 @@ mod tests {
     fn file_commands(path: &Path) -> Vec<Vec<u8>> {
         load(Some(&File::open(path).unwrap()))
             .unwrap()
+            .records
             .into_iter()
             .map(|record| record.command)
             .collect()
