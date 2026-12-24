@@ -343,6 +343,14 @@ impl Shell<'_> {
         Some(sig)
     }
 
+    /// ^C was typed at a terminal that gives it as a key.
+    pub(super) fn interrupt_key(&mut self, fds: &Descriptors) {
+        if !self.run_trap("INT", fds, true) {
+            self.last = 130;
+            self.jump = Some(Jump::TrapInterrupt);
+        }
+    }
+
     pub(super) fn signal_pid(&self, fallback: u32) -> u32 {
         #[cfg(windows)]
         if let Some(target) = &self.signal_target {
@@ -814,10 +822,18 @@ impl Shell<'_> {
         self.active_traps = outer;
         let code = result.unwrap_or_else(|e| self.report(e, fds, None));
         let failed = self.jump.is_some_and(Jump::is_expansion_error);
-        // An error while a signal is handled ends the handler alone.
-        let contained = signal && failed && !returned;
+        // An error while a signal is handled ends the handler alone, ^C the
+        // line too. Neither keeps a shell from its exit.
+        let interrupted = self.jump == Some(Jump::TrapInterrupt)
+            && !returned
+            && !matches!(
+                jump,
+                Some(Jump::Exit | Jump::DeferredExit(_) | Jump::ExpansionExit)
+            );
+        let contained = signal && failed && !returned && !interrupted;
         if matches!(self.jump, None | Some(Jump::Funcnest))
-            || matches!(sig, "ZERR" | "EXIT") && failed
+            || sig == "ZERR" && failed
+            || sig == "EXIT" && failed && !interrupted
             || contained
         {
             // A failed EXIT handler supplies the status on normal completion.
@@ -920,15 +936,19 @@ impl Shell<'_> {
             }
             return caught;
         }
-        if self.active_traps != 0 {
+        // The others wait until a trap has run. ^C ends it, unless a trap of
+        // its own has to wait as well.
+        let trapping = self.active_traps != 0;
+        if trapping && (self.traps.contains_key("INT") || self.has_trap_function("INT")) {
             return None;
         }
+        let taken = if trapping { INT } else { u32::MAX };
         #[cfg(windows)]
         if self.host.is_some() {
             self.child_trap(fds);
         }
-        let bits = if self.host.is_some() && PENDING.load(Ordering::Relaxed) != 0 {
-            PENDING.swap(0, Ordering::Relaxed)
+        let bits = if self.host.is_some() && PENDING.load(Ordering::Relaxed) & taken != 0 {
+            PENDING.fetch_and(!taken, Ordering::Relaxed) & taken
         } else {
             0
         };
@@ -974,6 +994,9 @@ impl Shell<'_> {
                 let guarded = self.in_startup_files && self.options.contains_id(opt!("privileged"));
                 self.jump = Some(
                     if sig == "INT" && self.options.contains_id(opt!("interactive")) && !guarded {
+                        if trapping {
+                            self.last = 1;
+                        }
                         Jump::TrapInterrupt
                     } else {
                         Jump::Exit

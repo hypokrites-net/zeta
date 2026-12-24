@@ -18,6 +18,13 @@ pub trait Terminal {
     /// Whether ^S and ^Q keep stopping and starting the output while a line
     /// is edited, where the terminal was set up that way.
     fn flow_control(&mut self, _enabled: bool) {}
+    /// Whether ^C, or the key set in its place, comes as a signal while the
+    /// editor waits for a key.
+    fn interrupts(&self) -> bool {
+        false
+    }
+    /// Functions of the user run now, or have ended. ^C is a signal meanwhile.
+    fn user_code(&mut self, _running: bool) {}
     /// A transferable writer allows a widget to paint directly, including from
     /// a nested evaluation stack. Thread-affine host terminals use the relay.
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
@@ -77,6 +84,19 @@ impl Terminal for Console {
     #[cfg(unix)]
     fn flow_control(&mut self, enabled: bool) {
         self.flow_control = enabled;
+    }
+    #[cfg(unix)]
+    fn interrupts(&self) -> bool {
+        true
+    }
+    fn user_code(&mut self, running: bool) {
+        // The next read reports a terminal that has gone.
+        #[cfg(windows)]
+        let _ = self.heed_interrupts(running);
+        #[cfg(unix)]
+        if !running {
+            let _ = self.raw_again();
+        }
     }
     #[cfg(windows)]
     fn write_cooked(&mut self, bytes: &[u8]) -> io::Result<()> {

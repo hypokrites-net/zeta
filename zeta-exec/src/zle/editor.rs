@@ -168,6 +168,8 @@ pub(crate) struct Editor {
     pub(super) shown_list: String,
     pub(super) end_list: bool,
     pub(super) result: Outcome,
+    /// What ended the line, unless a key did.
+    pub(super) ended_by: Option<crate::Jump>,
     pub(super) combining: bool,
     pub(super) ignore_eof: bool,
     /// IGNORE_EOF answered the end-of-file key with its message.
@@ -290,6 +292,27 @@ impl Editor {
         regions
     }
 
+    /// ^C, or a trap that returned an error. What reads keys of its own ends
+    /// alone, otherwise the line does. True if the bell is to ring.
+    pub(super) fn interrupt(&mut self) -> bool {
+        if self.listmax_asking() {
+            self.answer_listmax(None);
+        } else if self.menu.as_ref().is_some_and(|menu| menu.selecting()) {
+            self.menu = None;
+            self.message.clear();
+        } else if self.named.take().is_none() {
+            match self.search.take() {
+                Some(search) if !search.vi => self.line = search.origin,
+                _ => {
+                    self.result = Outcome::Interrupt;
+                    // A recursive edit goes back to the widget that began it.
+                    return self.pending.take().is_some() | self.operator.take().is_some();
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn in_completion(&self) -> bool {
         self.matches.is_some()
     }
@@ -350,6 +373,7 @@ impl Editor {
             shown_list: String::new(),
             end_list: false,
             result: Outcome::Editing,
+            ended_by: None,
             combining: false,
             ignore_eof: false,
             eof_refused: false,
@@ -922,11 +946,21 @@ impl crate::Shell<'_> {
         let saved = self.vared_interrupted.replace(false);
         let result = self.vared(args, fds);
         let interrupted = std::mem::replace(&mut self.vared_interrupted, saved);
+        if self.jump == Some(crate::Jump::TrapInterrupt) {
+            return Ok(self.last);
+        }
         if interrupted == Some(true) && result.is_ok() {
             self.jump = Some(crate::Jump::EndInput);
             return Ok(0);
         }
         result
+    }
+
+    /// What rings the bell, if it is to ring.
+    pub(super) fn bell(&mut self) -> Option<Vec<u8>> {
+        self.get("ZBEEP")
+            .map(|v| super::keymap::parse_key(&v.scalar()))
+            .or_else(|| self.options.contains("beep").then(|| vec![7]))
     }
 
     /// The key loop needs success or failure, but a called widget can also
@@ -960,11 +994,7 @@ impl crate::Shell<'_> {
             // Key dispatch rings on failure. An explicit zle beep succeeds
             // and sends its bell to the tty, never to redirected output.
             use std::io::{IsTerminal, Write};
-            let bell = self
-                .get("ZBEEP")
-                .map(|v| super::keymap::parse_key(&v.scalar()))
-                .or_else(|| self.options.contains("beep").then(|| vec![7]));
-            if let Some(bytes) = bell {
+            if let Some(bytes) = self.bell() {
                 for fd in [2, 1, 0] {
                     if let Ok(mut tty) = crate::platform::file(fds, fd)
                         && tty.is_terminal()

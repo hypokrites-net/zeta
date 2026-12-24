@@ -145,16 +145,23 @@ impl Console {
                 output,
                 om | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
             ))?;
+            check(SetConsoleMode(input, editor_input(im)))
+        }
+    }
+    /// While functions of the user run, ^C is a signal for them and for the
+    /// programs they start. In between it is a key, which every other process
+    /// of the console had to hear of otherwise. This also takes back what a
+    /// program did to the input mode.
+    pub(super) fn heed_interrupts(&self, running: bool) -> io::Result<()> {
+        let Some((im, ..)) = self.saved else {
+            return Ok(());
+        };
+        let signal = if running { ENABLE_PROCESSED_INPUT } else { 0 };
+        // SAFETY: the handle is the console's own.
+        unsafe {
             check(SetConsoleMode(
-                input,
-                (im & !(ENABLE_LINE_INPUT
-                    | ENABLE_ECHO_INPUT
-                    | ENABLE_PROCESSED_INPUT
-                    | ENABLE_QUICK_EDIT_MODE
-                    | ENABLE_MOUSE_INPUT))
-                    | ENABLE_EXTENDED_FLAGS
-                    | ENABLE_WINDOW_INPUT
-                    | ENABLE_VIRTUAL_TERMINAL_INPUT,
+                handle(STD_INPUT_HANDLE),
+                editor_input(im) | signal,
             ))
         }
     }
@@ -279,6 +286,18 @@ impl Console {
             }
         }
     }
+}
+
+/// The input mode of the editor, from the user's own.
+fn editor_input(im: u32) -> u32 {
+    (im & !(ENABLE_LINE_INPUT
+        | ENABLE_ECHO_INPUT
+        | ENABLE_PROCESSED_INPUT
+        | ENABLE_QUICK_EDIT_MODE
+        | ENABLE_MOUSE_INPUT))
+        | ENABLE_EXTENDED_FLAGS
+        | ENABLE_WINDOW_INPUT
+        | ENABLE_VIRTUAL_TERMINAL_INPUT
 }
 
 fn decode_key(key: KEY_EVENT_RECORD, surrogate: &mut Option<u16>, mut emit: impl FnMut(&[u8])) {

@@ -1859,7 +1859,35 @@ impl Shell<'_> {
         Ok(true)
     }
 
+    /// ^C ends a completion alone, the line stays (Src/Zle/zle_tricky.c,
+    /// docompletion).
     pub(super) fn complete(
+        &mut self,
+        base: &str,
+        function: Option<&[u8]>,
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let result = self.complete_line(base, function, fds);
+        if !self.was_interrupted(fds) {
+            return result;
+        }
+        self.jump = None;
+        let editor = self.editor.as_mut().unwrap();
+        editor.menu = None;
+        editor.list_pager = None;
+        editor.listing.clear();
+        editor.message.clear();
+        Ok(self.last)
+    }
+
+    fn was_interrupted(&mut self, fds: &Descriptors) -> bool {
+        if self.interrupt_waits() {
+            self.pending_signals(fds);
+        }
+        self.jump == Some(crate::Jump::TrapInterrupt)
+    }
+
+    fn complete_line(
         &mut self,
         base: &str,
         function: Option<&[u8]>,
@@ -2518,6 +2546,9 @@ impl Shell<'_> {
                 groups.finish(columns, types, false, None, prompt)
             })
         };
+        if self.was_interrupted(fds) {
+            return Ok(1);
+        }
         *stats = rendered;
         let listing = std::mem::take(&mut stats.text);
         let editor = self.editor.as_mut().unwrap();
