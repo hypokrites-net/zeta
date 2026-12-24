@@ -2280,6 +2280,9 @@ impl Shell<'_> {
             return Err(fail("only one file may be given with -H".into()));
         }
 
+        if element == Some(STAT_LINK_INDEX) {
+            follow = false;
+        }
         let stdout_mode = array_dest.is_none() && hash_dest.is_none();
         let target_count = if fd_arg.is_some() { 1 } else { files.len() };
         let show_name = show_name_opt.unwrap_or(stdout_mode && target_count > 1);
@@ -2400,7 +2403,7 @@ impl Shell<'_> {
                 }
                 if show_type {
                     out.write_all(STAT_ELEMENTS[i].as_bytes())?;
-                    out.write_all(b"\t")?;
+                    out.write_all(b" ")?;
                 }
                 out.write_all(&val)?;
                 writeln!(out)?;
@@ -2415,8 +2418,7 @@ impl Shell<'_> {
                 for &i in &indices {
                     let val = format_stat_value(&info, i, &fmt).map_err(wrap)?;
                     if show_type {
-                        out.write_all(STAT_ELEMENTS[i].as_bytes())?;
-                        out.write_all(b"\t")?;
+                        write!(out, "{:<8}", STAT_ELEMENTS[i])?;
                     }
                     out.write_all(&val)?;
                     writeln!(out)?;
@@ -2438,6 +2440,7 @@ const STAT_ELEMENTS: [&str; 14] = [
     "device", "inode", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime", "ctime",
     "blksize", "blocks", "link",
 ];
+const STAT_LINK_INDEX: usize = 13;
 
 struct StatInfo {
     device: u64,

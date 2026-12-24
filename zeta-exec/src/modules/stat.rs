@@ -82,6 +82,84 @@ mod tests {
         assert_eq!((status.last, err.as_str()), (0, ""));
         assert!(out.starts_with("3\nsample:3\n3,0\n0100"), "{out}");
         assert!(out.contains(" (-rw"), "{out}");
-        assert!(out.ends_with(")\nsize\t0\n"), "{out}");
+        assert!(out.ends_with(")\nsize 0\n"), "{out}");
+    }
+
+    #[test]
+    fn zstat_pads_full_listing_and_uses_single_space_for_named_element() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("f"), b"").unwrap();
+        let (status, out, err) = eval_at(
+            r#"zmodload zsh/stat
+            mode=$(zstat +mode f)
+            print -r -- "size:$(zstat -t +size f)"
+            print -r -- "mode:$(zstat -t +mode f)"
+            print -r -- "mode:mode $mode"
+            print -r -- "named:$(zstat -nt +size f)"
+            zstat -H h f
+            zstat -A a -t +size f
+            print -r -- "hash:${#h}:${h[size]}:arr:${#a}:${a[1]}:${a[2]}""#,
+            dir.path(),
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5, "{out}");
+        assert_eq!(lines[0], "size:size 0");
+        assert_eq!(lines[1], lines[2], "{out}");
+        assert_eq!(lines[3], "named:f size 0");
+        assert_eq!(lines[4], "hash:14:0:arr:2:size:0");
+
+        let (status, out, err) = eval_at("zmodload zsh/stat; zstat f", dir.path());
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert!(!out.contains('\t'), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        let names = [
+            "device", "inode", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime",
+            "ctime", "blksize", "blocks", "link",
+        ];
+        assert_eq!(lines.len(), names.len(), "{out}");
+        for (line, name) in lines.iter().zip(names) {
+            let prefix = format!("{name:<8}");
+            assert!(line.starts_with(&prefix), "expected {prefix:?} in {line:?}");
+        }
+        assert_eq!(lines[7], "size    0");
+        assert_eq!(lines[13], "link    ");
+    }
+
+    #[test]
+    fn zstat_plus_link_inspects_symlink_without_dash_l() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("d")).unwrap();
+
+        let (status, out, err) = eval_at("zmodload zsh/stat; zstat +link d", dir.path());
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        assert_eq!(out, "\n");
+
+        let link_path = dir.path().join("l");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink("d", &link_path).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_dir("d", &link_path).is_ok();
+        if link_created {
+            let (status, out, err) = eval_at(
+                r#"zmodload zsh/stat
+                print -r -- "link:$(zstat +link l)"
+                print -r -- "llink:$(zstat -L +link l)"
+                zstat -H followed l
+                zstat -A followed_arr l
+                zstat -L -H raw l
+                zstat -H only_link +link l
+                zstat -A only_link_arr +link l
+                print -r -- "hash:<${followed[link]}>:<${raw[link]}>:${only_link[link]}"
+                print -r -- "arr:<${followed_arr[14]}>:${only_link_arr[1]}""#,
+                dir.path(),
+            );
+            assert_eq!((status.last, err.as_str()), (0, ""));
+            assert_eq!(out, "link:d\nllink:d\nhash:<>:<d>:d\narr:<>:d\n");
+
+            let (status, out, err) = eval_at("zmodload zsh/stat; zstat -L l", dir.path());
+            assert_eq!((status.last, err.as_str()), (0, ""));
+            assert!(out.ends_with("\nlink    d\n"), "{out}");
+        }
     }
 }
