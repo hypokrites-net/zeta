@@ -22,6 +22,8 @@ cargo test --workspace --locked
 - Try it on Windows and on Linux, or say which one you could not try.
 - A new library needs a good reason and a permissive licence. Run `cargo run -p xtask -- notices` after a change of
   `Cargo.lock`.
+- `functions` holds files of zsh and stays as zsh has it. `liminal-net` is a copy of another project's library: please
+  open an issue in place of a change.
 - zsh's sources may be followed; they are under a permissive licence. Do not copy from shells under the GPL.
 
 [docs/SOURCE-MAP.md](docs/SOURCE-MAP.md) shows where things are, [docs/TESTING.md](docs/TESTING.md) how to run zsh's own

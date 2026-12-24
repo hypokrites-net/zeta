@@ -2,13 +2,13 @@
 
 zeta is a command shell that behaves like [zsh](https://www.zsh.org) 5.9.3. It is written in Rust and runs on
 Windows and Linux as a native program. It is for people who know zsh and want the same shell on both. Scripts, startup
-files, completion functions and plugins written for zsh are meant to work in it unchanged. The
-[plugins that were tried](docs/PLUGINS.md) do.
+files, completion functions and plugins written for zsh are meant to work in it unchanged. Eight
+[plugins](docs/PLUGINS.md) were tried: all of them load, and five were also used in a terminal.
 
 zeta is a project of its own. The developers of zsh do not make it and do not answer for it.
 
-**This is an alpha, version 1.0.0a.** It is good enough to try, and it still has faults. Keep your present shell at
-hand, and do not give it work that you cannot repeat.
+**This is an alpha, version 1.0.0a.** You can try it, but expect faults. Keep your present shell at hand, and do not
+give zeta work that you cannot repeat.
 
 ## How far it is
 
@@ -20,11 +20,12 @@ suite passes when each of its cases gives what zsh expects.
 | Linux | 71 of 81 | 2,793 | 82 | 0 | 12 |
 | Windows | 64 of 81 | 2,750 | 112 | 14 | 11 |
 
-All cases that differ but one ask for something newer than zsh 5.9.3.
-[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) has each suite, each difference and what Windows cannot do.
+All cases that differ but one ask for something newer than zsh 5.9.3. On Windows 28 of them, about the shape of the
+cursor and marks around the prompt, pass on Linux. [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) has the numbers of
+each suite, the known differences and what Windows cannot do.
 
-It was tried on Windows 11 and on Ubuntu 24.04 inside WSL 2, both on x86-64. Other versions of Windows, other Linux
-distributions, macOS and ARM computers were not tried.
+It was tried on Windows 11 and on Ubuntu 24.04 inside WSL 2, both on x86-64. Other versions of Windows, a Linux
+outside WSL, other distributions, macOS and ARM computers were not tried.
 
 ## Main limits
 
@@ -36,19 +37,22 @@ distributions, macOS and ARM computers were not tried.
   temporary file.
 - `exec >file` inside a function lets go of the old output only when the function ends. A program that waits for the
   end of that output waits as long.
+- zeta opens no network connection of its own. Only the modules `zsh/net/tcp` and `zsh/zftp` do, when a script uses them.
 - There is no restricted mode, and compiled modules made for zsh (`.so`, `.dll`) cannot be loaded.
 - The hook `zshaddhistory` is not called.
 - Making zeta the default shell was tested only with made-up settings, not yet on a real account.
 
 ## Building
 
-There are no ready-made programs yet, so you build zeta yourself. You need Git, Rust 1.95 or newer from
+There are no ready-made programs, so you build zeta yourself. You need Git, Rust 1.95 or newer from
 [rustup](https://rustup.rs) and a C compiler: on Windows the "Desktop development with C++" part of the Visual Studio
-Build Tools, on Linux `gcc`. It was built with Rust 1.99 and 1.100. The first build fetches the libraries that zeta
-uses from crates.io. It took three to five minutes on the computer it was tried on.
+Build Tools, on Linux `gcc` (on Ubuntu the package `build-essential`). An older Rust from rustup is renewed with
+`rustup update stable`. zeta was built with Rust 1.99 and 1.100, not with older ones. The first build fetches the
+libraries that zeta uses from crates.io. Without that it took three to five minutes, with three jobs at a time.
 
-On Linux type this first, in the same terminal. zeta does not take functions from a folder that others may change, and
-on some systems your group may change each new folder:
+zeta does not take functions from a folder that others may change. So on Windows choose a folder below your home folder;
+on other drives every account can often change what is there. On Linux type this first, in the same terminal, for on some
+systems your group may change each new folder:
 
 ```sh
 umask 022
@@ -62,11 +66,9 @@ cd zeta
 cargo build --release --locked -p zeta
 ```
 
-On Windows clone into a folder below your home folder. On other drives every account can often change what is there.
-
 ## Trying it
 
-This starts zeta without your startup files and without your history. It leaves your files alone and makes two small
+This starts zeta without your startup files and without your history. It leaves your files alone and makes up to two
 folders of its own ([which](docs/GUIDE.md#what-zeta-writes)). Leave it with `exit`.
 
 Linux:
@@ -81,8 +83,12 @@ Windows:
 target\release\zeta.exe -f
 ```
 
-Without `-f` it reads the startup files of zsh, `.zshenv` and `.zshrc`, in your home folder, and uses the history file
-that they name.
+Without `-f` it reads the startup files of zsh, `.zshenv` and `.zshrc`, in your home folder, and writes to the history
+file that they name. To try your settings apart from your present shell, copy these files into a new folder, set another
+`HISTFILE` in the copy, and start zeta while the variable `ZDOTDIR` names that folder.
+
+If the terminal shows odd characters, see
+[this line for `.zshrc`](docs/COMPATIBILITY.md#different-on-purpose).
 
 ## Installing
 
@@ -106,10 +112,14 @@ copy target\release\zeta.exe "$zeta\bin"
 copy -Recurse functions "$zeta\share\zeta"
 ```
 
-Then start `zeta` from that `bin`, or add the folder to your `PATH`. To remove zeta, delete what you copied
-and [what it wrote](docs/GUIDE.md#what-zeta-writes).
-To make it the shell that opens by default, and to go back, see
+Then start `zeta` from that `bin`, or add the folder to your `PATH`. For a newer version type `git pull`, build again and
+copy both again. On Windows end every zeta first.
+
+To make zeta the shell that opens by default, and to go back, see
 [the guide](docs/GUIDE.md#7-making-zeta-the-default-shell-and-going-back).
+
+To remove zeta, first go back to your old shell with `zeta --revert-default` if you made zeta the default. Then delete
+what you copied and [what it wrote](docs/GUIDE.md#what-zeta-writes).
 
 ## Reporting a fault
 

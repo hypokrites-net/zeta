@@ -18,7 +18,8 @@ Some modules load by themselves when one of their commands or parameters is used
 | `zsh/cap` | capabilities of files | Linux only |
 | `zsh/clone` | `clone`: a copy of the running shell on another terminal | Linux only |
 | `zsh/compctl` | the older way to define completions | itself |
-| `zsh/complete`, `zsh/complist`, `zsh/computil` | what the completion system is made of | itself |
+| `zsh/complete`, `zsh/computil` | what the completion system is made of | itself |
+| `zsh/complist` | a menu of the completions, its colours and keys | |
 | `zsh/curses` | windows in the terminal | |
 | `zsh/datetime` | `strftime`, `$EPOCHSECONDS`, `$EPOCHREALTIME` | |
 | `zsh/db/gdbm` | associations kept in a file | zeta has a format of its own, see below |
@@ -49,8 +50,9 @@ Some modules load by themselves when one of their commands or parameters is used
 
 ## What is not there
 
-- `zsh/newuser`, the questions zsh asks at the first start without startup files.
-- `zsh/ksh93` and `zsh/random`, which are newer than zsh 5.9.3.
+- `zsh/newuser`, the questions that zsh asks at the first start without startup files.
+- `zsh/ksh93` and `zsh/random`, which are newer than zsh 5.9.3. A third new one, `zsh/sleep` with the builtin `sleep`, is
+  there.
 - Modules of others. zeta cannot load `.so` or `.dll` files made for zsh.
 
 ## Databases

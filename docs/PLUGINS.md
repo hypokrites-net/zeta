@@ -25,7 +25,7 @@ set up its functions, widgets and hooks. Those with "used" in the table were als
 | [zaw](https://github.com/zsh-users/zaw) | used: its key shows the list of sources |
 | [fizsh](https://github.com/zsh-users/fizsh) | loads and sets up |
 | [antigen](https://github.com/zsh-users/antigen) | loads and tells its version. Fetching plugins with it was not tried |
-| [Powerline](https://github.com/powerline/powerline)'s file for zsh | loads and sets up. Its program that draws the prompt was not tried |
+| [Powerline](https://github.com/powerline/powerline)'s file for zsh | loads and sets up. Its program that draws the prompt was not tried. It follows the vi mode through the widget `zle-keymap-select`, which zeta does not call |
 | zsh-apple-touchbar | not tried, it needs macOS |
 
 Other plugins were not tried. One that needs a compiled module of its own (`.so`) cannot work.
@@ -38,4 +38,4 @@ Other plugins were not tried. One that needs a compiled module of its own (`.so`
 - On Windows many plugins need programs such as `git`, `sed` or `awk` on `PATH`. Git for Windows brings them.
 - Try `zeta -f` and source only that plugin. If zsh 5.9.3 does something else then, please report it.
 
-[Testing](TESTING.md) says how to run these checks yourself.
+[Testing](TESTING.md#plugins) says how to run these checks yourself.

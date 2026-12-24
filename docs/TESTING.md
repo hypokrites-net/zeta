@@ -12,7 +12,7 @@ skipped upstream_chunks: ZETA_ZSH_TEST_DIR is not set: it names the folder Test 
 | Variable | What it names | Who reads it |
 |---|---|---|
 | `ZETA_ZSH_TEST_DIR` | the folder `Test` of a zsh source tree | the tests, `xtask exec-corpus`, `xtask oracle`, and zeta itself, which finds the shell functions of that tree through it when it has none of its own |
-| `ZETA_ORACLE_ZSH` | the zsh to compare zeta with; on Windows a path inside WSL, in the distribution named `Ubuntu`. Otherwise `zsh` from the path | `xtask oracle`, `xtask plugins --zshrc --oracle`, the test `option_effects`, and the programs named `*_differential.rs` when they are built on their own |
+| `ZETA_ORACLE_ZSH` | the zsh to compare zeta with, called the oracle here; on Windows a path inside WSL, in the distribution named `Ubuntu`. Otherwise `zsh` from the path | `xtask oracle`, `xtask plugins --zshrc --oracle`, `xtask terminals --oracle`, `xtask keybench`, the programs `*_differential.rs` below, and the tests `option_effects` and `interrupts`, which then run that zsh in place of zeta |
 | `ZETA_PLUGIN_DIR` | a folder with checkouts of zsh plugins, such as `zsh-autosuggestions` and `zsh-syntax-highlighting`, each under the name of its repository | `xtask plugins`, `xtask bench`, `xtask keybench`, and one test that runs only with `--ignored` |
 | `ZETA_SUITE_TIMEOUT_SECS` | how long one suite of zsh may take | `xtask exec-corpus --suites`, `xtask oracle --exec --suites` |
 
@@ -44,6 +44,25 @@ shell is zeta; on Linux it is `ZETA_ORACLE_ZSH`. A release up to 5.9.3 cannot do
 named references, which the driver uses. Set the variable to a zsh built from the development version, installed or in
 its build tree after `make MODDIR="$PWD/Test/Modules" install.modules` there.
 
+## Plugins
+
+Put checkouts of the plugins side by side into one folder, each under the name of its repository: `zsh-autosuggestions`,
+`zsh-syntax-highlighting`, `zsh-completions`, `zsh-history-substring-search`, `zaw`, `zsh-apple-touchbar`, `fizsh`,
+`antigen` and `powerline`. One that is missing counts as failed.
+
+```sh
+export ZETA_PLUGIN_DIR=/path/to/that/folder
+cargo run --locked -p xtask -- plugins
+cargo run --locked -p xtask -- plugins --zshrc
+```
+
+The first loads each plugin in a fresh shell, the second starts shells with a `.zshrc` that uses them.
+
+## Measuring
+
+`cargo run --release --locked -p xtask -- bench` measures operators of the language, `bench --plugins` the start with
+plugins, and `keybench` how fast the line editor answers a key.
+
 ## Comparing with zsh on made-up scripts
 
 Three scripts make shell code up, run it in a zsh and in zeta, and list what differs. They were used on Linux with zsh 5.9.3.
@@ -55,7 +74,11 @@ python3 tools/compare-expansions.py 7 200 /path/to/zsh target/debug/zeta
 python3 tools/compare-scripts.py 7 200 /path/to/zsh target/debug/zeta
 ```
 
-`tools/compare-scripts.py --whole --help` tells how to do the same with the longer scripts in `tools/whole`.
+`tools/compare-scripts.py --whole --help` tells how to do the same with the longer scripts in `tools/whole`. The
+comparison itself has a test: `python3 tools/test_whole_scripts.py`.
+
+The files `zeta-exec/src/tests/*_differential.rs` are programs of their own that ask zsh for the answers which the unit
+tests expect. The head of each says how to build and run it.
 
 ## Function folders
 
@@ -64,7 +87,7 @@ it. An interactive shell names a folder that it refused. After a clone with a um
 folder on a Windows drive where all users may write does not pass.
 
 `functions` is made by `sh tools/install-zsh-functions.sh ZSH_CLONE` from `tools/zsh-functions.list`. The clone needs the
-tag `zsh-5.9.3`. `functions/README.md` is ours and stays.
+tag `zsh-5.9.3`. `functions/README.md` is not from zsh, and the script leaves it alone.
 
 `xtask/tests/functions.rs` compares the list with the folder and fails when a file names a licence that is not allowed
 here: GPL, LGPL, MPL and others that ask for the same licence, OFL, and those that forbid commercial use. A line that only

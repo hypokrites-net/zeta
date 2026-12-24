@@ -11,7 +11,7 @@ The first public version, an alpha. It follows zsh 5.9.3.
   1,500 commands, and `vcs_info`, `zmv`, `zcalc`, `run-help` and the prompt themes
   ([what is left out](functions/README.md#what-is-left-out)).
 - The modules of zsh 5.9.3 are built in, except `zsh/newuser` ([list](docs/MODULES.md)).
-- Common zsh plugins work unchanged ([list](docs/PLUGINS.md)).
+- Plugins written for zsh are loaded as they are ([those that were tried](docs/PLUGINS.md)).
 - Parsed startup files and functions are kept in a cache, so the next start is faster ([how](docs/CACHE.md)).
 - `zeta --install-default` makes zeta the default shell and `zeta --revert-default` goes back. Both were tested with
   made-up settings only.

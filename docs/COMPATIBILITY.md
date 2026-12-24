@@ -3,6 +3,9 @@
 zeta follows zsh 5.9.3. `zeta --version` and `$ZSH_VERSION` say so to scripts and plugins. This page has the numbers of
 zsh's own test suites, what is different on purpose, what is not the same yet, and what Windows cannot do.
 
+The target is 5.9.3. Where the suites of a newer zsh changed the answer of something that 5.9.3 has, zeta follows the
+suites ([examples](#different-on-purpose)). What is new since 5.9.3 is missing or unfinished.
+
 ## zsh's test suites
 
 zsh comes with 81 test suites, 2,887 cases in all. They were taken from zsh's development version of 6 September 2026
@@ -39,7 +42,7 @@ The numbers in the columns Linux and Windows are the cases as zsh expects.
 | A08time | 16 | all | all |  |
 | A09zwc | 2 | all | all |  |
 | B01cd | 7 | all | all |  |
-| B02typeset | 98 | 86 | 84 | newer than 5.9.3: which parameters a local one hides |
+| B02typeset | 98 | 86 | 84 | newer than 5.9.3: which parameters a local one hides; Windows: two more cases, both about `EUID` |
 | B03print | 66 | all | all |  |
 | B04read | 18 | all | all |  |
 | B05eval | 4 | all | all |  |
@@ -56,7 +59,7 @@ The numbers in the columns Linux and Windows are the cases as zsh expects.
 | C03traps | 94 | all | all |  |
 | C04funcdef | 53 | all | all |  |
 | C05debug | 8 | all | all |  |
-| D01prompt | 20 | 16 | 18 | newer than 5.9.3: fewer escape sequences for the same colours |
+| D01prompt | 20 | 16 | 18 | newer than 5.9.3: fewer escape sequences for the same colours; Linux: the suite skips two cases for the kind of its terminal |
 | D02glob | 75 | all | all |  |
 | D03procsubst | 20 | 19 | 18 | zeta removes a temporary file that zsh leaves; Windows: no FIFOs |
 | D04parameter | 257 | all | 256 | Windows: a path starts with a drive letter |
@@ -97,7 +100,7 @@ The numbers in the columns Linux and Windows are the cases as zsh expects.
 | X04zlehighlight | 20 | all | all |  |
 | X05zleincarg | 95 | all | all |  |
 | X06termquery | 12 | all | all |  |
-| X07termcontrol | 33 | 30 | 2 | newer than 5.9.3: shape and colour of the cursor, marks around the prompt |
+| X07termcontrol | 33 | 30 | 2 | newer than 5.9.3: shape and colour of the cursor, marks around the prompt; Windows: its console puts sequences of its own in place of most of them |
 | X08isearch | 39 | all | all |  |
 | Y01completion | 38 | all | 37 | Windows: `\` and `\|` cannot be in a file name |
 | Y02compmatch | 58 | all | all |  |
@@ -174,7 +177,8 @@ What a user can meet. Each was tried in this version, except where the line says
 
 Completion was tried on 150 command lines that begin with 119 different words, `git`, `ssh`, `rsync`, `tar`, `make`, `grep`,
 `find`, `kill`, `systemctl`, `apt` and `pip` among them. On Linux zeta offered the same as zsh 5.9.3 on all but four of them, and there
-the difference is its own, such as an option or a parameter that only zeta has. On Windows, where many of these programs are missing or
+the difference is its own, such as an option or a parameter that only zeta has. The completion of `systemctl` and some
+others came from the packages of Ubuntu. On Windows, where many of these programs are missing or
 have fewer options, the lists were not compared with zsh.
 
 Programs compared zeta with zsh 5.9.3 on thousands of made-up scripts, and some rare differences are known that are not
@@ -192,6 +196,8 @@ in this list. If one matters to you, please report it.
   carriage return, and then it says `parse error near 'elif'`. Without the Unix tools of Git on `PATH` some lists are shorter, those of
   `ls` and `grep` for example.
 - **NUL characters from `zpty`.** The console drops them.
+- **Shape of the cursor and marks around the prompt.** The console of Windows stands between zeta and the terminal and can
+  replace such sequences by its own.
 - **Names of time zones.** `TZ=Europe/Berlin` stands for the zone that is set in Windows. The long form
   `TZ=CET-1CEST,M3.5.0,M10.5.0/3` works.
 - **Users and groups.** No `chown`, `chgrp` and `getcap`, and `~name` knows the present user only. Of `ulimit` there are

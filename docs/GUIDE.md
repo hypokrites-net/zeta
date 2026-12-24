@@ -24,11 +24,24 @@ Leave zeta with `exit`, or with `Ctrl-D` on an empty line.
 
 zeta leaves your files alone, apart from the history file that you name in `HISTFILE`. It makes these of its own:
 
-- `~/.liminal/ipc`: a key for signals between shells, and on Windows a small file for each running shell,
-- `~/.cache/zeta`, on Windows `%LOCALAPPDATA%\zeta\cache`: the [cache](CACHE.md) of parsed files,
-- a file `.zeta-lock` beside the history file, and `.zcompdump` in your home folder when `compinit` runs, as with zsh.
+- `~/.liminal/ipc`: a key for signals between shells, on Linux only once a signal is sent, and on Windows a small file for
+  each running shell. The name is that of the library [liminal-net](../liminal-net/README.md), which carries the signals,
+- `~/.cache/zeta`, on Windows `%LOCALAPPDATA%\zeta\cache`: the [cache](CACHE.md) of parsed files, 64 MiB at most,
+- beside the history file one with `.zeta-lock` after its name, such as `~/.zsh_history.zeta-lock`,
+- `.zcompdump` in your home folder when `compinit` runs, as with zsh.
 
-All can be deleted while no zeta runs.
+All can be deleted while no zeta runs. zeta makes a new key when it finds none; another program that contains
+`liminal-net` may use the same one.
+
+[Making zeta the default shell](#7-making-zeta-the-default-shell-and-going-back) writes more:
+
+- the name of the old shell or profile, into `~/.local/state/zeta/default-shell`, on Windows
+  `%LOCALAPPDATA%\zeta\default-shell`,
+- on Linux a line in `/etc/shells`,
+- on Windows a profile in each `settings.json` of Windows Terminal and a copy of the file as it was,
+  `settings.json.zeta-backup`, and with `--import-psreadline` the file `%LOCALAPPDATA%\zeta\psreadline_history`.
+
+`zeta --revert-default` undoes that, except for the line in `/etc/shells` and the copies.
 
 Use `--emulate sh` (or `ksh`, `csh`, `zsh`) before other options to start in another mode, `-l` or `--login` for a login shell, and `+Z` to disable the line editor.
 
@@ -47,14 +60,14 @@ Interactive login shells read user `.zlogout` then global `zlogout` before any `
 - **User directory:** `$ZDOTDIR` if set, otherwise `$HOME`. `ZDOTDIR` is re-read before each file, so `.zshenv` can redirect the rest. On Windows, if `HOME` is unset, zeta sets it from `USERPROFILE` with forward slashes (`USER` and `LOGNAME` default to `USERNAME`).
 - **Global directory:** `/etc` on Linux. The zsh of Debian and Ubuntu has its files in `/etc/zsh`; zeta does not read those. On Windows the folder `zeta` in the folder for program data, normally `C:\ProgramData\zeta`; see below. Use `-d` / `--no-global-rcs` to skip global files after `zshenv`, or unset `RCS` / `GLOBAL_RCS` inside an earlier file.
 - **sh / ksh mode:** login shells read `/etc/profile` and `~/.profile`; interactive shells read `$ENV` (or `/etc/suid_profile` when privileged).
-- **Global files on Windows** (`zshenv`, `zprofile`, `zshrc`, `zlogin`, `zlogout`, `profile`) run for every user, so zeta reads them only if administrators own the folder and all that is in it and nobody else can change them. Otherwise it says so once and reads none. The folder does not exist until an administrator makes it, in an elevated prompt:
+- **Global files on Windows** (`zshenv`, `zprofile`, `zshrc`, `zlogin`, `zlogout`, `profile`) run for every user, so zeta reads them only if administrators own the folder and all that is in it and nobody else can change them. Otherwise it says so once and reads none. The folder does not exist until an administrator makes it, in a Command Prompt (`cmd`, not PowerShell) that was started as administrator:
   ```bat
   mkdir "%ProgramData%\zeta"
   icacls "%ProgramData%\zeta" /setowner *S-1-5-32-544
   icacls "%ProgramData%\zeta" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX
   ```
   The three numbers are the system, the administrators and the users in every language of Windows. zeta asks the system for the place and does not look at the variable `ProgramData`. A folder `\etc` on a drive or share is never read.
-- **Compiled sidecars:** if `file.zwc` exists and is not older than `file` (or `file` is missing), zeta reads it.
+- **Compiled files** (`.zwc`, made by `zcompile`): if `file.zwc` exists and is not older than `file` (or `file` is missing), zeta reads it.
 
 ## 3. Plugins, modules and zsh's functions
 
@@ -81,7 +94,7 @@ loaded. [MODULES.md](MODULES.md) lists what there is.
 4. in `share/zsh` beside a `zsh` on `PATH`.
 
 It takes a folder only if no other account can change it, the functions in it, or a folder above. An interactive shell
-names a folder that it refused, with the reason. Links are passed over, as those of Homebrew or NixOS. A folder that you
+names a folder that it refused, with the reason. Links are passed over, such as those of Homebrew or NixOS. A folder that you
 trust can always be added to `fpath` in `.zshrc`.
 
 The folder `functions` that comes with zeta has the functions of zsh 5.9.3: completion with the completions of more than
@@ -147,12 +160,12 @@ usual ones in its folder `usr\bin`.
 - **Paths and lists:** zeta writes `HOME` with forward slashes and accepts drive-letter paths (`C:/...`). Path lists such as `PATH` and `FPATH` use `;` instead of `:`. A line for Unix such as `PATH=$HOME/bin:$PATH` works all the same.
 - **`.exe` and scripts:** Native programs run via `CreateProcessW` and batch files via `cmd.exe`, using `PATHEXT` (`.EXE`, `.CMD`, `.BAT`, ...). Extensionless scripts run by their shebang, or with `sh` if none is present. Missing `/bin/sh`, `/bin/bash`, `/usr/bin/sh`, `/usr/bin/bash`, and `/usr/bin/env` fall back to the same program on `PATH`.
 - **Arguments of `cmd`:** What follows `cmd /c` is cmd's own command text, as in PowerShell. A word without spaces reaches it bare, so `&`, `|`, `<`, `>`, `^` and `%` in it act there, even if they were quoted for zeta: `cmd /c echo 'a&b'` runs `b`. Put cmd's own `^` before them, as in `cmd /c echo 'a^&b'`, and take care with file names that hold such characters. Arguments of a batch file that is called by its name arrive as text.
-- **Executable mark:** `chmod 755 file` of the module `zsh/files` marks files without an extension using an NTFS alternate data stream (`file:zeta.x`) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.
+- **Executable mark:** `chmod 755 file` of the module `zsh/files` marks files without an extension using a hidden part of the file (`file:zeta.x`, an alternate data stream of NTFS) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.
 - **Time zone:** Without `TZ` zeta shows the time of the zone that is set in Windows. An exported `TZ` such as
   `CET-1CEST,M3.5.0,M10.5.0/3` or `UTC0` counts as in zsh. For a name such as `Europe/Berlin` Windows has no table, and zeta
   keeps to the zone of Windows.
-- **Links:** `[[ -h ]]` and `[[ -L ]]` match symbolic links and junctions. `[[ -ef ]]` compares volume and file index (so hard links match). Automatic `fpath` discovery skips reparse points/symlinks.
-- **Folder rights and globs:** `[[ -r ]]` and `[[ -w ]]` check Windows ACLs (and the read-only attribute for `-w`), and `[[ -O ]]`/`[[ -G ]]` check owner and primary group SIDs. Because Windows normally grants `SeChangeNotifyPrivilege` (bypass traverse checking), globs for a known name like `*/file` can still find files inside a directory whose ACL denies traversal, while `*/*` still cannot list unreadable directories.
+- **Links:** `[[ -h ]]` and `[[ -L ]]` match symbolic links and junctions. `[[ -ef ]]` compares volume and file index (so hard links match). The search for zsh's functions passes over both.
+- **Folder rights and globs:** `[[ -r ]]` and `[[ -w ]]` check Windows ACLs (and the read-only attribute for `-w`), and `[[ -O ]]`/`[[ -G ]]` check the owner and the primary group. Windows normally lets every account pass through a folder that it cannot read, so a pattern with a known name such as `*/file` can find a file in there, while `*/*` cannot list the folder.
 - **Signals and `~/.liminal`:** Windows has no signals between processes, so zeta delivers them itself, with the library
   `liminal-net`. For that it keeps, on Linux too, a key in `~/.liminal/ipc/key`, which other programs with that library share, and while it
   runs a small file under `~/.liminal/ipc/signal-groups`. The file goes when the shell ends; what a killed shell leaves is
@@ -166,7 +179,7 @@ usual ones in its folder `usr\bin`.
 
 ## 6. Differences from zsh 5.9.3
 
-[COMPATIBILITY.md](COMPATIBILITY.md) has them all. Those you are most likely to meet:
+[COMPATIBILITY.md](COMPATIBILITY.md) has those that are known and that a user can meet. The most likely ones:
 
 1. **`exec >file` inside a function** lets go of the old output only when the function ends. A program that reads that
    output through a pipe waits until then.
@@ -182,7 +195,7 @@ usual ones in its folder `usr\bin`.
 ## 7. Making zeta the default shell (and going back)
 
 These commands were tested with made-up settings and accounts, not yet on a real one. Look at what they would do first,
-with `--dry-run`, and keep a terminal with your old shell open. Your startup files and history of zsh are read where they are and never rewritten; unsupported modules, options, or syntax are listed by file and line.
+with `--dry-run`, and keep a terminal with your old shell open. They do not change your startup files or your history. They read them and list by file and line which modules, options or syntax zeta does not have.
 
 **Linux:**
 
@@ -192,7 +205,7 @@ with `--dry-run`, and keep a terminal with your old shell open. Your startup fil
 | `zeta --install-default` | adds zeta to `/etc/shells`, saves the name of the old shell and runs `chsh` |
 | `zeta --revert-default` | runs `chsh` with the saved shell |
 
-If `/etc/shells` is not writable, zeta prints the exact `sudo tee -a /etc/shells` command and exits without changing anything. The previous shell is saved in `$XDG_STATE_HOME/zeta/default-shell` (default `~/.local/state/zeta/default-shell`). Reverting leaves the `/etc/shells` entry for other users.
+If you may not write to `/etc/shells`, zeta prints a `sudo` command that adds the line and ends without changing anything. Run that command, then `zeta --install-default` again. The previous shell is saved in `$XDG_STATE_HOME/zeta/default-shell` (default `~/.local/state/zeta/default-shell`). Reverting leaves the `/etc/shells` entry for other users.
 
 Run it as yourself: under `sudo` it would change the login shell of root, so it stops. The zeta binary and every folder above it must belong to you or to root and not be writable by everyone. For root itself they must belong to root and be writable by nobody else.
 
@@ -205,7 +218,7 @@ Run it as yourself: under `sudo` it would change the login shell of root, so it 
 | `zeta --install-default --import-psreadline` | the same, and makes a history file from that of PowerShell, to load with `fc -R` |
 | `zeta --revert-default` | puts the default profile from before back and removes that history file |
 
-zeta updates every Windows Terminal `settings.json` (Store, Preview, unpackaged) while keeping JSONC comments, writes a `settings.json.zeta-backup` beside each file, and saves state in `%LOCALAPPDATA%\zeta\default-shell`.
+zeta changes the `settings.json` of every Windows Terminal it finds (from the Store, the preview, or installed without the Store) and keeps the comments in it, writes a `settings.json.zeta-backup` beside each file, and saves state in `%LOCALAPPDATA%\zeta\default-shell`.
 
 ## 8. When something goes wrong
 
@@ -214,6 +227,10 @@ zeta updates every Windows Terminal `settings.json` (Store, Preview, unpackaged)
 - **Missing module builtins:** module commands (`zstat`, `zpty`, `zselect`, `zsocket`, ...) only exist after `zmodload <module>`, as in zsh 5.9.3.
 - **`function definition file not found`:** look at `print -l $fpath`. If it is empty, zeta found no functions or refused the folder; an interactive shell says why. On Linux `chmod -R go-w` helps, on the whole folder that you cloned or installed, for the folders above the functions count too. If it is not empty, the function may be one of [the few that are left out](../functions/README.md#what-is-left-out), or its plugin is not loaded.
 - **History will not save on Windows:** check that `HISTFILE` is owned by your user account, not `Administrators`.
-- **Terminal or display glitches:** run `ttyctl -u` if terminal modes are frozen, or start with `zeta +Z` to fall back to cooked line input. On Windows, `zpty -df <name>` force-closes a stuck PTY worker.
+- **Terminal or display glitches:** run `ttyctl -u` if terminal modes are frozen, or start with `zeta +Z` to read lines without the editor. For odd characters around the prompt there is [a line for `.zshrc`](COMPATIBILITY.md#different-on-purpose). On Windows, `zpty -df NAME` ends a program started with `zpty` that hangs.
 - **Performance or parse debugging:** set `ZETA_PARSE_STATS=1` to print the number of file parses on exit, or load `zsh/zprof` (`zprof`) to profile shell functions.
-- **Going back:** run `zeta --revert-default` (or restore `settings.json.zeta-backup` on Windows / `chsh -s /bin/zsh` on Linux).
+- **Going back:** run `zeta --revert-default`. Without zeta: on Linux `chsh -s` with your old shell, for example
+  `chsh -s /bin/bash`; its name is in `~/.local/state/zeta/default-shell`. On Windows choose another default profile in the
+  settings of Windows Terminal, or put `settings.json.zeta-backup` back.
+- **zeta is your login shell and does not start:** log in with another account or as root and run
+  `chsh -s /bin/bash YOURNAME`. On Windows open another profile from the menu of Windows Terminal.

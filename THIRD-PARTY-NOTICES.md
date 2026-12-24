@@ -98,11 +98,9 @@ support, updates, enhancements, or modifications.
 
 #### Barton E. Schaefer
 
-- Copyright (c) 2022 Barton E. Schaefer: `Src/Modules/ksh93.c`
 - Copyright (c) 2015 Barton E. Schaefer: `Src/Modules/param_private.c`
 
 ```text
-Copyright (c) 2022 Barton E. Schaefer
 Copyright (c) 2015 Barton E. Schaefer
 All rights reserved.
 
