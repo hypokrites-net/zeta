@@ -7976,6 +7976,15 @@ mod tests {
         let (status, out, err) = fresh_listing("typeset -A q=(a b); typeset +pA; typeset -pA");
         assert_eq!((status.last, err.as_str()), (0, ""));
         assert_eq!(out, "typeset -A q=( [a]=b )\ntypeset -A q=( [a]=b )\n");
+        let (_, out, _) = fresh_listing(
+            "typeset +p | while read -r line; do [[ $line = *' PWD='?* ]] && print found; done",
+        );
+        assert_eq!(out, "found\n");
+        let (_, out, _) = fresh_listing(
+            "zmodload zsh/parameter; typeset +H aliases
+             typeset -A | while read -r line; do [[ $line = aliases=?* ]] && print shown; done",
+        );
+        assert_eq!(out, "shown\n");
     }
 
     #[test]
