@@ -29,11 +29,18 @@ zeta reads startup files one command at a time, in zsh's order:
 4. Interactive shells: global `zshrc`, then user `.zshrc`.
 5. Login shells: global `zlogin`, then user `.zlogin`.
 
-Interactive login shells read user `.zlogout` then global `zlogout` before any `EXIT` trap. On Unix, `exec` replaces the shell without running logout files; on Windows, `exec` cannot replace the process, so logout files still run.
+Interactive login shells read user `.zlogout` then global `zlogout` before any `EXIT` trap, and `zshexit` last. By then the history is saved. Closing the terminal ends an interactive shell in the same way, with status 1. On Unix, `exec` replaces the shell without running logout files; on Windows, `exec` cannot replace the process, so logout files still run.
 
 - **User directory:** `$ZDOTDIR` if set, otherwise `$HOME`. `ZDOTDIR` is re-read before each file, so `.zshenv` can redirect the rest. On Windows, if `HOME` is unset, zeta sets it from `USERPROFILE` with forward slashes (`USER` and `LOGNAME` default to `USERNAME`).
-- **Global directory:** `/etc` on Linux. On Windows zeta checks `/etc` on the current drive, which normally does not exist. Use `-d` / `--no-global-rcs` to skip global files after `zshenv`, or unset `RCS` / `GLOBAL_RCS` inside an earlier file.
+- **Global directory:** `/etc` on Linux. On Windows the folder `zeta` in the folder for program data, normally `C:\ProgramData\zeta`; see below. Use `-d` / `--no-global-rcs` to skip global files after `zshenv`, or unset `RCS` / `GLOBAL_RCS` inside an earlier file.
 - **sh / ksh mode:** login shells read `/etc/profile` and `~/.profile`; interactive shells read `$ENV` (or `/etc/suid_profile` when privileged).
+- **Global files on Windows** (`zshenv`, `zprofile`, `zshrc`, `zlogin`, `zlogout`, `profile`) run for every user, so zeta reads them only if administrators own the folder and all that is in it and nobody else can change them. Otherwise it says so once and reads none. The folder does not exist until an administrator makes it, in an elevated prompt:
+  ```bat
+  mkdir "%ProgramData%\zeta"
+  icacls "%ProgramData%\zeta" /setowner *S-1-5-32-544
+  icacls "%ProgramData%\zeta" /inheritance:r /grant *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX
+  ```
+  The three numbers are the system, the administrators and the users in every language of Windows. zeta asks the system for the place and does not look at the variable `ProgramData`. A folder `\etc` on a drive or share is never read.
 - **Compiled sidecars:** if `file.zwc` exists and is not older than `file` (or `file` is missing), zeta reads it.
 
 ## 3. Plugins and themes
@@ -62,6 +69,8 @@ Automatic `fpath` discovery checks `share/zeta` beside the zeta binary first, th
 - Common options work: `APPEND_HISTORY`, `INC_APPEND_HISTORY`, `INC_APPEND_HISTORY_TIME`, `SHARE_HISTORY`, `EXTENDED_HISTORY`, `HIST_IGNORE_DUPS`, `HIST_IGNORE_ALL_DUPS`, `HIST_IGNORE_SPACE`, `HIST_REDUCE_BLANKS`, `HIST_EXPIRE_DUPS_FIRST`.
 - `fc`, `history`, `r`, and `!` history expansion (`BANG_HIST`) work as in zsh.
 - History files are saved privately and must be owned by your user account. On Windows, a file owned by `Administrators` (for example after an elevated session) is refused; point `HISTFILE` at a user-owned file.
+- A history that cannot be locked is read without the lock, and one that cannot be read or saved is reported with its name. The shell starts all the same, and keeps its exit status. A file that could not be read is not replaced.
+- Of a history over 64 MiB or 1,000,000 lines zeta reads the newest part.
 
 ### Completion
 - Load zsh's completion system with `autoload -Uz compinit && compinit` (requires packaged or installed zsh functions on `fpath`).
@@ -88,11 +97,12 @@ Automatic `fpath` discovery checks `share/zeta` beside the zeta binary first, th
   - Stop/continue signals (`SIGSTOP`/`SIGCONT`): `kill -STOP` fails with "operation not supported", and jobs cannot be suspended.
   - POSIX file types and bits: `[[ -b ]]`, `-c`, `-p`, `-S`, `-g`, `-u`, `-k` are always false, and there are no native FIFOs (`mkfifo`).
   - Streaming process substitution: `<(...)` and `>(...)` work via temporary files rather than `/dev/fd` pipes, so producers finish before consumers run.
+  - `/bin/sh`, `/bin/bash` and `/usr/bin/env` are looked up on `PATH`, never in a folder `\bin` or `\usr` of the current drive.
   - Some Unix-only features: `zsh/cap`, `zsh/clone`, `log` (utmp), and `chown`/`chgrp` are unavailable. Windows [group lookups](1.0-COMPAT.md#windows-zshparameter) cover the groups in the process token. `FLOW_CONTROL`, `HIST_FCNTL_LOCK`, and `TRAPS_ASYNC` have no effect.
 
 ## 6. Differences from zsh 5.9.3
 
-zeta follows zsh 5.9.3 (newer unreleased zsh features such as `nameref` and parameter namespaces wait until after 1.0). The nine differences from `docs/1.0-COMPAT.md` you are most likely to meet:
+zeta follows zsh 5.9.3 (newer unreleased zsh features such as `nameref` and parameter namespaces wait until after 1.0). The differences you are most likely to meet:
 
 1. **`let` error exit status is 2 (5.9.3: 1):** `let '1/0'; echo $?` prints `2`.
 2. **Changing a read-only parameter ends the script (5.9.3 changes it):** `typeset -r r=1; typeset +r r` (or `-i`, `-a`) fails and stops the script.
@@ -103,6 +113,7 @@ zeta follows zsh 5.9.3 (newer unreleased zsh features such as `nameref` and para
 7. **`=(...)` on the left of a pipeline cleans up its temp file (5.9.3 leaves it):** `cat =(echo hi) | cat` removes the temp file after running.
 8. **`autoload -w file` loads functions from the file directly:** `autoload -w myfuncs.zwc` loads them immediately instead of only marking them to search `fpath`.
 9. **Newer zsh wording in some messages:** `kill a` prints `invalid pid: a` (not `illegal pid: a`), and `a=(1); shift 5 a` prints `shift count must be <= ${#a}` (not `$#`).
+10. **No restricted mode:** `zsh -r`, a name that begins with `r` such as `rzsh`, and `setopt restricted` end the shell with `no support for restricted mode`, so that no shell only seems to be confined.
 
 ## 7. Making zeta the default shell (and going back)
 
@@ -115,6 +126,8 @@ zeta --install-default            # adds zeta to /etc/shells, saves old shell, r
 zeta --revert-default             # runs chsh back to the saved shell
 ```
 If `/etc/shells` is not writable, zeta prints the exact `sudo tee -a /etc/shells` command and exits without changing anything. The previous shell is saved in `$XDG_STATE_HOME/zeta/default-shell` (default `~/.local/state/zeta/default-shell`). Reverting leaves the `/etc/shells` entry for other users.
+
+Run it as yourself: under `sudo` it would change the login shell of root, so it stops. The zeta binary and every folder above it must belong to you or to root and not be writable by everyone. For root itself they must belong to root and be writable by nobody else.
 
 **Windows:**
 ```sh
