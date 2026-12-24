@@ -80,10 +80,6 @@ fn driver(source: &str) -> io::Result<String> {
             "ZTST_rundir=$ZTST_objroot/Test/rundirs.tmp/${${ZTST_testfile#$ZTST_srcroot/Test/}%.ztst}",
             "ZTST_rundir=$ZETA_TEST_WORK/run",
         ),
-        (
-            "ZTST_comptest=$ZTST_srcroot/Test/comptest",
-            "ZTST_comptest=$ZETA_TEST_WORK/comptest",
-        ),
     ] {
         if !code.lines().any(|line| line == old) {
             return Err(io::Error::other(format!(
@@ -160,32 +156,6 @@ pub(super) fn filter() -> io::Result<()> {
     use io::Write;
     let raw = runner::read_output(io::stdin().lock())?;
     io::stdout().write_all(&job_output(&raw))
-}
-
-/// `comptest` of the development version for shells without named references,
-/// zsh 5.9.3 among them: they refuse `local -nu` and then edit another `log`.
-/// The body becomes a function of its own that edits the `log` of its caller,
-/// and the caller copies the named parameter in and out.
-fn portable_comptest(source: &str) -> io::Result<String> {
-    let source = source.replace("\r\n", "\n");
-    let old = "zpty_handle_dputs() {\n  local -nu log=$1\n";
-    if source.matches(old).count() != 1 || source.matches("local -nu").count() != 1 {
-        return Err(io::Error::other("unrecognized comptest named reference"));
-    }
-    let new = r#"zpty_handle_dputs() {
-  [[ -v $1 ]] || return 0
-  local _xtask_log=${(P)1}
-  () {
-    local log=$_xtask_log
-    _xtask_handle_dputs
-    _xtask_log=$log
-  }
-  : ${(P)1::=$_xtask_log}
-}
-
-_xtask_handle_dputs() {
-"#;
-    Ok(source.replace(old, new))
 }
 
 /// The comptest lines that undo ConPTY's row-end repaint controls.
@@ -388,6 +358,54 @@ fn object_root<'a>(native: &'a Path, source: &'a Path) -> io::Result<&'a Path> {
     Ok(root)
 }
 
+/// Whether a suite needs more of the shell that runs it than zsh 5.9.3 has.
+/// `comptest` declares named references. W02 sends the output of `zpty -r`
+/// through a pipe, where the releases have closed the terminal.
+fn needs_development_host(suite: &str, text: &str) -> bool {
+    suite == "W02jobs" || text.lines().any(|line| line.trim() == ". $ZTST_comptest")
+}
+
+/// One message in place of a failure for every case of these suites.
+fn host_refusal(host: &OsStr, needy: &[&str], has_references: bool) -> Option<String> {
+    (!has_references && !needy.is_empty()).then(|| {
+        format!(
+            "{} cannot run {}: it has no named references (local -n). \
+             Set ZETA_ORACLE_ZSH to a zsh built from the development version \
+             (docs/1.0-COMPAT.md, \"Running the suites on Linux\")",
+            shell_path(Path::new(host)),
+            needy.join(", ")
+        )
+    })
+}
+
+/// Refuse before the first suite when the native zsh has to run one that it cannot.
+fn check_host(host: &OsStr, compare: bool, suites: &[String], dir: &Path) -> io::Result<()> {
+    let mut needy = vec![];
+    for suite in suites {
+        // The job and completion suites run in the host, the others in the
+        // shell that they test.
+        if (compare || suite.starts_with('Y') || suite == "W02jobs")
+            && needs_development_host(
+                suite,
+                &fs::read_to_string(dir.join(format!("{suite}.ztst")))?,
+            )
+        {
+            needy.push(suite.as_str());
+        }
+    }
+    if needy.is_empty() {
+        return Ok(());
+    }
+    let home = tempfile::tempdir()?;
+    let mut probe = Command::new(host);
+    runner::isolate(&mut probe, home.path());
+    probe
+        .args(["-fc", "f() { local -nu r=$1 }; f x"])
+        .stdin(Stdio::null());
+    let has_references = runner::capture(&mut probe, None)?.status.success();
+    host_refusal(host, &needy, has_references).map_or(Ok(()), |text| Err(io::Error::other(text)))
+}
+
 fn configure_driver(cmd: &mut Command, work: &Path) {
     runner::isolate(cmd, work);
     // Request native symlinks and leave globbing to the shell. A second
@@ -494,7 +512,9 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
     let objroot = object_root(Path::new(&native), dir.parent().unwrap())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
-    let comptest = portable_comptest(&fs::read_to_string(dir.join("comptest"))?)?;
+    if compare || !cfg!(windows) {
+        check_host(&native, compare, suites, &dir)?;
+    }
     let bins = build_bins(false)?;
     let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     // Several upstream cases inspect the basename of argv[0]. Invoke the
@@ -531,14 +551,6 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
             for (label, target) in targets {
                 let work = tempfile::tempdir()?;
                 fs::create_dir(work.path().join("run"))?;
-                let adapted = if cfg!(windows) && suite.starts_with('Y') {
-                    conpty_comptest(&comptest)?
-                } else if cfg!(windows) && label == "zeta" && suite == "X05zleincarg" {
-                    conpty_incarg(&comptest)?
-                } else {
-                    comptest.clone()
-                };
-                fs::write(work.path().join("comptest"), adapted)?;
                 let script = work.path().join("ztst.zsh");
                 let jobs = matches!(suite, "W02jobs" | "W03jobparameters");
                 if cfg!(windows) && jobs {
@@ -556,6 +568,24 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     fs::write(&adapted, conpty_highlight(&fs::read_to_string(&test)?)?)?;
                     fs::write(&script, &source)?;
                     test = adapted;
+                } else if cfg!(windows)
+                    && (suite.starts_with('Y') || label == "zeta" && suite == "X05zleincarg")
+                {
+                    let setting = "ZTST_comptest=$ZTST_srcroot/Test/comptest";
+                    if !source.lines().any(|line| line == setting) {
+                        return Err(io::Error::other("unrecognized ztst comptest setting"));
+                    }
+                    let comptest = fs::read_to_string(dir.join("comptest"))?;
+                    let comptest = if suite == "X05zleincarg" {
+                        conpty_incarg(&comptest)?
+                    } else {
+                        conpty_comptest(&comptest)?
+                    };
+                    fs::write(work.path().join("comptest"), comptest)?;
+                    fs::write(
+                        &script,
+                        source.replace(setting, "ZTST_comptest=$ZETA_TEST_WORK/comptest"),
+                    )?;
                 } else if cfg!(windows) && label == "zeta" && suite == "E01options" {
                     fs::write(&script, skip_windows_cases(&source, suite)?)?;
                 } else if cfg!(windows) && label == "zeta" && suite == "D02glob" {
@@ -1404,30 +1434,26 @@ fn process_substitution_suite_is_not_skipped_for_want_of_a_config() {
 
 #[cfg(test)]
 #[test]
-fn comptest_without_named_references_edits_the_named_parameter() {
-    let head = "zpty_handle_dputs() {\n  local -nu log=$1\n";
-    // A stand-in body with the same effect: report what it removes from the log.
-    let body = "  while [[ $log = *BUG* ]]; do print -r -- \"[$1]\"; log=${log/BUG/}; done\n}\n";
-    let source = format!("{head}{body}");
-    let adapted = portable_comptest(&source).unwrap();
-    assert!(!adapted.contains("local -n"));
-    assert!(adapted.ends_with(body));
-    let script = format!(
-        r#"{adapted}
-        exec 1>/dev/null
-        log=aBUGbBUG; zpty_handle_dputs log; [[ $log == ab ]] || return 1
-        f() {{ local junk=$'BUG\n\n'; zpty_handle_dputs junk; [[ $junk == $'\n\n' ]] }}; f || return 2
-        [[ $log == ab ]] || return 3
-        unset gone; zpty_handle_dputs gone; [[ ! -v gone ]] || return 4
-        return 0"#
-    );
-    let parsed = zeta_parse::parse(script.as_str()).unwrap();
-    let status = zeta_exec::execute(&parsed, script.as_str(), "zsh").unwrap();
-    assert_eq!(status.last, 0);
+fn a_host_without_named_references_is_refused_with_one_message() {
+    let comptest = "%prep\n  if zmodload zsh/zpty; then\n    . $ZTST_comptest\n    comptestinit\n";
+    assert!(needs_development_host("Y01completion", comptest));
+    assert!(needs_development_host("X01zleemacs", comptest));
+    assert!(needs_development_host("W02jobs", "zpty -r zsh | sed\n"));
+    assert!(!needs_development_host("W03jobparameters", "%prep\n"));
+    assert!(!needs_development_host("A01grammar", "# comptest\n"));
 
-    assert!(portable_comptest(body).is_err());
-    assert!(portable_comptest(&source.repeat(2)).is_err());
-    assert!(portable_comptest(&format!("{source}local -nu other=$2\n")).is_err());
+    let host = OsStr::new("/usr/bin/zsh");
+    let text = host_refusal(host, &["W02jobs", "Y01completion"], false).unwrap();
+    for part in [
+        "/usr/bin/zsh",
+        "W02jobs, Y01completion",
+        "local -n",
+        "ZETA_ORACLE_ZSH",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(host_refusal(host, &["Y01completion"], true), None);
+    assert_eq!(host_refusal(host, &[], false), None);
 }
 
 #[cfg(test)]
