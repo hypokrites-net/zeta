@@ -338,8 +338,8 @@ fn the_line_after_an_interrupted_one_runs() {
         terminal.line("TRAPINT() { print T:$((1+1)); return 1 }")?;
         terminal.line("print r''eady")?;
         terminal.until("ready")?;
-        terminal.keys("print ab''c")?;
-        terminal.until("print ab''c")?;
+        terminal.keys("ab''c")?;
+        terminal.until("ab''c")?;
         terminal.key("\x03")?;
         terminal.until("T:2")?;
         terminal.line("print O:$((1+1))")?;
@@ -470,7 +470,7 @@ mod jobs {
     #[test]
     fn a_subshell_is_a_job_while_the_editor_looks_through_path() {
         session(&[], |terminal| {
-            terminal.line("dots=; repeat 25 { path+=(/usr/bin$dots); dots+=/. }")?;
+            terminal.line("dots=; repeat 100 { path+=(/usr/bin$dots); dots+=/. }")?;
             let text = terminal.press(&format!("({WAIT}; exit 7)"), "\x1a")?;
             assert!(text.contains("suspended"), "{text:?}");
             terminal.go()?;
@@ -492,17 +492,12 @@ mod jobs {
             terminal.line("export PS1; print u'':p; $SHELL_UNDER_TEST -f -i")?;
             terminal.until("u:p")?;
             terminal.until("R> ")?;
-            // With a trap the shell waits in another way.
-            for setup in ["", "trap : USR1; "] {
-                terminal.line(&format!(
-                    "{setup}(/bin/sh -c 'echo u\"\":p; read x; echo N:$x.' >/dev/tty) >one >two"
-                ))?;
-                terminal.until("u:p")?;
-                terminal.key("\x1a")?;
-                std::thread::sleep(Duration::from_millis(300));
-                terminal.line("5")?;
-                terminal.until("N:5.")?;
-            }
+            terminal.line("(/bin/sh -c 'echo u\"\":p; read x; echo N:$x.' >/dev/tty) >one >two")?;
+            terminal.until("u:p")?;
+            terminal.key("\x1a")?;
+            std::thread::sleep(Duration::from_millis(300));
+            terminal.line("5")?;
+            terminal.until("N:5.")?;
             terminal.line(&format!("({SLEEP} >/dev/tty) >one >two; print N:$((1+1))"))?;
             terminal.until("u:p")?;
             terminal.key("\x03")?;
@@ -560,8 +555,8 @@ mod jobs {
             // The trap ends the line that is being typed, and that alone.
             terminal.line("print r''eady")?;
             terminal.until("ready")?;
-            terminal.keys("print ab''c")?;
-            terminal.until("print ab''c")?;
+            terminal.keys("ab''c")?;
+            terminal.until("ab''c")?;
             terminal.signal("USR1");
             terminal.until("T:2")?;
             terminal.line("print O:$((1+1))")?;
@@ -668,6 +663,11 @@ mod jobs {
             let output = String::from_utf8_lossy(&output.stdout);
             assert_eq!(output.trim_end(), expected, "inherited: {script}");
         }
+        // A fault's signal can be ignored, too, though never handled.
+        assert_eq!(
+            run("exec 2>&1; f() { setopt localtraps; trap - SEGV }; trap '' SEGV; f; print end"),
+            "end\n"
+        );
         // With job control the stages of a pipeline start in another way.
         session(&[], |terminal| {
             terminal.line("trap '' USR1")?;

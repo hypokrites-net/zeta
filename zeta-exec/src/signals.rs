@@ -446,7 +446,8 @@ impl Shell<'_> {
                 }
             }
             let curses = self.curses_handles_signal(sig);
-            if (matches!(sig, "INT" | "QUIT") || curses)
+            // zsh keeps its own handlers for these two, whatever the trap.
+            if (!matches!(sig, "CHLD" | "WINCH") || curses)
                 && self.traps.get(sig).is_some_and(Vec::is_empty)
             {
                 host.ignore(n as i32)?;
@@ -497,7 +498,7 @@ impl Shell<'_> {
             {
                 return Ok(host.ignore(sig as i32)?);
             }
-            if matches!(name, "INT" | "QUIT") && ignored {
+            if ignored && !matches!(name, "CHLD" | "WINCH") {
                 host.ignore(sig as i32)?;
             } else {
                 host.watch(sig as i32)?;

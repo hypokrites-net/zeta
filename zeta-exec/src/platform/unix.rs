@@ -1953,17 +1953,15 @@ pub(crate) fn restore_terminal_modes(modes: &TerminalModes) -> io::Result<()> {
     Ok(())
 }
 impl Child {
-    /// Look for the end, or wait for it, without taking the status. ^Z stops a
-    /// program that nobody could continue later, so it goes on at once.
-    pub(crate) fn outlast_stops(&self, block: bool) {
-        let hang = if block { 0 } else { libc::WNOHANG };
+    /// Wait for the end without taking the status. ^Z stops a program that
+    /// nobody could continue later, so it goes on at once.
+    pub(crate) fn outlast_stops(&self) {
         loop {
             let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
             let wait = |info: &mut MaybeUninit<libc::siginfo_t>, flags| unsafe {
                 libc::waitid(libc::P_PID, self.0 as _, info.as_mut_ptr(), flags)
             };
-            let events = libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT;
-            if wait(&mut info, events | hang) < 0 {
+            if wait(&mut info, libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT) < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }

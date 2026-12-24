@@ -115,7 +115,6 @@ impl WorkerLaunch {
         let mut env = sh.child_environment();
         #[cfg(unix)]
         if substitution {
-            env.ignored_signals = 0;
             env.substitution_dispositions = substitution_dispositions(sh);
             env.ignore_interrupt =
                 async_substitution || state.ignored.iter().any(|sig| sig == "INT");
@@ -2612,19 +2611,8 @@ impl Shell<'_> {
             } else {
                 self.foreground_signal_fds(trap_fds)
             };
-            // The program is in the group of a shell that ^Z does not stop.
-            #[cfg(unix)]
-            let outlast = self
-                .host
-                .as_ref()
-                .or(self.process_host.as_ref())
-                .is_some_and(|host| host.lock().unwrap().ignores(libc::SIGTSTP));
             let code = if let Some(fds) = trap_fds {
                 loop {
-                    #[cfg(unix)]
-                    if outlast {
-                        child.outlast_stops(false);
-                    }
                     if let Some(code) = child.wait_usage(false)? {
                         break Ok(code);
                     }
@@ -2634,9 +2622,12 @@ impl Shell<'_> {
                     thread::sleep(Duration::from_millis(5));
                 }
             } else {
+                // The program is in the group of a shell that ^Z does not stop.
                 #[cfg(unix)]
-                if outlast {
-                    child.outlast_stops(true);
+                if let Some(host) = self.host.as_ref().or(self.process_host.as_ref())
+                    && host.lock().unwrap().ignores(libc::SIGTSTP)
+                {
+                    child.outlast_stops();
                 }
                 child.wait_usage(true).and_then(|outcome| {
                     outcome.ok_or_else(|| io::Error::other("invalid process wait result"))
