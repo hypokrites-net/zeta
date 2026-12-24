@@ -679,9 +679,7 @@ impl Shell<'_> {
             } else {
                 self.history.inject_words(&values)
             };
-            if event == self.active_event {
-                self.active_event = None;
-            }
+            self.injected_event(event);
             return Ok(0);
         }
 
@@ -811,9 +809,7 @@ impl Shell<'_> {
         if history {
             self.history_settings();
             let event = self.history.inject(&bytes);
-            if event == self.active_event {
-                self.active_event = None;
-            }
+            self.injected_event(event);
         } else if editor_stack {
             let cursor = String::from_utf8_lossy(&bytes).chars().count();
             self.line_stack().push((bytes, cursor));

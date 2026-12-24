@@ -34,7 +34,6 @@ distributions, macOS and ARM computers were not tried.
 - `exec >file` inside a function lets go of the old output only when the function ends. A program that waits for the
   end of that output waits as long.
 - There is no restricted mode, and compiled modules made for zsh (`.so`, `.dll`) cannot be loaded.
-- The hook `zshaddhistory` is not called.
 - Making zeta the default shell was tested only with made-up settings, not yet on a real account.
 
 ## Building

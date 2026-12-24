@@ -5,7 +5,7 @@ mod correction;
 #[cfg(test)]
 mod tests;
 use super::*;
-use history::{Action, Expansion, History, Settings};
+use history::{Action, Expansion, History, Keep, Origin, Settings};
 use script_file::{EventSource, incomplete_syntax, recovery_end};
 use std::{ffi::OsStr, path::Path};
 use zeta_parse::DecodedSource;
@@ -26,6 +26,15 @@ static EMPTY: Script<'static> = Script {
     list: Vec::new(),
     documents: Vec::new(),
 };
+
+/// The history keeps a line without a command if one whole word of it was read
+/// and the start of another, which can be the newline. `end` is where the
+/// reading stopped.
+fn idle_line(typed: &[u8], end: usize) -> Option<Origin> {
+    let words = zeta_parse::history_tokens(&zeta_parse::decode_source(typed), false).words;
+    let first = words.first()?.end;
+    (first <= end && first < typed.len()).then_some(Origin::Idle)
+}
 
 fn incomplete_event(
     bytes: &[u8],
@@ -479,6 +488,136 @@ impl Shell<'_> {
         }
     }
 
+    /// Whether functions of the user choose how a typed line is kept.
+    fn has_history_hook(&self) -> bool {
+        self.functions.contains_key(b"zshaddhistory".as_slice())
+            || self.variables.contains_key("zshaddhistory_functions")
+    }
+
+    /// Put a typed line into the history (Src/hist.c, hend). The functions
+    /// `zshaddhistory` see it first, with the newline that ended it, and their
+    /// status chooses how it is kept. The history file is not locked yet, so
+    /// they may use the history. Without an `origin` the line is not kept in
+    /// any case. False when the line shall not run.
+    pub(super) fn keep_line(
+        &mut self,
+        line: &[u8],
+        newline: bool,
+        origin: Option<Origin>,
+        fds: &Descriptors,
+    ) -> bool {
+        let mut keep = Keep::Saved;
+        let hooked = (newline || !line.is_empty()) && self.has_history_hook();
+        let next = self.history.number + 1;
+        let depth = self.history_stack.len();
+        if hooked {
+            let status = self.last;
+            let pipeline = self.pipeline.clone();
+            let mut typed = line.to_vec();
+            if newline {
+                typed.push(b'\n');
+            }
+            self.typed_line = Some(next);
+            keep = match self.call_hooks("zshaddhistory", &[typed], fds) {
+                0 => Keep::Saved,
+                2 => Keep::Unsaved,
+                _ => Keep::Briefly,
+            };
+            if self.jump.is_some_and(Jump::exits) {
+                return false;
+            }
+            self.last = status;
+            self.pipeline = pipeline;
+            self.history_settings();
+        }
+        let before = self.history.number;
+        self.active_event = None;
+        if let Some(origin) = origin {
+            let start = history::now();
+            self.active_event = match self.history.accept_as(line, start, origin, keep) {
+                Ok(event) => event,
+                Err(e) => {
+                    self.unsaved_event(e, fds);
+                    self.history.record_as(line, start, origin, keep)
+                }
+            };
+        } else {
+            self.history.pass(line);
+        }
+        if hooked {
+            // The line has the number that came next before the hook, unless
+            // it takes the place of the last one or of what others wrote.
+            let number = self.history.number;
+            let settings = &self.history.settings;
+            let line = if number == before || settings.share && settings.file.is_some() {
+                number
+            } else {
+                next
+            };
+            if self.history_stack.len() > depth {
+                // `fc -p` in the hook is for this line alone.
+                while self.history_stack.len() > depth {
+                    self.drop_history();
+                }
+                let number = self.history.number;
+                self.active_event = (number >= next).then_some(number);
+            }
+            self.typed_line = (origin.is_some() && line != self.history.number).then_some(line);
+        }
+        let runs = !self.takes_line_along();
+        if runs {
+            self.end_line();
+        }
+        runs
+    }
+    /// The text of a typed line that the hooks and the history get.
+    fn stored_text<'l>(&self, line: &'l [u8]) -> std::borrow::Cow<'l, [u8]> {
+        if self.options.contains_id(opt!("histallowclobber")) {
+            history::allow_clobber(line).into()
+        } else {
+            line.into()
+        }
+    }
+    /// `keep_line` for the input of a session.
+    fn keep_input(
+        &mut self,
+        line: &[u8],
+        newline: bool,
+        origin: Option<Origin>,
+        fds: &mut Descriptors,
+        display: &mut impl FnMut(Progress<'_>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if self.has_history_hook() {
+            display(Progress::Hook)?;
+        }
+        let revision = self.fd_revision;
+        let runs = self.keep_line(line, newline, origin, fds);
+        self.update_descriptors(revision, fds);
+        Ok(runs)
+    }
+    /// The end of a line that does not run.
+    fn pass_line(&mut self, fds: &Descriptors) -> InputResult {
+        self.finish_history_event();
+        self.end_line();
+        if self.jump.is_some() {
+            return InputResult::Exit;
+        }
+        self.append_timed_history(fds);
+        InputResult::Complete
+    }
+    /// `pass_line` for a line with an error.
+    fn fail_line(&mut self, fds: &Descriptors) -> InputResult {
+        if !self.jump.is_some_and(Jump::exits) {
+            self.last = self.last.max(1);
+        }
+        self.pass_line(fds)
+    }
+    /// Whether what ended a hook ends the line too: ^C and `${name?}` do.
+    fn takes_line_along(&self) -> bool {
+        self.jump == Some(Jump::TrapInterrupt)
+            || self.jump == Some(Jump::EndInput) && self.hard_error
+    }
+
     /// Tell the preexec functions about the commands that run next: the line
     /// from the history, a short text and the full text.
     pub(super) fn preexec(
@@ -494,17 +633,31 @@ impl Shell<'_> {
             return;
         }
         let (short, full) = functions::event_text(script);
+        // The line as the history has it. What the hook zshaddhistory did can
+        // leave the shell without it.
+        let line = if self.typed_line.is_some() {
+            Vec::new()
+        } else {
+            let event = self.active_event.and_then(|n| self.history.get(n));
+            event.map_or_else(|| line.to_vec(), |event| event.command.clone())
+        };
+        let status = self.last;
+        let pipeline = self.pipeline.clone();
         self.run_hook(
             "preexec",
             &[
-                line.to_vec(),
+                line,
                 word::bytes(&short, encoding),
                 word::bytes(&full, encoding),
             ],
             fds,
         );
-        // An error ends the hook alone, ^C the command line too.
-        if self.jump != Some(Jump::TrapInterrupt) {
+        if self.jump.is_some_and(Jump::exits) {
+            return;
+        }
+        self.last = status;
+        self.pipeline = pipeline;
+        if !self.takes_line_along() {
             self.end_line();
         }
     }
@@ -528,24 +681,7 @@ impl Shell<'_> {
         }
         let status = self.last;
         let pipeline = self.pipeline.clone();
-        let mut hooks = vec![name.as_bytes().to_vec()];
-        if let Some(Data::Array(more)) = self.get(&format!("{name}_functions")) {
-            hooks.extend(more);
-        }
-        for hook in hooks {
-            if self.functions.contains_key(&hook) {
-                match self.call_function(&hook, args, fds) {
-                    Ok(_) if self.jump.is_none() => {}
-                    // The shell is ending already: `exit` only sets the status.
-                    Ok(_) if name == "zshexit" => self.jump = None,
-                    Ok(_) => break,
-                    Err(error) => {
-                        self.report(error, fds, None);
-                        break;
-                    }
-                }
-            }
-        }
+        self.call_hooks(name, args, fds);
         if name == "precmd" {
             if self.jump.is_none() {
                 self.check_mail(fds);
@@ -557,6 +693,50 @@ impl Shell<'_> {
             self.last = status;
             self.pipeline = pipeline;
         }
+    }
+
+    /// Call the function `name` and those that the array of its name lists.
+    /// The value is the first status that is not 0 (Src/utils.c, callhookfunc).
+    fn call_hooks(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> i32 {
+        let mut status = 0;
+        self.hard_error = false;
+        // The first function can still change the array.
+        if self.call_hook(name, name.as_bytes(), args, &mut status, fds)
+            && let Some(Data::Array(more)) = self.get(&format!("{name}_functions"))
+        {
+            for hook in more {
+                if !self.call_hook(name, &hook, args, &mut status, fds) {
+                    break;
+                }
+            }
+        }
+        status
+    }
+    /// Call one function of the hook `name`. False when it ended the hook.
+    fn call_hook(
+        &mut self,
+        name: &str,
+        hook: &[u8],
+        args: &[Vec<u8>],
+        status: &mut i32,
+        fds: &Descriptors,
+    ) -> bool {
+        if !self.functions.contains_key(hook) {
+            return true;
+        }
+        let (code, failed) = match self.call_function(hook, args, fds) {
+            Ok(code) => (code, false),
+            Err(error) => (self.report(error, fds, None), true),
+        };
+        // The shell is ending already: `exit` only sets the status.
+        if name == "zshexit" && !failed {
+            self.jump = None;
+        }
+        let ended = failed || self.jump.is_some();
+        if *status == 0 {
+            *status = code;
+        }
+        !ended
     }
     pub(crate) fn history_settings(&mut self) {
         let mut size = |name: &str| {
@@ -1118,8 +1298,8 @@ impl Interactive {
         mut display: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<InputResult> {
         let result = self.submit_interactive(input, eof, |event| match event {
-            Some(line) => display(line),
-            None => Ok(()),
+            Progress::Line(line) => display(line),
+            _ => Ok(()),
         })?;
         match result {
             InputResult::Print(line) => display(&line)?,
@@ -1129,13 +1309,14 @@ impl Interactive {
         Ok(InputResult::Complete)
     }
 
-    // A history expansion can be displayed before the command starts. Only
-    // signal execution once parsing, continuation and recall are resolved.
+    // A hook can see the line and a history expansion can be displayed before
+    // the command starts. Only signal execution once parsing, continuation and
+    // recall are resolved.
     pub(crate) fn submit_interactive(
         &mut self,
         input: &[u8],
         eof: bool,
-        mut display: impl FnMut(Option<&[u8]>) -> io::Result<()>,
+        mut display: impl FnMut(Progress<'_>) -> io::Result<()>,
     ) -> io::Result<InputResult> {
         let sh = &mut self.shell;
         // ^C while the line was typed takes the line back.
@@ -1148,10 +1329,11 @@ impl Interactive {
         if interrupted {
             return Ok(InputResult::Complete);
         }
+        let newline = input.ends_with(b"\n");
         let line = input.strip_suffix(b"\n").unwrap_or(input);
         if line.trim_ascii().is_empty() {
-            sh.history.record(line, history::now());
-            return Ok(InputResult::Complete);
+            sh.keep_input(line, newline, None, &mut self.fds, &mut display)?;
+            return Ok(sh.pass_line(&self.fds));
         }
         let saved_sub = sh.history.substitution.clone();
         let Expansion {
@@ -1168,15 +1350,15 @@ impl Interactive {
                 .expand_input(line, verify, &cwd, comments, &mut read)
             {
                 Ok(v) => v,
-                Err(e) => {
-                    if let Some(message) = e {
+                Err(failure) => {
+                    if let Some(message) = failure.message {
                         sh.report(Fault::error(message), &self.fds, None);
                     }
-                    sh.last = sh.last.max(1);
-                    if !read.is_empty() {
-                        sh.history.record(&read, history::now());
-                    }
-                    return Ok(InputResult::Complete);
+                    let newline = read.ends_with(b"\n");
+                    let line = sh.stored_text(read.strip_suffix(b"\n").unwrap_or(&read));
+                    let origin = failure.kept.then_some(Origin::Idle);
+                    sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
+                    return Ok(sh.fail_line(&self.fds));
                 }
             }
         } else {
@@ -1187,7 +1369,11 @@ impl Interactive {
             }
         };
         if action == Action::Recall {
-            return Ok(InputResult::Recall(line));
+            sh.keep_input(&line, newline, None, &mut self.fds, &mut display)?;
+            return Ok(match sh.pass_line(&self.fds) {
+                InputResult::Complete => InputResult::Recall(line),
+                exit => exit,
+            });
         }
         let input = match sh.alias_input(&line) {
             Ok(input) => input,
@@ -1218,42 +1404,42 @@ impl Interactive {
             sh.history.substitution = saved_sub;
             return Ok(InputResult::Continue);
         }
+        let line = sh.stored_text(&line);
         let mut script = match parsed {
             Ok(v) => v,
             Err(e) => {
+                // A line whose first word is wrong is not kept.
+                let end: &[u8] = if newline { b"\n" } else { b"" };
+                let origin = idle_line(&[&input, end].concat(), e.offset);
                 sh.report(Fault::error(e.message), &self.fds, None);
-                sh.last = sh.last.max(1);
-                return Ok(InputResult::Complete);
+                sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
+                return Ok(sh.fail_line(&self.fds));
             }
         };
-        if script.list.is_empty() {
-            return Ok(InputResult::Complete);
-        }
-        let line = if sh.options.contains_id(opt!("histallowclobber")) {
-            std::borrow::Cow::Owned(history::allow_clobber(&line))
+        let origin = if script.list.is_empty() {
+            Origin::Idle
         } else {
-            std::borrow::Cow::Borrowed(&line)
+            Origin::Typed
         };
-        let start = history::now();
-        let event = match sh.history.accept(&line, start) {
-            Ok(n) => n,
-            Err(e) => {
-                sh.unsaved_event(e, &self.fds);
-                sh.history.record(&line, start)
-            }
-        };
+        let runs = sh.keep_input(&line, newline, Some(origin), &mut self.fds, &mut display)?;
+        if sh.jump.is_some_and(Jump::exits) {
+            return Ok(InputResult::Exit);
+        }
         if action == Action::Print {
-            sh.append_timed_history(&self.fds);
+            sh.pass_line(&self.fds);
             return Ok(InputResult::Print(line.into_owned()));
         }
         if changed {
-            display(Some(&line))?;
+            display(Progress::Line(&line))?;
+        }
+        if !runs || script.list.is_empty() {
+            return Ok(sh.pass_line(&self.fds));
         }
         if source.encoding() == SourceEncoding::Utf8 && sh.options.contains_id(opt!("interactive"))
         {
             candidates.correct(sh, &mut script.list, &self.fds)?;
         }
-        display(None)?;
+        display(Progress::Run)?;
         let revision = sh.fd_revision;
         sh.preexec(&line, &script, source.encoding(), &self.fds);
         sh.update_descriptors(revision, &mut self.fds);
@@ -1271,7 +1457,6 @@ impl Interactive {
             state: ShellState::Borrowed(&mut sh.state),
             widget_refresh: None,
         };
-        nested.active_event = event;
         nested.list_in_place(&script.list, &mut self.fds);
         nested.job_warning_delay = nested.job_warning_delay.saturating_sub(1);
         nested.finish_history_event();
@@ -1288,6 +1473,35 @@ impl Interactive {
         } else {
             InputResult::Complete
         })
+    }
+    /// ^C took back a line of which `read` was accepted at earlier prompts. The
+    /// history keeps that much, unless its first word is unfinished.
+    pub(crate) fn abandon(
+        &mut self,
+        read: &[u8],
+        mut display: impl FnMut(Progress<'_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if read.trim_ascii().is_empty() {
+            return Ok(());
+        }
+        let sh = &mut self.shell;
+        let line = read.strip_suffix(b"\n").unwrap_or(read);
+        let cwd = sh.cwd.clone();
+        let expansion = if sh.options.contains_id(opt!("banghist")) {
+            let comments = sh.options.contains_id(opt!("interactivecomments"));
+            let failed = &mut Vec::new();
+            let result = sh.history.expand_input(line, false, &cwd, comments, failed);
+            result.ok()
+        } else {
+            None
+        };
+        let line = expansion.map_or_else(|| line.to_vec(), |expansion| expansion.line);
+        let line = sh.stored_text(&line);
+        let typed = [&line, b"\n".as_slice()].concat();
+        let origin = idle_line(&typed, typed.len());
+        sh.keep_input(&line, true, origin, &mut self.fds, &mut display)?;
+        sh.pass_line(&self.fds);
+        Ok(())
     }
     pub fn close(self) -> io::Result<i32> {
         self.close_at(platform::system_files())
@@ -1338,6 +1552,16 @@ impl Interactive {
 
 /// Reads a terminal's columns and rows. None without a terminal.
 pub(super) type WindowSource = fn() -> Option<(usize, usize)>;
+
+/// What a submitted line does next, for the terminal.
+pub(crate) enum Progress<'a> {
+    /// Functions of the user see the line before it runs.
+    Hook,
+    /// History expansion made this of the line.
+    Line(&'a [u8]),
+    /// The line runs.
+    Run,
+}
 
 pub struct SessionOptions {
     startup: StartupOptions,

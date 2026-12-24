@@ -18,6 +18,12 @@ pub struct Expansion {
     pub action: Action,
     pub changed: bool,
 }
+/// An expansion that failed. A quick substitution can fail without a message.
+pub(crate) struct Failure {
+    pub message: Option<String>,
+    /// The history keeps the line: two words stood before the event.
+    pub kept: bool,
+}
 type Result<T> = std::result::Result<T, String>;
 type Substitution = (Vec<u8>, Vec<u8>);
 
@@ -505,12 +511,14 @@ impl History {
     /// Expand a complete interactive input event without adding it to the list.
     pub fn expand(&mut self, line: &[u8], verify: bool, cwd: &Path) -> Result<Expansion> {
         self.expand_input(line, verify, cwd, false, &mut Vec::new())
-            .map_err(|message| message.unwrap_or_else(|| "no previous substitution".into()))
+            .map_err(|failure| {
+                let message = failure.message;
+                message.unwrap_or_else(|| "no previous substitution".into())
+            })
     }
-    /// A failed quick substitution can have no diagnostic. `out` gets the text
-    /// around the event that failed, which the history keeps: it goes on as
-    /// written, without the character that ended the name of a missing event.
-    /// It is empty where fewer than two words stood before the event.
+    /// After a failure `out` has the text around the event that failed: it goes
+    /// on as written, up to its newline, without the character that ended the
+    /// name of a missing event. That can be the newline itself.
     pub(crate) fn expand_input(
         &mut self,
         line: &[u8],
@@ -518,21 +526,21 @@ impl History {
         cwd: &Path,
         comments: bool,
         out: &mut Vec<u8>,
-    ) -> std::result::Result<Expansion, Option<String>> {
+    ) -> std::result::Result<Expansion, Failure> {
         let mut input = Input(line);
         let result = self.expand_text(line, &mut input, verify, cwd, comments, out);
-        if let Err(message) = &result {
+        result.map_err(|message| {
             let words = out.split(u8::is_ascii_whitespace);
-            if words.filter(|word| !word.is_empty()).count() < 2 {
-                out.clear();
-                return result;
-            }
+            let kept = words.filter(|word| !word.is_empty()).count() >= 2;
             let missing = message.as_ref().is_some_and(|message| {
                 message.starts_with("event not found: ") || message.starts_with("no such event: ")
             });
-            out.extend_from_slice(input.0.get(usize::from(missing)..).unwrap_or_default());
-        }
-        result
+            if let Some(rest) = input.0.get(usize::from(missing)..) {
+                out.extend_from_slice(rest);
+                out.push(b'\n');
+            }
+            Failure { message, kept }
+        })
     }
     fn expand_text<'l>(
         &mut self,

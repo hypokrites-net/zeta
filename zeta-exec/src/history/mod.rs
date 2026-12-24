@@ -21,7 +21,33 @@ pub struct Entry {
     pub(crate) imported: bool,
     pub(crate) foreign: bool,
     written: bool,
+    /// It goes when the next line comes.
     temporary: bool,
+    /// The hook zshaddhistory keeps it out of the file.
+    unsaved: bool,
+}
+
+/// How a typed line is kept, as the hook zshaddhistory chooses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// In the list and in the file.
+    Saved,
+    /// In the list alone.
+    Unsaved,
+    /// In the list until the next line comes.
+    Briefly,
+}
+
+/// Where an event comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A line that runs.
+    Typed,
+    /// A typed line without a command to run: it has an error, is a comment or
+    /// was taken back. It stays as it was typed, whatever it seems to be.
+    Idle,
+    /// `print -s`
+    Injected,
 }
 
 #[derive(Clone, Debug)]
@@ -137,7 +163,8 @@ impl History {
                     | (u8::from(e.foreign) << 1)
                     | (u8::from(e.written) << 2)
                     | (u8::from(e.temporary) << 3)
-                    | (u8::from(e.injected_words.is_some()) << 4),
+                    | (u8::from(e.injected_words.is_some()) << 4)
+                    | (u8::from(e.unsaved) << 5),
             );
             super::jobs::write_field(&mut out, &e.command)?;
             if let Some(words) = &e.injected_words {
@@ -194,6 +221,7 @@ impl History {
                 foreign: flags & 2 != 0,
                 written: flags & 4 != 0,
                 temporary: flags & 8 != 0,
+                unsaved: flags & 32 != 0,
             });
         }
         self.entries = entries.into();
@@ -294,10 +322,38 @@ impl History {
 
     /// Accept a complete input event (without its terminating newline).
     pub fn record(&mut self, command: &[u8], start: u64) -> Option<usize> {
-        self.insert(command, start, false)
+        self.record_as(command, start, Origin::Typed, Keep::Saved)
+    }
+    pub(crate) fn record_as(
+        &mut self,
+        command: &[u8],
+        start: u64,
+        origin: Origin,
+        keep: Keep,
+    ) -> Option<usize> {
+        if command.trim_ascii().is_empty() {
+            self.pass(command);
+            return None;
+        }
+        self.follow_option();
+        let temporary = keep == Keep::Briefly
+            || self.settings.ignore_space && command.starts_with(b" ")
+            || origin == Origin::Typed
+                && (self.no_functions && defines_function(command)
+                    || self.settings.no_store && history_builtin(command));
+        let keep = if temporary { Keep::Briefly } else { keep };
+        self.insert(command, start, origin, keep)
+    }
+    /// A line came that is not kept. Only one that begins with a space takes
+    /// a temporary event away (Src/hist.c, hend).
+    pub(crate) fn pass(&mut self, line: &[u8]) {
+        self.follow_option();
+        if line.starts_with(b" ") {
+            self.discard_temporary();
+        }
     }
     pub fn inject(&mut self, command: &[u8]) -> Option<usize> {
-        self.insert(command, now(), true)
+        self.insert(command, now(), Origin::Injected, Keep::Saved)
     }
 
     pub(crate) fn inject_words(&mut self, args: &[Vec<u8>]) -> Option<usize> {
@@ -361,24 +417,11 @@ impl History {
             self.discard_last();
         }
     }
-    fn insert(&mut self, command: &[u8], start: u64, injected: bool) -> Option<usize> {
-        if !injected {
-            self.follow_option();
-        }
-        if !injected && command.trim_ascii().is_empty() {
-            if command.starts_with(b" ") {
-                self.discard_temporary();
-            }
-            return None;
-        }
+    fn insert(&mut self, command: &[u8], start: u64, origin: Origin, keep: Keep) -> Option<usize> {
         self.discard_temporary();
-        if !injected && self.no_functions && defines_function(command) {
-            return None;
-        }
-        let temporary = !injected
-            && (self.settings.ignore_space && command.starts_with(b" ")
-                || self.settings.no_store && history_builtin(command));
-        let command = if self.settings.reduce_blanks && !injected {
+        let temporary = keep == Keep::Briefly;
+        let injected = origin == Origin::Injected;
+        let command = if self.settings.reduce_blanks && origin == Origin::Typed {
             let mut reduced = reduce_blanks(command);
             if self.settings.ignore_space {
                 let leading = command.iter().take_while(|&&b| b == b' ').count();
@@ -389,8 +432,8 @@ impl History {
             command.to_vec()
         };
         let text = comparable(&command);
-        // `print -s` keeps a repeated line.
-        let duplicate = !temporary
+        // `print -s` keeps a repeated line, and so does the hook's status 2.
+        let duplicate = keep == Keep::Saved
             && !injected
             && (self.settings.ignore_dups || self.settings.ignore_all_dups)
             && self
@@ -417,14 +460,10 @@ impl History {
             imported: false,
             foreign: false,
             temporary,
+            unsaved: keep == Keep::Unsaved,
         });
         self.resize();
         Some(self.number)
-    }
-    pub(crate) fn remove_current(&mut self, n: Option<usize>) {
-        if self.entries.last().is_some_and(|e| Some(e.number) == n) {
-            self.discard_last();
-        }
     }
     fn discard_last(&mut self) {
         if let Some(entry) = std::sync::Arc::make_mut(&mut self.entries).pop() {
@@ -684,6 +723,7 @@ fn worker_receives_history_gaps_times_and_injected_word_boundaries() {
     }
     parent.settings.size = 39;
     parent.resize();
+    parent.record_as(b"unsaved", 1, Origin::Typed, Keep::Unsaved);
     parent.inject_words(&[b"one word".to_vec(), Vec::new(), b"three".to_vec()]);
     let mut child = History::default();
     child
@@ -703,7 +743,7 @@ fn standby_delta_handles_eviction_edits_and_number_reuse() {
     }
     let mut next = base.clone();
     next.finish(2, 4);
-    next.remove_current(Some(3));
+    next.discard_last();
     next.inject_words(&[b"new words".to_vec()]);
     next.record(b"tail", 5);
     let wire = next.delta(&base).unwrap();
