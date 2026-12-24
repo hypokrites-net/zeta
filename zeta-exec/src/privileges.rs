@@ -359,8 +359,10 @@ impl Shell<'_> {
         }
         #[cfg(target_os = "linux")]
         self.finish_standby_launches();
-        // Whoever starts the stages has to wait for them.
-        if self.isolation == Isolation::Contained {
+        // Whoever starts the stages has to wait for them. For the sake of a
+        // signal alone a subshell does not lose its jobs.
+        let needed = ids.rights() || assigns() || clones;
+        if self.isolation == Isolation::Contained && (needed || !self.has_own_jobs()) {
             self.isolate();
         }
         let alone = if clones {
@@ -460,6 +462,11 @@ impl Shell<'_> {
         }
     }
 
+    /// Jobs that only the process that started them can wait for.
+    fn has_own_jobs(&self) -> bool {
+        !self.jobs.inherited && self.jobs.count() != 0
+    }
+
     /// `$sysparams[pid]` is about to be read: that of a subshell is not `$$`.
     /// One with jobs keeps the shell's, as only the process that started them
     /// can wait for them.
@@ -467,7 +474,7 @@ impl Shell<'_> {
     pub(super) fn own_process_id(&mut self) {
         if self.isolation == Isolation::Contained
             && self.modules.available('p', "sysparams")
-            && (self.jobs.inherited || self.jobs.count() == 0)
+            && !self.has_own_jobs()
         {
             self.leave_shell_process();
         }

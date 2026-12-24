@@ -515,6 +515,7 @@ impl Shell<'_> {
                 text.advance(length);
                 end.executed = true;
                 self.list_in_place(&list[first..next], fds);
+                self.job_warning_delay = self.job_warning_delay.saturating_sub(1);
                 first = next;
             }
             if self.jump.is_some() || end.failed {
@@ -583,6 +584,7 @@ impl Shell<'_> {
                     ) {
                         self.last = self.report_at(error, fds, line);
                     }
+                    self.job_warning_delay = self.job_warning_delay.saturating_sub(1);
                     self.update_descriptors(revision, fds);
                 }
             }

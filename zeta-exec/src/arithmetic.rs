@@ -1171,6 +1171,10 @@ impl Shell<'_> {
     /// subscript is then not worked out.
     fn read_place(&mut self, place: &str) -> Result<Option<(Slot, Number)>> {
         let (name, index) = place_parts(place);
+        #[cfg(unix)]
+        if name == "sysparams" {
+            self.own_process_id();
+        }
         let slot = |target: String| Slot { target };
         if index.is_none()
             && let Some(n) = self.math_parameter(name, |p| p.numeric_value)

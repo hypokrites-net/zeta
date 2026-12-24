@@ -2,14 +2,19 @@
 //!
 //! `subshells_5_9_3.txt` holds what that release answered to each script, run as
 //! `zsh -fc "$SETUP$SCRIPT" zsh` in an empty directory. `### SCRIPT` starts a
-//! case, `= N` is its status (128 and the number for a signal), `1|` and `2|`
-//! are lines of its output and of its errors. `@unix` marks a case that needs
-//! processes as Unix has them, `@tty` one that needs a terminal too. PID stands
+//! case, `+++ ` goes on with the script, `= N` is its status (128 and the number
+//! for a signal), `1|` and `2|` are lines of its output and of its errors.
+//! `@unix` marks a case that needs processes as Unix has them, `@tty` one that
+//! needs a terminal too, `@file` one that ran there as the file `s`. PID stands
 //! for a process number. To record a case again, run it in zsh 5.9.3; never take
 //! zeta's own answer.
 mod common;
 
-use std::process::{Command, Stdio};
+use std::{
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
 
 const SETUP: &str = "zmodload zsh/zselect zsh/system; ";
 
@@ -17,6 +22,7 @@ struct Case {
     script: String,
     unix: bool,
     tty: bool,
+    file: bool,
     answer: (i32, String, String),
 }
 
@@ -28,19 +34,23 @@ fn cases() -> Vec<Case> {
                 script: script.to_owned(),
                 unix: false,
                 tty: false,
+                file: false,
                 answer: Default::default(),
             });
             continue;
         }
         let case = cases.last_mut().unwrap();
-        if let Some(status) = line.strip_prefix("= ") {
+        if let Some(text) = line.strip_prefix("+++ ") {
+            case.script += &format!("\n{text}");
+        } else if let Some(status) = line.strip_prefix("= ") {
             case.answer.0 = status.parse().unwrap();
         } else if let Some(text) = line.strip_prefix("1|") {
             case.answer.1 += &format!("{text}\n");
         } else if let Some(text) = line.strip_prefix("2|") {
             case.answer.2 += &format!("{text}\n");
         } else {
-            case.tty = line == "@tty";
+            case.file = line == "@file";
+            case.tty = case.file || line == "@tty";
             case.unix = case.tty || line == "@unix";
         }
     }
@@ -78,17 +88,26 @@ fn answer(case: &Case) -> (i32, String, String) {
     let script = format!("{SETUP}{}", case.script);
     #[cfg(unix)]
     if case.tty {
-        return in_terminal(&script, home.path());
+        return in_terminal(&script, case.file, home.path());
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_zeta"));
     common::isolate(&mut command, home.path());
-    let output = command
+    let child = command
         .current_dir(home.path())
         .env("LIMINAL_IPC_DIR", home.path())
         .env("LC_ALL", "C.UTF-8")
         .args(["-fc", &script, "zsh"])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The output ends with the last process that a script leaves behind.
+    let (send, ended) = mpsc::channel();
+    std::thread::spawn(move || send.send(child.wait_with_output()));
+    let output = ended
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| panic!("still running: {}", case.script))
         .unwrap();
     #[cfg(unix)]
     let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
@@ -106,14 +125,20 @@ fn answer(case: &Case) -> (i32, String, String) {
 
 /// The same with a terminal to control, and the two streams in files.
 #[cfg(unix)]
-fn in_terminal(script: &str, home: &std::path::Path) -> (i32, String, String) {
+fn in_terminal(script: &str, file: bool, home: &std::path::Path) -> (i32, String, String) {
     use std::{ffi::OsStr, io::Read};
     let path = Some(home.as_os_str());
+    let start = if file {
+        std::fs::write(home.join("s"), format!("{script}\n")).unwrap();
+        "exec \"$0\" -f s >out 2>err"
+    } else {
+        "exec \"$0\" -fc \"$1\" zsh >out 2>err"
+    };
     let result = zeta_exec::drive_pty_with_args(
         OsStr::new("/bin/sh"),
         &[
             OsStr::new("-c"),
-            OsStr::new("exec \"$0\" -fc \"$1\" zsh >out 2>err"),
+            OsStr::new(start),
             OsStr::new(env!("CARGO_BIN_EXE_zeta")),
             OsStr::new(script),
         ],

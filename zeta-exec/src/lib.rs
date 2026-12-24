@@ -1255,9 +1255,6 @@ pub(crate) fn run_with(
         shell.update_descriptors(revision, &mut fds);
     }
     shell.exit_hooks(&fds);
-    if !shell.replaced {
-        shell.hangup_jobs(&fds);
-    }
     drop(fds);
     let last = if shell.close_redirections().is_err() {
         1
@@ -1337,7 +1334,10 @@ fn ends_command_string(list: &List<'_>, cmd: &Command<'_>) -> bool {
                 .map(|(_, body)| body)
                 .chain(otherwise)
                 .any(|body| ends_command_string(body, cmd)),
-            Form::Case { arms, .. } => arms.iter().any(|arm| ends_command_string(&arm.body, cmd)),
+            Form::Case { arms, .. } => arms
+                .iter()
+                .filter(|arm| arm.action == CaseAction::Stop)
+                .any(|arm| ends_command_string(&arm.body, cmd)),
             _ => false,
         }
 }

@@ -84,6 +84,8 @@ struct WorkerState {
     last: i32,
     subshell_level: u32,
     no_cache: bool,
+    /// See the field of the shell.
+    exiting: bool,
     options: builtins::ShellOptions,
     /// UID, EUID, GID and EGID
     ids: [u32; 4],
@@ -333,6 +335,7 @@ impl WorkerState {
             last: sh.last,
             subshell_level: sh.subshell_level,
             no_cache: sh.no_cache,
+            exiting: sh.exiting,
             options: sh.options,
             ids: privileges::current_ids(),
             automatic_fpath: sh.automatic_fpath.clone(),
@@ -534,7 +537,7 @@ impl WorkerState {
             self.last_pid,
             self.last as u32,
             self.subshell_level + 1,
-            u32::from(self.no_cache),
+            u32::from(self.no_cache) | u32::from(self.exiting) << 1,
         ]
         .into_iter()
         .chain(self.ids)
@@ -1121,6 +1124,8 @@ pub(super) struct Table {
     recent: std::collections::VecDeque<FinishedJob>,
     #[cfg(windows)]
     pending_child_event: bool,
+    /// The shell has ended the jobs that ran when it exited.
+    hung_up: bool,
     /// The number `OWN` stands for this subshell, until something waits for
     /// that job or disowns it.
     own: bool,
@@ -1829,7 +1834,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let last_pid = read_number(&mut bytes)?;
     let status = read_number(&mut bytes)? as i32;
     let level = read_number(&mut bytes)?;
-    let no_cache = read_number(&mut bytes)? != 0;
+    let flags = read_number(&mut bytes)?;
+    let (no_cache, exiting) = (flags & 1 != 0, flags & 2 != 0);
     let mut ids = [0; 4];
     for id in &mut ids {
         *id = read_number(&mut bytes)?;
@@ -1947,6 +1953,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     shell.invocation_name = invocation.into();
     shell.argzero = argzero.into();
     shell.subshell_level = level;
+    shell.exiting = exiting;
     shell.eval_context = String::from_utf8_lossy(contexts)
         .split(':')
         .map(eval_context_entry)
@@ -1960,7 +1967,8 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
         let _ = ready.as_ref().write_all(&[1]);
     }
     let reparse = worker_expands_aliases(mode);
-    shell.job_command = !reparse;
+    // A shell of `zpty` is its own: it sees to traps and errors itself.
+    shell.job_command = !reparse && !matches!(mode, 1 | 2);
     // This process is there for the one command, as the one that zsh forks.
     shell.job_redirections = mode == 0
         && matches!(script.list.as_slice(), [item] if item.rest.is_empty()
@@ -2620,11 +2628,20 @@ impl Shell<'_> {
             JobState::Running,
         );
     }
+    /// Whether the jobs are this shell's to end. A subshell has no job control,
+    /// and neither has a script without a terminal, whatever it has set: zsh
+    /// refuses MONITOR there.
+    fn controls_jobs(&self) -> bool {
+        self.options.contains_id(opt!("monitor"))
+            && self.jobs.count() != 0
+            && (self.options.contains_id(opt!("interactive"))
+                || platform::current_terminal_modes().is_some())
+    }
+
     pub(super) fn warn_jobs(&mut self, fds: &Descriptors) -> Result<bool> {
-        // A subshell has no job control.
         if self.job_warning_delay > 0
-            || !self.options.contains_id(opt!("monitor"))
             || !self.options.contains_id(opt!("checkjobs"))
+            || !self.controls_jobs()
         {
             return Ok(false);
         }
@@ -2642,6 +2659,12 @@ impl Shell<'_> {
         }
         Ok(false)
     }
+    /// The end of the input: a warning about jobs changes nothing any more.
+    pub(super) fn end_jobs(&mut self, fds: &Descriptors) {
+        let _ = self.warn_jobs(fds);
+        self.hangup_jobs(fds);
+    }
+
     #[cfg(windows)]
     pub(super) fn update_job_hup(&self, enabled: bool) {
         if !self.jobs.inherited {
@@ -2652,9 +2675,13 @@ impl Shell<'_> {
     }
     // Src/signals.c killrunjobs: only running jobs get SIGHUP. A stopped
     // job is left to the kernel, which hangs up and continues an orphaned
-    // stopped process group when the shell exits.
+    // stopped process group when the shell exits. It happens once: a job that
+    // a hook starts goes on.
     pub(super) fn hangup_jobs(&mut self, fds: &Descriptors) {
-        if self.options.contains_id(opt!("monitor")) && self.options.contains_id(opt!("hup")) {
+        if std::mem::replace(&mut self.jobs.hung_up, true) {
+            return;
+        }
+        if self.options.contains_id(opt!("hup")) && self.controls_jobs() {
             let mut signalled = 0;
             for job in self.jobs.entries.values().filter(|j| !j.no_hup) {
                 if matches!(job.state(false), Ok(JobState::Running)) && job.signal(1).is_ok() {

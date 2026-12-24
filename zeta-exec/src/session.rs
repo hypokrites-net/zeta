@@ -314,14 +314,21 @@ impl Shell<'_> {
     pub(super) fn exit_hooks(&mut self, fds: &Descriptors) {
         let called = self.called_exit().then_some(self.last);
         let nested = self.exiting;
-        // At the end of a `-c` string the trap comes first.
+        // At the end of a `-c` string the trap comes first, and then zexit.
         let string = self
             .eval_context
             .first()
             .is_some_and(|name| name == "cmdarg");
+        let ends_jobs = self.subshell_level == 0 && !self.replaced;
         self.exiting |= called.is_some() || self.subshell_level == 0 && !string;
         let fds = &self.redirected_since(self.first_fd_revision, fds);
+        if ends_jobs && self.exiting {
+            self.hangup_jobs(fds);
+        }
         self.dispatch_trap("EXIT", fds);
+        if ends_jobs {
+            self.hangup_jobs(fds);
+        }
         if self.subshell_level != 0
             && (nested
                 || self.exit_trap_status.is_some()
@@ -1717,6 +1724,12 @@ impl SessionOptions {
                 shell.last = 1;
             }
         }
+        // The end of the file is an `exit` on the line after it.
+        if !shell.called_exit() {
+            let line = std::mem::replace(&mut shell.line, text.line());
+            shell.end_jobs(&fds);
+            shell.line = line;
+        }
         shell.end_input();
         shell.end_cli(fds, etc)
     }
@@ -1829,7 +1842,6 @@ impl Shell<'_> {
 
     fn end_cli(&mut self, mut fds: Descriptors, etc: &Path) -> io::Result<i32> {
         self.exit_files(&mut fds, etc)?;
-        self.hangup_jobs(&fds);
         drop(fds);
         Ok(if self.close_redirections().is_err() {
             1

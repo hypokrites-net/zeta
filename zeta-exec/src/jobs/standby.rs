@@ -101,7 +101,12 @@ impl Baseline {
             return Ok(None);
         }
         let mut job = vec![0; 4]; // Transferred descriptor count, filled at dispatch.
-        for n in [sh.last_pid, sh.last as u32, sh.subshell_level + 1] {
+        for n in [
+            sh.last_pid,
+            sh.last as u32,
+            sh.subshell_level + 1,
+            u32::from(sh.exiting),
+        ] {
             job.extend(n.to_le_bytes());
         }
         write_field(&mut job, sh.eval_context.join(":").as_bytes())?;
@@ -606,6 +611,7 @@ pub(super) fn run_job(
     let last_pid = read_number(&mut bytes)?;
     let last = read_number(&mut bytes)? as i32;
     let level = read_number(&mut bytes)?;
+    let exiting = read_number(&mut bytes)? != 0;
     let contexts = read_field(&mut bytes)?;
     let invocation = read_field(&mut bytes)?;
     let zero = read_field(&mut bytes)?;
@@ -652,6 +658,7 @@ pub(super) fn run_job(
     sh.last_pid = last_pid;
     sh.last = last;
     sh.subshell_level = level;
+    sh.exiting = exiting;
     let source = zeta_parse::decode_source(bytes);
     let script = zeta_parse::parse(&source).map_err(|e| io::Error::other(e.message))?;
     Ok(run(&script, &source, "zsh", &mut sh.state, fds).last)

@@ -1,49 +1,49 @@
 ### { return 3 } & (wait %1; print $?)
 = 0
 1|0
-### { zselect -t 30 } & (wait %1; print $?; wait %1; print $?)
+### { zselect -t 60 } & (wait %1; print $?; wait %1; print $?)
 = 0
 1|0
 1|127
 2|zsh:wait:1: %1: no such job
-### { zselect -t 30 } & (wait; wait %1; print $?)
+### { zselect -t 60 } & (wait; wait %1; print $?)
 = 0
 1|127
 2|zsh:wait:1: %1: no such job
-### { zselect -t 30 } & (jobs; jobs %1; print $?; jobs %2; print $?)
+### { zselect -t 60 } & (jobs; jobs %1; print $?; jobs %2; print $?)
 = 0
 1|0
 1|127
 2|zsh:jobs:1: %2: no such job
-### { zselect -t 30 } & (jobs -l; jobs -p; jobs -r; print $?)
+### { zselect -t 60 } & (jobs -l; jobs -p; jobs -r; print $?)
 = 0
 1|0
-### { zselect -t 30 } & (kill %1; print $?; kill %2; print $?); wait %1; print $?
+### { zselect -t 60 } & (kill %1; print $?; kill %2; print $?); wait %1; print $?
 = 0
 1|0
 1|1
 1|1
 2|zsh:kill:1: %2: no such job
-### { zselect -t 30 } & (disown %1; print $?; disown %1; print $?); jobs
+### { zselect -t 60 } & (disown %1; print $?; disown %1; print $?); jobs
 = 0
 1|0
 1|127
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 60; }
 2|zsh:disown:1: %1: no such job
-### { zselect -t 30 } & (fg %1 2>/dev/null; print $?; bg %1 2>/dev/null; print $?)
+### { zselect -t 60 } & (fg %1 2>/dev/null; print $?; bg %1 2>/dev/null; print $?)
 = 0
 1|1
 1|1
-### { zselect -t 30 } & (print $#jobstates $#jobtexts $#jobdirs $+jobstates[1])
+### { zselect -t 60 } & (print $#jobstates $#jobtexts $#jobdirs $+jobstates[1])
 = 0
 1|0 0 0 0
-### { zselect -t 30 } & (wait %zselect; print $?; wait zselect; print $?)
+### { zselect -t 60 } & (wait %zselect; print $?; wait zselect; print $?)
 = 0
 1|127
 1|127
 2|zsh:wait:1: job not found: zselect
 2|zsh:wait:1: job not found: zselect
-### { zselect -t 30 } & (wait $!; print $?)
+### { zselect -t 60 } & (wait $!; print $?)
 = 0
 1|127
 2|zsh:wait:1: pid PID is not a child of this shell
@@ -60,77 +60,77 @@
 ### { return 7 } & wait; { wait $!; print $? } | read v; print $v
 = 0
 1|7
-### { zselect -t 30 } & v=$(wait %1; print $?; jobs; kill %1; print $?); print -r -- $v
+### { zselect -t 60 } & v=$(wait %1; print $?; jobs; kill %1; print $?); print -r -- $v
 = 0
 1|0
 1|1
 2|zsh:kill:1: %1: no such job
-### { zselect -t 30 } & { wait %1; print $?; jobs %1; print $? } | cat
+### { zselect -t 60 } & { wait %1; print $?; jobs %1; print $? } | cat
 @unix
 = 0
 1|127
 1|127
 2|zsh:wait:1: %1: no such job
 2|zsh:jobs:1: %1: no such job
-### { zselect -t 30 } & { wait %1; print $? } | read v; print $v
+### { zselect -t 60 } & { wait %1; print $? } | read v; print $v
 = 0
 1|127
 2|zsh:wait:1: %1: no such job
-### { zselect -t 30 } & f() { wait %1; print $? }; f | read v; print $v; (f)
+### { zselect -t 60 } & f() { wait %1; print $? }; f | read v; print $v; (f)
 = 0
 1|127
 1|0
 2|f:wait: %1: no such job
-### { zselect -t 30 } & (wait %1; print $?) | read v; print $v
+### { zselect -t 60 } & (wait %1; print $?) | read v; print $v
 = 0
 1|0
-### { zselect -t 30 } & print a | { wait %1; print $? }
+### { zselect -t 60 } & print a | { wait %1; print $? }
 = 0
 1|1
-### { zselect -t 30 } & print a | (wait %1; print $?)
+### { zselect -t 60 } & print a | (wait %1; print $?)
 = 0
 1|0
-### { zselect -t 30 } & wait %1 | read v
+### { zselect -t 60 } & wait %1 | read v
 = 1
 2|zsh:wait:1: %1: no such job
-### { zselect -t 30 } & jobs %1 | read v; print x$v
+### { zselect -t 60 } & jobs %1 | read v; print x$v
 = 0
 1|x
 2|zsh:jobs:1: %1: no such job
-### { zselect -t 30 } & kill %1 | read v
+### { zselect -t 60 } & kill %1 | read v
 = 1
 2|zsh:kill:1: %1: no such job
-### { zselect -t 30 } & disown %1 | read v
+### { zselect -t 60 } & disown %1 | read v
 = 1
 2|zsh:disown:1: %1: no such job
-### { zselect -t 30 } & { wait %1; print $? } & wait $!
+### { zselect -t 60 } & { wait %1; print $? } & wait $!
 = 0
 1|127
 2|zsh:wait:1: %1: no such job
-### { zselect -t 30 } & (wait %1; print $?) & wait $!
+### { zselect -t 60 } & (wait %1; print $?) & wait $!
 = 0
 1|0
-### { zselect -t 30 } & wait %1 & wait $!; print $?
+### { zselect -t 60 } & wait %1 & wait $!; print $?
 = 0
 1|127
 2|zsh:wait:1: %1: no such job
-### { zselect -t 30 } & ( (wait %1; print $?); wait %1; print $? )
+### { zselect -t 60 } & ( (wait %1; print $?); wait %1; print $? )
 = 0
 1|0
 1|0
-### { zselect -t 30 } & ( { zselect -t 5; return 5 } & wait %1; print $?; wait %2; print $? )
+### { zselect -t 60 } & ( { zselect -t 5; return 5 } & wait %1; print $?; wait %2; print $? )
 = 0
 1|0
 1|5
-### { zselect -t 30 } & ( wait %1; { zselect -t 5; return 5 } & wait %1; print $? )
+### { zselect -t 60 } & ( wait %1; { zselect -t 5; return 5 } & wait %1; print $? )
 = 0
 1|5
-### { zselect -t 30 } & ( { zselect -t 10; return 5 } & (wait %2; print $?); wait %2; print $? )
+### { zselect -t 60 } & ( { zselect -t 10; return 5 } & (wait %2; print $?); wait %2; print $? )
 = 0
 1|127
 1|5
 2|zsh:wait:1: %2: no such job
-### { zselect -t 30 } & ( { zselect -t 5; return 5 } & wait $!; print $?; wait %2; print $? )
+### { zselect -t 60 } & ( { zselect -t 5; return 5 } & wait $!; print $?; wait %2; print $? )
 = 0
 1|5
 1|127
@@ -157,26 +157,26 @@
 1|0
 1|127
 2|zsh:wait:1: %2: no such job
-### { zselect -t 30 } & setopt posixbuiltins; (kill %3; print $?; wait %3; print $?)
+### { zselect -t 60 } & setopt posixbuiltins; (kill %3; print $?; wait %3; print $?)
 = 0
 1|1
 1|127
-### { zselect -t 30 } & read v < <(wait %1; print $?); print $v
+### { zselect -t 60 } & read v < <(wait %1; print $?); print $v
 @unix
 = 0
 1|0
-### { zselect -t 30 } & print a > >(wait %1; print $?) ; wait
+### { zselect -t 60 } & print a > >(wait %1; print $?) ; wait
 @unix
 = 0
 1|0
-### { zselect -t 30 } & read v < =(wait %1; print $?); print $v
+### { zselect -t 60 } & read v < =(wait %1; print $?); print $v
 = 0
 1|0
-### { zselect -t 30 } & coproc { wait %1; print $? }; read -rp v; print $v
+### { zselect -t 60 } & coproc { wait %1; print $? }; read -rp v; print $v
 = 0
 1|127
 2|zsh:wait:1: %1: no such job
-### { zselect -t 30 } & if (wait %1); then print yes; fi; (wait %1) || print no
+### { zselect -t 60 } & if (wait %1); then print yes; fi; (wait %1) || print no
 = 0
 1|yes
 ### { zselect -t 20; return 2 } & { zselect -t 20; return 3 } & (wait %1; print $?; wait %2; print $?); wait
@@ -184,27 +184,27 @@
 1|0
 1|127
 2|zsh:wait:1: %2: no such job
-### setopt monitor; { zselect -t 30 } & (wait %1; print $?)
+### setopt monitor; { zselect -t 500 } & (wait %1; print $?)
 @tty
 = 0
 1|[1] PID
 1|1
 2|zsh:wait:1: can't manipulate jobs in subshell
-### setopt monitor; { zselect -t 30 } & (jobs; jobs %1; print $?; jobs %2; print $?)
+### setopt monitor; { zselect -t 500 } & (jobs; jobs %1; print $?; jobs %2; print $?)
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
+1|[1]  + running    { zselect -t 500; }
 1|0
 1|127
 2|zsh:jobs:1: %2: no such job
-### setopt monitor; { zselect -t 30 } & (jobs -r; jobs -s; print $#jobstates ${jobtexts[1]})
+### setopt monitor; { zselect -t 500 } & (jobs -r; jobs -s; print $#jobstates ${jobtexts[1]})
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
-1|1 { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
+1|1 { zselect -t 500; }
 ### setopt monitor; { zselect -t 30 } & (kill %1; print $?; kill %2; print $?); wait %1; print $?
 @tty
 = 0
@@ -213,23 +213,23 @@
 1|1
 1|1
 2|zsh:kill:1: %2: no such job
-### setopt monitor; { zselect -t 30 } & (disown %1; print $?; disown; print $?); jobs
+### setopt monitor; { zselect -t 500 } & (disown %1; print $?; disown; print $?); jobs
 @tty
 = 0
 1|[1] PID
 1|1
 1|1
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 2|zsh:disown:1: can't manipulate jobs in subshell
 2|zsh:disown:1: can't manipulate jobs in subshell
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & (fg %1 2>/dev/null; print $?; bg %1 2>/dev/null; print $?)
+### setopt monitor; { zselect -t 500 } & (fg %1 2>/dev/null; print $?; bg %1 2>/dev/null; print $?)
 @tty
 = 0
 1|[1] PID
 1|1
 1|1
-### setopt monitor; { zselect -t 30 } & (wait %2; print $?; wait %nosuch; print $?)
+### setopt monitor; { zselect -t 500 } & (wait %2; print $?; wait %nosuch; print $?)
 @tty
 = 0
 1|[1] PID
@@ -244,103 +244,103 @@
 1|0
 1|127
 2|zsh:wait:1: pid PID is not a child of this shell
-### setopt monitor; { zselect -t 30 } & v=$(jobs; wait %1; print $?); print -r -- $v
+### setopt monitor; { zselect -t 500 } & v=$(jobs; wait %1; print $?); print -r -- $v
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 1|1
 2|zsh:wait:1: can't manipulate jobs in subshell
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & { jobs; wait %1; print $? } | cat
+### setopt monitor; { zselect -t 500 } & { jobs; wait %1; print $? } | cat
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 1|1
 2|zsh:wait:1: can't manipulate jobs in subshell
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & (jobs) | cat
+### setopt monitor; { zselect -t 500 } & (jobs) | cat
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & jobs | cat
+### setopt monitor; { zselect -t 500 } & jobs | cat
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & print a | (jobs; wait %1)
+### setopt monitor; { zselect -t 500 } & print a | (jobs; wait %1)
 @tty
 = 1
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 2|zsh:wait:1: can't manipulate jobs in subshell
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & { zselect -t 5; jobs; wait %1; print $? } & wait $!
+### setopt monitor; { zselect -t 500 } & { zselect -t 5; jobs; wait %1; print $? } & wait $!
 @tty
 = 0
 1|[1] PID
 1|[2] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 1|1
 2|zsh:wait:1: can't manipulate jobs in subshell
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & ( (jobs; wait %1; print $?); jobs )
+### setopt monitor; { zselect -t 500 } & ( (jobs; wait %1; print $?); jobs )
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 1|1
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 2|zsh:wait:1: can't manipulate jobs in subshell
 ### setopt monitor; { return 6 } & wait; (wait $!; print $?; jobs)
 @tty
 = 0
 1|[1] PID
 1|6
-### setopt monitor; { zselect -t 30 } & { zselect -t 40 } & (jobs; wait %2; print $?)
+### setopt monitor; { zselect -t 500 } & { zselect -t 500 } & (jobs; wait %2; print $?)
 @tty
 = 0
 1|[1] PID
 1|[2] PID
-1|[1]  - running    { zselect -t 30; }
-1|[2]  + running    { zselect -t 40; }
+1|[1]  - running    { zselect -t 500; }
+1|[2]  + running    { zselect -t 500; }
 1|1
 2|zsh:wait:1: can't manipulate jobs in subshell
-### setopt monitor; { zselect -t 30 } & ( { zselect -t 5; return 5 } & wait %2; print $? )
+### setopt monitor; { zselect -t 500 } & ( { zselect -t 5; return 5 } & wait %2; print $? )
 @tty
 = 0
 1|[1] PID
 1|5
-### setopt monitor; { zselect -t 30 } & setopt posixjobs; (jobs; wait %1; print $?)
+### setopt monitor; { zselect -t 500 } & setopt posixjobs; (jobs; wait %1; print $?)
 @tty
 = 0
 1|[1] PID
 1|0
-### setopt monitor; { zselect -t 30 } & f() { (wait %1; print $?) }; f
+### setopt monitor; { zselect -t 500 } & f() { (wait %1; print $?) }; f
 @tty
 = 0
 1|[1] PID
 1|1
 2|f:wait: can't manipulate jobs in subshell
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & cat <(jobs; wait %1; print $?)
+### setopt monitor; { zselect -t 500 } & cat <(jobs; wait %1; print $?)
 @tty
 = 0
 1|[1] PID
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 1|1
 2|zsh:wait:1: can't manipulate jobs in subshell
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & (exit 3); print $?; jobs
+### setopt monitor; { zselect -t 500 } & (exit 3); print $?; jobs
 @tty
 = 0
 1|[1] PID
 1|3
-1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 500; }
 2|zsh:1: warning: 1 jobs SIGHUPed
 ### zshexit() { print bye $? }; (exit); print x
 = 0
@@ -967,37 +967,37 @@
 2|+f:0> print b
 2|b
 2|+f:0> :
-### setopt monitor; { zselect -t 30 } & exit 3; print x
+### setopt monitor; { zselect -t 500 } & exit 3; print x
 @tty
 = 0
 1|[1] PID
 2|zsh:1: you have running jobs.
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; f() { exit 3; print in }; { zselect -t 30 } & f; print x
+### setopt monitor; f() { exit 3; print in }; { zselect -t 500 } & f; print x
 @tty
 = 0
 1|[1] PID
 2|f: you have running jobs.
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & eval 'exit 3; print in'; print x $?
+### setopt monitor; { zselect -t 500 } & eval 'exit 3; print in'; print x $?
 @tty
 = 0
 1|[1] PID
 1|x 1
 2|(eval):1: you have running jobs.
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor nocheckjobs; { zselect -t 30 } & exit 3; print x
+### setopt monitor nocheckjobs; { zselect -t 500 } & exit 3; print x
 @tty
 = 3
 1|[1] PID
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & print a
+### setopt monitor; { zselect -t 500 } & print a
 @tty
 = 0
 1|[1] PID
 1|a
 2|zsh:1: warning: 1 jobs SIGHUPed
-### setopt monitor; { zselect -t 30 } & (print a)
+### setopt monitor; { zselect -t 500 } & (print a)
 @tty
 = 0
 1|[1] PID
@@ -1007,9 +1007,150 @@
 = 0
 1|[1] PID
 1|a
-### setopt monitor; { zselect -t 30 } & (exit 3); exit 4
+### setopt monitor; { zselect -t 500 } & (exit 3); exit 4
 @tty
 = 0
 1|[1] PID
 2|zsh:1: you have running jobs.
 2|zsh:1: warning: 1 jobs SIGHUPed
+### zshexit() { (( ++n > 3 )) && return; print bye $n $?; (exit 8) & wait }; exit 2
+= 2
+1|bye 1 1
+### zshexit() { (( ++n > 3 )) && return; print bye $n $?; (exit 8) &! }; exit 2
+= 2
+1|bye 1 1
+### zshexit() { (( ++n > 3 )) && return; print bye $n $?; { exit 8 } | cat; x=$(exit 9) }; exit 2
+@unix
+= 2
+1|bye 1 1
+### zshexit() { (( ++n > 3 )) && return; print bye $n $?; (exit 8) & wait }; (exit 2)
+= 2
+1|bye 1 1
+### zshexit() { (( ++n > 3 )) && return; print bye $n $?; (exit 8) & wait }; { exit 2 } & wait
+= 0
+1|bye 1 1
+1|bye 1 1
+### trap 'print T; (exit 8) & wait' EXIT; zshexit() { print bye $? }; exit 2
+= 2
+1|T
+1|bye 2
+### trap 'print T; (exit 8) & wait' EXIT; zshexit() { print bye $? }; :
+= 0
+1|T
+1|bye 8
+1|bye 0
+### zshexit() { print bye }; case a in (a) (true) ;& (b) print x;; esac
+= 0
+1|x
+1|bye
+### zshexit() { print bye }; case a in (a) (true) ;| (*) print x;; esac
+= 0
+1|x
+1|bye
+### zshexit() { print bye }; case a in (a) (true) ;; (*) print x;; esac
+= 0
+### ( { zselect -t 20; return 5 } & print x$sysparams[nosuch] | read v; wait %2; print $? ); print x
+= 0
+1|5
+1|x
+### ( { zselect -t 20; return 5 } & pid=$!; print 'kill $$' | read v; wait $pid; print $v $? ); print x
+= 0
+1|kill $$ 5
+1|x
+### ( (( sysparams[pid] == $$ )) && print same; : ); print x
+@unix
+= 0
+1|x
+### ( integer me=sysparams[pid]; (( me != $$ )) && print other; : ); print x
+@unix
+= 0
+1|other
+1|x
+### setopt monitor nocheckjobs; trap 'wait; print done' EXIT; { zselect -t 500 } & exit 3
+@tty
+= 3
+1|[1] PID
+1|done
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor nocheckjobs; zshexit() { wait; print done }; sleep 5 & print a
+@tty
+= 0
+1|[1] PID
+1|a
+1|done
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor
++++ { zselect -t 500 } &
++++ jobs
++++ :
++++ :
++++ exit 3
+@file
+= 1
+1|[1] PID
+1|[1]  + running    { zselect -t 500; }
+2|s:6: you have running jobs.
+2|s:7: warning: 1 jobs SIGHUPed
+### setopt monitor
++++ { zselect -t 500 } &
++++ jobs
++++ exit 3
+@file
+= 3
+1|[1] PID
+1|[1]  + running    { zselect -t 500; }
+2|s:4: warning: 1 jobs SIGHUPed
+### setopt monitor
++++ { zselect -t 500 } &
++++ exit 3
++++ print x
+@file
+= 1
+1|[1] PID
+2|s:3: you have running jobs.
+2|s:4: warning: 1 jobs SIGHUPed
+### setopt monitor
++++ { zselect -t 500 } &
++++ print end
+@file
+= 0
+1|[1] PID
+1|end
+2|s:4: you have running jobs.
+2|s:4: warning: 1 jobs SIGHUPed
+### setopt monitor
++++ { zselect -t 500 } &
++++ (exit 5)
+@file
+= 5
+1|[1] PID
+2|s:4: you have running jobs.
+2|s:4: warning: 1 jobs SIGHUPed
+### setopt monitor nocheckjobs
++++ trap 'wait; print done' EXIT
++++ { zselect -t 500 } &
++++ :
+@file
+= 0
+1|[1] PID
+1|done
+2|s:5: warning: 1 jobs SIGHUPed
+### setopt monitor
++++ trap 'print T' EXIT
++++ zshexit() { print bye }
++++ sleep 5 &
++++ (exit 5)
+@file
+= 5
+1|[1] PID
+1|bye
+1|T
+1|bye
+2|s:6: you have running jobs.
+2|s:6: warning: 1 jobs SIGHUPed
+### zshexit() { print bye $? }
++++ (exit 5)
+@file
+= 5
+1|bye 5
+1|bye 5
