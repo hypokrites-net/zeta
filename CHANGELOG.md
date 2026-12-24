@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1985: all 81 suites of zsh ran again on both systems, and what had slipped is repaired. A line that history expansion changed is shown on the terminal and no longer mixed into a redirected standard error. `unset -m` removes what a named reference stands for. `typeset -h +g -m '*'` makes local ones of `$#`, `$?` and the like too, and `unset -m '*'` removes them. `( disown )` under job control says `can't manipulate jobs in subshell`. Listings print floats as `NaN` and `Inf`. What a widget prints never takes the bold of a completed suffix or a highlighted line. Character ranges follow `PRINT_EIGHT_BIT`. The suite runner says so when the zsh in `ZETA_ORACLE_ZSH` cannot run the completion suites.
 - What a widget prints after a completed folder name is no longer bold: a repainted line leaves no attributes on, as in zsh.
 - Control characters of a character range are visible text, as in zsh: `{$'\1'..$'\3'}` is `^A ^B ^C`.
 - T1979: The Windows suite runner reports the seven D107 cases as inapplicable and flags listed cases that pass. D02glob uses real directory ACLs and checks the results of Windows traverse privileges.
