@@ -24,6 +24,7 @@ mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;
 mod script_reading_differential;
+mod size_limits;
 mod small_answers;
 mod special_types;
 
@@ -1266,11 +1267,11 @@ fn worker_preamble_preserves_sticky_and_trace_attributes() {
 fn source_and_eval_share_a_nesting_limit_and_recover() {
     let dir = tempdir().unwrap();
     // A finite backstop also makes it safe to exercise this on an unguarded build.
-    fs::write(dir.path().join("a"), "(( ++n < 40 )) && source ./b").unwrap();
+    fs::write(dir.path().join("a"), "(( ++n < 2600 )) && source ./b").unwrap();
     fs::write(dir.path().join("b"), "eval 'source ./a'").unwrap();
     for code in [
         "source ./a",
-        r#"again='(( ++n < 100 )) && eval "$again"'; eval "$again""#,
+        r#"again='(( ++n < 5200 )) && eval "$again"'; eval "$again""#,
     ] {
         let (status, out, err) = eval_at(&format!("n=0; {code}; print recovered"), dir.path());
         assert_eq!(

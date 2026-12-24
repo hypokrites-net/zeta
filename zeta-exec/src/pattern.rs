@@ -1,5 +1,5 @@
 //! Rust pattern implementation modelled on zsh Src/pattern.c. See LICENSE.md.
-use crate::{Data, Descriptors, Fault, Result, Runtime, Shell};
+use crate::{Data, Descriptors, Fault, Result, Runtime, Shell, bounds};
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
@@ -260,6 +260,8 @@ impl Line {
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
     root: std::sync::Arc<Root>,
+    /// The length of its text.
+    size: usize,
     captures: usize,
     pub(super) flags: Flags,
 }
@@ -710,18 +712,38 @@ fn unique(states: &mut Vec<State>) {
     states.retain(|s| seen.insert(s.key()));
 }
 
-struct MatchBudget(usize);
+struct MatchBudget {
+    steps: usize,
+    /// How many states may be kept at a time.
+    states: usize,
+}
 impl MatchBudget {
-    fn new(captures: usize) -> Self {
-        let state_bytes = size_of::<State>() + captures * size_of::<Option<Range<usize>>>();
-        Self(1_000_000.min(64 * 1024 * 1024 / state_bytes))
+    /// A pattern that looks at each character some times for each of its signs
+    /// is within the budget. One that tries the text against itself is not,
+    /// unless the text is short.
+    fn new(captures: usize, input: usize, pattern: usize) -> Self {
+        const LEAST: usize = 1_000_000;
+        const MOST: usize = 1 << 28;
+        let state = size_of::<State>() + captures * size_of::<Option<Range<usize>>>();
+        // The set of the places seen takes 32 bytes for each. Mostly there are
+        // two such lists at the same time.
+        let states = bounds::MEMORY / (2 * (state + 32));
+        let steps = input.saturating_mul(16 * pattern).clamp(LEAST, MOST);
+        Self { steps, states }
     }
     fn charge(&mut self, count: usize) -> Result<()> {
-        self.0 = self
-            .0
-            .checked_sub(count)
-            .ok_or_else(|| Fault::error("pattern match too large"))?;
+        self.steps = self.steps.checked_sub(count).ok_or_else(Self::too_large)?;
         Ok(())
+    }
+    /// Before a list of so many states is made.
+    fn keep(&self, count: usize) -> Result<()> {
+        if count > self.states {
+            return Err(Self::too_large());
+        }
+        Ok(())
+    }
+    fn too_large() -> Fault {
+        Fault::error("pattern match too large")
     }
 }
 // As the completion tests search a terminal's output, with its runs of blanks.
@@ -758,14 +780,18 @@ fn approximate_transitions_emit_each_state_once() {
         pending: false,
         groups: vec![],
     };
+    let budget = |steps| MatchBudget {
+        steps,
+        states: usize::MAX,
+    };
     let states = atom
-        .advance(&[Scalar('a'); 64], initial.clone(), &mut MatchBudget(512))
+        .advance(&[Scalar('a'); 64], initial.clone(), &mut budget(512))
         .unwrap();
     let keys: FastHashSet<_> = states.iter().map(State::key).collect();
     assert_eq!(states.len(), keys.len());
     assert!(keys.contains(&(64, 63, false)));
     assert!(keys.contains(&(1, 1, true)));
-    let result = atom.advance(&[Scalar('a'); 64], initial, &mut MatchBudget(32));
+    let result = atom.advance(&[Scalar('a'); 64], initial, &mut budget(32));
     assert!(matches!(result, Err(e) if e.message == "pattern match too large"));
 }
 
@@ -911,6 +937,7 @@ impl Node {
                 .collect(),
             Self::Star => {
                 work.charge(input.len() - s.pos + 1)?;
+                work.keep(input.len() - s.pos)?;
                 (s.pos..=input.len()).rev().map(|pos| s.at(pos)).collect()
             }
             Self::Sequence(_) => self.advance_all(input, [s], work)?,
@@ -977,6 +1004,7 @@ impl Node {
                             out.push(next);
                         }
                     }
+                    work.keep(out.len())?;
                     i += 1;
                 }
                 out.sort_by_key(|s| std::cmp::Reverse(s.pos));
@@ -1040,6 +1068,7 @@ impl Node {
                     .map(|s| s.pos)
                     .collect();
                 work.charge(input.len() - s.pos + 1)?;
+                work.keep(input.len() - s.pos)?;
                 (s.pos..=input.len())
                     .rev()
                     .filter(|p| !ends.contains(p))
@@ -1072,6 +1101,7 @@ impl Node {
                             }
                             let limit = limits.entry(s.edits).or_insert(input.len() + 1);
                             work.charge(limit.saturating_sub(s.pos))?;
+                            work.keep(next.len() + limit.saturating_sub(s.pos))?;
                             next.extend((s.pos..*limit).rev().map(|pos| s.at(pos)));
                             *limit = (*limit).min(s.pos);
                         }
@@ -1328,6 +1358,7 @@ impl Pattern {
             captures: 0,
             end_flags: flags,
         };
+        let size = parser.chars.len();
         let root = parser
             .expression(flags, 0)
             .filter(|_| parser.peek().is_none())
@@ -1339,6 +1370,7 @@ impl Pattern {
                 node: root,
                 line: std::sync::OnceLock::new(),
             }),
+            size,
             captures: parser.captures.min(9),
             flags: parser.end_flags,
         })
@@ -1358,9 +1390,11 @@ impl Pattern {
             pending: false,
             groups: vec![None; self.captures],
         };
+        let length = input.len() - start;
+        let mut budget = MatchBudget::new(self.captures, length, self.size);
         Ok(self
             .root
-            .advance(input, initial, &mut MatchBudget::new(self.captures))?
+            .advance(input, initial, &mut budget)?
             .into_iter()
             .filter(|s| !s.pending && (!matches!(end, End::Full) || s.pos == input.len()))
             .min_by_key(|s| {

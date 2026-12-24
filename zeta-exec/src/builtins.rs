@@ -1431,6 +1431,21 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        // An entry of an ordinary association goes in place: a copy of the
+        // table for each would make emptying it quadratic.
+        let encoding = self.encoding;
+        if let Some(index) = index
+            && self.plain_association(name)
+            && let Some(Parameter {
+                data: Data::Association(map),
+                live: false,
+                ..
+            }) = self.variables.get_mut(name)
+            && map.is_hashed()
+        {
+            Arc::make_mut(map).remove(&word::bytes(index, encoding));
+            return Ok(());
+        }
         let mut p = self.for_update(name)?;
         if p.readonly {
             // Only unset of the whole parameter ends the list.
@@ -1663,7 +1678,7 @@ impl Shell<'_> {
                         usize::MAX
                     };
                     add = cat;
-                    if next >= 1_000_000 {
+                    if !bounds::room_for_elements(values.len(), next) {
                         return Err(Fault::error(format!(
                             "bad subscript for direct array assignment: {key}"
                         )));
@@ -5980,7 +5995,7 @@ impl Shell<'_> {
             .iter()
             .filter(|c| matches!(c.as_ref(), "eval" | "file"))
             .count()
-            >= 64
+            >= bounds::NESTING
         {
             return Err(Fault::error("maximum nested evaluation level reached"));
         }

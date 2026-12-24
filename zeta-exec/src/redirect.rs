@@ -1,6 +1,6 @@
 // Follows zsh Src/exec.c (addfd and multios). See LICENSE.md.
 use crate::{
-    Data, Fault, Result, Shell,
+    Data, Fault, Result, Shell, bounds,
     params::Numeric,
     platform::{self, Descriptors},
     word,
@@ -445,7 +445,7 @@ impl Redirections {
                     .collect::<Vec<_>>()
                     .join(&b' ')
             };
-            self.here_input(body, 64 << 20)?
+            self.here_input(body, bounds::MEMORY)?
         } else {
             if !matches!(redir.operator, "<<<" | ">&" | "<&") {
                 let names = if shell.options.contains_id(opt!("multios")) {
@@ -485,7 +485,7 @@ impl Redirections {
                 "<<<" => {
                     let mut bytes = bytes;
                     bytes.push(b'\n');
-                    self.here_input(bytes, 64 << 20)?
+                    self.here_input(bytes, bounds::MEMORY)?
                 }
                 ">&" | "<&" if name == "p" => shell.coprocess_fd(!input)?,
                 ">&" | "<&" if name == "-" => {
@@ -495,6 +495,10 @@ impl Redirections {
                     return Ok(());
                 }
                 ">&" | "<&" if let Ok(from) = name.parse::<i32>() => self.duplicate(from)?,
+                // A number too large for a descriptor is no file name either.
+                ">&" | "<&" if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) => {
+                    return Err(Fault::error(format!("{name}: bad file descriptor")));
+                }
                 ">&" => {
                     both = true;
                     open_target(shell, redir.operator, &bytes)?
