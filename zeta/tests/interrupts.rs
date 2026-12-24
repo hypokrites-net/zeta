@@ -678,11 +678,27 @@ mod editor {
             assert!(!text.contains("Q:2") && text.ends_with("st=1"), "{text:?}");
             // An INT trap waits until the other one has run.
             terminal.line("body='print u\"\":p; repeat 100000; do :; done'")?;
-            terminal.line("TRAPINT() { print I:$((1+1)) }; kill -USR1 $$")?;
-            terminal.until("u:p")?;
-            terminal.key("\x03")?;
-            let text = terminal.until("I:2")?;
-            assert!(text.contains("N:2"), "{text:?}");
+            for trap in [
+                "trap 'print I:$((1+1))' INT",
+                "TRAPINT() { print I:$((1+1)) }",
+            ] {
+                terminal.line(&format!("{trap}; kill -USR1 $$"))?;
+                terminal.until("u:p")?;
+                terminal.key("\x03")?;
+                let text = terminal.until("I:2")?;
+                assert!(text.contains("N:2"), "{trap}: {text:?}");
+                terminal.status()?;
+            }
+            if oracle().is_none() {
+                // In zsh it ends what the other one waits for.
+                terminal.line("body='print u\"\":p; sleep 1 & wait $!; print W:$?.'")?;
+                terminal.line("kill -USR1 $$")?;
+                terminal.until("u:p")?;
+                terminal.key("\x03")?;
+                terminal.until("W:")?;
+                assert_ne!(terminal.until(".")?, "130");
+                terminal.until("I:2")?;
+            }
             Ok(())
         });
     }
@@ -690,11 +706,13 @@ mod editor {
     #[test]
     fn an_interrupt_does_not_keep_a_shell_from_its_exit() {
         for exit in [
-            "exit 0",
-            "f() { exit 0 }; f",
-            "f() { trap $t EXIT; exit 0 }; f",
+            "builtin exit 0",
+            "f() { builtin exit 0 }; f",
+            "f() { trap $t EXIT; builtin exit 0 }; f",
         ] {
             session(&[], |terminal| {
+                // So the end of the session does not end the shell.
+                terminal.line("exit() { }")?;
                 terminal.line(&format!("t={}", quoted(LOOP)))?;
                 if !exit.contains("trap") {
                     terminal.line("trap $t EXIT")?;
@@ -918,6 +936,13 @@ mod jobs {
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_signal_from_a_subshell_reaches_the_trap_that_runs() {
+        let script = "trap 'print A; (kill -USR2 $$); print B' USR1; trap 'print C' USR2; \
+                      kill -USR1 $$; print D";
+        assert_eq!(run(script), "A\nC\nB\nD\n");
     }
 
     #[test]

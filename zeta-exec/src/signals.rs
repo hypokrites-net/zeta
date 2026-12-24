@@ -953,10 +953,7 @@ impl Shell<'_> {
             0
         };
         #[cfg(unix)]
-        let bits = if !trapping
-            && self.subshell_level == 0
-            && self.local_signals.load(Ordering::Acquire) != 0
-        {
+        let bits = if self.subshell_level == 0 && self.local_signals.load(Ordering::Acquire) != 0 {
             bits | self.local_signals.swap(0, Ordering::AcqRel)
         } else {
             bits
