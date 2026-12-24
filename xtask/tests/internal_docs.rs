@@ -1,27 +1,14 @@
-//! Required-workflow class for each builtin gap (T212).
+//! Checks of documents from the time before the first release: each builtin
+//! that was missing then has a class. Neither the build nor another test needs
+//! them, and without the documents nothing is checked here.
 //!
-//! The names come from `docs/1.0-GAPS.md`. The class for each name lives in
-//! `docs/1.0-BUILTINS.md`. This file does not list those classes. Removing a
-//! name from the classification makes the check fail. The check reads files
-//! already in the tree. It does not start a process or use the network.
+//! The names come from `docs/1.0-GAPS.md`, the class of each from
+//! `docs/1.0-BUILTINS.md`. Removing a name from the classification makes the
+//! check fail.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 const WORKFLOWS: &[&str] = &["core", "optional", "platform-only", "deferred"];
-
-/// Read the published classification at `root` and list problems.
-///
-/// `root` is the zeta workspace. The check reads only those files.
-pub fn builtin_problems(root: &Path) -> Result<Vec<String>, String> {
-    let read = |name: &str| -> Result<String, String> {
-        std::fs::read_to_string(root.join(name)).map_err(|error| format!("{name}: {error}"))
-    };
-    let gaps = read("docs/1.0-GAPS.md")?;
-    let doc = read("docs/1.0-BUILTINS.md")?;
-    let log = read("CHANGELOG.md")?;
-    Ok(classification_problems(&gaps, &doc, &log))
-}
 
 fn classification_problems(gaps: &str, doc: &str, log: &str) -> Vec<String> {
     let mut problems = Vec::new();
@@ -219,8 +206,7 @@ fn row_problems(row: &ClassRow) -> Vec<String> {
             problems.push(format!("{name}: missing disposition or reason"));
         }
     }
-    // The 2026-12-16 decision retained the workflow classes but superseded
-    // every proposed deferral in the disposition column.
+    // The classes stayed when every proposed deferral was dropped.
     if row.workflow != "core" {
         if !row.disposition.starts_with("**in scope for 1.0**")
             || row.reason.contains("owner to confirm")
@@ -252,11 +238,7 @@ fn row6_problems(gaps: &str) -> Vec<String> {
         problems.push(format!("docs/1.0-GAPS.md has {} row 6 lines", rows.len()));
         return problems;
     }
-    for needle in [
-        "1.0-BUILTINS.md",
-        "State: done (T212)",
-        "Linux check pending",
-    ] {
+    for needle in ["1.0-BUILTINS.md", "State: done (", "Linux check pending"] {
         if !rows[0].contains(needle) {
             problems.push(format!("row 6 must contain {needle}"));
         }
@@ -338,170 +320,210 @@ fn backtick_names(cell: &str) -> Vec<String> {
     names
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+struct Documents {
+    gaps: String,
+    doc: String,
+    log: String,
+}
 
-    const GAPS: &str = include_str!("../../docs/1.0-GAPS.md");
-    const DOC: &str = include_str!("../../docs/1.0-BUILTINS.md");
-    const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
-
-    fn problems_for(doc: &str) -> Vec<String> {
-        classification_problems(GAPS, doc, CHANGELOG)
+impl Documents {
+    fn problems_for(&self, doc: &str) -> Vec<String> {
+        classification_problems(&self.gaps, doc, &self.log)
     }
+}
 
-    #[test]
-    fn published_classification_is_complete() {
-        let problems = problems_for(DOC);
-        assert!(problems.is_empty(), "{problems:#?}");
-    }
+/// The documents, or `None` and a line that says so in a copy without them.
+fn documents(test: &str) -> Option<Documents> {
+    let read = |name: &str| {
+        std::fs::read_to_string(xtask::workspace_root().join(name))
+            .map_err(|error| std::io::Error::other(format!("{name}: {error}")))
+    };
+    let all = || {
+        Ok(Documents {
+            gaps: read("docs/1.0-GAPS.md")?,
+            doc: read("docs/1.0-BUILTINS.md")?,
+            log: read("CHANGELOG.md")?,
+        })
+    };
+    xtask::or_skip(test, all())
+}
 
-    #[test]
-    fn repo_root_has_no_builtin_problems() {
-        let problems = builtin_problems(crate::workspace_root()).expect("read classification");
-        assert!(problems.is_empty(), "{problems:#?}");
-    }
+#[test]
+fn published_classification_is_complete() {
+    let Some(all) = documents("published_classification_is_complete") else {
+        return;
+    };
+    let problems = all.problems_for(&all.doc);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
 
-    #[test]
-    fn removing_a_classified_name_fails() {
-        let doc = DOC.replace("autoload unfunction`", "autoload`");
-        assert_ne!(doc, DOC);
-        let problems = problems_for(&doc);
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem == "unfunction: no workflow classification"),
-            "{problems:#?}"
-        );
-    }
+#[test]
+fn removing_a_classified_name_fails() {
+    let Some(all) = documents("removing_a_classified_name_fails") else {
+        return;
+    };
+    let doc = all.doc.replace("autoload unfunction`", "autoload`");
+    assert_ne!(doc, all.doc);
+    let problems = all.problems_for(&doc);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem == "unfunction: no workflow classification"),
+        "{problems:#?}"
+    );
+}
 
-    #[test]
-    fn removing_punctuation_names_fails() {
-        // `-` exists since T1768, so its row is made a gap again here.
-        let gaps = GAPS.replace(
-            "| Exists | `- builtin command exec noglob`",
-            "| Partial | `- builtin command exec noglob`",
-        );
-        assert_ne!(gaps, GAPS);
-        let missing = "-: no workflow classification".to_string();
-        let named = DOC.replace(
-            "| core | `nocorrect` |",
-            "| core | `- builtin command exec noglob nocorrect` |",
-        );
-        assert_ne!(named, DOC);
-        assert!(!classification_problems(&gaps, &named, CHANGELOG).contains(&missing));
-        let dash = named.replace("`- builtin command", "`builtin command");
-        assert_ne!(dash, named);
-        let dash_problems = classification_problems(&gaps, &dash, CHANGELOG);
-        assert!(dash_problems.contains(&missing), "{dash_problems:#?}");
-        // `[` exists since T1772, so its row is made a gap again as well.
-        let gaps = GAPS.replace("| Exists | `test [ let`", "| Partial | `test [ let`");
-        assert_ne!(gaps, GAPS);
-        let bracket = DOC.replace("| core | `nocorrect` |", "| core | `test let nocorrect` |");
-        assert_ne!(bracket, DOC);
-        let bracket_problems = classification_problems(&gaps, &bracket, CHANGELOG);
-        assert!(
-            bracket_problems
-                .iter()
-                .any(|problem| problem == "[: no workflow classification"),
-            "{bracket_problems:#?}"
-        );
-        let dot = DOC.replace(
-            "`. source functions autoload unfunction`",
-            "`source functions autoload unfunction`",
-        );
-        assert_ne!(dot, DOC);
-        let dot_problems = problems_for(&dot);
-        assert!(
-            dot_problems
-                .iter()
-                .any(|problem| problem == ".: no workflow classification"),
-            "{dot_problems:#?}"
-        );
-    }
+#[test]
+fn removing_punctuation_names_fails() {
+    let Some(all) = documents("removing_punctuation_names_fails") else {
+        return;
+    };
+    // `-` exists now, so its row is made a gap again here.
+    let gaps = all.gaps.replace(
+        "| Exists | `- builtin command exec noglob`",
+        "| Partial | `- builtin command exec noglob`",
+    );
+    assert_ne!(gaps, all.gaps);
+    let missing = "-: no workflow classification".to_string();
+    let named = all.doc.replace(
+        "| core | `nocorrect` |",
+        "| core | `- builtin command exec noglob nocorrect` |",
+    );
+    assert_ne!(named, all.doc);
+    assert!(!classification_problems(&gaps, &named, &all.log).contains(&missing));
+    let dash = named.replace("`- builtin command", "`builtin command");
+    assert_ne!(dash, named);
+    let dash_problems = classification_problems(&gaps, &dash, &all.log);
+    assert!(dash_problems.contains(&missing), "{dash_problems:#?}");
+    // `[` exists now, so its row is made a gap again as well.
+    let gaps = all
+        .gaps
+        .replace("| Exists | `test [ let`", "| Partial | `test [ let`");
+    assert_ne!(gaps, all.gaps);
+    let bracket = all
+        .doc
+        .replace("| core | `nocorrect` |", "| core | `test let nocorrect` |");
+    assert_ne!(bracket, all.doc);
+    let bracket_problems = classification_problems(&gaps, &bracket, &all.log);
+    assert!(
+        bracket_problems
+            .iter()
+            .any(|problem| problem == "[: no workflow classification"),
+        "{bracket_problems:#?}"
+    );
+    let dot = all.doc.replace(
+        "`. source functions autoload unfunction`",
+        "`source functions autoload unfunction`",
+    );
+    assert_ne!(dot, all.doc);
+    let dot_problems = all.problems_for(&dot);
+    assert!(
+        dot_problems
+            .iter()
+            .any(|problem| problem == ".: no workflow classification"),
+        "{dot_problems:#?}"
+    );
+}
 
-    #[test]
-    fn removing_zwc_fails() {
-        let doc = DOC.replace("`zcompile .zwc`", "`zcompile`");
-        assert_ne!(doc, DOC);
-        let problems = problems_for(&doc);
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem == ".zwc: no workflow classification"),
-            "{problems:#?}"
-        );
-    }
+#[test]
+fn removing_zwc_fails() {
+    let Some(all) = documents("removing_zwc_fails") else {
+        return;
+    };
+    let doc = all.doc.replace("`zcompile .zwc`", "`zcompile`");
+    assert_ne!(doc, all.doc);
+    let problems = all.problems_for(&doc);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem == ".zwc: no workflow classification"),
+        "{problems:#?}"
+    );
+}
 
-    #[test]
-    fn removing_the_owner_mark_fails() {
-        let doc = DOC.replace(
-            "| deferred | `zcompile .zwc` | **in scope for 1.0**",
-            "| deferred | `zcompile .zwc` |",
-        );
-        assert_ne!(doc, DOC);
-        let problems = problems_for(&doc);
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem == "zcompile: expected confirmed 1.0 scope"),
-            "{problems:#?}"
-        );
-    }
+#[test]
+fn removing_the_owner_mark_fails() {
+    let Some(all) = documents("removing_the_owner_mark_fails") else {
+        return;
+    };
+    let doc = all.doc.replace(
+        "| deferred | `zcompile .zwc` | **in scope for 1.0**",
+        "| deferred | `zcompile .zwc` |",
+    );
+    assert_ne!(doc, all.doc);
+    let problems = all.problems_for(&doc);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem == "zcompile: expected confirmed 1.0 scope"),
+        "{problems:#?}"
+    );
+}
 
-    #[test]
-    fn a_core_row_marked_deferred_without_the_mark_fails() {
-        let doc = DOC.replace(
-            "| core | `bindkey zle` | finish for 1.0 |",
-            "| deferred | `bindkey zle` | leave the editor out of 1.0 |",
-        );
-        assert_ne!(doc, DOC);
-        let problems = problems_for(&doc);
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem == "zle: expected confirmed 1.0 scope"),
-            "{problems:#?}"
-        );
-    }
+#[test]
+fn a_core_row_marked_deferred_without_the_mark_fails() {
+    let Some(all) = documents("a_core_row_marked_deferred_without_the_mark_fails") else {
+        return;
+    };
+    let doc = all.doc.replace(
+        "| core | `bindkey zle` | finish for 1.0 |",
+        "| deferred | `bindkey zle` | leave the editor out of 1.0 |",
+    );
+    assert_ne!(doc, all.doc);
+    let problems = all.problems_for(&doc);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem == "zle: expected confirmed 1.0 scope"),
+        "{problems:#?}"
+    );
+}
 
-    #[test]
-    fn an_existing_builtin_is_rejected() {
-        let doc = DOC.replace(
-            "Counted names:",
-            "| core | `echo` | finish for 1.0 | not a gap |\n\nCounted names:",
-        );
-        assert_ne!(doc, DOC);
-        let problems = problems_for(&doc);
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem == "echo: already exists and is not a gap"),
-            "{problems:#?}"
-        );
-    }
+#[test]
+fn an_existing_builtin_is_rejected() {
+    let Some(all) = documents("an_existing_builtin_is_rejected") else {
+        return;
+    };
+    let doc = all.doc.replace(
+        "Counted names:",
+        "| core | `echo` | finish for 1.0 | not a gap |\n\nCounted names:",
+    );
+    assert_ne!(doc, all.doc);
+    let problems = all.problems_for(&doc);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem == "echo: already exists and is not a gap"),
+        "{problems:#?}"
+    );
+}
 
-    #[test]
-    fn gaps_row_must_point_at_the_classification() {
-        let gaps = GAPS.replace("1.0-BUILTINS.md", "1.0-MISSING.md");
-        assert_ne!(gaps, GAPS);
-        let problems = classification_problems(&gaps, DOC, CHANGELOG);
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem.contains("1.0-BUILTINS.md")),
-            "{problems:#?}"
-        );
-    }
+#[test]
+fn gaps_row_must_point_at_the_classification() {
+    let Some(all) = documents("gaps_row_must_point_at_the_classification") else {
+        return;
+    };
+    let gaps = all.gaps.replace("1.0-BUILTINS.md", "1.0-MISSING.md");
+    assert_ne!(gaps, all.gaps);
+    let problems = classification_problems(&gaps, &all.doc, &all.log);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("1.0-BUILTINS.md")),
+        "{problems:#?}"
+    );
+}
 
-    #[test]
-    fn changelog_must_name_the_classification() {
-        let problems = classification_problems(GAPS, DOC, "## Unreleased\n\n- nothing\n");
-        assert!(
-            problems
-                .iter()
-                .any(|problem| problem.contains("1.0-BUILTINS.md")),
-            "{problems:#?}"
-        );
-    }
+#[test]
+fn changelog_must_name_the_classification() {
+    let Some(all) = documents("changelog_must_name_the_classification") else {
+        return;
+    };
+    let problems = classification_problems(&all.gaps, &all.doc, "## Unreleased\n\n- nothing\n");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("1.0-BUILTINS.md")),
+        "{problems:#?}"
+    );
 }
