@@ -2,18 +2,20 @@
 use std::{
     ffi::OsStr,
     io::{self, Read, Write},
-    sync::mpsc,
+    sync::mpsc::{self, RecvTimeoutError},
     time::Duration,
 };
 
 /// Type `setup`, then `keys` with pauses at the prompt that follows, and wait
 /// for the shell to end. Returns its status and what the terminal showed.
 fn idle_shell(setup: &str, keys: &[&str]) -> (String, String) {
+    let shell = env!("CARGO_BIN_EXE_zeta");
     let home = tempfile::tempdir().unwrap();
     let path = Some(home.path().as_os_str());
     let (send, output) = mpsc::channel();
+    let (ended, wait) = mpsc::channel::<()>();
     let result = zeta_exec::drive_pty_with_args(
-        OsStr::new(env!("CARGO_BIN_EXE_zeta")),
+        OsStr::new(shell),
         &[OsStr::new("-if")],
         home.path(),
         &[
@@ -34,12 +36,22 @@ fn idle_shell(setup: &str, keys: &[&str]) -> (String, String) {
                 }
             });
             // The terminal echoes the quotes, the prompt has none.
-            input.write_all(format!("{setup}; PS1=RE''ADY\r").as_bytes())?;
+            input.write_all(format!("print -n $$ >pid; {setup}; PS1=RE''ADY\r").as_bytes())?;
             let mut shown = Vec::new();
             while !String::from_utf8_lossy(&shown).contains("READY") {
                 let more = output.recv_timeout(Duration::from_secs(30));
                 shown.extend(more.map_err(io::Error::other)?);
             }
+            // A shell that does not end by itself is killed, so that the test
+            // fails and leaves nothing behind.
+            let pid = std::fs::read_to_string(home.path().join("pid"))?;
+            std::thread::spawn(move || {
+                if wait.recv_timeout(Duration::from_secs(15)) == Err(RecvTimeoutError::Timeout) {
+                    let _ = std::process::Command::new(shell)
+                        .args(["-fc", "kill -KILL $1", "sh", &pid])
+                        .status();
+                }
+            });
             for (i, keys) in keys.iter().enumerate() {
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(1800));
@@ -49,6 +61,7 @@ fn idle_shell(setup: &str, keys: &[&str]) -> (String, String) {
             Ok(())
         },
     );
+    drop(ended);
     let status = result.map_or_else(|error| error.to_string(), |()| "0".into());
     let mut shown = Vec::new();
     while let Ok(more) = output.recv_timeout(Duration::from_secs(1)) {

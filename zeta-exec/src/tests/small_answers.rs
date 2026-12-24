@@ -194,6 +194,10 @@ fn messages_show_control_characters_of_names() {
             format!("{shown}: command not found: nosuch\n"),
         ),
         (
+            "$n() { logout }; $n",
+            format!("{shown}:logout: not login shell\n"),
+        ),
+        (
             "f() { zparseopts -F a=x }; f --$n",
             format!("f: bad option: --{shown}\n"),
         ),

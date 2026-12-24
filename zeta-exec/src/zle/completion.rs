@@ -3763,6 +3763,7 @@ mod y01 {
             }
             let word = super::super::listing::quote_filename(name.as_bytes());
             let word = String::from_utf8(word).unwrap();
+            assert!(!word.contains(|c: char| c.is_ascii_control()), "{word:?}");
             let values = sh.expand_words(&[&word], &fds).unwrap();
             assert_eq!(values, [name.as_bytes()], "{word:?}");
         }
