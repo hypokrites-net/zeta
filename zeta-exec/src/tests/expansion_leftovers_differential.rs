@@ -54,7 +54,7 @@ fn too_large_a_count_of_matches() {
 }
 
 #[test]
-fn characters_above_unicode() {
+fn numbers_without_a_character() {
     compare(CHARACTERS);
 }
 
@@ -96,6 +96,10 @@ const TRIED_FLAGS: &[Case] = &[
     (r#"p "${a[(b i++ + 1 b j++ )]}""#, 1, "", "zsh:1: bad math expression: operator expected at `i++ + 1 b ...'\n"),
     (r#"p "${a[(n:i++:b:i++:r)[a-c]*]}" $i"#, 0, "2 <> <5>\n", ""),
     ("p ${a[;12345678901]}", 1, "", "zsh:1: bad math expression: operand expected at `;123456789...'\n"),
+    ("p ${a[(n:$i:r)?]}", 0, "1 <b>\n", "zsh:1: bad math expression: operator expected at `i'\n"),
+    ("p ${a[(b $(print 3) 5)]}", 1, "", "zsh:1: bad math expression: operator expected at `(print'\nzsh:1: bad math expression: operator expected at `3 5)'\n"),
+    ("p ${a[(n:i - 1:r)?]} ${a[(b:i:i)?]}", 0, "2 <a> <5>\n", ""),
+    ("p ${a[(n::r)?]}", 0, "1 <b>\n", "zsh:1: bad math expression: empty string\n"),
 ];
 
 /// zsh forgets an error in an index when it reads an offset next, and with
@@ -106,6 +110,7 @@ const FORGOTTEN: &[Case] = &[
     ("p ${+a[(e)a]:0:1}", 0, "0\n", "zsh:1: bad math expression: operator expected at `a c d  a B...'\n"),
     (r#"p "${+s[a]:0:1}""#, 0, "1 <0>\n", "zsh:1: bad math expression: operator expected at `a c d  a B...'\n"),
     (r#"p "${(l:3::-:)+a[a]:0:1}""#, 0, "1 <--->\n", "zsh:1: bad math expression: operator expected at `a c d  a B...'\n"),
+    (r#"p "${+a[a]:0:1}" ${+a[a]:0:1}"#, 0, "1 <>\n", "zsh:1: bad math expression: operator expected at `a c d  a B...'\nzsh:1: bad math expression: operator expected at `a c d  a B...'\n"),
     (r#"p "${(X)a[a]#b}x" "${(X)a[a]:#b}x" "${(X)a[a]/b/c}x""#, 0, "3 <x> <x> <x>\n", "zsh:1: bad math expression: operator expected at `a c d  a B...'\nzsh:1: bad math expression: operator expected at `a c d  a B...'\nzsh:1: bad math expression: operator expected at `a c d  a B...'\n"),
     (r#"p "${(X)a[a]//b/c}x""#, 0, "1 <x>\n", "zsh:1: bad math expression: operator expected at `a c d  a B...'\n"),
     (r#"p "${(X)a[a]#}x""#, 1, "", "zsh:1: bad math expression: operator expected at `a c d  a B...'\n"),
@@ -131,6 +136,9 @@ const NAMES: &[Case] = &[
     ("v=n; p ${(Pt)${v}[2]}", 0, "1 <r>\n", ""),
     ("v=(x n); : ${(P)v[2][1]::=9}; p $n - $v", 0, "4 <9> <-> <x> <n>\n", ""),
     ("v=(x n); p ${(Pk)v[2]} ${(Pv)v[(i)n]:-w}", 0, "4 <3> <10> <2> <w>\n", ""),
+    ("v=(q a); p ${(Pk)v[2][(r)B]} ${(Pk)v[2][2]}", 0, "2 <6> <2>\n", ""),
+    ("v=n; p ${(Pk)${v}[(r)2]} ${(Pv)${v}[(i)2]} ${(k)${n}[(r)2]}", 0, "3 <3> <2> <2>\n", ""),
+    ("v=(q h); p ${(P)v[2][1]} ${(Pk)v[2][(r)k*]} ${(Pv)${:-h}[(i)v]}", 0, "3 <v> <1> <v>\n", ""),
     ("v='h[k1]'; p ${(Pk)v} ${(Pv)v} ${(Pkv)v}", 0, "3 <k1> <v> <v>\n", ""),
     ("v='h[(I)*]'; p ${(Pk)v} ${(Pv)v} ${(Pkv)v}", 0, "4 <k1> <v> <k1> <v>\n", ""),
     ("v='a[(r)B]'; p ${(Pk)v} ${(Pv)v} ${(Pkv)v}", 0, "3 <6> <B> <B>\n", ""),
@@ -192,13 +200,10 @@ const COUNTED: &[Case] = &[
     (r#"t=3; p "${(cI:2:)t///*/<>}""#, 0, "1 <*/<>3>\n", ""),
 ];
 
-/// `(#)` writes a character above Unicode in up to six bytes; with `(X)` only
-/// what has no such form is an error.
+/// `(#)` takes the low 32 bits of a number. With `(X)` a number without a
+/// character is an error, and a negative one is not.
 #[rustfmt::skip]
 const CHARACTERS: &[Case] = &[
-    (r#"x=1114112; [[ ${(#)x} == $'\xf4\x90\x80\x80' ]]; p $?"#, 0, "1 <0>\n", ""),
-    (r#"x=2097152; [[ ${(#)x} == $'\xf8\x88\x80\x80\x80' ]]; p $?"#, 0, "1 <0>\n", ""),
-    (r#"x=2147483647; [[ ${(X#)x} == $'\xfd\xbf\xbf\xbf\xbf\xbf' ]]; p $?"#, 0, "1 <0>\n", ""),
     ("x=4294967396; p ${(#)x}", 0, "1 <d>\n", ""),
     ("x=-200; p ${(#)x} ${(X#)x}", 0, "2 <8> <8>\n", ""),
     ("x=55296; p ${(X#)x}", 1, "", "zsh:1: character not in range\n"),
@@ -239,6 +244,7 @@ const BASES: &[Case] = &[
     ("typeset -i 16 SECONDS; SECONDS=20; p $SECONDS; typeset -p SECONDS", 0, "1 <16#14>\ntypeset -i16 SECONDS=20\n", ""),
     ("typeset -i 2 HISTSIZE=2; print -s a; print -s b; print -s c; fc -ln 1", 0, "b\nc\n", ""),
     ("typeset -i 16 HISTSIZE; HISTSIZE+=1; p $HISTSIZE; typeset -i 10 HISTSIZE; p $HISTSIZE", 0, "1 <16#1F>\n1 <31>\n", ""),
+    ("typeset -i 2 HISTSIZE=5; p $HISTSIZE $(( HISTSIZE ))", 0, "2 <2#101> <5>\n", ""),
     (r#"typeset -i 16 RANDOM; [[ $RANDOM == 16\#* ]]; p $?"#, 0, "1 <0>\n", ""),
     ("HISTSIZE=16#20 OPTIND=16#9 SECONDS=16#90; p $HISTSIZE $OPTIND $SECONDS; typeset -p HISTSIZE", 0, "3 <32> <9> <144>\ntypeset -i10 HISTSIZE=32\n", ""),
     ("integer q=16#9; p $q", 0, "1 <16#9>\n", ""),

@@ -1731,6 +1731,8 @@ impl Shell<'_> {
     }
 
     fn capture(&mut self, code: &[u8], fds: &Descriptors) -> Result<Vec<u8>> {
+        // The child would report what was forgotten here once more.
+        self.math_notices(fds);
         let mut cloned = fds.clone();
         let output = Capture::start(&mut cloned, CAPTURE_LIMIT)?;
         let mut child = self.subshell(false);
@@ -3642,6 +3644,12 @@ impl Shell<'_> {
                     let name = target.split('[').next().unwrap().to_owned();
                     value = self.parameter_type(&name, value.as_ref()).map(Data::Scalar);
                 }
+                // A subscript goes through the words of an association.
+                if rest.starts_with('[')
+                    && let Some(Data::Association(map)) = value
+                {
+                    value = Some(Data::Array(Want::from_flags(&flags).words(&map)));
+                }
             }
             if !rest.starts_with('[') {
                 break;
@@ -3681,9 +3689,9 @@ impl Shell<'_> {
             if end_of_name.is_none() {
                 target = &expr[..expr.len() - rest.len()];
             }
-            // The flags reach a parameter, not the words that a nested
-            // expansion left, nor the name that (P) looks for.
-            let want = if nested || command || indirect {
+            // The flags reach a parameter, also the one that (P) names, and not
+            // the words that a nested expansion left.
+            let want = if (nested || command) && !indirect {
                 Want::Default
             } else {
                 Want::from_flags(&flags)
@@ -4492,11 +4500,18 @@ impl Shell<'_> {
                 }
                 match code {
                     Ok(n) if multibyte && n > 127 => {
-                        *v = match character_bytes(n as u32).filter(|_| !ascii || n <= 127) {
-                            Some(bytes) => bytes,
-                            // Its low byte stands for what is no character.
-                            None if !flags.contains('X') => vec![n as u8],
-                            None => return Err(Fault::error("character not in range")),
+                        let code = n as u32;
+                        let found = char::from_u32(code).filter(|_| !ascii);
+                        // zsh has more characters than Unicode, up to 31 bits,
+                        // but none for the halves of a surrogate pair.
+                        let none = ascii || matches!(code, 0xd800..0xe000 | 0x8000_0000..);
+                        *v = match found {
+                            Some(c) => c.to_string().into_bytes(),
+                            None if none && flags.contains('X') => {
+                                return Err(Fault::error("character not in range"));
+                            }
+                            // The low byte stands for what is no character.
+                            None => vec![n as u8],
                         };
                     }
                     Ok(n) => *v = vec![n as u8],
@@ -5404,25 +5419,6 @@ fn split_at_ifs(text: &[u8], ifs: &[u8], multibyte: bool) -> Vec<Field> {
         words.push(Field::default());
     }
     words
-}
-
-/// The bytes of character `n`. As in zsh those above Unicode go on as UTF-8
-/// began, with up to six bytes.
-fn character_bytes(n: u32) -> Option<Vec<u8>> {
-    if let Some(c) = char::from_u32(n) {
-        return Some(c.to_string().into_bytes());
-    }
-    let more = match n {
-        0x11_0000..0x20_0000 => 3,
-        0x20_0000..0x400_0000 => 4,
-        0x400_0000..0x8000_0000 => 5,
-        _ => return None,
-    };
-    let lead = !0u8 << (7 - more) | (n >> (6 * more)) as u8;
-    let tail = (0..more)
-        .rev()
-        .map(|at| 0x80 | (n >> (6 * at)) as u8 & 0x3f);
-    Some(std::iter::once(lead).chain(tail).collect())
 }
 
 /// Give the empty words the mark that they have in zsh.

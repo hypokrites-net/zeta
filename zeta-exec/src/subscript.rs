@@ -348,7 +348,7 @@ impl Shell<'_> {
         } else {
             Want::Default.number(&flags)
         };
-        let found = self.side(first, false, last.is_none(), fds);
+        let found = self.side(first, false, last.is_none());
         let found = found.and_then(|side| self.position(data, &side, fds));
         if number && found.is_err() {
             *number_found = Data::Scalar(b"0".to_vec());
@@ -375,7 +375,7 @@ impl Shell<'_> {
                 let next = params::subscript_range(last);
                 let overlong = next.is_some();
                 let last = next.map_or(last, |(last, _)| last);
-                let side = self.side(last, true, false, fds)?;
+                let side = self.side(last, true, false)?;
                 let end = self.position(data, &side, fds)?.0;
                 if overlong {
                     // The parameter as a whole stands for the odd subscript.
@@ -449,7 +449,7 @@ impl Shell<'_> {
     /// works out `-` as the number of `b` before it finds no flags there. It
     /// forgets an error in a number when it goes on to expand the text behind
     /// the flags, and works out no more numbers after one.
-    fn take_flags<'a>(&mut self, sub: &'a str, fds: &Descriptors) -> Result<(Flags, &'a str)> {
+    fn take_flags<'a>(&mut self, sub: &'a str) -> Result<(Flags, &'a str)> {
         if !sub.starts_with('(') {
             return Ok((Flags::default(), sub));
         }
@@ -459,10 +459,14 @@ impl Shell<'_> {
         let mut wrong = None;
         for (letter, expr) in numbers {
             let number = match &wrong {
-                None => self.integer(expr, fds).unwrap_or_else(|error| {
-                    wrong = Some(error);
-                    0
-                }),
+                // Its text is not expanded.
+                None => match self.math_argument(expr) {
+                    Ok(number) => number.integer(),
+                    Err(error) => {
+                        wrong = Some(error);
+                        0
+                    }
+                },
                 Some(_) => 0,
             };
             *match letter {
@@ -479,14 +483,8 @@ impl Shell<'_> {
         Ok((flags, text))
     }
 
-    fn side<'a>(
-        &mut self,
-        sub: &'a str,
-        last: bool,
-        alone: bool,
-        fds: &Descriptors,
-    ) -> Result<Side<'a>> {
-        let (flags, expr) = self.take_flags(sub, fds)?;
+    fn side<'a>(&mut self, sub: &'a str, last: bool, alone: bool) -> Result<Side<'a>> {
+        let (flags, expr) = self.take_flags(sub)?;
         Ok(Side {
             flags,
             expr,
@@ -498,13 +496,13 @@ impl Shell<'_> {
     /// The number of a subscript that has no flags, after the attempt to find
     /// some.
     pub(super) fn flagless_integer(&mut self, sub: &str, fds: &Descriptors) -> Result<i64> {
-        let (_, expr) = self.take_flags(sub, fds)?;
+        let (_, expr) = self.take_flags(sub)?;
         self.integer(expr, fds)
     }
 
     /// The key that follows the flags of a subscript.
     pub(super) fn flagless_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
-        let (_, key) = self.take_flags(sub, fds)?;
+        let (_, key) = self.take_flags(sub)?;
         self.association_key(key, fds)
     }
 
@@ -798,7 +796,7 @@ impl Shell<'_> {
         want: Want,
         fds: &Descriptors,
     ) -> Result<Option<Data>> {
-        let (flags, sub) = self.take_flags(sub, fds)?;
+        let (flags, sub) = self.take_flags(sub)?;
         let Some(mut search) = flags.search else {
             let key = self.association_key(sub, fds)?;
             return Ok(map
