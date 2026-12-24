@@ -1267,6 +1267,10 @@ struct Context {
     bang: bool,
     /// The word is a name in a `${` that is still open and stands before it.
     open_brace: bool,
+    /// Text stands before the `$` of the name.
+    glued: bool,
+    /// The name is in a `${` within another.
+    nested: bool,
 }
 
 /// Where the cursor is in a parameter expansion that is still open.
@@ -1582,6 +1586,8 @@ impl Context {
             array,
             bang: false,
             open_brace: false,
+            glued: false,
+            nested: false,
         }
     }
     /// Where the word ends that completion works on: a dynamic name not past
@@ -2317,7 +2323,14 @@ impl Shell<'_> {
                     }
                     Place::Other => 0,
                 };
-                if start > 0 {
+                if !matches!(found.place, Place::Other) {
+                    let before = &written[..found.dollar];
+                    ctx.glued = !before.is_empty();
+                    // In `${${name` the outer one goes on after the name.
+                    ctx.nested = found.brace
+                        && before.rfind(['{', '}']).is_some_and(|at| {
+                            before[..at].ends_with('$') && before[at..].starts_with('{')
+                        });
                     ctx.range.start += opening + written[..start].chars().count();
                     ctx.prefix = written[start..].to_owned();
                     ctx.quote = None;
@@ -2778,12 +2791,13 @@ impl Shell<'_> {
                 }
                 let open = ctx.open_brace || m.word.starts_with("${");
                 let close = open && !m.word.ends_with('}') && !closed;
-                let slash = param_slash && self.names_directory(&m.word);
+                let slash = param_slash && !ctx.glued && self.names_directory(&m.word);
                 // Both stand behind every part of the match.
                 m.raw.rest += usize::from(close) + usize::from(slash);
                 if close {
                     m.word.push('}');
                 }
+                m.add_space &= !ctx.nested;
                 if slash {
                     m.word.push('/');
                     m.auto_slash = true;

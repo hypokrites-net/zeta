@@ -84,23 +84,28 @@ It takes a folder only if no other account can change it, the functions in it, o
 names a folder that it refused, with the reason. Links are passed over, as those of Homebrew or NixOS. A folder that you
 trust can always be added to `fpath` in `.zshrc`.
 
-### Functions of zsh that are not here
+The folder `functions` that comes with zeta has the functions of zsh 5.9.3: completion with the completions of more than
+1,500 commands, `vcs_info`, `zmv`, `zcalc`, `run-help`, `edit-command-line`, `promptinit` with its themes and more. Load them
+with `autoload -Uz NAME`, as in zsh. [Its page](../functions/README.md#what-is-left-out) lists the few that are left out.
 
-The folder `functions` that comes with zeta has 272 of zsh's functions: the completion system with what it is made of and
-the completions of zsh's own builtins, `add-zsh-hook`, `is-at-least`, `colors`, and `vcs_info` for git. It does not have
+### Completions of programs
 
-- the completions of single programs such as `git`, `ssh` or `tar`,
-- `zmv`, `zcalc`, `promptinit` with its themes, `run-help`, `edit-command-line`, and `vcs_info` for other systems than git.
-
-If zsh is installed, or you have a copy of its sources, add its folders behind zeta's in `.zshrc`, before `compinit`:
+Many programs are not known to zsh, such as `cargo`, `docker`, `gh`, `kubectl` or `systemctl`. They bring their own
+completion. Often the program itself writes it. Put it into a folder of yours, in a file named after the command with `_`
+in front:
 
 ```sh
-# Debian and Ubuntu with the package zsh
-fpath+=(/usr/share/zsh/functions/**/*(/N))
+mkdir -p ~/.zsh/completions
+rustup completions zsh cargo > ~/.zsh/completions/_cargo
+gh completion -s zsh > ~/.zsh/completions/_gh
+```
 
-# the sources of zsh, on any system
-zsh=~/src/zsh
-fpath+=($zsh/Functions/**/*(/N) $zsh/Completion/**/*(/N))
+Then add that folder to `fpath` in `.zshrc`, before `compinit`. On Debian and Ubuntu the packages put theirs into
+`/usr/share/zsh/vendor-completions`:
+
+```sh
+fpath=(~/.zsh/completions /usr/share/zsh/vendor-completions(N) $fpath)
+autoload -Uz compinit && compinit
 ```
 
 ## 4. History, completion and line editor
@@ -115,9 +120,9 @@ fpath+=($zsh/Functions/**/*(/N) $zsh/Completion/**/*(/N))
 - Of a history over 64 MiB or 1,000,000 lines zeta reads the newest part.
 
 ### Completion
-- Load zsh's completion system with `autoload -Uz compinit && compinit`. For completions of programs such as `git` see [above](#functions-of-zsh-that-are-not-here).
-- On Windows without the Unix tools of Git on `PATH`, `compinit` says `command not found: mv` when it saves what it found. Put
-  `zmodload -F zsh/files b:mv` before it in `.zshrc`.
+- Load zsh's completion system with `autoload -Uz compinit && compinit`. It has the completions of `git`, `ssh`, `tar` and more than 1,500 other commands; for those of `cargo` and others see [above](#completions-of-programs).
+- Some completions run the program or tools such as `sed` and `awk` to learn what there is. On Windows they offer more with the Unix
+  tools of Git on `PATH`. [Section 5](#5-on-windows) says what works without.
 - Tab completes commands, paths, options, and variables; `COMPLETE_IN_WORD`, `AUTO_PARAM_SLASH`, `LIST_BEEP`, and `GLOB_COMPLETE` work as in zsh.
 - Menu selection (`zmodload zsh/complist`), `zstyle`, `compadd`, `compset`, `compstate`, and legacy `compctl` are supported.
 - Completed suffixes are highlighted in bold until kept or removed (`zle_highlight` defaults match zsh 5.9.3).
@@ -135,7 +140,11 @@ fpath+=($zsh/Functions/**/*(/N) $zsh/Completion/**/*(/N))
 zeta brings no programs such as `ls`, `sed` or `grep`. It runs those of Windows and what is on `PATH`; Git for Windows has the
 usual ones in its folder `usr\bin`.
 
-- **Paths and lists:** zeta uses forward slashes in `HOME` (derived from `USERPROFILE`) and accepts drive-letter paths (`C:/...`). Path lists such as `PATH` and `FPATH` use `;` instead of `:`.
+- **zsh's functions without Unix tools:** `compinit`, `compinstall`, `zmv` and the others that come with zeta call `mv`, `rm`,
+  `mkdir`, `cat`, `grep` and a few more. When there is no such program on `PATH`, zeta does it itself, for these functions only and only
+  in the forms that they use. In `compinstall` answer the question for the file with `~/.zshrc`: it takes a path that starts with a
+  drive letter as one below your home folder.
+- **Paths and lists:** zeta uses forward slashes in `HOME` (derived from `USERPROFILE`) and accepts drive-letter paths (`C:/...`). Path lists such as `PATH` and `FPATH` use `;` instead of `:`. A line for Unix such as `PATH=$HOME/bin:$PATH` works all the same.
 - **`.exe` and scripts:** Native programs run via `CreateProcessW` and batch files via `cmd.exe`, using `PATHEXT` (`.EXE`, `.CMD`, `.BAT`, ...). Extensionless scripts run by their shebang, or with `sh` if none is present. Missing `/bin/sh`, `/bin/bash`, `/usr/bin/sh`, `/usr/bin/bash`, and `/usr/bin/env` fall back to the same program on `PATH`.
 - **Arguments of `cmd`:** What follows `cmd /c` is cmd's own command text, as in PowerShell. A word without spaces reaches it bare, so `&`, `|`, `<`, `>`, `^` and `%` in it act there, even if they were quoted for zeta: `cmd /c echo 'a&b'` runs `b`. Put cmd's own `^` before them, as in `cmd /c echo 'a^&b'`, and take care with file names that hold such characters. Arguments of a batch file that is called by its name arrive as text.
 - **Executable mark:** `chmod 755 file` of the module `zsh/files` marks files without an extension using an NTFS alternate data stream (`file:zeta.x`) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.
@@ -196,7 +205,7 @@ zeta updates every Windows Terminal `settings.json` (Store, Preview, unpackaged)
 - **Bad config or plugin:** start with `zeta -f` to skip your startup files, or run `zeta -n ~/.zshrc` to find syntax errors without executing anything.
 - **Stale parse cache:** zeta caches parsed startup, sourced, and autoloaded files (`~/.cache/zeta` on Linux, `%LOCALAPPDATA%\zeta\cache` on Windows, 64 MiB cap). Test without it using `zeta --no-cache` (or `ZETA_NO_CACHE=1`), or clear it with `zeta --clear-cache`.
 - **Missing module builtins:** module commands (`zstat`, `zpty`, `zselect`, `zsocket`, ...) only exist after `zmodload <module>`, as in zsh 5.9.3.
-- **`function definition file not found`:** look at `print -l $fpath`. If it is empty, zeta found no functions or refused the folder; an interactive shell says why. On Linux `chmod -R go-w` on the folder often helps. If it is not empty, the function may be one of [those that are not here](#functions-of-zsh-that-are-not-here).
+- **`function definition file not found`:** look at `print -l $fpath`. If it is empty, zeta found no functions or refused the folder; an interactive shell says why. On Linux `chmod -R go-w` on the folder often helps. If it is not empty, the function may be one of [the few that are left out](../functions/README.md#what-is-left-out), or its plugin is not loaded.
 - **History will not save on Windows:** check that `HISTFILE` is owned by your user account, not `Administrators`.
 - **Terminal or display glitches:** run `ttyctl -u` if terminal modes are frozen, or start with `zeta +Z` to fall back to cooked line input. On Windows, `zpty -df <name>` force-closes a stuck PTY worker.
 - **Performance or parse debugging:** set `ZETA_PARSE_STATS=1` to print the number of file parses on exit, or load `zsh/zprof` (`zprof`) to profile shell functions.

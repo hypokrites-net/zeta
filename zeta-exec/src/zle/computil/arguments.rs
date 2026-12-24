@@ -316,7 +316,8 @@ impl Rules {
                     return vec![];
                 };
                 options.push((name.as_str(), i + 1 + c.len_utf8()));
-                if !rule.args.is_empty() {
+                // The argument of any other kind is the rest of the word.
+                if !rule.args.is_empty() && rule.attachment != Attachment::Next {
                     break;
                 }
             }
@@ -503,7 +504,7 @@ impl Rules {
         } else if active && let Some(&(name, end)) = current_opts.last() {
             normal = false;
             let exact = current_opts.len() == 1;
-            let full = end == prefix.len();
+            let full = matches!(&prefix[end..], "" | "=");
             for &(name, _) in &current_opts {
                 let rule = &self.options[name];
                 let label = rule.scope.label(name).into_bytes();
@@ -515,10 +516,16 @@ impl Rules {
                     !long && *name != "-"
                 }));
                 no_letters |= rule.exclude.iter().any(|name| name == "-");
+                let long = name.chars().count() != 2;
+                let value = !rule.args.is_empty()
+                    && (rule.attachment != Attachment::Equals || prefix[end..].starts_with('='));
                 let again = exact
-                    && (!stacking
-                        || name.chars().count() != 2
-                        || rule.attachment == Attachment::Next && !rule.args.is_empty());
+                    && (long
+                        || if value {
+                            rule.attachment == Attachment::Next
+                        } else {
+                            !stacking
+                        });
                 if again {
                     own = Some(name);
                 } else if !rule.repeat {

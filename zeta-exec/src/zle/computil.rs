@@ -391,8 +391,9 @@ impl Shell<'_> {
                 Ok(0)
             }
             (b'R', [tag]) => Ok(i32::from(!t.sets.front().is_some_and(|s| {
-                s.iter()
-                    .any(|x| x.split(|&b| b == b':').next() == Some(tag))
+                // Both count up to their first colon.
+                let name = |x: &[u8]| x.split(|&b| b == b':').next().map(<[u8]>::to_vec);
+                s.iter().any(|x| name(x) == name(tag))
             }))),
             (b'A', [tag, var, extra @ ..]) if extra.len() <= 1 => {
                 if &t.label != tag {
@@ -402,12 +403,10 @@ impl Shell<'_> {
                 let Some(set) = t.sets.front() else {
                     return Ok(1);
                 };
-                let Some((index, s)) = set
-                    .iter()
-                    .enumerate()
-                    .skip(t.index)
-                    .find(|(_, s)| s.split(|&b| b == b':').next() == Some(tag))
-                else {
+                let Some((index, s)) = set.iter().enumerate().skip(t.index).find(|(_, s)| {
+                    s.strip_prefix(tag.as_slice())
+                        .is_some_and(|rest| matches!(rest.first(), None | Some(b':')))
+                }) else {
                     t.label.clear();
                     return Ok(1);
                 };

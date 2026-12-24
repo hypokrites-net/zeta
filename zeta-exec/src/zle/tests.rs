@@ -1398,6 +1398,7 @@ fn completion_lines(records: &str) -> Vec<&str> {
 fn the_shipped_functions_complete_common_commands() {
     let mut failed = vec![];
     for (keys, line) in [
+        ("colon -d:al\t", "colon -d:alpha "),
         ("gzip --decomp\t", "gzip --decompress "),
         ("setopt noautoremoves\t", "setopt noautoremoveslash "),
         ("which forea\t", "which foreach "),
@@ -1405,10 +1406,16 @@ fn the_shipped_functions_complete_common_commands() {
         ("rsync --delete-befo\t", "rsync --delete-before "),
         ("kill -s TER\t", "kill -s TERM "),
         ("print ${#HISTCH\t", "print ${#HISTCHARS}"),
-        ("print \"a $HISTCH\t", "print \"a $HISTCHARS"),
+        ("print \"a $HISTCH\t", "print \"a $HISTCHARS "),
+        ("print \"$HISTCH\t", "print \"$HISTCHARS "),
+        ("print ${${HISTCH\t", "print ${${HISTCHARS}}"),
     ] {
         let dir = tempdir().unwrap();
         let mut s = completion_session(dir.path());
+        eval(
+            &mut s,
+            "_colon() { _arguments '-d\\:-[a]:b:(alpha)' '-d[c]' }; compdef _colon colon",
+        );
         let records = completion_burst(&mut s, keys);
         let lines = completion_lines(&records);
         failed.extend((!lines[0].starts_with(&format!("{{{line}"))).then(|| lines[0].to_owned()));
