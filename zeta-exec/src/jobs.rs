@@ -2610,6 +2610,15 @@ impl Shell<'_> {
         writeln!(platform::file(fds, fd)?, "{}", self.jobs.spawn_line(id))
     }
 
+    /// A hangup does not wait for the job in the foreground. The error has no
+    /// text, since nobody is to read one.
+    fn leave_foreground(&self) -> io::Result<()> {
+        if self.hung_up {
+            return Err(io::Error::other(""));
+        }
+        Ok(())
+    }
+
     fn restore_frozen_tty(&self) {
         if self.tty_frozen
             && let Some(modes) = &self.saved_tty
@@ -2648,6 +2657,7 @@ impl Shell<'_> {
                     }
                     if self.signal_ready() {
                         self.foreground_signals(fds);
+                        self.leave_foreground()?;
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -2710,6 +2720,7 @@ impl Shell<'_> {
                 if let Some(fds) = trap_fds {
                     if self.signal_ready() {
                         self.foreground_signals(fds);
+                        self.leave_foreground()?;
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -2891,6 +2902,8 @@ impl Shell<'_> {
             && self.options.contains_id(opt!("monitor"))
             && self.options.contains_id(opt!("interactive"))
             && !self.in_pipeline
+            // There is no terminal left to hand to a program of a last hook.
+            && !self.hung_up
     }
     pub(super) fn job_builtin(
         &mut self,

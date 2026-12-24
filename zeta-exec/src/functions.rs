@@ -1446,7 +1446,7 @@ impl Shell<'_> {
         self.function_depth -= 1;
         self.current_shell_depth -= 1;
         if !self.history_stack.is_empty() {
-            self.pop_function_history()?;
+            self.pop_function_history(fds);
         }
         result
     }
@@ -2027,6 +2027,10 @@ impl Shell<'_> {
                         .to_owned()
                 };
                 let (key, invert) = builtins::option_key(&option);
+                if key == "restricted" && (*sign == b'-') ^ invert {
+                    self.option(key, true, fds)
+                        .map_err(|fault| error(fault.message))?;
+                }
                 if !builtins::OPTION_NAMES.contains(&key) {
                     return Err(error(format!("no such option: {option}")));
                 }

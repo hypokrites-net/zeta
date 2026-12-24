@@ -1505,6 +1505,13 @@ pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
     }
     .ok()?
 }
+/// The real and the effective user ID, and the name of the real one.
+#[cfg(target_os = "linux")]
+pub fn account() -> (u32, u32, Option<String>) {
+    let uid = identity("UID");
+    (uid, identity("EUID"), id_name(uid, false))
+}
+
 pub(crate) fn id_name(id: u32, group: bool) -> Option<String> {
     let text = |name: *const libc::c_char| {
         // SAFETY: the name of a found record is a C string or null.
@@ -1830,6 +1837,29 @@ impl Drop for ShellTerminal {
 pub(crate) struct SignalHandlers(BTreeMap<i32, (libc::sigaction, usize)>);
 extern "C" fn record(sig: i32) {
     crate::signals::queue(sig);
+}
+pub(crate) fn hang_up_group() {
+    // SAFETY: these calls take no pointers and are safe in a signal handler.
+    unsafe {
+        if libc::getpgrp() == libc::getpid() {
+            limit_hangup(true);
+            libc::kill(0, libc::SIGHUP);
+        }
+    }
+}
+/// A call that no signal wakes, such as the opening of a FIFO, keeps a shell
+/// from ending itself. The system then does it after some seconds, as on
+/// Windows. Saving the history waits less for a lock. Returns the seconds of
+/// the last limit that were left.
+pub(crate) fn limit_hangup(on: bool) -> u32 {
+    // SAFETY: the call takes no pointers and is safe in a signal handler.
+    unsafe { libc::alarm(if on { 15 } else { 0 }) }
+}
+#[test]
+fn a_hangup_has_a_time_limit_until_the_shell_ends_itself() {
+    assert_eq!(limit_hangup(true), 0);
+    assert!((13..=15).contains(&limit_hangup(false)));
+    assert_eq!(limit_hangup(false), 0);
 }
 impl SignalHandlers {
     pub(crate) fn has_watches(&self) -> bool {
