@@ -395,8 +395,14 @@ fn numeric_index(
 
 /// Whether zsh forgets an error that it reported for what stands in front of
 /// `rest`: it does when it begins to read a subscript or an offset, or the
-/// `named` parameter of an assignment.
-fn forgets_error(rest: &str, named: bool) -> bool {
+/// `named` parameter of an assignment. With `(X)`, which has the errors of a
+/// pattern `reported`, it does so before one too.
+fn forgets_error(rest: &str, named: bool, reported: bool) -> bool {
+    let operator = rest.strip_prefix(':').unwrap_or(rest);
+    if reported && operator.starts_with(['#', '%', '/']) {
+        let (sign, pattern) = operator.split_at(1);
+        return !pattern.strip_prefix(sign).unwrap_or(pattern).is_empty();
+    }
     if [":=", "::=", "="].iter().any(|op| rest.starts_with(op)) {
         return named;
     }
@@ -731,6 +737,41 @@ struct ParameterSyntax {
     leading: bool,
 }
 
+impl ParameterSyntax {
+    /// `(~)`: the pattern characters in a separator count, unless a later flag
+    /// makes another text of the whole. Its escapes stay local to it: a
+    /// trailing backslash must not quote the next word.
+    fn mark_separators(&mut self, words: &[Vec<u8>], sep: &[u8], flags: &str) -> Result<()> {
+        let separators = words.len().saturating_sub(1);
+        if separators == 0
+            || flags.contains(['e', 'b', '%', 'C', 'U', 'L', 'Q', 'V', 'q', 'z', 'l', 'r'])
+        {
+            return Ok(());
+        }
+        let too_large = || Fault::error("array expansion too large");
+        let length = words
+            .iter()
+            .fold(sep.len().saturating_mul(separators), |n, word| {
+                n.saturating_add(word.len())
+            });
+        let active = (0..sep.len()).filter(|&i| pattern::subst_meta(sep, i));
+        let count = active.clone().count().saturating_mul(separators);
+        let room = FIELD_BYTES.checked_sub(length).ok_or_else(too_large)?;
+        if count > room / size_of::<usize>() {
+            return Err(too_large());
+        }
+        self.join_offsets.reserve(count);
+        let mut offset = 0;
+        for word in &words[..separators] {
+            offset += word.len();
+            let places = active.clone().map(|i| offset + i);
+            self.join_offsets.extend(places);
+            offset += sep.len();
+        }
+        Ok(())
+    }
+}
+
 /// What the number of `q` in the flags, or `q-`, `q+` and `b`, asks for.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Quoting {
@@ -768,6 +809,15 @@ pub(super) struct Field {
     keep: bool,
 }
 impl Field {
+    /// What a sort compares. The mark of an empty word that quotes keep comes
+    /// behind the letters.
+    fn order(&self) -> &[u8] {
+        if self.keep && self.bytes.is_empty() {
+            b"\xa1"
+        } else {
+            &self.bytes
+        }
+    }
     fn size(&self) -> usize {
         self.bytes
             .len()
@@ -799,9 +849,6 @@ impl Field {
     }
     /// (q) quoting of the literal bytes; active syntax passes through unquoted.
     fn quote_inactive(&self, extended: bool) -> Self {
-        if self.bytes.is_empty() {
-            return Self::literal(b"''".to_vec());
-        }
         let mut out = Self::default();
         let mut start = 0;
         for &at in self.syntax.iter().chain(std::iter::once(&self.bytes.len())) {
@@ -1988,6 +2035,7 @@ impl Shell<'_> {
             let field = fields.last_mut().unwrap();
             if operand.is_some() && c == '"' {
                 grouped = !grouped;
+                field.keep |= grouped && tail.starts_with('"');
                 continue;
             }
             if !literal_quotes && quote == Some(c) {
@@ -2264,7 +2312,9 @@ impl Shell<'_> {
                 if let Some(enabled) = syntax.glob {
                     glob_subst = enabled && quote.is_none();
                 }
-                cross = mode == Mode::Argument && syntax.cross;
+                cross = mode == Mode::Argument
+                    && syntax.cross
+                    && matches!(value, Data::Array(_) | Data::Association(_));
                 if syntax.glob != Some(true)
                     && !cross
                     && let Some(parts) = syntax.operand
@@ -2280,8 +2330,7 @@ impl Shell<'_> {
                     }
                     continue;
                 }
-                cross &= matches!(value, Data::Array(_) | Data::Association(_));
-                if !glob_subst && quote.is_none() && !cross && mode != Mode::SplitOperand {
+                if !glob_subst && !cross && mode != Mode::SplitOperand {
                     field.syntax.extend(
                         syntax
                             .join_offsets
@@ -3405,7 +3454,9 @@ impl Shell<'_> {
             );
             self.expand_depth -= 1;
             let result = match result {
-                Err(error) => self.forgive(error, rest, false).map(|()| Data::default())?,
+                Err(error) => self
+                    .forgive(error, rest, false, &flags)
+                    .map(|()| Data::default())?,
                 Ok(result) => result,
             };
             if let Some(words) = inner_syntax.reference {
@@ -3433,7 +3484,8 @@ impl Shell<'_> {
                 syntax.renamed = Some(again.len() - start);
                 return self.parameter(&again, explicitly_quoted, mode, fds, syntax, after_brace);
             }
-            solid = inner_syntax.keeps.is_some() && matches!(result, Data::Array(_));
+            solid = inner_syntax.keeps.is_some()
+                && matches!(&result, Data::Array(words) if !words.is_empty());
             Some(result)
         } else if command {
             let output = self.scalar(name, fds)?;
@@ -3483,7 +3535,8 @@ impl Shell<'_> {
                     };
                     match reach {
                         Err(error) => {
-                            self.forgive(error, rest, true)?;
+                            self.forgive(error, rest, true, &flags)?;
+                            absent = subscript::nothing_at(data);
                             None
                         }
                         Ok(_) if params::overlong_subscript(sub) => {
@@ -3504,26 +3557,42 @@ impl Shell<'_> {
                 self.parameter_table(name, direct_keys && !first)
             }
         };
-        let indirect = flags.contains('P');
+        let mut indirect = flags.contains('P');
         let defer_indirect = indirect && syntax.nested;
-        let nested_name;
-        let indirect_name;
+        let indirect_name = std::cell::OnceCell::new();
         let mut end_of_name = None;
-        if indirect && nested && !defer_indirect {
-            let end;
-            (nested_name, end, value) = self.indirect_value(value, keys_only, fds)?;
-            target = &nested_name;
-            end_of_name = Some(end);
-        }
-        if direct_type {
-            value = self.parameter_type(name, value.as_ref()).map(Data::Scalar);
-            rest = after_name;
-        }
         let mut spread = if name == "@" {
             Spread::Apart
         } else {
             Spread::Joinable
         };
+        // Quotes around a nested expansion without a word leave nothing that
+        // could be a name.
+        if indirect
+            && nested
+            && (explicitly_quoted || quoted_nested)
+            && matches!(&value, Some(Data::Array(words)) if words.is_empty())
+        {
+            indirect = false;
+            spread = Spread::Apart;
+        }
+        // Without a value for the name zsh goes on to read one, and a sign
+        // that names a special parameter is lost to that.
+        if indirect
+            && !nested
+            && !command
+            && value.is_none()
+            && let Some(left) = rest.strip_prefix(['-', '#', '?', '*', '$', '!', '@'])
+        {
+            rest = left;
+        }
+        // (P) looks at the first subscript alone to find the name. What
+        // follows selects from the parameter that has this name.
+        let mut unnamed = indirect && !defer_indirect;
+        if direct_type {
+            value = self.parameter_type(name, value.as_ref()).map(Data::Scalar);
+            rest = after_name;
+        }
         // KSH_ARRAYS supplies an implicit index for a parameter lookup.
         // Nested expansions and substitutions already produced their words.
         if !nested
@@ -3545,15 +3614,42 @@ impl Shell<'_> {
         let mut temporary = nested || command || direct_type || indexed;
         // An offset after such a subscript counts the words it selects from.
         let mut selected_from = None;
-        while rest.starts_with('[') {
+        let mut names = false;
+        loop {
+            if unnamed && (nested || names || !rest.starts_with('[')) {
+                let (found, end, data) = self.indirect_value(value, &flags, fds)?;
+                value = data;
+                target = indirect_name.get_or_init(|| found);
+                end_of_name = Some(end);
+                (unnamed, temporary, solid) = (false, true, false);
+                // A path with a drive names no parameter, and _path_files of
+                // the completion goes on with it when it finds no words here.
+                #[cfg(windows)]
+                if rc_expand
+                    && value.is_none()
+                    && self.editor.as_ref().is_some_and(|e| e.completes())
+                    && target.as_bytes().get(1) == Some(&b':')
+                    && target.as_bytes()[0].is_ascii_alphabetic()
+                {
+                    value = Some(Data::Array(Vec::new()));
+                }
+                spread = if target == "@" || target.ends_with("[@]") {
+                    Spread::Apart
+                } else {
+                    Spread::Joinable
+                };
+                if describes {
+                    let name = target.split('[').next().unwrap().to_owned();
+                    value = self.parameter_type(&name, value.as_ref()).map(Data::Scalar);
+                }
+            }
+            if !rest.starts_with('[') {
+                break;
+            }
+            names = unnamed;
             let end = subscript_end(rest, self.encoding)?;
             let sub = &rest[1..end - 1];
-            let stays = temporary
-                && match &value {
-                    Some(Data::Scalar(_)) => true,
-                    Some(_) => subscript::searches(sub),
-                    None => false,
-                };
+            let stays = temporary && matches!(&value, Some(Data::Scalar(_)));
             let named = !temporary && !flags.contains('P');
             let in_array = temporary && matches!(&value, Some(Data::Array(_)));
             if in_array && rest[end..].starts_with([':', '[']) {
@@ -3582,37 +3678,43 @@ impl Shell<'_> {
                 Spread::Joinable
             };
             rest = &rest[end..];
-            target = &expr[..expr.len() - rest.len()];
+            if end_of_name.is_none() {
+                target = &expr[..expr.len() - rest.len()];
+            }
+            // The flags reach a parameter, not the words that a nested
+            // expansion left, nor the name that (P) looks for.
+            let want = if nested || command || indirect {
+                Want::Default
+            } else {
+                Want::from_flags(&flags)
+            };
+            // The mark that an empty word has in zsh is a character to the
+            // patterns of a subscript.
+            let marked = std::mem::take(&mut solid);
+            if marked && let Some(Data::Array(words)) = &mut value {
+                mark_empty(words);
+            }
             value = if sub == "*" || sub == "@" {
                 value
-            } else if flags.contains('k')
-                && !sub.starts_with('(')
-                && let Some(Data::Association(map)) = &value
-            {
-                let key = self.association_key(sub, fds)?;
-                map.get(&key).map(|v| {
-                    // (kv) asks for both, and the key is known.
-                    Data::Scalar(if flags.contains('v') { v.clone() } else { key })
-                })
             } else if let Some(v) = value {
                 let keyed = matches!(v, Data::Association(_));
-                // The flags reach a parameter, not the words that a nested
-                // expansion left.
-                let want = if nested || command {
-                    Want::Default
-                } else {
-                    Want::from_flags(&flags)
-                };
                 let found = match settled.take() {
                     Some(Err(error)) => Err(error),
                     Some(Ok(sub)) => self.subscript_as(v, &sub, want, fds, &mut absent),
+                    None if names => self.name_subscript(v, sub, fds),
                     None => self.subscript_as(v, sub, want, fds, &mut absent),
                 };
                 let found = match found {
                     Err(error) => {
-                        self.forgive(error, rest, named)?;
+                        self.forgive(error, rest, named, &flags)?;
                         selected_from = None;
-                        None
+                        // The number that a range cannot begin with is left.
+                        match &mut absent {
+                            Data::Scalar(number) if !number.is_empty() => {
+                                Some(Data::Scalar(std::mem::take(number)))
+                            }
+                            _ => None,
+                        }
                     }
                     Ok(found) => found,
                 };
@@ -3622,9 +3724,9 @@ impl Shell<'_> {
                 found
             } else {
                 // The indexes of an unset parameter are evaluated all the same.
-                let reach = self.reach(&Data::default(), sub, Want::from_flags(&flags), fds);
+                let reach = self.reach(&Data::default(), sub, want, fds);
                 if let Err(error) = reach {
-                    self.forgive(error, rest, named)?;
+                    self.forgive(error, rest, named, &flags)?;
                 }
                 if params::overlong_subscript(sub) {
                     return Err(Fault::error("bad substitution"));
@@ -3632,7 +3734,9 @@ impl Shell<'_> {
                 absent = Data::default();
                 None
             };
-            solid = false;
+            if marked && let Some(value) = &mut value {
+                solid = unmark_empty(value);
+            }
             if value.is_none() && (stays || in_array && matches!(absent, Data::Array(_))) {
                 value = Some(std::mem::take(&mut absent));
             }
@@ -3642,33 +3746,6 @@ impl Shell<'_> {
             {
                 let want = Want::from_flags(&flags);
                 value = Some(Data::Array(want.words(&map)));
-            }
-        }
-        if indirect && !nested && !defer_indirect {
-            let end;
-            (indirect_name, end, value) = self.indirect_value(value, keys_only, fds)?;
-            target = &indirect_name;
-            end_of_name = Some(end);
-        }
-        if indirect && !defer_indirect {
-            // A path with a drive names no parameter, and Completion's
-            // _path_files goes on with it when it finds no words here.
-            #[cfg(windows)]
-            if rc_expand
-                && value.is_none()
-                && target.as_bytes().get(1) == Some(&b':')
-                && target.as_bytes()[0].is_ascii_alphabetic()
-            {
-                value = Some(Data::Array(Vec::new()));
-            }
-            spread = if target == "@" || target.ends_with("[@]") {
-                Spread::Apart
-            } else {
-                Spread::Joinable
-            };
-            if describes {
-                let name = target.split('[').next().unwrap().to_owned();
-                value = self.parameter_type(&name, value.as_ref()).map(Data::Scalar);
             }
         }
         // From here on the steps and their order are those of paramsubst in
@@ -3720,6 +3797,9 @@ impl Shell<'_> {
             && let Data::Array(words) = data
         {
             let sep = join.clone().unwrap_or_else(|| self.join_separator());
+            if pattern_join && rest.is_empty() && split.is_none() && !split_words {
+                syntax.mark_separators(&words, &sep, &flags)?;
+            }
             data = Data::Scalar(words.join(sep.as_slice()));
             offset_words = offset.then_some(words);
         }
@@ -3808,13 +3888,16 @@ impl Shell<'_> {
                         syntax.operand = Some(parts);
                     } else if flags == "q" {
                         let extended = self.options.contains_id(opt!("extendedglob"));
-                        syntax.operand = Some(
+                        // An empty word that has quotes already needs no more.
+                        syntax.operand = Some(if words.is_empty() {
+                            vec![Field::literal(b"''".to_vec())]
+                        } else {
                             parts
                                 .iter()
                                 .filter(|f| f.keep || !f.bytes.is_empty())
                                 .map(|f| f.quote_inactive(extended))
-                                .collect(),
-                        );
+                                .collect()
+                        });
                     }
                     split_words = false;
                     solid = words.iter().any(Vec::is_empty);
@@ -3950,6 +4033,7 @@ impl Shell<'_> {
                 }
             } else if kind == b'+' {
                 data = Data::default();
+                solid = false;
             }
         } else if let Some(rhs) = rest.strip_prefix(":^") {
             let repeat = rhs.starts_with('^');
@@ -3985,8 +4069,10 @@ impl Shell<'_> {
                 _ => HashSet::new(),
             };
             match &mut data {
+                // What stands for a part that is not there is no element.
+                _ if !set => {}
                 Data::Array(words) => words.retain(|word| values.contains(word) == intersect),
-                Data::Scalar(word) if set && values.contains(word) != intersect => word.clear(),
+                Data::Scalar(word) if values.contains(word) != intersect => word.clear(),
                 _ => {}
             }
         } else if let Some(raw) = rest.strip_prefix(":/") {
@@ -4126,6 +4212,11 @@ impl Shell<'_> {
                     loop {
                         let matched = self.match_at(&pat, &subject, i, replacement_end, fds)?;
                         if let Some(end) = matched {
+                            if skip > 0 && longest && end == i && i < count {
+                                // An empty match is found again at the same
+                                // place until none has to be left out.
+                                skip = 0;
+                            }
                             if skip > 0 {
                                 skip -= 1;
                                 // Only global searches skip the entire span.
@@ -4190,6 +4281,10 @@ impl Shell<'_> {
                             if reverse && !substring && offset == 0 && occurrence > 1 {
                                 fallback = Some(start..stop);
                                 continue;
+                            }
+                            // Of too few in a text the last one is taken.
+                            if reverse && substring && offset > 0 && fallback.is_none() {
+                                fallback = Some(start..stop);
                             }
                             remaining -= 1;
                             if remaining == 0 {
@@ -4396,19 +4491,15 @@ impl Shell<'_> {
                     self.math_notices.truncate(notices);
                 }
                 match code {
-                    Ok(n) if n >= 0 && (!ascii || n <= 127) => {
-                        if multibyte
-                            && n > 127
-                            && let Some(c) = char::from_u32(n as u32)
-                        {
-                            *v = c.to_string().into_bytes();
-                        } else {
-                            *v = vec![n as u8];
-                        }
+                    Ok(n) if multibyte && n > 127 => {
+                        *v = match character_bytes(n as u32).filter(|_| !ascii || n <= 127) {
+                            Some(bytes) => bytes,
+                            // Its low byte stands for what is no character.
+                            None if !flags.contains('X') => vec![n as u8],
+                            None => return Err(Fault::error("character not in range")),
+                        };
                     }
-                    // Without X, an unrepresentable character falls back to its low byte.
-                    Ok(n) if !flags.contains('X') => *v = vec![n as u8],
-                    Ok(_) => return Err(Fault::error("character not in range")),
+                    Ok(n) => *v = vec![n as u8],
                     Err(e) if flags.contains('X') => return Err(e),
                     Err(_) => v.clear(),
                 }
@@ -4468,7 +4559,9 @@ impl Shell<'_> {
             array = false;
         }
         let splits = !single && (split_words || split.is_some());
-        if quoted_offset && (!apart || join.is_some()) {
+        if quoted_offset
+            && (!apart || join.is_some() || splits && (split.is_some() || forced_apart))
+        {
             fields = offset_words.unwrap_or_default();
             array = true;
         }
@@ -4497,28 +4590,8 @@ impl Shell<'_> {
             if joined_len > FIELD_BYTES {
                 return Err(Fault::error("array expansion too large"));
             }
-            if pattern_join
-                && separators != 0
-                && !explicitly_quoted
-                && !splits
-                && !flags.contains(['e', 'b', '%', 'C', 'U', 'L', 'Q', 'V', 'q', 'z', 'l', 'r'])
-            {
-                // Keep separator escapes local to the separator. In particular
-                // a trailing backslash must not quote the next array item.
-                let active = (0..sep.len()).filter(|&i| pattern::subst_meta(&sep, i));
-                let count = active.clone().count().saturating_mul(separators);
-                if count > (FIELD_BYTES - joined_len) / size_of::<usize>() {
-                    return Err(Fault::error("array expansion too large"));
-                }
-                syntax.join_offsets.reserve(count);
-                let mut offset = 0;
-                for item in &fields[..separators] {
-                    offset += item.len();
-                    syntax
-                        .join_offsets
-                        .extend(active.clone().map(|i| offset + i));
-                    offset += sep.len();
-                }
+            if pattern_join && !splits {
+                syntax.mark_separators(&fields, &sep, &flags)?;
             }
             fields = vec![fields.join(sep.as_slice())];
             array = false;
@@ -4771,16 +4844,16 @@ impl Shell<'_> {
                 match (numeric, insensitive) {
                     (true, true) => fields.sort_by(|a, b| {
                         glob::numeric_cmp(
-                            &a.bytes.to_ascii_lowercase(),
-                            &b.bytes.to_ascii_lowercase(),
+                            &a.order().to_ascii_lowercase(),
+                            &b.order().to_ascii_lowercase(),
                             signed_sort,
                         )
                     }),
                     (true, false) => {
-                        fields.sort_by(|a, b| glob::numeric_cmp(&a.bytes, &b.bytes, signed_sort));
+                        fields.sort_by(|a, b| glob::numeric_cmp(a.order(), b.order(), signed_sort));
                     }
-                    (false, true) => fields.sort_by_cached_key(|s| s.bytes.to_ascii_lowercase()),
-                    (false, false) => fields.sort_by(|a, b| a.bytes.cmp(&b.bytes)),
+                    (false, true) => fields.sort_by_cached_key(|s| s.order().to_ascii_lowercase()),
+                    (false, false) => fields.sort_by(|a, b| a.order().cmp(b.order())),
                 }
             }
             if flags.contains('O') {
@@ -4896,7 +4969,7 @@ impl Shell<'_> {
         if explicitly_quoted && spread != Spread::Split && (!array || fields.len() > 1) {
             fields.iter_mut().for_each(|field| field.keep = true);
         }
-        if !syntax.nested && !single && fields.iter().any(|field| !field.syntax.is_empty()) {
+        if !syntax.nested && fields.iter().any(|field| !field.syntax.is_empty()) {
             syntax.operand = Some(fields.clone());
         }
         let data = if list {
@@ -4921,6 +4994,10 @@ impl Shell<'_> {
     /// What `(t)` says of the parameter `name`, whose value is `data`.
     fn parameter_type(&self, name: &str, data: Option<&Data>) -> Option<Vec<u8>> {
         // Only a declaration gives an unset parameter a type.
+        if name.starts_with(|c: char| c.is_ascii_digit()) && name != "0" {
+            // A position is an element of `argv`, given or not.
+            return Some(b"array-special".to_vec());
+        }
         if data.is_none() && !self.variables.get(name).is_some_and(|p| p.declared) {
             return None;
         }
@@ -4938,8 +5015,9 @@ impl Shell<'_> {
     }
 
     /// Go on after an error that zsh forgets because of what follows.
-    fn forgive(&mut self, error: Fault, rest: &str, named: bool) -> Result<()> {
-        if error.fatal || self.jump.is_some() || !forgets_error(rest, named) {
+    fn forgive(&mut self, error: Fault, rest: &str, named: bool, flags: &str) -> Result<()> {
+        let reported = flags.contains('X');
+        if error.fatal || self.jump.is_some() || !forgets_error(rest, named, reported) {
             return Err(error);
         }
         self.forget(error);
@@ -4966,6 +5044,8 @@ impl Shell<'_> {
             }
         } else if let Data::Array(words) = &data {
             syntax.keeps = Some(vec![keep; words.len()]);
+        } else if solid {
+            syntax.keeps = Some(vec![true]);
         }
         data
     }
@@ -4990,7 +5070,7 @@ impl Shell<'_> {
     fn indirect_value(
         &mut self,
         value: Option<Data>,
-        keys_only: bool,
+        flags: &str,
         fds: &Descriptors,
     ) -> Result<(String, usize, Option<Data>)> {
         // A name reference is parsed as a parameter token. Text following
@@ -5006,6 +5086,7 @@ impl Shell<'_> {
         } else {
             self.name_len(&raw)
         };
+        let want = Want::from_flags(flags);
         let k = &raw[..end];
         let tail = &raw[end..];
         let mut name_end = end;
@@ -5028,11 +5109,12 @@ impl Shell<'_> {
                 .map(Data::Scalar)
             } else {
                 self.get(k)
-                    .map(|v| self.subscript(v, index, fds))
+                    .map(|v| self.subscript_as(v, index, want, fds, &mut Data::default()))
                     .transpose()?
                     .flatten()
             }
         } else {
+            let keys_only = flags.contains('k') && !flags.contains('v');
             self.parameter_table(k, keys_only)
         };
         Ok((raw.into_owned(), name_end, value))
@@ -5322,6 +5404,48 @@ fn split_at_ifs(text: &[u8], ifs: &[u8], multibyte: bool) -> Vec<Field> {
         words.push(Field::default());
     }
     words
+}
+
+/// The bytes of character `n`. As in zsh those above Unicode go on as UTF-8
+/// began, with up to six bytes.
+fn character_bytes(n: u32) -> Option<Vec<u8>> {
+    if let Some(c) = char::from_u32(n) {
+        return Some(c.to_string().into_bytes());
+    }
+    let more = match n {
+        0x11_0000..0x20_0000 => 3,
+        0x20_0000..0x400_0000 => 4,
+        0x400_0000..0x8000_0000 => 5,
+        _ => return None,
+    };
+    let lead = !0u8 << (7 - more) | (n >> (6 * more)) as u8;
+    let tail = (0..more)
+        .rev()
+        .map(|at| 0x80 | (n >> (6 * at)) as u8 & 0x3f);
+    Some(std::iter::once(lead).chain(tail).collect())
+}
+
+/// Give the empty words the mark that they have in zsh.
+fn mark_empty(words: &mut [Vec<u8>]) {
+    for word in words.iter_mut().filter(|word| word.is_empty()) {
+        word.extend(EMPTY_WORD_BYTES);
+    }
+}
+
+/// Take the marks away again, and tell whether there was one.
+fn unmark_empty(value: &mut Data) -> bool {
+    let words = match value {
+        Data::Array(words) => words.as_mut_slice(),
+        Data::Scalar(word) => std::slice::from_mut(word),
+        Data::Association(_) => return false,
+    };
+    let marked = |word: &&mut Vec<u8>| *word == EMPTY_WORD_BYTES;
+    words
+        .iter_mut()
+        .filter(marked)
+        .map(|word| word.clear())
+        .count()
+        > 0
 }
 
 fn has_marker(value: &[u8], marker: char) -> bool {

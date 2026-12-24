@@ -3231,7 +3231,7 @@ impl Shell<'_> {
             && self.plain_association(name)
             && !subscript::searches(sub)
         {
-            let key = self.association_key(subscript::without_flags(sub), fds)?;
+            let key = self.flagless_key(sub, fds)?;
             if self.plain_association(name)
                 && let Some(Parameter {
                     data: Data::Association(map),
@@ -3253,7 +3253,7 @@ impl Shell<'_> {
             if name == "terminfo" {
                 return Err(Fault::read_only(name));
             }
-            let key = self.association_key(subscript::without_flags(sub), fds)?;
+            let key = self.flagless_key(sub, fds)?;
             return Err(Fault::read_only(String::from_utf8_lossy(&key)));
         }
         let found;
@@ -3404,7 +3404,7 @@ impl Shell<'_> {
                         }));
                     }
                     let map = Arc::make_mut(map);
-                    let key = self.association_key(subscript::without_flags(index), fds)?;
+                    let key = self.flagless_key(index, fds)?;
                     if param.live && !param.hide_special {
                         let mut value = if append {
                             map.remove(&key).unwrap_or_default()

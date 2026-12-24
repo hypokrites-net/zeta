@@ -16,6 +16,7 @@ mod association_order;
 mod builtin_differential;
 mod builtins_differential;
 mod empty_command_words;
+mod expansion_leftovers_differential;
 mod inshell_differential;
 mod option_errors;
 mod parameter_differential;
@@ -1804,7 +1805,7 @@ fn d07_pattern_endpoints_and_remainders_count_unicode_scalars() {
         s=$'a\u0301猫🙂'
         print ${(SBEN)s#猫?}"#,
         0,
-        "é猫 🙂猫ß 1 3 2\né猫🙂猫 ß 1 5 4\n猫ß é猫🙂 4 6 2\n猫🙂猫ß é 2 6 4\n猫🙂 2 4 2 猫ß 4 6 2\n1 1 0 1 1 0\n3 5 2\n",
+        "é猫 🙂猫ß 1 3 2\né猫🙂猫 ß 1 5 4\n猫ß é猫🙂 4 6 2\n猫🙂猫ß é 2 6 4\n猫🙂 2 4 2 猫ß 4 6 2\n4 5 1 1 1 0\n3 5 2\n",
     );
 }
 
@@ -1822,7 +1823,7 @@ fn d07_replacement_occurrences_anchors_and_empty_input() {
         print ${(BEN)s#*} ${(SBEN)s%%*} ${(SI:2:BEN)s#?}
         print "[${s/*/a}][${s//*/b}][${s/#%*/c}][${s/?/d}][${(I:2:)s/*/e}]""#,
         0,
-        "🙂X🙂🙂 🙂🙂X🙂\nXß X🙂猫ß éY é猫🙂Y\nZ é猫🙂猫ß\n+é+猫+🙂+猫+ß é+猫+🙂+猫+ß\n[][][][][]\n1 1 0 1 1 0 1 1 0\n[a][b][c][][e]\n",
+        "🙂X🙂🙂 🙂🙂X🙂\nXß X🙂猫ß éY é猫🙂Y\nZ é猫🙂猫ß\n+é+猫+🙂+猫+ß +é+猫+🙂+猫+ß\n[][][][][]\n1 1 0 1 1 0 1 1 0\n[a][b][c][][e]\n",
     );
 }
 
@@ -7328,16 +7329,9 @@ fn indirect_expansion_of_a_path_in_an_array_product() {
         "#,
         dir.path(),
     );
-    // As in zsh 5.9.3 the rest of the word stays. A path with a drive, which
-    // Completion's _path_files tries here, leaves no word.
-    if cfg!(windows) {
-        assert_eq!(status.last, 0, "{out}{err}");
-        assert!(out.starts_with("count:0\n"), "{out}{err}");
-        assert!(out.contains("child\n"), "{out}{err}");
-        assert!(!out.contains("kept:/\n"), "{out}");
-    } else {
-        assert_eq!(out, "count:1\nkept:/\n", "{err}");
-    }
+    // As in zsh 5.9.3 the rest of the word stays, with a drive in front too.
+    assert_eq!((status.last, err.as_str()), (1, ""), "{out}");
+    assert_eq!(out, "count:1\nkept:/\n");
 }
 
 #[test]

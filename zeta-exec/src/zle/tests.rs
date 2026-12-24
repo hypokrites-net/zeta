@@ -928,6 +928,32 @@ fn completion_function_receives_context_and_filters_its_own_matches() {
     assert_eq!(s.shell.get("PREFIX").unwrap().scalar(), b"outer");
 }
 
+/// _path_files asks for the parameter that a path names. zsh on Windows has no
+/// drives in its paths; here one gives no word, but only to a completion.
+#[test]
+fn a_path_with_a_drive_names_nothing_in_a_completion() {
+    let mut s = session();
+    eval(
+        &mut s,
+        r#"look() {
+            local drive=c:/some/where rooted=/some/where
+            local -a found=( ${(P)^drive%/}/ ) other=( ${(P)^rooted%/}/ )
+            print -r -- $#found $#other
+        }
+        zle -C look complete-word look
+        bindkey '^I' look
+        look"#,
+    );
+    let outside = output(&s, 1);
+    assert!(outside.ends_with("1 1\n"), "{outside}");
+    let mut t = Scripted::default();
+    t.keys(b"cmd \t");
+    play(&mut s, &mut t, false);
+    let inside = output(&s, 1);
+    let found = if cfg!(windows) { "0 1\n" } else { "1 1\n" };
+    assert!(inside.ends_with(found), "{inside}");
+}
+
 #[test]
 fn completion_preserves_redirection_array_and_raw_argument_contexts() {
     let mut s = session();
