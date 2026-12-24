@@ -7,7 +7,7 @@
 //! - At each **synapse**, synaptic functions filter and order the stimulus.
 //!
 //! The protocol is language-neutral (JSON frames, an HMAC handshake, typed records, handles), so Rust, C++ and,
-//! while it remains, Python take part alike. The design is `docs/NETWORK.md`.
+//! while it remains, Python take part alike. The design is `NETWORK.md` of its own repository.
 
 // A refusal crosses with its words, `accept` and `denied` (NETWORK.md §4.1), so the error type is large. Errors are
 // the rare path, and boxing them would only make every node's code harder to read.

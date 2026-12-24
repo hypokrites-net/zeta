@@ -1,0 +1,41 @@
+# Plugins
+
+Plugins written for zsh are loaded in zeta as in zsh: source the plugin's own file in `~/.zshrc`. Nothing has to be
+changed in them. Scripts see `ZSH_NAME=zsh` and `ZSH_VERSION=5.9.3`; `ZETA_VERSION` tells zeta apart.
+
+```sh
+fpath=(~/plugins/zsh-completions/src $fpath)
+autoload -Uz compinit && compinit
+source ~/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
+source ~/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+```
+
+## What was tried
+
+Each of these was started on Windows and on Linux in a fresh interactive shell. It had to load without a message and
+set up its functions, widgets and hooks. Those with "used" in the table were also used in a terminal, with keys.
+
+| Plugin | Result |
+|---|---|
+| [zsh-autosuggestions](https://github.com/zsh-users/zsh-autosuggestions) | used: typing shows the suggestion from the history |
+| [zsh-syntax-highlighting](https://github.com/zsh-users/zsh-syntax-highlighting) | used: a builtin is coloured while it is typed |
+| [zsh-completions](https://github.com/zsh-users/zsh-completions) | used: Tab completes with one of its functions |
+| [zsh-history-substring-search](https://github.com/zsh-users/zsh-history-substring-search) | used: a key finds an older command |
+| plugins laid out as for Oh My Zsh, `plugins/NAME/NAME.plugin.zsh` | used, with two made-up plugins. Oh My Zsh itself was not tried |
+| [zaw](https://github.com/zsh-users/zaw) | loads and sets up |
+| [fizsh](https://github.com/zsh-users/fizsh) | loads and sets up |
+| [antigen](https://github.com/zsh-users/antigen) | loads and tells its version. Fetching plugins with it was not tried |
+| [Powerline](https://github.com/powerline/powerline)'s file for zsh | loads and sets up. Its program that draws the prompt was not tried |
+| zsh-apple-touchbar | not tried, it needs macOS |
+
+Other plugins were not tried. One that needs a compiled module of its own (`.so`) cannot work.
+
+## When a plugin does not work
+
+- `function definition file not found` for `zmv`, `promptinit` and the like: the folder `functions` of zeta has only a
+  part of zsh's functions. See [the guide](GUIDE.md#functions-of-zsh-that-are-not-here).
+- A plugin that uses the hook `zshaddhistory` loads, but the hook is not called.
+- On Windows many plugins need programs such as `git`, `sed` or `awk` on `PATH`. Git for Windows brings them.
+- Try `zeta -f` and source only that plugin. If zsh 5.9.3 does something else then, please report it.
+
+[Testing](TESTING.md) says how to run these checks yourself.

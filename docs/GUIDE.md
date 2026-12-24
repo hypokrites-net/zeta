@@ -1,23 +1,36 @@
 # Using zeta
 
-zeta is a zsh-compatible shell written in Rust for Windows and Linux. It targets zsh 5.9.3.
+zeta is a shell for Windows and Linux that behaves like zsh 5.9.3. This page tells how to use it, where it keeps things,
+and what is special on Windows. It does not explain the zsh language: the [manual of zsh](https://zsh.sourceforge.io/Doc/)
+holds for zeta too, apart from [these differences](COMPATIBILITY.md).
 
 ## 1. Starting and trying zeta
 
 Run `zeta` in a terminal for an interactive shell, `zeta script.zsh` to run a file, or `zeta -c 'echo hi'` to run a command string. With `-c`, the first argument after the string becomes `$0` and the rest become positional parameters.
 
-To try zeta without changing any files or reading your config:
+To try zeta without your startup files and your history:
 
 ```sh
 zeta -f                        # interactive shell, skip your startup files
 zeta -f -c 'echo $ZSH_VERSION' # one-off command
 zeta -n script.zsh             # check syntax without running anything
-zeta --version                 # print zsh compatibility and zeta build
+zeta --version                 # the version of zsh it follows, and its own
+zeta --help                    # all options
 ```
 
 Leave zeta with `exit`, or with `Ctrl-D` on an empty line.
 
-Use `--emulate sh` (or `bash`, `ksh`, `zsh`, `csh`) before other options to start in another mode, `-l` or `--login` for a login shell, and `+Z` to disable the line editor.
+### What zeta writes
+
+zeta leaves your files alone, apart from the history file that you name in `HISTFILE`. It makes these of its own:
+
+- `~/.liminal/ipc`: a key for signals between shells, and on Windows a small file for each running shell,
+- `~/.cache/zeta`, on Windows `%LOCALAPPDATA%\zeta\cache`: the [cache](CACHE.md) of parsed files,
+- a file `.zeta-lock` beside the history file, and `.zcompdump` in your home folder when `compinit` runs, as with zsh.
+
+All can be deleted while no zeta runs.
+
+Use `--emulate sh` (or `ksh`, `csh`, `zsh`) before other options to start in another mode, `-l` or `--login` for a login shell, and `+Z` to disable the line editor.
 
 ## 2. Startup and exit files
 
@@ -43,15 +56,10 @@ Interactive login shells read user `.zlogout` then global `zlogout` before any `
   The three numbers are the system, the administrators and the users in every language of Windows. zeta asks the system for the place and does not look at the variable `ProgramData`. A folder `\etc` on a drive or share is never read.
 - **Compiled sidecars:** if `file.zwc` exists and is not older than `file` (or `file` is missing), zeta reads it.
 
-## 3. Plugins and themes
+## 3. Plugins, modules and zsh's functions
 
-zeta identifies itself to scripts as `ZSH_NAME=zsh` and `ZSH_VERSION=5.9.3`, with its own `ZETA_VERSION`.
-
-**What works:** `zsh-autosuggestions`, `zsh-syntax-highlighting`, `zsh-completions`, `zsh-history-substring-search`, `zaw`, `fizsh`, `antigen`, Powerline zsh bindings, Oh My Zsh-style `plugins/<name>/<name>.plugin.zsh` layouts, `colors`, and Git `vcs_info` prompts are tested on Windows and Linux.
-
-**Known limits.** `zsh-apple-touchbar` requires macOS and iTerm2. `zmodload` loads only built-in modules. Third-party compiled `.so` and `.dll` modules are unsupported.
-
-**Adding a plugin or theme:** source its entry point in `.zshrc`, and add any completion directory to `fpath` before calling `compinit`:
+**Plugins and themes** are loaded as in zsh: source their file in `.zshrc`, and add a folder with completion functions
+to `fpath` before `compinit`:
 
 ```sh
 fpath=(/path/to/zsh-completions/src $fpath)
@@ -59,7 +67,41 @@ autoload -Uz compinit && compinit
 source /path/to/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 ```
 
-Automatic `fpath` discovery checks `share/zeta` beside the zeta binary first, then `share/zsh` beside a `zsh` on `PATH`. It skips symlinked layouts (such as Homebrew `site-functions` or NixOS profiles). To use a directory you trust, add it to `fpath` in `.zshrc` or set `FPATH` / `ZETA_FPATH` before starting zeta (`;` on Windows, `:` on Linux).
+Scripts see `ZSH_NAME=zsh` and `ZSH_VERSION=5.9.3`, and zeta's own `ZETA_VERSION`. [PLUGINS.md](PLUGINS.md) lists the
+plugins that were tried.
+
+**Modules** are part of the program and are loaded with `zmodload`. Modules of others, `.so` and `.dll` files, cannot be
+loaded. [MODULES.md](MODULES.md) lists what there is.
+
+**Shell functions.** At the start zeta looks for zsh's functions in this order:
+
+1. in `FPATH`, if it is set, even to nothing, or else in `ZETA_FPATH` (with `;` between folders on Windows, `:` on Linux),
+2. in `share/zeta/functions`, where `share` lies beside the folder of the program,
+3. in `functions` beside the program, and in the source tree it was built in,
+4. in `share/zsh` beside a `zsh` on `PATH`.
+
+It takes a folder only if no other account can change it, the functions in it, or a folder above. An interactive shell
+names a folder that it refused, with the reason. Links are passed over, as those of Homebrew or NixOS. A folder that you
+trust can always be added to `fpath` in `.zshrc`.
+
+### Functions of zsh that are not here
+
+The folder `functions` that comes with zeta has 272 of zsh's functions: the completion system with what it is made of and
+the completions of zsh's own builtins, `add-zsh-hook`, `is-at-least`, `colors`, and `vcs_info` for git. It does not have
+
+- the completions of single programs such as `git`, `ssh` or `tar`,
+- `zmv`, `zcalc`, `promptinit` with its themes, `run-help`, `edit-command-line`, and `vcs_info` for other systems than git.
+
+If zsh is installed, or you have a copy of its sources, add its folders behind zeta's in `.zshrc`, before `compinit`:
+
+```sh
+# Debian and Ubuntu with the package zsh
+fpath+=(/usr/share/zsh/functions/**/*(/N))
+
+# the sources of zsh, on any system
+zsh=~/src/zsh
+fpath+=($zsh/Functions/**/*(/N) $zsh/Completion/**/*(/N))
+```
 
 ## 4. History, completion and line editor
 
@@ -67,13 +109,15 @@ Automatic `fpath` discovery checks `share/zeta` beside the zeta binary first, th
 - Defaults match zsh: `HISTSIZE=30`, `SAVEHIST=0`, and `HISTFILE` is unset until you set it in `.zshrc`.
 - Set `HISTFILE=~/.zsh_history`, `HISTSIZE=5000`, and `SAVEHIST=5000` to keep history across sessions.
 - Common options work: `APPEND_HISTORY`, `INC_APPEND_HISTORY`, `INC_APPEND_HISTORY_TIME`, `SHARE_HISTORY`, `EXTENDED_HISTORY`, `HIST_IGNORE_DUPS`, `HIST_IGNORE_ALL_DUPS`, `HIST_IGNORE_SPACE`, `HIST_REDUCE_BLANKS`, `HIST_EXPIRE_DUPS_FIRST`.
-- `fc`, `history`, `r`, and `!` history expansion (`BANG_HIST`) work as in zsh.
+- `fc`, `history`, `r`, and `!` history expansion (`BANG_HIST`) work as in zsh. The hook `zshaddhistory` is not called.
 - History files are saved privately and must be owned by your user account. On Windows, a file owned by `Administrators` (for example after an elevated session) is refused; point `HISTFILE` at a user-owned file.
 - A history that cannot be locked is read without the lock, and one that cannot be read or saved is reported with its name. The shell starts all the same, and keeps its exit status. A file that could not be read is not replaced.
 - Of a history over 64 MiB or 1,000,000 lines zeta reads the newest part.
 
 ### Completion
-- Load zsh's completion system with `autoload -Uz compinit && compinit` (requires packaged or installed zsh functions on `fpath`).
+- Load zsh's completion system with `autoload -Uz compinit && compinit`. For completions of programs such as `git` see [above](#functions-of-zsh-that-are-not-here).
+- On Windows without the Unix tools of Git on `PATH`, `compinit` says `command not found: mv` when it saves what it found. Put
+  `zmodload -F zsh/files b:mv` before it in `.zshrc`.
 - Tab completes commands, paths, options, and variables; `COMPLETE_IN_WORD`, `AUTO_PARAM_SLASH`, `LIST_BEEP`, and `GLOB_COMPLETE` work as in zsh.
 - Menu selection (`zmodload zsh/complist`), `zstyle`, `compadd`, `compset`, `compstate`, and legacy `compctl` are supported.
 - Completed suffixes are highlighted in bold until kept or removed (`zle_highlight` defaults match zsh 5.9.3).
@@ -88,38 +132,45 @@ Automatic `fpath` discovery checks `share/zeta` beside the zeta binary first, th
 
 ## 5. On Windows
 
+zeta brings no programs such as `ls`, `sed` or `grep`. It runs those of Windows and what is on `PATH`; Git for Windows has the
+usual ones in its folder `usr\bin`.
+
 - **Paths and lists:** zeta uses forward slashes in `HOME` (derived from `USERPROFILE`) and accepts drive-letter paths (`C:/...`). Path lists such as `PATH` and `FPATH` use `;` instead of `:`.
 - **`.exe` and scripts:** Native programs run via `CreateProcessW` and batch files via `cmd.exe`, using `PATHEXT` (`.EXE`, `.CMD`, `.BAT`, ...). Extensionless scripts run by their shebang, or with `sh` if none is present. Missing `/bin/sh`, `/bin/bash`, `/usr/bin/sh`, `/usr/bin/bash`, and `/usr/bin/env` fall back to the same program on `PATH`.
 - **Arguments of `cmd`:** What follows `cmd /c` is cmd's own command text, as in PowerShell. A word without spaces reaches it bare, so `&`, `|`, `<`, `>`, `^` and `%` in it act there, even if they were quoted for zeta: `cmd /c echo 'a&b'` runs `b`. Put cmd's own `^` before them, as in `cmd /c echo 'a^&b'`, and take care with file names that hold such characters. Arguments of a batch file that is called by its name arrive as text.
-- **Executable mark:** `chmod +x` (from `zsh/files`) marks extensionless files using an NTFS alternate data stream (`file:zeta.x`) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.
+- **Executable mark:** `chmod 755 file` of the module `zsh/files` marks files without an extension using an NTFS alternate data stream (`file:zeta.x`) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.
 - **Links:** `[[ -h ]]` and `[[ -L ]]` match symbolic links and junctions. `[[ -ef ]]` compares volume and file index (so hard links match). Automatic `fpath` discovery skips reparse points/symlinks.
 - **Folder rights and globs:** `[[ -r ]]` and `[[ -w ]]` check Windows ACLs (and the read-only attribute for `-w`), and `[[ -O ]]`/`[[ -G ]]` check owner and primary group SIDs. Because Windows normally grants `SeChangeNotifyPrivilege` (bypass traverse checking), globs for a known name like `*/file` can still find files inside a directory whose ACL denies traversal, while `*/*` still cannot list unreadable directories.
-- **Signals and `~/.liminal`:** Windows has no signals between processes, so zeta delivers them itself. For that it keeps a key in `~/.liminal/ipc/key`, shared with other Liminal programs, and while it runs a small file under `~/.liminal/ipc/signal-groups`. The file goes when the shell ends; what a killed shell leaves is removed by later ones. `LIMINAL_IPC_DIR` names another folder.
+- **Signals and `~/.liminal`:** Windows has no signals between processes, so zeta delivers them itself, with the library
+  `liminal-net`. For that it keeps, on Linux too, a key in `~/.liminal/ipc/key`, which other programs with that library share, and while it
+  runs a small file under `~/.liminal/ipc/signal-groups`. The file goes when the shell ends; what a killed shell leaves is
+  removed by later ones. `LIMINAL_IPC_DIR` names another folder.
 - **What Windows does not have:**
-  - Stop/continue signals (`SIGSTOP`/`SIGCONT`): `kill -STOP` fails with "operation not supported", and jobs cannot be suspended.
+  - Signals that stop and continue a program: `^Z` does nothing while a program runs, and `kill -STOP` cannot stop one. Start a long job with `&` instead.
   - POSIX file types and bits: `[[ -b ]]`, `-c`, `-p`, `-S`, `-g`, `-u`, `-k` are always false, and there are no native FIFOs (`mkfifo`).
   - Streaming process substitution: `<(...)` and `>(...)` work via temporary files rather than `/dev/fd` pipes, so producers finish before consumers run.
   - `/bin/sh`, `/bin/bash` and `/usr/bin/env` are looked up on `PATH`, never in a folder `\bin` or `\usr` of the current drive.
-  - Some Unix-only features: `zsh/cap`, `zsh/clone`, `log` (utmp), and `chown`/`chgrp` are unavailable. Windows [group lookups](1.0-COMPAT.md#windows-zshparameter) cover the groups in the process token. `FLOW_CONTROL`, `HIST_FCNTL_LOCK`, and `TRAPS_ASYNC` have no effect.
+  - Some Unix-only features: `getcap`, `clone`, `chown` and `chgrp` are unavailable, and `log` and `watch` see no logins. `$usergroups` holds the groups of the present user, with short numbers in place of the long ones of Windows. `FLOW_CONTROL`, `HIST_FCNTL_LOCK`, and `TRAPS_ASYNC` have no effect.
 
 ## 6. Differences from zsh 5.9.3
 
-zeta follows zsh 5.9.3 (newer unreleased zsh features such as `nameref` and parameter namespaces wait until after 1.0). The differences you are most likely to meet:
+[COMPATIBILITY.md](COMPATIBILITY.md) has them all. Those you are most likely to meet:
 
-1. **`let` error exit status is 2 (5.9.3: 1):** `let '1/0'; echo $?` prints `2`.
-2. **Changing a read-only parameter ends the script (5.9.3 changes it):** `typeset -r r=1; typeset +r r` (or `-i`, `-a`) fails and stops the script.
-3. **Negated function or `eval` does not trigger `ERR_EXIT` / `ZERR` (5.9.3 does):** `setopt ERR_EXIT; f() { :; }; ! f` keeps running.
-4. **Quotes protect `/` in an unquoted replacement (5.9.3 does not):** `x=a/b; print -r -- ${x/'/'/q}` prints `aqb`.
-5. **`wait` for an unknown ID under `POSIX_BUILTINS` gives 127 (5.9.3: 0):** `setopt POSIX_BUILTINS; wait 999999; echo $?` prints `127`.
-6. **`.` on a missing file gives status 127 (5.9.3: 1):** `. ./no-such-file; echo $?` prints `127`.
-7. **`=(...)` on the left of a pipeline cleans up its temp file (5.9.3 leaves it):** `cat =(echo hi) | cat` removes the temp file after running.
-8. **`autoload -w file` loads functions from the file directly:** `autoload -w myfuncs.zwc` loads them immediately instead of only marking them to search `fpath`.
-9. **Newer zsh wording in some messages:** `kill a` prints `invalid pid: a` (not `illegal pid: a`), and `a=(1); shift 5 a` prints `shift count must be <= ${#a}` (not `$#`).
-10. **No restricted mode:** `zsh -r`, a name that begins with `r` such as `rzsh`, and `setopt restricted` end the shell with `no support for restricted mode`, so that no shell only seems to be confined.
+1. **`exec >file` inside a function** lets go of the old output only when the function ends. A program that reads that
+   output through a pipe waits until then.
+2. **An error in `let` gives status 2**, in 5.9.3 it is 1: `let '1/0'; echo $?`.
+3. **Taking the read-only mark off a parameter ends the script**, 5.9.3 allows it: `typeset -r r=1; typeset +r r`.
+4. **A negated function or `eval` does not trigger `ERR_EXIT` and `ZERR`**, in 5.9.3 it does: `setopt ERR_EXIT; f() { :; }; ! f`.
+5. **Quotes in a pattern protect `/`:** `x=a/b; print -r -- ${x/'/'/q}` prints `aqb`, in 5.9.3 `a/b`.
+6. **Some messages have the wording of newer versions of zsh**, such as `No such file or directory` with a capital letter.
+7. **No restricted mode.** `zeta -r`, a program name that begins with `r`, and `setopt restricted` end the shell with
+   `no support for restricted mode`, so that no shell only seems to be confined.
+8. **Databases of `ztie -d db/gdbm`** are in a format of zeta's own. zeta does not read those that zsh made.
 
 ## 7. Making zeta the default shell (and going back)
 
-Preview any change first with `--dry-run`. Your zsh startup files and history are read in place and never rewritten; unsupported modules, options, or syntax are listed by file and line.
+These commands were tested with made-up settings and accounts, not yet on a real one. Look at what they would do first,
+with `--dry-run`, and keep a terminal with your old shell open. Your startup files and history of zsh are read where they are and never rewritten; unsupported modules, options, or syntax are listed by file and line.
 
 **Linux:**
 ```sh
@@ -145,7 +196,7 @@ zeta updates every Windows Terminal `settings.json` (Store, Preview, unpackaged)
 - **Bad config or plugin:** start with `zeta -f` to skip your startup files, or run `zeta -n ~/.zshrc` to find syntax errors without executing anything.
 - **Stale parse cache:** zeta caches parsed startup, sourced, and autoloaded files (`~/.cache/zeta` on Linux, `%LOCALAPPDATA%\zeta\cache` on Windows, 64 MiB cap). Test without it using `zeta --no-cache` (or `ZETA_NO_CACHE=1`), or clear it with `zeta --clear-cache`.
 - **Missing module builtins:** module commands (`zstat`, `zpty`, `zselect`, `zsocket`, ...) only exist after `zmodload <module>`, as in zsh 5.9.3.
-- **Missing completion functions (`compinit` fails):** check `print -l $fpath`. If your functions live under a symlinked directory, add the path explicitly in `.zshrc` or set `FPATH`.
+- **`function definition file not found`:** look at `print -l $fpath`. If it is empty, zeta found no functions or refused the folder; an interactive shell says why. On Linux `chmod -R go-w` on the folder often helps. If it is not empty, the function may be one of [those that are not here](#functions-of-zsh-that-are-not-here).
 - **History will not save on Windows:** check that `HISTFILE` is owned by your user account, not `Administrators`.
 - **Terminal or display glitches:** run `ttyctl -u` if terminal modes are frozen, or start with `zeta +Z` to fall back to cooked line input. On Windows, `zpty -df <name>` force-closes a stuck PTY worker.
 - **Performance or parse debugging:** set `ZETA_PARSE_STATS=1` to print the number of file parses on exit, or load `zsh/zprof` (`zprof`) to profile shell functions.
