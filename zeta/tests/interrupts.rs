@@ -675,21 +675,22 @@ mod editor {
             terminal.line("f; print Q:$((1+1))")?;
             let text = terminal.interrupt()?;
             assert!(!text.contains("Q:2") && text.ends_with("st=1"), "{text:?}");
-            // An INT trap waits until the other one has run.
-            terminal.line("body='print u\"\":p; s=$SECONDS; while ((SECONDS-s<2)); do :; done'")?;
-            for trap in [
-                "trap 'print I:$((1+1))' INT",
-                "TRAPINT() { print I:$((1+1)) }",
-            ] {
-                terminal.line(&format!("{trap}; kill -USR1 $$"))?;
-                terminal.until("u:p")?;
-                terminal.key("\x03")?;
-                let text = terminal.until("I:2")?;
-                assert!(text.contains("N:2"), "{trap}: {text:?}");
-                terminal.status()?;
-            }
             if oracle().is_none() {
-                // In zsh it ends what the other one waits for.
+                // An INT trap waits until the other one has run. In zsh it does
+                // not wait, and ends what the other one waits for.
+                terminal
+                    .line("body='print u\"\":p; s=$SECONDS; while ((SECONDS-s<2)); do :; done'")?;
+                for trap in [
+                    "trap 'print I:$((1+1))' INT",
+                    "TRAPINT() { print I:$((1+1)) }",
+                ] {
+                    terminal.line(&format!("{trap}; kill -USR1 $$"))?;
+                    terminal.until("u:p")?;
+                    terminal.key("\x03")?;
+                    let text = terminal.until("I:2")?;
+                    assert!(text.contains("N:2"), "{trap}: {text:?}");
+                    terminal.status()?;
+                }
                 terminal.line("body='print u\"\":p; sleep 1 & wait $!; print W:$?.'")?;
                 terminal.line("kill -USR1 $$")?;
                 terminal.until("u:p")?;

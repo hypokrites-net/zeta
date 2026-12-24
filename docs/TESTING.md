@@ -37,7 +37,8 @@ cargo run --locked -p xtask -- exec-corpus --suites all
 cargo run --locked -p xtask -- oracle --exec --suites A01grammar
 ```
 
-The first runs selected cases and needs no zsh, the second whole suites, the third one suite in zsh and in zeta.
+The first runs selected cases and needs no zsh, the second whole suites, the third one suite in zsh and in zeta. A zsh
+5.9.3 fails some cases itself, those that ask for something newer.
 
 The suites `Y*`, `W02jobs` and `W03jobparameters` run in a second shell that drives zeta in a terminal. On Windows that
 shell is zeta; on Linux it is `ZETA_ORACLE_ZSH`. A release up to 5.9.3 cannot do it for `Y*` and `W02jobs`: it has no

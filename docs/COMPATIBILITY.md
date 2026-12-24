@@ -159,6 +159,7 @@ What a user can meet. Each was tried in this version, except where the line says
   `zle-history-line-set`.
 - A widget of the line editor reads its standard input from the terminal, where zsh gives it `/dev/null`. One that runs
   `cat` without a file waits until `^C`.
+- A signal that comes while the trap of another signal runs has its trap run after that one. zsh runs it at once.
 - `^Z` does nothing on a subshell whose output goes to several files, as in `( sleep 20 ) >a >b`.
 - `wait %1` in a subshell does not know the jobs of the shell around it.
 - `ztie -d db/gdbm` keeps files in a format of zeta's own and cannot read those of zsh ([modules](MODULES.md#databases)).
