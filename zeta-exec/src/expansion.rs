@@ -3943,6 +3943,7 @@ impl Shell<'_> {
                         // ends the rest of the input line that called eval.
                         if self.options.contains_id(opt!("interactive")) {
                             self.jump = Some(Jump::EndInput);
+                            self.hard_error = true;
                         } else if self.subshell_level > 0 {
                             self.exit_without_traps();
                         } else {

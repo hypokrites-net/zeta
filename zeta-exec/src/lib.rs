@@ -789,6 +789,8 @@ struct Runtime {
     history: history::History,
     history_stack: Vec<fc::Context>,
     active_event: Option<usize>,
+    /// The number of the line that was typed, while it is not that of an event.
+    typed_line: Option<usize>,
     variables: params::Variables,
     scopes: Vec<Shared<HashMap<String, Saved>>>,
     // Caller bindings skipped by parameter lookup, still live for child exports.
@@ -822,6 +824,8 @@ struct Runtime {
     pipeline: Vec<i32>,
     zerr_pipeline: Option<Vec<i32>>,
     jump: Option<Jump>,
+    /// `EndInput` came from `${name?}`: a hook that ends so takes the line along.
+    hard_error: bool,
     depth: usize,
     calls: usize,
     // Function depth when this subshell was made (zsh forklevel).
@@ -1566,6 +1570,7 @@ fn runtime_from_environment(
         history: history::History::default(),
         history_stack: vec![],
         active_event: None,
+        typed_line: None,
         cwd,
         cwd_anchor: None,
         old_cwd,
@@ -1629,6 +1634,7 @@ fn runtime_from_environment(
         pipeline: Vec::new(),
         zerr_pipeline: None,
         jump: None,
+        hard_error: false,
         depth: 0,
         calls: 0,
         fork_calls: 0,
@@ -2770,6 +2776,7 @@ impl<'a> Shell<'a> {
     }
 
     fn abort_expansion(&mut self) {
+        self.hard_error = false;
         // eval clears EndEval after the string it ran. An interactive shell
         // must not turn that contained failure into the end of the whole input.
         self.jump = Some(if self.in_eval {

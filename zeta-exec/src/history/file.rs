@@ -1,9 +1,10 @@
 // Follows readhistline/readhistfile/savehistfile in zsh Src/hist.c (see THIRD-PARTY-NOTICES.md).
 use super::{
-    Entry, History, now,
+    Entry, History, Keep, comparable, now,
     ring::{Repeated, Ring},
 };
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -566,6 +567,7 @@ impl History {
                     foreign,
                     written: true,
                     temporary: false,
+                    unsaved: false,
                 });
             }
             let before = self.number;
@@ -694,8 +696,16 @@ impl History {
         // rewrite exports the retained list using EXTENDED_HISTORY.
         let extended = self.settings.extended
             || (self.settings.share && !compact && policy == WritePolicy::Event);
+        let repeated = if incremental {
+            self.repeated_unsaved()
+        } else {
+            HashSet::new()
+        };
         for e in self.entries.iter() {
-            if !e.temporary && !(incremental && e.written) {
+            // A new file gets the whole list, also what the hook zshaddhistory
+            // keeps out of the file (Src/hist.c, savehistfile).
+            let skip = incremental && (e.written || e.unsaved || repeated.contains(&e.number));
+            if !e.temporary && !skip {
                 records.push(Record {
                     start: e.start,
                     elapsed: e.elapsed,
@@ -813,13 +823,38 @@ impl History {
         self.remember(&held.path, &records[keep..]);
         Ok(())
     }
+    /// With HIST_SAVE_NO_DUPS an event that a newer one repeats is not written,
+    /// even if the newer one stays out of the file itself.
+    fn repeated_unsaved(&self) -> HashSet<usize> {
+        let mut numbers = HashSet::new();
+        if self.save_no_dups && self.entries.iter().any(|e| e.unsaved) {
+            let mut newer = HashSet::new();
+            for e in self.entries.iter().rev() {
+                let text = comparable(&e.command);
+                if e.unsaved {
+                    newer.insert(text);
+                } else if newer.contains(&text) {
+                    numbers.insert(e.number);
+                }
+            }
+        }
+        numbers
+    }
     /// Import shared events and append a new interactive event under one file lock.
     pub fn accept(&mut self, command: &[u8], start: u64) -> io::Result<Option<usize>> {
+        self.accept_as(command, start, Keep::Saved)
+    }
+    pub(crate) fn accept_as(
+        &mut self,
+        command: &[u8],
+        start: u64,
+        keep: Keep,
+    ) -> io::Result<Option<usize>> {
         let Some(path) = self
             .kept_file()
             .filter(|_| self.settings.share || self.settings.incremental)
         else {
-            return Ok(self.record(command, start));
+            return Ok(self.record_as(command, start, keep));
         };
         let access = if self.settings.save > 0 {
             Access::Update
@@ -833,7 +868,7 @@ impl History {
         if staged.settings.share {
             staged.import(&held.path, &loaded.records, true, true);
         }
-        let number = staged.record(command, start);
+        let number = staged.record_as(command, start, keep);
         if staged.settings.save > 0 {
             staged.write_locked(held, &mut loaded, WritePolicy::Event, true)?;
         }
@@ -850,7 +885,10 @@ impl History {
     }
     pub(crate) fn append_finished(&mut self) -> io::Result<()> {
         if let Some(path) = self.kept_file()
-            && self.entries.iter().any(|e| !e.written && !e.temporary)
+            && self
+                .entries
+                .iter()
+                .any(|e| !e.written && !e.temporary && !e.unsaved)
         {
             self.write_history(&path, WriteMode::Append, WritePolicy::Event)?;
         }
