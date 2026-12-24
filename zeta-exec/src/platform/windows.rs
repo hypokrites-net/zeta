@@ -840,6 +840,113 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
     }
 }
 
+#[test]
+fn names_that_windows_shortens_are_still_batch_files_and_cmd() {
+    let args = [OsStr::new("a&b")];
+    let line = |path: &str| command_line(Path::new(path), OsStr::new("C:/x/tool"), &args).unwrap();
+    let (exe, batch) = line(r"C:\x\t.bat");
+    assert_eq!(batch, r#"cmd.exe /d /e:on /v:off /c ""C:\x\t.bat" "a&b"""#);
+    for path in [
+        r"C:\x\t.bat ",
+        r"C:\x\t.bat.",
+        r"C:\x\t.bat. .",
+        "C:/x/t.bat/.",
+    ] {
+        assert_eq!(line(path), (exe.clone(), batch.clone()), "{path:?}");
+    }
+    for path in ["C:/x/cmd.exe", r"C:\x\CMD.EXE", r"C:\x\cmd.exe. "] {
+        assert_eq!(line(path).1, r#""C:\x\tool" a&b"#, "{path:?}");
+    }
+    assert_eq!(line("C:/x/other.exe").1, r#""C:/x/tool" "a&b""#);
+}
+
+// T2060: a launcher can leave handles in the startup block that are not valid.
+#[test]
+fn an_invalid_inherited_handle_is_a_closed_descriptor() {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
+        System::Threading::CREATE_NO_WINDOW,
+    };
+    const PROBE: &str = "inherited-probe";
+    let file = tempfile::tempfile().unwrap();
+    assert!(copy_inherited(file.as_raw_handle()).unwrap().is_some());
+    if std::env::args().any(|arg| arg == PROBE) {
+        // This is the child that is started below.
+        let closed = inherited().is_ok_and(|fds| {
+            (0..3).all(|fd| matches!(fds.get(&fd), Some(None)))
+                && !fds.contains_key(&3)
+                && matches!(fds.get(&4), Some(Some(_)))
+        });
+        std::process::exit(if closed { 77 } else { 78 });
+    }
+    // Descriptors for the C runtime: 3 is open but not valid, 4 is the file.
+    let raw = file.as_raw_handle();
+    let mut block = 5u32.to_ne_bytes().to_vec();
+    block.extend([0, 0, 0, OPEN, OPEN]);
+    for handle in [0, 0, 0, 0x7774, raw as usize] {
+        block.extend(handle.to_ne_bytes());
+    }
+    // Let the child inherit the file, and nothing of the tests that run beside.
+    let handles = [raw];
+    let mut attrs = Attributes::new(&handles, None).unwrap();
+    let mut startup = STARTUPINFOEXW {
+        lpAttributeList: attrs.ptr(),
+        ..Default::default()
+    };
+    startup.StartupInfo = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOEXW>() as u32,
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdInput: 0x7770 as HANDLE,
+        hStdOutput: 0x7778 as HANDLE,
+        hStdError: 0x777c as HANDLE,
+        cbReserved2: block.len() as u16,
+        lpReserved2: block.as_mut_ptr(),
+        ..Default::default()
+    };
+    let exe = wide(std::env::current_exe().unwrap().as_os_str()).unwrap();
+    let (_, name) = concat!(
+        module_path!(),
+        "::an_invalid_inherited_handle_is_a_closed_descriptor"
+    )
+    .split_once("::")
+    .unwrap();
+    // An argument that the test harness accepts marks the child.
+    let mut line = wide(OsStr::new(&format!("tests --exact {name} --skip {PROBE}"))).unwrap();
+    let mut process = PROCESS_INFORMATION::default();
+    let mut code = 0;
+    // SAFETY: all buffers are live and NUL-terminated; the returned handles are owned here.
+    let ended = unsafe {
+        assert_ne!(
+            SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT),
+            0
+        );
+        assert_ne!(
+            CreateProcessW(
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                ptr::null(),
+                ptr::null(),
+                &startup.StartupInfo,
+                &mut process,
+            ),
+            0
+        );
+        let _thread = OwnedHandle::from_raw_handle(process.hThread);
+        let handle = OwnedHandle::from_raw_handle(process.hProcess);
+        let ended = WaitForSingleObject(handle.as_raw_handle(), 30_000);
+        if ended == WAIT_TIMEOUT {
+            TerminateProcess(handle.as_raw_handle(), 1);
+        }
+        GetExitCodeProcess(handle.as_raw_handle(), &mut code);
+        ended
+    };
+    assert_eq!((ended, code), (WAIT_OBJECT_0, 77));
+}
+
 // The signal thread cannot borrow the interpreter's job table. Weak
 // handles let completed stages release their jobs without a second reaper.
 struct Program {

@@ -353,6 +353,19 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_group_folder_stays_while_a_member_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("groups/4");
+        let held = hold(&folder).unwrap();
+        assert!(std::fs::remove_dir(&folder).is_err());
+        std::fs::write(folder.join("8"), b"").unwrap();
+        std::fs::remove_file(folder.join("8")).unwrap();
+        drop(held);
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
     #[test]
     fn disposition_rejects_out_of_range_and_toggles_boundary_bits() {
         let mask = (1u64 << 1) | (1u64 << 63);

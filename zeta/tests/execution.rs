@@ -741,3 +741,119 @@ fn native_exit_codes_survive_pipelines_and_the_cli() {
         b"513 0\n",
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn an_unknown_command_of_any_characters_does_not_end_the_shell() {
+    let output = shell_command()
+        .args([
+            "-fc",
+            "for name in 日本 é1 🦀🦀; do $name a; command $name; ($name); x=$($name); print $?; done; print after",
+        ])
+        .output()
+        .unwrap();
+    let answer = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(answer, "127\n127\n127\nafter\n", "{output:?}");
+    assert!(output.status.success());
+}
+
+#[cfg(windows)]
+#[test]
+fn cmd_by_a_path_with_slashes_and_batch_names_that_windows_shortens() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("t.bat"), b"@echo off\r\necho [%1]\r\n").unwrap();
+    let output = shell_command()
+        .args([
+            "-fc",
+            r#"
+            cmd=${SystemRoot//\\//}/System32/cmd.exe
+            $cmd /c echo path a; =cmd /c echo equals; $commands[cmd] /c echo table
+            $cmd /d /c exit 7; print $?
+            for name in ./t.bat './t.bat ' '.\t.bat.' "$PWD/t.bat"; do
+                $name 'x&echo made>made.txt&'
+            done
+            print -l *(D)
+        "#,
+        ])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let batch = "[\"x&echo made>made.txt&\"]\r\n".repeat(4);
+    check(
+        output,
+        0,
+        format!("path a\r\nequals\r\ntable\r\n7\n{batch}t.bat\n").as_bytes(),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_timed_read_sees_the_end_of_nul_at_once() {
+    check(
+        shell_command()
+            .args([
+                "-fc",
+                "read -t 30 x </dev/null; print $?; read -t 30 x <NUL; print $(( SECONDS < 20 ))",
+            ])
+            .output()
+            .unwrap(),
+        0,
+        b"1\n1\n",
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn an_ended_shell_leaves_no_entry_in_the_signal_groups() {
+    use std::time::{Duration, Instant};
+    let ipc = tempdir().unwrap();
+    let groups = ipc.path().join("signal-groups");
+    let run = |script: &str| {
+        let wait = "until entry=(${LIMINAL_IPC_DIR//\\\\//}/signal-groups/*/$$/$$(N)); (( $#entry )); do (( SECONDS < 20 )) || exit 9; sleep 0.01; done; ";
+        shell_command()
+            .env("LIMINAL_IPC_DIR", ipc.path())
+            .args(["-fc", &format!("{wait}{script}")])
+            .output()
+            .unwrap()
+    };
+    let left = || -> Vec<_> {
+        let scope = fs::read_dir(&groups).unwrap().next().unwrap().unwrap();
+        let folders = fs::read_dir(scope.path()).unwrap();
+        folders.map(|e| e.unwrap().file_name()).collect()
+    };
+    check(run("print hi; exit 3"), 3, b"hi\n");
+    assert!(left().is_empty(), "{:?}", left());
+    // A signal ends it while a subshell is registered too.
+    let output = run(
+        "zmodload zsh/system; outer=$$; ( : $sysparams[pid]; kill -TERM $outer; print unreachable )",
+    );
+    check(output, 143, b"");
+    assert!(left().is_empty(), "{:?}", left());
+
+    // What a killed shell left is taken away by a later one.
+    let mut dead = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+    let ended = dead.id().to_string();
+    dead.wait().unwrap();
+    let alive = std::process::id().to_string();
+    let scope = fs::read_dir(&groups)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    for (group, member) in [
+        (&ended, ended.as_str()),
+        (&ended, "1073741825"), // a subshell
+        (&alive, ended.as_str()),
+        (&alive, alive.as_str()),
+    ] {
+        fs::create_dir_all(scope.join(group)).unwrap();
+        fs::write(scope.join(group).join(member), b"").unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while left().len() > 1 && Instant::now() < deadline {
+        run("sleep 0.2");
+    }
+    assert_eq!(left(), [alive.as_str()]);
+    assert!(scope.join(&alive).join(&alive).exists());
+}

@@ -1194,6 +1194,40 @@ mod mode_tests {
         assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok\nmore\n");
     }
 
+    // T2060: `>` after umask cuts the file that is there, as without umask.
+    #[test]
+    fn a_mask_keeps_hidden_files_and_streams_of_an_existing_file() {
+        let dir = tempdir().unwrap();
+        for name in ["hidden", "streams"] {
+            fs::write(dir.path().join(name), "old and longer\n").unwrap();
+        }
+        fs::write(dir.path().join("streams:note"), "kept").unwrap();
+        crate::platform::windows::exec_mark::set_mark(&dir.path().join("streams"), true).unwrap();
+        let name = wide(dir.path().join("hidden").as_os_str()).unwrap();
+        // SAFETY: the name is NUL-terminated and lives through both calls.
+        assert_ne!(
+            unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+        let (status, out, err) = eval_at(
+            "umask 022; print new > hidden; print new > streams; [[ -x streams ]] && print x; print nul > NUL; print new > fresh",
+            dir.path(),
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "x\n", ""),
+            "{out}{err}"
+        );
+        for name in ["hidden", "streams", "fresh"] {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"new\n", "{name}");
+        }
+        assert_eq!(fs::read(dir.path().join("streams:note")).unwrap(), b"kept");
+        assert_ne!(
+            unsafe { GetFileAttributesW(name.as_ptr()) } & FILE_ATTRIBUTE_HIDDEN,
+            0
+        );
+    }
+
     #[test]
     fn mode_descriptor_omits_group_ace_when_group_is_owner() {
         let sid = current_sid_string().unwrap();
