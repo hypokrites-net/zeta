@@ -414,6 +414,8 @@ mod editor {
                     !text.contains("N:2") && !text.contains("Q:2") && text.ends_with("st=1"),
                     "{body}: {text:?}"
                 );
+                // Nor does the widget complain.
+                assert!(!text.contains("w:"), "{body}: {text:?}");
                 terminal.line("print A:$ZLE_LINE_ABORTED.")?;
                 terminal.until("A:print Q:$((1+1)).")?;
             }
@@ -620,6 +622,11 @@ mod editor {
             terminal.line("PS1='$(f)S''> '")?;
             terminal.until("u:p")?;
             terminal.key("\x03")?;
+            // No line had begun that it could end.
+            let text = terminal.status()?;
+            assert!(text.ends_with("st=0"), "{text:?}");
+            terminal.line("print A:${ZLE_LINE_ABORTED-none}.")?;
+            terminal.until("A:none.")?;
             terminal.runs_the_next_line()
         });
     }
