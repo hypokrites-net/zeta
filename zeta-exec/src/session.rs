@@ -552,7 +552,10 @@ impl Shell<'_> {
                     // Each of them finds the status from before the first.
                     Ok(_) if self.jump.is_none() => self.last = status,
                     // The shell is ending already: `exit` only sets the status.
-                    Ok(_) if name == "zshexit" => self.jump = None,
+                    Ok(_) if name == "zshexit" => {
+                        self.jump = None;
+                        self.last = status;
+                    }
                     Ok(_) => break,
                     Err(error) => {
                         self.report(error, fds, None);

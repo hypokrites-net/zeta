@@ -1,0 +1,1015 @@
+### { return 3 } & (wait %1; print $?)
+= 0
+1|0
+### { zselect -t 30 } & (wait %1; print $?; wait %1; print $?)
+= 0
+1|0
+1|127
+2|zsh:wait:1: %1: no such job
+### { zselect -t 30 } & (wait; wait %1; print $?)
+= 0
+1|127
+2|zsh:wait:1: %1: no such job
+### { zselect -t 30 } & (jobs; jobs %1; print $?; jobs %2; print $?)
+= 0
+1|0
+1|127
+2|zsh:jobs:1: %2: no such job
+### { zselect -t 30 } & (jobs -l; jobs -p; jobs -r; print $?)
+= 0
+1|0
+### { zselect -t 30 } & (kill %1; print $?; kill %2; print $?); wait %1; print $?
+= 0
+1|0
+1|1
+1|1
+2|zsh:kill:1: %2: no such job
+### { zselect -t 30 } & (disown %1; print $?; disown %1; print $?); jobs
+= 0
+1|0
+1|127
+1|[1]  + running    { zselect -t 30; }
+2|zsh:disown:1: %1: no such job
+### { zselect -t 30 } & (fg %1 2>/dev/null; print $?; bg %1 2>/dev/null; print $?)
+= 0
+1|1
+1|1
+### { zselect -t 30 } & (print $#jobstates $#jobtexts $#jobdirs $+jobstates[1])
+= 0
+1|0 0 0 0
+### { zselect -t 30 } & (wait %zselect; print $?; wait zselect; print $?)
+= 0
+1|127
+1|127
+2|zsh:wait:1: job not found: zselect
+2|zsh:wait:1: job not found: zselect
+### { zselect -t 30 } & (wait $!; print $?)
+= 0
+1|127
+2|zsh:wait:1: pid PID is not a child of this shell
+### { return 7 } & wait $!; (wait $!; print $?)
+= 0
+1|127
+2|zsh:wait:1: pid PID is not a child of this shell
+### { return 7 } & wait; (wait $!; print $?)
+= 0
+1|7
+### { return 7 } & wait; v=$(wait $!; print $?); print $v
+= 0
+1|7
+### { return 7 } & wait; { wait $!; print $? } | read v; print $v
+= 0
+1|7
+### { zselect -t 30 } & v=$(wait %1; print $?; jobs; kill %1; print $?); print -r -- $v
+= 0
+1|0
+1|1
+2|zsh:kill:1: %1: no such job
+### { zselect -t 30 } & { wait %1; print $?; jobs %1; print $? } | cat
+@unix
+= 0
+1|127
+1|127
+2|zsh:wait:1: %1: no such job
+2|zsh:jobs:1: %1: no such job
+### { zselect -t 30 } & { wait %1; print $? } | read v; print $v
+= 0
+1|127
+2|zsh:wait:1: %1: no such job
+### { zselect -t 30 } & f() { wait %1; print $? }; f | read v; print $v; (f)
+= 0
+1|127
+1|0
+2|f:wait: %1: no such job
+### { zselect -t 30 } & (wait %1; print $?) | read v; print $v
+= 0
+1|0
+### { zselect -t 30 } & print a | { wait %1; print $? }
+= 0
+1|1
+### { zselect -t 30 } & print a | (wait %1; print $?)
+= 0
+1|0
+### { zselect -t 30 } & wait %1 | read v
+= 1
+2|zsh:wait:1: %1: no such job
+### { zselect -t 30 } & jobs %1 | read v; print x$v
+= 0
+1|x
+2|zsh:jobs:1: %1: no such job
+### { zselect -t 30 } & kill %1 | read v
+= 1
+2|zsh:kill:1: %1: no such job
+### { zselect -t 30 } & disown %1 | read v
+= 1
+2|zsh:disown:1: %1: no such job
+### { zselect -t 30 } & { wait %1; print $? } & wait $!
+= 0
+1|127
+2|zsh:wait:1: %1: no such job
+### { zselect -t 30 } & (wait %1; print $?) & wait $!
+= 0
+1|0
+### { zselect -t 30 } & wait %1 & wait $!; print $?
+= 0
+1|127
+2|zsh:wait:1: %1: no such job
+### { zselect -t 30 } & ( (wait %1; print $?); wait %1; print $? )
+= 0
+1|0
+1|0
+### { zselect -t 30 } & ( { zselect -t 5; return 5 } & wait %1; print $?; wait %2; print $? )
+= 0
+1|0
+1|5
+### { zselect -t 30 } & ( wait %1; { zselect -t 5; return 5 } & wait %1; print $? )
+= 0
+1|5
+### { zselect -t 30 } & ( { zselect -t 10; return 5 } & (wait %2; print $?); wait %2; print $? )
+= 0
+1|127
+1|5
+2|zsh:wait:1: %2: no such job
+### { zselect -t 30 } & ( { zselect -t 5; return 5 } & wait $!; print $?; wait %2; print $? )
+= 0
+1|5
+1|127
+2|zsh:wait:1: %2: no such job
+### ( { zselect -t 5; return 5 } & wait %1; print $?; wait %2; print $? )
+= 0
+1|0
+1|5
+### ( { zselect -t 5; return 5 } & kill -0 %1; print $?; wait )
+= 0
+1|0
+### ( wait %1; print $?; wait %2; print $? )
+= 0
+1|0
+1|127
+2|zsh:wait:1: %2: no such job
+### ( jobs; jobs %1; print $?; kill %1; print $?; disown %1; print $? )
+= 0
+1|0
+1|0
+1|0
+### v=$(wait %1; print $?; { zselect -t 5; return 5 } & wait %2; print $?); print -r -- $v
+= 0
+1|0
+1|127
+2|zsh:wait:1: %2: no such job
+### { zselect -t 30 } & setopt posixbuiltins; (kill %3; print $?; wait %3; print $?)
+= 0
+1|1
+1|127
+### { zselect -t 30 } & read v < <(wait %1; print $?); print $v
+@unix
+= 0
+1|0
+### { zselect -t 30 } & print a > >(wait %1; print $?) ; wait
+@unix
+= 0
+1|0
+### { zselect -t 30 } & read v < =(wait %1; print $?); print $v
+= 0
+1|0
+### { zselect -t 30 } & coproc { wait %1; print $? }; read -rp v; print $v
+= 0
+1|127
+2|zsh:wait:1: %1: no such job
+### { zselect -t 30 } & if (wait %1); then print yes; fi; (wait %1) || print no
+= 0
+1|yes
+### { zselect -t 20; return 2 } & { zselect -t 20; return 3 } & (wait %1; print $?; wait %2; print $?); wait
+= 0
+1|0
+1|127
+2|zsh:wait:1: %2: no such job
+### setopt monitor; { zselect -t 30 } & (wait %1; print $?)
+@tty
+= 0
+1|[1] PID
+1|1
+2|zsh:wait:1: can't manipulate jobs in subshell
+### setopt monitor; { zselect -t 30 } & (jobs; jobs %1; print $?; jobs %2; print $?)
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+1|[1]  + running    { zselect -t 30; }
+1|0
+1|127
+2|zsh:jobs:1: %2: no such job
+### setopt monitor; { zselect -t 30 } & (jobs -r; jobs -s; print $#jobstates ${jobtexts[1]})
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+1|1 { zselect -t 30; }
+### setopt monitor; { zselect -t 30 } & (kill %1; print $?; kill %2; print $?); wait %1; print $?
+@tty
+= 0
+1|[1] PID
+1|0
+1|1
+1|1
+2|zsh:kill:1: %2: no such job
+### setopt monitor; { zselect -t 30 } & (disown %1; print $?; disown; print $?); jobs
+@tty
+= 0
+1|[1] PID
+1|1
+1|1
+1|[1]  + running    { zselect -t 30; }
+2|zsh:disown:1: can't manipulate jobs in subshell
+2|zsh:disown:1: can't manipulate jobs in subshell
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & (fg %1 2>/dev/null; print $?; bg %1 2>/dev/null; print $?)
+@tty
+= 0
+1|[1] PID
+1|1
+1|1
+### setopt monitor; { zselect -t 30 } & (wait %2; print $?; wait %nosuch; print $?)
+@tty
+= 0
+1|[1] PID
+1|1
+1|1
+2|zsh:wait:1: can't manipulate jobs in subshell
+2|zsh:wait:1: can't manipulate jobs in subshell
+### setopt monitor; { zselect -t 30 } & (wait; print $?; wait $!; print $?)
+@tty
+= 0
+1|[1] PID
+1|0
+1|127
+2|zsh:wait:1: pid PID is not a child of this shell
+### setopt monitor; { zselect -t 30 } & v=$(jobs; wait %1; print $?); print -r -- $v
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+1|1
+2|zsh:wait:1: can't manipulate jobs in subshell
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & { jobs; wait %1; print $? } | cat
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+1|1
+2|zsh:wait:1: can't manipulate jobs in subshell
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & (jobs) | cat
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & jobs | cat
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & print a | (jobs; wait %1)
+@tty
+= 1
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+2|zsh:wait:1: can't manipulate jobs in subshell
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & { zselect -t 5; jobs; wait %1; print $? } & wait $!
+@tty
+= 0
+1|[1] PID
+1|[2] PID
+1|[1]  + running    { zselect -t 30; }
+1|1
+2|zsh:wait:1: can't manipulate jobs in subshell
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & ( (jobs; wait %1; print $?); jobs )
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+1|1
+1|[1]  + running    { zselect -t 30; }
+2|zsh:wait:1: can't manipulate jobs in subshell
+### setopt monitor; { return 6 } & wait; (wait $!; print $?; jobs)
+@tty
+= 0
+1|[1] PID
+1|6
+### setopt monitor; { zselect -t 30 } & { zselect -t 40 } & (jobs; wait %2; print $?)
+@tty
+= 0
+1|[1] PID
+1|[2] PID
+1|[1]  - running    { zselect -t 30; }
+1|[2]  + running    { zselect -t 40; }
+1|1
+2|zsh:wait:1: can't manipulate jobs in subshell
+### setopt monitor; { zselect -t 30 } & ( { zselect -t 5; return 5 } & wait %2; print $? )
+@tty
+= 0
+1|[1] PID
+1|5
+### setopt monitor; { zselect -t 30 } & setopt posixjobs; (jobs; wait %1; print $?)
+@tty
+= 0
+1|[1] PID
+1|0
+### setopt monitor; { zselect -t 30 } & f() { (wait %1; print $?) }; f
+@tty
+= 0
+1|[1] PID
+1|1
+2|f:wait: can't manipulate jobs in subshell
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & cat <(jobs; wait %1; print $?)
+@tty
+= 0
+1|[1] PID
+1|[1]  + running    { zselect -t 30; }
+1|1
+2|zsh:wait:1: can't manipulate jobs in subshell
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & (exit 3); print $?; jobs
+@tty
+= 0
+1|[1] PID
+1|3
+1|[1]  + running    { zselect -t 30; }
+2|zsh:1: warning: 1 jobs SIGHUPed
+### zshexit() { print bye $? }; (exit); print x
+= 0
+1|bye 0
+1|x
+1|bye 0
+### zshexit() { print bye $? }; (exit 3); print x $?
+= 0
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; ( : ); (false); print x $?
+= 0
+1|x 1
+1|bye 0
+### zshexit() { print bye $? }; (return 4); print x $?
+= 0
+1|bye 4
+1|x 4
+1|bye 0
+### zshexit() { print bye $? }; v=$(exit 3); print x $v $?
+= 0
+1|x bye 3 3
+1|bye 0
+### zshexit() { print bye $? }; v=$(print a; :); print x $v $?
+= 0
+1|x a 0
+1|bye 0
+### zshexit() { print bye $? }; { exit 3 } | cat; print x $pipestatus
+@unix
+= 0
+1|bye 3
+1|x 3 0
+1|bye 0
+### zshexit() { print bye $? }; print a | (exit 3); print x $?
+= 0
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; { exit 3 } & wait $!; print x $?
+= 0
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; (exit 3) & wait $!; print x $?
+= 0
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? $ZSH_SUBSHELL }; ( (exit 3); print in $? ); print x $?
+= 0
+1|bye 3 2
+1|in 3
+1|x 0
+1|bye 0 0
+### zshexit() { print bye $? $ZSH_SUBSHELL }; ( (exit 3); exit 4 ); print x $?
+= 0
+1|bye 3 2
+1|bye 4 1
+1|x 4
+1|bye 0 0
+### zshexit() { print bye $? }; f() { exit 5 }; (f); print x $?
+= 0
+1|bye 5
+1|x 5
+1|bye 0
+### zshexit() { print bye $? }; (eval 'exit 5'); print x $?
+= 0
+1|bye 5
+1|x 5
+1|bye 0
+### zshexit() { print bye $? }; (nosuch; exit 6); print x $?
+= 0
+1|bye 6
+1|x 6
+1|bye 0
+2|zsh:1: command not found: nosuch
+### zshexit() { print bye $? }; (setopt errexit; false; print no); print x $?
+= 0
+1|x 1
+1|bye 0
+### zshexit() { print bye $? }; (setopt errexit; exit 2); print x $?
+= 0
+1|bye 2
+1|x 2
+1|bye 0
+### zshexit() { print bye $? }; (print ${v?unset}; print no); print x $?
+= 0
+1|x 1
+1|bye 0
+2|zsh:1: v: unset
+### zshexit() { print bye $? }; (trap 'print T $?' EXIT; exit 3); print x $?
+= 0
+1|T 3
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; (trap 'print T $?' EXIT; :); print x $?
+= 0
+1|T 0
+1|x 0
+1|bye 0
+### zshexit() { print bye $? }; (trap 'print T $?; exit 6' EXIT; false); print x $?
+= 0
+1|T 1
+1|bye 6
+1|x 6
+1|bye 0
+### zshexit() { print bye $? }; (TRAPEXIT() { print T $? }; exit 3); print x $?
+= 0
+1|T 3
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; (TRAPEXIT() { print T $?; exit 6 }; false); print x $?
+= 0
+1|T 1
+1|x 6
+1|bye 0
+### zshexit() { print bye $? }; (TRAPEXIT() { print T $?; return 4 }; exit 3); print x $?
+= 0
+1|T 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; (trap 'print Z; exit 7' ZERR; false; print no); print x $?
+= 0
+1|Z
+1|bye 7
+1|x 7
+1|bye 0
+### zshexit() { print bye $?; exit 9 }; (exit 3); print x $?
+= 9
+1|bye 3
+1|x 9
+1|bye 0
+### zshexit() { print bye $?; return 9 }; (exit 3); print x $?
+= 0
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $?; (exit 8); print in $? }; (exit 3); print x $?
+= 0
+1|bye 3
+1|in 8
+1|x 3
+1|bye 0
+1|in 8
+### a() { print a $?; false }; b() { print b $? }; zshexit_functions=(a b); (exit 3); print x $?
+= 0
+1|a 3
+1|b 3
+1|x 3
+1|a 0
+1|b 0
+### a() { print a $?; exit 8 }; b() { print b $? }; zshexit_functions=(a b); (exit 3); print x $?
+= 8
+1|a 3
+1|b 3
+1|x 8
+1|a 0
+1|b 0
+### zshexit() { print bye }; (unfunction zshexit; exit 3); print x $?
+= 0
+1|x 3
+1|bye
+### (zshexit() { print bye $? }; exit 3); print x $?
+= 0
+1|bye 3
+1|x 3
+### (zshexit() { print bye $? }; :); print x $?
+= 0
+1|x 0
+### zshexit() { print bye $? }; (exit 300); print x $?
+@unix
+= 0
+1|bye 300
+1|x 44
+1|bye 0
+### zshexit() { print bye $? }; { (exit 3) } always { print A $? }; print x $?
+= 0
+1|bye 3
+1|A 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; ({ exit 3 } always { print A $? }); print x $?
+= 0
+1|bye 3
+1|x 3
+1|bye 0
+### zshexit() { print bye $? }; (for i in 1 2; do exit $i; done); print x $?
+= 0
+1|bye 1
+1|x 1
+1|bye 0
+### zshexit() { print bye $? }; [[ $(exit 3)x = x ]]; print $?
+= 0
+1|1
+1|bye 0
+### zshexit() { print bye $? }; read v < =(print a; exit 3); print x $v
+= 0
+1|x a
+1|bye 0
+### zshexit() { print bye $? }; print hi; (exit 3)
+= 3
+1|hi
+1|bye 3
+### zshexit() { print bye $? }; (print hi)
+= 0
+1|hi
+### zshexit() { print bye $? }; { (exit 3) }
+= 3
+1|bye 3
+### zshexit() { print bye $? }; if true; then (exit 3); fi
+= 3
+1|bye 3
+### zshexit() { print bye $? }; case a in a) (exit 3); esac
+= 3
+1|bye 3
+### zshexit() { print bye $? }; ((exit 3); (exit 4))
+= 4
+1|bye 3
+1|bye 4
+### zshexit() { print bye $? }; f() { (exit 3) }; f
+= 3
+1|bye 3
+1|bye 3
+### zshexit() { print bye $? }; trap '' USR1; (exit 3)
+@unix
+= 3
+1|bye 3
+### zshexit() { print bye $? }; trap : USR1; (exit 3)
+@unix
+= 3
+1|bye 3
+1|bye 3
+### zshexit() { print bye $? }; nosuch-command
+= 127
+2|zsh:1: command not found: nosuch-command
+### precmd() { :; }; a() { print a $?; false }; b() { print b $? }; chpwd_functions=(a b); (exit 4); cd .; print x $?
+= 0
+1|a 4
+1|b 4
+1|x 0
+### (kill $$; print in); print out
+@unix
+= 143
+1|in
+### (kill -INT $$; print in) ; print out
+@unix
+= 130
+1|in
+### (kill -USR1 $$; print in; exit 3); print out
+@unix
+= 138
+1|in
+### (kill -0 $$; print in $?); print out
+= 0
+1|in 0
+1|out
+### (kill -CONT $$; print in $?); print out
+@unix
+= 0
+1|in 0
+1|out
+### (kill -WINCH $$; print in $?); print out
+@unix
+= 0
+1|in 0
+1|out
+### (kill $$; exit 3); print out
+@unix
+= 143
+### (kill $$; print in $?; (print deeper); print $(print more)) || print out
+@unix
+= 143
+1|in 0
+1|deeper
+1|more
+### f() { (kill $$; print in); print mid }; f; print out
+@unix
+= 143
+1|in
+### if (kill $$; print in); then print yes; fi; print out
+@unix
+= 143
+1|in
+### print a | (kill $$; read v; print in $v); print out
+@unix
+= 143
+1|in a
+### v=$(kill $$; print in >&2); print out
+@unix
+= 143
+2|in
+### { kill $$; zselect -t 5; print in >&2 } | cat; print out
+@unix
+= 143
+2|in
+### trap 'print E' EXIT; (kill $$; print in); print out
+@unix
+= 143
+1|in
+### zshexit() { print bye }; (kill $$; print in; exit 2); print out
+@unix
+= 143
+1|in
+1|bye
+### trap 'print T $?' TERM; (kill $$; print in; exit 3); print out $?
+@unix
+= 0
+1|in
+1|T 3
+1|out 3
+### trap 'print T $?; exit 4' TERM; (kill $$; print in; exit 3); print out $?
+@unix
+= 4
+1|in
+1|T 3
+### TRAPTERM() { print T $1 $? }; (kill $$; print in; exit 3); print out $?
+@unix
+= 0
+1|in
+1|T 15 3
+1|out 3
+### TRAPTERM() { print T $1; return 1 }; (kill $$; print in; exit 3); print out $?
+@unix
+= 1
+1|in
+1|T 15
+### trap '' TERM; (kill $$; print in; exit 3); print out $?
+@unix
+= 0
+1|in
+1|out 3
+### trap 'print T' TERM; (trap 'print S' TERM; kill $$; print in); print out
+@unix
+= 0
+1|in
+1|T
+1|out
+### (trap 'print S' TERM; kill $$; print in); print out
+@unix
+= 143
+1|in
+### (trap '' TERM; kill $$; print in); print out
+@unix
+= 143
+1|in
+### (trap 'print S' USR1; kill -USR1 $sysparams[pid]; print in); print out
+@unix
+= 0
+1|S
+1|in
+1|out
+### (trap 'print S' USR1; kill -USR1 $sysparams[pid]; exit 3); print out $?
+@unix
+= 0
+1|S
+1|out 3
+### (kill $sysparams[pid]; print in); print out $?
+@unix
+= 0
+1|out 143
+### (kill -USR1 $sysparams[pid]; print in) | cat; print out $pipestatus
+@unix
+= 0
+1|out 138 0
+### trap 'print T' USR1; (kill -USR1 $$; kill -USR1 $sysparams[pid]; print in); print out $?
+@unix
+= 0
+1|T
+1|out 138
+### ( [[ $sysparams[pid] != $$ ]] && print other; print $(( $sysparams[ppid] == $$ )) ); print x
+@unix
+= 0
+1|other
+1|1
+1|x
+### print -s 'print a b'; print -s 'print c'; (fc -s; print after); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; (fc -s c=x; print after); print end $?
+= 0
+1|after
+1|end 0
+2|zsh:fc:1: no substitutions performed
+### print -s 'print a b'; print -s 'print c'; (r; print after); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; (fc -e -; print after); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; fc -s; print after; print end $?
+= 0
+1|a b
+1|after
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; f() { fc -s; print after }; f; print end $?
+= 0
+1|a b
+1|after
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; f() { fc -s; print after }; (f; print in); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; v=$(fc -s; print after); print end $? $v
+= 0
+1|end 0 a b
+2|print a b
+### print -s 'print a b'; print -s 'print c'; { fc -s; print after } | cat; print end $?
+@unix
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; { fc -s; print after } & wait $!; print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; (eval 'fc -s; print after'; print in); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; (trap 'print T' EXIT; fc -s; print after); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; zshexit() { print bye }; (fc -s; print after); print end $?
+= 0
+1|a b
+1|end 0
+1|bye
+2|print a b
+### print -s 'print a b'; print -s 'print c'; (fc -s nosuch; print after $?); print end $?
+= 0
+1|after 1
+1|end 0
+2|zsh:fc:1: event not found: nosuch
+### print -s 'print a b'; print -s 'print c'; (fc -s || print or); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; ( (fc -s; print after); print mid $? ); print end $?
+= 0
+1|a b
+1|mid 0
+1|end 0
+2|print a b
+### print -s 'print a b'; print -s 'print c'; ({ fc -s } always { print A }; print after); print end $?
+= 0
+1|a b
+1|end 0
+2|print a b
+### print -s false; print -s x; (fc -s; print after); print end $?
+= 0
+1|end 1
+2|false
+### print -s 'exit 3'; print -s x; zshexit() { print bye $? }; (fc -s; print after); print end $?
+= 0
+1|bye 3
+1|end 3
+1|bye 0
+2|exit 3
+### (fc -s; print after $?); print end $?
+= 0
+1|after 1
+1|end 0
+2|zsh:fc:1: current history line would recurse endlessly, aborted
+### print $ZSH_SUBSHELL; (print $ZSH_SUBSHELL); ( (print $ZSH_SUBSHELL) )
+= 0
+1|0
+1|1
+1|2
+### (print $ZSH_SUBSHELL) & wait
+= 0
+1|1
+### { print $ZSH_SUBSHELL; (print $ZSH_SUBSHELL) } & wait
+= 0
+1|1
+1|2
+### ( (print $ZSH_SUBSHELL); print $ZSH_SUBSHELL ) & wait
+= 0
+1|2
+1|1
+### (print $ZSH_SUBSHELL) | read v; print $v
+= 0
+1|1
+### { (print $ZSH_SUBSHELL) } | read v; print $v
+= 0
+1|2
+### print a | (print $ZSH_SUBSHELL)
+= 0
+1|1
+### print a | (print $ZSH_SUBSHELL) | read v; print $v
+= 0
+1|1
+### v=$( (print $ZSH_SUBSHELL) ); print $v
+= 0
+1|2
+### (print $ZSH_SUBSHELL) && (print $ZSH_SUBSHELL) & wait
+= 0
+1|1
+1|1
+### coproc (print $ZSH_SUBSHELL); read -rp v; print $v
+= 0
+1|1
+### f() { (print $ZSH_SUBSHELL) }; f & wait; f | read v; print $v
+= 0
+1|2
+1|2
+### (trap 'print T' EXIT; exec >&2); print x
+= 0
+1|x
+2|T
+### (trap 'print T' EXIT; exec >&2; exit 3); print x $?
+= 0
+1|x 3
+2|T
+### v=$(trap 'print T' EXIT; exec >&2); print x $v
+= 0
+1|x
+2|T
+### (trap 'print T' EXIT; exec >&2) | read v; print x$v
+= 0
+1|x
+2|T
+### f() { trap 'print T' EXIT; exec >&2 }; f; print x
+= 0
+2|T
+2|x
+### f() { trap 'print T' EXIT; exec >&2 }; (f); print x
+= 0
+1|x
+2|T
+### zshexit() { print bye }; (exec >&2; exit 3); print x $?
+= 0
+1|x 3
+1|bye
+2|bye
+### zshexit() { print bye }; v=$(exec >&2; exit 3); print x$v $?
+= 0
+1|x 3
+1|bye
+2|bye
+### (trap 'print T' EXIT; { exec >&2 } >/dev/null); print x
+= 0
+1|x
+2|T
+### trap 'print D' DEBUG; { zselect -t 5; print a; print b } & wait $!; print c
+= 0
+1|D
+1|D
+1|D
+1|D
+1|a
+1|D
+1|b
+1|D
+1|c
+### trap 'print D' DEBUG; { zselect -t 5; print a } & wait $!; trap - DEBUG; print c
+= 0
+1|D
+1|D
+1|D
+1|D
+1|a
+1|D
+1|c
+### trap 'print D' DEBUG; { zselect -t 5; (print a) } & wait $!; trap - DEBUG
+= 0
+1|D
+1|D
+1|D
+1|D
+1|D
+1|a
+1|D
+### trap 'print Z' ZERR; { false; print a } & wait $!; print $?
+= 0
+1|Z
+1|a
+1|0
+### trap 'print D $ZSH_DEBUG_CMD' DEBUG; true & trap - DEBUG
+= 0
+1|D true
+1|D trap - DEBUG
+### trap 'print D $ZSH_DEBUG_CMD' DEBUG; true && true &| trap - DEBUG
+= 0
+1|D true && true
+1|D trap - DEBUG
+### f() { print $(print $LINENO) }; f; print $(print $LINENO)
+= 0
+1|0
+1|1
+### f() { print $(nosuch) }; f; print $(nosuch)
+= 0
+1|
+1|
+2|f: command not found: nosuch
+2|zsh:1: command not found: nosuch
+### setopt xtrace; f() { print $(print a) }; f
+= 0
+1|a
+2|+zsh:1> f
+2|+f:0> print a
+2|+f:0> print a
+### setopt xtrace; f() { : $(print b >&2) }; f
+= 0
+2|+zsh:1> f
+2|+f:0> print b
+2|b
+2|+f:0> :
+### setopt monitor; { zselect -t 30 } & exit 3; print x
+@tty
+= 0
+1|[1] PID
+2|zsh:1: you have running jobs.
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; f() { exit 3; print in }; { zselect -t 30 } & f; print x
+@tty
+= 0
+1|[1] PID
+2|f: you have running jobs.
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & eval 'exit 3; print in'; print x $?
+@tty
+= 0
+1|[1] PID
+1|x 1
+2|(eval):1: you have running jobs.
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor nocheckjobs; { zselect -t 30 } & exit 3; print x
+@tty
+= 3
+1|[1] PID
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & print a
+@tty
+= 0
+1|[1] PID
+1|a
+2|zsh:1: warning: 1 jobs SIGHUPed
+### setopt monitor; { zselect -t 30 } & (print a)
+@tty
+= 0
+1|[1] PID
+1|a
+### setopt monitor nohup; { zselect -t 30 } & print a
+@tty
+= 0
+1|[1] PID
+1|a
+### setopt monitor; { zselect -t 30 } & (exit 3); exit 4
+@tty
+= 0
+1|[1] PID
+2|zsh:1: you have running jobs.
+2|zsh:1: warning: 1 jobs SIGHUPed

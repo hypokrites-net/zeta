@@ -2791,8 +2791,9 @@ impl<'a> Shell<'a> {
     /// of this shell, the last of a `-c` string (Src/exec.c, "fake exec"). No
     /// hook follows then, and nobody ends the jobs.
     fn replaces_shell(&self, cmd: &Command<'_>) -> bool {
+        // Something is left to remove after it.
         #[cfg(unix)]
-        if !self.substitution_pipes.is_empty() {
+        if !self.substitution_pipes.is_empty() || self.jobs.has_substitution_files() {
             return false;
         }
         self.subshell_level == 0
@@ -2802,7 +2803,6 @@ impl<'a> Shell<'a> {
             && !self.functions.has_traps()
             && ends_command_string(&self.script.list, cmd)
             && self.substitution_files.is_empty()
-            && !self.jobs.has_substitution_files()
     }
 
     /// End the shell at once: of the functions left behind only the innermost
