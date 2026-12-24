@@ -2237,7 +2237,7 @@ impl Shell<'_> {
                 saved.environment = None;
             } else {
                 self.variables.remove(peer);
-                self.leave_environment(peer);
+                self.environment.remove(peer);
             }
         }
     }

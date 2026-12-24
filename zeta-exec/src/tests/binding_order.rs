@@ -98,6 +98,11 @@ mod names_that_differ_in_case {
             ),
             "4 1"
         );
+        // PATH as the shell got it, which nothing has set yet.
+        assert_eq!(
+            each_round("f() { typeset -h path; print $(( ${#pATH} > 0 )); }", "f"),
+            "1"
+        );
     }
 
     #[test]
