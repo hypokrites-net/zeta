@@ -2062,6 +2062,11 @@ impl Shell<'_> {
                         .last()
                         .is_some_and(|s| s.get(base).is_some_and(|e| e.private))
             {
+                // An array that is there has nothing for a command to see.
+                let array = |p: &Parameter| matches!(p.data, Data::Array(_));
+                if self.variables.own(base).is_some_and(array) {
+                    continue;
+                }
                 let mut p = self.current(base);
                 p.exported = true;
                 self.store_param(base, p, fds)?;

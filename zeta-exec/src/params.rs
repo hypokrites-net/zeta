@@ -95,10 +95,13 @@ impl Variables {
     }
     /// A set parameter of the script's own, whose value is its entry here.
     pub(super) fn own(&self, name: &str) -> Option<&Parameter> {
+        self.own_shared(name).map(Arc::as_ref)
+    }
+    fn own_shared(&self, name: &str) -> Option<&Arc<Parameter>> {
         let table = self.0.as_deref()?;
         let (bucket, at) = table.find(name)?;
         let entry = &table.buckets[bucket][at];
-        (entry.own && entry.value.stands_alone()).then_some(&*entry.value)
+        (entry.own && entry.value.stands_alone()).then_some(&entry.value)
     }
     pub(super) fn contains_key(&self, name: &str) -> bool {
         self.0
@@ -667,11 +670,30 @@ impl Association {
     }
 }
 
-#[derive(PartialEq, Clone, Debug)]
+#[derive(PartialEq, Debug)]
 pub(crate) enum Data {
     Scalar(Vec<u8>),
     Array(Vec<Vec<u8>>),
     Association(Arc<Association>),
+}
+#[cfg(test)]
+thread_local! {
+    /// How often an array was copied with all its elements.
+    pub(crate) static ARRAY_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl Clone for Data {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Scalar(text) => Self::Scalar(text.clone()),
+            Self::Array(values) => {
+                #[cfg(test)]
+                ARRAY_COPIES.set(ARRAY_COPIES.get() + 1);
+                Self::Array(values.clone())
+            }
+            Self::Association(entries) => Self::Association(entries.clone()),
+        }
+    }
 }
 impl Default for Data {
     fn default() -> Self {
@@ -693,8 +715,12 @@ impl Data {
         Self::Association(Arc::new(entries))
     }
     fn retain_unique(values: &mut Vec<Vec<u8>>) {
-        let mut seen = HashSet::new();
-        values.retain(|v| seen.insert(v.clone()));
+        let mut seen = HashSet::with_capacity(values.len());
+        let first: Vec<bool> = values.iter().map(|v| seen.insert(v.as_slice())).collect();
+        if seen.len() < values.len() {
+            let mut first = first.into_iter();
+            values.retain(|_| first.next() == Some(true));
+        }
     }
     pub fn fields(self) -> Vec<Vec<u8>> {
         match self {
@@ -2827,7 +2853,7 @@ impl Shell<'_> {
         self.options.contains_id(opt!("warncreateglobal"))
             && self.calls > self.fork_calls
             && !self.scopes.iter().any(|scope| scope.contains_key(name))
-            && self.get(name).is_none()
+            && self.get_value(name).is_none()
     }
 
     // zsh check_warn_pm: a parameter a function body creates globally.
@@ -3164,11 +3190,41 @@ impl Shell<'_> {
                 return Ok(());
             }
         }
+        let found;
         let settled = match index {
             Some(sub) => self.settled(name, sub, fds)?,
             None => None,
         };
-        let index = settled.as_deref().or(index);
+        let mut index = settled.as_deref().or(index);
+        // Elements of an ordinary array are written in place too.
+        let element = match index {
+            None if matches!(data, Data::Scalar(_))
+                && self.options.contains_id(opt!("ksharrays")) =>
+            {
+                Some("0")
+            }
+            Some("*" | "@") => None,
+            index => index,
+        };
+        if let Some(sub) = element
+            && let Some(array) = self.variables.own_shared(name)
+            && matches!(array.data, Data::Array(_))
+            && !array.readonly
+            && array.tied_to.is_none()
+        {
+            let array = array.clone();
+            let part = self.reach(&array.data, sub, Want::Default, fds)?;
+            let same = |p: &Arc<Parameter>| Arc::ptr_eq(p, &array);
+            if self.variables.shared(name).is_some_and(same) {
+                // The array is copied as long as another holds it.
+                drop(array);
+                return self.write_part(name, &part, data, append);
+            }
+            // Working out the subscript changed the parameter. The assignment
+            // goes to what is there now, as in zsh.
+            found = part.text(self.options.contains_id(opt!("ksharrays")));
+            index = Some(&found);
+        }
         let mut param = self.for_update(name)?;
         if matches!(name, "HISTSIZE" | "SAVEHIST" | "ZLE_RPROMPT_INDENT") && !param.hide_special {
             param.number = Numeric::Integer(10);
@@ -3479,6 +3535,27 @@ impl Shell<'_> {
             *width = characters(v).len();
         }
         self.store_param(name, param, fds)
+    }
+
+    /// Change a part of an array of the script's own where it lies.
+    fn write_part(
+        &mut self,
+        name: &str,
+        part: &subscript::Reach,
+        data: Data,
+        append: bool,
+    ) -> Result<()> {
+        let ksh = self.options.contains_id(opt!("ksharrays"));
+        let Some(p) = self.variables.get_mut(name) else {
+            return Ok(());
+        };
+        part.write(name, &mut p.data, data, append, ksh)?;
+        if p.unique
+            && let Data::Array(values) = &mut p.data
+        {
+            Data::retain_unique(values);
+        }
+        Ok(())
     }
 
     /// The bounds of a plain numeric subscript, counted from zero.
