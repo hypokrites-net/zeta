@@ -355,6 +355,30 @@ fn funcnest_stops_command_script_stdin_and_sh_emulation() {
     }
 }
 
+/// zsh makes the file names of an external command in its child, so only that
+/// command fails.
+#[test]
+fn a_script_goes_on_after_a_file_pattern_without_a_match() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("script");
+    let code = "ls *.nosuch\nprint next $?\n";
+    fs::write(&path, code).unwrap();
+    for output in [
+        shell_command().args(["-f", "-c", code]).output(),
+        shell_command().arg("-f").arg(&path).output(),
+        shell_command()
+            .arg("-f")
+            .stdin(fs::File::open(&path).unwrap())
+            .output(),
+    ] {
+        let out = output.unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(out.stdout, b"next 1\n");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.ends_with("no matches found: *.nosuch\n"), "{err}");
+    }
+}
+
 #[test]
 fn native_children_preserve_argv_and_descriptor_numbers() {
     let tmp = tempdir().unwrap();

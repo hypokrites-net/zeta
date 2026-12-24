@@ -805,7 +805,7 @@ enum Spread {
 #[derive(Clone, Default)]
 pub(super) struct Field {
     pub(super) bytes: Vec<u8>,
-    syntax: Vec<usize>,
+    pub(super) syntax: Vec<usize>,
     keep: bool,
 }
 impl Field {
@@ -3239,19 +3239,18 @@ impl Shell<'_> {
         let command = expr.starts_with("$(");
         let nested = expr.starts_with("${");
         // Only a parameter, or the one that (P) names, can be tested.
-        let untested =
-            exists && !flags.contains('P') && (n == 0 || nested || command || quoted_nested);
+        let unnamed = n == 0 && renamed.is_none() && !nested && !command && !quoted_nested;
+        let untested = exists
+            && (unnamed || !flags.contains('P') && (n == 0 || nested || command || quoted_nested));
         if untested
             || (length || exists) && quoted_nested
             || n == 0
                 && (!nested
                     && !command
-                    && !expr.starts_with(":-")
-                    && !expr.starts_with(":|")
-                    && !expr.starts_with(":*")
-                    && unbraced_modifiers(expr) == 0
-                    && !(renamed.is_some()
-                        && (expr.is_empty() || expr.starts_with(|c| "+-:=%#?/[".contains(c)))))
+                    // No name at all is a parameter that is not set.
+                    && !expr.is_empty()
+                    && !expr.starts_with([':', '%', '/', '['])
+                    && !(renamed.is_some() && expr.starts_with(|c| "+-=#?".contains(c))))
         {
             return Err(Fault::error("bad substitution"));
         }

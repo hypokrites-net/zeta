@@ -19,6 +19,7 @@ mod empty_command_words;
 mod expansion_leftovers_differential;
 mod inshell_differential;
 mod local_specials_differential;
+mod nameless_nomatch_differential;
 mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;
