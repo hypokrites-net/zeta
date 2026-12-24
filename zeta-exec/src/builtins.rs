@@ -7763,6 +7763,14 @@ mod tests {
             )
         );
 
+        let (status, out, err) = fresh_listing(
+            "zmodload zsh/langinfo; typeset +A | while read -r n; do print -rn -- $n; done",
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "langinfo", "")
+        );
+
         let (status, out, err) =
             fresh_listing("typeset aliases; print $?; zmodload -e zsh/parameter; print $?");
         assert_eq!(
