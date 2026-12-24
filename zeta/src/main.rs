@@ -137,6 +137,14 @@ fn run(
                 writeln!(stdout, "{}", path.display()).map_err(|e| (1, e.to_string()))?;
                 return Ok(0);
             }
+            Some("--help") => {
+                let name = argv0.to_string_lossy();
+                let usage = zeta_exec::compat::usage(&name, startup.emulation);
+                stdout
+                    .write_all(usage.as_bytes())
+                    .map_err(|e| (1, e.to_string()))?;
+                return Ok(0);
+            }
             // Like zsh, a release shows no patch level here.
             Some("--version") => {
                 writeln!(
@@ -534,6 +542,16 @@ mod tests {
                 env::consts::OS
             )
         );
+    }
+    #[test]
+    fn help_prints_the_usage_and_runs_nothing() {
+        let usage = check(&["-f", "--help", "-c", "exit 3"], b"").unwrap();
+        assert!(usage.starts_with("Usage: zeta [<options>]"), "{usage}");
+        assert_eq!(usage, zeta_exec::compat::usage("zeta", None));
+        let sh = check(&["--emulate", "sh", "--help"], b"").unwrap();
+        assert_eq!(sh, zeta_exec::compat::usage("zeta", Some("sh")));
+        // Behind the command string it is an argument of the script.
+        assert_eq!(check(&["-fnc", "true", "--help"], b""), Ok(String::new()));
     }
     #[test]
     fn login_flag_combines_with_fast_start_and_command() {

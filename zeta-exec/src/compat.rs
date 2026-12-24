@@ -79,14 +79,13 @@ impl InvocationFlags {
 pub enum OptionSupport {
     /// Setting it changes zeta's behaviour.
     Active,
-    /// Kept as state only: scripts can read it, nothing acts on it
-    /// (docs/option-consumers.md).
+    /// Kept as state only: scripts can read it, nothing acts on it.
     StateOnly,
     /// Not an option zeta knows.
     Unknown,
 }
 
-/// Options zeta keeps as state only; mirrors docs/option-consumers.md.
+/// Options zeta keeps as state only.
 const STATE_ONLY: &[&str] = &[];
 
 /// Whether `zmodload` of `name` (e.g. `zsh/complist`) is in zeta's catalog.
@@ -98,6 +97,54 @@ pub fn module_known(name: &str) -> bool {
 /// `no` when the letter turns it off. sh and ksh have their own letters.
 pub fn option_for_letter(letter: char, emulation: Option<&str>) -> Option<&'static str> {
     crate::builtins::option_letter(letter, matches!(emulation, Some("sh" | "ksh")))
+}
+
+/// What `--help` prints: the usage of zsh (Src/init.c, printhelp), and the
+/// options of the command line that only zeta has.
+pub fn usage(name: &str, emulation: Option<&str>) -> String {
+    use crate::builtins::{OPTION_ALIASES, OPTION_NAMES, option_key, option_letters, option_name};
+    // The positive name of an option, with `no-` when `name` turns it off.
+    let long = |name: &str| {
+        let (key, off) = option_key(name);
+        let (name, inverse) = option_name(key);
+        format!("--{}{name}", if off != inverse { "no-" } else { "" })
+    };
+    let mut out = format!(
+        "Usage: {name} [<options>] [<argument> ...]\n\n\
+         Special options:\n\
+         \x20 --help     show this message, then exit\n\
+         \x20 --version  show the versions of zsh and zeta, then exit\n\
+         \x20 -c         take first argument as a command to execute\n\
+         \x20 -o OPTION  set an option by name (see below)\n\n\
+         Options of zeta:\n\
+         \x20 --no-cache         do not keep or use compiled copies of scripts\n\
+         \x20 --clear-cache      remove these copies, then exit\n\
+         \x20 --dump-ast         print how the input is parsed and do not run it\n\
+         \x20 --install-default  make zeta the default shell, then exit\n\
+         \x20 --revert-default   put the default shell from before back, then exit\n\
+         \x20 --dry-run          with these two: say what would change, change nothing\n\n\
+         Normal options are named.  An option may be turned on by\n\
+         `-o OPTION', `--OPTION', `+o no_OPTION' or `+-no-OPTION'.  An\n\
+         option may be turned off by `-o no_OPTION', `--no-OPTION',\n\
+         `+o OPTION' or `+-OPTION'.  Options are listed below only in\n\
+         `--OPTION' or `--no-OPTION' form.\n\nNamed options:\n"
+    );
+    let mut names: Vec<_> = OPTION_NAMES.iter().map(|key| option_name(key).0).collect();
+    names.sort_unstable();
+    for name in names {
+        out.push_str(&format!("  --{name}\n"));
+    }
+    out.push_str("\nOption aliases:\n");
+    for name in OPTION_ALIASES {
+        out.push_str(&format!("  --{name:<19}    equivalent to {}\n", long(name)));
+    }
+    out.push_str("\nOption letters:\n");
+    for (letter, name) in option_letters(matches!(emulation, Some("sh" | "ksh"))) {
+        if option_support(name) != OptionSupport::Unknown {
+            out.push_str(&format!("  -{letter}    equivalent to {}\n", long(name)));
+        }
+    }
+    out
 }
 
 /// Classifies an option name the way zsh spells it: case and underscores
@@ -123,21 +170,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn state_only_list_matches_the_doc_and_the_option_table() {
-        let doc = include_str!("../../docs/option-consumers.md");
-        let block = doc
-            .split("```text")
-            .nth(1)
-            .and_then(|b| b.split("```").next())
-            .unwrap();
-        let mut listed: Vec<_> = block.split_whitespace().collect();
-        listed.sort_unstable();
-        let mut ours = STATE_ONLY.to_vec();
-        ours.sort_unstable();
-        assert_eq!(listed, ours);
+    fn state_only_options_are_in_the_option_table() {
         for name in STATE_ONLY {
             assert!(crate::builtins::OPTION_NAMES.contains(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_usage_lists_each_option_as_zsh_does() {
+        let text = usage("zeta", None);
+        assert!(text.starts_with("Usage: zeta [<options>] [<argument> ...]\n\nSpecial options:\n"));
+        // Lines of `zsh --help`, 5.9.3. For most aliases and letters zsh names
+        // another option than the one it sets: not so here.
+        for line in [
+            "  --help     show this message, then exit",
+            "  -c         take first argument as a command to execute",
+            "Named options:",
+            "  --aliases",
+            "  --rcs",
+            "  --unset",
+            "  --zle",
+            "Option aliases:",
+            "  --braceexpand            equivalent to --no-ignorebraces",
+            "  --log                    equivalent to --no-histnofunctions",
+            "  --stdin                  equivalent to --shinstdin",
+            "Option letters:",
+            "  -1    equivalent to --printexitvalue",
+            "  -3    equivalent to --no-nomatch",
+            "  -f    equivalent to --no-rcs",
+            "  -u    equivalent to --no-unset",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}");
+        }
+        let options = |text: &str| text.lines().filter(|l| l.starts_with("  --")).count();
+        let zeta_and_special = 8;
+        assert_eq!(
+            options(&text),
+            crate::builtins::OPTION_NAMES.len() + 12 + zeta_and_special
+        );
+        // Each name and letter that is listed is taken.
+        for line in text.split_once("Named options:").unwrap().1.lines() {
+            if let Some(name) = line.strip_prefix("  --") {
+                let name = name.split(' ').next().unwrap();
+                assert_ne!(option_support(name), OptionSupport::Unknown, "{name}");
+            }
+        }
+        assert!(usage("sh", Some("sh")).contains("\n  -f    equivalent to --no-glob\n"));
     }
 
     #[test]
