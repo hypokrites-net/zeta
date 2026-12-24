@@ -368,6 +368,10 @@ mod editor {
 
     const LOOP: &str = "print u'':p; while :; do :; done; print N:$((1+1))";
 
+    fn quoted(text: &str) -> String {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+
     impl Terminal<'_> {
         /// Bind `^T` to a widget that is this function.
         fn widget(&mut self, body: &str) -> io::Result<()> {
@@ -648,6 +652,61 @@ mod editor {
     }
 
     #[test]
+    fn an_interrupt_ends_a_trap_and_the_line() {
+        session(&[], |terminal| {
+            terminal.line("TRAPUSR1() { eval $body; print N:$((1+1)) }")?;
+            for body in [
+                "print u'':p; while :; do :; done",
+                "print u'':p; read x",
+                "(print u'':p; while :; do :; done)",
+            ] {
+                terminal.line(&format!("body={}", quoted(body)))?;
+                terminal.typed("print Q:$((1+1))")?;
+                terminal.signal("USR1");
+                let mut text = terminal.interrupt()?;
+                terminal.line("kill -USR1 $$; print Q:$((1+1))")?;
+                text.push_str(&terminal.interrupt()?);
+                assert!(
+                    !text.contains("N:2") && !text.contains("Q:2"),
+                    "{body}: {text:?}"
+                );
+                assert_eq!(text.matches("st=1").count(), 2, "{body}: {text:?}");
+            }
+            terminal.line(&format!("f() {{ trap {} EXIT }}", quoted(LOOP)))?;
+            terminal.line("f; print Q:$((1+1))")?;
+            let text = terminal.interrupt()?;
+            assert!(!text.contains("Q:2") && text.ends_with("st=1"), "{text:?}");
+            // An INT trap waits until the other one has run.
+            terminal.line("body='print u\"\":p; repeat 100000; do :; done'")?;
+            terminal.line("TRAPINT() { print I:$((1+1)) }; kill -USR1 $$")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            let text = terminal.until("I:2")?;
+            assert!(text.contains("N:2"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn an_interrupt_does_not_keep_a_shell_from_its_exit() {
+        for exit in [
+            "exit 0",
+            "f() { exit 0 }; f",
+            "f() { trap $t EXIT; exit 0 }; f",
+        ] {
+            session(&[], |terminal| {
+                terminal.line(&format!("t={}", quoted(LOOP)))?;
+                if !exit.contains("trap") {
+                    terminal.line("trap $t EXIT")?;
+                }
+                terminal.line(exit)?;
+                terminal.until("u:p")?;
+                terminal.key("\x03")
+            });
+        }
+    }
+
+    #[test]
     fn a_paste_and_a_held_key_arrive_whole() {
         session(&[], |terminal| {
             let held = "x".repeat(1500);
@@ -800,6 +859,13 @@ mod editor {
             let text = terminal.until("J:2")?;
             assert!(!text.contains("suspended"), "{text:?}");
             terminal.line("m() { zle -M m:$((1+1)) }; zle -N m; bindkey ^B m")?;
+            // One that ends with other modes does not leave the editor deaf.
+            terminal.widget("print u'':p; stty icanon echo </dev/tty; LBUFFER+=$((1+1))")?;
+            terminal.typed("print R:")?;
+            terminal.keys("\x14")?;
+            terminal.until("u:p")?;
+            terminal.key("\r")?;
+            terminal.until("R:2")?;
             for stop in [
                 "stty icanon echo susp ^Z </dev/tty; echo u\"\":p; sleep 60",
                 "stty icanon echo </dev/tty; echo u\"\":p; kill -STOP $$; exit 3",
