@@ -1384,6 +1384,13 @@ impl Shell<'_> {
     ) -> Result<()> {
         if index.is_none()
             && !self.variables.contains_key(name)
+            && let Some(editor) = &mut self.editor
+            && editor.restore(name, None)
+        {
+            return Ok(());
+        }
+        if index.is_none()
+            && !self.variables.contains_key(name)
             && !self.scopes.iter().any(|scope| scope.contains_key(name))
         {
             let hidden = self
@@ -3533,7 +3540,12 @@ impl Shell<'_> {
             } else if tie.as_ref().is_some_and(|(scalar, _, _)| name == scalar) {
                 // The array definition supplies the new fields for the pair.
                 self.store_single(name, p)?;
-            } else {
+            } else if value.is_none()
+                || p.hide_special
+                || !crate::zle::Editor::has_parameter(name)
+                || self.editor.is_none()
+            {
+                // An empty line first would lose the editor's cursor.
                 self.store_param(name, p, fds)?;
             }
             // zsh makes the local copy of a special parameter read-only first.

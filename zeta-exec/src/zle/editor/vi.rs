@@ -2,7 +2,256 @@
 // Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::*;
 
+/// Whether a widget goes to another line, so that an operator takes whole lines.
+fn line_motion(w: &str) -> bool {
+    matches!(
+        w,
+        "beginning-of-buffer-or-history"
+            | "end-of-buffer-or-history"
+            | "up-line"
+            | "down-line"
+            | "up-line-or-history"
+            | "down-line-or-history"
+            | "up-line-or-search"
+            | "down-line-or-search"
+            | "vi-up-line-or-history"
+            | "vi-down-line-or-history"
+            | "vi-fetch-history"
+            | "vi-goto-mark-line"
+    )
+}
+
+/// Whether the key of a builtin widget gives an operator its range or a part
+/// of it.
+pub(in crate::zle) fn gives_range(w: &str) -> bool {
+    line_motion(w)
+        || super::motion::NAMES.contains(&w)
+        || w.starts_with("select-")
+        || w.starts_with("vi-find-")
+        || matches!(
+            w,
+            "vi-repeat-find"
+                | "vi-rev-repeat-find"
+                | "vi-goto-mark"
+                | "visual-mode"
+                | "visual-line-mode"
+                | "digit-argument"
+                | "neg-argument"
+                | "argument-base"
+                | "universal-argument"
+        )
+}
+
 impl Editor {
+    pub(super) fn set_mark(&mut self, at: usize) {
+        self.line.mark = at;
+        if let Some(motion) = &mut self.moving {
+            motion.marked = true;
+        }
+    }
+
+    /// The next widget gives the operator its range, as in zsh's getvirange.
+    pub(in crate::zle) fn begin_motion(&mut self) {
+        let Some(operator) = self.operator.take() else {
+            return;
+        };
+        let count = self.numeric;
+        if let (Some(n), _) | (None, Some(n)) = (count, operator.count) {
+            let times = count.and(operator.count).unwrap_or(1);
+            let total = n.saturating_mul(times).clamp(-1_000_000, 1_000_000);
+            self.numeric = Some(total);
+            if let Some(change) = &mut self.recording {
+                change.count = Some(total);
+            }
+        }
+        if count.is_none() {
+            self.last.clone_from(&operator.last);
+        }
+        self.moving = Some(Box::new(Motion {
+            operator,
+            from: self.line.clone(),
+            count,
+            marked: false,
+            lines: false,
+            reads: false,
+        }));
+    }
+
+    /// The widget `w` gave the range, or without one the operator's own key
+    /// did, typed again. The operator does its work, unless this failed.
+    pub(in crate::zle) fn end_motion(
+        &mut self,
+        w: Option<&str>,
+        ok: bool,
+        hook: &mut Hook,
+    ) -> bool {
+        let Some(motion) = self.moving.take() else {
+            return ok;
+        };
+        let Motion {
+            mut operator, from, ..
+        } = *motion;
+        if let Some(w) = w {
+            self.last = w.into();
+        }
+        if ok && self.prefix {
+            operator.last.clone_from(&self.last);
+            self.operator = Some(operator);
+            return true;
+        }
+        self.ran = Some(operator.widget.clone());
+        if self.line.event != from.event || self.line.text != from.text {
+            // It is no motion if it changes the line.
+            self.line = from;
+            return false;
+        }
+        let end = self.line.cursor;
+        let mark = std::mem::replace(&mut self.line.mark, from.mark);
+        let start = if motion.marked { mark } else { from.cursor };
+        let moved = end != from.cursor || start != end || w.is_none();
+        if !ok || !moved || from.text.is_empty() {
+            return false;
+        }
+        let whole = operator.whole.unwrap_or(motion.lines);
+        if !whole && matches!(operator.name.as_str(), "vi-indent" | "vi-unindent") {
+            self.line.cursor = from.cursor;
+            return false;
+        }
+        let mut range = start.min(end)..start.max(end);
+        if !whole && !range.is_empty() && from.text[range.end - 1] == '\n' {
+            range.end -= 1;
+        }
+        if whole && operator.name == "vi-yank" {
+            self.line.cursor = range.start;
+        }
+        let widget = std::mem::replace(&mut self.widget, operator.widget);
+        self.operate(&operator.name, range, whole, hook);
+        self.widget = widget;
+        true
+    }
+
+    /// The key of the operator typed again: that many whole lines.
+    pub(in crate::zle) fn operate_lines(&mut self, hook: &mut Hook) -> bool {
+        self.begin_motion();
+        if let Some(motion) = &mut self.moving {
+            motion.lines = true;
+        }
+        let count = self.numeric.unwrap_or(1);
+        let ok = count != 0 && self.count_lines(count.unsigned_abs(), count > 0);
+        self.end_motion(None, ok, hook)
+    }
+
+    fn count_lines(&mut self, count: u32, down: bool) -> bool {
+        let line = &mut self.line;
+        let from = line.cursor;
+        for step in 0..count {
+            let last = if down { line.text.len() } else { 0 };
+            if step > 0 && line.cursor == last {
+                line.cursor = from;
+                return false;
+            }
+            line.cursor = match (step, down) {
+                (0, true) => line.eol(line.cursor),
+                (0, false) => line.bol(line.cursor),
+                (_, true) => line.eol(line.cursor + 1),
+                (_, false) => line.bol(line.cursor - 1),
+            };
+        }
+        true
+    }
+
+    /// The builtin widget of a key after an operator.
+    pub(super) fn run_motion(&mut self, w: &str, args: &[Vec<u8>], cx: &mut Context<'_>) -> bool {
+        if self.operator.as_ref().is_some_and(|op| op.widget == w) {
+            return self.operate_lines(cx.hook);
+        }
+        self.begin_motion();
+        let ok = self.run_builtin(w, args, cx);
+        if self.pending.is_some()
+            && let Some(motion) = &mut self.moving
+        {
+            motion.reads = true;
+            return ok;
+        }
+        self.end_motion(Some(w), ok, cx.hook)
+    }
+
+    /// Run a builtin widget of a motion, which goes behind the last character
+    /// of the range. None if it does here what it does everywhere.
+    pub(super) fn go_over(&mut self, w: &str, words: &str) -> Option<bool> {
+        let count = self.count();
+        let negative = self.numeric.is_some_and(|n| n < 0);
+        let motion = self.moving.as_mut()?;
+        let lines = line_motion(w);
+        motion.lines |= lines;
+        let from = self.line.cursor;
+        Some(match w {
+            "visual-mode" | "visual-line-mode" => {
+                motion.operator.whole = Some(w == "visual-line-mode");
+                self.numeric = motion.count;
+                self.prefix = true;
+                true
+            }
+            "beginning-of-buffer-or-history" => {
+                let inside = self.line.bol(from) > 0;
+                if inside {
+                    self.line.cursor = 0;
+                }
+                inside
+            }
+            "end-of-buffer-or-history" => {
+                let len = self.line.text.len();
+                let inside = self.line.eol(from) < len;
+                if inside {
+                    self.line.cursor = len;
+                }
+                inside
+            }
+            "vi-fetch-history" => {
+                let last = motion.operator.count.is_none();
+                if last {
+                    self.line.cursor = self.line.bol(self.line.text.len());
+                }
+                last
+            }
+            "vi-goto-mark-line" => return None,
+            _ if lines => {
+                let down = w.contains("down") != (negative && w.ends_with("search"));
+                let reached = (0..count).all(|_| self.vertical(down));
+                self.clamp_vi();
+                if !reached && w.contains("-or-") {
+                    self.line.cursor = from;
+                }
+                if w.starts_with("vi-") {
+                    self.line.cursor = self.line.first_nonblank(self.line.cursor);
+                }
+                reached || w.starts_with("vi-")
+            }
+            _ if w.starts_with("select-") => {
+                let range = if w.ends_with("shell-word") && (negative || count == 0) {
+                    None
+                } else {
+                    self.word_object(w, if negative { 1 } else { count })
+                };
+                if let Some(range) = &range {
+                    self.set_mark(range.start);
+                    self.line.cursor = range.end;
+                }
+                range.is_some()
+            }
+            _ if super::motion::NAMES.contains(&w) => {
+                let column = matches!(
+                    w,
+                    "vi-goto-column" | "vi-beginning-of-line" | "vi-first-non-blank"
+                );
+                self.motion(w, words, if column { count.max(1) } else { count })
+            }
+            // The range is in this line of the history.
+            _ if w.contains("history") && !w.contains("incremental") => false,
+            _ => return None,
+        })
+    }
+
     pub(in crate::zle) fn clamp_vi(&mut self) {
         let l = &mut self.line;
         if self.map == "vicmd" && l.cursor == l.eol(l.cursor) && l.cursor > l.bol(l.cursor) {
@@ -81,7 +330,7 @@ impl Editor {
             self.begin_insert(hook);
         }
     }
-    pub(in crate::zle) fn literal(&mut self, w: &str, c: char, hook: &mut Hook) -> bool {
+    pub(in crate::zle) fn literal(&mut self, w: &str, c: char) -> bool {
         let l = &mut self.line;
         let p = l.cursor;
         let n = self.count();
@@ -194,18 +443,8 @@ impl Editor {
                 } else {
                     i
                 };
+                l.cursor += usize::from(forward && self.moving.is_some());
                 self.last_find = Some((w.into(), c));
-                if let Some(op) = self.find_operator.take() {
-                    let end = self.line.cursor;
-                    self.operate(
-                        &op,
-                        p.min(end)..(p.max(end) + usize::from(forward)).min(self.line.text.len()),
-                        false,
-                        hook,
-                    );
-                    self.clamp_vi();
-                    self.last = op;
-                }
             }
         }
         true

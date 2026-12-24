@@ -3333,6 +3333,28 @@ mod options;
 #[path = "../tests/compctl_differential.rs"]
 mod compctl_differential;
 
+/// `P` counts from the start of $PREDISPLAY, other highlights from the line's.
+#[test]
+fn what_stands_before_the_line_is_shown_and_highlighted() {
+    let mut s = session();
+    let setup = r#"PS1='> '; zle -N a; bindkey '^Y' a
+        a() { PREDISPLAY=$'ab\ncd: ' POSTDISPLAY=' z'
+            region_highlight=("P0 2 bold" "0 1 underline" "P3 5 standout") }"#;
+    eval(&mut s, setup);
+    let mut t = Scripted::default();
+    t.keys(b"one two");
+    t.events.push_back(Input::Timeout);
+    t.keys(b"\x19");
+    t.events.push_back(Input::Timeout);
+    s.edit(&mut t).unwrap();
+    let output = String::from_utf8_lossy(&t.output);
+    let plain = without_attributes(&t.output);
+    assert!(plain.contains("cd: one two z"), "{output:?}");
+    for part in ["\x1b[1mab", "\x1b[7mcd", "\x1b[4mo\x1b[0mne two z"] {
+        assert!(output.contains(part), "{part:?} in {output:?}");
+    }
+}
+
 /// What the user's widgets draw, in the order that zsh 5.9.3 shows it.
 #[test]
 fn a_prompt_shows_the_keymap_at_once() {

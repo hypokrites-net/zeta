@@ -22,11 +22,14 @@ set up its functions, widgets and hooks. Those with "used" in the table were als
 | [zsh-completions](https://github.com/zsh-users/zsh-completions) | used: Tab completes with one of its functions |
 | [zsh-history-substring-search](https://github.com/zsh-users/zsh-history-substring-search) | used: a key finds an older command |
 | plugins laid out as for Oh My Zsh, `plugins/NAME/NAME.plugin.zsh` | used, with two made-up plugins. Oh My Zsh itself was not tried |
-| [zaw](https://github.com/zsh-users/zaw) | loads and sets up |
+| [zaw](https://github.com/zsh-users/zaw) | used on Linux: a key lists the history, and typing narrows the list |
 | [fizsh](https://github.com/zsh-users/fizsh) | loads and sets up |
 | [antigen](https://github.com/zsh-users/antigen) | loads and tells its version. Fetching plugins with it was not tried |
-| [Powerline](https://github.com/powerline/powerline)'s file for zsh | loads and sets up. Its program that draws the prompt was not tried |
+| [Powerline](https://github.com/powerline/powerline)'s file for zsh | used on Linux: its program draws the prompt, and the sign for the vi mode follows the keymap |
 | zsh-apple-touchbar | not tried, it needs macOS |
+
+In vi mode a prompt can show the mode with `zle-keymap-select`, alone or through `add-zle-hook-widget`. That was tried with
+the first, the second and the fourth plugin of the table loaded together.
 
 Other plugins were not tried. One that needs a compiled module of its own (`.so`) cannot work.
 

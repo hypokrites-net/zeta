@@ -2,8 +2,40 @@
 // Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::*;
 
+/// The widgets that only move the cursor.
+pub(super) const NAMES: [&str; 24] = [
+    "backward-char",
+    "backward-word",
+    "beginning-of-line",
+    "emacs-backward-word",
+    "emacs-forward-word",
+    "end-of-line",
+    "forward-char",
+    "forward-word",
+    "vi-backward-blank-word",
+    "vi-backward-blank-word-end",
+    "vi-backward-char",
+    "vi-backward-word",
+    "vi-backward-word-end",
+    "vi-beginning-of-line",
+    "vi-digit-or-beginning-of-line",
+    "vi-end-of-line",
+    "vi-first-non-blank",
+    "vi-forward-blank-word",
+    "vi-forward-blank-word-end",
+    "vi-forward-char",
+    "vi-forward-word",
+    "vi-forward-word-end",
+    "vi-goto-column",
+    "vi-match-bracket",
+];
+
 impl Editor {
-    pub(super) fn motion(&mut self, w: &str, words: &str, count: usize, operator: bool) -> bool {
+    pub(super) fn motion(&mut self, w: &str, words: &str, count: usize) -> bool {
+        let operator = self.moving.is_some();
+        // A change leaves the blanks after the last word.
+        let change = self.moving.as_ref().map(|motion| &motion.operator.name);
+        let change = change.is_some_and(|name| name == "vi-change");
         let l = &mut self.line;
         let mut p = l.cursor;
         let len = l.text.len();
@@ -20,6 +52,7 @@ impl Editor {
         };
         let word = |c: char| super::words::is_word(c, words);
         let negative = self.numeric.is_some_and(|n| n < 0);
+        let mut range = None;
         if w == "vi-end-of-line" {
             if negative || count == 0 {
                 return false;
@@ -41,7 +74,8 @@ impl Editor {
             };
             return true;
         }
-        for _ in 0..count {
+        for step in 1..=count {
+            let short = change && step == count;
             match w {
                 "backward-char" => p = l.backward(p, 1, self.combining),
                 "forward-char" => p = l.forward(p, 1, self.combining),
@@ -84,7 +118,7 @@ impl Editor {
                     while p < len && word(l.text[p]) {
                         p += 1;
                     }
-                    while p < len && !word(l.text[p]) {
+                    while !short && p < len && !word(l.text[p]) {
                         p += 1;
                     }
                 }
@@ -92,7 +126,7 @@ impl Editor {
                     while p < len && !word(l.text[p]) {
                         p += 1;
                     }
-                    while p < len && word(l.text[p]) {
+                    while !short && p < len && word(l.text[p]) {
                         p += 1;
                     }
                 }
@@ -114,7 +148,7 @@ impl Editor {
                             p += 1;
                         }
                         let mut newlines = usize::from(l.text.get(p) == Some(&'\n'));
-                        while p < len && newlines < 2 && l.text[p].is_whitespace() {
+                        while !short && p < len && newlines < 2 && l.text[p].is_whitespace() {
                             p += 1;
                             newlines += usize::from(l.text.get(p) == Some(&'\n'));
                         }
@@ -174,7 +208,10 @@ impl Editor {
                     p = p.saturating_sub(1);
                 }
                 "vi-match-bracket" => {
-                    let Some(at) = (p..l.eol(p)).find(|i| "()[]{}".contains(l.text[*i])) else {
+                    let behind = p > 0 && l.text.get(p).is_none_or(|c| *c == '\n');
+                    let from = p - usize::from(behind);
+                    let bracket = |i: &usize| "()[]{}".contains(l.text[*i]);
+                    let Some(at) = (from..l.eol(from)).find(bracket) else {
                         return false;
                     };
                     let c = l.text[at];
@@ -203,11 +240,22 @@ impl Editor {
                             }
                         }
                     }
+                    if operator && n.is_multiple_of(2) {
+                        p += 1;
+                    } else if operator {
+                        range = Some(from + 1);
+                    }
                 }
                 _ => return false,
             }
         }
+        if operator && w.ends_with("word-end") && w.contains("forward") {
+            p = (p + 1).min(len);
+        }
         l.cursor = p;
+        if let Some(mark) = range {
+            self.set_mark(mark);
+        }
         true
     }
 }

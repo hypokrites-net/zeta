@@ -5,6 +5,10 @@ use super::editor::Line;
 #[derive(Clone)]
 pub(super) struct Change {
     pub event: usize,
+    /// Its place in $UNDO_CHANGE_NO.
+    pub number: usize,
+    /// It is undone together with the one before it.
+    pub joined: bool,
     offset: usize,
     removed: Vec<char>,
     inserted: Vec<char>,
@@ -30,6 +34,8 @@ impl Change {
             .count();
         Some(Self {
             event: old.event,
+            number: 1,
+            joined: false,
             offset,
             removed: old.text[offset..old.text.len() - suffix].to_vec(),
             inserted: new.text[offset..new.text.len() - suffix].to_vec(),

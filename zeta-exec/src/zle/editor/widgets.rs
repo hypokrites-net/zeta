@@ -64,6 +64,9 @@ impl Editor {
             });
             return true;
         }
+        if self.operator.is_some() && self.dispatch == Dispatch::Key {
+            return self.run_motion(w, args, cx);
+        }
         let negative = self.numeric.is_some_and(|n| n < 0);
         let w = if negative {
             match w {
@@ -116,94 +119,10 @@ impl Editor {
         {
             self.goal_col = None;
         }
-        if let Some((op, m)) = self.operator.take() {
-            // The widget that gives the range has run when the operator goes on.
-            self.last = if w == op {
-                std::mem::take(&mut self.operator_last)
-            } else {
-                w.into()
-            };
-            self.ran = Some(op.clone());
-            let count = n.saturating_mul(m).min(1_000_000);
-            if let Some(change) = &mut self.recording
-                && (self.numeric.is_some() || m != 1)
-            {
-                change.count = Some(count as i32);
-            }
-            if matches!(w, "visual-mode" | "visual-line-mode") {
-                self.force_line = Some(w == "visual-line-mode");
-                self.operator = Some((op, m));
-                self.ran = None;
-                return true;
-            }
-            if w.starts_with("vi-find-") {
-                self.pending = Some(w.into());
-                self.find_operator = Some(op);
-                self.numeric = Some(count as i32);
-                self.ran = None;
-                return true;
-            }
-            let line_motion = w == op
-                || matches!(
-                    w,
-                    "down-line-or-history"
-                        | "up-line-or-history"
-                        | "down-line"
-                        | "up-line"
-                        | "vi-up-line-or-history"
-                        | "vi-down-line-or-history"
-                );
-            let whole = self.force_line.take().unwrap_or(line_motion);
-            if !whole && matches!(op.as_str(), "vi-indent" | "vi-unindent") {
-                return false;
-            }
-            if w.starts_with("select-") {
-                let Some(range) = self.word_object(w, count) else {
-                    return false;
-                };
-                self.operate(&op, range, whole, cx.hook);
-                self.clamp_vi();
-                return true;
-            }
-            if line_motion && w != op {
-                for _ in 0..count {
-                    if !self.vertical(w.contains("down")) {
-                        break;
-                    }
-                }
-                self.clamp_vi();
-            } else if w == op {
-                for _ in 1..count {
-                    if !self.vertical(true) {
-                        break;
-                    }
-                }
-            } else if !self.motion(w, words, count, true) {
-                return false;
-            }
-            let mut end = self.line.cursor;
-            if w.starts_with("vi-") && w.ends_with("line-or-history") {
-                end = self.line.first_nonblank(end);
-            }
-            if op == "vi-change"
-                && matches!(w, "vi-forward-word" | "vi-forward-blank-word")
-                && p < len
-                && !self.line.text[p].is_whitespace()
-            {
-                while end > p + 1 && self.line.text[end - 1].is_whitespace() {
-                    end -= 1;
-                }
-            }
-            let inclusive = w.contains("word-end") || w == "vi-match-bracket";
-            let mut range = p.min(end)..(p.max(end) + usize::from(inclusive)).min(len);
-            if !whole && !range.is_empty() && self.line.text[range.end - 1] == '\n' {
-                range.end -= 1;
-            }
-            if whole && op == "vi-yank" {
-                self.line.cursor = range.start;
-            }
-            self.operate(&op, range, whole, cx.hook);
-            return true;
+        if self.moving.is_some()
+            && let Some(ok) = self.go_over(w, words)
+        {
+            return ok;
         }
         if n == 0
             && matches!(
@@ -235,7 +154,7 @@ impl Editor {
                 w,
                 "vi-goto-column" | "vi-beginning-of-line" | "vi-first-non-blank"
             ))
-            && self.motion(w, words, n.max(1), false)
+            && self.motion(w, words, n.max(1))
         {
             return true;
         }
@@ -391,7 +310,7 @@ impl Editor {
             "redisplay" => self.redraw = true,
             "set-mark-command" => {
                 if !negative {
-                    self.line.mark = p;
+                    self.set_mark(p);
                 }
                 self.visual = (!negative).then_some(false);
             }
@@ -419,7 +338,8 @@ impl Editor {
             }
             "exchange-point-and-mark" => {
                 if self.numeric != Some(0) {
-                    std::mem::swap(&mut self.line.cursor, &mut self.line.mark);
+                    let mark = std::mem::replace(&mut self.line.cursor, self.line.mark);
+                    self.set_mark(mark);
                 }
                 if !negative {
                     self.visual = Some(false);
@@ -435,12 +355,10 @@ impl Editor {
                 else {
                     return false;
                 };
-                if let Some(base) = self.base.take() {
-                    self.remember(base);
-                    self.base = Some(self.line.clone());
-                }
-                while self.undo.len() > target {
-                    let change = self.undo.last().unwrap();
+                self.settle();
+                while let Some(change) = self.undo.last()
+                    && change.number > target
+                {
                     if change.event != self.line.event || !change.apply(&mut self.line, false) {
                         return false;
                     }
@@ -452,36 +370,45 @@ impl Editor {
                 }
             }
             "undo" | "redo" => {
+                self.settle();
                 let redo = w == "redo";
-                let stack = if redo { &mut self.redo } else { &mut self.undo };
-                let Some(change) = stack.last() else {
-                    return false;
-                };
-                if change.event != self.line.event {
-                    let (event, cursor) = (change.event, change.cursor(!redo));
-                    let found = self.visit(h, event, cx.hook);
-                    self.line.cursor = cursor.min(self.line.text.len());
-                    return found;
-                }
-                if !change.apply(&mut self.line, redo) {
-                    return false;
-                }
-                let change = stack.pop().unwrap();
-                if redo {
-                    self.undo.push(change);
-                } else {
-                    self.redo.push(change);
+                loop {
+                    let stack = if redo { &mut self.redo } else { &mut self.undo };
+                    let Some(change) = stack.last() else {
+                        return false;
+                    };
+                    if change.event != self.line.event {
+                        let (event, cursor) = (change.event, change.cursor(!redo));
+                        let found = self.visit(h, event, cx.hook);
+                        self.line.cursor = cursor.min(self.line.text.len());
+                        return found;
+                    }
+                    if !change.apply(&mut self.line, redo) {
+                        return false;
+                    }
+                    let change = stack.pop().unwrap();
+                    let joined = if redo {
+                        self.undo.push(change);
+                        self.redo.last().is_some_and(|next| next.joined)
+                    } else {
+                        let joined = change.joined;
+                        self.redo.push(change);
+                        joined
+                    };
+                    if !joined {
+                        break;
+                    }
                 }
                 if self.base.is_some() {
                     self.base = Some(self.line.clone());
                 }
             }
             "split-undo" => {
-                if let Some(old) = self.vi_group.replace(self.line.clone()) {
-                    self.undo.truncate(self.vi_undo_start);
-                    self.remember(old);
-                    self.vi_undo_start = self.undo.len();
+                if self.vi_start.is_some() {
+                    self.join_changes();
+                    self.vi_start = Some(self.changes);
                 }
+                self.settle();
             }
             "kill-region" | "copy-region-as-kill" => {
                 self.cut(self.region(), true, false, w.starts_with("copy"))
@@ -646,7 +573,6 @@ impl Editor {
                     },
                     words,
                     n,
-                    true,
                 );
                 let end = self.line.cursor;
                 self.line.cursor = p;
@@ -673,7 +599,7 @@ impl Editor {
                 }
             }
             "up-case-word" | "down-case-word" | "capitalize-word" => {
-                self.motion("emacs-forward-word", words, n, true);
+                self.motion("emacs-forward-word", words, n);
                 let end = self.line.cursor;
                 let mut first = true;
                 let s = self.line.text[p..end]
@@ -952,23 +878,14 @@ impl Editor {
                 if self.map == "vicmd" {
                     return false;
                 }
-                let typed = self.line.clone();
                 self.select_keymap("vicmd", cx.hook);
                 self.overwrite = false;
-                if let Some(old) = self.vi_group.take() {
-                    self.undo.truncate(self.vi_undo_start);
-                    self.undo.extend(Change::between(&old, &typed));
-                }
-                // What the hook did to the line is a change of its own.
-                self.undo.extend(Change::between(&typed, &self.line));
+                self.join_changes();
                 let p = self.line.cursor;
                 if p > self.line.bol(p) {
                     self.line.cursor = self.line.backward(p, 1, self.combining);
                 }
                 self.visual = None;
-                if let Some(base) = &mut self.base {
-                    base.clone_from(&self.line);
-                }
             }
             "vi-insert" | "vi-add-next" | "vi-insert-bol" | "vi-add-eol" | "vi-replace" => {
                 self.line.cursor = match w {
@@ -1044,8 +961,18 @@ impl Editor {
                     };
                     self.operate(w, range, linewise, cx.hook);
                 } else {
-                    self.operator_last.clone_from(&self.last);
-                    self.operator = Some((w.into(), n));
+                    let widget = if self.widget.is_empty() {
+                        w
+                    } else {
+                        &self.widget
+                    };
+                    self.operator = Some(Operator {
+                        name: w.into(),
+                        widget: widget.into(),
+                        last: self.last.clone(),
+                        count: self.numeric,
+                        whole: None,
+                    });
                 }
             }
             "visual-mode" | "visual-line-mode" => {
@@ -1110,7 +1037,7 @@ impl Editor {
                         find.replace("prev", "next")
                     };
                 }
-                return self.literal(&find, c, cx.hook);
+                return self.literal(&find, c);
             }
             "vi-replace-chars" if negative || n == 0 => return false,
             "vi-replace-chars" if self.visual.is_none() && p + n > eol && !self.replaying => {
@@ -1129,17 +1056,6 @@ impl Editor {
             | "vi-find-prev-char-skip"
             | "delete-to-char"
             | "zap-to-char" => {
-                // zle -U supplies a literal synchronously to nested widgets.
-                if let Some(keys) = self.pushed_keys.last_mut()
-                    && let Ok(text) = std::str::from_utf8(keys)
-                    && let Some(c) = text.chars().next()
-                {
-                    keys.drain(..c.len_utf8());
-                    if keys.is_empty() {
-                        self.pushed_keys.pop();
-                    }
-                    return self.literal(w, c, cx.hook);
-                }
                 self.pending = Some(w.into());
             }
             "execute-last-named-cmd" if self.last_named.is_empty() => {}

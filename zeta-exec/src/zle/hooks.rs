@@ -268,8 +268,8 @@ impl Shell<'_> {
         self.select_keymap(&search.map, fds);
         let editor = self.editor.as_mut().unwrap();
         editor.last = search.widget;
-        editor.searched_status = if accept { i32::from(search.failed) } else { 3 };
-        editor.searched_status
+        editor.read_status = if accept { i32::from(search.failed) } else { 3 };
+        editor.read_status
     }
 
     /// The same for the text after `/` and `?` in vi command mode.
@@ -306,7 +306,7 @@ impl Shell<'_> {
                     });
                 let editor = self.editor.as_mut().unwrap();
                 editor.last = search.widget;
-                editor.searched_status = i32::from(!found);
+                editor.read_status = i32::from(!found);
                 return SearchStep {
                     ring: !found,
                     end: SearchEnd::Taken,
@@ -377,11 +377,11 @@ impl Shell<'_> {
 
     /// A widget began a search: it goes on when the search is over.
     pub(super) fn search_in_widget(&mut self, fds: &Descriptors) -> Result<i32> {
-        self.read_keys(fds, |editor| editor.search.is_none())?;
+        self.read_keys(false, fds, |editor| editor.search.is_none())?;
         let editor = self.editor.as_mut().unwrap();
-        if editor.searched_status < 0 {
+        if editor.read_status < 0 {
             // ^C ends the widget too.
-            editor.searched_status = 0;
+            editor.read_status = 0;
             self.interrupt_key(fds);
             return Ok(1);
         }
@@ -394,6 +394,6 @@ impl Shell<'_> {
             }
             return Ok(1);
         }
-        Ok(editor.searched_status)
+        Ok(editor.read_status)
     }
 }

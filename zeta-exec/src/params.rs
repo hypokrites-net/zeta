@@ -1249,6 +1249,8 @@ enum Special {
     Argv(Arc<Vec<Vec<u8>>>),
     HistorySize(usize),
     Identity(u32),
+    /// Of the line editor. None if it was not set.
+    Editor(Option<Data>),
 }
 
 /// The 15 bits returned by RANDOM on the Linux reference host come from
@@ -1619,6 +1621,11 @@ impl Shell<'_> {
                 p.data.clone()
             });
         }
+        if name == "UNDO_CHANGE_NO"
+            && let Some(editor) = &mut self.editor
+        {
+            editor.settle();
+        }
         if let Some(editor) = &self.editor {
             if let Some(p) = editor.parameter(name) {
                 return computed(p.data);
@@ -1846,7 +1853,12 @@ impl Shell<'_> {
                     "OLDPWD" => Some(Special::OldPwd(self.old_cwd.clone())),
                     "argv" => Some(Special::Argv(self.positional.clone())),
                     "HISTSIZE" => Some(Special::HistorySize(self.history.settings.size)),
-                    _ => self.saved_identity(name).map(Special::Identity),
+                    _ => match &self.editor {
+                        Some(editor) if crate::zle::Editor::has_parameter(name) => {
+                            Some(Special::Editor(editor.parameter(name).map(|p| p.data)))
+                        }
+                        _ => self.saved_identity(name).map(Special::Identity),
+                    },
                 }
             },
             private: false,
@@ -1867,8 +1879,15 @@ impl Shell<'_> {
         }
         let mut saved = self.snapshot(name);
         let readonly = saved.parameter.as_ref().is_some_and(|p| p.readonly);
+        let editor = self.editor.as_ref();
         saved.special = match saved.special {
             other if matches!(scope, BindingScope::Hidden) => other,
+            Some(Special::Editor(_))
+                if matches!(scope, BindingScope::Local)
+                    && editor.is_some_and(|editor| editor.scope == self.scopes.len()) =>
+            {
+                None
+            }
             Some(Special::Random(_)) => {
                 if readonly && matches!(scope, BindingScope::Prefix) {
                     None
@@ -1944,6 +1963,11 @@ impl Shell<'_> {
             Some(Special::HistorySize(size)) => {
                 self.history.settings.size = size;
                 self.history.resize();
+            }
+            Some(Special::Editor(value)) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.restore(&storage, value.as_ref());
+                }
             }
             Some(Special::HiddenPath | Special::Identity(_)) | None => {}
         }

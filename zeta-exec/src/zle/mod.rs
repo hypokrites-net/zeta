@@ -337,7 +337,9 @@ impl Redisplay {
             }
             status.push_str(&e.shown_list);
         }
-        let mut buffer = e.line.text.clone();
+        let mut buffer: Vec<_> = e.predisplay.chars().collect();
+        let cursor = buffer.len() + e.line.cursor;
+        buffer.extend(&e.line.text);
         buffer.extend(e.postdisplay.chars());
         Self {
             context: None,
@@ -350,7 +352,7 @@ impl Redisplay {
             listing,
             status,
             buffer,
-            cursor: e.line.cursor,
+            cursor,
             regions: e.highlights(&palette),
             hlgroups,
             palette,
@@ -1844,6 +1846,8 @@ impl Shell<'_> {
         self.editor.as_mut().unwrap().combining = combining;
         let widget = &mut self.editor.as_mut().unwrap().widget;
         let previous = names.then(|| std::mem::replace(widget, w.into()));
+        let scope = self.scopes.len() + 1;
+        let scope = std::mem::replace(&mut self.editor.as_mut().unwrap().scope, scope);
         let function = self.widgets.get(w).cloned();
         let missing = function
             .as_ref()
@@ -1872,8 +1876,10 @@ impl Shell<'_> {
             self.editor.as_mut().unwrap().message = format!("No such widget `{}'", nice_text(w));
             Ok(1)
         };
+        let editor = self.editor.as_mut().unwrap();
+        editor.scope = scope;
         if let Some(previous) = previous {
-            self.editor.as_mut().unwrap().widget = previous;
+            editor.widget = previous;
         }
         result
     }
@@ -1901,9 +1907,15 @@ impl Shell<'_> {
         self.editor.as_mut().unwrap().shown_list = out;
     }
 
-    /// Read and run keys inside a widget until `done`. Edits on either side of
-    /// the inner loop must not duplicate its undo entries.
-    fn read_keys(&mut self, fds: &Descriptors, done: impl Fn(&Editor) -> bool) -> Result<()> {
+    /// Read and run keys inside a widget until `done`. `within`: what they do is
+    /// a part of the widget. Otherwise edits on either side of the inner loop
+    /// must not duplicate its undo entries.
+    fn read_keys(
+        &mut self,
+        within: bool,
+        fds: &Descriptors,
+        done: impl Fn(&Editor) -> bool,
+    ) -> Result<()> {
         let output = self.widget_refresh.clone();
         let mut term = Nested(output.clone());
         let mut decoder = Decoder::default();
@@ -1913,7 +1925,9 @@ impl Shell<'_> {
             .unwrap_or(40);
         let wait = (wait > 0).then(|| Duration::from_millis(u64::from(wait) * 10));
         let e = self.editor.as_mut().unwrap();
-        if let Some(old) = e.base.take() {
+        let outside = std::mem::replace(&mut e.within, within);
+        let mut base = e.base.take();
+        if !within && let Some(old) = base.take() {
             e.remember(old);
         }
         let dispatch = std::mem::replace(&mut e.dispatch, Dispatch::Key);
@@ -1948,12 +1962,72 @@ impl Shell<'_> {
         self.vared_interrupted = interrupted;
         let e = self.editor.as_mut().unwrap();
         e.dispatch = dispatch;
+        e.within = outside;
         e.key_ran = true;
-        e.base = Some(e.line.clone());
+        e.base = base.or_else(|| Some(e.line.clone()));
         if decoder.queued() > 0 {
             e.pushed_keys.push(decoder.take_queue());
         }
         result
+    }
+
+    /// A widget of the user called one that goes on with the next keys: an
+    /// operator reads its motion, and others a character.
+    fn keys_in_widget(&mut self, fds: &Descriptors) -> Result<i32> {
+        let e = self.editor.as_mut().unwrap();
+        let (last, numeric) = (e.last.clone(), e.numeric);
+        let operator = e.operator.is_some();
+        // The user's widget can itself be a motion.
+        let mut outer = None;
+        if operator {
+            outer = e.moving.take();
+            e.numeric = None;
+        }
+        e.read_status = 1;
+        let done = |e: &Editor| e.pending.is_none() && e.operator.is_none();
+        let result = self.read_keys(true, fds, done);
+        let e = self.editor.as_mut().unwrap();
+        (e.last, e.numeric) = (last, numeric);
+        if operator {
+            e.moving = outer;
+        }
+        // There may have been no more keys.
+        (e.pending, e.operator) = (None, None);
+        let status = e.read_status;
+        match e.result {
+            Outcome::Eof => e.result = Outcome::Editing,
+            Outcome::Interrupt => {
+                e.result = Outcome::Editing;
+                self.interrupt_key(fds);
+            }
+            _ => {}
+        }
+        result.map(|()| status)
+    }
+
+    /// Run the widget of a key. After an operator it gives the range.
+    fn run_key(&mut self, w: &str, fds: &Descriptors) -> Result<i32> {
+        let Some(operator) = &self.editor.as_ref().unwrap().operator else {
+            return self.invoke(w, &[], fds);
+        };
+        if operator.widget == w {
+            let ok = self.with_hooks(fds, |e, _, hook| e.operate_lines(hook));
+            return Ok(i32::from(!ok));
+        }
+        let builtin = !self.widgets.contains_key(w) && !self.completion_widgets.contains_key(w);
+        let range = !builtin || self.builtin_widget(w).is_some_and(editor::gives_range);
+        if builtin && range {
+            return self.invoke(w, &[], fds);
+        }
+        self.editor.as_mut().unwrap().begin_motion();
+        // Any other builtin widget is no motion, and zsh undoes what it does.
+        let status = match range.then(|| self.invoke(w, &[], fds)) {
+            Some(Ok(status)) => status,
+            Some(Err(error)) => self.report(error, fds, None),
+            None => 1,
+        };
+        let ok = self.with_hooks(fds, |e, _, hook| e.end_motion(Some(w), status == 0, hook));
+        Ok(i32::from(!ok))
     }
 
     fn recursive_edit(&mut self, fds: &Descriptors) -> Result<i32> {
@@ -1962,7 +2036,7 @@ impl Shell<'_> {
             return Ok(1);
         }
         e.recursion += 1;
-        let result = self.read_keys(fds, |_| false);
+        let result = self.read_keys(false, fds, |_| false);
         let e = self.editor.as_mut().unwrap();
         e.recursion -= 1;
         let interrupted = e.result == Outcome::Interrupt;
@@ -2378,6 +2452,11 @@ impl Shell<'_> {
         } else {
             let words = self.setting("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>");
             let extended_glob = self.options.contains("extendedglob");
+            let editor = self.editor.as_mut().unwrap();
+            let in_widget = editor.dispatch != Dispatch::Key;
+            if in_widget {
+                editor.record_called(w);
+            }
             let ok = self.with_hooks(fds, |editor, history, hook| {
                 let mut cx = Context {
                     history,
@@ -2388,8 +2467,13 @@ impl Shell<'_> {
                 editor.run_builtin(w, args, &mut cx)
             });
             let editor = self.editor.as_ref().unwrap();
+            if in_widget
+                && (editor.pending.is_some() || editor.operator.is_some())
+                && (!editor.pushed_keys.is_empty() || self.reads_keys())
+            {
+                return self.keys_in_widget(fds);
+            }
             if let Some(search) = &editor.search {
-                let in_widget = editor.dispatch != Dispatch::Key;
                 if !search.vi {
                     self.call_hook("zle-isearch-update", None, fds);
                 }
@@ -2652,6 +2736,11 @@ fn perform<T: Terminal>(
     if let Some(w) = e.pending.clone() {
         if let Input::Byte(b) = decoder.raw(t, None)? {
             shell.editor.as_mut().unwrap().key_arrived();
+            if b == 3 && !t.interrupts() && !w.ends_with("quoted-insert") {
+                let input = (&mut *decoder, wait);
+                shell.run_traps(fds, t, &mut paint, input, |sh| sh.interrupt_key(fds));
+                return Ok(true);
+            }
             let bytes = decoder.character(t, b, wait)?;
             let c = String::from_utf8_lossy(&bytes)
                 .chars()
@@ -2667,11 +2756,19 @@ fn perform<T: Terminal>(
                 }
                 shell.editor.as_mut().unwrap().widget = widget;
             }
+            // In these two a key that leaves insert mode is not the character.
+            let stops = (w.starts_with("vi-find-") || w == "vi-replace-chars")
+                && shell.keymaps.get("main").and_then(|map| map.get(&bytes[..1])).is_some_and(
+                    |key| matches!(key, Binding::Widget(w) if matches!(w.as_str(), "send-break" | "vi-cmd-mode")),
+                );
             let e = shell.editor.as_mut().unwrap();
             e.record_literal(&bytes);
             let run = |sh: &mut Shell<'_>| {
                 sh.with_hooks(fds, |e, _, hook| {
-                    let ok = e.literal(&w, c, hook);
+                    let mut ok = !stops && e.literal(&w, c);
+                    if e.moving.as_ref().is_some_and(|motion| motion.reads) {
+                        ok = e.end_motion(Some(&w), ok, hook);
+                    }
                     e.finish_change(ok);
                     ok
                 })
@@ -2679,11 +2776,17 @@ fn perform<T: Terminal>(
             let input = Some((&mut *decoder, wait));
             let ok = shell.with_terminal(run, fds, t, &mut paint, input);
             let e = shell.editor.as_mut().unwrap();
-            if !ok {
-                bell(t)?;
+            e.read_status = i32::from(!ok);
+            if !e.within {
+                if !ok {
+                    bell(t)?;
+                }
+                e.remember(old);
             }
-            e.remember(old);
             e.numeric = None;
+            if let Some(operator) = e.ran.take() {
+                e.last = operator;
+            }
         } else {
             shell.editor.as_mut().unwrap().result = Outcome::Eof;
         }
@@ -2976,14 +3079,14 @@ fn perform<T: Terminal>(
                     if sh.editor.as_ref().unwrap().deferred_paint {
                         sh.paint_pending_redisplay()?;
                     }
-                    sh.invoke(&w, &[], fds)
+                    sh.run_key(&w, fds)
                 },
                 t,
                 &mut paint,
                 Some((&mut *decoder, wait)),
             )
         } else {
-            shell.invoke(&w, &[], fds)
+            shell.run_key(&w, fds)
         };
         let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
         if matches!(
@@ -2992,8 +3095,10 @@ fn perform<T: Terminal>(
         ) {
             shell.jump = None;
         }
-        shell.editor.as_mut().unwrap().finish_change(code == 0);
-        if std::mem::take(&mut shell.editor.as_mut().unwrap().bell_requested) || code != 0 {
+        let e = shell.editor.as_mut().unwrap();
+        e.finish_change(code == 0);
+        e.read_status = i32::from(code != 0);
+        if std::mem::take(&mut e.bell_requested) || code != 0 && !e.within {
             bell(t)?;
         }
     }
@@ -3007,7 +3112,8 @@ fn perform<T: Terminal>(
     }
     // undo N or UNDO_CHANGE_NO may have recorded part of the edit already.
     let old = e.base.take().unwrap_or(old);
-    if !matches!(w.trim_start_matches('.'), "undo" | "redo" | "vi-cmd-mode") {
+    // Inside a widget of the user it is a part of what that one does.
+    if !e.within {
         e.remember(old);
     }
     if !std::mem::take(&mut e.prefix) && e.pending.is_none() {

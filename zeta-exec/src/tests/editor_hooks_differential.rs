@@ -1,13 +1,18 @@
 //! The widgets the editor calls by itself, `zle-keymap-select` and its like,
-//! against zsh 5.9.3: when each runs, and what it sees.
-//! `editor_hooks_5_9_3.txt` has blocks: a name after `#`, what is run before
-//! after `:`, the keys that are typed at once after `>`, and after `=` what
-//! the widgets of that release wrote.
+//! against zsh 5.9.3: when each runs, and what it sees. And the operators of
+//! vi with motions, some of them the user's, and widgets that read keys.
+//! `editor_hooks_5_9_3.txt` and `editor_motions_5_9_3.txt` have blocks: a name
+//! after `#`, what is run before after `:`, the keys that are typed at once
+//! after `>`, and after `=` what the widgets of that release wrote.
 //! To check the recorded text, compile this file with rustc --edition=2024
 //! and run the binary with ZETA_ORACLE_ZSH naming a zsh 5.9.3.
 //! Only that standalone checker starts processes.
 
-const CASES: &str = include_str!("editor_hooks_5_9_3.txt");
+const CASES: &str = concat!(
+    include_str!("editor_hooks_5_9_3.txt"),
+    "\n",
+    include_str!("editor_motions_5_9_3.txt")
+);
 const COMMON: &str = r###"
 unsetopt beep listbeep; PS1='' PS2='' RPS1='' HISTSIZE=100 KEYTIMEOUT=2
 OUT=$PWD/out
@@ -70,7 +75,7 @@ fn typed(keys: &str) -> Vec<u8> {
 fn the_editor_calls_the_users_widgets_as_zsh_5_9_3_does() {
     let mut failures = vec![];
     let cases = CASES.replace('\r', "");
-    let blocks: Vec<_> = cases.split("\n\n").collect();
+    let blocks: Vec<_> = cases.trim_end().split("\n\n").collect();
     let count = blocks.len();
     for block in blocks {
         let part = |mark| {
@@ -141,7 +146,7 @@ def run(block):
         found=open(tmp+'/out').read().rstrip('\n').split('\n')
         os.kill(pid,signal.SIGKILL); os.close(fd); os.waitpid(pid,0)
         return part('= '),found
-blocks=os.environ['CASES'].split('\n\n')
+blocks=os.environ['CASES'].strip('\n').split('\n\n')
 bad=0
 with ThreadPoolExecutor(6) as ex:
     for block,(want,found) in zip(blocks,ex.map(run,blocks)):
