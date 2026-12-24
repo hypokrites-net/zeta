@@ -23,7 +23,7 @@ const READS: &[u8] = b"\x1b[?2004h";
 
 /// `role` says which shell runs, by its process and not by its terminal. `P`
 /// writes a line to the file of that shell, and `M` makes a file as a sign.
-/// `turn` succeeds once for each number: a loop that makes copies ends even if
+/// `W` waits for one. `turn` succeeds once for each number: a loop that makes copies ends even if
 /// the copies do not know what they are.
 const SETUP: &str = r#"zmodload zsh/clone
 unsetopt banghist promptsp
@@ -31,7 +31,7 @@ F=$$ T1=$TTY
 role() { [[ $$ == $F ]] && print first || print second }
 P() { print -r -- "$*" >> $D/$(role) }
 M() { : > $D/$1.$(role) }
-W() { local -i n; while [[ ! -e $D/$1 ]] && (( n++ < 2000 )); do sleep .01; done }
+W() { local -i n; while [[ ! -e $D/$1 ]] && (( n++ < 1000 )); do sleep .01; done; [[ -e $D/$1 ]] || P no $1 }
 turn() { setopt localoptions noclobber; { print -n > turn.$1 } 2> /dev/null }
 line() { case $TTY in ($T1) print T1;; ($T2) print T2;; (*) print "[$TTY]";; esac }
 cd $D
@@ -143,12 +143,31 @@ pub const CASES: &[Case] = &[
                 r#"f() { if (( $1 )); then f $(( $1 - 1 )); else clone $T2; fi; (( $1 % 10 )) || P $1 }; { f 30; print to } > a > b; P after; M done"#,
             ),
             Wait(&["done.first", "done.second"]),
-            Second("P own; M end"),
-            Wait(&["end.second"]),
+            Second("P own; exit"),
+            // A stage of a pipeline is a process, however deep it is.
+            First(
+                r#"g() { if (( $1 )); then g $(( $1 - 1 )); else clone /dev/null | :; P $pipestatus; fi }; g 100; M end"#,
+            ),
+            Wait(&["end.first"]),
         ],
-        first: "0\n10\n20\n30\nafter\n",
+        first: "0\n10\n20\n30\nafter\n0 0\n",
         second: "0\n10\n20\n30\nafter\nown\n",
         files: &[("a", Some("to\n")), ("b", Some("to\n"))],
+        ..CASE
+    },
+    Case {
+        name: "functions_that_use_up_the_stack",
+        steps: &[
+            First(
+                r#"f() { if (( $1 )); then f $(( $1 - 1 )); else clone /dev/null 2> err; r=$?; fi }; f 400; (( r )) && P "$r $(<err)" || P goes on; M done"#,
+            ),
+            Wait(&["done.first"]),
+            First("(( r )) || W done.second; M end"),
+            Wait(&["end.first"]),
+        ],
+        first: "1 f:clone: too many functions and lists around it\n",
+        // zsh has one stack for all of them.
+        differs: true,
         ..CASE
     },
     Case {
@@ -158,9 +177,14 @@ pub const CASES: &[Case] = &[
             Wait(&["done.first", "done.second"]),
             Second(r#"sleep .1 & wait $!; P "own $?"; M end"#),
             Wait(&["end.second"]),
+            // The first copy still runs, and is not the second one's child.
+            First(
+                "clone /dev/null; (( $! )) || { W trap.second; exit }; clone /dev/null; trap 'P child' CHLD; sleep .1 & wait; trap - CHLD; M trap",
+            ),
+            Wait(&["trap.first", "trap.second"]),
         ],
-        first: "1\n0\n",
-        second: "0\n127\nown 0\n",
+        first: "1\n0\nchild\n",
+        second: "0\n127\nown 0\nchild\n",
         ..CASE
     },
     Case {
@@ -177,8 +201,13 @@ pub const CASES: &[Case] = &[
             ),
             First(r#"wait $p 2> err; P "$? $#jobstates"; M end; trap - EXIT"#),
             Wait(&["end.first"]),
+            First("clone /dev/null; (( $! )) || { M z; exit }"),
+            Wait(&["z.second"]),
+            First("sleep .3"),
+            First(r#"[[ -e /proc/$! ]]; P "gone $?"; M last"#),
+            Wait(&["last.first"]),
         ],
-        first: "gone 1\n127 0\n",
+        first: "gone 1\n127 0\ngone 1\n",
         second: "bye 7\n",
         files: &[("chld", None)],
         ..CASE
@@ -274,6 +303,35 @@ pub const CASES: &[Case] = &[
         ..CASE
     },
     Case {
+        name: "process_substitutions_end_for_the_first_shell",
+        steps: &[
+            First(
+                r#"f() { clone /dev/null; [[ $(role) == second ]] && { M f; exit }; W f.second; P "$(<$1)" }; f <(sleep .3; print in); M a"#,
+            ),
+            Wait(&["a.first"]),
+            First(
+                r#"g() { clone /dev/null; [[ $(role) == second ]] && { M g; exit }; W g.second; print out }; g > >(sleep .3; cat > got; M got); M b"#,
+            ),
+            Wait(&["b.first", "got.first"]),
+        ],
+        first: "in\n",
+        files: &[("got", Some("out\n"))],
+        ..CASE
+    },
+    Case {
+        name: "idle_workers_run_no_trap",
+        steps: &[
+            First("zmodload zsh/zselect; trap ': > chld' CHLD; M a"),
+            First("cd /; f() { : }"),
+            First("cd $D; g() { : }"),
+            First("zselect -t 30"),
+            First("trap - CHLD; M b"),
+            Wait(&["b.first"]),
+        ],
+        files: &[("chld", None)],
+        ..CASE
+    },
+    Case {
         name: "a_lock_belongs_to_the_first_shell",
         steps: &[
             First("zmodload zsh/system; print > lock; zsystem flock -f fd lock"),
@@ -281,15 +339,19 @@ pub const CASES: &[Case] = &[
             Wait(&["done.first", "done.second"]),
             First("zsystem flock -u $fd; M free"),
             Wait(&["free.first"]),
-            Second("zsystem flock -t 0 lock; P $?; M end"),
-            Wait(&["end.second"]),
-            First(
-                r#"g() { clone /dev/null; if [[ $(role) == first ]]; then zsystem flock -u $fd; M unlocked; W in.second; else W unlocked.first; zsystem flock -t 0 other; P $?; M in; exit; fi }"#,
+            Second(
+                "print -u$fd x; P $?; zsystem flock -u $fd; P $?; zsystem flock -t 0 lock; P $?; M end",
             ),
-            First("h() { print > other; zsystem flock -f fd other; { g } > c }; h > d; M last"),
-            Wait(&["last.first", "in.second"]),
+            Wait(&["end.second"]),
+            // A subshell gives it up with its end, while the copy is still
+            // inside of everything that has the file.
+            First(
+                r#"g() { clone /dev/null; [[ $(role) == first ]] || { W left; zsystem flock -t 0 other; P $?; M in; exit } }"#,
+            ),
+            First("print > other; (zsystem flock other; { g } > c); : > left; W in.second; M last"),
+            Wait(&["last.first"]),
         ],
-        second: "0\n0\n",
+        second: "1\n1\n0\n0\n",
         ..CASE
     },
     Case {
@@ -359,9 +421,14 @@ pub const CASES: &[Case] = &[
             Wait(&["done.first", "done.second"]),
             Second("print two | read l; P $l; M end"),
             Wait(&["end.second"]),
+            // The other stage goes on, and the result is the first shell's.
+            First(
+                r#"{ print hey; W on.second; print there } | { read l; clone /dev/null; if [[ $(role) == second ]]; then read l <<< bad; P $l; M on; exit; fi; read l; W on.second }; P $l; M last"#,
+            ),
+            Wait(&["last.first"]),
         ],
-        first: "hey 0\n0 0\n",
-        second: "hey 0\n0\ntwo\n",
+        first: "hey 0\n0 0\nthere\n",
+        second: "hey 0\n0\ntwo\nbad\n",
         ..CASE
     },
     Case {
@@ -399,9 +466,17 @@ pub const CASES: &[Case] = &[
             // Another session has it now.
             First("clone $T2; P $?; M end"),
             Wait(&["end.first"]),
+            // The rest of a file is the copy's input. Its first line is longer
+            // than the message that goes there.
+            First(
+                "print -l ${(r:200:):-:} 'P $options[zle]' 'M typed; exit' > lines; PS1=; clone lines; M more",
+            ),
+            Wait(&["more.first", "typed.second"]),
+            First("P $(grep -c $'\\e' lines); M last"),
+            Wait(&["last.first"]),
         ],
-        first: "1 0 e:clone: /no/such: no such file or directory\n1 0 e:clone: : no such file or directory\n1 0 e:clone: not enough arguments\n1 0 e:clone: too many arguments\n1 0 e:clone: /: is a directory\n1 0 e:clone: -x: no such file or directory\n1\n0\n0\n",
-        second: "0\n0\n",
+        first: "1 0 e:clone: /no/such: no such file or directory\n1 0 e:clone: : no such file or directory\n1 0 e:clone: not enough arguments\n1 0 e:clone: too many arguments\n1 0 e:clone: /: is a directory\n1 0 e:clone: -x: no such file or directory\n1\n0\n0\n0\n",
+        second: "0\n0\non\n",
         screen: &["my controlling tty, job control disabled"],
         ..CASE
     },

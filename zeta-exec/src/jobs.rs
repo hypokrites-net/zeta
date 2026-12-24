@@ -2415,7 +2415,7 @@ impl Shell<'_> {
     }
     pub(super) fn notify_jobs(&mut self, fds: &Descriptors) {
         #[cfg(unix)]
-        platform::reap_copies();
+        crate::signals::collect_quietly();
         self.report_jobs(fds, true);
     }
     fn report_jobs(&mut self, fds: &Descriptors, retire: bool) {

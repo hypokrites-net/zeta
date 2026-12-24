@@ -153,7 +153,7 @@ pub(crate) struct Standby {
 impl Shell<'_> {
     pub(crate) fn prepare_substitution(&mut self, fds: &Descriptors) {
         #[cfg(target_os = "linux")]
-        reap_retired();
+        crate::signals::collect_quietly();
         let Some((standby, launch)) = self.plan_standby(fds) else {
             return;
         };

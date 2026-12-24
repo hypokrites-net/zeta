@@ -90,11 +90,10 @@ pub(crate) fn child_ended() -> bool {
 /// Make `tty` the terminal of this process, which has just got its session:
 /// its standard streams and, if the system allows it, its controlling terminal.
 ///
-/// Every other descriptor that leads to the old terminal or the old standard
-/// input goes to the new one. Pipes, sockets and the files in `release` are let
-/// go, as the first shell waits for their end. `keep` has the exceptions.
-/// Owners of such descriptors further up the stack still close them, so their
-/// numbers stay in use.
+/// Every other descriptor that leads to a terminal goes to the new one. Pipes,
+/// sockets and the files in `release` are let go, as the first shell waits for
+/// their end. `keep` has the exceptions. Owners of such descriptors further up
+/// the stack still close them, so their numbers stay in use.
 ///
 /// Returns new handles for the three streams and whether the terminal is this
 /// session's.
@@ -121,25 +120,23 @@ pub(crate) fn enter_terminal(
         };
         check(result.min(0))
     };
-    let file = |fd: i32| {
-        let mut stat = MaybeUninit::uninit();
-        // SAFETY: fstat fills the record if it succeeds.
-        let known = unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0;
-        known.then(|| unsafe { stat.assume_init() })
-    };
-    let input = file(0).map(|stat| (stat.st_dev, stat.st_ino));
     for fd in open_descriptors()? {
         if fd <= 2 || own.contains(&fd) || keep.contains(&fd) {
             continue;
         }
-        let Some(stat) = file(fd) else { continue };
-        // SAFETY: isatty only looks at the descriptor.
-        let terminal = unsafe { libc::isatty(fd) } == 1;
-        if terminal || input == Some((stat.st_dev, stat.st_ino)) {
+        let mut stat = MaybeUninit::uninit();
+        // SAFETY: fstat fills the record if it succeeds, and isatty only looks
+        // at the descriptor.
+        let (kind, terminal) = unsafe {
+            if libc::fstat(fd, stat.as_mut_ptr()) < 0 {
+                continue;
+            }
+            let mode = stat.assume_init().st_mode;
+            (mode & libc::S_IFMT, libc::isatty(fd) == 1)
+        };
+        if terminal {
             replace(fd, &tty)?;
-        } else if release.contains(&fd)
-            || matches!(stat.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
-        {
+        } else if release.contains(&fd) || matches!(kind, libc::S_IFIFO | libc::S_IFSOCK) {
             replace(fd, &null)?;
         }
     }

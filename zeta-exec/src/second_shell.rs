@@ -12,7 +12,7 @@
 //!
 //! - Threads. The shell waits until no other thread evaluates, scans PATH or
 //!   starts a worker. The others copy a pipe or wait for a process and hold no
-//!   lock. The copy never waits for them (`Relay::join`, `forget_reapers`). If
+//!   lock. The copy never waits for them (`Relay::join`, `leave_threads`). If
 //!   a deep evaluation went on in a thread for the sake of its stack, the copy
 //!   would have no thread to return to, and `clone` fails. While zsh/clone is
 //!   loaded such a thread starts only when the stack at hand is used up.
@@ -80,18 +80,13 @@ impl Shell<'_> {
     /// that the process is this shell's.
     #[cfg(unix)]
     fn fork_alone(&mut self) -> Result<()> {
-        // A scan of a slow PATH may still be running.
-        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
         #[cfg(target_os = "linux")]
         self.finish_standby_launches();
         let Some(ids) = self.credentials.clone() else {
             return Err(failed("the process is not the shell's own"));
         };
-        let start = std::time::Instant::now();
-        while !ids.alone(self.threads()) {
-            if start.elapsed() > PATIENCE {
-                return Err(failed("another part of the shell is still running"));
-            }
+        if !self.wait_until_alone(&*ids) {
+            return Err(failed("another part of the shell is still running"));
         }
         if !self.isolate() {
             return Err(failed("the subshell has no process of its own"));
@@ -110,7 +105,10 @@ impl Shell<'_> {
         self.shell_pid = std::process::id();
         self.parent_pid = platform::readiness::parent_pid();
         self.last_pid = 0;
+        self.leave_threads();
         self.leave_first_shell();
+        #[cfg(target_os = "linux")]
+        jobs::forget_retired();
 
         let raw = |fd: &i32, file: &Option<Arc<std::fs::File>>| {
             file.as_ref()
@@ -149,7 +147,6 @@ impl Shell<'_> {
             self.options.remove_id(opt!("monitor"));
         }
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            self.options.remove_id(opt!("zle"));
             self.without_terminal = true;
         }
     }
@@ -157,22 +154,14 @@ impl Shell<'_> {
     /// Forget what belongs to the first shell, and leave it as it is there.
     #[cfg(unix)]
     fn leave_first_shell(&mut self) {
-        // The threads that worked for it stayed there.
-        self.helpers = 0;
-        jobs::forget_reapers();
-        std::mem::forget(std::mem::take(&mut self.persistent_relays));
         self.jobs.forget();
-        self.inherited_jobs = false;
         self.substitutions.forget();
         self.output_substitutions.forget();
         std::mem::forget(std::mem::take(&mut self.substitution_files));
         std::mem::forget(std::mem::take(&mut self.ptys));
         // The first shell's workers end when all handles of their input close.
         #[cfg(target_os = "linux")]
-        {
-            self.standby.clear();
-            jobs::forget_retired();
-        }
+        self.standby.clear();
         self.coprocess = None;
         self.pipeline_result = None;
     }

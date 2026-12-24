@@ -19,6 +19,37 @@ pub(crate) fn queue(sig: i32) {
         PENDING.fetch_or(1 << sig, Ordering::Relaxed);
     }
 }
+/// Whether the CHLD that waits comes from a process that `collect_quietly` took.
+#[cfg(unix)]
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Collect the ended children that are no jobs, and whose end runs no trap:
+/// copies made by `clone`, and idle workers. True if there was one.
+#[cfg(unix)]
+pub(crate) fn collect_quietly() -> bool {
+    let ended = platform::reap_copies();
+    #[cfg(target_os = "linux")]
+    let ended = ended | jobs::reap_retired();
+    if ended && PENDING.load(Ordering::Relaxed) & (1 << libc::SIGCHLD) != 0 {
+        QUIET.store(true, Ordering::Relaxed);
+    }
+    ended
+}
+
+/// Whether the CHLD that is handled now comes from such processes alone.
+#[cfg(unix)]
+fn only_quiet_ends() -> bool {
+    let mut quiet = QUIET.swap(false, Ordering::Relaxed) | collect_quietly();
+    // More of them can end meanwhile.
+    while platform::child_ended() {
+        if !collect_quietly() {
+            return false;
+        }
+        quiet = true;
+    }
+    quiet
+}
+
 pub(super) type Host = Arc<Mutex<platform::SignalHandlers>>;
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -738,13 +769,8 @@ impl Shell<'_> {
             if bits & (1 << n) == 0 {
                 continue;
             }
-            // The end of a process that is no job runs no trap: a copy made by
-            // `clone`, or an idle worker.
-            #[cfg(target_os = "linux")]
-            if sig == "CHLD"
-                && platform::reap_copies() | jobs::reap_retired()
-                && !platform::child_ended()
-            {
+            #[cfg(unix)]
+            if sig == "CHLD" && only_quiet_ends() {
                 continue;
             }
             if self.traps.get(sig).is_some_and(Vec::is_empty) {

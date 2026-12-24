@@ -33,6 +33,7 @@ cases! {
     process_ids_terminal_and_session
     the_rest_of_every_command_around_it
     deep_functions_and_output_to_several_files
+    functions_that_use_up_the_stack
     jobs_stay_with_the_first_shell
     the_end_of_the_copy
     the_end_of_the_first_shell
@@ -40,6 +41,8 @@ cases! {
     job_control_on_the_second_terminal
     descriptors_and_redirections
     pipes_end_for_the_first_shell
+    process_substitutions_end_for_the_first_shell
+    idle_workers_run_no_trap
     a_lock_belongs_to_the_first_shell
     a_session_of_zpty_outlives_the_copy
     temporary_files_are_the_first_shells
