@@ -179,11 +179,11 @@ pub(super) fn spawn_in_child(
     exec: impl FnOnce(),
 ) -> io::Result<Child> {
     let (mut reader, writer) = pipe()?;
-    let errors = if fds.contains_key(&writer.as_raw_fd()) {
-        duplicate_beside(writer.as_raw_fd(), fds)?
-    } else {
-        writer.into()
-    };
+    let mut errors = OwnedFd::from(writer);
+    if fds.contains_key(&errors.as_raw_fd()) {
+        // Only the copy stays open: a second writer would hold up the reader.
+        errors = duplicate_beside(errors.as_raw_fd(), fds)?;
+    }
     let blocked = BlockedSignals::new(&[libc::SIGINT, libc::SIGQUIT])?;
     unsafe {
         let pid = libc::fork();

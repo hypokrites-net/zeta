@@ -325,9 +325,13 @@ fn a_startup_file_can_change_the_directory() {
     let place = Place::new();
     let (out, err) = place.run_from_sh(
         "mkdir sub; echo 'print sourced' >sub/script; echo 'cd sub' >.zshenv
-         echo 'print *; . ./script; /bin/ls' | ZDOTDIR=$PWD \"$0\"",
+         commands='print *; . ./script; /bin/ls'; export ZDOTDIR=$PWD
+         echo \"$commands\" | \"$0\"; \"$0\" -c \"$commands\"",
     );
-    assert_eq!((&*out, &*err), ("script\nsourced\nscript\n", ""));
+    assert_eq!(
+        (&*out, &*err),
+        (&*"script\nsourced\nscript\n".repeat(2), "")
+    );
 }
 
 /// A directory that a program cannot enter is not the command's fault.
@@ -339,21 +343,37 @@ fn a_directory_that_cannot_be_entered_is_named_as_the_reason() {
     if place.path().metadata().unwrap().uid() == 0 {
         return;
     }
-    fs::create_dir(place.path().join("shut")).unwrap();
-    let out = place.run(
-        "cd shut; /bin/chmod 0 .; /bin/echo x 2>&1; print $?; umask 0; /bin/echo x 2>&1; print $?",
-    );
     let shut = place.path().join("shut");
-    fs::set_permissions(shut, fs::Permissions::from_mode(0o700)).unwrap();
-    let line = "zsh:1: cannot enter the current directory: Permission denied\n126\n";
-    assert_eq!(out, line.repeat(2));
+    // The second way starts programs without posix_spawn.
+    for before in ["", "exec 40</dev/null; ulimit -Sn 32;"] {
+        fs::create_dir(&shut).unwrap();
+        let script = "cd shut; /bin/chmod 0 .; /bin/echo x 2>&1; print $?";
+        let output = place
+            .command("/bin/bash")
+            .args(["-c", &format!("{before} \"$0\" -fc '{script}'"), SHELL])
+            .output()
+            .unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(&shut).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "zsh:1: cannot enter the current directory: Permission denied\n126\n",
+            "{before}"
+        );
+    }
+    // It is open already, so what lies above it does not count.
+    let out = place.run(
+        "/bin/mkdir -p top/sub; cd top/sub; /bin/chmod 0 $OLDPWD/top; /bin/echo x; (/bin/echo y)
+         /bin/chmod 700 $OLDPWD/top",
+    );
+    assert_eq!(out, "x\ny\n");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_descriptor_near_the_limit_leaves_room_to_start_programs() {
     let place = Place::new();
-    let commands = "/bin/echo one; (/bin/echo two); umask 0; /bin/echo three; exec /bin/echo four";
+    let commands = "/bin/echo one; (/bin/echo two); /bin/echo three & wait; exec /bin/echo four";
     let expected = ("one\ntwo\nthree\nfour\n".to_owned(), String::new());
     // As many open files as a third of the limit did not leave room for before.
     let many = "for i in {1..40}; do exec {f}</dev/null; done;";
@@ -361,7 +381,7 @@ fn a_descriptor_near_the_limit_leaves_room_to_start_programs() {
         format!("ulimit -Sn 64; \"$0\" -fc '{commands}' 9</dev/null 63</dev/null"),
         format!("ulimit -Sn 64; \"$0\" -fc '{many} {commands}'"),
         // Handed on from a time with a higher limit.
-        format!("exec 7</dev/null; ulimit -Sn 32; \"$0\" -fc '{commands}' 7<&- 20</dev/null"),
+        format!("exec 40</dev/null; ulimit -Sn 32; \"$0\" -fc '{commands}'"),
     ] {
         // dash takes one digit for a descriptor.
         let output = place
@@ -376,6 +396,32 @@ fn a_descriptor_near_the_limit_leaves_room_to_start_programs() {
             "{script}"
         );
     }
+}
+
+/// A job is handed the numbered descriptors of its shell.
+#[test]
+fn a_job_can_close_a_numbered_descriptor() {
+    let place = Place::new();
+    let mut command = place.command(SHELL);
+    let script = format!("exec 3>&1; {{ exec 3>&-; {WAIT} }} >/dev/null 2>&1 &");
+    command.args(["-fc", &script]);
+    ends_early(&place, command);
+}
+
+/// The numbers that the shell uses for itself while it starts a program may be
+/// the user's as well.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_starts_while_many_numbers_are_in_use() {
+    let place = Place::new();
+    let script = "for i in {10..60}; do exec {f}<&0; done
+         for i in {3..9}; do eval \"exec $i<&0\"; done; /bin/echo one & wait; /bin/echo two";
+    let output = place
+        .command("timeout")
+        .args(["20", SHELL, "-fc", script])
+        .output()
+        .unwrap();
+    assert_eq!(output.stdout, b"one\ntwo\n", "{output:?}");
 }
 
 /// Descriptors that trade places, and one that stands for several.

@@ -3027,6 +3027,9 @@ impl<'a> Shell<'a> {
             Stage::Finished(self.report_command(e, &io.fds, token, unnumbered))
         });
         if keep_redirections && self.job_descriptors.is_none() {
+            if let Some(fds) = &mut trap_fds {
+                fds.clone_from(&io.fds);
+            }
             self.job_descriptors = Some(io.fds.clone());
         }
         // Once the child owns the descriptors, the launcher must release its
@@ -3099,10 +3102,11 @@ impl<'a> Shell<'a> {
                 platform::mirror(fd, io.fds.get(&fd).and_then(Option::as_deref));
             }
         }
+        // The command has the only table until it ends, so that what it closes
+        // is closed.
         if let Some(fds) = trap_fds {
-            fds.clone_from(&io.fds);
+            fds.clear();
         }
-        self.job_descriptors = Some(io.fds.clone());
     }
 
     /// `command_inner` for what `in_shell` accepts: nothing to expand before
