@@ -3004,6 +3004,10 @@ mod tests {
         let (status, _out, err) =
             crate::tests::eval("export LC_ALL=C; zmodload zsh/langinfo; langinfo[DAY_1]=Funday");
         assert_ne!(status.last, 0);
-        assert!(err.contains("read-only variable: langinfo"), "{err}");
+        assert!(err.contains("read-only variable: DAY_1"), "{err}");
+        let (status, _out, err) =
+            crate::tests::eval("zmodload zsh/terminfo; terminfo[cuu1]=x; print no");
+        assert_ne!(status.last, 0);
+        assert!(err.contains("read-only variable: terminfo"), "{err}");
     }
 }

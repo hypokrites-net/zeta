@@ -3190,6 +3190,19 @@ impl Shell<'_> {
                 return Ok(());
             }
         }
+        // An element of a module's table that only shows something: langinfo's
+        // entries are read-only each, the others as a whole.
+        if let Some(sub) = index
+            && matches!(name, "langinfo" | "terminfo")
+            && !self.variables.contains_key(name)
+            && self.modules.available('p', name)
+        {
+            if name == "terminfo" {
+                return Err(Fault::read_only(name));
+            }
+            let key = self.association_key(subscript::without_flags(sub), fds)?;
+            return Err(Fault::read_only(String::from_utf8_lossy(&key)));
+        }
         let found;
         let settled = match index {
             Some(sub) => self.settled(name, sub, fds)?,
