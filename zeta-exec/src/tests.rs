@@ -6225,7 +6225,7 @@ fn completion_expansions_keep_ranges_pattern_quotes_and_variable_separators() {
 }
 
 #[test]
-fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
+fn matched_parameter_listing_preserves_types_and_shows_hidden_values() {
     expect(
         r#"
         zmodload zsh/parameter
@@ -6239,7 +6239,7 @@ fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
         list
     "#,
         0,
-        "array scalar-hideval scalar-local array-tied-special\nvals=( red blue )\n",
+        "array scalar-hideval scalar-local array-tied-special\nhidden_label=blue\nvals=( red blue )\n",
     );
 }
 
