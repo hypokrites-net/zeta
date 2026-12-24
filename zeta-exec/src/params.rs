@@ -3381,7 +3381,7 @@ impl Shell<'_> {
                 if matches!(param.data, Data::Scalar(_)) {
                     param.case = None;
                     param.justification = None;
-                    param.exported &= self.declaring;
+                    param.exported &= self.declaring || self.options.contains_id(opt!("allexport"));
                 }
                 param.number = Numeric::None;
                 param.numeric_value = None;

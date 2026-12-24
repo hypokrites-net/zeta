@@ -7944,6 +7944,8 @@ mod tests {
             (status.last, out.as_str(), err.as_str()),
             (0, "typeset -a x=( 1 2 )\n", "")
         );
+        let (_, out, _) = fresh_listing("setopt allexport; x=1; x=(1 2); typeset -p x");
+        assert_eq!(out, "typeset -ax x=( 1 2 )\n");
     }
 
     #[test]
