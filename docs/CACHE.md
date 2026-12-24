@@ -15,13 +15,13 @@ aliases.
 
 It grows up to 64 MiB. Then the entries that were not used for the longest time go.
 
-```sh
-zeta --clear-cache             # empty it and print where it is
-zeta --no-cache                # a shell that neither reads nor writes it
-export ZETA_NO_CACHE=1         # the same for all shells started from here
-unsetopt ZETA_COMPILE_CACHE    # from here on in this shell
-ZETA_PARSE_STATS=1 zeta -c 'source file'   # tells how many files were parsed
-```
+| Command | What it does |
+|---|---|
+| `zeta --clear-cache` | empties it and prints where it is |
+| `zeta --no-cache` | starts a shell that neither reads nor writes it |
+| `export ZETA_NO_CACHE=1` | the same for all shells started from here |
+| `unsetopt ZETA_COMPILE_CACHE` | switches it off in this shell from here on |
+| `ZETA_PARSE_STATS=1 zeta -c 'source file'` | tells at the end how many files were parsed |
 
 `--clear-cache` looks for the folder as the environment says at that moment. If your `.zshrc` sets `XDG_CACHE_HOME`,
 export it and run the command from that shell.

@@ -12,7 +12,7 @@ skipped upstream_chunks: ZETA_ZSH_TEST_DIR is not set: it names the folder Test 
 | Variable | What it names | Who reads it |
 |---|---|---|
 | `ZETA_ZSH_TEST_DIR` | the folder `Test` of a zsh source tree | the tests, `xtask exec-corpus`, `xtask oracle`, and zeta itself, which finds the shell functions of that tree through it when it has none of its own |
-| `ZETA_ORACLE_ZSH` | the zsh to compare zeta with; on Windows a path inside WSL. Otherwise `zsh` from the path | `xtask oracle`, `xtask plugins --zshrc --oracle`, the test `option_effects`, and the programs named `*_differential.rs` when they are built on their own |
+| `ZETA_ORACLE_ZSH` | the zsh to compare zeta with; on Windows a path inside WSL, in the distribution named `Ubuntu`. Otherwise `zsh` from the path | `xtask oracle`, `xtask plugins --zshrc --oracle`, the test `option_effects`, and the programs named `*_differential.rs` when they are built on their own |
 | `ZETA_PLUGIN_DIR` | a folder with checkouts of zsh plugins, such as `zsh-autosuggestions` and `zsh-syntax-highlighting`, each under the name of its repository | `xtask plugins`, `xtask bench`, `xtask keybench`, and one test that runs only with `--ignored` |
 | `ZETA_SUITE_TIMEOUT_SECS` | how long one suite of zsh may take | `xtask exec-corpus --suites`, `xtask oracle --exec --suites` |
 
@@ -32,10 +32,12 @@ On Windows, clone with `git -c core.autocrlf=false clone`, or the tests get the 
 zeta runs the suites of zsh with zsh's own test driver:
 
 ```sh
-cargo run --locked -p xtask -- exec-corpus                       # selected cases, no zsh needed
-cargo run --locked -p xtask -- exec-corpus --suites all          # whole suites in zeta
-cargo run --locked -p xtask -- oracle --exec --suites A01grammar # one suite, in zsh and in zeta
+cargo run --locked -p xtask -- exec-corpus
+cargo run --locked -p xtask -- exec-corpus --suites all
+cargo run --locked -p xtask -- oracle --exec --suites A01grammar
 ```
+
+The first runs selected cases and needs no zsh, the second whole suites, the third one suite in zsh and in zeta.
 
 The suites `Y*`, `W02jobs` and `W03jobparameters` run in a second shell that drives zeta in a terminal. On Windows that
 shell is zeta; on Linux it is `ZETA_ORACLE_ZSH`. A release up to 5.9.3 cannot do it for `Y*` and `W02jobs`: it has no

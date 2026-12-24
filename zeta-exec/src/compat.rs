@@ -131,7 +131,8 @@ pub fn usage(name: &str, emulation: Option<&str>) -> String {
          \x20 --dump-ast         print how the input is parsed and do not run it\n\
          \x20 --install-default  make zeta the default shell, then exit\n\
          \x20 --revert-default   put the default shell from before back, then exit\n\
-         \x20 --dry-run          with these two: say what would change, change nothing\n\n\
+         \x20 --dry-run          with these two: say what would change, change nothing\n\
+         \x20 --import-psreadline  with --install-default: copy PowerShell's history\n\n\
          Normal options are named.  An option may be turned on by\n\
          `-o OPTION', `--OPTION', `+o no_OPTION' or `+-no-OPTION'.  An\n\
          option may be turned off by `-o no_OPTION', `--no-OPTION',\n\

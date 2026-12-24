@@ -130,6 +130,10 @@ Where a suite of the development version asks for another answer than 5.9.3 give
 
 These are zeta's own:
 
+- At the start of an interactive shell zeta asks the terminal for its kind and its colours, and it marks the prompt and
+  the output of commands for terminals that use such marks. Versions of zsh after 5.9.3 do the same. If your terminal
+  shows odd characters because of it, put this line into `.zshrc`. zsh 5.9.3 passes over it:
+  `[[ -n $ZETA_VERSION ]] && typeset -a .term.extensions=(-query -integration)`
 - `cat =(echo hi) | cat` removes the temporary file afterwards. zsh leaves it.
 - `autoload -w file.zwc` loads the functions of that file, as zsh's manual says. zsh only marks them and searches
   `fpath` later.
@@ -158,7 +162,11 @@ What a user can meet. Each was tried in this version, except where the line says
 - `zsh/newuser` and compiled modules of others cannot be loaded.
 - Named references (`typeset -n`), namespaces and `zsh/random` belong to the version of zsh after 5.9.3. A part of the
   first two is there and is unfinished. Do not use them.
-
+- `setopt CORRECT` asks about the names of commands, and `CORRECT_ALL` about those of files in the present folder. zsh
+  asks about words with a path, such as `/usr/bni/id`, as well. Where several names are as near to the typed one, zeta
+  can offer another than zsh.
+- When the prompt on the left is wider than the screen, the one on the right (`RPROMPT`) is not shown. zsh puts it into the
+  last line of the prompt.
 - A completion function does not get the parameter `redirections`, and in `$((name` it is told of a command instead of an
   expression.
 
@@ -181,6 +189,8 @@ in this list. If one matters to you, please report it.
 - **Completions that ask a program.** The completion of `npm` comes from `npm` itself. On Windows it can end its lines with a
   carriage return, and then it says `parse error near 'elif'`. Without the Unix tools of Git on `PATH` some lists are shorter, those of
   `ls` and `grep` for example.
+- **Names of time zones.** `TZ=Europe/Berlin` stands for the zone that is set in Windows. The long form
+  `TZ=CET-1CEST,M3.5.0,M10.5.0/3` works.
 - **Users and groups.** No `chown`, `chgrp` and `getcap`, and `~name` knows the present user only. Of `ulimit` there are
   the limits for time, memory and processes.
 - **Names of files.** Windows does not allow `\`, `|`, `*`, `?` and some others in them. Paths start with a drive letter:

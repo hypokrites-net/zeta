@@ -6,9 +6,9 @@ module still exists only once the module is loaded, as in zsh:
 ```sh
 zmodload zsh/stat
 zstat +size file
-zmodload          # the loaded modules
-zmodload -Fl zsh/datetime   # what one of them has
 ```
+
+`zmodload` alone lists the loaded modules, and `zmodload -Fl zsh/datetime` what one of them has.
 
 Some modules load by themselves when one of their commands or parameters is used. They are marked with "itself".
 
