@@ -9,6 +9,7 @@ use tempfile::tempdir;
 mod a01_precommands;
 mod arithmetic_differential;
 mod arithmetic_order_differential;
+mod array_elements;
 mod assignment_subscript_differential;
 mod association_order;
 #[path = "tests/builtin_differential.rs"]

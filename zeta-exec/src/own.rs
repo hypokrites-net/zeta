@@ -311,4 +311,14 @@ impl Shell<'_> {
         }
         true
     }
+
+    /// An element, counted from zero, of an array of the script's own, to be
+    /// changed where it lies.
+    pub(super) fn own_element(&mut self, name: &str, at: usize) -> Option<&mut Vec<u8>> {
+        let within = |data: &Data| matches!(data, Data::Array(values) if at < values.len());
+        match &mut self.own_target(name, within)?.data {
+            Data::Array(values) => values.get_mut(at),
+            _ => None,
+        }
+    }
 }

@@ -456,6 +456,11 @@ impl OutputFormat {
         group: 0,
     };
 
+    /// Whether an integer is written as nothing but its decimal digits.
+    fn plain(&self) -> bool {
+        self.base.is_none() && self.group == 0
+    }
+
     fn text(&self, shell: &Shell<'_>, n: Number) -> String {
         let base = self.base.map_or(10, u32::from);
         let n = if self.base.is_some() {

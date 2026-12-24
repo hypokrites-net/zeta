@@ -958,6 +958,12 @@ impl<'s> Evaluator<'_, 's> {
 
     #[inline(never)]
     fn write_other(&mut self, place: &Place, reached: Reached, n: Number, read: bool) -> Outcome {
+        if let Reached::Element(at) = reached
+            && let Int(n) = n
+            && self.shell.set_plain_element(place, at, n)
+        {
+            return Int(n).into();
+        }
         let reached = match reached {
             Reached::Nothing => match self.reach(place, false) {
                 Some(reached) => reached,
@@ -1201,6 +1207,33 @@ impl Shell<'_> {
             write_decimal(bytes, value);
         }
         Some(Int(value))
+    }
+
+    /// Give a number to an element that an array of the script's own has.
+    /// False, with nothing done, when an attribute, an option or a place
+    /// outside the array asks for more.
+    fn set_plain_element(&mut self, place: &Place, at: i64, n: i64) -> bool {
+        if self.options.contains_id(opt!("ksharrays")) || !self.math_format.plain() {
+            return false;
+        }
+        let Some(Data::Array(values)) = self.variables.own(&place.name).map(|p| &p.data) else {
+            return false;
+        };
+        let at = if at < 0 {
+            at + values.len() as i64
+        } else {
+            at - 1
+        };
+        match usize::try_from(at)
+            .ok()
+            .and_then(|at| self.own_element(&place.name, at))
+        {
+            Some(element) => {
+                write_decimal(element, n);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The number that a `$` form puts into an expression.
