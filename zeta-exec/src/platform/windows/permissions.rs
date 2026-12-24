@@ -599,6 +599,11 @@ pub(crate) fn file_access(
     path_access(path, follow, false)
 }
 
+/// `file_access` of a file that is no link.
+pub(crate) fn file_rights(path: &Path) -> io::Result<(u32, u32, u32)> {
+    path_access(path, false, false)
+}
+
 // AccessCheck takes an impersonation token. Only fall back to the process
 // when the caller is not impersonating anyone.
 fn effective_token() -> io::Result<OwnedHandle> {
@@ -778,34 +783,54 @@ fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
     }
     rights(file, writes, 1)
 }
+/// Owner, group and DACL of an open file. GetSecurityInfo takes twice as long,
+/// and calls of several threads wait for each other in it.
+fn security_descriptor(file: &File) -> io::Result<Vec<u64>> {
+    let mut buffer = vec![0u64; 128];
+    loop {
+        let size = (buffer.len() * size_of::<u64>()) as u32;
+        let mut needed = 0;
+        // SAFETY: the handle is live and the buffer has `size` bytes.
+        let done = unsafe {
+            GetKernelObjectSecurity(
+                file.as_raw_handle(),
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                size,
+                &mut needed,
+            )
+        };
+        if done != 0 {
+            return Ok(buffer);
+        }
+        if needed <= size {
+            return Err(io::Error::last_os_error());
+        }
+        buffer.resize((needed as usize).div_ceil(size_of::<u64>()), 0);
+    }
+}
+
 /// The owner class (0 the system or its administrators, 1 this user, 2 anyone
 /// else), the group and the mode. The mode is writable for others when a
 /// class above `trusted` has one of the rights in `writes`.
 fn rights(file: &File, writes: u32, trusted: u32) -> io::Result<(u32, u32, u32)> {
     let token = user_token()?;
-    // GetSecurityInfo owns the descriptor and all owner, group and ACE pointers
-    // below. GetTokenInformation's self-referential buffer stays at its address.
+    let mut descriptor = security_descriptor(file)?;
+    let descriptor = descriptor.as_mut_ptr().cast();
+    // `descriptor` holds all owner, group and ACE pointers below.
+    // GetTokenInformation's self-referential buffer stays at its address.
     unsafe {
-        let (mut acl, mut owner, mut group, mut descriptor) = (
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        );
-        let rc = GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            &mut group,
-            &mut acl,
-            ptr::null_mut(),
-            &mut descriptor,
-        );
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc as i32));
+        let (mut acl, mut owner, mut group) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+        let (mut given, mut inherited) = (0, 0);
+        if GetSecurityDescriptorOwner(descriptor, &mut owner, &mut inherited) == 0
+            || GetSecurityDescriptorGroup(descriptor, &mut group, &mut inherited) == 0
+            || GetSecurityDescriptorDacl(descriptor, &mut given, &mut acl, &mut inherited) == 0
+        {
+            return Err(io::Error::last_os_error());
         }
-        let _guard = Descriptor(descriptor);
+        if given == 0 {
+            acl = ptr::null_mut();
+        }
         // The Windows Modules Installer owns the system drive on stock Windows.
         let mut installer = ptr::null_mut();
         if ConvertStringSidToSidW(

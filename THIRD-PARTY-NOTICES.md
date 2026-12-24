@@ -12,11 +12,11 @@ code of others. This file holds their notices, for the source and for the progra
 ## zsh
 
 zeta is written after the sources of the Z shell, <https://github.com/zsh-users/zsh>. A file that follows one of zsh's
-says so at its top. The folder `functions` holds shell functions of zsh, unchanged; none of them is under another
-licence. The licence of zsh:
+says so at its top. The folder `functions` holds shell functions of zsh 5.9.3, unchanged
+([more](#shell-functions-of-zsh)). The licence of zsh:
 
 ```text
-The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+The Z Shell is copyright (c) 1992-2026 Paul Falstad, Richard Coleman,
 Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
 others.  All rights reserved.  Individual authors, whether or not
 specifically named, retain copyright in all changes; in what follows, they
@@ -42,6 +42,25 @@ for a particular purpose.  The software provided hereunder is on an "as is"
 basis, and the Zsh Development Group have no obligation to provide
 maintenance, support, updates, enhancements, or modifications.
 ```
+
+### Shell functions of zsh
+
+All files of the folder `functions` are under the licence of zsh above. [functions/README.md](functions/README.md) says
+which of zsh's functions are left out, among them those under the GNU General Public License. Some of the files name
+their author. These say something about copyright or licence:
+
+- Written by Frank Terbeck, Mike Meyer and others, "Distributed under the same BSD-ish license as zsh itself":
+  `VCS_INFO_adjust`, `VCS_INFO_bydir_detect`, `VCS_INFO_check_com`, `VCS_INFO_detect_bzr`, `VCS_INFO_detect_cdv`,
+  `VCS_INFO_detect_cvs`, `VCS_INFO_detect_darcs`, `VCS_INFO_detect_fossil`, `VCS_INFO_detect_git`, `VCS_INFO_detect_hg`,
+  `VCS_INFO_detect_mtn`, `VCS_INFO_detect_p4`, `VCS_INFO_detect_svk`, `VCS_INFO_detect_svn`, `VCS_INFO_detect_tla`,
+  `VCS_INFO_formats`, `VCS_INFO_get_data_bzr`, `VCS_INFO_get_data_cdv`, `VCS_INFO_get_data_cvs`,
+  `VCS_INFO_get_data_darcs`, `VCS_INFO_get_data_fossil`, `VCS_INFO_get_data_git`, `VCS_INFO_get_data_hg`,
+  `VCS_INFO_get_data_mtn`, `VCS_INFO_get_data_p4`, `VCS_INFO_get_data_svk`, `VCS_INFO_get_data_svn`,
+  `VCS_INFO_get_data_tla`, `VCS_INFO_hook`, `VCS_INFO_maxexports`, `VCS_INFO_nvcsformats`, `VCS_INFO_reposub`,
+  `VCS_INFO_set`, `vcs_info`, `vcs_info_hookadd`, `vcs_info_hookdel`, `vcs_info_lastmsg`, `vcs_info_printsys`,
+  `vcs_info_setsys`.
+- "Copyright (c) 2019 Sebastian Gniazdowski", without a licence of its own: `_alsa-utils`.
+- `_twisted` comes from the Twisted project, which allows everyone to copy the file and to name other commands in it.
 
 ### Notices in single files of zsh
 
@@ -900,8 +919,8 @@ ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF S
 
 ## liminal-net
 
-The folder `liminal-net` is a copy of a crate from <https://github.com/pcxmac-dev/liminal>, under 0BSD. Its licence is
-in [liminal-net/LICENSE](liminal-net/LICENSE).
+The folder `liminal-net` is a copy of the library `liminal-net` 0.2.5 by the Liminal authors, under 0BSD. Its licence
+is in [liminal-net/LICENSE](liminal-net/LICENSE).
 
 <!-- Written by `cargo run -p xtask -- notices` from here on. -->
 

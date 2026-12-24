@@ -61,7 +61,12 @@ zeta takes the shell functions from `functions` only when no other account may c
 it. An interactive shell names a folder that it refused. After a clone with a umask of 002 `chmod -R go-w` helps, and a
 folder on a Windows drive where all users may write does not pass.
 
-`functions` is made by `sh tools/install-zsh-functions.sh ZSH_CLONE` from `tools/zsh-functions.list`.
+`functions` is made by `sh tools/install-zsh-functions.sh ZSH_CLONE` from `tools/zsh-functions.list`. The clone needs the
+tag `zsh-5.9.3`. `functions/README.md` is ours and stays.
+
+`xtask/tests/functions.rs` compares the list with the folder and fails when a file names a licence that is not allowed
+here: GPL, LGPL, MPL and others that ask for the same licence, OFL, and those that forbid commercial use. A line that only
+looks like that, such as a completion that offers `gpl2` as a word, stands there in a list with the reason.
 
 ## Notices
 

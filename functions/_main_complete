@@ -54,7 +54,6 @@ local -ar builtin_precommands=(- builtin eval exec nocorrect noglob time)
 typeset -U _lastdescr _comp_ignore _comp_colors
 
 {
-CURSOR_FORM=completion
 
 [[ -z "$curcontext" ]] && curcontext=:::
 
@@ -94,15 +93,19 @@ fi
 if [[ -z "$compstate[quote]" ]]; then
   if [[ -o equals ]] && compset -P 1 '='; then
     compstate[context]=equal
-  elif [[ "$PREFIX" = \~\[[^]]# ]]; then
-    # Inside ~[...] should be treated as a subscript.
-    compset -p 2
-    # To be consistent, we ignore all but the contents of the square brackets.
-    compset -S '\]*'
-    compstate[context]=subscript
-  elif [[ "$PREFIX" = \~[^/]# ]]; then
-    compset -p 1
-    compstate[context]=tilde
+  elif [[ "$PREFIX" != */* && "$PREFIX[1]" = '~' ]]; then
+    if [[ "$PREFIX" = '~['[^\]]# ]]; then
+      # Inside ~[...] should be treated as a subscript.
+      compset -p 2
+      # To be consistent, we ignore all but the contents of the square
+      # brackets.
+      compset -S '\]*'
+      compstate[context]=subscript
+      [[ -n $_comps[-subscript-] ]] && $_comps[-subscript-] && return
+    else
+      compset -p 1
+      compstate[context]=tilde
+    fi
   fi
 fi
 
@@ -306,7 +309,7 @@ if [[ $compstate[old_list] = keep || nm -gt 1 ]]; then
     elif [[ -n "$_menu_style[(r)select=long*]" ]]; then
       if [[ tmp -gt LINES ]]; then
         zmodload -i zsh/complist
-        typeset -g MENUSELECT=00
+        MENUSELECT=00
       fi
     fi
     if [[ "$MENUSELECT" != 00 ]]; then
@@ -329,19 +332,19 @@ if [[ $compstate[old_list] = keep || nm -gt 1 ]]; then
         done
 
         zmodload -i zsh/complist
-        typeset -g MENUSELECT="$min"
+        MENUSELECT="$min"
       else
         unset MENUSELECT
       fi
     fi
     if [[ -n "$MENUSELECT" ]]; then
       if [[ -n "$_menu_style[(r)interactive*]" ]]; then
-        typeset -g MENUMODE=interactive
+        MENUMODE=interactive
       elif [[ -n "$_menu_style[(r)search*]" ]]; then
         if [[ -n "$_menu_style[(r)*backward*]" ]]; then
-          typeset -g MENUMODE=search-backward
+          MENUMODE=search-backward
         else
-          typeset -g MENUMODE=search-forward
+          MENUMODE=search-forward
         fi
       else
         unset MENUMODE
@@ -367,7 +370,7 @@ elif [[ nm -eq 0 && -z "$_comp_mesg" &&
   esac
 
   _setup warnings
-  zformat -fq mesg "$format" "d:$str" "D:${(F)${(@)_lastdescr:#}}"
+  zformat -f mesg "$format" "d:$str" "D:${(F)${(@)_lastdescr:#}}"
   compadd -x "$mesg"
 fi
 
@@ -383,17 +386,15 @@ fi
     compstate[list]="${compstate[list]//messages} force"
 
 } always {
-  CURSOR_FORM=
-
   # Stuff we always do to clean up.
   if [[ "$compstate[old_list]" = keep ]]; then
     if [[ $_saved_colors_set = 1 ]]; then
-      typeset -g ZLS_COLORS="$_saved_colors"
+      ZLS_COLORS="$_saved_colors"
     else
       unset ZLS_COLORS
     fi
   elif (( $#_comp_colors )); then
-    typeset -g ZLS_COLORS="${(j.:.)_comp_colors}"
+    ZLS_COLORS="${(j.:.)_comp_colors}"
   else
     unset ZLS_COLORS
   fi

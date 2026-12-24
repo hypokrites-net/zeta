@@ -1,0 +1,2418 @@
+#compdef tmux
+
+# tmux <http://tmux.github.io> completion for zsh <http://zsh.sf.net>.
+#
+# Configuration:
+#
+# - On some OSs, the directory for tmux's server sockets may not be
+#   the default (which is /tmp/tmux-<uid>/), but say
+#   /var/run/tmux/tmux-<uid>, in which case the completion for
+#   'tmux -L <tab>' will not be able to find the sockets in the default
+#   location (debian does this, for instance); tell _tmux the right place
+#   to look:
+#       % zstyle ':completion:*:*:tmux:*:sockets' socketdir "/var/run/tmux/tmux-${UID}"
+#
+# - tmux knows a *lot* of sub-commands, hence 'tmux <tab>' returns a lot
+#   of possible completions. _tmux knows about all commands and their aliases.
+#   By default, both are offered. If you do not care about the aliases, do this:
+#       % zstyle ':completion:*:*:tmux:*:subcommands' mode 'commands'
+#
+#   The same can be done to only return aliases by setting the above style
+#   to 'aliases'. The default value is 'both' (but actually every value
+#   different from 'commands' and 'aliases' will have the same effect).
+#
+#   'lsw' is an alias for 'list-windows' for example; note that not all
+#   commands have aliases. So probably, either the default 'both' or
+#   'commands' makes most sense for this style.
+#
+# - For finer grained control over what is suggested as possible completions,
+#   the 'ignored-patterns' style may be used; suppose you think that only
+#   '*-window' or '*-windows' are worth being completed. You would get that
+#   behaviour like this:
+#       % zstyle ':completion:*:*:tmux:*:subcommands' ignored-patterns '^*-window(|s)'
+#
+#   Some tmux commands currently do not work if called from a shell prompt,
+#   so it would make sense to ignore them per default (at the time of writing,
+#   those commands are choose-{session,client,window}, confirm-before and
+#   find-window. This would ignore them:
+#       % zstyle ':completion:*:*:tmux:*:subcommands' ignored-patterns \
+#                'choose-*' 'confirm-before' 'find-window'
+#
+# The configuration for subcommand completions may be done in
+# this context: ':completion:*:*:tmux-<sub-command>:*:*'
+#
+# TODO:
+#
+#   - Implement __tmux-style (possibly using existing helpers like
+#     __tmux-attributes and __tmux-colours)
+#   - in _tmux-list-panes, use __tmux-windows or __tmux-sessions
+#     depending on -s is among the sub-commands current command line.
+
+# Global variables; setup the first time _tmux is called.
+# For $_tmux_commands[] generation, see the very end of this file.
+typeset -ga _tmux_commands=() _tmux_aliases=()
+typeset -gA _tmux_aliasmap
+
+_tmux_aliasmap=(
+    # clients and sessions
+    attach      attach-session
+    detach      detach-client
+    has         has-session
+    lockc       lock-client
+    locks       lock-session
+    lsc         list-clients
+    lscm        list-commands
+    ls          list-sessions
+    new         new-session
+    refresh     refresh-client
+    rename      rename-session
+    showmsgs    show-messages
+    source      source-file
+    start       start-server
+    suspendc    suspend-client
+    switchc     switch-client
+
+    # windows and panes
+    breakp      break-pane
+    capturep    capture-pane
+    displayp    display-panes
+    findw       find-window
+    joinp       join-pane
+    killp       kill-pane
+    killw       kill-window
+    last        last-window
+    lastp       last-pane
+    linkw       link-window
+    lsp         list-panes
+    lsw         list-windows
+    movep       move-pane
+    movew       move-window
+    newp        new-pane
+    neww        new-window
+    nextl       next-layout
+    next        next-window
+    pipep       pipe-pane
+    prev        previous-window
+    prevl       previous-layout
+    renamew     rename-window
+    resizep     resize-pane
+    resizew     resize-window
+    respawnp    respawn-pane
+    respawnw    respawn-window
+    rotatew     rotate-window
+    selectl     select-layout
+    selectp     select-pane
+    selectw     select-window
+    splitw      split-window
+    swapp       swap-pane
+    swapw       swap-window
+    unlinkw     unlink-window
+
+    # key bindings
+    bind        bind-key
+    lsk         list-keys
+    send        send-keys
+    unbind      unbind-key
+
+    # options
+    set         set-option
+    setw        set-window-option
+    show        show-options
+    showw       show-window-options
+
+    # environment
+    setenv      set-environment
+    showenv     show-environment
+
+    # status line
+    confirm     confirm-before
+    menu        display-menu
+    display     display-message
+    popup       display-popup
+
+    # buffers
+    clearphist  clear-prompt-history
+    showphist   show-prompt-history
+    clearhist   clear-history
+    deleteb     delete-buffer
+    lsb         list-buffers
+    loadb       load-buffer
+    pasteb      paste-buffer
+    saveb       save-buffer
+    setb        set-buffer
+    showb       show-buffer
+
+    # miscellaneous
+    if          if-shell
+    lock        lock-server
+    run         run-shell
+    wait        wait-for
+)
+
+# --- Sub-command functions ---
+# These *must* be called _tmux-*(); The description generation relies on
+# them being named that way. *No* other functions may match that pattern.
+# Other utility functions should be named __tmux-*() (see below).
+#
+# Another thing, the description generation needs, is handling of
+# $tmux_describe: If that parameter is non-empty, the sub-command function
+# should only print a description of the sub-command it handles and return
+# immediately after doing so.
+#
+# To add support for a new sub-command, you only have to add a new
+# _tmux-<foo>() function below (preferably alphabetically sorted), that
+# behaves like described above; and add a alias->command pair in the
+# _tmux_aliasmap associative array above (if the command in fact has an
+# alias). The rest should just work[tm].
+
+_tmux-attach-session() {
+  [[ -n ${tmux_describe} ]] && print "attach or switch to a session" && return
+
+  _arguments -s \
+    '-c+[specify working directory for the session]:directory:_directories' \
+    '-d[detach other clients attached to target session]' \
+    '-f+[set client flags]: :_tmux_client_flags' \
+    '-r[put the client into read-only mode]' \
+    '-t+[specify target session]:target session: __tmux-sessions-separately' \
+    "-E[don't apply update-environment option]" \
+    '-x[with -d, send SIGHUP to the parent of the attached client]'
+}
+
+_tmux-bind-key() {
+  [[ -n ${tmux_describe} ]] && print "bind a key to a command" && return
+  _arguments -s -A "-*" \
+    '-n[make the binding work without the need for the prefix key]' \
+    '-r[the key may repeat]' \
+    '-N+[attach a note to the key]:note' \
+    '-T+[specify key table for the binding]:key table:_tmux_key_tables' \
+    '1:key:_tmux_keys' \
+    '*:::template:= _tmux'
+}
+
+_tmux-break-pane() {
+  [[ -n ${tmux_describe} ]] && print "break a pane from an existing into a new window" && return
+  _arguments -s \
+    '(-b)-a[move window to next index after]' \
+    '(-a)-b[move window to next index before]' \
+    "-d[don't make the new window become the active one]" \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-P[print information of new window after it has been created]' \
+    '-W[make pane floating]' \
+    '-n+[specify window name]:name' \
+    '-s+[specify source pane]:pane:__tmux-panes' \
+    '-t+[specify destination window]:window:__tmux-windows' \
+    '-x+[specify width of floating pane]: :_numbers -d 50%% width %' \
+    '-y+[specify height of floating pane]: :_numbers -d 25%% height %' \
+    '-X+[specify column position of floating pane]: :_numbers "x position" %' \
+    '-Y+[specify row position of floating pane]: :_numbers "y position" %'
+}
+
+_tmux-capture-pane() {
+  [[ -n ${tmux_describe} ]] && print "capture the contents of a pane to a buffer" && return
+  _arguments -s \
+    '-a[use alternate screen]' \
+    '(-p)-b+[choose target buffer]:target buffer:__tmux-buffers' \
+    '-C[escape non-printable characters as octal \\ooo]' \
+    '-e[include escape sequences for attributes etc]' \
+    '-F[include flags in output]' \
+    '-H[only capture hyperlinks in specified lines]' \
+    '-I[include time each line entered the history]' \
+    '-L[include line number]' \
+    '-E[specify last line to capture]:line number (- means last line)' \
+    '(-N)-J[join wrapped lines and preserve trailing space]' \
+    '(-J)-N[preserve trailing space]' \
+    '-q[ignore errors when trying to access alternate screen]' \
+    '(-b)-p[print data to stdout]' \
+    '-P[only capture beginnings of as-yet incomplete escape sequences]' \
+    '-R[dump internal grid data for diagnostics]' \
+    '-M[pass through a mouse event]' \
+    "-T[ignore trailing positions that don't contain a character]" \
+    '-S[specify start line to capture]:first line (- means start of scrollback)' \
+    '-t+[choose source pane]:source pane:__tmux-panes'
+}
+
+_tmux-choose-buffer() {
+  [[ -n ${tmux_describe} ]] && print "put a pane into buffer choice mode" && return
+  _arguments -s \
+    '-k[kill pane when mode is exited]' \
+    '-N[start without the preview]' \
+    '-y[disable confirmation prompts]' \
+    '-Z[zoom the pane]' \
+    '-r[reverse sort order]' \
+    '-F+[specify format for each list item]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-K+[specify format for each shortcut key]:format:__tmux-formats' \
+    '-O+[initial sort order]:order:(creation name size)' \
+    '-t+[specify target window]:session:__tmux-windows' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-choose-client() {
+  [[ -n ${tmux_describe} ]] && print "put a window into client choice mode" && return
+  _arguments -s \
+    '-h[hide pane containing the mode]' \
+    '-k[kill pane when mode is exited]' \
+    '-N[start without the preview]' \
+    '-r[reverse sort order]' \
+    '-y[disable confirmation prompts]' \
+    '-Z[zoom the pane]' \
+    '-F+[specify format for each list item]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-K+[specify format for each shortcut key]:format:__tmux-formats' \
+    '-O+[initial sort order]:order:(name size creation activity)' \
+    '-t+[specify target window]:session:__tmux-windows' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-choose-tree() {
+  [[ -n ${tmux_describe} ]] && print "put a window into tree choice mode" && return
+  _arguments -s \
+    '-G[include all sessions in any session groups in the tree rather than only the first]' \
+    '-h[hide pane containing the mode]' \
+    '-i[show client information instead of preview]' \
+    '-k[kill pane when mode is exited]' \
+    '-N[start without the preview]' \
+    '-r[reverse sort order]' \
+    '-s[start with sessions collapsed]' \
+    '-w[start with windows collapsed]' \
+    '-y[disable confirmation prompts]' \
+    '-Z[zoom the pane]' \
+    '-F+[specify format for each list item]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-K+[specify format for each shortcut key]:format:__tmux-formats' \
+    '-O+[initial sort order]:order:(index name activity z)' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-clear-history() {
+  [[ -n ${tmux_describe} ]] && print "remove and clear history for a pane" && return
+  _arguments -s \
+    '-H[also remove all hyperlinks]' \
+    '-t+[specify target pane]:pane:__tmux-panes'
+}
+
+_tmux-clear-prompt-history() {
+  [[ -n ${tmux_describe} ]] && print "remove history of values for command line prompts" && return
+  _arguments '-T+[specify prompt type]:prompt type:(command search)'
+}
+
+_tmux-clock-mode() {
+  [[ -n ${tmux_describe} ]] && print "enter clock mode" && return
+  _arguments '-t+[specify target pane]:pane:__tmux-panes'
+}
+
+_tmux-command-prompt() {
+  [[ -n ${tmux_describe} ]] && print "open the tmux command prompt in a client" && return
+  _arguments -s \
+    '-1[only accept one key press]' \
+    '-b[show prompt in background and wait till it is dismissed]' \
+    '-C[continue to update panes while prompt is displayed]' \
+    '-e[make backspace cancel an empty prompt]' \
+    '-F[expand template as a format]' \
+    '-k[only accept one key press and translate it to a key name]' \
+    '-N[accept only numeric key presses]' \
+    '-i[execute the command every time the prompt input changes]' \
+    '-l[disable splitting of inputs and prompts at commas]' \
+    '-P[open prompt inside a pane instead of on the status line]' \
+    '-I+[specify list of initial inputs]:initial-text (comma-separated list)' \
+    '-p+[specify list of prompts]:prompts (comma-separated list)' \
+    '-t+[specify target client]:client:__tmux-clients' \
+    '-T+[specify prompt type]:prompt type:(command search)' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-confirm-before() {
+  [[ -n ${tmux_describe} ]] && print "run a command but ask for confirmation before" && return
+  _arguments -s \
+    '-b[show prompt in background and wait till it is dismissed]' \
+    '-c+[change confirmation key]:confirm key [y]' \
+    '-p+[specify prompt]:prompt string' \
+    '-y[run command if enter alone is pressed]' \
+    '-t+[specify target client]:client:__tmux-clients' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-copy-mode() {
+  [[ -n ${tmux_describe} ]] && print "enter copy mode" && return
+  _arguments -s \
+    '-s+[specify source pane]:pane:__tmux-panes' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '-d[scroll one page down]' \
+    '-e[scrolling to the bottom should exit copy mode]' \
+    '-k[kill pane when mode is exited]' \
+    '-H[hide the position indicator in the top right]' \
+    '-q[cancel copy mode and any other modes]' \
+    '-S[scroll on a bound mouse drag event]' \
+    '-u[scroll up one page]' \
+    '-M[begin a mouse drag]'
+}
+
+_tmux-customize-mode() {
+  [[ -n ${tmux_describe} ]] && print "enter customize mode" && return
+  _arguments -s \
+    '-k[kill pane when mode is exited]' \
+    '-F+[specify format for each item in the tree]:format:__tmux-formats' \
+    '-f+[specify initial filter]:filter:__tmux-formats' \
+    '-N[start without the option information]' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '-Z[zoom the pane]'
+}
+
+_tmux-delete-buffer() {
+  [[ -n ${tmux_describe} ]] && print "delete a paste buffer" && return
+  _arguments '-b+[specify target buffer name]:buffer:__tmux-buffers'
+}
+
+_tmux-detach-client() {
+  [[ -n ${tmux_describe} ]] && print "detach a client from the server" && return
+  _arguments -s \
+    '-a[kill all clients except for the named by -t]' \
+    '-P[send SIGHUP to parent process]' \
+    '-E+[run specified shell command to replace the client]:shell command:_cmdstring' \
+    '-s+[specify target session and kill its clients]:session:__tmux-sessions-attached' \
+    '-t+[specify target client]:client:__tmux-clients'
+}
+
+_tmux-display-menu() {
+  [[ -n ${tmux_describe} ]] && print "display a menu" && return
+  local curcontext="$curcontext" ret=1
+  local -a state line expl
+  _arguments -C -s -S -A "-*" \
+    '-c+[specify target client]:client:__tmux-clients' \
+    "-O[don't close menu if mouse is released without making a selection]" \
+    '-M[menu should handle mouse events]' \
+    '-b[set type of border line for the menu]:border type:(single rounded double heavy simple padded none)' \
+    '-C+[specify menu item selected by default]:default item' \
+    '-H+[specify style for the selected menu item]:style:__tmux-style' \
+    '-s+[specify style for the menu]:style:__tmux-style' \
+    '-S+[specify style for the menu border]:style:__tmux-style' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '-T+[specify title]:title' \
+    '-x+[specify horizontal position]: : _alternative "columns\: \:_guard \[0-9\]\# column" "positions\:position\:((R\:right P\:bottom M\:mouse W\:window))"' \
+    '-y+[specify vertical position]: : _alternative "rows\: \:_guard \[0-9\]\# row" "positions\:position\:((P\:left M\:mouse S\:status\ line))"' \
+    '*::: :->options' && ret=0
+
+  if [[ -n $state ]]; then
+    case $(( CURRENT % 3 )) in
+      1) (( ret )) && _message -e menu-options 'menu option' ;;
+      2) _message -e keys 'shortcut key' ;;
+      0)
+	compset -q
+	words=( menu "$words[@]" )
+	(( CURRENT++ ))
+	_tmux && ret=0
+      ;;
+    esac
+  fi
+
+  return ret
+}
+
+_tmux-display-message() {
+  [[ -n ${tmux_describe} ]] && print "display a message in the status line" && return
+  _arguments -s -S -A "-*" \
+    '(-p -F :)-a[list the format variables and their values]' \
+    '-C[continue to update panes while message is displayed]' \
+    '-I[forward any input read from stdin to the target pane]' \
+    '-j[parse message as JSON and print it]' \
+    '-l[print message literally, without expanding formats]' \
+    '-N[ignore key presses and only close after the delay]' \
+    '-c+[specify target client]:client:__tmux-clients' \
+    '-d+[time to display message]:delay (milliseconds)' \
+    '(-a)-p[print message to stdout]' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '(-a)-F+[specify output format]:format:__tmux-formats' \
+    '(-a)-v[print verbose logging as the format is parsed]' \
+    ':message:__tmux-formats'
+}
+
+_tmux-display-panes() {
+  [[ -n ${tmux_describe} ]] && print "display an indicator for each visible pane" && return
+  _arguments -s -S \
+    '-k[kill pane when mode is exited]' \
+    "-N[don't close indicator when a key is pressed]" \
+    "-Z[don't zoom the mode]" \
+    '-d+[time to show indicator for]:duration (ms)' \
+    '-s+[display panes in specified source window]:window:__tmux-windows' \
+    '-t+[specify target client]:client:__tmux-clients' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-display-popup() {
+  [[ -n ${tmux_describe} ]] && print "display a popup box over a pane" && return
+  _arguments -s \
+    "(-b)-B[don't surround the popup by a border]" \
+    '(-B)-b[set type of border line for the popup]:border type:(single rounded double heavy simple padded none)' \
+    '-C[close any popup on the client]' \
+    '-k[allow any key to dismiss the popup]' \
+    '-N[disable any previously specified -E, -EE or -k option]' \
+    '-c+[specify target client]:client:__tmux-clients' \
+    '-d+[specify working directory for the command]:directory:_directories' \
+    '*-e[specify environment variable]:environment variable:_parameters -g "*export*" -qS=' \
+    '-E[close the popup when the command exits]' \
+    '(-E)-EE[only close the popup when the command exits successfully]' \
+    '-h+[specify height]: :_numbers -d 50%% height %' \
+    '-s+[specify the style for the popup]:style:__tmux-style' \
+    '-S+[specify the style for the popup border]:style:__tmux-style' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '-T+[specify popup title (supports formats)]:format:__tmux-formats' \
+    '-w+[specify width]: :_numbers -d 50%% width %' \
+    '-x+[specify horizontal position]: :_numbers "x position" %' \
+    '-y+[specify vertical position]: :_numbers "y position" %' \
+    '*::shell command:_cmdambivalent'
+}
+
+_tmux-find-window() {
+  [[ -n ${tmux_describe} ]] && print "search for a pattern in windows" && return
+  _arguments -s \
+    '-i[ignore case]' \
+    '-r[use regular expression matching]' \
+    '-C[match visible contents]' \
+    '-N[match window name]' \
+    '-T[match window title]' \
+    '-t+[specify target window]:window:__tmux-windows' \
+    '-Z[zoom the pane]' \
+    ':window search pattern'
+}
+
+_tmux-has-session() {
+  [[ -n ${tmux_describe} ]] && print "check and report if a session exists on the server" && return
+  _arguments '-t+[specify target session]:session:__tmux-sessions'
+}
+
+_tmux-if-shell() {
+  [[ -n ${tmux_describe} ]] && print "execute a tmux command if a shell-command succeeded" && return
+  local curcontext="$curcontext" state line ret=1
+  _arguments -C -s \
+    '-b[run shell command in background]' \
+    "-F[don't execute shell command but use it as a string-value]" \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '1:shell command:_cmdstring' \
+    '2:tmux command (success):->tmuxcmd' \
+    '3:tmux command (failure):->tmuxcmd' && ret=0
+  if [[ -n $state ]]; then
+    compset -q
+    _tmux && ret=0
+  fi
+}
+
+_tmux-join-pane() {
+  [[ -n ${tmux_describe} ]] && print "split a pane and move an existing one into the new space" && return
+  # -p removed from documentation but still works, or use -l and append %
+  _arguments -s \
+    '-b[join source pane left of or above target pane]' \
+    "-d[don't make the new window become the active one]" \
+    '(-l)-f[span the full size]' \
+    '-h[split horizontally]' \
+    '-v[split vertically]' \
+    "(-p -f)-l[define new pane's size]:size" \
+    "!(-f -l)-p+:size (percentage)" \
+    '-s+[specify source pane]:pane:__tmux-panes' \
+    '-t+[specify target pane]:pane:__tmux-panes'
+}
+
+_tmux-kill-pane() {
+  [[ -n ${tmux_describe} ]] && print "destroy a given pane" && return
+  _arguments -s \
+    '-a[kill all panes except the one specified by -t]' \
+    '-f+[filter panes]:filter format:__tmux-formats' \
+    '-t+[specify target pane]:pane:__tmux-panes'
+}
+
+_tmux-kill-server() {
+  [[ -n ${tmux_describe} ]] && print "kill clients, sessions and server" && return
+  __tmux-nothing-else
+}
+
+_tmux-kill-session() {
+  [[ -n ${tmux_describe} ]] && print "destroy a given session" && return
+  _arguments -s \
+    '-a[kill all session except the one specified by -t]' \
+    '-g[kill all sessions in session group]' \
+    '-f+[filter sessions]:filter format:__tmux-formats' \
+    '-t+[specify target session]:session:__tmux-sessions' \
+    '-C[clear alerts (bell, activity, silence) in all windows linked to the session]'
+}
+
+_tmux-kill-window() {
+  [[ -n ${tmux_describe} ]] && print "destroy a given window" && return
+  _arguments -s \
+    '-a[kill all windows except the one specified by -t]' \
+    '-f+[filter windows]:filter format:__tmux-formats' \
+    '-t+[specify target window]:window:__tmux-windows'
+}
+
+_tmux-last-pane() {
+  [[ -n ${tmux_describe} ]] && print "select the previously selected pane" && return
+  _arguments -s \
+    '-d[disable input to the pane]' \
+    '-e[enable input to the pane]' \
+    '-Z[keep window zoomed if it was zoomed]' \
+    '-t+[specify session]:session:__tmux-sessions'
+}
+
+_tmux-last-window() {
+  [[ -n ${tmux_describe} ]] && print "select the previously selected window" && return
+  _arguments '-t+[specify session]:session:__tmux-sessions'
+}
+
+_tmux-link-window() {
+  [[ -n ${tmux_describe} ]] && print "link a window to another" && return
+  _arguments -s \
+    '(-b)-a[move window to next index after destination window]' \
+    '(-a)-b[move window to next index before destination window]' \
+    "-d[don't make the new window become the active one]" \
+    '-k[kill the target window if it exists]' \
+    '-s+[specify source window]:window:__tmux-windows' \
+    '-t+[specify destination window]:window:__tmux-windows'
+}
+
+_tmux-list-buffers() {
+  [[ -n ${tmux_describe} ]] && print "list paste buffers of a session" && return
+  _arguments -s \
+    '-r[reverse sort order]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-O+[specify sort order]:order:(name size creation)'
+}
+
+_tmux-list-clients() {
+  [[ -n ${tmux_describe} ]] && print "list clients attached to server" && return
+  _arguments -s \
+    '-r[reverse sort order]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-O+[specify sort order]:order:(name size creation activity)' \
+    '-t+[specify session]:session:__tmux-sessions'
+}
+
+_tmux-list-commands() {
+  [[ -n ${tmux_describe} ]] && print "list supported sub-commands" && return
+  _arguments '-F+[specify format]:format:__tmux-formats' '1:sub-command:_tmux'
+}
+
+_tmux-list-keys() {
+  [[ -n ${tmux_describe} ]] && print "list all key-bindings" && return
+  _arguments -s \
+    '-1[list only the first matching key]' \
+    '-a[list the command for keys that do have a note]' \
+    '-N[list only keys with attached notes]' \
+    '-r[reverse sort order]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-O+[specify sort order]:order:(key modifier name)' \
+    '-P+[specify a prefix to print before each key]:prefix' \
+    '-T+[specify key table]:key table:_tmux_key_tables' \
+    '1:key:_tmux_keys'
+}
+
+_tmux-list-panes() {
+  [[ -n ${tmux_describe} ]] && print "list panes of a window" && return
+  local -a args
+  if (( ${+words[(r)-*s*]} )); then
+    args=( '-t+[specify target session]:session:__tmux-sessions' )
+  else
+    args=( '-t+[specify target window]:window:__tmux-windows' )
+  fi
+  _arguments -s $args \
+    '-a[list all panes the server possesses]' \
+    '-r[reverse sort order]' \
+    '-s[if specified, -t chooses a session]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-O+[specify sort order]:order:(name index size creation activity)'
+}
+
+_tmux-list-sessions() {
+  [[ -n ${tmux_describe} ]] && print "list sessions managed by server" && return
+  _arguments -s \
+    '-r[reverse sort order]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-O+[specify sort order]:order:(index name creation activity)'
+}
+
+_tmux-list-windows() {
+  [[ -n ${tmux_describe} ]] && print "list windows of a session" && return
+  _arguments -s \
+    '-a[list all windows the tmux server possesses]' \
+    '-r[reverse sort order]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-f+[filter items]:filter format:__tmux-formats' \
+    '-O+[specify sort order]:order:(index name size creation activity)' \
+    '-t+[specify session]:session:__tmux-sessions'
+}
+
+_tmux-load-buffer() {
+  [[ -n ${tmux_describe} ]] && print "load a file into a paste buffer" && return
+  _arguments -A "-*" -S \
+    '-b+[specify target buffer name]:buffer:__tmux-buffers' \
+    '-t+[specify target client]:client:__tmux-clients' \
+    '-w[also send the buffer to the clipboard using the xterm escape sequence]' \
+    '1:file:_files'
+}
+
+_tmux-lock-client() {
+  [[ -n ${tmux_describe} ]] && print "lock a client" && return
+  _arguments '-t+[specify client]:client:__tmux-clients'
+}
+
+_tmux-lock-server() {
+  [[ -n ${tmux_describe} ]] && print "lock all clients attached to the server" && return
+  __tmux-nothing-else
+}
+
+_tmux-lock-session() {
+  [[ -n ${tmux_describe} ]] && print "lock all clients attached to a session" && return
+  _arguments '-t+[specify session]:session:__tmux-sessions'
+}
+
+_tmux-move-pane() {
+  [[ -n ${tmux_describe} ]] && print "move a floating pane or the same as join-pane" && return
+  _arguments -s \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    - join \
+    '-b[join source pane left of or above target pane]' \
+    "-d[don't make the new window become the active one]" \
+    '(-l)-f[span the full size]' \
+    '-h[split horizontally]' \
+    '-M[begin a mouse drag]' \
+    '-v[split vertically]' \
+    "(-f)-l[define new pane's size]:size" \
+    '-s+[specify source pane]:pane:__tmux-panes' \
+    - move \
+    '(-P)-D+[move target floating pane down]::lines [1]' \
+    '(-P)-L+[move target floating pane left]::columns [1]' \
+    '(-U -D -L -R -X -Y)-P+[move target floating pane to a position]:position:(centre{,-left,-right} {top,bottom}-{left,left-centre,centre,right,right-centre} front back {for,back}ward{,-loop})' \
+    '(-P)-R+[move the target floating pane right]::columns [1]' \
+    '(-P)-U+[move target floating pane up]::lines [1]' \
+    '(-P)-X+[move target floating pane to an absolute x position]:x position' \
+    '-Y+[move target floating pane to an absolute y position]:y position' \
+    '-z+[move pane to the given z-index]:z-index'
+}
+
+_tmux-move-window() {
+  [[ -n ${tmux_describe} ]] && print "move a window to another" && return
+  _arguments -s \
+    '(-b)-a[move window to next index after destination window]' \
+    '(-a)-b[move window to next index before destination window]' \
+    "-d[don't make the new window become the active one]" \
+    '-k[kill the target window if it exists]' \
+    '-s+[specify source window]:window:__tmux-windows' \
+    '-r[renumber windows in session in sequential order]' \
+    '-t+[specify destination window]:window:__tmux-windows'
+}
+
+_tmux-new-pane() {
+  [[ -n ${tmux_describe} ]] && print "create a new floating pane" && return
+  _arguments -s -A "-*" -S \
+    '-A[create floating pane which remains visible above a zoomed pane]' \
+    '-b[create new pane left of or above target pane]' \
+    '-C[close a modal pane when the mouse is clicked outside it]' \
+    "-d[don't make new pane the active one]" \
+    '-D[close a modal pane when escape or ctrl-c is pressed]' \
+    "(: -I)-E[create empty pane, don't run a command]" \
+    '(-l)-f[create new pane spanning full window width or height]' \
+    '(-v)-h[split horizontally]' \
+    '(: -E)-I[create empty pane, forward stdin to it]' \
+    '(-m)-k[keep pane open after shell command exits]' \
+    '-K[pass all keys, including the prefix key, to a modal pane]' \
+    '-L[behave like split-window]' \
+    '-M[resize new floating pane to follow a mouse drag]' \
+    '-O[create a modal pane]' \
+    '-P[print information about the new pane after it is created]' \
+    '(-h)-v[split vertically]' \
+    '-W[wait for pane command to exit and return its exit status]' \
+    '-Z[zoom the pane]' \
+    '-B+[set the border lines for the floating pane]:border lines:(single double heavy simple number spaces none)' \
+    '-c+[specify starting directory]:directory:_directories' \
+    '*-e[specify environment variable]:environment variable:_parameters -g "*export*" -qS=' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    "(-f)-l[define new pane's size]: :_numbers size %" \
+    '(-k)-m+[specify message shown while the pane is loading]:message' \
+    '(-l)-p+[specify size as a percentage]:percentage' \
+    '-R+[set inactive border style for the pane]:style:__tmux-style' \
+    '-s+[set style for the pane]:style:__tmux-style' \
+    '-S+[set active border style for the pane]:style:__tmux-style' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '-T+[set the pane title]:title' \
+    '-x+[specify width of floating pane]: :_numbers -d 50%% width %' \
+    '-y+[specify height of floating pane]: :_numbers -d 25%% height %' \
+    '-X+[specify column position of floating pane]: :_numbers "x position" %' \
+    '-Y+[specify row position of floating pane]: :_numbers "y position" %' \
+    '*::shell command:_cmdambivalent'
+}
+
+_tmux-new-session() {
+  [[ -n ${tmux_describe} ]] && print "create a new session" && return
+  _arguments -s -A "-*" -S \
+    '-c+[specify working directory for the session]:directory:_directories' \
+    '-A[attach to existing session if it already exists]' \
+    "-d[don't attach new session to current terminal]" \
+    "-D[with -A, detach other clients attached to session]" \
+    "-E[don't apply update-environment option]" \
+    '*-e[specify environment variable]:environment variable:_parameters -g "*export*" -qS=' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-f+[specify client flags]: :_tmux_client_flags' \
+    '-n+[specify initial window name]:window name' \
+    '-P[print information about new session after it is created]' \
+    '-s+[name the session]:session name:__tmux-sessions' \
+    '-t+[specify target session]:session:__tmux-sessions' \
+    '-x[specify width]:width' \
+    '-y[specify height]:height' \
+    '-X[with -D, send SIGHUP to the parent of the attached client]' \
+    '*:: :_cmdambivalent'
+}
+
+_tmux-new-window() {
+  [[ -n ${tmux_describe} ]] && print "create a new window" && return
+  _arguments -s -A "-*" -S \
+    '(-b)-a[insert new window at next index after target]' \
+    '(-a)-b[insert new window at next index before target]' \
+    '-c+[specify working directory for the session]:directory:_directories' \
+    '*-e[specify environment variable]:environment variable:_parameters -g "*export*" -qS=' \
+    "-E[don't run a command, create an empty window]" \
+    "(-S)-d[don't make the new window become the active one]" \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-k[destroy it if the specified window exists]' \
+    '-n+[specify a window name]:window name' \
+    '-P[print information about new window after it is created]' \
+    '(-d)-S[select window if name already exists]' \
+    '-t+[specify target window]:window:__tmux-windows' \
+    '*:: :_cmdambivalent'
+}
+
+_tmux-next-layout() {
+  [[ -n ${tmux_describe} ]] && print "move a window to the next layout" && return
+  _arguments '-t+[specify target window]:window:__tmux-windows'
+}
+
+_tmux-next-window() {
+  [[ -n ${tmux_describe} ]] && print "move to the next window in a session" && return
+  _arguments -s \
+    '-a[move to the next window with an alert]' \
+    '-t+[specify target session]:session:__tmux-sessions'
+}
+
+_tmux-paste-buffer() {
+  [[ -n ${tmux_describe} ]] && print "insert a paste buffer into a pane" && return
+  _arguments -s \
+    '-b+[specify buffer]:source buffer:__tmux-buffers' \
+    '-d[remove buffer from stack after pasting]' \
+    '-p[use bracketed paste mode if the application requested it]' \
+    "-r[don't replace LF with CR when pasting]" \
+    "-S[don't sanitize control characters]" \
+    '-s+[specify separator]:separator' \
+    '-t+[specify target pane]:pane:__tmux-panes'
+}
+
+_tmux-pipe-pane() {
+  [[ -n ${tmux_describe} ]] && print "pipe output from a pane to a shell command" && return
+  _arguments -s -A "-*" -S \
+    '-I[write stdout from command to the pane as if it were typed]' \
+    '-O[pipe output from the pane to the command (default unless -I used)]' \
+    '-o[only open a pipe if none is currently opened]' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    ':shell command:_cmdstring'
+}
+
+_tmux-previous-layout() {
+  [[ -n ${tmux_describe} ]] && print "move a window to the previous layout" && return
+  _arguments '-t+[specify target window]:window:__tmux-windows'
+}
+
+_tmux-previous-window() {
+  [[ -n ${tmux_describe} ]] && print "move to the previous window in a session" && return
+  _arguments -s \
+    '-a[move to the previous window with an alert]' \
+    '-t+[specify target session]:session:__tmux-sessions'
+}
+
+_tmux-refresh-client() {
+  [[ -n ${tmux_describe} ]] && print "refresh a client" && return
+  _arguments -s -A "-*" -S \
+    '-B+[set a subscription to a format for a control mode client]:subscription' \
+    '-A+[allow a control mode client to trigger actions on a pane]:pane:__tmux-panes -P% -S\:' \
+    '-C+[set the width and height of a control client]:width,height' \
+    '-c[reset so that the position follows the cursor]' \
+    '-D[move visible portion of window down]' \
+    '-f+[set client flags]:flag:_tmux_client_flags' \
+    '-L[move visible portion of window left]' \
+    '-l[request clipboard from the client and store it in a new paste buf using xterm(1) escape sequence]' \
+    '-r+[set a report for a control mode client]:report' \
+    "-S[only update the client's status bar]" \
+    '-t+[specify target client]:client:__tmux-clients' \
+    '-R[move visible portion of window right]' \
+    '-U[move visible portion of window up]' \
+    ': :_guard "[0-9]#" "adjustment"'
+}
+
+_tmux-rename-session() {
+  [[ -n ${tmux_describe} ]] && print "rename a session" && return
+  _arguments -s -A "-*" -S \
+    '-t+[specify target session]:session:__tmux-sessions' \
+    ':new session name'
+}
+
+_tmux-rename-window() {
+  [[ -n ${tmux_describe} ]] && print "rename a window" && return
+  _arguments -s -A "-*" -S \
+    '-t+[specify target window]:window:__tmux-windows' \
+    ':new window name'
+}
+
+_tmux-resize-pane() {
+  [[ -n ${tmux_describe} ]] && print "resize a pane" && return
+  _arguments -s -A "-*" -S \
+    '-D+[resize downward]::lines [1]' \
+    '-L+[resize to the left]::columns [1]' \
+    '-M[begin mouse resizing]' \
+    '-R+[resize to the right]::columns [1]' \
+    '-U+[resize upward]::lines [1]' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '-T[trim lines below cursor, refilling above from scroll-back history]' \
+    '-x+[specify width]: :_numbers width %' \
+    '-y+[specify height]: :_numbers height %' \
+    '-Z[toggle zoom of pane]'
+}
+
+_tmux-resize-window() {
+  [[ -n ${tmux_describe} ]] && print "resize a window" && return
+  _arguments -s -A "-*" -S : \
+    '-A[set size of largest session containing the window]' \
+    '-a[set size of smallest session containing the window]' \
+    '-D[resize downward]' \
+    '-L[resize to the left]' \
+    '-R[resize to the right]' \
+    '-U[resize upward]' \
+    '-t+[specify target pane]:pane:__tmux-windows' \
+    '-x+[specify width]:width' \
+    '-y+[specify height]:height' \
+    ': :_guard "[0-9]#" "adjustment"'
+}
+
+_tmux-respawn-pane() {
+  [[ -n ${tmux_describe} ]] && print "reuse a pane in which a command has exited" && return
+  _arguments -s -A "-*" -S \
+    '-c+[specify a new working directory for the pane]:directory:_directories' \
+    '*-e[specify environment variable]:environment variable:_parameters -g "*export*" -qS=' \
+    '-E[leave pane without running a command]' \
+    '-k[kill window if it is in use]' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    ':command:_cmdambivalent'
+}
+
+_tmux-respawn-window() {
+  [[ -n ${tmux_describe} ]] && print "reuse a window in which a command has exited" && return
+  _arguments -s -A "-*" -S \
+    '-c+[specify a new working directory for the window]:directory:_directories' \
+    '*-e[specify environment variable]:environment variable:_parameters -g "*export*" -qS=' \
+    '-E[leave window without running a command]' \
+    '-k[kill window if it is in use]' \
+    '-t+[specify target window]:window:__tmux-windows' \
+    ':command:_cmdambivalent'
+}
+
+_tmux-rotate-window() {
+  [[ -n ${tmux_describe} ]] && print "rotate positions of panes in a window" && return
+  _arguments -s \
+    '-D[rotate downward]' \
+    '-U[rotate upward]' \
+    '-Z[keep the window zoomed if it was zoomed]' \
+    '-t+[specify target window]:window:__tmux-windows'
+}
+
+_tmux-run-shell() {
+  [[ -n ${tmux_describe} ]] && print "execute a command without creating a new window" && return
+  local curcontext="$curcontext" ret=1
+  local -a state line expl
+  _arguments -C -s -A "-*" -S \
+    '-b[run command in background]' \
+    '(1)-C[run a tmux command]' \
+    '-c+[specify starting directory]:directory:_directories' \
+    '-d+[specify delay before starting the command]:delay (seconds)' \
+    "-E[redirect command's stderr to stdout instead of ignoring it]" \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '(2)1:command:_cmdstring' \
+    '2:tmux command:->tmux-commands' && ret=0
+
+  if [[ -n $state ]]; then
+    compset -q
+    words=( run "$words[@]" )
+    (( CURRENT++ ))
+    _tmux && ret=0
+  fi
+}
+
+_tmux-save-buffer() {
+  [[ -n ${tmux_describe} ]] && print "save a paste buffer to a file" && return
+  _arguments -s \
+    '-a[append to rather than overwriting file]' \
+    '-b+[specify a target buffer index]:buffer:__tmux-buffers'
+}
+
+_tmux-select-layout() {
+  [[ -n ${tmux_describe} ]] && print "choose a layout for a pane" && return
+  _arguments -s -A "-*" -S \
+    '-E[spread the current pane and any panes next to it out evenly]' \
+    '-n[behave like next-layout]' \
+    '-o[revert to previous layout]' \
+    '-p[behave like previous-layout]' \
+    '-t+[specify a target pane]:target pane:__tmux-panes' \
+    ':layout:(even-horizontal even-vertical main-horizontal main-vertical tiled)'
+}
+
+_tmux-select-pane() {
+  [[ -n ${tmux_describe} ]] && print "make a pane the active one in the window" && return
+  # -P and -g have been removed from the documentation in tmux 3 but still work
+  _arguments -s \
+    '-D[move to the pane below target]' \
+    '-d[disable input to the pane]' \
+    '-e[enable input to the pane]' \
+    '-g[show current pane style]' \
+    '-l[behave like last-pane]' \
+    '-L[move to the pane left of target]' \
+    '-M[clear marked pane]' \
+    '-m[set marked pane]' \
+    '-R[move to the pane right of target]' \
+    '-U[move to the pane above target]' \
+    '-Z[keep the window zoomed if it was zoomed]' \
+    '-P+[set pane style]:style:__tmux-style' \
+    '-T+[set the pane title]:title' \
+    '-t+[specify target pane]:pane:__tmux-panes'
+}
+
+_tmux-select-window() {
+  [[ -n ${tmux_describe} ]] && print "select a window" && return
+  _arguments -s \
+    '-l[behave like last-window]' \
+    '-n[behave like next-window]' \
+    '-p[behave like previous-window]' \
+    '-T[if selected window is the current behave like last-window]' \
+    '-t+[specify target window]:window:__tmux-windows'
+}
+
+_tmux-send-keys() {
+  [[ -n ${tmux_describe} ]] && print "send key(s) to a window" && return
+  _arguments -s -A "-*" -S \
+    '(-H)-l[disable key name lookup and send data literally]' \
+    '-F[expand formats in arguments where appropriate]' \
+    '(-l)-H[interpret key as hexadecimal number for an ASCII character]' \
+    '-K[send keys to client, with -c]' \
+    '-R[reset terminal state]' \
+    '-M[pass through a mouse event]' \
+    '-X[send a command into copy mode]' \
+    '-c+[specify target client]:client:__tmux-clients' \
+    '-N+[specify repeat count]:repeat count' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '*:key:_tmux_keys'
+}
+
+_tmux-send-prefix() {
+  [[ -n ${tmux_describe} ]] && print "send the prefix key to a window" && return
+  _arguments -s \
+    '-2[send secondary prefix key]' \
+    '-t+[specify target pane]:pane:__tmux-panes'
+}
+
+_tmux-server-access() {
+  [[ -n ${tmux_describe} ]] && print "change access permissions of user" && return
+  _arguments -s \
+    '(-l -d)-a[grant access]' \
+    '(-l -a)-d[revoke access and detach clients]' \
+    '(1)-g[change a group rather than a user]' \
+    '(-l -w)-r[read-only]' \
+    '(-l -r)-w[writable]' \
+    '(-a -d -r -w)-l[list current permissions]' \
+    '(2)1:user:_users' \
+    '2:group:_groups'
+}
+
+_tmux-set-buffer() {
+  [[ -n ${tmux_describe} ]] && print "set contents of a paste buffer" && return
+  _arguments -s -A "-*" -S \
+    '-a[append to rather than overwriting target buffer]' \
+    '-b+[specify target buffer index]:pane:__tmux-buffers' \
+    '-n+[specify new buffer name]:buffer-name' \
+    '-t+[specify target client]:client:__tmux-clients' \
+    '-w[also send the buffer to the clipboard using the xterm escape sequence]' \
+    ':data'
+}
+
+_tmux-set-environment() {
+  [[ -n ${tmux_describe} ]] && print "(un)set an environment variable" && return
+  local mode=session action=add
+  local curcontext="$curcontext" state line ret=1
+  typeset -A opt_args
+  _arguments -C -s -A "-*" -S : \
+    '-F[expand value as a format]' \
+    '(-t)-g[modify global environment]' \
+    '-h[mark the variable as hidden]' \
+    '(-u)-r[remove variable before starting new processes]' \
+    '(-r)-u[unset a variable]' \
+    '(-g)-t[specify target session]:target session:__tmux-sessions' \
+    ': :->name' '(-u -r)2: :->value' && ret=0
+
+  if (( ${+opt_args[-g]} )); then
+      mode=global
+  fi
+  if (( ${+opt_args[-u]} )); then
+      action=unset
+  fi
+  if (( ${+opt_args[-r]} )); then
+      action=remove
+  fi
+
+  # TODO: the exclusion "(-g -r)2:" doesn't work, so simulate it here
+  if [[ $action == (remove|unset) ]] && [[ $state == value ]]; then
+      __tmux-nothing-else
+  else
+      __tmux-environment-variables $mode $state $action && ret=0
+  fi
+  return ret
+}
+
+_tmux-set-option() {
+  [[ -n ${tmux_describe} ]] && print "set a session option" && return
+  local mode=session
+  local curcontext="$curcontext" state line ret=1
+  typeset -A opt_args
+  _arguments -C -s : \
+    '-a[append to string options]' \
+    '-F[expand formats in the option value]' \
+    '-g[set a global session option]' \
+    '-o[prevent setting of an option that is already set]' \
+    '-q[suppress errors about unknown or ambiguous options]' \
+    '-u[unset a non-global option]' \
+    '-U[unset a pane option across all panes in the window]' \
+    '(-w -s)-p[change pane (no session) options]' \
+    '(-p -s)-w[change window (not session) options]' \
+    '(-p -w)-s[change server (not session) options]' \
+    '-t+[specify target session]:target session:__tmux-sessions' \
+    '*:: :->name_or_value' && ret=0
+
+  if (( ${+opt_args[-w]} )); then
+    mode=window
+  elif (( ${+opt_args[-s]} )); then
+    mode=server
+  fi
+  __tmux-options-complete ${mode} ${state} && ret=0
+  return ret
+}
+
+_tmux-set-window-option() {
+  [[ -n ${tmux_describe} ]] && print "set a window option" && return
+  local curcontext="$curcontext" state line ret=1
+  typeset -A opt_args
+  _arguments -C -s : \
+    '-a[append to string options]' \
+    '-F[expand formats in the option value]' \
+    '-g[set a global window option]' \
+    '-o[prevent setting of an option that is already set]' \
+    '-q[suppress errors about unknown or ambiguous options]' \
+    '-u[unset a non-global option]' \
+    '-t+[specify target window]:target window:__tmux-windows' \
+    '*:: :->name_or_value' && ret=0
+  __tmux-options-complete window ${state} && ret=0
+  return ret
+}
+
+_tmux-set-hook() {
+  [[ -n ${tmux_describe} ]] && print "set a hook to a command" && return
+  _arguments -s \
+    '-a[append to hook]' \
+    '(-R)-g[add hook to global list]' \
+    '(-w)-p[set pane hooks]' \
+    '(-R)-E[run user event]' \
+    '(-g -u -E)-R[run hook immediately]' \
+    '-T[run the monitor hook only when the format is true]' \
+    '(-R)-u[unset a hook]' \
+    '(-p)-w[set window hooks]' \
+    '-B+[install subscription]:name\:what\:format' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    ':hook name:_tmux_hooks' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-show-hooks() {
+  [[ -n ${tmux_describe} ]] && print "show the global list of hooks" && return
+  _arguments -s -S -A "-*" \
+    '-B[show subscriptions installed with set-hook -B]' \
+    '-g[show global list of hooks]' \
+    '(-w)-p[show pane hooks]' \
+    '(-p)-w[show window hooks]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-t+[specify target session]:session:__tmux-sessions' \
+    ':hook name:_tmux_hooks'
+}
+
+_tmux-show-buffer() {
+  [[ -n ${tmux_describe} ]] && print "display the contents of a paste buffer" && return
+  _arguments '-b[specify target buffer index]:buffer:__tmux-buffers'
+}
+
+_tmux-show-environment() {
+  [[ -n ${tmux_describe} ]] && print "display the environment" && return
+  local mode=session
+  local curcontext="$curcontext" state line ret=1
+  typeset -A opt_args
+  _arguments -C -A "-*" -s : \
+    '(-t)-g[show global environment]' \
+    '-h[show hidden variables]' \
+    '-s[format output as Bourne shell commands]' \
+    '(-g)-t+[specify target session]:target session:__tmux-sessions' \
+    '1:: :->name' && ret=0
+
+  if (( ${+opt_args[-g]} )); then
+      mode=global
+  fi
+
+  __tmux-environment-variables $mode $state show && ret=0
+  return ret
+}
+
+_tmux-show-messages() {
+  [[ -n ${tmux_describe} ]] && print "show client's message log" && return
+  _arguments -s \
+    '-J[show debugging information about running jobs]' \
+    '-T[show debugging information about involved terminals]' \
+    '-t+[specify target client]:client:__tmux-clients'
+}
+
+_tmux-show-options() {
+  [[ -n ${tmux_describe} ]] && print "show session options" && return
+  local mode=session
+  local curcontext="$curcontext" state line ret=1
+  typeset -A opt_args
+  _arguments -C -s : \
+    '-A[include options inherited from a parent set]' \
+    '-H[include hooks]' \
+    '-g[show global options]' \
+    '-q[suppress errors about unknown or ambiguous options]' \
+    '-v[show only the option value, not the name]' \
+    '(-s -w)-p[show pane (not session) options]' \
+    '(-p -w)-s[show server (not session) options]' \
+    '(-p -s)-w[show window (not session) options]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-t+[specify target session]:target session:__tmux-sessions' \
+    '*:: :->name_or_value' && ret=0
+
+  if (( ${+opt_args[-w]} )); then
+    mode=window
+  elif (( ${+opt_args[-s]} )); then
+    mode=server
+  fi
+  __tmux-options-complete ${mode} ${state} && ret=0
+  return ret
+}
+
+_tmux-show-prompt-history() {
+  [[ -n ${tmux_describe} ]] && print "show status prompt history" && return
+  _arguments '-T+[specify prompt type]:prompt type:(command search)'
+}
+
+_tmux-show-window-options() {
+  [[ -n ${tmux_describe} ]] && print "show window options" && return
+  local curcontext="$curcontext" state line ret=1
+  typeset -A opt_args
+  _arguments -C -s : \
+    '-g[show global options]' \
+    '-v[show only the option value, not the name]' \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '-t+[specify target window]:target window:__tmux-windows' \
+    '*:: :->name_or_value' && ret=0
+  __tmux-options-complete window ${state} && ret=0
+  return ret
+}
+
+_tmux-source-file() {
+  [[ -n ${tmux_describe} ]] && print "execute tmux commands from a file" && return
+  _arguments -s \
+    '-F[expand path as a format]' \
+    '-n[file is parsed but no commands are executed]' \
+    "-q[don't report error if path doesn't exist]" \
+    '-v[show parsed commands and line numbers if possible]' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '*:file:_files'
+}
+
+_tmux-split-window() {
+  [[ -n ${tmux_describe} ]] && print "split a pane into two" && return
+  # -p removed from documentation but still works, or use -l and append %
+  _arguments -s \
+    '-b[create new pane left of or above target pane]' \
+    "-d[don't make new pane the active one]" \
+    '*-e[specify environment variable]:environment variable:_parameters -g "*export*" -qS=' \
+    "(: -I)-E[create empty pane, don't run a command]" \
+    '-F+[specify output format]:format:__tmux-formats' \
+    '(-l)-f[create new pane spanning full window width or height]' \
+    '(-v)-h[split horizontally]' \
+    '(: -E)-I[create empty pane, forward stdin to it]' \
+    '(-m)-k[keep pane open after shell command exits]' \
+    '-P[print information about the new pane after it is created]' \
+    '(-h)-v[split vertically]' \
+    '-W[wait for pane command to exit and return its exit status]' \
+    '-Z[zoom the pane]' \
+    '-B+[set border lines for the new pane]:border lines:(single double heavy simple number spaces none)' \
+    '-c+[specify starting directory]:directory:_directories' \
+    "(-f)-l[define new pane's size]: :_numbers size %" \
+    '(-k)-m+[specify message shown while the pane is loading]:message' \
+    "!(-f -l)-p+:size (percentage)" \
+    '-R+[set inactive border style for the pane]:style:__tmux-style' \
+    '-s+[set style for the pane]:style:__tmux-style' \
+    '-S+[set active border style for the pane]:style:__tmux-style' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '-T+[set the pane title]:title' \
+    ':command:_cmdambivalent'
+  # Yes, __tmux-panes is correct for -t here. The behaviour was changed
+  # in recent tmux versions and makes more sense. Except that
+  # changing the command's name might annoy users. So it stays like
+  # this.
+}
+
+_tmux-start-server() {
+  [[ -n ${tmux_describe} ]] && print "start a tmux server" && return
+  __tmux-nothing-else
+}
+
+_tmux-suspend-client() {
+  [[ -n ${tmux_describe} ]] && print "suspend a client" && return
+  _arguments '-t+[specify destination client]:client:__tmux-clients'
+}
+
+_tmux-swap-pane() {
+  [[ -n ${tmux_describe} ]] && print "swap two panes" && return
+  _arguments -s \
+    '-D[move pane down]' \
+    '-U[move pane up]' \
+    '-Z[keep the window zoomed if it was zoomed]' \
+    "-d[don't change the active pane]" \
+    '-s+[specify source pane]:pane:__tmux-panes' \
+    '-t+[specify destination pane]:pane:__tmux-panes'
+}
+
+_tmux-swap-window() {
+  [[ -n ${tmux_describe} ]] && print "swap two windows" && return
+  _arguments -s \
+    "-d[don't make the new window become the active one]" \
+    '-s+[specify source window]:window:__tmux-windows' \
+    '-t+[specify destination window]:window:__tmux-windows'
+}
+
+_tmux-switch-client() {
+  [[ -n ${tmux_describe} ]] && print "switch the client to another session" && return
+  _arguments -s \
+    '-c+[specify a target client]:client:__tmux-clients' \
+    "-E[don't apply update-environment option]" \
+    '-l[move client to last session]' \
+    '-n[move client to next session]' \
+    '-p[move client to previous session]' \
+    '-r[toggle read-only flag of client]' \
+    '-Z[keep the window zoomed if it was zoomed]' \
+    '-O+[specify sort order]:order:(name size creation activity)' \
+    '-T+[specify key table]:key table:_tmux_key_tables' \
+    '-t+[specify target session]:session:__tmux-sessions'
+}
+
+_tmux-switch-mode() {
+  [[ -n ${tmux_describe} ]] && print "put a pane into switch mode allowing a session or window to be chosen" && return
+  _arguments -s \
+    '-k[kill pane when mode is exited]' \
+    '!(-w)-s[list sessions]' \
+    '(-s)-w[list windows]' \
+    '-Z[zoom the pane]' \
+    '-F+[specify format for each item in the list]:format:__tmux-formats' \
+    '-t+[specify target pane]:pane:__tmux-panes' \
+    '*::template:= { words[1]+=(--); (( CURRENT++ )); _tmux }'
+}
+
+_tmux-unbind-key() {
+  [[ -n ${tmux_describe} ]] && print "unbind a key" && return
+  local curcontext="$curcontext" state line keytable
+  local -a ow
+
+  ow=( "${words[@]}" )
+  _arguments -C -s \
+    '-a[remove all key bindings]' \
+    '-n[remove a non-prefix binding]' \
+    '-q[prevent errors being returned]' \
+    '-T[specify key table]:key table:_tmux_key_tables' \
+    '*:: :->boundkeys'
+
+    [[ ${state} != 'boundkeys' ]] && return
+    keytable="$(__tmux-get-optarg -t "${ow[@]}")"
+    if [[ -n ${keytable} ]]; then
+        __tmux-bound-keys -t ${keytable}
+        return
+    fi
+    __tmux-bound-keys
+}
+
+_tmux-unlink-window() {
+  [[ -n ${tmux_describe} ]] && print "unlink a window" && return
+  _arguments -s \
+    '-k[kill the window if it is only in one session]' \
+    '-t+[specify target window]:target window:__tmux-windows'
+}
+
+_tmux-wait-for() {
+  [[ -n ${tmux_describe} ]] && print "wait for an event or trigger it" && return
+  _arguments -s \
+    '-E[wait for the next event]' \
+    '-L[lock the named channel]' \
+    '-S[send signal to channel]' \
+    '-U[unlock the named channel]' \
+    '-l[list the waiters]' \
+    '-v[print event payload keys, with -E]' \
+    '-F+[require this format to be true, with -E]:format:__tmux-formats' \
+    '-w+[wake specified waiter immediately]:waiter' \
+    ':event channel'
+}
+
+# --- Utility functions ---
+# They should be called __tmux-*() and kept separate from the
+# sub-command functions.
+
+function __tmux-attributes() {
+    local -a attr already
+    attr=( default bright bold dim underscore blink reverse hidden italics )
+    compset -P '*,'
+    already=( ${(s<,>)IPREFIX} )
+    _describe -t tmux-attribute 'tmux attribute' attr -S, -F already -q
+}
+
+function __tmux-buffers() {
+    local expl
+    local -a buffers
+
+    if [[ ${(t)bopts} != *array* ]]; then
+        local -a bopts; bopts=()
+    fi
+
+    buffers=( ${${(f)"$(command tmux 2> /dev/null list-buffers "${bopts[@]}")"}/:[ $'\t']##/:} )
+    _describe -t buffers 'buffer' buffers
+}
+
+function __tmux-bound-keys() {
+    local expl
+    local -a keys
+
+    keys=( ${${${${(f)"$(command tmux 2> /dev/null list-keys "$@")"}/:[ $'\t']##/:}/(#s)[ $'\t']##/}/(#s):/\\:} )
+    _describe -t keys 'key' keys
+}
+
+function __tmux-clients() {
+    local expl
+    local -a clients
+    clients=( ${${(f)"$(command tmux 2> /dev/null list-clients)"}/:[ $'\t']##/:} )
+    _describe -t clients 'client' clients
+}
+
+function __tmux-environment-variables() {
+    local mode="$1" state="$2" action="$3"
+
+    local -a dash_g
+    case $mode in
+        (global) dash_g=(-g);;
+        (session) dash_g=();;
+        (*) return 1;; # bug in the caller
+    esac
+
+    local hint
+    case $action in
+        (add|remove) hint=" (or specify a new one)";;
+        (unset|show) hint="";;
+        (*) return 1;; # bug in the caller
+    esac
+
+    case ${state} in
+        (name) 
+            local -a vars_and_vals=( ${(@f)"$(command tmux 2>/dev/null show-env $dash_g)"} )
+            local -a descriptions
+            local k_v k v
+            for k_v in $vars_and_vals; do
+                k=${k_v%%=*}
+                if [[ $k == -* ]]; then
+                    k=${k#-}
+                    v='(remove)'
+                else
+                    v=${k_v#*=}
+                fi
+                descriptions+=( "${k//:/\\:}:$v" )
+            done
+            # TODO: this if/else is because '_describe ${hint:+"-x"}' prints the "No matches" error in addition to the message.
+            local msg="${dash_g[1]:+"global "}environment variable${hint}"
+            if _describe -t parameters $msg descriptions; then
+                :
+            elif [[ -n $hint ]]; then
+                _message -e $msg
+            fi
+            ;;
+        (value)
+            local var_and_val=${(@f)"$(command tmux 2>/dev/null show-env $dash_g -- ${(Q)words[-2]})"}
+            # TODO: this if/else is because '_description -x' prints the "No matches" error in addition to the message.
+            if [[ -n $var_and_val ]]; then
+                local -a expl
+                _description -x parameter-values expl "value for ${words[-2]}"
+                compadd "$expl[@]" - ${var_and_val#*=}
+            else
+                _message -e "value for ${words[-2]}"
+            fi
+            ;;
+        (*)
+            return 1
+            ;;
+    esac
+}
+
+__tmux-formats() {
+  local hash='#' open='{' close='}' paren='(' quest='?'
+  local tmux_variables expl
+  compquote hash open close paren quest
+  compset -p ${#PREFIX%$hash*}
+  if compset -P "${(q)hash}${open}"; then
+    if compset -P "${(q)quest}"; then
+      close=,
+    elif ! compset -P "([bdt]|s/[^/]#/[^/]#/|=(-|)<->):"; then
+      _describe -t operators operator '(
+	\?:conditional
+	\=:length\ limit
+      )' -S '' -- '(
+	m:fnmatch\ comparison
+	t:convert\ time\ to\ string
+	b:basename
+	c:search\ for\ fnmatch\ pattern\ in\ pane\ content
+	d:dirname
+	\==:comparison
+	\!=:comparison
+      )' -S : -- '(
+	s:substitution
+      )' -S / -- '(
+	\|\|:either\ of\ two\ conditions
+	\&\&:both\ of\ two\ conditions
+      )' -S ,
+    fi
+    tmux_variables=(
+      'active_window_index:index of active window in session'
+      'alternate_on:if pane is in alternate screen'
+      'alternate_saved_x:saved cursor X in alternate screen'
+      'alternate_saved_y:saved cursor Y in alternate screen'
+      'buffer_created:time buffer created'
+      'buffer_full:full buffer content'
+      'buffer_name:name of buffer'
+      'buffer_sample:sample of start of buffer'
+      'buffer_size:size of the specified buffer in bytes'
+      'client_activity:time client last had activity'
+      'client_cell_height:height of each client cell in pixels'
+      'client_cell_width:width of each client cell in pixels'
+      'client_colours:number of colours client supports'
+      'client_created:time client created'
+      'client_control_mode:1 if client is in control mode'
+      'client_discarded:bytes discarded when client behind'
+      'client_flags:list of client flags'
+      'client_height:height of client'
+      'client_key_table:current key table'
+      "client_last_session:name of the client's last session"
+      'client_name:name of client'
+      'client_pid:PID of client process'
+      'client_prefix:1 if prefix key has been pressed'
+      'client_readonly:1 if client is readonly'
+      "client_session:name of the client's session"
+      'client_termfeatures:terminal features of client'
+      'client_termname:terminal name of client'
+      'client_termtype:terminal type of client'
+      'client_tty:pseudo terminal of client'
+      'client_uid:UID of client process'
+      'client_user:user of client process'
+      'client_utf8:1 if client supports utf8'
+      'client_width:width of client'
+      'client_written:bytes written to client'
+      'command:name of command in use, if any'
+      'command_list_name:command name if listing commands'
+      'command_list_alias:command alias if listing commands'
+      'command_list_usage:command usage if listing commands'
+      'config_files:list of configuration files loaded'
+      'copy_cursor_hyperlink:hyperlink under cursor in copy mode'
+      'copy_cursor_line:line the cursor is on in copy mode'
+      'copy_cursor_word:word under cursor in copy mode'
+      'copy_cursor_x:cursor X position in copy mode'
+      'copy_cursor_y:cursor Y position in copy mode'
+      'copy_line_numbers:1 if line numbers are shown in copy mode'
+      'copy_position:position shown in the copy mode indicator'
+      'copy_position_limit:limit shown in the copy mode indicator'
+      'current_file:current configuration file'
+      'cursor_flag:pane cursor flag'
+      'cursor_character:character at cursor in pane'
+      'cursor_colour:cursor colour in pane'
+      'cursor_shape:cursor shape in pane'
+      'cursor_very_visible:1 if the cursor is in very visible mode'
+      'cursor_x:cursor X position in pane'
+      'cursor_y:cursor Y position in pane'
+      'history_added:number of lines scrolled into pane history'
+      'history_bytes:number of bytes in window history'
+      'history_collected:number of oldest pane history lines discarded at the history limit'
+      'history_generation:generation incremented when pane history is cleared or reflowed'
+      'history_limit:maximum window history lines'
+      'history_size:size of history in lines'
+      'hook:name of running hook, if any'
+      'hook_client:name of client where hook was run, if any'
+      'hook_fire_count:number of times hook has fired'
+      'hook_fire_time:time hook last fired'
+      'hook_last:previous value for a monitor hook'
+      'hook_monitor_format:format for a monitor hook'
+      'hook_monitor_target:target for a monitor hook'
+      'hook_pane:ID of pane where hook was run, if any'
+      'hook_session:ID of session where hook was run, if any'
+      'hook_session_name:name of session where hook was run, if any'
+      'hook_value:new value for a monitor hook'
+      'hook_window:ID of window where hook was run, if any'
+      'hook_window_index:index of window where hook was run, if any'
+      'hook_window_name:name of window where hook was run, if any'
+      'host:hostname of local host'
+      'host_short:hostname of local host (no domain name)'
+      'insert_flag:pane insert flag'
+      'key_string:string representation of the key binding'
+      'key_repeat:1 if key binding is repeatable'
+      'key_note:note of the key binding'
+      'key_prefix:global key prefix'
+      'key_table:table name of the key binding'
+      'key_command:command of the key binding'
+      'key_has_repeat:1 if list contains a repeatable key'
+      'key_string_width:maximum key_string width in list'
+      'key_table_width:maximum key_table width in list'
+      'keypad_cursor_flag:pane keypad cursor flag'
+      'keypad_flag:pane keypad flag'
+      'last_window_index:index of last window in session'
+      'line:line number in the list'
+      'loop_index:index of item in the W:, P:, S: or L: loop'
+      'loop_last_flag:1 if last window, pane, session, client in the W:, P:, S:, or L: loop'
+      'mouse_any_flag:pane mouse any flag'
+      'mouse_button_flag:pane mouse button flag'
+      'mouse_hyperlink:hyperlink under mouse, if any'
+      'mouse_line:line under mouse, if any'
+      'mouse_sgr_flag:pane mouse SGR flag'
+      'mouse_standard_flag:pane mouse standard flag'
+      'mouse_all_flag:pane mouse all flag'
+      'mouse_status_line:status line on which mouse event took place'
+      'mouse_status_range:range type or argument of mouse event on status line'
+      'mouse_utf8_flag:pane mouse UTF-8 flag'
+      'mouse_word:word under mouse, if any'
+      'mouse_x:mouse X position, if any'
+      'mouse_y:mouse Y position, if any'
+      'next_session_id:unique session ID for next new session'
+      'next_window_active:1 if next window in W: loop is active'
+      'next_window_index:index of next window in W: loop'
+      'option_array_key:array key, if option is an array item'
+      'option_has_array_key:1 if option array key is present'
+      'option_has_value:1 if option value is present'
+      'option_is_array:1 if option is an array'
+      'option_is_hook:1 if option is a hook'
+      'option_is_parent:1 if option is inherited'
+      'option_is_string:1 if option is a string'
+      'option_is_user:1 if option is a user option'
+      'option_name:name of option'
+      'option_value:value of option'
+      'option_value_only:1 if only option values will be shown'
+      'origin_flag:pane origin flag'
+      'pane_active:1 if active pane'
+      'pane_at_bottom:1 if pane is at the bottom of window'
+      'pane_at_left:1 if pane is at the left of window'
+      'pane_at_right:1 if pane is at the right of window'
+      'pane_at_top:1 if pane is at the top of window'
+      'pane_bg:pane background colour'
+      'pane_bottom:bottom of pane'
+      'pane_command_duration:current or most recent OSC 133 command duration in seconds'
+      'pane_command_end_time:time most recent OSC 133 command ended'
+      'pane_command_running:1 if an OSC 133 command is running'
+      'pane_command_start_time:time current or most recent OSC 133 command started'
+      'pane_command_status:exit status from most recent OSC 133 command'
+      'pane_current_command:current command if available'
+      'pane_current_path:current path if available'
+      'pane_dead:1 if pane is dead'
+      'pane_dead_signal:exit signal of process in dead pane'
+      'pane_dead_status:exit status of process in dead pane'
+      'pane_dead_time:exit time of process in dead pane'
+      'pane_fg:pane foreground colour'
+      'pane_flags:pane flags'
+      'pane_floating_flag:1 if pane is floating'
+      'pane_format:1 if format is for a pane (not assuming the current)'
+      'pane_height:height of pane'
+      'pane_id:unique pane ID'
+      'pane_in_mode:number of modes pane is in'
+      'pane_input_off:1 if input to pane is disabled'
+      'pane_index:index of pane'
+      'pane_key_mode:extended key reporting mode in this pane'
+      'pane_last:1 if last pane'
+      'pane_last_output_time:time pane last produced output'
+      'pane_last_prompt_time:time most recent OSC 133 prompt began'
+      'pane_left:left of pane'
+      'pane_marked:1 if this is the marked pane'
+      'pane_marked_set:1 if a marked pane is set'
+      'pane_modal_flag:1 if pane is modal'
+      'pane_mode:name of pane mode, if any'
+      'pane_output_generation:generation incremented when pane output is processed'
+      'pane_path:path of pane (can be set by application)'
+      'pane_pid:PID of first process in pane'
+      'pane_pipe:1 if pane is being piped'
+      'pane_pipe_pid:PID of pipe process, if any'
+      'pane_private_modes:list of enabled DECSET private modes'
+      'pane_pb_state:pane progress bar state'
+      'pane_pb_progress:pane progress bar progress percentage (can be set by application)'
+      'pane_right:right of pane'
+      'pane_search_string:last search string in copy mode'
+      'pane_start_command:command pane started with'
+      'pane_start_command_list:command pane started with, quoted'
+      'pane_start_path:path pane started with'
+      'pane_synchronized:1 if pane is synchronized'
+      'pane_tabs:pane tab positions'
+      'pane_title:title of pane'
+      'pane_top:top of pane'
+      'pane_tty:pseudo terminal of pane'
+      'pane_unseen_changes:1 if there were changes in pane while in mode'
+      'pane_unzoomed_height:height of pane when not zoomed'
+      'pane_unzoomed_width:width of pane when not zoomed'
+      'pane_width:width of pane'
+      'pane_x:X position of pane'
+      'pane_y:Y position of pane'
+      'pane_z:Z position of pane'
+      'pane_zoomed_flag:1 if pane is zoomed'
+      'pid:server PID'
+      'prev_window_active:1 if previous window in W: loop is active'
+      'prev_window_index:index of previous window in W: loop'
+      'rectangle_toggle:1 if rectangle selection is activated'
+      'refresh_active:1 if copy mode refresh is active'
+      'scroll_region_lower:bottom of scroll region in pane'
+      'scroll_region_upper:top of scroll region in pane'
+      'scroll_position:scroll position in copy mode'
+      'search_count:count of search results'
+      'search_count_partial:1 if search count is partial count'
+      'search_match:search match if any'
+      'search_present:1 if search started in copy mode'
+      'selection_active:1 if selection started and changes with the cursor in copy mode'
+      'selection_end_x:X position of the end of the selection'
+      'selection_end_y:Y position of the end of the selection'
+      'selection_mode:selection mode'
+      'selection_present:1 if selection started in copy mode'
+      'selection_start_x:X position of the start of the selection'
+      'selection_start_y:Y position of the start of the selection'
+      'server_sessions:number of sessions'
+      'session_active:1 if session active'
+      'session_activity_flag:1 if any window in session has activity'
+      'session_alerts:list of window indexes with alerts'
+      'session_attached:number of clients session is attached to'
+      'session_activity:time of session last activity'
+      'session_attached_list:list of clients session is attached to'
+      'session_bell_flag:1 if any window in session has bell'
+      'session_created:time session created'
+      'session_format:1 if format is for a session (not assuming the current)'
+      'session_last_attached:time session last attached'
+      'session_group:name of session group'
+      'session_group_attached:number of clients sessions in group are attached to'
+      'session_group_attached_list:list of clients sessions in group are attached to'
+      'session_group_size:size of session group'
+      'session_group_list:list of sessions in group'
+      'session_group_many_attached:1 if multiple clients attached to sessions in group'
+      'session_grouped:1 if session in a group'
+      'session_id:unique session ID'
+      'session_many_attached:1 if multiple clients attached'
+      'session_marked:1 if this session contains the marked pane'
+      'session_name:name of session'
+      'session_path:working directory of session'
+      'session_silence_flag:1 if any window in session has silence alert'
+      'session_stack:window indexes in most recent order'
+      'session_width:width of session'
+      'session_windows:number of windows in session'
+      'sixel_support:1 if server has support for SIXEL'
+      'socket_path:server socket path'
+      'start_time:server start time'
+      'synchronized_output_flag:1 if pane has synchronized output enabled'
+      'uid:server UID'
+      'user:server user'
+      'version:server version'
+      'window_activity:time of window last activity'
+      'window_activity_flag:1 if window has activity'
+      'window_active:1 if window active'
+      'window_active_clients:number of clients viewing this window'
+      'window_active_clients_list:list of clients viewing this window'
+      'window_active_sessions:number of sessions on which this window is active'
+      'window_active_sessions_list:list of sessions on which this window is active'
+      'window_bell_flag:1 if window has bell'
+      'window_bigger:1 if window is larger than client'
+      'window_cell_height:height of each cell in pixels'
+      'window_cell_width:width of each cell in pixels'
+      'window_end_flag:1 if window has the highest index'
+      'window_flags:window flags with # escaped as ##'
+      'window_format:1 if format is for a window (not assuming the current)'
+      'window_height:height of window'
+      'window_id:unique window ID'
+      'window_index:index of window'
+      'window_last_flag:1 if window is the last used'
+      'window_layout:window layout description, ignoring zoomed window panes'
+      'window_linked:1 if window is linked across sessions'
+      'window_linked_sessions:number of sessions this window is linked to'
+      'window_linked_sessions_list:list of sessions this window is linked to'
+      'window_manual_height:manual height of window, if set'
+      'window_manual_width:manual width of window, if set'
+      'window_marked_flag:1 if window contains the marked pane'
+      'window_modal_pane:modal pane in window, if any'
+      'window_name:name of window'
+      'window_offset_x:X offset into window if larger than client'
+      'window_offset_y:Y offset into window if larger than client'
+      'window_panes:number of panes in window'
+      'window_raw_flags:window flags with nothing escaped'
+      'window_silence_flag:1 if window has silence alert'
+      'window_stack_index:index in session most recent stack'
+      'window_start_flag:1 if window has the lowest index'
+      'window_visible_layout:window layout description, respecting zoomed window panes'
+      'window_width:width of window'
+      'window_zoomed_flag:1 if window is zoomed'
+      'wrap_flag:pane wrap flag'
+    )
+    _describe -t variables variable tmux_variables -S "$close"
+  elif compset -P "${(q)hash}${(q)paren}"; then
+    compset -S '(\\|)\)*'
+    _cmdstring
+  elif [[ $PREFIX = ${hash}* ]]; then
+    _describe -t variables variable '(
+      \#H:local\ hostname
+      \#h:short\ local\ hostname
+      \#D:pane\ id
+      \#P:pane\ index
+      \#T:pane\ title
+      \#S:session\ name
+      \#F:window\ flags
+      \#I:window\ index
+      \#W:window\ name
+    )' -S ''
+  else
+    _wanted format-specifiers expl 'format specifier' compadd -S '' \#
+  fi
+}
+
+function __tmux-colours() {
+    local -a colnames
+    colnames=( default black red green yellow blue magenta cyan white colourN:"replace N by a number between 0 and 255" )
+    compset -P 'colour*'
+    if [[ -z ${IPREFIX} ]]; then
+        _describe -t tmux-colours 'colour' colnames
+    else
+        _message 'colour number 0..255'
+    fi
+}
+
+_tmux_hooks() {
+  _alternative \
+    'hooks:hook name:(
+      alert-activity alert-bell alert-silence client-active client-attached
+      client-closed client-created client-detached client-focus-in
+      client-focus-out client-resized client-session-changed client-light-theme
+      client-dark-theme command-error marked-pane-changed pane-activity
+      pane-bell pane-command-finished pane-command-started pane-created
+      pane-died pane-exited pane-focus-in pane-focus-out pane-mode-changed
+      pane-mode-entered pane-mode-exited pane-moved pane-prompt-closed
+      pane-prompt-opened pane-resized pane-set-clipboard pane-shell-prompt
+      pane-title-changed session-closed session-created session-added-to-group
+      session-removed-from-group session-renamed session-window-changed
+      window-closed window-created window-layout-changed window-linked
+      window-pane-changed window-renamed window-resized window-unzoomed
+      window-zoomed window-unlinked
+    )' \
+    'post-hooks:command post-hook:compadd - after-${_tmux_aliasmap}'
+}
+
+_tmux_client_flags() {
+  _values -s , flag active-pane ignore-size no-output \
+      'pause-after:time (seconds)' read-only wait-exit
+}
+
+_tmux_keys() {
+  local -a keys
+  keys=( ${(f)"$(command tmux list-keys -F '#{key_string}' 2>/dev/null)"} )
+  _description keys expl "key"
+  compadd "$@" "$expl[@]" -a keys
+}
+
+_tmux_key_tables() {
+  local -aU tables
+  tables=( ${(f)"$(command tmux list-keys -F '#{key_table}' 2>/dev/null)"} )
+  _description key-tables expl "key table"
+  compadd "$@" "$expl[@]" -a tables
+}
+
+function __tmux-get-optarg() {
+    local opt="$1"
+    local -i i
+    shift
+
+    for (( i = 1; i <= $#; i++ )); do
+        if [[ ${argv[$i]} == ${opt} ]]; then
+            if [[ ${argv[$(( i + 1 ))]} != -* ]]; then
+                print -- ${argv[$(( i + 1 ))]}
+            fi
+            return
+        fi
+    done
+}
+
+__tmux-nothing-else() {
+  _message -e "no further arguments"
+}
+
+function __tmux-option-guard() {
+    local mode opt guard int_guard
+    mode="$1"
+    opt="$2"
+    shift; shift
+    local -a options desc
+    int_guard='_guard "[0-9]#" "'${opt}': numeric value"'
+    if [[ ${mode} == 'session' ]]; then
+        options=(
+            'activity-action:DESC:any none current other'
+            'assume-paste-time:'${int_guard}
+            'base-index:'${int_guard}
+            'bell-action:DESC:any none current other'
+            'default-command:MSG:command string'
+            'default-shell:MSG:shell executable'
+            'default-size:MSG:XxY'
+            'destroy-unattached:DESC:off on keep-last keep-group'
+            'detach-on-destroy:DESC:off on no-detached previous next'
+            'display-panes-colour:__tmux-colours'
+            'display-panes-active-colour:__tmux-colours'
+            'display-panes-time:'${int_guard}
+            'display-time:'${int_guard}
+            'focus-follows-mouse:DESC:on off'
+            'history-limit:'${int_guard}
+            'initial-repeat-time:'${int_guard}
+            'key-table:MSG:key table name:_tmux_key_tables'
+            'lock-after-time:'${int_guard}
+            'lock-command:MSG:command string'
+            'message-command-style:__tmux-style'
+            'message-format:MSG:prompt and message area format'
+            'message-line:DESC:0 1 2 3 4'
+            'message-style:__tmux-style'
+            'mouse:DESC:on off'
+            'prefix:MSG:primary prefix key'
+            'prefix2:MSG:secondary prefix key'
+            'prompt-command-cursor-colour:__tmux-colours'
+            'prompt-command-cursor-style:DESC:default blinking-block block blinking-underline underline blinking-bar bar'
+            'prompt-cursor-colour:__tmux-colours'
+            'prompt-cursor-style:DESC:default blinking-block block blinking-underline underline blinking-bar bar'
+            'renumber-windows:DESC:on off'
+            'repeat-time:'${int_guard}
+            'session-status-current-style:__tmux-style'
+            'session-status-style:__tmux-style'
+            'set-titles:DESC:on off'
+            'set-titles-string:MSG:title format string'
+            'silence-action:DESC:any none current other'
+            'status:DESC:on off'
+            'status-bg:__tmux-colours'
+            'status-fg:__tmux-colours'
+            'status-format:MSG:format string'
+            'status-interval:'${int_guard}
+            'status-justify:DESC:left centre right'
+            'status-keys:DESC:vi emacs'
+            'status-left:MSG:format string'
+            'status-left-length:'${int_guard}
+            'status-left-style:__tmux-style'
+            'status-position:DESC:top bottom'
+            'status-right:MSG:format string'
+            'status-right-length:'${int_guard}
+            'status-right-style:__tmux-style'
+            'status-style:__tmux-style'
+            'update-environment:MSG:string listing env. variables'
+            'visual-activity:DESC:on off'
+            'visual-bell:DESC:on off'
+            'visual-silence:DESC:on off'
+            'word-separators:MSG:separator string'
+        )
+    elif [[ ${mode} == 'server' ]]; then
+        options=(
+            'buffer-limit:'${int_guard}
+            'clear-on-attach:DESC:on off'
+            'command-alias:MSG:alias'
+            'cursor-colour:__tmux-colours'
+            'cursor-style:DESC:default blinking-block block blinking-underline underline blinking-bar bar'
+            'default-terminal:MSG:terminal string'
+            'escape-time:'${int_guard}
+            'exit-empty:DESC:on off'
+            'exit-unattached:DESC:on off'
+            'extended-keys:DESC:off on always'
+            'extended-keys-format:DESC:csi-u xterm'
+            'focus-events:DESC:on off'
+            'get-clipboard:DESC:off buffer request both'
+            'history-file:_path-files -g "*(-.)"'
+            'menu-border-lines:DESC:single double heavy simple rounded padded none'
+            'menu-border-style:__tmux-style'
+            'menu-selected-style:__tmux-style'
+            'menu-style:__tmux-style'
+            'message-limit:'${int_guard}
+            'set-clipboard:DESC:off external on'
+            'terminal-overrides:MSG:overrides string'
+            'theme:DESC:detect terminal light dark'
+            'user-keys:MSG:key'
+        )
+    else
+        options=(
+            'aggressive-resize:DESC:on off'
+            'allow-passthrough:DESC:off on all'
+            'allow-rename:DESC:on off'
+            'allow-set-title:DESC:on off'
+            'alternate-screen:DESC:on off'
+            'automatic-rename:DESC:on off'
+            'automatic-rename-format:DESC:__tmux-format'
+            'clock-mode-colour:__tmux-colours'
+            'clock-mode-style:DESC:12 24'
+            'copy-mode-current-line-number-style:__tmux-style'
+            'copy-mode-current-line-style:__tmux-style'
+            'copy-mode-current-match-style:__tmux-style'
+            'copy-mode-line-number-style:__tmux-style'
+            'copy-mode-line-numbers:DESC:off default absolute relative hybrid'
+            'copy-mode-mark-style:__tmux-style'
+            'copy-mode-match-style:__tmux-style'
+            'copy-mode-position-format:MSG:format string'
+            'copy-mode-position-style:__tmux-style'
+            'copy-mode-selection-style:__tmux-style'
+            'cursor-colour:__tmux-colours'
+            'cursor-style:DESC:default blinking-block block blinking-underline underline blinking-bar bar'
+            'display-panes-active-colour:__tmux-colours'
+            'display-panes-border-style:__tmux-style'
+            'display-panes-colour:__tmux-colours'
+            'display-panes-format:MSG:format string'
+            'display-panes-time:'${int_guard}
+            'fill-character:MSG:format string'
+            'main-pane-height:'${int_guard}
+            'main-pane-width:'${int_guard}
+            'mode-keys:DESC:vi emacs'
+            'mode-style:__tmux-style'
+            'monitor-activity:DESC:on off'
+            'monitor-bell:DESC:on off'
+            'monitor-silence:DESC:on off'
+            'other-pane-height:'${int_guard}
+            'other-pane-width:'${int_guard}
+            'pane-active-border-style:__tmux-style'
+            'pane-base-index:'${int_guard}
+            'pane-border-format:MSG:pane border status string'
+            'pane-border-indicators:DESC:off colour arrows both'
+            'pane-border-lines:DESC:single double heavy simple number spaces none'
+            'pane-border-status:DESC:off top bottom top-floating bottom-floating'
+            'pane-border-style:__tmux-style'
+            'pane-scrollbars:DESC:off modal on auto-hide'
+            'pane-scrollbars-position:DESC:right left'
+            'pane-scrollbars-style:__tmux-style'
+            'pane-scrollbars-timeout:'${int_guard}
+            'popup-border-lines:DESC:single double heavy simple rounded padded none'
+            'popup-border-style:__tmux-style'
+            'popup-style:__tmux-style'
+            'remain-on-exit:DESC:off on failed key failed-key'
+            'remain-on-exit-format:MSG:format string'
+            'scroll-on-clear:DESC:on off'
+            'switch-mode-match-style:__tmux-style'
+            'synchronize-panes:DESC:on off'
+            'tiled-layout-max-columns:'${int_guard}
+            'tree-mode-border-style:__tmux-style'
+            'tree-mode-preview-format:MSG:format string'
+            'tree-mode-preview-style:__tmux-style'
+            'tree-mode-selection-style:__tmux-style'
+            'window-active-style:__tmux-style'
+            'window-pane-current-status-format:MSG:format string'
+            'window-pane-status-format:MSG:format string'
+            'window-status-activity-style:__tmux-style'
+            'window-status-bell-style:__tmux-style'
+            'window-status-current-format:MSG:status format string'
+            'window-status-current-style:__tmux-style'
+            'window-status-format:MSG:status format string'
+            'window-status-last-style:__tmux-style'
+            'window-status-separator:MSG:separator string'
+            'window-status-style:__tmux-style'
+            'window-size:DESC:largest smallest manual latest'
+            'window-style:__tmux-style'
+            'wrap-search:DESC:on off'
+            'xterm-keys:DESC:on off'
+        )
+    fi
+
+    guard=${(M)options:#$opt:*}
+    if [[ -z ${guard} ]]; then
+        _message "unknown ${mode} option: ${opt}"
+        return
+    fi
+    guard=${guard#*:}
+    case ${guard} in
+        ('') ;;
+        (MSG:*)
+            _message -e ${guard#*:}
+            ;;
+        (DESC:*)
+            eval "desc=( ${guard#*:} )"
+            _describe -t "tmux-${mode}-option-value" "${opt}" desc
+            ;;
+        (*)
+            eval ${guard}
+            ;;
+    esac
+}
+
+function __tmux-session-options() {
+    local -a tmux_session_options
+    tmux_session_options=(
+        'activity-action:set action on window activity when monitor-activity is on'
+        'assume-paste-time:assume keys are pasted instead of typed if this fast'
+        'base-index:define where to start numbering'
+        'bell-action:set action on window bell'
+        'default-command:default command for new windows'
+        'default-shell:default shell executable'
+        'default-size:set the default size of windows when the size is not set'
+        'destroy-unattached:destroy session if no client is attached'
+        'detach-on-destroy:detach client if attached session is destroyed'
+        'display-panes-colour:colour used for display-panes'
+        'display-panes-active-colour:colour for active pane in display-panes'
+        'display-panes-time:time (in msecs) of display-panes output'
+        'display-time:time (in msecs) messages are displayed'
+        'focus-follows-mouse:select panes when the mouse enters them'
+        'history-limit:number of copy-mode lines per window'
+        'initial-repeat-time:initial repeat-key timeout'
+        'key-table:default key table'
+        'lock-after-time:lock sessions after N seconds'
+        'lock-command:command to run for locking a client'
+        'message-command-style:status line message command style'
+        'message-format:prompt and message area format'
+        'message-line:status message and command prompt position'
+        'message-style:status line message style'
+        'mouse:enable mouse support'
+        'prefix:primary prefix key'
+        'prefix2:secondary prefix key'
+        'prompt-command-cursor-colour:cursor style in the command prompt'
+        'prompt-command-cursor-style:cursor style in vi prompt command mode'
+        'prompt-cursor-colour:prompt cursor colour'
+        'prompt-cursor-style:prompt cursor style'
+        'renumber-windows:renumber windows if a window is closed'
+        'repeat-time:time for multiple commands without prefix-key presses'
+        'set-titles:try to set xterm window titles'
+        'set-titles-string:format used by set-titles'
+        'silence-action:set action on window silence when monitor-silence is on'
+        'status:show or hide the status bar'
+        'status-bg:set the background style used by the status bar'
+        'status-fg:set the foreground style used by the status bar'
+        'status-format:specify the format to be used for each line of the status line'
+        'status-interval:interval (in seconds) for status bar updates'
+        'status-justify:position of the window list in status bar'
+        'status-keys:mode to use in status bar modes (vi/emacs)'
+        'status-left:format to use left in status bar'
+        'status-left-length:maximum length of the left part of the status bar'
+        'status-left-style:style of left part of status line'
+        'status-position:status line position'
+        'status-right:format to use right in status bar'
+        'status-right-length:maximum length of the right part of the status bar'
+        'status-right-style:style of right part of status line'
+        'status-style:style status line'
+        "update-environment:list of variables to be copied to a session's environment"
+        'visual-activity:display status line messages upon activity'
+        'visual-bell:use visual bell instead of audible'
+        'visual-silence:print a message if monitor-silence is on'
+        'word-separators:string of characters considered word separators'
+    )
+    _describe -t tmux-options 'tmux session option' tmux_session_options
+}
+
+function __tmux-options-complete() {
+    local mode="$1" state="$2"
+
+    case ${state} in
+        name_or_value)
+            if (( CURRENT == 1 )) && [[ ${mode} == 'session' ]]; then
+                __tmux-session-options
+            elif (( CURRENT == 1 )) && [[ ${mode} == 'server' ]]; then
+                __tmux-server-options
+            elif (( CURRENT == 1 )) && [[ ${mode} == 'window' ]]; then
+                __tmux-window-options
+            elif (( CURRENT == 2 )); then
+                __tmux-option-guard ${mode} ${words[1]}
+            else
+                __tmux-nothing-else
+            fi
+            ;;
+    esac
+}
+
+function __tmux-panes() {
+    local expl line orig="$IPREFIX"
+    local -i num
+    local -a panes opts
+
+    compset -P '*.' && opts=( -t "${${IPREFIX%.}#$orig}" )
+    num=0
+    command tmux 2> /dev/null list-panes "${opts[@]}" | while IFS= read -r line; do
+        panes+=( $(( num++ )):${line//:/} )
+    done
+    _describe -t panes 'pane' panes "$@"
+    if [[ ${IPREFIX} != *. ]]; then
+        _wanted windows expl 'window' __tmux-windows -S.
+    fi
+}
+
+
+function __tmux-server-options() {
+    local -a tmux_server_options
+    tmux_server_options=(
+        'backspace:set key sent by tmux for backspace'
+        'buffer-limit:number of buffers kept per session'
+        'clear-on-attach:client terminal switches to alternate screen on attach'
+        'codepoint-widths:list of override widths for Unicode codepoints'
+        'command-alias:custom command aliases'
+        'copy-command:specify the default command when "copy-pipe" is called without arguments'
+        'cursor-colour:set cursor colour'
+        'cursor-style:set cursor style'
+        {dark,light}'-theme-'{black,white,{light,dark}-grey,green,yellow,red,blue,cyan,magenta}':set theme colour'
+        'default-client-command:default tmux command with no subcommand'
+        'default-terminal:default terminal definition string'
+        'escape-time:set timeout to detect single escape characters (in msecs)'
+        'editor:specify the command used when tmux runs an editor'
+        'exit-empty:exit when there are no active sessions'
+        'exit-unattached:exit when server has no attached clients'
+        'extended-keys:control whether tmux will send extended keys through to the terminal'
+        'extended-keys-format:extended-key output format'
+        'focus-events:request focus events from terminal'
+        'get-clipboard:how tmux answers clipboard requests'
+        'history-file:tmux command history file name'
+        'input-buffer-size:input bytes allowed before dropping'
+        'menu-border-lines:set type of characters used for drawing menu borders'
+        'menu-border-style:set menu border style'
+        'menu-selected-style:set selected menu item style'
+        'menu-style:set menu style'
+        'message-limit:set size of message log per client'
+        'prefix-timeout:prefix-key timeout'
+        'prompt-history-limit:set the number of history items to save in the history file'
+        'set-clipboard:use esc sequences to set terminal clipboard'
+        'terminal-features:set terminal features not detected by terminfo'
+        'terminal-overrides:override terminal descriptions'
+        'theme:whether to use the detected client theme'
+        'user-keys:set list of user-defined key escape sequences'
+        'variation-selector-always-wide:treat Unicode VS16 as always wide'
+    )
+    _describe -t tmux-server-options 'tmux server option' tmux_server_options
+}
+
+function __tmux-sessions() {
+    local -a sessions
+    sessions=( ${${(f)"$(command tmux 2> /dev/null list-sessions)"}/:[ $'\t']##/:} )
+    _describe -t sessions 'session' sessions "$@"
+}
+
+function __tmux-sessions-attached() {
+    local -a sessions
+    sessions=( ${${(f)"$(command tmux 2> /dev/null list-sessions)"}/:[ $'\t']##/:} )
+    sessions=( ${(M)sessions:#*"(attached)"} )
+    _describe -t sessions 'attached session' sessions "$@"
+}
+
+# Complete attached-sessions and detached-sessions as separate tags.
+function __tmux-sessions-separately() {
+    local ret=1
+    local -a sessions detached_sessions attached_sessions
+    sessions=( ${${(f)"$(command tmux 2> /dev/null list-sessions)"}/:[ $'\t']##/:} )
+    detached_sessions=(    ${sessions:#*"(attached)"} )
+    attached_sessions=( ${(M)sessions:#*"(attached)"} )
+
+    # ### This seems to work without a _tags loop but not with it.  I suspect
+    # ### that has something to do with _describe doing its own _tags loop.
+    _tags detached-sessions attached-sessions
+    # Placing detached before attached means the default behaviour of this
+    # function better suits its only current caller, _tmux-attach-session().
+    _requested detached-sessions && _describe -t detached-sessions 'detached session' detached_sessions "$@" && ret=0
+    _requested attached-sessions && _describe -t attached-sessions 'attached session' attached_sessions "$@" && ret=0
+
+    return ret
+}
+
+function __tmux-socket-name() {
+    local expl sdir
+    local curcontext="${curcontext}"
+    local -a socks
+    zstyle -s ":completion:${curcontext}:sockets" socketdir sdir || sdir="${TMUX_TMPDIR:-/tmp}/tmux-${UID}"
+    socks=(${sdir}/*(=:t))
+    _wanted socket expl 'socket name' compadd ${expl} -- ${socks}
+}
+
+function __tmux-style() {
+    _message 'not implemented yet'
+}
+
+function __tmux-window-options() {
+    local -a tmux_window_options
+    tmux_window_options=(
+        'aggressive-resize:aggressively resize windows'
+        'allow-passthrough:allow programs in the pane to bypass tmux'
+        'allow-rename:allow programs to change window titles'
+        'allow-set-title:allow apps to set pane titles'
+        'alternate-screen:allow alternate screen feature to be used'
+        'automatic-rename-format:format for automatic renames'
+        'automatic-rename:attempt to automatically rename windows'
+        'clock-mode-colour:set clock colour'
+        'clock-mode-style:set clock hour format (12/24)'
+        'copy-mode-current-match-style:set the style of the current search match in copy mode'
+        'copy-mode-mark-style:set the style of the line containing the mark in copy mode'
+        'copy-mode-match-style:set the style of search matches in copy mode'
+        'copy-mode-position-format:format for the position indicator in copy mode'
+        'copy-mode-position-style:style for position indicator in copy mode'
+        'copy-mode-selection-style:style for selection in copy mode'
+        'cursor-colour:set the colour of the cursor'
+        'cursor-style:set the style of the cursor'
+        'display-panes-border-style:set the border style for display-panes'
+        'display-panes-format:set the format for display-panes'
+        'fill-character:set the character used to fill unused window areas'
+        'main-pane-height:set height for main-* layouts'
+        'main-pane-width:set width for main-* layouts'
+        'menu-style:set the menu style'
+        'menu-selected-style:set the selected menu item style'
+        'menu-border-style:set the menu border style'
+        'menu-border-lines:set the type of characters used for drawing menu borders'
+        'copy-mode-current-line-number-style:set style of current line number in copy mode'
+        'copy-mode-current-line-style:set style of line containing the cursor in copy mode'
+        'copy-mode-line-number-style:set the style of line numbers in copy mode'
+        'copy-mode-line-numbers:show line numbers in copy mode'
+        'mode-keys:mode to use in copy and choice modes (vi/emacs)'
+        'mode-style:set window modes style'
+        'monitor-activity:monitor window activity'
+        'monitor-bell:monitor for a bell in the window'
+        'monitor-silence:monitor window for inactivity'
+        'other-pane-height:height of other panes'
+        'other-pane-width:width of other panes'
+        'pane-active-border-style:style of border of active pane'
+        'pane-base-index:integer at which to start indexing panes'
+        'pane-border-format:set pane border format string'
+        'pane-border-indicators:set the indicator style for the active pane in a two pane split'
+        'pane-border-lines:set the type of characters used for drawing pane borders'
+        'pane-border-status:turn border status off or set its position'
+        'pane-border-style:style of border pane'
+        "pane-colours:an array used to configure tmux's colour palette"
+        'pane-scrollbars:pane scrollbar visibility mode'
+        'pane-scrollbars-position:side used for pane scrollbars'
+        'pane-scrollbars-style:pane scrollbar style'
+        'pane-scrollbars-timeout:set time before auto-hide scrollbars disappear'
+        'pane-status-current-style:current pane status-line style'
+        'pane-status-style:pane status-line style'
+        'popup-border-lines:set the type of line used to draw popup borders'
+        "popup-border-style:set the style for the popup's border"
+        'popup-style:set the popup style'
+        "remain-on-exit:don't destroy windows after the program exits"
+        "remain-on-exit-format:set the text shown at bottom of exited panes"
+        'scroll-on-clear:scroll previous contents into history before clear'
+        'session-status-current-style:current session status-line style'
+        'session-status-style:session status-line style'
+        'switch-mode-match-style:style of matched characters in switch mode'
+        'synchronize-panes:send input to all panes of a window'
+        'tiled-layout-max-columns:column limit for the tiled layout'
+        'tree-mode-border-style:set border style for tree mode'
+        'tree-mode-preview-format:set preview indicator format for tree mode'
+        'tree-mode-preview-style:set preview indicator style for tree mode'
+        'tree-mode-selection-style:set selection style for tree mode'
+        'window-active-style:style of active window'
+        'window-size:indicate how to automatically size windows'
+        'window-status-activity-style:style of status bar activity tag'
+        'window-status-bell-style:style of status bar bell tag'
+        'window-status-current-format:set status line format for active window'
+        'window-status-current-style:style of current window in status bar'
+        'window-status-format:set status line format for all but the active window'
+        'window-status-last-style:style of last window in status bar'
+        'window-status-separator:separator drawn between windows in status line'
+        'window-status-style:general status bar style'
+        'window-style:style of window'
+        'window-pane-status-format:set status line format for panes'
+        'window-pane-current-status-format:set status line format for current pane'
+        'wrap-search:search wrap around at the end of a pane'
+        'xterm-keys:generate xterm-style function key sequences'
+    )
+    _describe -t tmux-window-options 'tmux window option' tmux_window_options
+}
+
+function __tmux-windows() {
+    local expl
+    local -a wins opts
+
+    compset -P '*:'
+    if [[ -n ${IPREFIX} ]]; then
+        opts=( -t "${IPREFIX%:}" )
+    else
+        opts=( )
+    fi
+    wins=( ${${(M)${(f)"$(command tmux 2> /dev/null list-windows "${opts[@]}")"}:#<->*}/:[ $'\t']##/:} )
+    _describe -t windows 'window' wins "$@"
+    if [[ ${IPREFIX} != *: ]]; then
+        _wanted sessions expl 'session' __tmux-sessions -S:
+    fi
+}
+
+# And here is the actual _tmux(), that puts it all together:
+_tmux() {
+  local curcontext="${curcontext}" state line ret=1
+  local mode
+  local tmuxcommand
+  local tmux_describe
+
+  _arguments -C -s -S -w \
+    '-2[force using 256 colours]' \
+    '-c[execute a shell command]:command name:_command_names' \
+    '-C[start tmux in control mode. -CC disables echo]' \
+    "-D[don't start the tmux server as a daemon]" \
+    '-f[specify configuration file]:tmux config file:_files -g "*(-.)"' \
+    '(- *)-h[display usage information]' \
+    '-l[behave like a login shell]' \
+    '-L[specify socket name]:socket name:__tmux-socket-name' \
+    "-N[don't start the server even if the command would normally do so]" \
+    '-S[specify socket path]:server socket:_path_files -g "*(=,/)"' \
+    '-T+[set terminal features for the client]: :_sequence compadd - 256 appesc clipboard ccolour cstyle extkeys focus hyperlinks ignorefkeys margins mouse osc7 overline progressbar rectfill RGB sixel strikethrough sync title usstyle utf8' \
+    '-u[force using UTF-8]' \
+    '-v[request verbose logging]' \
+    '-V[report tmux version]' \
+    '*::: :->subcommand_or_options' && ret=0
+
+  [[ -z $state ]] && return ret
+
+  if (( CURRENT == 1 )); then
+    zstyle -s ":completion:${curcontext}:subcommands" mode mode || mode='both'
+    if [[ ${mode} == 'commands' ]]; then
+      _describe -t subcommands 'tmux command' _tmux_commands && ret=0
+    elif [[ ${mode} == 'aliases' ]]; then
+      _describe -t subcommands 'tmux alias' _tmux_aliases && ret=0
+    else
+      _describe -t subcommands 'tmux command or alias' _tmux_commands -- _tmux_aliases && ret=0
+    fi
+  else
+    tmuxcommand="${words[1]}"
+    if [[ -n ${_tmux_aliasmap[$tmuxcommand]} ]] ; then
+      tmuxcommand="${_tmux_aliasmap[$tmuxcommand]}"
+    fi
+    if ! (( ${+functions[_tmux-$tmuxcommand]} )); then
+      local low high
+      low=$_tmux_commands[(i)$tmuxcommand*]
+      high=$_tmux_commands[(I)$tmuxcommand*]
+      if (( low == high )); then
+	tmuxcommand=${_tmux_commands[low]%%:*}
+      elif (( low < high )); then
+	_message "ambiguous command $tmuxcommand"
+      else
+	_message "subcommand $tmuxcommand not known"
+	_normal && ret=0
+      fi
+    fi
+    curcontext="${curcontext%:*}-${tmuxcommand}:"
+    _call_function ret _tmux-${tmuxcommand}
+  fi
+  return ret
+}
+
+# description generation follows; only done on 1st _tmux call.
+local f desc
+local -A rev
+local tmux_describe
+tmux_describe='yes, please'
+for f in ${(k)_tmux_aliasmap} ; do
+  rev+=( ${_tmux_aliasmap[$f]} $f )
+done
+for f in ${(M)${(k)functions}:#_tmux-*} ; do
+  desc="$($f)"
+  _tmux_commands+=( "${f#_tmux-}${desc:+:$desc}" )
+  [[ -n ${rev[${f#_tmux-}]} ]] && _tmux_aliases+=( "${rev[${f#_tmux-}]}${desc:+:$desc}" )
+done
+
+_tmux "$@"

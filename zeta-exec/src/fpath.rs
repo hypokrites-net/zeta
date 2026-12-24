@@ -569,7 +569,7 @@ impl super::Shell<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn discover_with(
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(err, "");
     }
 
-    fn trusted_tempdir() -> tempfile::TempDir {
+    pub(crate) fn trusted_tempdir() -> tempfile::TempDir {
         let candidates: Vec<Option<PathBuf>> = vec![
             env::var_os("HOME").map(PathBuf::from),
             env::var_os("USERPROFILE").map(PathBuf::from),

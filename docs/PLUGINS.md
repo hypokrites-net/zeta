@@ -32,8 +32,8 @@ Other plugins were not tried. One that needs a compiled module of its own (`.so`
 
 ## When a plugin does not work
 
-- `function definition file not found` for `zmv`, `promptinit` and the like: the folder `functions` of zeta has only a
-  part of zsh's functions. See [the guide](GUIDE.md#functions-of-zsh-that-are-not-here).
+- `function definition file not found`: zeta did not find or did not take its folder of zsh's functions. See
+  [the guide](GUIDE.md#8-when-something-goes-wrong).
 - A plugin that uses the hook `zshaddhistory` loads, but the hook is not called.
 - On Windows many plugins need programs such as `git`, `sed` or `awk` on `PATH`. Git for Windows brings them.
 - Try `zeta -f` and source only that plugin. If zsh 5.9.3 does something else then, please report it.

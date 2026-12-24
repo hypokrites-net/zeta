@@ -2959,6 +2959,17 @@ impl Shell<'_> {
                     && !remove.contains('g')
                     && self.options.contains_id(opt!("globalexport"));
             let new_local = !global && self.scopes.last().is_some_and(|s| !s.contains_key(name));
+            // `local -A +h commands` keeps showing the shell's own table.
+            if new_local
+                && remove.contains('h')
+                && value.is_none()
+                && !flags.contains(|c| !matches!(c, 'a' | 'A'))
+                && table.is_some_and(|table| {
+                    flags.is_empty() || flags.contains(if table.array { 'a' } else { 'A' })
+                })
+            {
+                continue;
+            }
             let created = new_local || p.unset || !self.variables.contains_key(name);
             if let Some(scope) = self.scopes.last() {
                 // private creates a new binding. An ordinary local at this
