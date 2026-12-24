@@ -6,19 +6,28 @@ use std::{ffi::OsStr, path::Path};
 
 /// Select the initial emulation and login state from the process name.
 pub fn invocation_name(argv0: &OsStr) -> (Option<&'static str>, bool) {
-    let name = Path::new(argv0)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
+    let name = std::str::from_utf8(base_name(argv0)).unwrap_or_default();
     #[cfg(windows)]
     let name = name.strip_suffix(".exe").unwrap_or(name);
-    let name = name.strip_prefix('-').unwrap_or(name);
     let emulation = match name {
         "sh" | "bash" => Some("sh"),
         "ksh" => Some("ksh"),
         _ => None,
     };
     (emulation, argv0.as_encoded_bytes().starts_with(b"-"))
+}
+
+/// The process name without its folder and the `-` of a login shell.
+fn base_name(argv0: &OsStr) -> &[u8] {
+    let name = Path::new(argv0).file_name().unwrap_or_default();
+    let name = name.as_encoded_bytes();
+    name.strip_prefix(b"-").unwrap_or(name)
+}
+
+/// Whether the name asks for a restricted shell, as rzsh and rbash do. Zeta
+/// has no such mode, and must not start without the limits it stands for.
+pub fn restricted_name(argv0: &OsStr) -> bool {
+    base_name(argv0).starts_with(b"r")
 }
 
 /// Startup switches applied in command-line order.

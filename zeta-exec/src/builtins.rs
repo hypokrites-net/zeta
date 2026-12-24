@@ -5458,9 +5458,13 @@ impl Shell<'_> {
                         break;
                     }
                     let error = match self.option_letter(f) {
-                        Some(name) if self.option(name, enable, fds).is_ok() => continue,
+                        Some(name) => match self.option(name, enable, fds) {
+                            Ok(()) => continue,
+                            // No restricted mode: the shell ends and says why.
+                            Err(error) if self.jump.is_some() => error.message,
+                            Err(_) => format!("can't change option: -{f}"),
+                        },
                         None if f == 'r' => format!("can't change option: -{f}"),
-                        Some(_) => format!("can't change option: -{f}"),
                         None => format!("bad option: -{f}"),
                     };
                     status = self.option_error(cmd, Fault::error(error), fds)?;
@@ -5631,6 +5635,12 @@ impl Shell<'_> {
             } else {
                 Err(Fault::error(format!("can't change option: {name}")))
             };
+        }
+        if key == "restricted" && enable {
+            // A shell that was to be confined ends: it cannot be, and must not
+            // go on without limits. The words are those of zsh's successor.
+            self.jump = Some(Jump::Exit);
+            return Err(Fault::error("no support for restricted mode"));
         }
         if !OPTION_NAMES.contains(&key) {
             return Err(Fault::error(format!("no such option: {name}")));

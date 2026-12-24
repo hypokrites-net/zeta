@@ -80,6 +80,10 @@ fn run(
     stdin: impl Read,
     mut stdout: impl Write,
 ) -> Result<i32, (u8, String)> {
+    if zeta_exec::compat::restricted_name(argv0) {
+        let name = argv0.to_string_lossy();
+        return Err((1, format!("{name}: no support for restricted mode")));
+    }
     if let Some(flags) = default_flags(args) {
         let (install, dry_run, psreadline) = flags?;
         #[cfg(windows)]
