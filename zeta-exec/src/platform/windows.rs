@@ -2157,6 +2157,10 @@ pub(crate) fn pty_stdio(fds: &mut Descriptors, echo: bool) -> io::Result<()> {
     fds.insert(0, Some(Arc::new(input)));
     fds.insert(1, Some(output.clone()));
     fds.insert(2, Some(output));
+    // The line editor, for `vared`, uses the handles of the process.
+    for fd in 0..3 {
+        mirror(fd, fds[&fd].as_deref());
+    }
     Ok(())
 }
 impl Pty {

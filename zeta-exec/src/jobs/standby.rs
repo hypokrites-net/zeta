@@ -85,6 +85,7 @@ impl Baseline {
             || self.state.named_dirs != sh.named_dirs
             || self.state.dir_stack != sh.dir_stack
             || self.state.styles != sh.styles
+            || self.state.editor != zle::Carried::capture(sh)
             || self.state.ids != privileges::current_ids()
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.modules != sh.modules.snapshot()
@@ -125,8 +126,10 @@ impl Baseline {
         write_field(&mut job, &reset)?;
         let mut prelude = vec![];
         sh.variables.changes(&self.state.variables, |name, p| {
-            if params::identifier(name) {
-                prelude.extend(p.declaration(name, false, "typeset", None));
+            if params::identifier(name)
+                && let Some(text) = sh.variables.carried(name, p)
+            {
+                prelude.extend(text);
                 prelude.push(b'\n');
             }
             Ok(())
@@ -668,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_style_retires_a_standby() {
+    fn a_changed_style_widget_or_key_retires_a_standby() {
         let tmp = tempfile::tempdir().unwrap();
         let mut session =
             Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
@@ -681,6 +684,13 @@ mod tests {
         let base = Baseline::capture(sh);
         assert!(base.compatible(sh));
         set(sh, &[":a", "b", "d"]);
+        assert!(!base.compatible(sh));
+        let base = Baseline::capture(sh);
+        sh.widgets.insert("w".into(), b"w".to_vec());
+        assert!(!base.compatible(sh));
+        let base = Baseline::capture(sh);
+        assert!(base.compatible(sh));
+        sh.keymaps.select(true);
         assert!(!base.compatible(sh));
     }
 

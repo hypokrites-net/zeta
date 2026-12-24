@@ -81,6 +81,34 @@ impl Variables {
     pub(super) fn get(&self, name: &str) -> Option<&Parameter> {
         self.shared(name).map(Arc::as_ref)
     }
+    /// The declaration of a parameter for a shell in another process. It has
+    /// what a listing leaves out: a hidden value and all digits. None for the
+    /// array of `typeset -T`: the scalar's declaration has both.
+    pub(super) fn carried(&self, name: &str, p: &Parameter) -> Option<Vec<u8>> {
+        let own_tie = path_scalar(name).is_none()
+            && !matches!(name, "PATH" | "FPATH" | "MANPATH")
+            && colon_tied_pair(name).is_none()
+            && !p.unset;
+        let peer = p
+            .tied_to
+            .as_ref()
+            .filter(|_| own_tie)
+            .and_then(|(peer, _)| self.get(peer))
+            .filter(|other| other.tied_to.as_ref().is_some_and(|(back, _)| back == name));
+        if peer.is_some() && matches!(p.data, Data::Array(_)) {
+            return None;
+        }
+        let mut text = p.declared(name, false, "typeset", peer, false, true);
+        // What the array alone has.
+        if let (Some(array), Some((array_name, _))) = (peer, &p.tied_to) {
+            for flag in "Utr".chars() {
+                if array.has_attribute(flag) && !p.has_attribute(flag) {
+                    text.extend(format!("\ntypeset -{flag} {array_name}").bytes());
+                }
+            }
+        }
+        Some(text)
+    }
     /// The same for a caller that kept `name_hash` of the name.
     pub(super) fn get_hashed(&self, hash: u32, name: &str) -> Option<&Parameter> {
         let table = self.0.as_deref()?;
@@ -4056,16 +4084,6 @@ impl Parameter {
         words.push(name.into());
         words.join(" ")
     }
-    pub fn declaration(
-        &self,
-        name: &str,
-        one_per_line: bool,
-        command: &str,
-        peer: Option<&Parameter>,
-    ) -> Vec<u8> {
-        self.listed_declaration(name, one_per_line, command, peer, false)
-    }
-
     pub(super) fn listed_declaration(
         &self,
         name: &str,
@@ -4074,12 +4092,25 @@ impl Parameter {
         peer: Option<&Parameter>,
         show_base: bool,
     ) -> Vec<u8> {
+        self.declared(name, one_per_line, command, peer, show_base, false)
+    }
+
+    fn declared(
+        &self,
+        name: &str,
+        one_per_line: bool,
+        command: &str,
+        peer: Option<&Parameter>,
+        show_base: bool,
+        carried: bool,
+    ) -> Vec<u8> {
         let mut out = command.as_bytes().to_vec();
         out.push(b' ');
         // Parameter type order. A numeric argument terminates its option group.
-        for flag in "aiEFALRZlurtxUhTn".chars() {
+        for flag in "aiEFALRZlurtxUhTnH".chars() {
             let enabled = match flag {
                 'h' => self.hide_special,
+                'H' => carried && self.hide_value,
                 'T' => peer.is_some(),
                 'r' if command == "readonly" => false,
                 'x' if command == "export" => false,
@@ -4095,6 +4126,11 @@ impl Parameter {
             let amount = match (flag, self.number, self.justification) {
                 ('i', Numeric::Integer(base), _) if base != 10 || show_base => Some(base as usize),
                 ('L' | 'R' | 'Z', _, Some(j)) => Some(j.width),
+                ('E', Numeric::Scientific(digits), _) | ('F', Numeric::Fixed(digits), _)
+                    if carried =>
+                {
+                    Some(digits)
+                }
                 _ => None,
             };
             if let Some(n) = amount {
@@ -4112,7 +4148,7 @@ impl Parameter {
             };
             out.extend(scalar.bytes());
             out.push(b' ');
-            out.extend(array.assignment_text(array_name, one_per_line, false));
+            out.extend(array.assignment_text(array_name, one_per_line, carried));
             if *sep != b':' {
                 out.push(b' ');
                 out.extend(declaration_word(if *sep == 0 {
@@ -4121,8 +4157,15 @@ impl Parameter {
                     std::slice::from_ref(sep)
                 }));
             }
+        } else if carried
+            && !self.unset
+            && matches!(self.number, Numeric::Fixed(_) | Numeric::Scientific(_))
+            && let Some(value) = self.numeric_value.map(arithmetic::Number::float)
+            && value.is_finite()
+        {
+            out.extend(format!("{name}={value:?}").bytes());
         } else {
-            out.extend(self.assignment_text(name, one_per_line, false));
+            out.extend(self.assignment_text(name, one_per_line, carried));
         }
         out
     }

@@ -1,9 +1,15 @@
 // Based on Src/Zle/zle_keymap.c. Paul Falstad's notice applies (THIRD-PARTY-NOTICES.md).
-use super::defaults::*;
-use crate::{Fault, Result};
+use super::{
+    carried::{read_text, write_number},
+    defaults::*,
+};
+use crate::{
+    Fault, Result,
+    jobs::{read_field, read_number, write_field},
+};
 use std::{
     collections::BTreeMap,
-    io::Write,
+    io::{self, Write},
     sync::{Arc, LazyLock, OnceLock},
 };
 
@@ -21,8 +27,85 @@ pub(super) type Map = BTreeMap<Vec<u8>, Binding>;
 
 /// The keymaps of a shell. A script seldom asks for them, so the hundreds of
 /// default bindings are built when something first does.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Keymaps(OnceLock<Tables>);
+
+impl Keymaps {
+    /// For a shell in another process. Nothing, if the maps are not made yet.
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        let Some(tables) = self.0.get() else {
+            return Ok(());
+        };
+        write_number(out, usize::from(tables.terminal_ready))?;
+        write_number(out, tables.names.len())?;
+        for (name, &id) in tables.names.iter() {
+            write_field(out, name.as_bytes())?;
+            write_number(out, id)?;
+        }
+        let built_in = Tables::default().maps;
+        write_number(out, tables.maps.len())?;
+        for (&id, map) in tables.maps.iter() {
+            write_number(out, id)?;
+            write_field(out, tables.primary.get(&id).map_or("", |s| s).as_bytes())?;
+            // One that nobody changed the other process has already.
+            let changed = built_in.get(&id).is_none_or(|own| !Arc::ptr_eq(own, map));
+            write_number(out, usize::from(changed))?;
+            if !changed {
+                continue;
+            }
+            write_number(out, map.len())?;
+            for (key, binding) in map.iter() {
+                write_field(out, key)?;
+                let (kind, text) = match binding {
+                    Binding::Widget(name) => (0, name.as_bytes()),
+                    Binding::String(keys) => (1, keys.as_slice()),
+                };
+                write_number(out, kind)?;
+                write_field(out, text)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode(input: &mut &[u8]) -> io::Result<Option<Self>> {
+        if input.is_empty() {
+            return Ok(None);
+        }
+        let number = |input: &mut &[u8]| read_number(input).map(|n| n as usize);
+        let terminal_ready = number(input)? != 0;
+        let mut names = BTreeMap::new();
+        for _ in 0..number(input)? {
+            names.insert(read_text(input)?, number(input)?);
+        }
+        let built_in = Tables::default().maps;
+        let (mut primary, mut maps) = (BTreeMap::new(), BTreeMap::new());
+        for _ in 0..number(input)? {
+            let id = number(input)?;
+            primary.insert(id, read_text(input)?);
+            if number(input)? == 0 {
+                let own = built_in.get(&id).ok_or(io::ErrorKind::InvalidData)?;
+                maps.insert(id, own.clone());
+                continue;
+            }
+            let mut map = Map::new();
+            for _ in 0..number(input)? {
+                let key = read_field(input)?.to_vec();
+                let binding = match number(input)? {
+                    0 => Binding::Widget(read_text(input)?),
+                    _ => Binding::String(read_field(input)?.to_vec()),
+                };
+                map.insert(key, binding);
+            }
+            maps.insert(id, Arc::new(map));
+        }
+        Ok(Some(Self(OnceLock::from(Tables {
+            terminal_ready,
+            names: crate::Shared::new(names),
+            primary: crate::Shared::new(primary),
+            maps: crate::Shared::new(maps),
+        }))))
+    }
+}
 
 impl std::ops::Deref for Keymaps {
     type Target = Tables;
@@ -37,7 +120,7 @@ impl std::ops::DerefMut for Keymaps {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Tables {
     terminal_ready: bool,
     names: crate::Shared<BTreeMap<String, usize>>,

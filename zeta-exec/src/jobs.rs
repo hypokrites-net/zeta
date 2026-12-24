@@ -99,6 +99,10 @@ struct WorkerState {
     named_dirs: SharedMap<Vec<u8>, Vec<u8>>,
     dir_stack: Shared<Vec<Vec<u8>>>,
     styles: Shared<Vec<zutil::Style>>,
+    /// What goes along where the line editor can be used: to a shell of `zpty`,
+    /// and to a substitution, which can start one.
+    editor: zle::Carried,
+    for_editor: bool,
     modules: modules::Snapshot,
 }
 struct WorkerLaunch {
@@ -145,7 +149,7 @@ impl WorkerLaunch {
     }
 
     fn spawn(
-        self,
+        mut self,
         source: &[u8],
         mut child_fds: Descriptors,
         launch: platform::Launch<'_>,
@@ -182,6 +186,7 @@ impl WorkerLaunch {
                     file.write_all(&fd.to_le_bytes())?;
                 }
             }
+            self.state.for_editor |= matches!(launch, platform::Launch::Pty(_));
             #[cfg(windows)]
             if let platform::Launch::Pty(pty) = launch {
                 let fd = (10..).find(|i| !child_fds.contains_key(i)).unwrap();
@@ -343,6 +348,8 @@ impl WorkerState {
             named_dirs: sh.named_dirs.clone(),
             dir_stack: sh.dir_stack.clone(),
             styles: sh.styles.clone(),
+            editor: zle::Carried::capture(sh),
+            for_editor: substitution,
             modules: sh.modules.snapshot(),
         }
     }
@@ -379,12 +386,14 @@ impl WorkerState {
             if let Data::Association(entries) = &p.data
                 && p == &(Parameter {
                     data: p.data.clone(),
+                    hide_value: p.hide_value,
                     ..Default::default()
                 })
             {
                 // Plain association values are already expanded bytes. In particular
                 // compinit can register thousands of pairs that need no shell parser.
                 write_field(associations, name.as_bytes())?;
+                associations.push(u8::from(p.hide_value));
                 let count = u32::try_from(entries.len())
                     .map_err(|_| Fault::error("worker association too large"))?;
                 associations.extend(count.to_le_bytes());
@@ -397,8 +406,8 @@ impl WorkerState {
             if p.is_unset_special(name) && !p.readonly {
                 src.extend(b"unset ");
                 src.extend(name.bytes());
-            } else {
-                src.extend(p.declaration(name, false, "typeset", None));
+            } else if let Some(text) = self.variables.carried(name, p) {
+                src.extend(text);
             }
             src.push(b'\n');
         }
@@ -558,6 +567,10 @@ impl WorkerState {
             &fpath_preset,
             &history,
             &zutil::encode_styles(&self.styles)?,
+            &match self.for_editor {
+                true => self.editor.encode()?,
+                false => vec![],
+            },
             &definitions,
             &associations,
             &self.modules.encode(),
@@ -1771,6 +1784,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let mut fpath_preset = read_field(&mut bytes)?;
     let history = read_field(&mut bytes)?;
     let styles = zutil::decode_styles(read_field(&mut bytes)?)?;
+    let editor = read_field(&mut bytes)?;
     let definitions = read_field(&mut bytes)?;
     let associations = read_field(&mut bytes)?;
     let modules =
@@ -1843,6 +1857,7 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     shell.history.restore_entries(history)?;
     restore_worker_functions(&mut shell, definitions)?;
     shell.styles = Shared::new(styles);
+    zle::Carried::restore(&mut shell, editor)?;
     #[cfg(feature = "trace-keys")]
     crate::keytrace::flush();
     #[cfg(any(windows, target_os = "linux"))]
@@ -2072,6 +2087,8 @@ fn write_worker_function(
 fn restore_worker_associations(sh: &mut Shell<'_>, mut input: &[u8]) -> io::Result<()> {
     while !input.is_empty() {
         let name = std::str::from_utf8(read_field(&mut input)?).map_err(io::Error::other)?;
+        let mut hidden = [0];
+        input.read_exact(&mut hidden)?;
         let count = read_number(&mut input)?;
         let mut entries = BTreeMap::new();
         for _ in 0..count {
@@ -2084,6 +2101,7 @@ fn restore_worker_associations(sh: &mut Shell<'_>, mut input: &[u8]) -> io::Resu
             name.into(),
             Parameter {
                 data: Data::association(entries),
+                hide_value: hidden[0] != 0,
                 ..Default::default()
             },
         );
