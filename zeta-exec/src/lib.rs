@@ -462,6 +462,8 @@ fn system_text(e: &io::Error) -> String {
 /// End the process, but not in the middle of a launch on another thread.
 pub fn exit(status: i32) -> ! {
     #[cfg(windows)]
+    netsig::leave();
+    #[cfg(windows)]
     let _launch_guard = platform::hold_launches();
     std::process::exit(status)
 }

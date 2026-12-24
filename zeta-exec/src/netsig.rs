@@ -10,6 +10,12 @@ use std::sync::{
     OnceLock,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
+#[cfg(windows)]
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 static CLIENT: OnceLock<Option<Signals>> = OnceLock::new();
 static PGID: AtomicU32 = AtomicU32::new(0);
@@ -58,8 +64,7 @@ impl Subshell {
     }
 
     pub(crate) fn pid(&self) -> u32 {
-        self.handle
-            .get_or_init(|| client()?.register(self.pid, pgid()).ok());
+        self.handle.get_or_init(|| register(self.pid));
         self.pid
     }
 
@@ -80,6 +85,112 @@ impl Subshell {
             handle.report_exit(Exit::Signaled(signal));
         }
     }
+}
+
+#[cfg(windows)]
+impl Drop for Subshell {
+    fn drop(&mut self) {
+        // Its handle takes the file away.
+        if self.registered() {
+            members().remove(&self.pid);
+        }
+    }
+}
+
+/// The pids that this process registers, each a file in its group's folder.
+/// An exit drops no handle, so `leave` removes those that are left.
+#[cfg(windows)]
+static MEMBERS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+#[cfg(windows)]
+fn members() -> std::sync::MutexGuard<'static, BTreeSet<u32>> {
+    MEMBERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The folder where the signal client keeps the members of this process's group.
+#[cfg(windows)]
+fn group_folder() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        let ipc = liminal_net::key::ipc_dir();
+        ipc.join("signal-groups")
+            .join(liminal_net::address::digest(&ipc.join("signals")))
+            .join(pgid().to_string())
+    })
+}
+
+/// Keeps the folder of another process's group while this one joins: a member
+/// that leaves at the same time removes the folder if it is empty.
+#[cfg(windows)]
+fn hold(folder: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    (0..3).find_map(|_| {
+        std::fs::create_dir_all(folder).ok()?;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)
+            .ok()
+    })
+}
+
+/// Before an exit: the files of this process, and the folder after its last member.
+/// Plain file operations; the network threads are not waited for.
+#[cfg(windows)]
+pub(crate) fn leave() {
+    let members = std::mem::take(&mut *members());
+    if members.is_empty() {
+        return;
+    }
+    let folder = group_folder();
+    for pid in members {
+        let _ = std::fs::remove_file(folder.join(pid.to_string()));
+    }
+    let _ = std::fs::remove_dir(folder);
+}
+
+/// Removes what shells left that were killed: groups whose leader and members
+/// have all ended. At most `limit` folders are looked at.
+#[cfg(windows)]
+fn sweep(groups: &Path, limit: usize) {
+    // Windows pids are multiples of four; OpenProcess rounds others down.
+    let ended = |pid: u32| pid.is_multiple_of(4) && crate::platform::process_ended(pid);
+    let number = |e: &std::fs::DirEntry| e.file_name().to_str()?.parse::<u32>().ok();
+    let Ok(folders) = std::fs::read_dir(groups) else {
+        return;
+    };
+    for folder in folders.flatten().take(limit) {
+        if !number(&folder).is_some_and(ended) {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(folder.path()) else {
+            continue;
+        };
+        let files: Vec<_> = files.flatten().collect();
+        // A subshell lives no longer than its process, whose own file is here too.
+        if files.iter().all(|file| {
+            number(file).is_some_and(|pid| Subshell::is_virtual(pid as i32) || ended(pid))
+        }) {
+            for file in files {
+                let _ = std::fs::remove_file(file.path());
+            }
+            let _ = std::fs::remove_dir(folder.path());
+        }
+    }
+}
+
+fn register(pid: u32) -> Option<liminal_net::signals::Handle> {
+    let client = client()?;
+    #[cfg(windows)]
+    let _held = {
+        members().insert(pid);
+        (pgid() != std::process::id()).then(|| hold(group_folder()))
+    };
+    client.register(pid, pgid()).ok()
 }
 
 /// Built on first use. Under POSIX it starts no threads (a forking shell stays safe).
@@ -106,10 +217,15 @@ pub fn start(pgid: u32) {
     let _ = std::thread::Builder::new()
         .name("zeta-signals".into())
         .spawn(|| {
-            let Some(client) = client() else { return };
-            let Ok(handle) = client.register(std::process::id(), self::pgid()) else {
+            let Some(handle) = register(std::process::id()) else {
                 return;
             };
+            #[cfg(windows)]
+            if let Some(groups) = group_folder().parent() {
+                let _ = std::thread::Builder::new()
+                    .name("zeta-signal-groups".into())
+                    .spawn(|| sweep(groups, 64));
+            }
             while let Some(fire) = handle.recv() {
                 act(&handle, fire.signal.number());
                 TAKEN.fetch_add(1, Ordering::Release);
@@ -157,6 +273,8 @@ fn act(handle: &liminal_net::signals::Handle, sig: i32) {
     if let Some(signal) = Signal::from_number(sig) {
         handle.report_exit(Exit::Signaled(signal));
     }
+    #[cfg(windows)]
+    leave();
     // The parent reads 128 + N, zeta's "killed by signal N" on Windows.
     std::process::exit(128 + sig);
 }
@@ -233,6 +351,19 @@ mod tests {
                 "{sig}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_group_folder_stays_while_a_member_joins() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("groups/4");
+        let held = hold(&folder).unwrap();
+        assert!(std::fs::remove_dir(&folder).is_err());
+        std::fs::write(folder.join("8"), b"").unwrap();
+        std::fs::remove_file(folder.join("8")).unwrap();
+        drop(held);
+        std::fs::remove_dir(&folder).unwrap();
     }
 
     #[test]

@@ -30,7 +30,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        ERROR_INVALID_HANDLE, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     },
     Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -102,8 +102,13 @@ fn copy_inherited(handle: HANDLE) -> io::Result<Option<Arc<File>>> {
         return Ok(None);
     }
     // SAFETY: the startup handle belongs to this process. Only the duplicate is owned.
-    let handle = unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
-    Ok(Some(Arc::new(handle.into())))
+    match unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned() {
+        Ok(handle) => Ok(Some(Arc::new(handle.into()))),
+        // A launcher can name a handle that it closed or did not let the
+        // shell inherit. That descriptor is closed, as after `<&-`.
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn pipe() -> io::Result<(File, File)> {
@@ -778,13 +783,17 @@ fn native_arguments_are_quoted() {
 }
 
 fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathBuf, String)> {
-    let batch = path
+    // Windows drops spaces and dots at the end of a name: "run.bat " starts
+    // run.bat too. Decide by the file that CreateProcess finds, or arguments
+    // of a batch file would go to cmd.exe without its quoting.
+    let resolved = std::path::absolute(path)?;
+    let batch = resolved
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
     if batch {
         let cmd = system_directory()?.join("cmd.exe");
-        let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let path = resolved.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{unc}")
         } else {
@@ -807,12 +816,17 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
             .to_str()
             .filter(|s| !s.contains(['"', '\0']))
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut line = format!("\"{name}\"");
         // cmd.exe parses the tail of /c and /k as command text. Quoting a
         // bare command or switch changes its meaning in that grammar.
-        let cmd = path
+        let cmd = resolved
             .file_name()
             .is_some_and(|file| file.eq_ignore_ascii_case("cmd.exe"));
+        let mut line = if cmd {
+            // It looks for switches in its own name too: /cmd.exe is a /c.
+            format!("\"{}\"", name.replace('/', "\\"))
+        } else {
+            format!("\"{name}\"")
+        };
         for arg in args {
             line.push(' ');
             let arg = arg.to_string_lossy();
@@ -824,6 +838,113 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
         }
         Ok((path.to_owned(), line))
     }
+}
+
+#[test]
+fn names_that_windows_shortens_are_still_batch_files_and_cmd() {
+    let args = [OsStr::new("a&b")];
+    let line = |path: &str| command_line(Path::new(path), OsStr::new("C:/x/tool"), &args).unwrap();
+    let (exe, batch) = line(r"C:\x\t.bat");
+    assert_eq!(batch, r#"cmd.exe /d /e:on /v:off /c ""C:\x\t.bat" "a&b"""#);
+    for path in [
+        r"C:\x\t.bat ",
+        r"C:\x\t.bat.",
+        r"C:\x\t.bat. .",
+        "C:/x/t.bat/.",
+    ] {
+        assert_eq!(line(path), (exe.clone(), batch.clone()), "{path:?}");
+    }
+    for path in ["C:/x/cmd.exe", r"C:\x\CMD.EXE", r"C:\x\cmd.exe. "] {
+        assert_eq!(line(path).1, r#""C:\x\tool" a&b"#, "{path:?}");
+    }
+    assert_eq!(line("C:/x/other.exe").1, r#""C:/x/tool" "a&b""#);
+}
+
+// T2060: a launcher can leave handles in the startup block that are not valid.
+#[test]
+fn an_invalid_inherited_handle_is_a_closed_descriptor() {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
+        System::Threading::CREATE_NO_WINDOW,
+    };
+    const PROBE: &str = "inherited-probe";
+    let file = crate::tests::tempfile().unwrap();
+    assert!(copy_inherited(file.as_raw_handle()).unwrap().is_some());
+    if std::env::args().any(|arg| arg == PROBE) {
+        // This is the child that is started below.
+        let closed = inherited().is_ok_and(|fds| {
+            (0..3).all(|fd| matches!(fds.get(&fd), Some(None)))
+                && !fds.contains_key(&3)
+                && matches!(fds.get(&4), Some(Some(_)))
+        });
+        std::process::exit(if closed { 77 } else { 78 });
+    }
+    // Descriptors for the C runtime: 3 is open but not valid, 4 is the file.
+    let raw = file.as_raw_handle();
+    let mut block = 5u32.to_ne_bytes().to_vec();
+    block.extend([0, 0, 0, OPEN, OPEN]);
+    for handle in [0, 0, 0, 0x7774, raw as usize] {
+        block.extend(handle.to_ne_bytes());
+    }
+    // Let the child inherit the file, and nothing of the tests that run beside.
+    let handles = [raw];
+    let mut attrs = Attributes::new(&handles, None).unwrap();
+    let mut startup = STARTUPINFOEXW {
+        lpAttributeList: attrs.ptr(),
+        ..Default::default()
+    };
+    startup.StartupInfo = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOEXW>() as u32,
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdInput: 0x7770 as HANDLE,
+        hStdOutput: 0x7778 as HANDLE,
+        hStdError: 0x777c as HANDLE,
+        cbReserved2: block.len() as u16,
+        lpReserved2: block.as_mut_ptr(),
+        ..Default::default()
+    };
+    let exe = wide(std::env::current_exe().unwrap().as_os_str()).unwrap();
+    let (_, name) = concat!(
+        module_path!(),
+        "::an_invalid_inherited_handle_is_a_closed_descriptor"
+    )
+    .split_once("::")
+    .unwrap();
+    // An argument that the test harness accepts marks the child.
+    let mut line = wide(OsStr::new(&format!("tests --exact {name} --skip {PROBE}"))).unwrap();
+    let mut process = PROCESS_INFORMATION::default();
+    let mut code = 0;
+    // SAFETY: all buffers are live and NUL-terminated; the returned handles are owned here.
+    let ended = unsafe {
+        assert_ne!(
+            SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT),
+            0
+        );
+        assert_ne!(
+            CreateProcessW(
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                ptr::null(),
+                ptr::null(),
+                &startup.StartupInfo,
+                &mut process,
+            ),
+            0
+        );
+        let _thread = OwnedHandle::from_raw_handle(process.hThread);
+        let handle = OwnedHandle::from_raw_handle(process.hProcess);
+        let ended = WaitForSingleObject(handle.as_raw_handle(), 30_000);
+        if ended == WAIT_TIMEOUT {
+            TerminateProcess(handle.as_raw_handle(), 1);
+        }
+        GetExitCodeProcess(handle.as_raw_handle(), &mut code);
+        ended
+    };
+    assert_eq!((ended, code), (WAIT_OBJECT_0, 77));
 }
 
 // The signal thread cannot borrow the interpreter's job table. Weak
@@ -1528,6 +1649,20 @@ fn probe_process(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether no process has this pid any more. One that may not be opened runs.
+pub(crate) fn process_ended(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::ERROR_INVALID_PARAMETER, System::Threading::PROCESS_SYNCHRONIZE,
+    };
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: the handle was just opened. It outlives the wait.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
+
 /// A process named only by its pid, as `kill PID` gives it.
 struct ProcessId(u32);
 impl SignalTarget for ProcessId {
@@ -2197,20 +2332,28 @@ pub(crate) fn read_event(
     file: &File,
     timeout: std::time::Duration,
 ) -> io::Result<Option<ReadEvent>> {
-    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Pipes::PeekNamedPipe};
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT, Storage::FileSystem::FILE_TYPE_DISK, System::Pipes::PeekNamedPipe,
+    };
     let handle = file.as_raw_handle();
     if let Some(event) = console_text_event(handle, timeout)? {
         return Ok(event);
     }
     // SAFETY: file owns the handle. Only the byte count is requested from the pipe.
-    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
-        return match unsafe {
-            WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
-        } {
-            WAIT_OBJECT_0 => Ok(Some(ReadEvent::Data)),
-            WAIT_TIMEOUT => Ok(None),
-            _ => Err(io::Error::last_os_error()),
-        };
+    match unsafe { GetFileType(handle) } {
+        FILE_TYPE_PIPE => {}
+        // A file or a device such as NUL answers a read at once, with its
+        // end if there is nothing. Not every device signals its handle.
+        FILE_TYPE_DISK | FILE_TYPE_CHAR => return Ok(Some(ReadEvent::Data)),
+        _ => {
+            return match unsafe {
+                WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
+            } {
+                WAIT_OBJECT_0 => Ok(Some(ReadEvent::Data)),
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(io::Error::last_os_error()),
+            };
+        }
     }
     let start = std::time::Instant::now();
     loop {

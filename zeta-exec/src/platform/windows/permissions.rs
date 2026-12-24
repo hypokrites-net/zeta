@@ -2,7 +2,7 @@
 use super::*;
 use std::{collections::BTreeMap, os::windows::fs::OpenOptionsExt, sync::OnceLock};
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_TOKEN, LocalFree},
+    Foundation::{ERROR_ALREADY_EXISTS, ERROR_NO_TOKEN, LocalFree},
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -899,7 +899,8 @@ fn an_elevated_default_owner_is_ours_and_other_owners_are_not() {
 }
 
 // Keep the descriptor on the create operation. Windows ignores it for existing
-// files.
+// files. Those are cut through the handle, as std does: CREATE_ALWAYS refuses
+// hidden files and drops the other streams, among them the mark of chmod +x.
 pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32, flags: u32) -> io::Result<File> {
     let sd = creation_descriptor(opts.mode.unwrap_or(0o666) & !mask, false)?;
     let sa = SECURITY_ATTRIBUTES {
@@ -915,8 +916,6 @@ pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32, flags: u32) -
     }
     let how = if opts.exclusive {
         CREATE_NEW
-    } else if opts.truncate {
-        CREATE_ALWAYS
     } else {
         OPEN_ALWAYS
     };
@@ -933,10 +932,16 @@ pub(crate) fn masked_open(path: &Path, opts: &FileOpen, mask: u32, flags: u32) -
             ptr::null_mut(),
         )
     };
+    // Before any other call: with OPEN_ALWAYS this also tells whether the file was there.
+    let error = io::Error::last_os_error();
     if raw == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+        return Err(error);
     }
-    Ok(unsafe { File::from_raw_handle(raw) })
+    let file = unsafe { File::from_raw_handle(raw) };
+    if opts.truncate && error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+        file.set_len(0)?;
+    }
+    Ok(file)
 }
 
 fn creation_descriptor(mode: u32, directory: bool) -> io::Result<Descriptor> {
@@ -1187,6 +1192,40 @@ mod mode_tests {
         }
         assert_windows_mode(&dir.path().join("locked"), 0);
         assert_eq!(fs::read(dir.path().join("new")).unwrap(), b"ok\nmore\n");
+    }
+
+    // T2060: `>` after umask cuts the file that is there, as without umask.
+    #[test]
+    fn a_mask_keeps_hidden_files_and_streams_of_an_existing_file() {
+        let dir = tempdir().unwrap();
+        for name in ["hidden", "streams"] {
+            fs::write(dir.path().join(name), "old and longer\n").unwrap();
+        }
+        fs::write(dir.path().join("streams:note"), "kept").unwrap();
+        crate::platform::windows::exec_mark::set_mark(&dir.path().join("streams"), true).unwrap();
+        let name = wide(dir.path().join("hidden").as_os_str()).unwrap();
+        // SAFETY: the name is NUL-terminated and lives through both calls.
+        assert_ne!(
+            unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+        let (status, out, err) = eval_at(
+            "umask 022; print new > hidden; print new > streams; [[ -x streams ]] && print x; print nul > NUL; print new > fresh",
+            dir.path(),
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "x\n", ""),
+            "{out}{err}"
+        );
+        for name in ["hidden", "streams", "fresh"] {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"new\n", "{name}");
+        }
+        assert_eq!(fs::read(dir.path().join("streams:note")).unwrap(), b"kept");
+        assert_ne!(
+            unsafe { GetFileAttributesW(name.as_ptr()) } & FILE_ATTRIBUTE_HIDDEN,
+            0
+        );
     }
 
     #[test]
