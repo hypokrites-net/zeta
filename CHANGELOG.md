@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Added a user guide in `docs/GUIDE.md`, linked from `README.md`.
 - What a widget prints after a completed folder name is no longer bold: a repainted line leaves no attributes on, as in zsh.
 - Control characters of a character range are visible text, as in zsh: `{$'\1'..$'\3'}` is `^A ^B ^C`.
 - T1979: The Windows suite runner reports the seven D107 cases as inapplicable and flags listed cases that pass. D02glob uses real directory ACLs and checks the results of Windows traverse privileges.
