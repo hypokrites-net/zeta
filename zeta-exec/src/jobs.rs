@@ -17,10 +17,10 @@ mod pipeline;
 mod standby;
 #[cfg(windows)]
 pub(super) use standby::LaunchingSubstitution;
-#[cfg(target_os = "linux")]
-pub(super) use standby::StandbyLaunches;
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) use standby::{STANDBY_POOL, Standby};
+#[cfg(target_os = "linux")]
+pub(super) use standby::{StandbyLaunches, forget_retired, reap_retired};
 
 const ASYNC_SUBSTITUTION: u8 = 5;
 #[cfg(any(windows, target_os = "linux"))]
@@ -964,9 +964,9 @@ pub(super) fn reapers() -> usize {
 pub(super) fn forget_reapers() {
     REAPERS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
-struct Reaper;
+pub(super) struct Reaper;
 impl Reaper {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         REAPERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self
     }
@@ -1105,6 +1105,20 @@ impl Table {
                 ..Self::default()
             };
         }
+    }
+
+    /// After a fork: the jobs stay with the other process alone. Dropping one
+    /// would wait for it or close what it reads.
+    #[cfg(unix)]
+    pub(super) fn forget(&mut self) {
+        let subshell = self.subshell;
+        std::mem::forget(std::mem::replace(
+            self,
+            Self {
+                subshell,
+                ..Self::default()
+            },
+        ));
     }
 
     /// After a fork: the jobs keep the state they had.
@@ -2400,6 +2414,8 @@ impl Shell<'_> {
         }
     }
     pub(super) fn notify_jobs(&mut self, fds: &Descriptors) {
+        #[cfg(unix)]
+        platform::reap_copies();
         self.report_jobs(fds, true);
     }
     fn report_jobs(&mut self, fds: &Descriptors, retire: bool) {

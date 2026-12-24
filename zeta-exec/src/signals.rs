@@ -738,6 +738,15 @@ impl Shell<'_> {
             if bits & (1 << n) == 0 {
                 continue;
             }
+            // The end of a process that is no job runs no trap: a copy made by
+            // `clone`, or an idle worker.
+            #[cfg(target_os = "linux")]
+            if sig == "CHLD"
+                && platform::reap_copies() | jobs::reap_retired()
+                && !platform::child_ended()
+            {
+                continue;
+            }
             if self.traps.get(sig).is_some_and(Vec::is_empty) {
                 continue;
             }

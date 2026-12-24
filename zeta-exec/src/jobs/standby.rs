@@ -38,14 +38,24 @@ impl Drop for Worker {
     }
 }
 
+/// After a fork: the idle workers are the other process's children.
 #[cfg(target_os = "linux")]
-fn reap_retired() {
-    RETIRED.lock().unwrap().retain(|child| {
+pub(crate) fn forget_retired() {
+    std::mem::forget(std::mem::take(&mut *RETIRED.lock().unwrap()));
+}
+
+/// Collect the idle workers that have ended. True if there was one.
+#[cfg(target_os = "linux")]
+pub(crate) fn reap_retired() -> bool {
+    let mut retired = RETIRED.lock().unwrap();
+    let before = retired.len();
+    retired.retain(|child| {
         matches!(
             child.event(false),
             Ok(None | Some(JobState::Stopped(_) | JobState::Running))
         )
     });
+    retired.len() != before
 }
 
 pub(in crate::jobs) struct Baseline {

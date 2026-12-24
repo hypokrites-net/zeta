@@ -1,4 +1,4 @@
-// Behavior follows zshmodules(1) for zsh/attr and zsh/clone. This file is original.
+// Behavior follows zshmodules(1) for zsh/attr. This file is original.
 // See LICENSE.md.
 use super::*;
 use std::io::Write;
@@ -203,26 +203,6 @@ impl Shell<'_> {
         }
         Ok(0)
     }
-
-    pub(super) fn clone_builtin(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
-        let _ = fds;
-        // Argument errors return before any tty is opened or any process starts.
-        let [tty] = args else {
-            return Err(named("clone", "usage: clone tty"));
-        };
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (self, tty);
-            Err(named("clone", "not supported on this system"))
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let path = self.attr_path("clone", tty)?;
-            platform::clone_tty(&path, &self.cwd)
-                .map_err(|e| named_io("clone", &String::from_utf8_lossy(tty), e))?;
-            Ok(0)
-        }
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -320,11 +300,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.builtin, Some(cmd));
             assert_eq!(error.message, usage(cmd));
-        }
-        for args in [words(&[]), words(&["a", "b"])] {
-            let error = shell.shell.clone_builtin(&args, &shell.fds).unwrap_err();
-            assert_eq!(error.builtin, Some("clone"));
-            assert_eq!(error.message, "usage: clone tty");
         }
     }
 }

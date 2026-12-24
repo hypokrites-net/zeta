@@ -22,6 +22,7 @@ mod cache;
 mod clock;
 mod pcre;
 mod sched;
+mod second_shell;
 mod subscript;
 mod watch;
 mod zprof;
@@ -64,6 +65,8 @@ mod privileges;
 #[cfg(feature = "pty-driver")]
 pub use modules::{module_catalog, terminfo_colors};
 pub use netsig::start as start_signals;
+#[cfg(all(unix, feature = "pty-driver"))]
+pub use platform::SpareTerminal;
 #[cfg(feature = "pty-driver")]
 pub use platform::suite::SuiteTree;
 #[cfg(feature = "pty-driver")]
@@ -646,6 +649,9 @@ struct Runtime {
     /// The same, started since this subshell began: it cannot move to a
     /// process without them.
     crossed: usize,
+    /// How many of the threads around this shell evaluate a part of it. They
+    /// only wait for it, as they were started for the sake of their stack.
+    stacked: usize,
     /// Pipelines whose stages this subshell waits for, which is as binding.
     waiting: usize,
     /// This process is there for the command that runs, and ends with it.
@@ -705,6 +711,9 @@ struct Runtime {
     buffer_stack: Vec<(Vec<u8>, usize)>,
     tty_frozen: bool,
     saved_tty: Option<platform::TerminalModes>,
+    /// `clone` went on with a file that is no terminal. The editor cannot read
+    /// it, so the rest of the input is read line by line.
+    without_terminal: bool,
     cwd: PathBuf,
     // The directory cd last entered, found again if renamed under the shell.
     cwd_anchor: Option<Arc<platform::DirectoryAnchor>>,
@@ -875,6 +884,10 @@ fn command_token<'a>(cmd: &Command<'a>) -> Option<&'a str> {
         _ => None,
     }
 }
+
+/// What a segment of the evaluation stack has: a new thread's stack, and a bit
+/// for what runs between two segments.
+const STACK_ROOM: usize = (2 << 20) + (512 << 10);
 
 fn empty_scope() -> Shared<HashMap<String, Saved>> {
     static EMPTY: std::sync::OnceLock<Shared<HashMap<String, Saved>>> = std::sync::OnceLock::new();
@@ -1433,6 +1446,7 @@ fn runtime_from_environment(
         username: Default::default(),
         helpers: 0,
         crossed: 0,
+        stacked: 0,
         waiting: 0,
         moved_command: false,
         identity_errors: Vec::new(),
@@ -1476,6 +1490,7 @@ fn runtime_from_environment(
         buffer_stack: vec![],
         tty_frozen: false,
         saved_tty: None,
+        without_terminal: false,
         history: history::History::default(),
         history_stack: vec![],
         active_event: None,
@@ -2050,10 +2065,13 @@ impl<'a> Shell<'a> {
         } else {
             4
         };
-        let status = if self.depth.is_multiple_of(segment) {
+        // A copy of the shell needs a stack of its own down to the bottom.
+        let roomy = || self.modules.available('b', "clone") && platform::stack_left() >= STACK_ROOM;
+        let status = if self.depth.is_multiple_of(segment) && !roomy() {
             key_span!(Stack);
             self.isolate_early();
             self.crossed += 1;
+            self.stacked += 1;
             let status = thread::scope(|scope| {
                 thread::Builder::new()
                     .spawn_scoped(scope, || self.list_items(list, fds))
@@ -2061,6 +2079,7 @@ impl<'a> Shell<'a> {
             });
             // None is left after a fork below.
             self.crossed = self.crossed.saturating_sub(1);
+            self.stacked = self.stacked.saturating_sub(1);
             status.unwrap_or_else(|e| self.report(e.into(), fds, None))
         } else {
             self.list_items(list, fds)
@@ -2486,6 +2505,7 @@ impl<'a> Shell<'a> {
             Process(u32),
         }
         let processes = self.stage_processes(pipe);
+        let process = std::process::id();
         self.waiting += 1;
         let result = thread::scope(|scope| {
             let mut workers = Vec::new();
@@ -2538,6 +2558,11 @@ impl<'a> Shell<'a> {
             let last_usage = info.stage_usage.pop().flatten();
             let mut ended = Ok(());
             for worker in workers {
+                // After `clone` in the last stage: the others are not the
+                // copy's children, and it has no status of theirs.
+                if std::process::id() != process {
+                    continue;
+                }
                 let end = match worker {
                     Worker::Thread(stage) => stage.join().expect("pipeline stage panicked"),
                     Worker::Process(child) => {

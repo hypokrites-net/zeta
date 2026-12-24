@@ -300,6 +300,9 @@ fn run(
             if buffer.is_empty() {
                 if terminal && session.editor_enabled() {
                     let result = session.edit(&mut zeta_exec::zle::Console::default());
+                    if result.is_ok() && session.left_terminal() {
+                        continue;
+                    }
                     return result.and(session.close()).map_err(io_error);
                 }
                 if terminal {

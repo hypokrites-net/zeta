@@ -6,6 +6,35 @@ mod mask;
 pub(crate) use mask::inherited_mask;
 #[cfg(target_os = "linux")]
 pub(super) use mask::masked_open;
+/// How far this thread's stack can still grow, 0 if nobody knows.
+pub(crate) fn stack_left() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the attributes are initialized by the first call and freed
+        // once. The system only fills in the address and the size.
+        unsafe {
+            let mut attr = MaybeUninit::uninit();
+            if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+                return 0;
+            }
+            let (mut lowest, mut size) = (ptr::null_mut(), 0);
+            let known = libc::pthread_attr_getstack(attr.as_ptr(), &mut lowest, &mut size);
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+            let here = ptr::from_ref(&size).addr();
+            if known == 0 {
+                here.saturating_sub(lowest.addr())
+            } else {
+                0
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+mod second_terminal;
+pub(crate) use second_terminal::{
+    child_ended, enter_terminal, fork_session, open_terminal, reap_copies,
+};
 
 #[cfg(target_os = "linux")]
 pub(super) fn isolate_fs() -> io::Result<()> {
@@ -1429,7 +1458,7 @@ pub(crate) fn cpu_times() -> io::Result<[f64; 4]> {
     }
     Ok(values)
 }
-pub(crate) struct Pty(CString, bool);
+pub(crate) struct Pty(pub(super) CString, bool);
 impl Pty {
     pub(crate) fn echo(&self) -> bool {
         self.1
@@ -2336,143 +2365,4 @@ pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
         .filter(|name| !name.is_empty())
         .map(|name| String::from_utf8_lossy(name).into_owned())
         .collect())
-}
-
-/// Open `tty` without taking this process's controlling terminal, then start
-/// the current executable as an interactive subshell in a new session whose
-/// controlling terminal is that device. The parent does not wait.
-#[cfg(target_os = "linux")]
-pub(crate) fn clone_tty(tty: &Path, cwd: &Path) -> io::Result<()> {
-    let tty_c = cstr(tty.as_os_str())?;
-    let fd = unsafe {
-        libc::open(
-            tty_c.as_ptr(),
-            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::close(fd) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let exe = std::env::current_exe()?;
-    let exe_c = cstr(exe.as_os_str())?;
-    let arg0 = cstr(exe.file_name().unwrap_or(OsStr::new("zeta")))?;
-    let arg1 = cstr(OsStr::new("-i"))?;
-    let argv = [arg0, arg1];
-    let cwd_c = cstr(cwd.as_os_str())?;
-    let env = std::env::vars_os()
-        .map(|(key, value)| clone_env(&key, &value))
-        .collect::<io::Result<Vec<_>>>()?;
-    let argvp = clone_pointers(&argv);
-    let envp = clone_pointers(&env);
-    let mut pid = 0;
-    unsafe {
-        let mut raw = MaybeUninit::uninit();
-        check(libc::posix_spawn_file_actions_init(raw.as_mut_ptr()))?;
-        let mut actions = Actions(raw.assume_init());
-        check(libc::posix_spawn_file_actions_addchdir_np(
-            &mut actions.0,
-            cwd_c.as_ptr(),
-        ))?;
-        // No O_NOCTTY: this process is the session leader, so the open attaches
-        // the tty as its controlling terminal.
-        check(libc::posix_spawn_file_actions_addopen(
-            &mut actions.0,
-            0,
-            tty_c.as_ptr(),
-            libc::O_RDWR,
-            0,
-        ))?;
-        for fd in [1, 2] {
-            check(libc::posix_spawn_file_actions_adddup2(
-                &mut actions.0,
-                0,
-                fd,
-            ))?;
-        }
-        let mut raw = MaybeUninit::uninit();
-        check(libc::posix_spawnattr_init(raw.as_mut_ptr()))?;
-        let mut attrs = Attributes(raw.assume_init());
-        let mut signals = MaybeUninit::uninit();
-        libc::sigemptyset(signals.as_mut_ptr());
-        let mut signals = signals.assume_init();
-        for sig in [
-            libc::SIGHUP,
-            libc::SIGINT,
-            libc::SIGQUIT,
-            libc::SIGTERM,
-            libc::SIGTSTP,
-            libc::SIGTTIN,
-            libc::SIGTTOU,
-            libc::SIGPIPE,
-        ] {
-            libc::sigaddset(&mut signals, sig);
-        }
-        check(libc::posix_spawnattr_setsigdefault(&mut attrs.0, &signals))?;
-        check(libc::posix_spawnattr_setflags(
-            &mut attrs.0,
-            (i32::from(libc::POSIX_SPAWN_SETSID) | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short,
-        ))?;
-        check(libc::posix_spawn(
-            &mut pid,
-            exe_c.as_ptr(),
-            &actions.0,
-            &attrs.0,
-            argvp.as_ptr(),
-            envp.as_ptr(),
-        ))?;
-    }
-    match std::thread::Builder::new()
-        .name("zeta-clone".into())
-        .spawn(move || reap_clone(pid))
-    {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            reap_clone(pid);
-            Err(io::Error::other(err))
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn clone_env(key: &OsStr, value: &OsStr) -> io::Result<CString> {
-    let key = key.as_bytes();
-    let value = value.as_bytes();
-    if key.is_empty() || key.contains(&0) || value.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid environment entry",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(key.len() + value.len() + 1);
-    bytes.extend_from_slice(key);
-    bytes.push(b'=');
-    bytes.extend_from_slice(value);
-    CString::new(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid environment entry"))
-}
-
-#[cfg(target_os = "linux")]
-fn clone_pointers(strings: &[CString]) -> Vec<*mut libc::c_char> {
-    strings
-        .iter()
-        .map(|s| s.as_ptr().cast_mut())
-        .chain(std::iter::once(ptr::null_mut()))
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn reap_clone(pid: libc::pid_t) {
-    let mut status = 0;
-    loop {
-        if unsafe { libc::waitpid(pid, &mut status, 0) } >= 0 {
-            break;
-        }
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            break;
-        }
-    }
 }

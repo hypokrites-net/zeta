@@ -8196,7 +8196,10 @@ fn clone_reports_argument_errors_without_starting_a_process() {
     assert_ne!(status.last, 0, "{out} {err}");
     assert!(out.is_empty(), "{out}");
     if cfg!(target_os = "linux") {
-        assert!(err.contains("No such file"), "{err}");
+        assert_eq!(
+            err,
+            "zsh:clone:1: /no/such/zeta-clone-tty: no such file or directory\n"
+        );
     } else {
         assert!(err.contains("not supported"), "{err}");
     }

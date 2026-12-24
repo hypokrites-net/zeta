@@ -638,9 +638,14 @@ impl Interactive {
             match parsed {
                 Ok(script) => {
                     let input = EventSource(input, encoding);
+                    let process = std::process::id();
                     let result = self.run_script_event(&script, &input, line, options)?;
                     if matches!(result, InputResult::Exit) {
                         return Ok(());
+                    }
+                    if std::process::id() != process {
+                        // `clone` gave this copy another standard input.
+                        return self.read_streaming_script_input(self.stdin()?, text.line());
                     }
                 }
                 Err(err) => self.report_stdin_syntax(&err, input)?,
@@ -900,6 +905,11 @@ impl Interactive {
     }
     pub fn disable_editor(&mut self) {
         self.shell.options.remove_id(opt!("zle"));
+    }
+    /// Whether `clone` went on with a file in place of a terminal: the editor
+    /// has stopped, and the rest of the input is lines of that file.
+    pub fn left_terminal(&self) -> bool {
+        self.shell.without_terminal
     }
     pub fn editor_enabled(&self) -> bool {
         self.shell.options.contains_id(opt!("zle"))
