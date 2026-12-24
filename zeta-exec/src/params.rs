@@ -1146,6 +1146,9 @@ pub(crate) struct Parameter {
     pub live: bool,
     // Only the widget's own binding has typed compstate elements.
     pub completion_state: bool,
+    /// One of the parameters that a completion function gets: zsh calls them
+    /// local and special.
+    pub completion: bool,
     pub hide_value: bool,
     pub named_directory: bool,
     pub reference_depth: Option<usize>,

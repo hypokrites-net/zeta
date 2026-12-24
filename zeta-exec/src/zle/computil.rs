@@ -52,6 +52,8 @@ struct Specs {
     actions: Vec<(String, String, String)>,
     has_positional: bool,
     single: Option<&'static str>,
+    /// The word holds every option of one letter that is left.
+    complete: bool,
     ignored: usize,
     range: Option<std::ops::Range<usize>>,
     line: Vec<Vec<u8>>,
@@ -650,7 +652,11 @@ impl Shell<'_> {
                 for (n, v) in names.iter().zip(spec.buckets) {
                     self.assign(text(n)?, Data::Array(v), false, fds)?;
                 }
-                Ok(i32::from(!any))
+                Ok(match (any, spec.complete) {
+                    (true, _) => 0,
+                    (false, true) => 2,
+                    (false, false) => 1,
+                })
             }
             (b"-s", [p]) if !values => {
                 let Some(single) = spec.single else {

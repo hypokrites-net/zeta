@@ -41,6 +41,11 @@ struct Argument {
     restrict: usize,
     until: Option<String>,
     exclude: Vec<String>,
+    /// The words it can stand for: from `min`, when every optional argument
+    /// before it is missing, to its own number.
+    min: usize,
+    /// Its number is written in the rule, so nothing moves it.
+    direct: bool,
 }
 
 fn arguments(mut tail: &str) -> Vec<Argument> {
@@ -74,6 +79,8 @@ fn arguments(mut tail: &str) -> Vec<Argument> {
             restrict,
             until,
             exclude: vec![],
+            min: 0,
+            direct: false,
         });
         tail = next;
     }
@@ -98,9 +105,21 @@ struct OptionRule {
     hidden: bool,
     repeat: bool,
     exclude: Vec<String>,
+    /// The place among the rules: options are offered in this order.
+    place: usize,
 }
 
 impl OptionRule {
+    /// The tag of its argument `index`, which counts from 0.
+    fn argument_tag(&self, name: &str, index: usize) -> String {
+        let name = name.replace(':', "\\:");
+        self.scope.label(&if self.args[index].until.is_some() {
+            format!("option{name}-rest")
+        } else {
+            format!("option{name}-{}", index + 1)
+        })
+    }
+
     fn bucket(&self) -> usize {
         match self.attachment {
             Attachment::Next => 0,
@@ -122,6 +141,7 @@ struct Rules {
     positional: BTreeMap<usize, Argument>,
     rest: Option<Argument>,
     next: usize,
+    count: usize,
 }
 
 impl Rules {
@@ -173,7 +193,9 @@ impl Rules {
                     hidden,
                     repeat,
                     exclude: exclude.clone(),
+                    place: self.count,
                 };
+                self.count += 1;
                 let name = unescape_spec(&name);
                 match self.options.entry(name) {
                     std::collections::btree_map::Entry::Occupied(entry) => {
@@ -197,6 +219,7 @@ impl Rules {
             if repeat {
                 self.rest = Some(arg);
             } else {
+                let direct = !pos.is_empty();
                 let Some(pos) = (if pos.is_empty() {
                     self.next.checked_add(1)
                 } else {
@@ -205,9 +228,66 @@ impl Rules {
                     return;
                 };
                 self.next = pos;
+                arg.direct = direct;
                 self.positional.insert(pos, arg);
+                let mut optional = 0;
+                for (number, arg) in &mut self.positional {
+                    arg.min = if arg.direct {
+                        *number
+                    } else {
+                        number - optional
+                    };
+                    optional += usize::from(arg.optional);
+                }
             }
         }
+    }
+
+    /// The rule for the argument `number`. One that is excluded passes its
+    /// words on to the next.
+    fn positional_at(
+        &self,
+        mut number: usize,
+        used: &BTreeSet<&str>,
+    ) -> Option<(usize, &Argument)> {
+        for (&n, arg) in &self.positional {
+            if arg.scope.excluded(used, &n.to_string(), ":") {
+                number += 1;
+            } else if arg.min <= number && number <= n {
+                return Some((n, arg));
+            }
+        }
+        None
+    }
+
+    /// What can stand at the argument `number`: its rule, those after it as
+    /// long as the ones before are optional, and then the rest.
+    fn candidates(&self, number: usize, used: &BTreeSet<&str>) -> Vec<(Option<usize>, &Argument)> {
+        let rest = self
+            .rest
+            .as_ref()
+            .filter(|arg| !arg.scope.excluded(used, "*", ":"))
+            .map(|arg| (None, arg));
+        let Some((first, _)) = self.positional_at(number, used) else {
+            return rest.into_iter().collect();
+        };
+        let mut found = vec![];
+        let mut with_rest = true;
+        for (&n, arg) in self.positional.range(first..) {
+            if arg.min > first {
+                break;
+            }
+            found.push((Some(n), arg));
+            // The last one can have been given already, in the place of an
+            // optional one before it.
+            let given =
+                n == number && arg.min < n && self.positional.range(n + 1..).next().is_none();
+            with_rest &= arg.optional || given;
+        }
+        if with_rest {
+            found.extend(rest);
+        }
+        found
     }
 
     // Decode a complete option word. Prefer the full name over a possible stack.
@@ -259,6 +339,7 @@ impl Rules {
         let mut after_option = 1;
         let mut rest_start = 1;
         let mut active = true;
+        let mut after_optional = false;
         for (i, w) in words
             .iter()
             .enumerate()
@@ -270,6 +351,7 @@ impl Rules {
                     .entry(name.clone())
                     .or_default()
                     .push(w.clone());
+                after_optional = arg.optional;
                 if arg.until.as_ref().is_none_or(|p| pattern_matches(p, w)) {
                     pending.pop_front();
                 }
@@ -279,6 +361,7 @@ impl Rules {
                 }
                 continue;
             }
+            after_optional = false;
             let word = String::from_utf8_lossy(w);
             if active && (terminators > 0 && word == "--" || terminators > 1 && word == "-") {
                 active = false;
@@ -360,7 +443,7 @@ impl Rules {
                 pending.extend(args.map(|(i, a)| {
                     (
                         rule.scope.label(name).into_bytes(),
-                        rule.scope.label(&format!("option{name}-{}", i + 1)),
+                        rule.argument_tag(name, i),
                         a,
                     )
                 }));
@@ -369,7 +452,19 @@ impl Rules {
         spec.has_positional = !self.positional.is_empty() || self.rest.is_some();
         let mut normal = true;
         let mut offer = active;
-        let current_opts = self.options_in(prefix, stacking);
+        let mut no_letters = false;
+        let mut own = None;
+        let mut current_opts = self.options_in(prefix, stacking);
+        // `--file` alone, where `--file=` takes the value in the same word or
+        // in the next one, is an argument as long as no word follows it.
+        if let [(name, _)] = current_opts[..]
+            && name == prefix
+            && (!stacking || name.chars().count() > 2)
+            && self.options[name].attachment == Attachment::OptionalEquals
+            && words.len() <= current
+        {
+            current_opts.clear();
+        }
         if current_opts.is_empty()
             && all
                 .options_in(prefix, stacking)
@@ -379,10 +474,23 @@ impl Rules {
         {
             return false;
         }
-        if let Some((_, tag, arg)) = pending.front() {
+        let current_word = words.get(current.saturating_sub(1));
+        if let Some((name, tag, arg)) = pending.front() {
+            if let Some(w) = current_word {
+                let values = spec.option_values.entry(name.clone()).or_default();
+                values.push(w.clone());
+            }
             spec.actions
                 .push((arg.description.clone(), arg.action.clone(), tag.clone()));
-            if arg.restrict > 0 {
+            // An optional argument can be left out: the next may stand here.
+            for (arg, (_, tag, next)) in pending.iter().zip(pending.iter().skip(1)) {
+                if !arg.2.optional {
+                    break;
+                }
+                spec.actions
+                    .push((next.description.clone(), next.action.clone(), tag.clone()));
+            }
+            if arg.restrict > 0 && arg.until.is_some() {
                 let end = words
                     .iter()
                     .skip(current.saturating_sub(1))
@@ -390,10 +498,38 @@ impl Rules {
                     .map_or(words.len(), |i| current + i);
                 spec.range = Some(after_option..end);
             }
-            offer = arg.optional;
-            normal = arg.optional;
+            offer = arg.optional || after_optional;
+            normal = pending.iter().all(|(_, _, arg)| arg.optional);
         } else if active && let Some(&(name, end)) = current_opts.last() {
+            normal = false;
+            let exact = current_opts.len() == 1;
+            let full = end == prefix.len();
+            for &(name, _) in &current_opts {
+                let rule = &self.options[name];
+                let label = rule.scope.label(name).into_bytes();
+                spec.option_values.entry(label).or_default();
+                // The word can still become a longer option, so it takes only
+                // options of one letter away.
+                used.extend(rule.exclude.iter().map(String::as_str).filter(|name| {
+                    let long = name.starts_with(['-', '+']) && name.chars().count() > 2;
+                    !long && *name != "-"
+                }));
+                no_letters |= rule.exclude.iter().any(|name| name == "-");
+                let again = exact
+                    && (!stacking
+                        || name.chars().count() != 2
+                        || rule.attachment == Attachment::Next && !rule.args.is_empty());
+                if again {
+                    own = Some(name);
+                } else if !rule.repeat {
+                    used.insert(name);
+                }
+            }
             let rule = &self.options[name];
+            if stacking && full && name.chars().count() == 2 && name != "--" {
+                let next = exact && rule.attachment == Attachment::Next && !rule.args.is_empty();
+                spec.single = Some(if next { "next" } else { "" });
+            }
             let direct = matches!(rule.attachment, Attachment::Direct | Attachment::Either)
                 || rule.attachment == Attachment::OptionalEquals && stacking;
             let equal = matches!(
@@ -404,42 +540,30 @@ impl Rules {
                 && let Some(arg) = rule.args.first()
             {
                 spec.ignored = end + usize::from(equal);
+                let label = rule.scope.label(name).into_bytes();
+                let values = spec.option_values.entry(label).or_default();
+                values.push(prefix[spec.ignored..].into());
                 spec.actions.push((
                     arg.description.clone(),
                     arg.action.clone(),
-                    rule.scope.label(&format!("option{name}-1")),
+                    rule.argument_tag(name, 0),
                 ));
-                normal = false;
-                offer = stacking;
-                if stacking {
-                    spec.single = Some("");
-                    used.insert(name);
-                }
-            } else if stacking
-                && current_opts.iter().all(|(n, _)| n.chars().count() == 2)
-                && end == prefix.len()
-            {
-                spec.single = Some(if rule.args.is_empty() { "" } else { "next" });
-                for (name, _) in current_opts {
-                    if !self.options[name].repeat {
-                        used.insert(name);
-                    }
-                    used.extend(self.options[name].exclude.iter().map(String::as_str));
-                }
             }
         }
-        let pos = self
-            .positional
-            .get(&positional)
-            .filter(|arg| !arg.scope.excluded(&used, &positional.to_string(), ":"));
-        if normal
-            && let Some(arg) = pos.or_else(|| {
-                self.rest
-                    .as_ref()
-                    .filter(|arg| !arg.scope.excluded(&used, "*", ":"))
-            })
+        // The word that is completed is an argument as well.
+        if pending.is_empty()
+            && (!active || current_opts.is_empty())
+            && let Some(w) = current_word
         {
-            if pos.is_none() && arg.restrict > 0 {
+            spec.line.push(w.clone());
+        }
+        let candidates = if normal {
+            self.candidates(positional, &used)
+        } else {
+            vec![]
+        };
+        for (number, arg) in candidates {
+            if number.is_none() && arg.restrict > 0 {
                 let start = if arg.restrict == 1 {
                     after_option
                 } else {
@@ -448,49 +572,65 @@ impl Rules {
                 spec.range = Some(start..words.len());
                 offer &= start >= current.saturating_sub(1);
             }
-            let tag = if pos.is_some() {
-                format!("argument-{positional}")
-            } else {
-                "argument-rest".into()
-            };
+            let tag = number.map_or_else(
+                || "argument-rest".to_owned(),
+                |number| format!("argument-{number}"),
+            );
             spec.actions.push((
                 arg.description.clone(),
                 arg.action.clone(),
                 arg.scope.label(&tag),
             ));
         }
+        let mut any_left = false;
         if offer && !used.contains("-") {
-            for (name, rule) in &self.options {
+            let mut rules: Vec<_> = self
+                .options
+                .iter()
+                .flat_map(|(name, rule)| {
+                    let more = self.alternate.get(name).into_iter().flatten();
+                    std::iter::once(rule)
+                        .chain(more)
+                        .map(move |rule| (name, rule))
+                })
+                .collect();
+            rules.sort_by_key(|(_, rule)| rule.place);
+            for (name, rule) in rules {
                 let extends =
                     spec.single.is_some() && name.len() > prefix.len() && name.starts_with(prefix);
-                if !rule.hidden && (extends || !rule.scope.excluded(&used, name, "-")) {
-                    let row = if rule.description.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{name}:{}", rule.description)
-                    };
-                    spec.buckets[rule.bucket()].push(row.into_bytes());
+                if own != Some(name.as_str())
+                    && (no_letters && name.chars().count() == 2
+                        || !extends && rule.scope.excluded(&used, name, "-"))
+                {
+                    continue;
+                }
+                any_left = true;
+                if !rule.hidden {
+                    let mut row = name.replace(':', "\\:");
+                    if !rule.description.is_empty() {
+                        row = format!("{row}:{}", rule.description);
+                    }
+                    let bucket = &mut spec.buckets[rule.bucket()];
+                    if !bucket.contains(&row.as_bytes().to_vec()) {
+                        bucket.push(row.into_bytes());
+                    }
                     if let Some(arg) = rule.args.first() {
                         spec.option_actions.insert(
                             name.as_bytes().into(),
                             (
                                 arg.description.clone(),
                                 arg.action.clone(),
-                                rule.scope.label(&format!("option{name}-1")),
+                                rule.argument_tag(name, 0),
                             ),
                         );
                     }
                 }
             }
         }
-        if spec.single.is_some()
-            && spec.buckets.iter().flatten().all(|row| {
-                row.split(|&c| c == b':')
-                    .next()
-                    .is_none_or(|n| n.len() > 2 || n.first() != prefix.as_bytes().first())
-            })
-        {
+        // Every option is used up: the word is as long as it can get.
+        if spec.single.is_some() && !any_left {
             spec.single = None;
+            spec.complete = true;
         }
         true
     }
@@ -574,6 +714,7 @@ pub(super) fn resolve(raw: &[Vec<u8>], line: CommandLine, spec: &mut Specs) -> c
         spec.single = spec.single.or(result.single);
         spec.ignored = spec.ignored.max(result.ignored);
         spec.has_positional |= result.has_positional;
+        spec.complete |= result.complete;
         spec.option_values.extend(result.option_values);
         spec.option_actions.extend(result.option_actions);
         spec.line = result.line;
@@ -628,6 +769,91 @@ mod tests {
         let spec = complete(&rules, &["tool", "-vc", "-o=dir"]);
         assert_eq!(spec.ignored, 3);
         assert_eq!(spec.actions[0].1, "_files");
+    }
+
+    fn tags(spec: &Specs) -> Vec<&str> {
+        spec.actions.iter().map(|(_, _, tag)| &**tag).collect()
+    }
+
+    fn lines(rows: &[Vec<u8>]) -> Vec<&str> {
+        rows.iter()
+            .map(|row| std::str::from_utf8(row).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_optional_argument_lets_the_next_ones_stand_in_its_place() {
+        let rules = ["::first:_a", "::step:_b", "::last:_c"];
+        let spec = complete(&rules, &["seq", ""]);
+        assert_eq!(tags(&spec), ["argument-1", "argument-2", "argument-3"]);
+        let spec = complete(&rules, &["seq", "1", ""]);
+        assert_eq!(tags(&spec), ["argument-2", "argument-3"]);
+        let rules = ["1::signal:_s", "*:process:_p"];
+        let spec = complete(&rules, &["kill", ""]);
+        assert_eq!(tags(&spec), ["argument-1", "argument-rest"]);
+        let spec = complete(&["1:one:_1", "2:two:_2", "*:more:_m"], &["x", ""]);
+        assert_eq!(tags(&spec), ["argument-1"]);
+        // An excluded argument passes its words on.
+        let spec = complete(&["(1)-n", "1:one:_1", "2:two:_2"], &["x", "-n", ""]);
+        assert_eq!(tags(&spec), ["argument-2"]);
+        // Of an option as well.
+        let rules = ["-o::one:_1::two:_2", "-q", ":first:_a"];
+        let spec = complete(&rules, &["x", "-o", ""]);
+        assert_eq!(tags(&spec), ["option-o-1", "option-o-2", "argument-1"]);
+        assert_eq!(spec.range, None);
+        let rules = ["-o::one:_1:two:_2", "-q", ":first:_a"];
+        let spec = complete(&rules, &["x", "-o", "a", ""]);
+        assert_eq!(tags(&spec), ["option-o-2"]);
+        assert_eq!(lines(&spec.buckets[0]), ["-q"]);
+    }
+
+    #[test]
+    fn the_completed_word_is_in_line_and_opt_args() {
+        let rules = ["-u:user:_u", "-n", "*: :->normal"];
+        let spec = complete(&rules, &["sudo", "gi"]);
+        assert_eq!(lines(&spec.line), ["gi"]);
+        let spec = complete(&rules, &["sudo", "-n", "git", "com"]);
+        assert_eq!(lines(&spec.line), ["git", "com"]);
+        let spec = complete(&rules, &["sudo", "-u", "me"]);
+        assert!(spec.line.is_empty());
+        assert_eq!(spec.option_values[&b"-u"[..]], [b"me".to_vec()]);
+        let spec = complete(&rules, &["sudo", "-n"]);
+        assert!(spec.option_values.contains_key(&b"-n"[..]));
+    }
+
+    #[test]
+    fn a_whole_option_is_no_argument_and_takes_others_away() {
+        let rules = ["-a[A]", "-b[B]", "(-a)-c[C]", "*:file:_f"];
+        let spec = complete(&rules, &["x", "-c"]);
+        assert!(spec.actions.is_empty());
+        assert_eq!(lines(&spec.buckets[0]), ["-b:B"]);
+        assert_eq!(spec.single, Some(""));
+        let spec = complete(&rules, &["x", "-bc"]);
+        assert_eq!(spec.single, None);
+        assert!(spec.complete);
+    }
+
+    #[test]
+    fn options_with_a_colon_twice_and_hidden_ones() {
+        let rules = [
+            "-d[plain]",
+            "-d\\:-[with]:module:_m",
+            "!-r",
+            "-r[run]",
+            "-a[one]",
+            "-a[two]",
+        ];
+        let spec = complete(&rules, &["perl", "-"]);
+        assert_eq!(
+            lines(&spec.buckets[0]),
+            ["-d:plain", "-r:run", "-a:one", "-a:two"]
+        );
+        assert_eq!(lines(&spec.buckets[1]), ["-d\\::with"]);
+        let spec = complete(&rules, &["perl", "-d:De"]);
+        assert_eq!(tags(&spec), ["option-d\\:-1"]);
+        assert_eq!(spec.ignored, 3);
+        let spec = complete(&["-x:*:command:_c"], &["x", "-x", ""]);
+        assert_eq!(tags(&spec), ["option-x-rest"]);
     }
 
     #[test]

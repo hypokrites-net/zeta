@@ -1265,6 +1265,113 @@ struct Context {
     cursor: usize,
     /// BANG_HIST: a `!` in double quotes calls the history.
     bang: bool,
+    /// The word is a name in a `${` that is still open and stands before it.
+    open_brace: bool,
+}
+
+/// Where the cursor is in a parameter expansion that is still open.
+enum Place<'a> {
+    /// In the name, which starts at this byte.
+    Name(usize),
+    /// In the subscript of this parameter, which starts at this byte.
+    Subscript(&'a str, usize),
+    /// In the flags before the name or in the modifiers after it.
+    Other,
+}
+
+struct Reference<'a> {
+    /// The byte of the `$`.
+    dollar: usize,
+    brace: bool,
+    place: Place<'a>,
+}
+
+/// The parameter expansion that a word ends in, as in `check_param` of zsh.
+/// `word` is what stands in the line up to the cursor.
+fn parameter_reference(word: &str) -> Option<Reference<'_>> {
+    let mut dollar = None;
+    let (mut single, mut double) = (false, false);
+    let mut chars = word.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\'' if single => single = false,
+            _ if single => {}
+            '\\' => {
+                chars.next();
+            }
+            '\'' if !double => single = true,
+            '"' => double = !double,
+            '$' if chars.peek().is_none_or(|&(_, next)| next != '\'') => dollar = Some(i),
+            _ => {}
+        }
+    }
+    let bytes = word.as_bytes();
+    let mut at = dollar?;
+    // `$$` is a parameter of its own.
+    while at > 0 && bytes[at - 1] == b'$' {
+        at -= 1;
+    }
+    while bytes[at + 1..].starts_with(b"$$") {
+        at += 2;
+    }
+    let dollar = at;
+    at += 1;
+    if matches!(bytes.get(at), Some(b'(' | b'[')) {
+        return None;
+    }
+    let brace = bytes.get(at) == Some(&b'{');
+    if brace {
+        if crate::expansion::balanced(&word[at..], '{', '}').is_ok() {
+            return None;
+        }
+        at += 1;
+        if bytes.get(at) == Some(&b'(') {
+            let mut depth = 0;
+            let end = bytes[at..].iter().position(|c| {
+                depth += i32::from(*c == b'(') - i32::from(*c == b')');
+                depth == 0
+            });
+            let Some(end) = end else {
+                return Some(Reference {
+                    dollar,
+                    brace,
+                    place: Place::Other,
+                });
+            };
+            at += end + 1;
+        }
+    }
+    let skip = |at: usize, set: &[u8]| {
+        let rest = &bytes[at..];
+        at + rest.iter().take_while(|c| set.contains(c)).count()
+    };
+    at = skip(at, b"^=~");
+    at += usize::from(matches!(bytes.get(at), Some(b'#' | b'+')));
+    if brace {
+        at = skip(at, b"\"");
+    }
+    let rest = &word[at..];
+    let name = |c: char| c == '_' || c == '.' || c.is_alphanumeric();
+    let end = match rest.chars().next() {
+        Some('?' | '*' | '$' | '-' | '!' | '@') => 1,
+        Some(c) if c.is_ascii_digit() => rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len()),
+        _ => rest.find(|c| !name(c)).unwrap_or(rest.len()),
+    };
+    let place = match rest[end..].chars().next() {
+        None => Place::Name(at),
+        Some('[') if params::identifier(&rest[..end]) && !rest[end..].contains(']') => {
+            Place::Subscript(&rest[..end], at + end + 1)
+        }
+        Some(':') => Place::Other,
+        _ => return None,
+    };
+    Some(Reference {
+        dollar,
+        brace,
+        place,
+    })
 }
 
 /// The text of a whole `$'...'` whose `$` has just been read.
@@ -1474,6 +1581,7 @@ impl Context {
                 .map(|(_, op)| op),
             array,
             bang: false,
+            open_brace: false,
         }
     }
     /// Where the word ends that completion works on: a dynamic name not past
@@ -1546,7 +1654,8 @@ impl Context {
             None => {}
         }
         let parameter = self.prefix.starts_with('$');
-        let braced = parameter && s.starts_with("${") && parameter_word(s).is_some();
+        let braced =
+            self.open_brace || parameter && s.starts_with("${") && parameter_word(s).is_some();
         let mut result = String::new();
         let dynamic = self.prefix.starts_with("~[") && s.starts_with("~[");
         let body = if dynamic {
@@ -1595,7 +1704,6 @@ impl Shell<'_> {
             "ISUFFIX",
             "QIPREFIX",
             "QISUFFIX",
-            "compquote",
             "redirections",
         ]
         .into_iter()
@@ -2128,7 +2236,7 @@ impl Shell<'_> {
             let line = &self.editor.as_ref().unwrap().line.text;
             let preceding: String = line[..ctx.range.start].iter().collect();
             let backtick = preceding.matches('`').count() % 2 == 1;
-            let quote = ctx.quote.or(backtick.then_some('`'));
+            let mut quote = ctx.quote.or(backtick.then_some('`'));
             if ctx.quote.is_none() {
                 if let Some((key, part)) = ctx.prefix.split_once('=')
                     && current == 1
@@ -2165,24 +2273,57 @@ impl Shell<'_> {
                     context = "assign_parameter";
                 }
             }
-            let var = if ctx.quote != Some('\'') {
-                ctx.prefix
-                    .strip_prefix("${")
-                    .map(|n| ("${", n))
-                    .or_else(|| ctx.prefix.strip_prefix('$').map(|n| ("$", n)))
-            } else {
-                None
-            };
-            let var = var.filter(|(_, n)| n.chars().all(|c| c == '_' || c.is_alphanumeric()));
-            if let Some((marker, _)) = var {
-                context = if marker == "${" {
+            // The word as it stands in the line, up to the cursor.
+            let line = &self.editor.as_ref().unwrap().line.text;
+            let written: String = line
+                .get(ctx.range.start..ctx.cursor)
+                .unwrap_or_default()
+                .iter()
+                .collect();
+            let opening = usize::from(ctx.quote.is_some_and(|q| written.starts_with(q)));
+            let written = &written[opening..];
+            let mut iprefix = "";
+            let mut prefix = ctx.prefix.clone();
+            if ctx.quote != Some('\'')
+                && let Some(found) = parameter_reference(written)
+            {
+                quote = None;
+                context = if found.brace {
                     "brace_parameter"
                 } else {
                     "parameter"
                 };
                 parameter = None;
+                // The word starts at the `$` of a plain `$name` or `${name`,
+                // and at the name if anything stands between them.
+                let start = match found.place {
+                    Place::Name(name) => {
+                        prefix = written[name..].to_owned();
+                        let plain = name - found.dollar == 1 + usize::from(found.brace);
+                        ctx.open_brace = found.brace && !plain;
+                        if plain {
+                            iprefix = &written[found.dollar..name];
+                            found.dollar
+                        } else {
+                            name
+                        }
+                    }
+                    Place::Subscript(name, start) => {
+                        context = "subscript";
+                        parameter = Some(name.to_owned());
+                        current = 0;
+                        prefix = written[start..].to_owned();
+                        start
+                    }
+                    Place::Other => 0,
+                };
+                if start > 0 {
+                    ctx.range.start += opening + written[..start].chars().count();
+                    ctx.prefix = written[start..].to_owned();
+                    ctx.quote = None;
+                }
             }
-            let (iprefix, prefix) = var.unwrap_or(("", &ctx.prefix));
+            let prefix = &prefix;
             // A closing bracket already to the right of the cursor belongs
             // to the surrounding reference, not the text being matched.
             let (suffix, isuffix) = if ctx.prefix.starts_with("~[") && !ctx.prefix.contains(']') {
@@ -2324,13 +2465,13 @@ impl Shell<'_> {
                 ("QIPREFIX", Data::default()),
                 ("QISUFFIX", Data::default()),
                 ("compstate", Data::association(state)),
-                ("compquote", Data::default()),
             ] {
                 saved.insert(n.into(), self.snapshot(n));
                 self.store_param(
                     n,
                     Parameter {
                         completion_state: n == "compstate",
+                        completion: true,
                         data,
                         ..Default::default()
                     },
@@ -2624,13 +2765,19 @@ impl Shell<'_> {
         if unique || cycling || selected.is_some() {
             let closed = editor.line.text.get(ctx.range.end) == Some(&'}');
             for m in &mut matches {
+                let name = if ctx.open_brace && params::identifier(&m.word) {
+                    Some(m.word.as_str())
+                } else {
+                    parameter_word(&m.word)
+                };
                 if !m.add_space
-                    || parameter_word(&m.word).is_none()
+                    || name.is_none()
                     || function.is_some() && !parameters.contains(&m.word)
                 {
                     continue;
                 }
-                let close = m.word.starts_with("${") && !m.word.ends_with('}') && !closed;
+                let open = ctx.open_brace || m.word.starts_with("${");
+                let close = open && !m.word.ends_with('}') && !closed;
                 let slash = param_slash && self.names_directory(&m.word);
                 // Both stand behind every part of the match.
                 m.raw.rest += usize::from(close) + usize::from(slash);
@@ -3261,14 +3408,8 @@ impl Shell<'_> {
         }
         let mut values = vec![];
         for v in args {
-            if keys {
-                if let Some(Data::Association(m)) = self.get(&String::from_utf8_lossy(v)) {
-                    values.extend(m.keys().cloned());
-                }
-            } else if arrays {
-                if let Some(a) = self.get(&String::from_utf8_lossy(v)) {
-                    values.extend(a.fields());
-                }
+            if keys || arrays {
+                values.extend(self.array_words(&String::from_utf8_lossy(v), keys, fds)?);
             } else {
                 values.push(v.clone());
             }
@@ -3280,6 +3421,7 @@ impl Shell<'_> {
             .get(b"ignored".as_slice())
             .and_then(|s| std::str::from_utf8(s).ok()?.parse::<usize>().ok())
             .unwrap_or_default();
+        let word_quote = state.get(b"quote".as_slice()).cloned().unwrap_or_default();
         let pattern = if matching
             && let Some(mode) = state.get(b"pattern_match".as_slice())
             && !mode.is_empty()
@@ -3332,7 +3474,28 @@ impl Shell<'_> {
             };
             indices.push(i);
             if !outputs.is_empty() {
-                generated.push(core.as_bytes().to_vec());
+                // `-A` gives the match as it goes into the line.
+                generated.push(if prequoted {
+                    v.clone()
+                } else if word_quote == b"'" {
+                    core.replace('\'', "'\\''").into_bytes()
+                } else if word_quote == b"\"" {
+                    let mut out = String::new();
+                    for c in core.chars() {
+                        if "\\\"$`".contains(c) {
+                            out.push('\\');
+                        }
+                        out.push(c);
+                    }
+                    out.into_bytes()
+                } else {
+                    let mut quoted = super::listing::quote_filename(core.as_bytes());
+                    // The home folder before a file name stays one.
+                    if filenames && matching && match_prefix.is_empty() && core.starts_with('~') {
+                        quoted.remove(0);
+                    }
+                    quoted
+                });
             }
             let source = String::from_utf8_lossy(v);
             let insertion = if prequoted
@@ -3409,7 +3572,6 @@ impl Shell<'_> {
                 line: display_line && displays.get(i).is_some(),
             });
         }
-        let status = i32::from(indices.is_empty());
         self.set_completion_result(b"ignored", ignored.to_string().into_bytes());
         if !filters.is_empty() || !outputs.is_empty() {
             for p in filters {
@@ -3430,60 +3592,91 @@ impl Shell<'_> {
                 };
                 self.assign(&p, Data::Array(kept), false, fds)?;
             }
-        } else {
-            if let Some((s, always)) = explanation
-                && (always || status == 0)
-            {
-                group
-                    .explanations
-                    .push((s, (!always).then_some(indices.len())));
-            }
-            let mode = match self.get("compstate") {
-                Some(Data::Association(state)) => state
-                    .get(b"list".as_slice())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .unwrap_or_default(),
-                _ => String::new(),
-            };
-            group.packed = mode.split_ascii_whitespace().any(|word| word == "packed");
-            group.rows_first = mode.split_ascii_whitespace().any(|word| word == "rows");
-            let editor = self.editor.as_deref_mut().unwrap();
-            if parameter_names {
-                editor
-                    .computil
-                    .parameters
-                    .extend(group.entries.iter().map(|m| m.word.clone()));
-            }
-            if all && editor.computil.all_match.is_none() {
-                editor.computil.all_match = Some(
-                    displays
-                        .get(values.len())
-                        .map(|s| String::from_utf8_lossy(s).into_owned()),
-                );
-            }
-            // Empty slots pad a group of matches. They cannot form one
-            // on their own, even when -d supplies display strings.
-            if dummies > 0 && !group.entries.is_empty() {
-                editor.computil.has_dummies = true;
-                for k in 0..dummies {
-                    let display = displays.get(values.len() + k);
-                    if !named && display.is_none() && k > 0 {
-                        break;
-                    }
-                    group.entries.push(display_candidate(
-                        display
-                            .map(|s| String::from_utf8_lossy(s).into_owned())
-                            .unwrap_or_default(),
-                        display_line,
-                    ));
-                }
-            }
-            let m = editor.matches.as_mut().unwrap();
-            m.add(group);
-            self.update_completion_state(&prefix, &suffix, &after);
+            // No match was added.
+            return Ok(1);
         }
+        let status = i32::from(indices.is_empty());
+        if let Some((s, always)) = explanation
+            && (always || status == 0)
+        {
+            group
+                .explanations
+                .push((s, (!always).then_some(indices.len())));
+        }
+        let mode = match self.get("compstate") {
+            Some(Data::Association(state)) => state
+                .get(b"list".as_slice())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        group.packed = mode.split_ascii_whitespace().any(|word| word == "packed");
+        group.rows_first = mode.split_ascii_whitespace().any(|word| word == "rows");
+        let editor = self.editor.as_deref_mut().unwrap();
+        if parameter_names {
+            editor
+                .computil
+                .parameters
+                .extend(group.entries.iter().map(|m| m.word.clone()));
+        }
+        if all && editor.computil.all_match.is_none() {
+            editor.computil.all_match = Some(
+                displays
+                    .get(values.len())
+                    .map(|s| String::from_utf8_lossy(s).into_owned()),
+            );
+        }
+        // Empty slots pad a group of matches. They cannot form one
+        // on their own, even when -d supplies display strings.
+        if dummies > 0 && !group.entries.is_empty() {
+            editor.computil.has_dummies = true;
+            for k in 0..dummies {
+                let display = displays.get(values.len() + k);
+                if !named && display.is_none() && k > 0 {
+                    break;
+                }
+                group.entries.push(display_candidate(
+                    display
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .unwrap_or_default(),
+                    display_line,
+                ));
+            }
+        }
+        let m = editor.matches.as_mut().unwrap();
+        m.add(group);
+        self.update_completion_state(&prefix, &suffix, &after);
         Ok(status)
     }
+    /// The words of an array that `compadd -a` or `-k` names, with a subscript
+    /// or without. `keys` asks for the keys of an association; the words of an
+    /// array are the same either way, and a scalar has none.
+    fn array_words(&mut self, name: &str, keys: bool, fds: &Descriptors) -> Result<Vec<Vec<u8>>> {
+        let (base, subscript) = match name.split_once('[') {
+            Some((base, rest)) if rest.ends_with(']') => (base, Some(rest)),
+            _ => (name, None),
+        };
+        let data = self.get(base);
+        Ok(match (data, subscript) {
+            (Some(Data::Association(m)), None) if keys => m.keys().cloned().collect(),
+            (Some(data @ (Data::Array(_) | Data::Association(_))), None) => data.fields(),
+            // One element of an association is a scalar.
+            (Some(Data::Association(_)), Some(rest)) if !rest.starts_with(['(', '@', '*']) => {
+                vec![]
+            }
+            (Some(Data::Array(_) | Data::Association(_)), Some(_)) => {
+                let flags = if keys { "@k" } else { "@" };
+                let mut words = self.expand_words(&[&format!("\"${{({flags}){name}}}\"")], fds)?;
+                // A subscript that finds nothing.
+                if words == [b""] {
+                    words.clear();
+                }
+                words
+            }
+            _ => vec![],
+        })
+    }
+
     // compadd publishes computed values directly. Assignments from the
     // widget go through the parameter setters, which reject these writes.
     fn set_completion_result(&mut self, key: &[u8], value: Vec<u8>) {
