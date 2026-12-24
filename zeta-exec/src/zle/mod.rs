@@ -2685,7 +2685,6 @@ fn perform<T: Terminal>(
     e.record_keys(&w);
     if w == "send-break" && e.keys == [3] {
         shell.dispatch_trap("INT", fds);
-        shell.end_line();
     }
     if matches!(
         w.trim_start_matches('.'),

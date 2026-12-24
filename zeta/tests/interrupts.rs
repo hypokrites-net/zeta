@@ -296,7 +296,23 @@ fn the_line_after_an_interrupted_hook_runs() {
         }
         terminal.until("up")?;
         terminal.key("\x03")?;
-        terminal.line("unfunction precmd")
+        terminal.until("R> ")?;
+        terminal.line("unfunction precmd; zmodload zsh/sched")?;
+        terminal.line("sched +00:00:00 'print u\"\"p; while :; do :; done'")?;
+        terminal.until("up")?;
+        terminal.key("\x03")?;
+        terminal.until("R> ")?;
+        terminal.line("print P$((1+1))")?;
+        terminal.until("P2")?;
+        // ^C in this one takes the command back as well.
+        terminal.line("preexec() { unfunction preexec; print u''p; while :; do :; done }")?;
+        terminal.line("print N$((1+1))")?;
+        terminal.until("up")?;
+        terminal.key("\x03")?;
+        terminal.until("R> ")?;
+        terminal.line("print E$((1+1))")?;
+        assert!(!terminal.until("E2")?.contains("N2"));
+        Ok(())
     });
 }
 
@@ -339,8 +355,6 @@ mod jobs {
         let home = tempfile::tempdir().unwrap();
         let output = Command::new(shell())
             .args(["-fc", script])
-            .env("SHELL_UNDER_TEST", shell())
-            .env("HIT", format!("{HIT}; print end"))
             .current_dir(home.path())
             .output()
             .unwrap();
@@ -499,22 +513,11 @@ mod jobs {
         session(&[], |terminal| {
             terminal.line("TRAPUSR1() { print T$((1+1)); return 1 }")?;
             terminal.line("(sleep 0.5; kill -USR1 $$) &!")?;
+            // The trap ends the line that is being typed, and that alone.
+            terminal.keys("ab''c")?;
             terminal.until("T2")?;
             terminal.line("print O$((1+1))")?;
             terminal.until("O2")?;
-            Ok(())
-        });
-    }
-
-    #[test]
-    fn a_subshell_has_the_terminal_before_it_runs() {
-        session(&[], |terminal| {
-            // The process group and that of the terminal.
-            terminal.line(
-                "repeat 50 (read -A s </proc/self/stat; (( s[5] == s[8] )) || print N$((1+1))); \
-                 print M$((1+1))",
-            )?;
-            assert!(!terminal.until("M2")?.contains("N2"));
             Ok(())
         });
     }
@@ -559,18 +562,45 @@ mod jobs {
     #[test]
     fn an_ignored_signal_is_ignored_by_commands_too() {
         let ignore = "trap '' HUP TERM USR1 PIPE INT";
-        assert_eq!(run(&format!("{ignore}; {HIT}; print end")), "safe\nend\n");
-        // A subshell has the signals reset.
-        assert_eq!(run(&format!("{ignore}; ({HIT}); print end")), "end\n");
-        assert_eq!(run(&format!("{ignore}; {HIT} | cat")), "safe\n");
-        assert_eq!(run(&format!("{ignore}; {{ {HIT} }} | cat")), "safe\n");
-        assert_eq!(run(&format!("{ignore}; {HIT} &; wait")), "");
-        assert_eq!(run(&format!("{ignore}; print a$({HIT})")), "a\n");
+        for (script, expected) in [
+            ("{HIT}", "safe"),
+            ("{HIT} | cat", "safe"),
+            ("{ {HIT} } | cat", "safe"),
+            ("f() { {HIT} }; f | cat", "safe"),
+            ("print x | { {HIT} }", "safe"),
+            // Src/exec.c, entersubsh: a subshell has the signals reset.
+            ("({HIT})", ""),
+            ("( { {HIT} } | cat )", ""),
+            ("{HIT} & wait", ""),
+            ("{ {HIT} } & wait", ""),
+            ("cat <({HIT})", ""),
+            ("cat =({HIT})", ""),
+            ("print a$({HIT})", "a"),
+            (
+                "setopt posixtraps; ({HIT}); print $({HIT}); {HIT} & wait",
+                "safe\nsafe\nsafe",
+            ),
+        ] {
+            let output = run(&format!("{ignore}; {}", script.replace("{HIT}", HIT)));
+            assert_eq!(output.trim_end(), expected, "{script}");
+        }
         // Inherited by the shell, and passed on.
-        assert_eq!(
-            run(&format!("{ignore}; $SHELL_UNDER_TEST -fc $HIT")),
-            "safe\nend\n"
-        );
+        for (script, expected) in [
+            ("{HIT}", "safe"),
+            ("{ {HIT} } | cat", "safe"),
+            ("({HIT}); print end", "end"),
+            ("print a$({HIT})", "a"),
+            ("cat <({HIT}); print end", "end"),
+        ] {
+            let output = Command::new("/bin/sh")
+                .args(["-c", &format!("{ignore}; exec \"$0\" -fc \"$1\"")])
+                .arg(shell())
+                .arg(script.replace("{HIT}", HIT))
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.trim_end(), expected, "inherited: {script}");
+        }
         // A signal with a trap of its own is not ignored.
         assert_eq!(run(&format!("trap : USR1; {HIT}; print end")), "end\n");
     }

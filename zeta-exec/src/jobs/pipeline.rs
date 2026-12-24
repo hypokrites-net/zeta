@@ -292,14 +292,8 @@ impl<'a> Shell<'a> {
         if !ids.alone(self.threads()) {
             return None;
         }
-        platform::apply_deferred_terminal_modes();
-        // The subshell waits until it has the terminal, for its keys.
-        let (handed, hold) = io::pipe().ok()?;
-        let hold = std::cell::Cell::new(Some(hold));
         let run = |child: &mut Self, fds: Descriptors| {
             child.lead_job()?;
-            drop(hold.take());
-            Superjob::wait_subjob(handed);
             child.last_command = crate::last_command(body)
                 .map(|cmd| (std::ptr::from_ref(cmd) as usize, child.subshell_level));
             child.list(body, &fds);
@@ -314,19 +308,9 @@ impl<'a> Shell<'a> {
         let text = functions::job_command_text(cmd, &self.script.documents);
         // The subshell itself is no compound command that stops half-way.
         self.current_shell_depth -= 1;
-        let take = |pid| {
-            let tty = Foreground::take(pid);
-            drop(hold.take());
-            tty
-        };
-        let status = |_: &_, state| match state {
-            JobState::Stopped(sig) => 128 + sig,
-            _ => state.exit_status().unwrap_or(1),
-        };
-        let result = self.foreground_with(child, &text, Some(fds), take, status);
+        let result = self.foreground_child(child, &text, Some(fds));
         self.current_shell_depth += 1;
-        self.restore_frozen_tty();
-        Some(result.map_err(Into::into))
+        Some(result.map(|(code, _)| code).map_err(Into::into))
     }
 
     /// Go on as the first process of a job of its own.
