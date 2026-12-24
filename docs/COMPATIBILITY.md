@@ -172,6 +172,7 @@ What a user can meet. Each was tried in this version, except where the line says
   `hash`, the list of `sched`, what `disable` took away, and the definitions of `compctl`.
 - When the prompt on the left is wider than the screen, the one on the right (`RPROMPT`) is not shown. zsh puts it into the
   last line of the prompt.
+- `zeta -lic 'COMMAND'` reads `.zlogout` before it runs an `EXIT` trap of the command, zsh after it.
 - A completion function does not get the parameter `redirections`, and in `$((name` it is told of a command instead of an
   expression.
 
