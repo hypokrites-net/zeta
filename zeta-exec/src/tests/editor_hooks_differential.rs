@@ -29,6 +29,8 @@ fn answer(setup: &str, bursts: &[&str]) -> String {
         .map(|i| (i, Some(Arc::new(tempfile().unwrap()))))
         .collect();
     let mut s = Interactive::with_io(dir.path().into(), fds, false).unwrap();
+    let functions = concat!(env!("CARGO_MANIFEST_DIR"), "/../functions");
+    eval(&mut s, &format!("fpath=('{functions}')"));
     // The line that ran this is the first event.
     eval(&mut s, "print -s '. ./driver'");
     eval(&mut s, &format!("{COMMON}{setup}\n:>$OUT"));
@@ -67,8 +69,9 @@ fn typed(keys: &str) -> Vec<u8> {
 #[test]
 fn the_editor_calls_the_users_widgets_as_zsh_5_9_3_does() {
     let mut failures = vec![];
-    let blocks = CASES.split("\n\n");
-    let count = blocks.clone().count();
+    let cases = CASES.replace('\r', "");
+    let blocks: Vec<_> = cases.split("\n\n").collect();
+    let count = blocks.len();
     for block in blocks {
         let part = |mark| {
             let lines = block.lines();
@@ -97,7 +100,7 @@ fn main() {
     let status = Command::new("python3")
         .args(["-c", ORACLE])
         .env("COMMON", COMMON)
-        .env("CASES", CASES)
+        .env("CASES", CASES.replace('\r', ""))
         .status();
     assert!(status.unwrap().success());
 }

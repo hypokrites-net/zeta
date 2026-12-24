@@ -1104,3 +1104,149 @@
 = vicmd insert localhistory start
 = main insert localhistory start
 = main insert localhistory cont
+
+# hook widgets of a function, every hook and in their order
+: bindkey -v; autoload -Uz add-zle-hook-widget; bindkey '^R' history-incremental-search-backward
+: a() { note "a $WIDGET $LASTWIDGET $KEYMAP ($*) ${(qqqq)BUFFER} $CURSOR" }; b() { note "b $WIDGET $LASTWIDGET $KEYMAP ($*)" }; c() { note "c $WIDGET $LASTWIDGET $KEYMAP ($*)" }
+: for h in isearch-exit isearch-update line-pre-redraw line-init line-finish history-line-set keymap-select; do add-zle-hook-widget $h a; add-zle-hook-widget zle-$h b; add-zle-hook-widget $h c; done
+> x
+> \e
+> k
+> i
+> ^R
+> tw
+> ^M
+> :
+= a a accept-line main () $'' 0
+= b b accept-line main ()
+= c c accept-line main ()
+= a a self-insert main (zle-line-pre-redraw) $'x' 1
+= b b self-insert main (zle-line-pre-redraw)
+= c c self-insert main (zle-line-pre-redraw)
+= a a self-insert vicmd (main) $'x' 1
+= b b self-insert vicmd (main)
+= c c self-insert vicmd (main)
+= a a vi-cmd-mode vicmd (zle-line-pre-redraw) $'x' 0
+= b b vi-cmd-mode vicmd (zle-line-pre-redraw)
+= c c vi-cmd-mode vicmd (zle-line-pre-redraw)
+= a a vi-cmd-mode vicmd () $'print three' 10
+= b b vi-cmd-mode vicmd ()
+= c c vi-cmd-mode vicmd ()
+= a a up-line-or-history vicmd (zle-line-pre-redraw) $'print three' 10
+= b b up-line-or-history vicmd (zle-line-pre-redraw)
+= c c up-line-or-history vicmd (zle-line-pre-redraw)
+= a a up-line-or-history main (vicmd) $'print three' 10
+= b b up-line-or-history main (vicmd)
+= c c up-line-or-history main (vicmd)
+= a a vi-insert main (zle-line-pre-redraw) $'print three' 10
+= b b vi-insert main (zle-line-pre-redraw)
+= c c vi-insert main (zle-line-pre-redraw)
+= a a vi-insert main () $'print three' 10
+= b b vi-insert main ()
+= c c vi-insert main ()
+= a a zle-isearch-update main (zle-line-pre-redraw) $'print three' 10
+= b b zle-isearch-update main (zle-line-pre-redraw)
+= c c zle-isearch-update main (zle-line-pre-redraw)
+= a a zle-isearch-update main () $'print three' 11
+= b b zle-isearch-update main ()
+= c c zle-isearch-update main ()
+= a a zle-history-line-set main () $'print three' 6
+= b b zle-history-line-set main ()
+= c c zle-history-line-set main ()
+= a a zle-isearch-update main (zle-line-pre-redraw) $'print three' 6
+= b b zle-isearch-update main (zle-line-pre-redraw)
+= c c zle-isearch-update main (zle-line-pre-redraw)
+= a a zle-isearch-update main () $'echo two' 8
+= b b zle-isearch-update main ()
+= c c zle-isearch-update main ()
+= a a zle-history-line-set main () $'echo two' 5
+= b b zle-history-line-set main ()
+= c c zle-history-line-set main ()
+= a a zle-isearch-update main (zle-line-pre-redraw) $'echo two' 5
+= b b zle-isearch-update main (zle-line-pre-redraw)
+= c c zle-isearch-update main (zle-line-pre-redraw)
+= a a zle-isearch-update main () $'echo two' 5
+= b b zle-isearch-update main ()
+= c c zle-isearch-update main ()
+= a a zle-isearch-exit main (zle-line-pre-redraw) $'echo two' 5
+= b b zle-isearch-exit main (zle-line-pre-redraw)
+= c c zle-isearch-exit main (zle-line-pre-redraw)
+= a a history-incremental-search-backward main (zle-line-pre-redraw) $'echo two' 5
+= b b history-incremental-search-backward main (zle-line-pre-redraw)
+= c c history-incremental-search-backward main (zle-line-pre-redraw)
+= a a history-incremental-search-backward main () $'echo two' 5
+= b b history-incremental-search-backward main ()
+= c c history-incremental-search-backward main ()
+= a a zle-line-finish main () $'' 0
+= b b zle-line-finish main ()
+= c c zle-line-finish main ()
+= a a self-insert main (zle-line-pre-redraw) $':' 1
+= b b self-insert main (zle-line-pre-redraw)
+= c c self-insert main (zle-line-pre-redraw)
+
+# hook widgets and one that was there
+: bindkey -v; autoload -Uz add-zle-hook-widget; zle-keymap-select() { note "old $WIDGET $LASTWIDGET ($*)" }; zle -N zle-keymap-select; b() { note "b $WIDGET $LASTWIDGET ($*)" }
+: add-zle-hook-widget keymap-select b; note $? ${widgets[zle-keymap-select]}; add-zle-hook-widget -L >>$OUT; zle -lL >>$OUT
+> \e
+> 3i
+> \e
+= old zle-keymap-select accept-line (main)
+= b b accept-line (main)
+= old zle-keymap-select digit-argument (vicmd)
+= b b digit-argument (vicmd)
+= old zle-keymap-select vi-insert (main)
+= b b vi-insert (main)
+
+# hook widgets removed
+: bindkey -v; autoload -Uz add-zle-hook-widget; a() { note a }; b() { note b }; c() { note c }; ca() { note ca }
+: for w in c a b ca; do add-zle-hook-widget keymap-select $w; done
+: d() { add-zle-hook-widget -d keymap-select a; note $?; add-zle-hook-widget -L >>$OUT; }; zle -N d; bindkey '^T' d; bindkey -a '^T' d
+: D() { add-zle-hook-widget -D keymap-select 'c*'; note $?; add-zle-hook-widget -L >>$OUT; }; zle -N D; bindkey '^Y' D; bindkey -a '^Y' D
+> \e
+> ^T
+> i
+> ^Y
+> \e
+= c
+= a
+= b
+= ca
+= 0
+= zstyle zle-keymap-select widgets 1:c 3:b 4:ca
+= c
+= b
+= ca
+= 0
+= zstyle zle-keymap-select widgets 3:b
+= b
+
+# a hook widget that fails keeps the next from running
+: bindkey -v; autoload -Uz add-zle-hook-widget; a() { note a; false }; b() { note b }; add-zle-hook-widget keymap-select a; add-zle-hook-widget keymap-select b
+> \e
+> i
+= a
+= a
+
+# hook widgets edit the line
+: bindkey -v; autoload -Uz add-zle-hook-widget; a() { LBUFFER+=x }; b() { note $BUFFER; zle backward-delete-char; zle -U y }; add-zle-hook-widget line-init a; add-zle-hook-widget line-init b
+> ^F
+> 1^F
+> ^M
+> ^F
+= x
+= snap self-insert main () $'y' 1 0
+= snap self-insert main () $'y1' 2 0
+= x
+= snap self-insert main () $'y' 1 0
+
+# context
+: bindkey -v; w() { note $CONTEXT ${(qqqq)BUFFER} ${(qqqq)PREBUFFER} }; zle -N w; bindkey '^T' w
+> (^M
+> ^T
+> x^M
+> ^T
+> )^M
+> ^T
+= cont $'' $'(\n'
+= cont $'' $'(\nx\n'
+= start $'' $''
