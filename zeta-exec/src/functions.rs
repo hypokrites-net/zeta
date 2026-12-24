@@ -1634,7 +1634,7 @@ impl Shell<'_> {
                         .iter()
                         .filter(|(name, function)| {
                             pattern.matches(name)
-                                && (!(preload || registering)
+                                && (!preload
                                     || matches!(function.kind, FunctionKind::Pending { .. }))
                         })
                         .map(|(name, _)| name.clone()),
@@ -1661,6 +1661,17 @@ impl Shell<'_> {
             }
             return Ok(pattern_status | i32::from(missing));
         }
+        if registering && patterned && flags.contains(['U', 'k', 'z']) {
+            // The flags go to the functions that wait to be loaded.
+            for name in args {
+                if let Some(FunctionKind::Pending { .. }) =
+                    self.functions.get(name).map(|f| &f.kind)
+                {
+                    self.register_autoload(name, None, &flags, fds)?;
+                }
+            }
+            return Ok(pattern_status);
+        }
         if !registering || (patterned || args.is_empty()) && !flags.contains('X') && !preload {
             let mut names: Vec<_> = if args.is_empty() && !patterned {
                 self.functions.keys().cloned().collect()
@@ -1677,7 +1688,7 @@ impl Shell<'_> {
                     status = 1;
                     continue;
                 };
-                if registering && !matches!(f.kind, FunctionKind::Pending { .. })
+                if registering && !patterned && !matches!(f.kind, FunctionKind::Pending { .. })
                     || flags.contains('t') && !f.trace.nested
                     || flags.contains('T') && !f.trace.local
                     || flags.contains('W') && !f.trace.warn_nested

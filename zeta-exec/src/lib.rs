@@ -1191,6 +1191,7 @@ fn condition_word<'a>(cond: &Condition<'a>) -> Option<&'a str> {
 /// the operator, to an empty text and to the number 0.
 fn condition_after_error(cond: &Condition<'_>) -> bool {
     match cond {
+        Condition::Not(inner) => !condition_after_error(inner),
         Condition::Prefix { operator, .. } => *operator == "-z",
         Condition::Binary { operator, .. } => {
             matches!(*operator, "-eq" | "-le" | "-ge" | "!=")
@@ -2750,6 +2751,10 @@ impl<'a> Shell<'a> {
                     .then(|| b":".to_vec());
                 if let Some(command) = shnull.or(readcmd).or(nullcmd) {
                     prepared.words.push(command);
+                } else {
+                    let reads = matches!(cmd.redirections.as_slice(), [r] if r.operator == "<");
+                    let name = if reads { "READNULLCMD" } else { "NULLCMD" };
+                    prepared.nullcmd_arg = self.get(name).map(Data::scalar);
                 }
             }
             // The trace goes to the standard error that the command replaces.
@@ -4404,6 +4409,12 @@ impl<'a> Shell<'a> {
         mut environment: platform::Environment,
         launch: platform::Launch<'_>,
     ) -> Result<platform::Child> {
+        if name.is_empty() {
+            return Err(Fault {
+                code: 126,
+                ..Fault::error("permission denied: ")
+            });
+        }
         let native = word::native(name).map_err(|_| word::command_not_found(name))?;
         let argv = args
             .iter()

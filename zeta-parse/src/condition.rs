@@ -65,6 +65,9 @@ impl<'a> Parser<'a> {
             }
             return Ok(Condition::Word(first.raw));
         }
+        if first.raw.starts_with('-') && first.raw.len() > 1 && self.keyword(op.syntax()) == "!" {
+            return Err(self.unexpected(op));
+        }
         self.pop(Cond)?;
         while self.eat(Pattern, "\n")? {}
         let right = self.peek(Pattern)?;

@@ -73,10 +73,7 @@ impl Number {
     pub fn text(self) -> String {
         match self {
             Int(i) => i.to_string(),
-            Float(f) if f == f64::INFINITY => "Inf".into(),
-            Float(f) if f == f64::NEG_INFINITY => "-Inf".into(),
-            Float(f) if f.is_finite() && f.fract() == 0.0 => format!("{f}."),
-            Float(f) => f.to_string(),
+            Float(f) => format_float(f),
         }
     }
     /// The text of an expression with this value.
@@ -145,6 +142,94 @@ impl Number {
         })
     }
 }
+/// Format a floating-point arithmetic result as zsh's `convfloat` (digits 0):
+/// C's `%.17g`, plus a trailing `.` when the text has neither `.` nor `e`,
+/// and `Inf`, `-Inf`, `NaN` for non-finite values.
+fn format_float(f: f64) -> String {
+    use fmt::Write as _;
+
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f == f64::INFINITY {
+        return "Inf".into();
+    }
+    if f == f64::NEG_INFINITY {
+        return "-Inf".into();
+    }
+
+    struct StackBuf {
+        bytes: [u8; 32],
+        len: usize,
+    }
+    impl fmt::Write for StackBuf {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let end = self.len + s.len();
+            self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    let mut raw = StackBuf {
+        bytes: [0; 32],
+        len: 0,
+    };
+    let _ = write!(raw, "{f:.16e}");
+    let buf = &raw.bytes[..raw.len];
+
+    let (neg, rest) = match buf.strip_prefix(b"-") {
+        Some(tail) => (true, tail),
+        None => (false, buf),
+    };
+
+    // `rest` is `d.dddddddddddddddde<exp>`: 1 digit, '.', 16 digits, 'e', exponent.
+    let mut digits = [0u8; 17];
+    digits[0] = rest[0];
+    digits[1..17].copy_from_slice(&rest[2..18]);
+    let exp_str = std::str::from_utf8(&rest[19..]).expect("ASCII exponent");
+    let exp: i32 = exp_str.parse().expect("valid exponent");
+
+    let mut sig = 17;
+    while sig > 1 && digits[sig - 1] == b'0' {
+        sig -= 1;
+    }
+    let sig_str = std::str::from_utf8(&digits[..sig]).expect("ASCII digits");
+
+    let mut out = String::with_capacity(24);
+    if neg {
+        out.push('-');
+    }
+    if !(-4..17).contains(&exp) {
+        out.push_str(&sig_str[..1]);
+        if sig > 1 {
+            out.push('.');
+            out.push_str(&sig_str[1..]);
+        }
+        let _ = write!(out, "e{exp:+03}");
+    } else if exp < 0 {
+        out.push_str("0.");
+        for _ in 0..(-exp - 1) {
+            out.push('0');
+        }
+        out.push_str(sig_str);
+    } else {
+        let int_digits = exp as usize + 1;
+        if int_digits < sig {
+            out.push_str(&sig_str[..int_digits]);
+            out.push('.');
+            out.push_str(&sig_str[int_digits..]);
+        } else {
+            out.push_str(sig_str);
+            for _ in sig..int_digits {
+                out.push('0');
+            }
+            out.push('.');
+        }
+    }
+    out
+}
+
 fn character_tail(text: &str) -> Option<&str> {
     text.strip_prefix("##").or_else(|| text.strip_prefix("#\\"))
 }
@@ -2042,5 +2127,89 @@ typeset -i16 jj=16
         assert_eq!(out, expected, "{err}");
         let (_, out, err) = super::without_trees(|| eval_at(script, dir.path()));
         assert_eq!(out, expected, "{err}");
+    }
+
+    #[test]
+    fn t1932_float_text_matches_zsh() {
+        use super::without_trees;
+
+        // Direct unit cases for format_float, recorded from zsh 5.9.3.
+        for (value, expected) in [
+            (0.1, "0.10000000000000001"),
+            (1.0 / 3.0, "0.33333333333333331"),
+            (2.80, "2.7999999999999998"),
+            (1.23456789, "1.2345678899999999"),
+            (1e-10, "1e-10"),
+            (1e-5, "1.0000000000000001e-05"),
+            (1.5e-5, "1.5e-05"),
+            (1e15, "1000000000000000."),
+            (1e16, "10000000000000000."),
+            (1e17, "1e+17"),
+            (2.0 / 3.0 * 1e20, "6.6666666666666664e+19"),
+            (1e300, "1.0000000000000001e+300"),
+            (5e-324, "4.9406564584124654e-324"),
+            (-0.0, "-0."),
+            (0.0, "0."),
+            (3.0, "3."),
+            (0.5, "0.5"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (f64::INFINITY, "Inf"),
+            (f64::NEG_INFINITY, "-Inf"),
+            (f64::NAN, "NaN"),
+            (-f64::NAN, "NaN"),
+        ] {
+            assert_eq!(super::format_float(value), expected, "{value:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let both = |script: &str, expected: &str| {
+            let (_, out, err) = eval_at(script, dir.path());
+            assert_eq!(out, expected, "{script}: {err}");
+            assert!(err.is_empty(), "{script}: {err}");
+            let (_, out, err) = without_trees(|| eval_at(script, dir.path()));
+            assert_eq!(out, expected, "without_trees: {script}: {err}");
+            assert!(err.is_empty(), "without_trees: {script}: {err}");
+        };
+
+        // Loop exercises both the parser (first iteration) and the kept tree (later iterations).
+        for (expr, expected) in [
+            ("$((0.1))", "0.10000000000000001"),
+            ("$((1.0/3))", "0.33333333333333331"),
+            ("$((2.80))", "2.7999999999999998"),
+            ("$((1.23456789))", "1.2345678899999999"),
+            ("$((1e-10))", "1e-10"),
+            ("$((1e-5))", "1.0000000000000001e-05"),
+            ("$((1.5e-5))", "1.5e-05"),
+            ("$((1e15))", "1000000000000000."),
+            ("$((1e16))", "10000000000000000."),
+            ("$((1e17))", "1e+17"),
+            ("$((2.0/3*1e20))", "6.6666666666666664e+19"),
+            ("$((1e300))", "1.0000000000000001e+300"),
+            ("$((5e-324))", "4.9406564584124654e-324"),
+            ("$((-0.0))", "-0."),
+            ("$((3.0))", "3."),
+            ("$((0.5))", "0.5"),
+            ("$((0.1+0.2))", "0.30000000000000004"),
+            (r#""${$((0.7*3)):0:5}""#, "2.099"),
+            ("$((1.0/0))", "Inf"),
+            ("$((-1.0/0))", "-Inf"),
+            ("$((0.0/0.0))", "NaN"),
+            ("$(( [#16] 1.5 ))", "16#1"),
+            ("$(( [#_] 1234567.5 ))", "1_234_567.5"),
+        ] {
+            let script = format!("for k in 1 2 3; do print -r -- {expr}; done");
+            let expected = format!("{expected}\n{expected}\n{expected}\n");
+            both(&script, &expected);
+        }
+
+        // Unchanged parameter formats and math-function arguments.
+        both(
+            "(( y=1e-10 )); print -r -- $y
+             float f=0.1; typeset -E 3 e=0.1; typeset -F 2 g=0.1
+             print -r -- $f $e $g
+             show() { print -r -- $1; (( 1 )) }; functions -M show 1 1
+             for k in 1 2 3; do (( show(0.1) )); done",
+            "0.0000000001\n1.000000000e-01 1.00e-01 0.10\n0.10000000000000001\n0.10000000000000001\n0.10000000000000001\n",
+        );
     }
 }

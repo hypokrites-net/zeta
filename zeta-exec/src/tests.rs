@@ -20,6 +20,7 @@ mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;
 mod script_reading_differential;
+mod small_answers;
 mod special_types;
 
 #[test]
@@ -1888,7 +1889,7 @@ fn arithmetic_digit_groups_exclude_sign_radix_and_decimal_point() {
     expect(
         "setopt cbases; print $(( [#_] -1000000 )) $(( [#16_4] 65536*32768 )) $(( [#_2] -123.45678 )) $(( [##16_2] 65535 )) $(( [#_0] 1234 )) $(( 1000 ))",
         0,
-        "-1_000_000 0x8000_0000 -1_23.45_67_8 FF_FF 1234 1000\n",
+        "-1_000_000 0x8000_0000 -1_23.45_67_79_99_99_99_99 FF_FF 1234 1000\n",
     );
 }
 
@@ -6224,7 +6225,7 @@ fn completion_expansions_keep_ranges_pattern_quotes_and_variable_separators() {
 }
 
 #[test]
-fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
+fn matched_parameter_listing_preserves_types_and_shows_hidden_values() {
     expect(
         r#"
         zmodload zsh/parameter
@@ -6238,7 +6239,7 @@ fn matched_parameter_listing_preserves_types_and_honors_hidden_values() {
         list
     "#,
         0,
-        "array scalar-hideval scalar-local array-tied-special\nvals=( red blue )\n",
+        "array scalar-hideval scalar-local array-tied-special\nvals=( red blue )\nhidden_label=blue\n",
     );
 }
 
@@ -11711,4 +11712,53 @@ fn arithmetic_creates_fixed_point_floats() {
             "typeset -g -F q=3.5000000000\ntypeset -g -F r=2.2500000000\ntypeset -F s=0.3333333333\n0.3333333333\ntypeset -F t=100000000000000000000.0000000000\n100000000000000000000.0000000000\n"
         )
     );
+}
+
+#[test]
+fn negated_prefix_condition_and_bang_cases_match_zsh() {
+    let (status, out, err) = eval("[[ ! -prefix a ]]; print $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            0,
+            "",
+            "zsh:1: condition can only be used in completion function\n"
+        )
+    );
+    let (status, out, err) = eval("[[ -prefix a ]]; print $?");
+    assert_eq!(
+        (status.last, out.as_str(), err.as_str()),
+        (
+            1,
+            "",
+            "zsh:1: condition can only be used in completion function\n"
+        )
+    );
+    for (source, expected) in [
+        ("[[ -z '!' ]]", 1),
+        (r"[[ -z \! ]]", 1),
+        ("[[ a = ! ]]", 1),
+        ("[[ ! -z a ]]", 0),
+        ("[ -z ! ]", 1),
+        ("test -n !", 0),
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (expected, "", ""),
+            "{source}"
+        );
+    }
+    for source in [
+        "if [[ a = a ]] { print a } else { print b }",
+        "if (true) { print a }\n",
+        "if { true } { print a }\n",
+    ] {
+        let (status, out, err) = eval(source);
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "a\n", ""),
+            "{source}"
+        );
+    }
 }

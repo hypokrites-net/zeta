@@ -714,6 +714,7 @@ pub(super) struct Prepared {
     declaration: Vec<Operand>,
     reserved_declaration: bool,
     pub(super) nullcmd: bool,
+    pub(super) nullcmd_arg: Option<Vec<u8>>,
     login: bool,
     pub(super) precommand: Option<&'static str>,
     /// Prefix assignments as xtrace shows them before the command's own line.
@@ -1896,6 +1897,7 @@ impl Shell<'_> {
             declaration,
             reserved_declaration,
             nullcmd: parts.is_empty(),
+            nullcmd_arg: None,
             precommand,
             login,
             generate,
@@ -2173,7 +2175,8 @@ impl Shell<'_> {
                 Operand::Assign(_) => None,
             })
             .last()
-            .or_else(|| cmd.words.last());
+            .or_else(|| cmd.words.last())
+            .or(cmd.nullcmd_arg.as_ref());
         if let Some(last) = last {
             self.previous_arg.clone_from(last);
         }
@@ -2252,7 +2255,6 @@ impl Shell<'_> {
             if table.readonly {
                 return Ok(());
             }
-            p.hide_special = true;
             p.unset = true;
         } else if p.hide_special
             && !params::readonly_special(name)
@@ -2516,9 +2518,6 @@ impl Shell<'_> {
                     }
                     continue;
                 }
-                if !declarations && !attributes.is_empty() && self.table_parameter(name).is_some() {
-                    continue;
-                }
                 if declarations && self.omits_printed_special(name) {
                     continue;
                 }
@@ -2526,18 +2525,14 @@ impl Shell<'_> {
                 if p.unset && (p.is_unset_special(name) || p.hide_special && !p.declared) {
                     continue;
                 }
-                if declarations {
-                    if kind == "export" && !p.exported
-                        || kind == "readonly" && !p.readonly
-                        || flags.contains('x') && !p.exported
-                        || flags.contains('r') && !p.readonly
-                        || flags.contains('n') && p.reference_depth.is_none()
-                    {
+                if !attributes.is_empty() {
+                    // The type of some parameters is known only with their value.
+                    self.populate_listing_value(name, &mut p);
+                    if !attributes.chars().any(|flag| p.has_attribute(flag)) {
                         continue;
                     }
-                    if !attributes.is_empty() && !names_only {
-                        self.populate_listing_value(name, &mut p);
-                    }
+                }
+                if declarations {
                     if posix_listing {
                         if match p.data {
                             Data::Array(_) => !flags.contains('a'),
@@ -2559,15 +2554,12 @@ impl Shell<'_> {
                         )?;
                     }
                 } else if !attributes.is_empty() {
-                    if p.unset && p.reference_depth.is_none()
-                        || !attributes.chars().any(|flag| p.has_attribute(flag))
-                    {
+                    if p.unset && p.reference_depth.is_none() {
                         continue;
                     }
                     if names_only {
                         writeln!(out, "{quoted}")?;
                     } else {
-                        self.populate_listing_value(name, &mut p);
                         out.write_all(&p.assignment_text(&quoted, false, false))?;
                         writeln!(out)?;
                     }
@@ -2609,8 +2601,7 @@ impl Shell<'_> {
                         }
                         continue;
                     }
-                    let mut p = self.listed_parameter(name, remove != "m");
-                    p.hide_special |= self.table_parameter(name).is_some();
+                    let p = self.listed_parameter(name, remove != "m");
                     if p.unset && !(remove == "m" && p.declared) {
                         continue;
                     }
@@ -2619,7 +2610,7 @@ impl Shell<'_> {
                         let description = p.type_description(name, local);
                         let attributes = description.strip_suffix(name).unwrap_or("");
                         writeln!(out, "{attributes}{quoted}")?;
-                    } else if !p.hide_value {
+                    } else {
                         out.write_all(&listed_assignment(&p, &quoted))?;
                         out.write_all(b"\n")?;
                     }
@@ -2807,6 +2798,20 @@ impl Shell<'_> {
                 if pattern_declaration || flags.contains('p') {
                     continue;
                 }
+                if value.is_none()
+                    && flags.is_empty()
+                    && remove.is_empty()
+                    && matches!(kind, "typeset" | "local")
+                    && self
+                        .scopes
+                        .last()
+                        .is_none_or(|scope| scope.contains_key(name))
+                {
+                    if !self.options.contains_id(opt!("typesetsilent")) {
+                        writeln!(platform::file(fds, 1)?, "{name}")?;
+                    }
+                    continue;
+                }
             }
             if flags.contains('p') {
                 if self
@@ -2820,7 +2825,9 @@ impl Shell<'_> {
                     && !self.has_listed_parameter(name)
                     && self.get(name).is_none()
                 {
-                    if self.scopes.iter().any(|scope| scope.contains_key(name)) {
+                    if self.scopes.iter().any(|scope| scope.contains_key(name))
+                        || params::special_type(name).is_some()
+                    {
                         continue;
                     }
                     status = self.report_at(
@@ -7721,6 +7728,61 @@ mod tests {
                 "",
                 "zsh:typeset:1: aliases: can't change type of autoloaded parameter\n"
             )
+        );
+    }
+
+    #[test]
+    fn loaded_module_and_unset_special_parameter_listings() {
+        let (status, out, err) = fresh_listing(
+            "zmodload zsh/parameter; typeset +m 'al*'; typeset -p aliases; \
+             print -- $parameters[aliases] ${(t)aliases}",
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (
+                0,
+                "association aliases\ntypeset -A aliases\n\
+                 association-hide-hideval-special association-hide-hideval-special\n",
+                ""
+            )
+        );
+
+        let (status, out, err) = fresh_listing(
+            "zmodload zsh/parameter; typeset -A foo=(a b) bar=(c d); typeset -H bar; \
+             typeset -A | while read -r line; do [[ $line = (foo|bar|options|dirstack)* ]] && print -r -- $line; done; \
+             typeset -m 'ba?'; typeset -pA | while read -r _ _ name _; do print -rn -- \"$name \"; done",
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (
+                0,
+                "bar\nfoo=( [a]=b )\noptions\nbar=( [c]=d )\n\
+                 aliases bar commands dis_aliases dis_functions dis_galiases dis_saliases \
+                 foo=( functions galiases nameddirs options saliases ",
+                ""
+            )
+        );
+
+        let (status, out, err) = fresh_listing(
+            "zmodload zsh/langinfo; typeset +A | while read -r n; do print -rn -- $n; done",
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "langinfo", "")
+        );
+
+        let (status, out, err) =
+            fresh_listing("typeset aliases; print $?; zmodload -e zsh/parameter; print $?");
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "aliases\n0\n1\n", "")
+        );
+
+        let (status, out, err) =
+            fresh_listing("typeset -p ERRNO; print $? ${+ERRNO}; ERRNO=3; typeset -p ERRNO");
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "0 0\ntypeset -i10 ERRNO=3\n", "")
         );
     }
 

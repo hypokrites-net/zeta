@@ -9,7 +9,10 @@ impl<'a> Parser<'a> {
         self.expect(Command, "if")?;
         loop {
             let condition = self.list(&["then"])?;
-            let braced = self.peek(Command)?.raw == "{";
+            let plain_brace = self
+                .last
+                .is_some_and(|t| matches!(self.keyword(t.syntax()), "fi" | "done"));
+            let braced = !plain_brace && self.peek(Command)?.raw == "{";
             let body = if self.eat(Command, "then")? {
                 self.list(&[
                     "elif", "else", "fi", ";;", ";&", ";|", "&&", "||", "|", "|&",
@@ -20,7 +23,7 @@ impl<'a> Parser<'a> {
                 if self.peek(Command)?.kind == Kind::End {
                     return Err(self.command_error()?);
                 }
-                branches.push((condition, self.short_body()?));
+                branches.push((condition, self.short_body(plain_brace)?));
                 break;
             } else {
                 return Err(self.command_error()?);
@@ -59,20 +62,25 @@ impl<'a> Parser<'a> {
             otherwise,
         })
     }
-    fn loop_body(&mut self, foreach: bool, short_repeat: bool) -> Result<List<'a>> {
+    fn loop_body(
+        &mut self,
+        foreach: bool,
+        short_repeat: bool,
+        plain_brace: bool,
+    ) -> Result<List<'a>> {
         self.separators()?;
         if self.eat(Command, "do")? {
             let body = self.list(&["done"])?;
             self.expect(Command, "done")?;
             Ok(body)
-        } else if self.peek(Command)?.raw == "{" {
+        } else if !plain_brace && self.peek(Command)?.raw == "{" {
             self.braces()
         } else if foreach || self.lex.options.csh_junkie_loops {
             let body = self.list(&["end"])?;
             self.expect(Command, "end")?;
             Ok(body)
         } else if self.lex.options.short_loops || short_repeat {
-            self.short_body()
+            self.short_body(plain_brace)
         } else {
             Err(self.command_error()?)
         }
@@ -85,10 +93,13 @@ impl<'a> Parser<'a> {
             &["do"]
         };
         let condition = self.list(stops)?;
+        let plain_brace = self
+            .last
+            .is_some_and(|t| matches!(self.keyword(t.syntax()), "fi" | "done"));
         Ok(Form::While {
             until,
             condition,
-            body: self.loop_body(false, false)?,
+            body: self.loop_body(false, false, plain_brace)?,
         })
     }
     pub(super) fn repeat(&mut self) -> Result<Form<'a>> {
@@ -96,7 +107,7 @@ impl<'a> Parser<'a> {
         let count = self.word(Argument)?;
         Ok(Form::Repeat {
             count,
-            body: self.loop_body(false, self.lex.options.short_repeat)?,
+            body: self.loop_body(false, self.lex.options.short_repeat, false)?,
         })
     }
     pub(super) fn for_loop(&mut self) -> Result<Form<'a>> {
@@ -107,7 +118,7 @@ impl<'a> Parser<'a> {
             self.last = Some(token);
             return Ok(Form::For {
                 header: Iteration::Arithmetic(clauses),
-                body: self.loop_body(false, false)?,
+                body: self.loop_body(false, false, false)?,
             });
         }
         let encoding = self.lex.encoding;
@@ -146,7 +157,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let body = self.loop_body(keyword == "foreach", false)?;
+        let body = self.loop_body(keyword == "foreach", false, false)?;
         if keyword == "select" {
             Ok(Form::Select {
                 name: first.raw,
