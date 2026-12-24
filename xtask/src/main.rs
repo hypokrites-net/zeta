@@ -149,22 +149,17 @@ fn terminals(compare: bool) -> io::Result<bool> {
     };
     let mut ok = true;
     for case in two_terminals::CASES {
-        let result = two_terminals::run(&shell, case);
-        let known = compare && case.differs;
-        println!(
-            "{}: {}",
-            case.name,
-            match &result {
-                Ok(()) => "ok",
-                Err(_) if known => "differs, as documented",
-                Err(_) => "FAILED",
+        if compare && case.differs {
+            // It could leave zsh waiting for what never comes.
+            println!("{}: not run, zsh differs as documented", case.name);
+            continue;
+        }
+        match two_terminals::run(&shell, case) {
+            Ok(()) => println!("{}: ok", case.name),
+            Err(error) => {
+                println!("{}: FAILED\n{error}", case.name);
+                ok = false;
             }
-        );
-        if let Err(error) = result
-            && !known
-        {
-            println!("{error}");
-            ok = false;
         }
     }
     Ok(ok)

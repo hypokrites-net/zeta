@@ -49,5 +49,6 @@ cases! {
     terminals_that_are_none
     a_script_in_a_file
     a_script_on_standard_input
+    a_signal_for_the_first_shells_group
     many_copies_of_a_busy_shell
 }

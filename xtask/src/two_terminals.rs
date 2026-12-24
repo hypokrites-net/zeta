@@ -412,6 +412,26 @@ W end.second
         ..CASE
     },
     Case {
+        name: "a_signal_for_the_first_shells_group",
+        // It comes right after each fork, when the copy may not have left yet.
+        steps: &[
+            First("trap '(( $! )) || : > caught' INT"),
+            First(
+                "for i in {1..25}; do clone /dev/null; (( $! )) || { P $i; exit }; kill -INT 0; done; trap - INT; M done",
+            ),
+            Wait(&["done.first"]),
+            First(
+                "n=0; until [[ $(wc -l < second) -ge 25 ]] || (( n++ > 99 )); do sleep .05; done; M end",
+            ),
+            Wait(&["end.first"]),
+        ],
+        second: "*",
+        files: &[("caught", None)],
+        // zsh does not hold such a signal back from the copy.
+        differs: true,
+        ..CASE
+    },
+    Case {
         name: "many_copies_of_a_busy_shell",
         steps: &[
             // PATH is scanned in the background while the first line is typed.
@@ -419,7 +439,9 @@ W end.second
                 r#"rehash; for i in {1..25}; do clone /dev/null; (( $! )) || { P $i; exit }; done; M done"#,
             ),
             Wait(&["done.first"]),
-            First("until [[ $(wc -l < second) -ge 25 ]]; do sleep .05; done; M end"),
+            First(
+                "n=0; until [[ $(wc -l < second) -ge 25 ]] || (( n++ > 99 )); do sleep .05; done; M end",
+            ),
             Wait(&["end.first"]),
             First("print -l $(sort -n second) > sorted; P ${$(<sorted)[1]} ${$(<sorted)[25]}"),
         ],
@@ -563,7 +585,8 @@ pub fn run(shell: &Path, case: &Case) -> io::Result<()> {
             found
         };
         if found.as_deref() != *want && *want != Some("*") {
-            wrong.push(format!("{name}: {found:?}\n  where zsh has: {want:?}"));
+            let who = if case.differs { "zeta" } else { "zsh" };
+            wrong.push(format!("{name}: {found:?}\n  where {who} has: {want:?}"));
         }
     }
     if wrong.is_empty() {
