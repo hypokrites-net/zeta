@@ -513,7 +513,7 @@ impl Shell<'_> {
                 writeln!(
                     platform::file(fds, 2)?,
                     "{}:{line}: {}",
-                    self.name,
+                    nice_text(self.name),
                     error.message
                 )?;
                 return Ok(1);
@@ -529,7 +529,7 @@ impl Shell<'_> {
         self.run_trap(sig, fds, false)
     }
 
-    fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
+    pub(super) fn run_trap(&mut self, sig: &str, fds: &Descriptors, queued: bool) -> bool {
         if matches!(sig, "KILL" | "STOP")
             || self.replaced
             // An error that unwinds the shell takes its EXIT traps along.

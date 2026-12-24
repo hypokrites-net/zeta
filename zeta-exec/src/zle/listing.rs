@@ -35,10 +35,12 @@ pub(super) struct Candidate {
 pub(super) fn quote_filename(value: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for (i, &c) in value.iter().enumerate() {
-        if c.is_ascii_whitespace()
-            || b"\\'\"`$*?[](){}|;&<>!#".contains(&c)
-            || i == 0 && b"~=".contains(&c)
-        {
+        if c.is_ascii_control() {
+            // A backslash and a newline together would be no text at all.
+            out.extend(crate::expansion::dollar_quote(&[c], false));
+            continue;
+        }
+        if c == b' ' || b"\\'\"`$*?[](){}|;&<>!#".contains(&c) || i == 0 && b"~=".contains(&c) {
             out.push(b'\\');
         }
         out.push(c);

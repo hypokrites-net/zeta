@@ -117,6 +117,7 @@ fn nearest<'n>(names: &'n BTreeSet<String>, typed: &str, dvorak: bool) -> Option
 
 fn confirm(fds: &Descriptors, old: &str, new: &str) -> io::Result<bool> {
     let mut input = platform::file(fds, 0)?;
+    let (old, new) = (zeta_lex::nice_text(old), zeta_lex::nice_text(new));
     write!(
         platform::file(fds, 2)?,
         "zsh: correct '{old}' to '{new}' [yn]? "

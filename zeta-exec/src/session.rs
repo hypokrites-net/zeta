@@ -1405,7 +1405,8 @@ impl SessionOptions {
         let missing = || {
             let executable = word::directory_bytes(Path::new(argv0));
             let executable = String::from_utf8_lossy(&executable);
-            (127, format!("{executable}: can't open input file: {name}"))
+            let message = format!("{executable}: can't open input file: {name}");
+            (127, zeta_lex::nice_text(&message).into_owned())
         };
         let path = if state.options.contains_id(opt!("pathscript")) {
             state.variables.get("PATH").map_or_else(
@@ -1596,7 +1597,7 @@ impl SessionOptions {
                     Err(error) => error.diagnostic(name, input.0, true),
                 }
             }
-            Err(error) => format!("{name}:1: {}", error.message),
+            Err(error) => zeta_lex::nice_text(&format!("{name}:1: {}", error.message)).into_owned(),
         };
         if let Ok(mut err) = platform::file(&fds, 2) {
             let _ = writeln!(err, "{failure}");

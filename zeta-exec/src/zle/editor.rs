@@ -14,6 +14,7 @@ mod words;
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
+    time::Instant,
 };
 
 #[derive(Clone, Default)]
@@ -171,6 +172,12 @@ pub(crate) struct Editor {
     pub(super) ignore_eof: bool,
     /// IGNORE_EOF answered the end-of-file key with its message.
     pub(super) eof_refused: bool,
+    /// When TMOUT runs out, if it is set.
+    pub(super) alarm: Option<Instant>,
+    /// The last key, or the start of the line.
+    pub(super) last_key: Instant,
+    /// TMOUT ended the shell.
+    pub(super) timed_out: bool,
     pub(super) memory: Memory,
     pub(super) pending: Option<String>,
     pub(super) search: Option<Search>,
@@ -346,6 +353,9 @@ impl Editor {
             combining: false,
             ignore_eof: false,
             eof_refused: false,
+            alarm: None,
+            last_key: Instant::now(),
+            timed_out: false,
             memory,
             pending: None,
             search: None,
@@ -390,6 +400,11 @@ impl Editor {
             remaining_lines: 0,
             dispatch: Dispatch::Key,
             bell_requested: false,
+        }
+    }
+    pub(crate) fn key_arrived(&mut self) {
+        if self.alarm.is_some() {
+            self.last_key = Instant::now();
         }
     }
     pub(super) fn remember(&mut self, old: Line) {

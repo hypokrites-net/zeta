@@ -9,7 +9,8 @@ use super::*;
 pub(super) struct Event {
     when: i64,
     command: Vec<u8>,
-    /// `-o` is recorded and printed ahead of the command text.
+    /// `-o`: the line editor clears the line before the command and draws it
+    /// again afterwards.
     original: bool,
 }
 
@@ -224,21 +225,33 @@ impl Shell<'_> {
         Some(when)
     }
 
+    pub(super) fn schedule_due(&self) -> bool {
+        self.sched_events
+            .first()
+            .is_some_and(|event| event.when <= self.wall_secs())
+            && self.modules.loaded.contains_key("zsh/sched")
+    }
+
+    /// Run the commands whose time has come. They leave `$?` alone, and a
+    /// `return` or an error in one ends that one only.
     pub(super) fn run_schedules(&mut self, fds: &Descriptors) {
-        if !self.modules.loaded.contains_key("zsh/sched") {
-            return;
-        }
-        let now = self.wall_secs();
-        while self.jump.is_none()
-            && self
-                .sched_events
-                .first()
-                .is_some_and(|event| event.when <= now)
-        {
+        let status = self.last;
+        let pipeline = self.pipeline.clone();
+        while self.jump.is_none() && self.schedule_due() {
             let event = self.sched_events.remove(0);
+            if event.original && self.editor.is_some() {
+                let _ = self.zle_command(&[b"-I".to_vec()], fds);
+            }
             if let Err(error) = self.evaluate(&event.command, "sched", fds) {
                 self.report(error, fds, None);
             }
+            if self.jump.is_some_and(|jump| !jump.exits()) {
+                self.jump = None;
+            }
+        }
+        if self.jump.is_none() {
+            self.last = status;
+            self.pipeline = pipeline;
         }
     }
 

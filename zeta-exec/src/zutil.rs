@@ -409,7 +409,7 @@ impl Shell<'_> {
     }
 
     fn named_option_error(&self, fds: &Descriptors, prog: &str, message: &str) -> Result<i32> {
-        writeln!(platform::file(fds, 2)?, "{prog}: {message}")?;
+        writeln!(platform::file(fds, 2)?, "{prog}: {}", nice_text(message))?;
         Ok(1)
     }
 

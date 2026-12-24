@@ -679,7 +679,10 @@ fn spawn_child(
             if let Some(cmd) = interpreter {
                 error = cmd.launch_error(error);
             }
-            let message = format!("{}: {}\n", path.to_string_lossy(), error);
+            let message = format!(
+                "{}: {error}\n",
+                zeta_lex::nice_text(&path.to_string_lossy())
+            );
             libc::write(2, message.as_ptr().cast(), message.len());
             libc::_exit(if error.kind() == io::ErrorKind::NotFound {
                 127

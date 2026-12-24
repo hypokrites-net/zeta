@@ -1263,6 +1263,27 @@ struct Context {
     array: Option<String>,
     /// The end of `prefix` in the line.
     cursor: usize,
+    /// BANG_HIST: a `!` in double quotes calls the history.
+    bang: bool,
+}
+
+/// The text of a whole `$'...'` whose `$` has just been read.
+fn dollar_quoted(
+    chars: &mut std::iter::Peekable<impl Iterator<Item = char> + Clone>,
+) -> Option<String> {
+    let mut rest = chars.clone();
+    rest.next_if_eq(&'\'')?;
+    let mut text = String::new();
+    loop {
+        match rest.next()? {
+            '\'' => break,
+            '\\' => text.extend(['\\', rest.next()?]),
+            c => text.push(c),
+        }
+    }
+    *chars = rest;
+    let bytes = zeta_lex::heredoc::dollar_quoted_bytes(&text, SourceEncoding::Utf8);
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn unquote(chars: &[char], native_paths: bool) -> String {
@@ -1274,6 +1295,11 @@ fn unquote(chars: &[char], native_paths: bool) -> String {
             quote = None;
         } else if quote.is_none() && matches!(c, '\'' | '"') {
             quote = Some(c);
+        } else if quote.is_none()
+            && c == '$'
+            && let Some(text) = dollar_quoted(&mut chars)
+        {
+            result.push_str(&text);
         } else if c == '\\'
             && quote != Some('\'')
             && chars.peek().is_some_and(|c| {
@@ -1447,6 +1473,7 @@ impl Context {
                 .filter(|(i, _)| *i == cmd_start + current)
                 .map(|(_, op)| op),
             array,
+            bang: false,
         }
     }
     /// Where the word ends that completion works on: a dynamic name not past
@@ -1506,11 +1533,15 @@ impl Context {
         match self.quote {
             Some('\'') => return s.replace('\'', "'\\''"),
             Some(_) => {
-                return s
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('$', "\\$")
-                    .replace('`', "\\`");
+                let special = |c| "\\\"$`".contains(c) || self.bang && c == '!';
+                let mut quoted = String::new();
+                for c in s.chars() {
+                    if special(c) {
+                        quoted.push('\\');
+                    }
+                    quoted.push(c);
+                }
+                return quoted;
             }
             None => {}
         }
@@ -1526,6 +1557,12 @@ impl Context {
         };
         let close = dynamic && body.ends_with(']');
         for c in body[..body.len() - usize::from(close)].chars() {
+            if c.is_control() {
+                // A backslash and a newline together would be no text at all.
+                let quoted = expansion::dollar_quote(c.encode_utf8(&mut [0; 4]).as_bytes(), false);
+                result.push_str(&String::from_utf8_lossy(&quoted));
+                continue;
+            }
             if c.is_whitespace()
                 || "'\"\\`*?[]{}()|;&<>!#".contains(c) && !(braced && matches!(c, '{' | '}'))
                 || c == '$' && !parameter
@@ -1600,6 +1637,7 @@ impl Shell<'_> {
                 ctx = Context::new(&line);
             }
         }
+        ctx.bang = self.options.contains("banghist");
         if !self.options.contains("completealiases") && self.options.contains("aliases") {
             self.expand_command_alias(&mut ctx);
         }
@@ -3690,6 +3728,48 @@ mod y01 {
         );
         // Typed escapes are removed before matching, braces included.
         assert_eq!(Context::new(&line("print a\\{b")).prefix, "a{b");
+    }
+
+    #[test]
+    fn an_inserted_name_names_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fds = Descriptors::new();
+        let mut session = Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+        let sh = &mut session.shell;
+        for name in [
+            "q\nnl",
+            "\n",
+            "a\tb\r\x07\x1b[1mc\x7f\x01",
+            "7\x017\u{85}\u{a0}é",
+            "b!x!! $c `d` \"e\" 'f'",
+            "$'x' \\n",
+        ] {
+            for quote in ["", "'", "\""] {
+                let mut context = Context::new(&line(&format!("print {quote}")));
+                context.bang = true;
+                let word = context.render(name, false, true);
+                assert_eq!(word.contains("\\\n"), false, "{word:?}");
+                // History expansion takes the backslash before `!`.
+                let typed = if quote == "\"" {
+                    word.replace("\\!", "!")
+                } else {
+                    word.clone()
+                };
+                let values = sh.expand_words(&[&typed], &fds).unwrap();
+                assert_eq!(values, [name.as_bytes()], "{word:?}");
+                // Completion goes on from what it has inserted.
+                let again = Context::new(&line(&format!("print {word}")));
+                assert_eq!(again.prefix, name, "{word:?}");
+            }
+            let word = super::super::listing::quote_filename(name.as_bytes());
+            let word = String::from_utf8(word).unwrap();
+            let values = sh.expand_words(&[&word], &fds).unwrap();
+            assert_eq!(values, [name.as_bytes()], "{word:?}");
+        }
+        let mut double = Context::new(&line("print \""));
+        assert_eq!(double.render("a!", false, true), "\"a!\"");
+        double.bang = true;
+        assert_eq!(double.render("a!", false, true), "\"a\\!\"");
     }
 
     #[test]

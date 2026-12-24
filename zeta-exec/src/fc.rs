@@ -189,34 +189,6 @@ impl<'a> Flags<'a> {
     }
 }
 
-/// Control characters of a listed line as nicezputs of Src/utils.c shows them.
-pub(super) fn nice_line(line: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(line.len());
-    for chunk in line.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            match c {
-                '\n' => out.extend_from_slice(b"\\n"),
-                '\t' => out.extend_from_slice(b"\\t"),
-                '\0'..'\x20' => out.extend_from_slice(&[b'^', c as u8 + 0x40]),
-                '\x7f' => out.extend_from_slice(b"^?"),
-                '\u{80}'..='\u{9f}' => {
-                    out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
-                }
-                _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-            }
-        }
-        for &b in chunk.invalid() {
-            out.extend_from_slice(b"\\M-");
-            match b & 0x7f {
-                c @ 0..0x20 => out.extend_from_slice(&[b'^', c + 0x40]),
-                0x7f => out.extend_from_slice(b"^?"),
-                c => out.push(c),
-            }
-        }
-    }
-    out
-}
-
 fn local_stamp(start: u64, flags: &Flags) -> Option<String> {
     let (year, month, day, hour, min) = platform::local_date(start)?;
     let date = if flags.has(b'i') {
@@ -529,7 +501,7 @@ impl Shell<'_> {
                 if flags.has(b'D') {
                     write!(out, "{}:{:02}  ", e.elapsed / 60, e.elapsed % 60)?;
                 }
-                out.write_all(&nice_line(&line))?;
+                out.write_all(&zeta_lex::nice_line(&line))?;
                 writeln!(out)?;
             } else {
                 commands.push(line);

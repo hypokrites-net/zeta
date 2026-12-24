@@ -376,7 +376,7 @@ impl Editor {
                             ' ' => "SPC".into(),
                             '\t' => "TAB".into(),
                             '\n' => "LFD".into(),
-                            _ => c.to_string(),
+                            _ => zeta_lex::nice_text(&c.to_string()).into_owned(),
                         };
                         let code = u32::from(c);
                         format!("Char: {name} (0{code:o}, {code}, 0x{code:x})")
@@ -1118,7 +1118,7 @@ impl Editor {
                 return false;
             }
             _ => {
-                self.message = format!("No such widget `{w}'");
+                self.message = format!("No such widget `{}'", zeta_lex::nice_text(w));
                 return false;
             }
         }

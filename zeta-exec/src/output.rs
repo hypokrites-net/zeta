@@ -1078,7 +1078,7 @@ impl Shell<'_> {
                             shown.pop();
                             shown.extend(&text[..letter.unwrap_or(text.len().min(1))]);
                         }
-                        let shown = super::fc::nice_line(&shown);
+                        let shown = zeta_lex::nice_line(&shown);
                         return Err(Fault {
                             builtin: Some("printf"),
                             ..Fault::error(format!(
