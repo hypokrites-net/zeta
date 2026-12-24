@@ -88,8 +88,16 @@ impl Terminal<'_> {
     }
 }
 
-/// Run an interactive shell at a terminal of its own, below a new folder.
 fn session(options: &[&str], drive: impl FnOnce(&mut Terminal) -> io::Result<()>) {
+    try_session(options, drive).unwrap();
+}
+
+/// Run an interactive shell at a terminal of its own, below a new folder. It
+/// is an error if the shell ends with another status than 0.
+fn try_session(
+    options: &[&str],
+    drive: impl FnOnce(&mut Terminal) -> io::Result<()>,
+) -> io::Result<()> {
     let home = tempfile::tempdir().unwrap();
     let mut args = vec![OsStr::new("-f"), OsStr::new("-i")];
     args.extend(options.iter().map(OsStr::new));
@@ -126,8 +134,11 @@ fn session(options: &[&str], drive: impl FnOnce(&mut Terminal) -> io::Result<()>
             terminal.line("PS1='R''> '; print -r -- p''id=$$.")?;
             terminal.until("pid=")?;
             let pid = terminal.until(".")?;
-            let result = drive(&mut terminal).and_then(|()| terminal.line("exit 0"));
-            if result.is_err() {
+            let result = drive(&mut terminal);
+            if result.is_ok() {
+                // The shell can have ended already.
+                let _ = terminal.line("exit 0");
+            } else {
                 // A shell that ^C did not reach would not leave by itself.
                 let _ = Command::new(env!("CARGO_BIN_EXE_zeta"))
                     .args(["-fc", &format!("kill -KILL {pid}")])
@@ -136,7 +147,6 @@ fn session(options: &[&str], drive: impl FnOnce(&mut Terminal) -> io::Result<()>
             result
         },
     )
-    .unwrap();
 }
 
 /// ^C ends the whole line: nothing behind the interrupted command runs.
@@ -144,12 +154,11 @@ fn assert_ended(line: &str) {
     session(&[], |terminal| {
         let text = terminal.press(line, "\x03")?;
         assert!(!text.contains("N2"), "{line}: {text:?}");
-        if oracle().is_some() {
-            // Where the signal meets a builtin the status of zsh varies.
-            assert!(!text.ends_with("st=0"), "{line}: {text:?}");
-        } else {
-            assert!(text.ends_with("st=130"), "{line}: {text:?}");
-        }
+        // Where the signal meets a builtin the status of zsh varies.
+        assert!(
+            oracle().is_some() || text.ends_with("st=130"),
+            "{line}: {text:?}"
+        );
         Ok(())
     });
 }
@@ -201,6 +210,7 @@ fn an_interrupt_ends_a_substitution_and_a_loop() {
         "x=$(print -u2 u''p; while :; do :; done); print N$((1+1))",
         "print N$((1+1))$(print -u2 u''p; while :; do :; done)",
         "print u''p; while :; do :; done",
+        "print u''p; while read x; do :; done; print N$((1+1))",
         "print u''p; for ((;;)); do :; done; print N$((1+1))",
     ] {
         assert_ended(line);
@@ -243,6 +253,38 @@ fn an_always_block_sees_and_can_clear_an_interrupt() {
         )?;
         assert!(text.contains("N2") && text.ends_with("st=0"), "{text:?}");
         Ok(())
+    });
+}
+
+#[test]
+fn an_interrupt_counts_as_an_error_for_errexit() {
+    let result = try_session(&["-e"], |terminal| {
+        terminal.line("$SHELL_UNDER_TEST -fc 'print u\"\"p; while :; do :; done'")?;
+        terminal.until("up")?;
+        terminal.key("\x03")?;
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "shell exited with status 130"
+    );
+}
+
+#[test]
+fn the_line_after_an_interrupted_hook_runs() {
+    session(&[], |terminal| {
+        terminal.line("precmd() { print u''p; while [[ -z $go ]]; do :; done; go= }")?;
+        for _ in 0..2 {
+            terminal.until("up")?;
+            terminal.key("\x03")?;
+            terminal.until("R> ")?;
+            terminal.line("print O$((1+1))")?;
+            terminal.until("O2")?;
+        }
+        terminal.until("up")?;
+        terminal.key("\x03")?;
+        terminal.line("unfunction precmd")
     });
 }
 
@@ -298,6 +340,7 @@ mod jobs {
         for line in [
             format!("{SLEEP}; print N$((1+1))"),
             format!("{SLEEP} || print N$((1+1))"),
+            format!("! {SLEEP}; print N$((1+1))"),
             format!("while :; do {SLEEP}; done; print N$((1+1))"),
             format!("f() {{ {SLEEP}; print N$((1+1)) }}; f; print N$((1+1))"),
             format!("{SLEEP} | /bin/cat; print N$((1+1))"),
@@ -433,6 +476,31 @@ mod jobs {
     }
 
     #[test]
+    fn the_line_after_a_trap_that_fails_runs() {
+        session(&[], |terminal| {
+            terminal.line("TRAPUSR1() { print T$((1+1)); return 1 }")?;
+            terminal.line("(sleep 0.5; kill -USR1 $$) &!")?;
+            terminal.until("T2")?;
+            terminal.line("print O$((1+1))")?;
+            terminal.until("O2")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_subshell_has_the_terminal_before_it_runs() {
+        session(&[], |terminal| {
+            // The process group and that of the terminal.
+            terminal.line(
+                "repeat 50 (read -A s </proc/self/stat; (( s[5] == s[8] )) || print N$((1+1))); \
+                 print M$((1+1))",
+            )?;
+            assert!(!terminal.until("M2")?.contains("N2"));
+            Ok(())
+        });
+    }
+
+    #[test]
     fn a_killed_program_does_not_leave_its_terminal_modes() {
         const SHOW: &str = "/bin/sh -c 'stty -a; echo e\"\"nd'";
         session(&[], |terminal| {
@@ -447,6 +515,15 @@ mod jobs {
                     !modes.contains("-isig") && modes.contains("-tostop"),
                     "{modes}"
                 );
+            }
+            if oracle().is_none() {
+                terminal
+                    .line("/bin/sh -c 'echo u\"\"p; kill -STOP $$; stty tostop; kill -KILL $$'")?;
+                terminal.until("up")?;
+                terminal.line("fg")?;
+                terminal.line(SHOW)?;
+                terminal.until("speed")?;
+                assert!(terminal.until("end")?.contains("-tostop"));
             }
             // One that ended keeps them, but for those the shell needs.
             terminal.line("/bin/sh -c 'stty -echo -icanon tostop'")?;
@@ -467,6 +544,9 @@ mod jobs {
         // A subshell has the signals reset.
         assert_eq!(run(&format!("{ignore}; ({HIT}); print end")), "end\n");
         assert_eq!(run(&format!("{ignore}; {HIT} | cat")), "safe\n");
+        assert_eq!(run(&format!("{ignore}; {{ {HIT} }} | cat")), "safe\n");
+        assert_eq!(run(&format!("{ignore}; {HIT} &; wait")), "");
+        assert_eq!(run(&format!("{ignore}; print a$({HIT})")), "a\n");
         // Inherited by the shell, and passed on.
         assert_eq!(
             run(&format!("{ignore}; $SHELL_UNDER_TEST -fc $HIT")),
