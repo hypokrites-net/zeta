@@ -361,3 +361,9 @@ h1: e=|true 'p q'|true c|true c|true  x|e=|e= |true b|true x|true 'p  q'|g=|e= |
 h2: true 'p  q'|true a|true d|true c|true 'p  q'|e=|true a|true 'p  q'|
 in: true 'p q'|true a|true x|true c|true a|true c| true x|fc -l 1|
 is:    12  e= |   15  true 'p q'|   19  true a|   20  true c|   21  true x|
+
+rc:
+h1:
+h2:
+in: HISTSIZE=4; setopt histignorealldups|true a|print ${(kon)history}|true c|print ${(kon)history}|
+is: 1 2|2 4|

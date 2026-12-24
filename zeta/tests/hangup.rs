@@ -113,6 +113,14 @@ fn assert_gone(pid: &str) {
     });
 }
 
+/// Without the editor the system reads the line, and half of one is typed.
+#[test]
+fn a_closed_terminal_ends_a_shell_in_the_middle_of_a_line() {
+    let home = close_after("unsetopt zle", "print one >ready\rprint tw", "1");
+    assert_eq!(text(home.path(), "hist"), "print one >ready\n");
+    assert_eq!(text(home.path(), "log"), "trap\nhook 1\n");
+}
+
 /// Jobs in the background get HUP too, unless NO_HUP is set or the shell
 /// handles HUP itself.
 #[cfg(target_os = "linux")]

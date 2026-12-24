@@ -194,7 +194,7 @@ fn the_list_is_that_of_zsh_after_reading_repeated_lines() {
         );
         count += 1;
     }
-    assert_eq!(count, 60);
+    assert_eq!(count, 61);
 }
 
 /// `zshexit` and the functions of the array of that name. Answers of zsh 5.9.3.
