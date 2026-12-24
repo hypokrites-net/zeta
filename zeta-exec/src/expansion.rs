@@ -1,14 +1,17 @@
 // Follows zsh Src/subst.c (prefork, paramsubst and command substitution).
 // Paul Falstad's zsh notice applies. See LICENSE.md.
-use super::{own, subscript::Want, *};
+use super::{
+    bounds::{MEMORY, room},
+    own,
+    subscript::Want,
+    *,
+};
 use std::{
     io::Read,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-
-const CAPTURE_LIMIT: u64 = 64 << 20;
 
 // Windows cannot hand an arbitrary command a /dev/fd path. Keep a private
 // file open for reading and run the consumer after the command closes its
@@ -159,7 +162,7 @@ struct Capture {
     reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
 }
 impl Capture {
-    fn start(fds: &mut Descriptors, limit: u64) -> io::Result<Self> {
+    fn start(fds: &mut Descriptors, limit: usize) -> io::Result<Self> {
         let (mut input, output) = platform::pipe()?;
         let done = Arc::new(AtomicBool::new(false));
         let finished = done.clone();
@@ -188,7 +191,7 @@ impl Capture {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         result => result?,
                     };
-                    if bytes.len() as u64 + n as u64 > limit {
+                    if bytes.len() + n > limit || bytes.try_reserve(n).is_err() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "substitution output too large",
@@ -223,7 +226,7 @@ impl Drop for Capture {
 #[test]
 fn substitution_capture_drains_a_pipe_with_a_live_duplicate_and_rejects_excess() {
     let mut fds = Descriptors::new();
-    let capture = Capture::start(&mut fds, CAPTURE_LIMIT).unwrap();
+    let capture = Capture::start(&mut fds, MEMORY).unwrap();
     let payload = vec![b'X'; 128 << 10];
     platform::file(&fds, 1)
         .unwrap()
@@ -710,9 +713,6 @@ pub(super) enum PatternUse {
     },
 }
 
-const FIELD_BYTES: usize = 16 * 1024 * 1024;
-const FIELD_COUNT: usize = 100_000;
-
 #[derive(Default)]
 struct ParameterSyntax {
     nested: bool,
@@ -756,8 +756,7 @@ impl ParameterSyntax {
             });
         let active = (0..sep.len()).filter(|&i| pattern::subst_meta(sep, i));
         let count = active.clone().count().saturating_mul(separators);
-        let room = FIELD_BYTES.checked_sub(length).ok_or_else(too_large)?;
-        if count > room / size_of::<usize>() {
+        if !room(length.saturating_add(count.saturating_mul(size_of::<usize>()))) {
             return Err(too_large());
         }
         self.join_offsets.reserve(count);
@@ -805,7 +804,7 @@ enum Spread {
 #[derive(Clone, Default)]
 pub(super) struct Field {
     pub(super) bytes: Vec<u8>,
-    syntax: Vec<usize>,
+    pub(super) syntax: Vec<usize>,
     keep: bool,
 }
 impl Field {
@@ -818,10 +817,16 @@ impl Field {
             &self.bytes
         }
     }
+    /// What a word takes beside its text: itself and one allocation.
+    const OVERHEAD: usize = size_of::<Self>() + 32;
     fn size(&self) -> usize {
         self.bytes
             .len()
             .saturating_add(size_of_val(self.syntax.as_slice()))
+    }
+    /// Whether there is room for so many words of so many bytes.
+    fn fit(count: usize, bytes: usize) -> bool {
+        room(count.saturating_mul(Self::OVERHEAD).saturating_add(bytes))
     }
     fn total_size(fields: &[Self]) -> usize {
         fields.iter().map(Self::size).fold(0, usize::saturating_add)
@@ -931,9 +936,6 @@ impl Field {
                             if (multibyte || s.is_ascii())
                                 && let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>())
                             {
-                                if (lo as u32).abs_diff(hi as u32) > 100_000 {
-                                    return Err(Fault::error("brace expansion too large"));
-                                }
                                 let mut values: Vec<_> = (lo.min(hi)..=lo.max(hi))
                                     .map(|c| Field {
                                         // Control characters are the text
@@ -1092,9 +1094,7 @@ impl Field {
                 sh.options.contains_id(opt!("multibyte")),
                 sh.options.contains_id(opt!("printeightbit")),
             )? {
-                if pending.len() + out.len() + values.len() > FIELD_COUNT {
-                    return Err(Fault::error("brace expansion too large"));
-                }
+                let count = pending.len() + out.len() + values.len();
                 let before = field.part(0..open);
                 let after = field.part(close + 1..field.bytes.len());
                 // Replace this pending field with the complete batch before
@@ -1108,7 +1108,7 @@ impl Field {
                             .saturating_add(after.size())
                             .saturating_mul(values.len()),
                     );
-                if *used > FIELD_BYTES {
+                if !Field::fit(count, *used) {
                     return Err(Fault::error("brace expansion too large"));
                 }
                 for value in values.into_iter().rev() {
@@ -1146,7 +1146,7 @@ impl Field {
                 });
                 if let Some(path) = sh.file_prefix(&tail[..end], fds)? {
                     *used = used.saturating_sub(end).saturating_add(path.len());
-                    if *used > FIELD_BYTES {
+                    if !room(*used) {
                         return Err(Fault::error("file expansion too large"));
                     }
                     let syntax_start = self.syntax.partition_point(|&i| i < start);
@@ -1216,8 +1216,8 @@ fn brace_products_count_repeated_bytes_and_syntax() {
     let fds = Descriptors::new();
     let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     let sh = &mut session.shell;
-    for prefix in ["x".repeat(16384), ".".repeat(4096)] {
-        let raw = format!("{prefix}{{1..1024}}");
+    for prefix in ["x".repeat(1 << 20), ".".repeat(1 << 17)] {
+        let raw = format!("{prefix}{{1..1100}}");
         assert!(matches!(sh.fields(&raw, &fds, Mode::Argument),
             Err(e) if e.message == "brace expansion too large"));
     }
@@ -1234,13 +1234,13 @@ fn array_products_count_repeated_bytes_and_syntax() {
     let fds = Descriptors::new();
     let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
     let sh = &mut session.shell;
-    sh.assign("aa", Data::Array(vec![vec![b'x'; 16384]; 2]), false, &fds)
+    sh.assign("aa", Data::Array(vec![vec![b'x'; 1 << 20]; 2]), false, &fds)
         .unwrap();
     sh.assign("bb", Data::Array(vec![b"y".to_vec(); 512]), false, &fds)
         .unwrap();
     assert!(matches!(sh.fields("${^aa}${^bb}", &fds, Mode::Argument),
         Err(e) if e.message == "array expansion too large"));
-    sh.assign("aa", Data::Array(vec![vec![b'*'; 4096]; 2]), false, &fds)
+    sh.assign("aa", Data::Array(vec![vec![b'*'; 1 << 17]; 2]), false, &fds)
         .unwrap();
     assert!(matches!(sh.fields("${^~aa}${^bb}", &fds, Mode::Argument),
         Err(e) if e.message == "array expansion too large"));
@@ -1268,7 +1268,8 @@ fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>
         .find(|s| s.trim_start_matches('-').starts_with('0'))
         .map_or(0, |s| s.len());
     let steps = lo.abs_diff(hi) / stride.unsigned_abs();
-    if steps >= FIELD_COUNT as u64 || (steps as usize + 1).saturating_mul(width) > FIELD_BYTES {
+    let count = usize::try_from(steps).unwrap_or(usize::MAX);
+    if !Field::fit(count, count.saturating_mul(width.max(1))) {
         return Err(Fault::error("brace expansion too large"));
     }
     let delta = i128::from(stride).abs() * if lo > hi { -1 } else { 1 };
@@ -1734,7 +1735,9 @@ impl Shell<'_> {
         // The child would report what was forgotten here once more.
         self.math_notices(fds);
         let mut cloned = fds.clone();
-        let output = Capture::start(&mut cloned, CAPTURE_LIMIT)?;
+        // Nested substitutions can run out of descriptors and threads.
+        let output = Capture::start(&mut cloned, MEMORY)
+            .map_err(|error| Fault::too_deep(system_text(&error)))?;
         let mut child = self.subshell(false);
         child.eval_context.push("cmdsubst".into());
         let input_only = if code.trim_ascii_start().starts_with(b"<") {
@@ -1763,9 +1766,14 @@ impl Shell<'_> {
         })?;
         let status = child.last;
         self.substitution_status = Some(status);
+        let too_deep = child.jump == Some(Jump::TooDeep);
         drop(child);
         drop(cloned);
         let mut bytes = output.finish()?;
+        if too_deep {
+            // It has reported this. Its output is no value to go on with.
+            return Err(Fault::too_deep(""));
+        }
         while bytes.last() == Some(&b'\n') {
             bytes.pop();
         }
@@ -1777,19 +1785,13 @@ impl Shell<'_> {
         fds: &Descriptors,
         mode: Mode,
     ) -> Result<Vec<Field>> {
-        if self.expand_depth >= 64 {
-            return Err(Fault::error("substitution nested too deeply"));
-        }
         if matches!(mode, Mode::Argument | Mode::Scalar)
             && !raw.is_empty()
             && pattern::plain(raw.as_bytes())
         {
             return Ok(vec![Field::literal(raw.as_bytes().to_vec())]);
         }
-        self.expand_depth += 1;
-        let result = self.expand_inner(raw, fds, mode);
-        self.expand_depth -= 1;
-        result
+        self.nested_expansion(|shell| shell.expand_inner(raw, fds, mode))
     }
     fn file_prefix(&mut self, prefix: &[u8], fds: &Descriptors) -> Result<Option<Vec<u8>>> {
         let nomatch = self.options.contains_id(opt!("nomatch"));
@@ -1872,7 +1874,7 @@ impl Shell<'_> {
                     rewritten.push_str(std::str::from_utf8(&quoted).expect("quoted path is UTF-8"));
                     copied = start + end;
                     start = copied;
-                    if rewritten.len() > FIELD_BYTES {
+                    if !room(rewritten.len()) {
                         return Err(Fault::error("file expansion too large"));
                     }
                     continue;
@@ -1925,7 +1927,7 @@ impl Shell<'_> {
         } else {
             None
         };
-        let (fields, _) = self.word_fields(early.as_deref().unwrap_or(raw), fds, mode, 0)?;
+        let (fields, _) = self.word_fields(early.as_deref().unwrap_or(raw), fds, mode)?;
         if skip_files {
             return Ok(fields);
         }
@@ -1959,11 +1961,7 @@ impl Shell<'_> {
         raw: &str,
         fds: &Descriptors,
         mode: Mode,
-        depth: usize,
     ) -> Result<(Vec<Field>, usize)> {
-        if depth >= 64 {
-            return Err(Fault::error("array expansion nested too deeply"));
-        }
         let split_ifs = (mode == Mode::SplitOperand).then(|| {
             let ifs = self.ifs();
             zeta_parse::decode_source(&ifs).to_string()
@@ -2473,16 +2471,13 @@ impl Shell<'_> {
                 } else {
                     &raw[i..]
                 };
-                let (mut tails, attached) = self.word_fields(tail, fds, mode, depth + 1)?;
+                let (mut tails, attached) =
+                    self.nested_expansion(|shell| shell.word_fields(tail, fds, mode))?;
                 let rest = tails.split_off(attached);
                 let count = values.len().saturating_mul(tails.len());
-                if count
+                let total = count
                     .saturating_add(rest.len())
-                    .saturating_add(fields.len())
-                    > FIELD_COUNT
-                {
-                    return Err(Fault::error("array expansion too large"));
-                }
+                    .saturating_add(fields.len());
                 // Each prefix and value occurs once per attached tail. An
                 // active glob byte also allocates an offset in Field::syntax.
                 let mut size = Field::total_size(&fields)
@@ -2502,7 +2497,7 @@ impl Shell<'_> {
                         .saturating_add(offsets.saturating_mul(size_of::<usize>()));
                     size = size.saturating_add(item.saturating_mul(tails.len()));
                 }
-                if size > FIELD_BYTES {
+                if !Field::fit(total, size) {
                     return Err(Fault::error("array expansion too large"));
                 }
                 if tails.is_empty() {
@@ -2747,7 +2742,10 @@ impl Shell<'_> {
         };
         let mut redirected = fds.clone();
         let output = if capture {
-            Some(Capture::start(&mut redirected, CAPTURE_LIMIT)?)
+            Some(
+                Capture::start(&mut redirected, MEMORY)
+                    .map_err(|error| Fault::too_deep(system_text(&error)))?,
+            )
         } else {
             None
         };
@@ -2921,9 +2919,6 @@ impl Shell<'_> {
         syntax: &mut ParameterSyntax,
         after_brace: &str,
     ) -> Result<Data> {
-        if self.expand_depth >= 64 {
-            return Err(Fault::error("substitution nested too deeply"));
-        }
         if expr.starts_with(char::is_whitespace) || expr.starts_with(['|', '{']) {
             return self.nofork(expr, quoted, mode, fds);
         }
@@ -3239,19 +3234,18 @@ impl Shell<'_> {
         let command = expr.starts_with("$(");
         let nested = expr.starts_with("${");
         // Only a parameter, or the one that (P) names, can be tested.
-        let untested =
-            exists && !flags.contains('P') && (n == 0 || nested || command || quoted_nested);
+        let unnamed = n == 0 && renamed.is_none() && !nested && !command && !quoted_nested;
+        let untested = exists
+            && (unnamed || !flags.contains('P') && (n == 0 || nested || command || quoted_nested));
         if untested
             || (length || exists) && quoted_nested
             || n == 0
                 && (!nested
                     && !command
-                    && !expr.starts_with(":-")
-                    && !expr.starts_with(":|")
-                    && !expr.starts_with(":*")
-                    && unbraced_modifiers(expr) == 0
-                    && !(renamed.is_some()
-                        && (expr.is_empty() || expr.starts_with(|c| "+-:=%#?/[".contains(c)))))
+                    // No name at all is a parameter that is not set.
+                    && !expr.is_empty()
+                    && !expr.starts_with([':', '%', '/', '['])
+                    && !(renamed.is_some() && expr.starts_with(|c| "+-=#?".contains(c))))
         {
             return Err(Fault::error("bad substitution"));
         }
@@ -3438,7 +3432,6 @@ impl Shell<'_> {
                 })
             }
         } else if nested {
-            self.expand_depth += 1;
             let inner = &name[2..name.len() - 1];
             let mut inner_syntax = ParameterSyntax {
                 nested: true,
@@ -3446,15 +3439,16 @@ impl Shell<'_> {
                 cross: self.options.contains_id(opt!("rcexpandparam")),
                 ..Default::default()
             };
-            let result = self.parameter(
-                inner,
-                explicitly_quoted || quoted_nested,
-                Mode::Argument,
-                fds,
-                &mut inner_syntax,
-                "",
-            );
-            self.expand_depth -= 1;
+            let result = self.nested_expansion(|shell| {
+                shell.parameter(
+                    inner,
+                    explicitly_quoted || quoted_nested,
+                    Mode::Argument,
+                    fds,
+                    &mut inner_syntax,
+                    "",
+                )
+            });
             let result = match result {
                 Err(error) => self
                     .forgive(error, rest, false, &flags)
@@ -4602,7 +4596,7 @@ impl Shell<'_> {
                 .fold(sep.len().saturating_mul(separators), |n, item| {
                     n.saturating_add(item.len())
                 });
-            if joined_len > FIELD_BYTES {
+            if !room(joined_len) {
                 return Err(Fault::error("array expansion too large"));
             }
             if pattern_join && !splits {
@@ -5214,7 +5208,7 @@ impl Shell<'_> {
             word.push_str(&part[..end]);
             quote(&mut word, &part[end..]);
         }
-        Ok(self.word_fields(&word, fds, mode, 0)?.0)
+        Ok(self.word_fields(&word, fds, mode)?.0)
     }
 
     fn apply_modifiers(
@@ -5225,7 +5219,8 @@ impl Shell<'_> {
         active: Option<char>,
         fds: &Descriptors,
     ) -> Result<()> {
-        let mut budget = FIELD_BYTES;
+        let mut budget = values.iter().map(|v| 64 * v.len()).sum::<usize>();
+        budget = budget.max(16 << 20);
         let extended = self.options.contains_id(opt!("extendedglob"));
         while let Some(whole) = rest.strip_prefix(':') {
             // zsh goes back to the colon and names what stands behind it.
@@ -5537,15 +5532,13 @@ fn zip_fields(left: Vec<Vec<u8>>, right: Vec<Vec<u8>>, repeat: bool) -> Result<V
     } else {
         left.len().min(right.len())
     };
-    if pairs > FIELD_COUNT / 2 {
+    let words = || left.iter().cycle().zip(right.iter().cycle()).take(pairs);
+    let size = words().fold(0usize, |n, (a, b)| n.saturating_add(a.len() + b.len()));
+    if !Field::fit(pairs.saturating_mul(2), size) {
         return Err(Fault::error("array expansion too large"));
     }
-    let mut budget = FIELD_BYTES;
     let mut out = Vec::with_capacity(pairs * 2);
-    for (a, b) in left.iter().cycle().zip(right.iter().cycle()).take(pairs) {
-        budget = budget
-            .checked_sub(a.len() + b.len())
-            .ok_or_else(|| Fault::error("array expansion too large"))?;
+    for (a, b) in words() {
         out.push(a.clone());
         out.push(b.clone());
     }
@@ -5588,7 +5581,9 @@ impl WordSeparator {
             if !word.is_empty() {
                 transform(&mut word)?;
             }
-            if result.len() + word.len() + width > FIELD_BYTES {
+            if result.len() + word.len() + width > MEMORY
+                || result.try_reserve(word.len() + width).is_err()
+            {
                 return Err(Fault::error("modifier result too large"));
             }
             result.extend(word);

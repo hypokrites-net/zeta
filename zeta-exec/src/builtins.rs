@@ -1425,6 +1425,21 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        // An entry of an ordinary association goes in place: a copy of the
+        // table for each would make emptying it quadratic.
+        let encoding = self.encoding;
+        if let Some(index) = index
+            && self.plain_association(name)
+            && let Some(Parameter {
+                data: Data::Association(map),
+                live: false,
+                ..
+            }) = self.variables.get_mut(name)
+            && map.is_hashed()
+        {
+            Arc::make_mut(map).remove(&word::bytes(index, encoding));
+            return Ok(());
+        }
         let mut p = self.for_update(name)?;
         if p.readonly {
             // Only unset of the whole parameter ends the list.
@@ -1657,7 +1672,7 @@ impl Shell<'_> {
                         usize::MAX
                     };
                     add = cat;
-                    if next >= 1_000_000 {
+                    if !bounds::room_for_elements(values.len(), next) {
                         return Err(Fault::error(format!(
                             "bad subscript for direct array assignment: {key}"
                         )));
@@ -1869,7 +1884,17 @@ impl Shell<'_> {
         } else if login {
             precommand = precommand.or(Some("-"));
         }
-        for field in pending {
+        // zsh makes the file names of an external command in the child: an error
+        // there fails this command alone. That of its own name ends the list.
+        let in_child = |shell: &mut Self, words: &[Vec<u8>], error: Fault| {
+            let child = exec.is_none() && !words.is_empty() && shell.runs_child(words, precommand);
+            Fault {
+                keep_command_list: error.keep_command_list || child,
+                ends_list: error.ends_list && !child,
+                ..error
+            }
+        };
+        while let Some(field) = pending.next() {
             // Check the expanded word while quoted and active stars are still distinct.
             if generate
                 && words.first().is_some_and(|name: &Vec<u8>| name == b"rm")
@@ -1889,7 +1914,18 @@ impl Shell<'_> {
                             b"jobs" | b"wait" | b"fg" | b"bg" | b"disown" | b"kill"
                         )
                 });
-            field.filenames(self, fds, generate && !jobspec, &mut group, &mut words)?;
+            let unmade = (!field.syntax.is_empty()).then(|| field.bytes.clone());
+            if let Err(error) =
+                field.filenames(self, fds, generate && !jobspec, &mut group, &mut words)
+            {
+                let error = in_child(self, &words, error);
+                if error.keep_command_list
+                    && let Some(last) = pending.last().map(|field| field.bytes).or(unmade)
+                {
+                    self.previous_arg = last;
+                }
+                return Err(error);
+            }
         }
         let mut declaration = vec![];
         for operand in operands {
@@ -1902,7 +1938,9 @@ impl Shell<'_> {
                 Operand::Assign(a) => declaration.push(Operand::Assign(a)),
             }
         }
-        group.finish()?;
+        group
+            .finish()
+            .map_err(|error| in_child(self, &words, error))?;
         let prepared = Prepared {
             assign_trace: Vec::new(),
             exec,
@@ -2113,7 +2151,11 @@ impl Shell<'_> {
         match precommand {
             Some("builtin") => false,
             Some("command") if !self.options.contains_id(opt!("posixbuiltins")) => {
-                !name.starts_with('-')
+                // `-p` only sets the path, `-v` and `-V` describe.
+                words
+                    .iter()
+                    .find(|word| *word != b"-p")
+                    .is_some_and(|word| !word.starts_with(b"-"))
             }
             _ => {
                 !self.functions.contains_key(name.as_bytes())
@@ -5951,7 +5993,7 @@ impl Shell<'_> {
             .iter()
             .filter(|c| matches!(c.as_ref(), "eval" | "file"))
             .count()
-            >= 64
+            >= bounds::NESTING
         {
             return Err(Fault::error("maximum nested evaluation level reached"));
         }

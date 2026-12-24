@@ -29,6 +29,7 @@ mod zprof;
 #[cfg(feature = "pty-driver")]
 pub use cache::create_private_dir;
 pub use cache::{clear_cache, file_parse_count};
+mod bounds;
 mod commands;
 mod expansion;
 mod fc;
@@ -302,6 +303,9 @@ enum Jump {
     Break(usize),
     Continue(usize),
     Unsupported,
+    /// Work nested deeper than the shell can follow. Its result is missing, so
+    /// what stands around it, up to the script, must not go on without it.
+    TooDeep,
 }
 /// zsh leaves in several ways. `exit` unwinds every function, ERR_EXIT and
 /// `${name?}` end the process where they are, and a child or a failed `exec`
@@ -313,6 +317,10 @@ enum ExitTraps {
     Skipped,
 }
 impl Jump {
+    /// Whether the shell around a subshell that ended with this ends too.
+    fn leaves_subshell(self) -> bool {
+        matches!(self, Self::Unsupported | Self::TooDeep)
+    }
     fn exits(self) -> bool {
         matches!(self, Self::Exit | Self::ExpansionExit)
     }
@@ -354,6 +362,7 @@ struct Fault {
     path_start: Option<usize>,
     location: Option<SourceLocation>,
     fatal: bool,
+    too_deep: bool,
     /// A match succeeded, but its captures could not be stored.
     capture: bool,
     /// The comparison result when an arithmetic operand failed.
@@ -373,6 +382,7 @@ impl Fault {
             path_start: None,
             location: None,
             fatal: false,
+            too_deep: false,
             capture: false,
             condition_value: None,
             keep_command_list: false,
@@ -408,6 +418,22 @@ impl Fault {
         Self {
             fatal: true,
             ..Self::error(format!("{what}: not yet supported"))
+        }
+    }
+    /// See `Jump::TooDeep`.
+    fn too_deep(message: impl Into<String>) -> Self {
+        Self {
+            fatal: true,
+            too_deep: true,
+            ..Self::error(message)
+        }
+    }
+    /// How the shell ends with a fatal error.
+    fn jump(&self) -> Jump {
+        if self.too_deep {
+            Jump::TooDeep
+        } else {
+            Jump::Unsupported
         }
     }
     fn path(path: &str, e: io::Error) -> Self {
@@ -893,10 +919,6 @@ fn command_token<'a>(cmd: &Command<'a>) -> Option<&'a str> {
         _ => None,
     }
 }
-
-/// What a segment of the evaluation stack has: a new thread's stack, and a bit
-/// for what runs between two segments.
-const STACK_ROOM: usize = (2 << 20) + (512 << 10);
 
 fn empty_scope() -> Shared<HashMap<String, Saved>> {
     static EMPTY: std::sync::OnceLock<Shared<HashMap<String, Saved>>> = std::sync::OnceLock::new();
@@ -2027,6 +2049,10 @@ impl<'a> Shell<'a> {
         }
         // A declined interactive query already supplied its own output.
         if e.message.is_empty() {
+            // A subshell that was too deep has reported it.
+            if e.too_deep {
+                self.jump = Some(Jump::TooDeep);
+            }
             return e.code;
         }
         if e.code == 141 {
@@ -2047,7 +2073,7 @@ impl<'a> Shell<'a> {
             if self.reads_stdin() {
                 let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or("zsh"), e.message);
                 if e.fatal {
-                    self.jump = Some(Jump::Unsupported);
+                    self.jump = Some(e.jump());
                 }
                 return e.code;
             }
@@ -2066,7 +2092,7 @@ impl<'a> Shell<'a> {
             }
         }
         if e.fatal {
-            self.jump = Some(Jump::Unsupported);
+            self.jump = Some(e.jump());
         }
         e.code
     }
@@ -2094,22 +2120,10 @@ impl<'a> Shell<'a> {
         } else {
             4
         };
-        // A copy of the shell needs a stack of its own down to the bottom.
-        let roomy = || self.modules.available('b', "clone") && platform::stack_left() >= STACK_ROOM;
-        let status = if self.depth.is_multiple_of(segment) && !roomy() {
-            key_span!(Stack);
-            self.isolate_early();
-            self.crossed += 1;
-            self.stacked += 1;
-            let status = thread::scope(|scope| {
-                thread::Builder::new()
-                    .spawn_scoped(scope, || self.list_items(list, fds))
-                    .map(|worker| worker.join().expect("shell evaluation panicked"))
-            });
-            // None is left after a fork below.
-            self.crossed = self.crossed.saturating_sub(1);
-            self.stacked = self.stacked.saturating_sub(1);
-            status.unwrap_or_else(|e| self.report(e.into(), fds, None))
+        let deep = self.depth.is_multiple_of(segment) || bounds::stack_is_low();
+        let status = if deep && !self.stack_is_roomy() {
+            self.on_new_stack(|shell| shell.list_items(list, fds))
+                .unwrap_or_else(|e| self.report(Fault::too_deep(system_text(&e)), fds, None))
         } else {
             self.list_items(list, fds)
         };
@@ -2520,7 +2534,7 @@ impl<'a> Shell<'a> {
         if let Some(statuses) = &mut state.zerr_pipeline {
             statuses.clone_from(&state.pipeline);
         }
-        self.last = if self.jump == Some(Jump::Unsupported) {
+        self.last = if self.jump.is_some_and(Jump::leaves_subshell) {
             1
         } else if pipe.prefix == Some(Prefix::Not) && self.jump.is_none() {
             i32::from(last == 0)
@@ -2586,7 +2600,7 @@ impl<'a> Shell<'a> {
                     });
                 } else if self.last_stage_in_subshell(pipe) {
                     let (code, jump) = self.subshell_stage(cmd, fds, connected)?;
-                    if jump == Some(Jump::Unsupported) {
+                    if jump.is_some_and(Jump::leaves_subshell) {
                         self.jump = jump;
                     }
                     last = code;
@@ -2616,7 +2630,7 @@ impl<'a> Shell<'a> {
                 };
                 match end {
                     Ok((code, jump, usage)) => {
-                        if jump == Some(Jump::Unsupported) {
+                        if jump.is_some_and(Jump::leaves_subshell) {
                             self.jump = jump;
                         }
                         statuses.push(code);
@@ -3241,7 +3255,7 @@ impl<'a> Shell<'a> {
                     Ok(child.close_redirections()?)
                 })?;
                 let code = child.last;
-                if child.jump == Some(Jump::Unsupported) {
+                if child.jump.is_some_and(Jump::leaves_subshell) {
                     self.jump = child.jump;
                 }
                 self.ungrouped_job_ended();
@@ -3812,7 +3826,8 @@ impl<'a> Shell<'a> {
         trace: functions::Trace,
         work: impl FnOnce(&mut Self) -> Result<i32>,
     ) -> Result<i32> {
-        let limit = if let Some(p) = self.variables.get("FUNCNEST") {
+        // A negative value is no limit in zsh.
+        let limit: Option<i64> = if let Some(p) = self.variables.get("FUNCNEST") {
             if !p.unset
                 && p.database.is_none()
                 && p.reference_depth.is_none()
@@ -3831,7 +3846,10 @@ impl<'a> Shell<'a> {
                 .get("FUNCNEST")
                 .and_then(|v| v.to_str()?.parse().ok())
         };
-        if self.calls >= limit.unwrap_or(params::FUNCNEST).min(params::FUNCNEST) {
+        let most = limit.map_or(params::FUNCNEST, |n| {
+            usize::try_from(n).map_or(bounds::NESTING, |n| n.min(bounds::NESTING))
+        });
+        if self.calls >= most {
             let sourced_or_trapped = self
                 .eval_context
                 .iter()
@@ -3851,7 +3869,9 @@ impl<'a> Shell<'a> {
                 && !sourced_or_trapped
                 && let Some(name) = name
             {
-                fault.message.push_str("; increase FUNCNEST?");
+                if most < bounds::NESTING {
+                    fault.message.push_str("; increase FUNCNEST?");
+                }
                 fault.location =
                     Some((String::from_utf8_lossy(name).into_owned().into(), self.line));
             }

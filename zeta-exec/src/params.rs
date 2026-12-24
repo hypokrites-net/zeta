@@ -3142,7 +3142,7 @@ impl Shell<'_> {
 
     /// Whether `name` is an association that only holds its entries: writing
     /// one of them concerns nothing else in the shell.
-    fn plain_association(&self, name: &str) -> bool {
+    pub(super) fn plain_association(&self, name: &str) -> bool {
         self.variables.get(name).is_some_and(|p| {
             matches!(p.data, Data::Association(_))
                 && !p.readonly
@@ -3191,7 +3191,7 @@ impl Shell<'_> {
                     return Err(Fault::read_only("0"));
                 }
                 &mut self.argzero
-            } else if i <= 1_000_000 {
+            } else if bounds::room_for_elements(self.positional.len(), i) {
                 let args = Arc::make_mut(&mut self.positional);
                 if args.len() < i {
                     args.resize(i, vec![]);

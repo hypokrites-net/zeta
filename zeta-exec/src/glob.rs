@@ -1,6 +1,6 @@
 //! Filename generation follows zsh Src/glob.c. Paul Falstad's notice applies (LICENSE.md).
 use super::{
-    Data, Descriptors, Fault, Result, Shell,
+    Data, Descriptors, Fault, Result, Shell, bounds,
     pattern::{Flags, Pattern},
     word,
 };
@@ -66,10 +66,11 @@ struct ScanBudget {
 impl Default for ScanBudget {
     fn default() -> Self {
         Self {
-            visits: 1_000_000,
-            pending: 64 * 1024 * 1024,
-            retained: 64 * 1024 * 1024,
-            results: 100_000,
+            // Time is the user's to give, as in zsh. Memory is not.
+            visits: usize::MAX,
+            pending: bounds::MEMORY,
+            retained: bounds::MEMORY,
+            results: bounds::MEMORY / size_of::<Vec<u8>>(),
         }
     }
 }

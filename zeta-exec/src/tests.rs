@@ -19,10 +19,12 @@ mod empty_command_words;
 mod expansion_leftovers_differential;
 mod inshell_differential;
 mod local_specials_differential;
+mod nameless_nomatch_differential;
 mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;
 mod script_reading_differential;
+mod size_limits;
 mod small_answers;
 mod special_types;
 
@@ -1265,11 +1267,11 @@ fn worker_preamble_preserves_sticky_and_trace_attributes() {
 fn source_and_eval_share_a_nesting_limit_and_recover() {
     let dir = tempdir().unwrap();
     // A finite backstop also makes it safe to exercise this on an unguarded build.
-    fs::write(dir.path().join("a"), "(( ++n < 40 )) && source ./b").unwrap();
+    fs::write(dir.path().join("a"), "(( ++n < 2600 )) && source ./b").unwrap();
     fs::write(dir.path().join("b"), "eval 'source ./a'").unwrap();
     for code in [
         "source ./a",
-        r#"again='(( ++n < 100 )) && eval "$again"'; eval "$again""#,
+        r#"again='(( ++n < 5200 )) && eval "$again"'; eval "$again""#,
     ] {
         let (status, out, err) = eval_at(&format!("n=0; {code}; print recovered"), dir.path());
         assert_eq!(
@@ -1444,12 +1446,14 @@ fn recursive_qualifiers_and_file_substitutions_reach_their_depth_checks() {
     for (call, expected) in [
         (": *(Ne:f:)", "glob qualifier nested too deeply"),
         (": *(No+f)", "glob qualifier nested too deeply"),
-        (": =(f)", "substitution nested too deeply"),
+        (": =(f)", ""),
+        (": =(: ${(e)x})", "substitution nested too deeply"),
     ] {
         let (_, _, err) = eval(&format!(
-            "integer level=0; f() {{ (( ++level < 75 )) && {call}; }}; f"
+            "x='${{(e)x}}'; integer level=0; f() {{ (( ++level < 75 )) && {call}; }}; f"
         ));
         assert!(err.contains(expected), "{call}: {err}");
+        assert_eq!(err.is_empty(), expected.is_empty(), "{call}: {err}");
     }
 }
 
@@ -4664,11 +4668,11 @@ fn upstream_d04_array_limits() {
     let sh = &mut session.shell;
     sh.assign("items", Data::Array(vec![vec![b'x']; 1024]), false, &fds)
         .unwrap();
-    sh.assign("large", Data::Scalar(vec![b'y'; 16385]), false, &fds)
+    sh.assign("large", Data::Scalar(vec![b'y'; 1 << 20]), false, &fds)
         .unwrap();
     for raw in [
-        format!("${{(j.{}.)items}}", "a".repeat(16401)),
-        format!("${{(~j.{}.)items}}", "*".repeat(4096)),
+        format!("${{(j.{}.)items}}", "a".repeat(1100 << 10)),
+        format!("${{(~j.{}.)items}}", "*".repeat(1 << 17)),
         "${items:^^large}".to_owned(),
     ] {
         assert!(matches!(sh.fields(&raw, &fds, expansion::Mode::Argument),

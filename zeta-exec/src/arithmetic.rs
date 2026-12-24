@@ -30,7 +30,6 @@ thread_local! {
 pub(super) fn last_base() -> Option<u32> {
     LAST_BASE.get()
 }
-
 /// Work out an expression of its own. As with zsh's mlevel, one inside another
 /// (an index, the text of a parameter) leaves the base of the outer one alone.
 fn own_base<T>(depth: usize, eval: impl FnOnce() -> T) -> T {
@@ -42,7 +41,7 @@ fn own_base<T>(depth: usize, eval: impl FnOnce() -> T) -> T {
     value
 }
 
-fn set_last_base(base: Option<u32>) {
+pub(super) fn set_last_base(base: Option<u32>) {
     LAST_BASE.set(base);
 }
 

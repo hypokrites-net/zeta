@@ -20,7 +20,7 @@ a=(b a "c d" "" a B 10 9); n=(3 10 2); typeset -A h=(k1 "v 1"); u="é界x"
 q="it's \"q\" \$x"; i=3; one=(x); none=(); nul=("")
 setopt extendedglob
 '''
-NAMES = 's t e p a n h u q i one none nul nope'.split()
+NAMES = 's t e p a n h u q i one none nul nope'.split() + ['']
 FLAGS = (
     'o O n i u a k v kv U L C q qq qqq qqqq q- q+ Q V w W c f F z P t b e % @ A '
     's.:. j:,: j.-. l:5: r:5: l:6::*: r:6::*: l:4::-::>: ps:\\t: pj:\\n: M S I:2: '
