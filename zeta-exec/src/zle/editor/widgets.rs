@@ -275,6 +275,7 @@ impl Editor {
                     .extend((0..blanks).map(|_| (Vec::new(), 0)));
                 self.line.splice(0..len, &[]);
                 if continuation {
+                    self.prebuffer.clear();
                     self.result = Outcome::Interrupt;
                 }
             }
@@ -547,7 +548,7 @@ impl Editor {
                 );
             }
             "delete-char" | "vi-delete-char" | "delete-char-or-list" | "vi-substitute" => {
-                if len == 0 && w == "delete-char-or-list" {
+                if len == 0 && w == "delete-char-or-list" && self.prebuffer.is_empty() {
                     if !self.ignore_eof {
                         self.result = Outcome::Eof;
                     }

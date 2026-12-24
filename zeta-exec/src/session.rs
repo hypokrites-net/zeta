@@ -1369,18 +1369,13 @@ impl Interactive {
                 changed: false,
             }
         };
-        if action == Action::Recall {
-            sh.keep_input(&line, newline, None, &mut self.fds, &mut display)?;
-            return Ok(match sh.pass_line(&self.fds) {
-                InputResult::Complete => InputResult::Recall(line),
-                exit => exit,
-            });
-        }
         // Only the end of the whole input can be without a newline.
         let end: &[u8] = if newline || !eof { b"\n" } else { b"" };
         let read = [&line, end].concat();
+        let recall = action == Action::Recall;
         let input = match sh.alias_input(&read) {
             Ok(input) => input,
+            Err(_) if recall => read.as_slice().into(),
             Err(mut err) => {
                 err.location = None;
                 let function = err.message.starts_with(zeta_parse::ALIAS_FUNCTION_ERROR);
@@ -1416,6 +1411,13 @@ impl Interactive {
             sh.prompt_context = std::mem::take(open);
             sh.history.substitution = saved_sub;
             return Ok(InputResult::Continue);
+        }
+        if recall {
+            sh.keep_input(&line, newline, None, &mut self.fds, &mut display)?;
+            return Ok(match sh.pass_line(&self.fds) {
+                InputResult::Complete => InputResult::Recall(line),
+                exit => exit,
+            });
         }
         let line = sh.stored_text(&line);
         let mut script = match parsed {

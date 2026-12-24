@@ -814,7 +814,8 @@ impl Shell<'_> {
             .terminal_entry()
             .get(b"xenl")
             .is_some_and(|v| v == b"yes");
-        let fill = columns.saturating_sub(width + usize::from(!late));
+        // zsh pads to the left for a width below 0, as without a terminal.
+        let fill = columns.abs_diff(width + usize::from(!late));
         Some(format!("{mark}{:fill$}\r{:width$}\r", "", ""))
     }
     pub(super) fn prompts(
@@ -2809,8 +2810,10 @@ fn perform<T: Terminal>(
         bell(t)?;
         return Ok(true);
     }
+    // At the second prompt the key is one like any other.
     if e.keys == [4]
         && e.line.text.is_empty()
+        && e.prebuffer.is_empty()
         && matches!(w.as_str(), "list-choices" | "delete-char-or-list")
     {
         if !e.ignore_eof {
@@ -3196,7 +3199,8 @@ impl Interactive {
                         decoder.push(keys);
                     }
                     decoder.line_aborted();
-                    self.abandon(pre.as_bytes(), |_| term.release())?;
+                    // Empty when a widget has put the lines aside.
+                    self.abandon(e.prebuffer.as_bytes(), |_| term.release())?;
                     pre.clear();
                     continue;
                 }

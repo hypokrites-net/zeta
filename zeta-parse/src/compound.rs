@@ -65,6 +65,7 @@ impl<'a> Parser<'a> {
                     .starts_with('#');
                 if !braced || !(matches!(next.raw, ";" | "\n") || comment) {
                     self.pop(Command)?;
+                    *open = "elif";
                     self.separators()?;
                     return Err(self.command_error()?);
                 }

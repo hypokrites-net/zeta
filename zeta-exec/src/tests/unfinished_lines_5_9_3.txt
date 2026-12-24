@@ -1,0 +1,875 @@
+while\n	<while>
+while true\n	<while>
+while true; do\n	<while>
+while true; do a\n	<while>
+while true {\n	<while>
+while (true) {\n	<while>
+while (true)\n	<while>
+until\n	<until>
+until a\n	<until>
+until a; do\n	<until>
+for\n	ok
+for x\n	<for>
+for x y\n	<for>
+for x in\n	<for>
+for x in a b\n	<for>
+for x in a b;\n	<for>
+for x in a b; do\n	<for>
+for x in a b; do b\n	<for>
+for x (a b)\n	<for>
+for x (a\n	<for>
+for x (a b) {\n	<for>
+for ((\n	<for math>
+for ((i=0;\n	<for math>
+for ((i=0; i<1;\n	<for math>
+for ((i=0; i<1; i++))\n	<for>
+for ((i=0; i<1; i++)) {\n	<for>
+for ((i=0; i<1; i++)); do\n	<for>
+foreach\n	ok
+foreach x\n	<foreach>
+foreach x (a b)\n	<foreach>
+foreach x (a b); a\n	<foreach>
+select\n	ok
+select x\n	<select>
+select x in a b\n	<select>
+select x in a b; do\n	<select>
+select x (a b)\n	<select>
+repeat\n	ok
+repeat 3\n	<repeat>
+repeat 3;\n	<repeat>
+repeat 3; do\n	<repeat>
+repeat 3 {\n	<repeat>
+repeat 3 do a\n	<repeat>
+if\n	<if>
+if a\n	<if>
+if a;\n	<if>
+if a; then\n	<then>
+if a; then b\n	<then>
+if a; then b; elif\n	<elif>
+if a; then b; elif c\n	<elif>
+if a; then b; elif c; then\n	<elif-then>
+if a; then b; elif c; then d; else\n	<else>
+if a; then b; else\n	<else>
+if a; then b; else c\n	<else>
+if (a)\n	<if>
+if (a) {\n	<then>
+if (a) { b } else\n	<else>
+if (a) { b } else {\n	<else>
+if (a) { b } elif\n	<elif>
+if (a) { b } elif (c)\n	<elif>
+if (a) { b } elif (c) {\n	<elif-then>
+if [[ a = b ]]\n	<if>
+if [[ a = b ]] {\n	<then>
+if (( 1 ))\n	<if>
+if (( 1 )) {\n	<then>
+if a; then b; fi \\\n	<elif>
+if a; then b; else \\\n	<elif>
+if a; then b; else c; fi \\\n	<else>
+if a; then b; elif \\\n	<elif>
+if a; then \\\n	<then>
+case\n	ok
+case x\n	<case>
+case x in\n	<case>
+case x in a\n	ok
+case x in a)\n	<case>
+case x in (a)\n	<case>
+case x in a) b\n	<case>
+case x in a) b;;\n	<case>
+case x in a|\n	ok
+case x in a|b)\n	<case>
+case x {\n	<case>
+case x { a)\n	<case>
+case x\nin\n	<case> <case>
+a &&\n	<cmdand>
+a ||\n	<cmdor>
+a && b ||\n	<cmdand cmdor>
+a && b && c &&\n	<cmdand cmdand cmdand>
+a |\n	<pipe>
+a |&\n	<errpipe>
+a | b |\n	<pipe pipe>
+a | b |& c |\n	<pipe errpipe pipe>
+a | b &&\n	<cmdand>
+a && b |\n	<cmdand pipe>
+a && b | c ||\n	<cmdand cmdor>
+! a |\n	<pipe>
+!\n	ok
+a &\n	ok
+a &|\n	ok
+a ;\n	ok
+time\n	ok
+time a |\n	<pipe>
+coproc a |\n	<pipe>
+nocorrect\n	ok
+nocorrect a |\n	<pipe>
+noglob a &&\n	<cmdand>
+{\n	<cursh>
+{ a\n	<cursh>
+{ a;\n	<cursh>
+{ a }\n	ok
+{ a } always\n	<cursh>
+{ a } always {\n	<always>
+{ a } always { b\n	<always>
+{ a } \\\n	<cursh>
+(\n	<subsh>
+( a\n	<subsh>
+( a;\n	<subsh>
+( a )\n	ok
+( a ) \\\n	<subsh>
+( a &&\n	<subsh cmdand>
+{ ( a |\n	<cursh subsh pipe>
+function\n	<function>
+function f\n	<function>
+function f {\n	<function>
+function f { a\n	<function>
+function f ()\n	<function>
+function f () {\n	<function>
+function f g\n	<function>
+function f () (\n	<function subsh>
+f()\n	<function>
+f ()\n	<function>
+f() {\n	<function>
+f() { a\n	<function>
+f() (\n	<function subsh>
+f() if\n	<function if>
+f() while a\n	<function while>
+f g ()\n	<function>
+()\n	<function>
+() {\n	<function>
+() { a\n	<function>
+function {\n	<function>
+[[\n	<cond>
+[[ a\n	<cond>
+[[ a =\n	<cond>
+[[ a = b\n	<cond>
+[[ a = b &&\n	<cond>
+[[ a = b ||\n	<cond>
+[[ !\n	<cond>
+[[ (\n	<cond>
+[[ ( a = b\n	<cond>
+[[ -n\n	<cond>
+[[ -n a\n	<cond>
+[[ a = b ]] &&\n	<cmdand>
+[[ a = (b\n	<cond>
+((\n	<math>
+(( 1 +\n	<math>
+(( 1\n	<math>
+(( 1 )\n	<subsh>
+(( a[1\n	<math>
+((( 1 )\n	<math>
+(( 1 )) &&\n	<cmdand>
+echo "\n	<dquote>
+echo "a\n	<dquote>
+echo 'a\n	<quote>
+echo `a\n	<bquote>
+echo $'a\n	<quote>
+echo "a `b\n	<dquote bquote>
+echo "a $(b\n	<dquote cmdsubst>
+echo "a ${b\n	<dquote braceparam>
+echo "a ${b:-"c\n	<dquote braceparam dquote>
+echo "a $((1\n	<dquote mathsubst>
+echo "a $[1\n	<dquote mathsubst>
+echo `a "\n	<bquote>
+echo `a '\n	<bquote>
+echo $(\n	<cmdsubst>
+echo $(a\n	<cmdsubst>
+echo $(a |\n	<cmdsubst pipe>
+echo $(if\n	<cmdsubst if>
+echo $(if a; then\n	<cmdsubst then>
+echo $(echo "a\n	<cmdsubst dquote>
+echo $(echo $(a\n	<cmdsubst cmdsubst>
+echo $((\n	<mathsubst>
+echo $((1+\n	<mathsubst>
+echo $((1)\n	<cmdsubst>
+echo $((1) + (2\n	ok
+echo $(( $(a\n	<mathsubst cmdsubst>
+echo $(( ${a\n	<mathsubst braceparam>
+echo $(( `a\n	<mathsubst bquote>
+echo $[\n	<mathsubst>
+echo $[1+\n	<mathsubst>
+echo $[ a[1\n	<mathsubst>
+echo ${\n	<braceparam>
+echo ${a\n	<braceparam>
+echo ${a:-b\n	<braceparam>
+echo ${a:-{b\n	<braceparam brace>
+echo ${a:-{b,{c\n	<braceparam brace brace>
+echo ${a:-"b\n	<braceparam dquote>
+echo ${a:-'b\n	<braceparam quote>
+echo ${a:-$(b\n	<braceparam cmdsubst>
+echo ${a:-${b\n	<braceparam braceparam>
+echo ${ a\n	<braceparam>
+echo ${|a\n	<braceparam>
+echo ${|a "b\n	<braceparam dquote>
+echo ${{a\n	<braceparam brace>
+echo "${ a\n	<dquote braceparam>
+echo "${|a\n	<dquote braceparam>
+echo "${ a {\n	<dquote braceparam>
+echo <(\n	<cmdsubst>
+echo <(a\n	<cmdsubst>
+echo >(a |\n	<cmdsubst pipe>
+echo =(a\n	<cmdsubst>
+a=(\n	<array>
+a=(b\n	<array>
+a=(b\nc\n	<array> <array>
+a+=(b\n	<array>
+typeset a=(b\n	<array>
+a=(b $(c\n	<array cmdsubst>
+a=(b "c\n	<array dquote>
+a[1]=(b\n	<array>
+a=b c=(d\n	<array>
+cat <<E\n	<heredoc>
+cat <<E\na\n	<heredoc> <heredoc>
+cat <<E\na\nE\n	<heredoc> <heredoc> ok
+cat <<-E\n	<heredocd>
+cat <<-E\n\ta\n\tE\n	<heredocd> <heredocd> ok
+cat <<'E'\n	<heredoc>
+cat <<E <<F\n	<heredoc>
+cat <<E <<F\na\nE\n	<heredoc> <heredoc> <heredoc>
+cat <<E |\n	<pipe heredoc>
+cat <<E |\na\nE\n	<pipe heredoc> <pipe heredoc> <pipe>
+cat <<E &&\n	<cmdand heredoc>
+cat <<E &&\na\nE\n	<cmdand heredoc> <cmdand heredoc> <cmdand>
+cat <<E "a\n	<dquote>
+cat <<E "a\nb"\n	<dquote> <heredoc>
+{ cat <<E\n	<cursh heredoc>
+{ cat <<E\na\nE\n	<cursh heredoc> <cursh heredoc> <cursh>
+{ cat <<E; }\n	<cursh heredoc>
+{ cat <<E; } always { a <<F }\n	<always heredoc>
+( cat <<E )\n	<subsh heredoc>
+( cat <<E && b\n	<subsh cmdand heredoc>
+if cat <<E\n	<if heredoc>
+if a; then cat <<E; fi\n	<elif heredoc>
+if a; then cat <<E; else\n	<elif heredoc>
+if a; then cat <<E; else b; fi\n	<else heredoc>
+while cat <<E\n	<while heredoc>
+while a; do cat <<E; done\n	<while heredoc>
+for x in a; do cat <<E; done\n	<for heredoc>
+case x in a) cat <<E;; esac\n	<case heredoc>
+f() { cat <<E; }\n	<function heredoc>
+function f { cat <<E; }\n	<function heredoc>
+echo $(cat <<E\n	<cmdsubst heredoc>
+echo $(cat <<E\na\nE\n	<cmdsubst heredoc> <cmdsubst heredoc> <cmdsubst>
+echo "$(cat <<E\n	<dquote cmdsubst heredoc>
+[[ a = b ]] && cat <<E\n	<cmdand heredoc>
+a \\\n	<>
+a \\\nb\n	<> ok
+a\\\n	<>
+a\\\nb\n	<> ok
+\\\n	<>
+\\\n\\\n	<> <>
+ \\\n	<>
+a "b\\\n	<dquote>
+a &&\\\n	<cmdand>
+a && \\\n	<cmdand>
+if\\\n	<>
+if \\\n	<if>
+a 'b\\\n	<quote>
+echo (a\n	<>
+echo (a|\n	<>
+echo a(b\n	<>
+echo {a\n	ok
+echo {a,\n	ok
+echo a[\n	ok
+a[\n	ok
+a[1\n	ok
+a &&\n\n	<cmdand> <cmdand>
+a &&\n\n\n	<cmdand> <cmdand> <cmdand>
+if\n\n	<if> <if>
+if a\nthen\n	<if> <then>
+if a\nthen\nb\nelse\n	<if> <then> <then> <else>
+while a\ndo\n	<while> <while>
+while a\ndo\nif b\nthen\n	<while> <while> <while if> <while then>
+for x in a\ndo\ncase x in\n	<for> <for> <for case>
+{\n(\n	<cursh> <cursh subsh>
+{\n(\nb\n	<cursh> <cursh subsh> <cursh subsh>
+{\n(\nb)\n	<cursh> <cursh subsh> <cursh>
+f() {\nif a; then\nwhile b; do\nfor c in d; do\n	<function> <function then> <function then while> <function then while for>
+f() {\nif a; then\nb\nfi\n	<function> <function then> <function then> <function>
+f() {\n{ a |\nb\n	<function> <function cursh pipe> <function cursh>
+if a; then b | while c; do d && e ||\n	<then pipe while cmdand cmdor>
+if a; then echo "$(for x in y; do\n	<then dquote cmdsubst for>
+a && { b || ( c |\n	<cmdand cursh cmdor subsh pipe>
+a && ! b |\n	<cmdand pipe>
+x=1 a &&\n	<cmdand>
+x=\n	ok
+x=$(\n	<cmdsubst>
+x="\n	<dquote>
+x[$(\n	<cmdsubst>
+> f a &&\n	<cmdand>
+>\n	ok
+a >\n	ok
+a > "\n	<dquote>
+a <<< "\n	<dquote>
+a <<<\n	ok
+2>&1 a |\n	<pipe>
+if a; then b; fi | \n	<pipe>
+if a; then b; fi &&\n	<cmdand>
+{ a } &&\n	<cmdand>
+( a ) |\n	<pipe>
+while a; do b; done |\n	<pipe>
+[[ a = b ]] | a |\n	<pipe pipe>
+echo a; if\n	<if>
+echo a; echo b |\n	<pipe>
+echo a; { echo b\n	<cursh>
+echo a & if\n	<if>
+)\n	ok
+}\n	ok
+fi\n	ok
+done\n	ok
+then\n	ok
+do\n	ok
+esac\n	ok
+;;\n	ok
+|\n	ok
+&&\n	ok
+if )\n	ok
+if a; fi\n	ok
+if a; done\n	ok
+while a; done\n	ok
+for 1a\n	ok
+for x in a)\n	ok
+case x a\n	ok
+case x in )\n	ok
+f() )\n	ok
+( a }\n	ok
+{ a )\n	ok
+a && )\n	ok
+a | )\n	ok
+a | ;\n	<pipe>
+a && ;\n	<cmdand>
+a && ; b\n	ok
+a &&\n;\n	<cmdand> <cmdand>
+a |\n;\n	<pipe> <pipe>
+a && & b\n	ok
+a | & b\n	ok
+[[ a b ]]\n	ok
+[[ ]]\n	<cond>
+[[ -n ]]\n	ok
+(( 1 ) )\n	ok
+$((1) )\n	ok
+echo $((1)\n)\n	<cmdsubst> ok
+# a\n	ok
+a # b\n	ok
+if # a\n	<if>
+if a; then # b\n	<then>
+a && # b\n	ok
+a | # b "\n	<pipe dquote>
+while\n	<while>	unsetopt shortloops
+while a\n	<while>	unsetopt shortloops
+while (a)\n	<while>	unsetopt shortloops
+while a {\n	<while>	unsetopt shortloops
+while (a) {\n	<while>	unsetopt shortloops
+while a; b\n	<while>	unsetopt shortloops
+while (a) b\n	ok	unsetopt shortloops
+for x\n	<for>	unsetopt shortloops
+for x in a\n	<for>	unsetopt shortloops
+for x in a; b\n	ok	unsetopt shortloops
+for x (a)\n	<for>	unsetopt shortloops
+for x (a) b\n	ok	unsetopt shortloops
+for x (a) {\n	<for>	unsetopt shortloops
+for ((;;))\n	<for>	unsetopt shortloops
+for ((;;)) b\n	ok	unsetopt shortloops
+if a\n	<if>	unsetopt shortloops
+if (a) b\n	ok	unsetopt shortloops
+if (a)\n	<if>	unsetopt shortloops
+if (a) {\n	<then>	unsetopt shortloops
+if a; b\n	<if>	unsetopt shortloops
+repeat 2\n	<repeat>	unsetopt shortloops
+repeat 2 a\n	ok	unsetopt shortloops
+repeat 2 {\n	<repeat>	unsetopt shortloops
+repeat 2; do\n	<repeat>	unsetopt shortloops
+function f\n	<function>	unsetopt shortloops
+function f a\n	<function>	unsetopt shortloops
+function f {\n	<function>	unsetopt shortloops
+function f () a\n	ok	unsetopt shortloops
+f() a\n	ok	unsetopt shortloops
+f()\n	<function>	unsetopt shortloops
+select x in a; b\n	ok	unsetopt shortloops
+select x\n	<select>	unsetopt shortloops
+repeat 2\n	<repeat>	unsetopt shortloops; setopt shortrepeat
+repeat 2 a\n	ok	unsetopt shortloops; setopt shortrepeat
+repeat 2 a |\n	<repeat pipe>	unsetopt shortloops; setopt shortrepeat
+while (a) b\n	ok	unsetopt shortloops; setopt shortrepeat
+repeat 2 repeat 3\n	<repeat repeat>	setopt shortrepeat
+if (a) b\n	ok
+if (a) b; else\n	ok
+if (a) b\nelse\n	ok ok
+if (a) b |\n	<then pipe>
+if (a) b &&\n	<then cmdand>
+while (a) b |\n	<while pipe>
+for x (a) b &&\n	<for cmdand>
+for x (a b) for y (c)\n	<for for>
+for x (a b) if (c)\n	<for if>
+for x (a) { b } |\n	<pipe>
+repeat 2 a\n	ok
+repeat 2 a &&\n	<repeat cmdand>
+repeat 2 repeat 3\n	<repeat repeat>
+repeat 2 repeat\n	ok
+repeat 2 repeat 3 {\n	<repeat repeat>
+repeat $(\n	<repeat cmdsubst>
+repeat "\n	<repeat dquote>
+function f a |\n	<pipe>
+function f a\n	<function>
+function f if\n	<function>
+function f { if a; then\n	<function then>
+while (a)\n	<while>	setopt cshjunkieloops
+while (a)\nb\n	<while> <while>	setopt cshjunkieloops
+while (a); b; end\n	ok	setopt cshjunkieloops
+for x in a\nb\n	<for> <for>	setopt cshjunkieloops
+for x in a\nb\nend\n	<for> <for> ok	setopt cshjunkieloops
+for x (a)\n	<for>	setopt cshjunkieloops
+repeat 2\nb\n	<repeat> <repeat>	setopt cshjunkieloops
+repeat 2\nb\nend\n	<repeat> <repeat> ok	setopt cshjunkieloops
+echo "a\n	ok	setopt cshjunkiequotes
+echo 'a\n	ok	setopt cshjunkiequotes
+echo `a\n	ok	setopt cshjunkiequotes
+echo "a\\\n	<dquote>	setopt cshjunkiequotes
+echo 'a\\\n	<quote>	setopt cshjunkiequotes
+echo "a ${b\n	ok	setopt cshjunkiequotes
+echo "a $(b\n	<dquote cmdsubst>	setopt cshjunkiequotes
+echo ${b\n	<braceparam>	setopt cshjunkiequotes
+echo $(b "\n	ok	setopt cshjunkiequotes
+echo $'a\n	ok	setopt cshjunkiequotes
+echo "a `b\n	ok	setopt cshjunkiequotes
+echo 'a''\n	<quote>	setopt rcquotes
+echo 'a''b'\n	ok	setopt rcquotes
+echo $'a''\n	<quote>	setopt rcquotes
+{\n	<cursh>	setopt ignorebraces
+{ a\n	<cursh>	setopt ignorebraces
+while a {\n	<while>	setopt ignorebraces
+if (a) {\n	<then>	setopt ignorebraces
+f() {\n	<function>	setopt ignorebraces
+echo ${a\n	<braceparam>	setopt ignorebraces
+echo ${a:-{\n	<braceparam>	setopt ignorebraces
+function f {\n	<function>	setopt ignorebraces
+{ a }\n	<cursh>	setopt ignoreclosebraces
+{ a; }\n	ok	setopt ignoreclosebraces
+f() { a }\n	<function>	setopt ignoreclosebraces
+if # a\n	<if>	setopt interactivecomments
+if a; then # b "\n	<then>	setopt interactivecomments
+a && # b\n	<cmdand>	setopt interactivecomments
+a | # b "\n	<pipe>	setopt interactivecomments
+a \\ # b\n	ok	setopt interactivecomments
+a # b \\\n	ok	setopt interactivecomments
+# a "\n	ok	setopt interactivecomments
+while # a\n# b\n	<while> <while>	setopt interactivecomments
+case x in # a\n	<case>	setopt interactivecomments
+case x in a) # a\n	<case>	setopt interactivecomments
+a=( # "\n	<array>	setopt interactivecomments
+echo "a # b\n	<dquote>	setopt interactivecomments
+echo $(a # b\n	<cmdsubst>	setopt interactivecomments
+echo $(a # b)\n	<cmdsubst>	setopt interactivecomments
+echo ${a # b\n	<braceparam>	setopt interactivecomments
+(( 1 # b\n	<math>	setopt interactivecomments
+[[ a # b\n	<cond>	setopt interactivecomments
+cat <<E # b "\n	<heredoc>	setopt interactivecomments
+f() # b\n	<function>	setopt interactivecomments
+echo (a\n	ok	setopt shglob
+echo a(b\n	ok	setopt shglob
+if (a)\n	<if>	setopt shglob
+f ( )\n	ok	setopt shglob
+f (\n	ok	setopt shglob
+case x in (a\n	ok	setopt shglob
+case x in (a)\n	<case>	setopt shglob
+while a\n	<while>	emulate sh
+while a; do\n	<while>	emulate sh
+for x in a\n	<for>	emulate sh
+f() {\n	<function>	emulate sh
+f()\n	<function>	emulate sh
+f() a\n	ok	emulate sh
+if a; then\n	<then>	emulate sh
+a &&\n	<cmdand>	emulate sh
+echo "\n	<dquote>	emulate sh
+{ a |\n	<cursh pipe>	emulate sh
+case x in\n	<case>	emulate sh
+# a\n	ok	emulate sh
+# "\n	<dquote>	emulate sh
+function f {\n	<function>	emulate ksh
+function f\n	<function>	emulate ksh
+select x\n	<select>	emulate ksh
+[[ a = b\n	<cond>	emulate ksh
+(( a\n	<math>	emulate ksh
+while (a)\n	<while>	emulate csh
+foreach x (a)\n	<foreach>	emulate csh
+echo "\n	ok	emulate csh
+while\n	ok	disable -r while
+if a &&\n	<cmdand>	disable -r if
+{\n	ok	disable -r {
+w\n	<while>	alias w=while
+w a\n	<while>	alias w=while
+w\n	<while>	alias w='while a; do'
+w b\n	<while>	alias w='while a; do'
+w w\n	<while while>	alias w='while '
+i b\n	<then>	alias i='if a; then'
+i b; else\n	<else>	alias i='if a; then'
+q\n	<dquote>	alias q='echo "a'
+q b\n	<dquote>	alias q='echo "a'
+q b"\n	ok	alias q='echo "a'
+q\n	<quote>	alias q="echo 'a"
+q b'\n	ok	alias q="echo 'a"
+q\n	<bquote>	alias q='echo `a'
+q\n	<cmdsubst>	alias q='echo $(a'
+q\n	<cmdsubst pipe>	alias q='echo $(a |'
+q\n	<braceparam>	alias q='echo ${a'
+q\n	<mathsubst>	alias q='echo $((1'
+q\n	<cmdand>	alias q='a &&'
+q q\n	<cmdand cmdand>	alias q='a &&'
+q r\n	ok	alias q='a && '
+q\n	<pipe>	alias q='a |'
+q\n	<pipe errpipe>	alias q='a | b |&'
+q\n	<cursh>	alias q='{'
+q\n	<subsh>	alias q='('
+q\n	<function>	alias q='f() {'
+q\n	<array>	alias q='a=('
+q b\n	<array>	alias q='a=('
+q\n	<cond>	alias q='[['
+q\n	<cond>	alias q='[[ a ='
+q\n	<math>	alias q='(('
+q\n	<heredoc>	alias q='cat <<E'
+q\na\n	<heredoc> <heredoc>	alias q='cat <<E'
+q\na\nE\n	<heredoc> <heredoc> ok	alias q='cat <<E'
+q\na\nE\n	<pipe heredoc> <pipe heredoc> <pipe>	alias q='cat <<E |'
+q\n	ok	alias q='a \\\\'
+q b\n	ok	alias q='a \\\\'
+q\n	ok	alias q='\\\\'
+q\n	<then>	alias q=$'if a\nthen'
+q\n	<if>	alias q=$'a\nif'
+q\n	ok	alias q=$'a\n'
+a G\n	ok	alias -g G='| b'
+a G\n	<pipe>	alias -g G='|'
+a G\n	<cmdand>	alias -g G='&&'
+a G\n	<cmdand cursh>	alias -g G='&& {'
+a G\n	<dquote>	alias -g G='"'
+a G b" G\n	<dquote>	alias -g G='"'
+a G\n	<cmdsubst>	alias -g G='$('
+G\n	<if>	alias -g G=if
+echo G\n	ok	alias -g G=if
+echo G\n	<if>	alias -g G='; if'
+b.txt\n	ok	alias -s txt='a &&'
+b.txt\n	<if>	alias -s txt='if'
+b.txt\n	<dquote>	alias -s txt='a "'
+a\nb\n	<if> <then>	alias a=if b=then
+a c; b\n	<if>	alias a='if '
+if\n	<while>	alias if=while
+while a\nthen\n	<while> <while>	alias then=do
+x y\n	<for>	alias x='for '
+for x in a\nd\n	<for> <for>	alias d=do
+{ b\n	<cursh pipe>	alias b='b |'
+a && b\n	<cmdand pipe>	alias b='b |'
+echo $(b\n	<cmdsubst pipe>	alias b='b |'
+echo "$(b\n	<dquote cmdsubst pipe>	alias b='b |'
+b\n	<>	alias b='b ('
+( b\n	ok	alias b='b )'
+{ b\n	ok	alias b='b }'
+if a; then b\n	ok	alias b='b; fi'
+while a; do b\n	ok	alias b='b; done'
+if a; then b\n	<then dquote>	alias b='b "c'
+a && b\n	ok	alias b='# c'
+a && b\n	<cmdand>	setopt interactivecomments; alias b='# c'
+if b\n	<if>	setopt interactivecomments; alias b='b # c'
+w\n	ok	unsetopt aliases; alias w=while
+\\w\n	ok	alias w=while
+"w"\n	ok	alias w=while
+w\\\n	<>	alias w=while
+a &&\n	<cmdand>	alias a=a b=b
+a &&\nb |\n	<cmdand> <cmdand pipe>	alias a='a -x'
+a | (a\n	<pipe subsh>	alias a='a -x'
+f() {\n	ok	alias f='f -x'
+f() {\n	<function>	setopt aliasfuncdef; alias f='g'
+time {\n	<cursh>
+time ( a |\n	<subsh pipe>
+time if a; then\n	<then>
+! {\n	<cursh>
+! if a\n	<if>
+! a &&\n	<cmdand>
+coproc {\n	<cursh>
+coproc while a\n	<while>
+nocorrect if a; then\n	ok
+nocorrect {\n	ok
+noglob {\n	ok
+exec 3<<E\n	<heredoc>
+exec 3<<E\na\nE\n	<heredoc> <heredoc> ok
+a=b {\n	ok
+a=b if\n	ok
+{fd}>f {\n	ok
+<f while\n	<while>
+<f { a\n	<cursh>
+<<E while a\n	<while heredoc>
+<<E {\nx\nE\n	<cursh heredoc> <cursh heredoc> <cursh>
+{ a } <<E\n	<heredoc>
+{ a } >f |\n	<pipe>
+( a ) <<E |\nx\nE\n	<pipe heredoc> <pipe heredoc> <pipe>
+if a; then b; fi <<E\n	<heredoc>
+while a; do b; done <<E &&\nx\nE\n	<cmdand heredoc> <cmdand heredoc> <cmdand>
+function f g {\n	<function>
+function f g h\n	<function>
+function -T f {\n	<function>
+function -- f\n	<function>
+function "f\n	<function dquote>
+function f; {\n	<function>
+f() g() {\n	<function function>
+f() { a } |\n	<pipe>
+f() { a } <<E\n	<heredoc>
+f() for x in a; do\n	<function for>
+f() [[ a\n	<function cond>
+f() (( 1\n	<function math>
+f() repeat 2 {\n	<function repeat>
+f() { g() {\n	<function function>
+f() { function g {\n	<function function>
+() if a; then\n	<function then>
+() { a } "b\n	<function dquote>
+() { a } b |\n	<pipe>
+() { a } b \\\n	<>
+function { a } "b\n	<function dquote>
+case x in (a|b\n	<case>
+case x in (a|\n	<case>
+case x in (a|b) c\n	<case>
+case x in a) b ;& c)\n	<case>
+case x in a) b ;| \n	<case>
+case x in a) b;; esac |\n	<pipe>
+case x in a) b;; esac\n	ok
+case x in a) if b; then\n	<case then>
+case x in a) b |\n	<case pipe>
+case "x\n	<case dquote>
+case x in "a\n	<case dquote>
+case x in $(a\n	<case cmdsubst>
+case $(a\n	<case cmdsubst>
+case x in\n(a)\n	<case> <case>
+case x in\n\n\n	<case> <case> <case>
+case x {\na) b;;\n	<case> <case>
+case x {\na) b;;\n}\n	<case> <case> ok
+for x in $(a\n	<for cmdsubst>
+for x in "a\n	<for dquote>
+for x in a \\\n	<for>
+for x in a \\\nb\n	<for> <for>
+for x y in a b\n	<for>
+for x; do\n	<for>
+for x\ndo\n	<for> <for>
+for x\nin a\n	<for> <for>
+for x\nin a\ndo\n	<for> <for> <for>
+for ((;;\n	<for math>
+for ((;;))\n	<for>
+for ((;;)) {\n	<for>
+for (( i=$(a\n	<for math cmdsubst>
+for (( i="a\n	<for math>
+for ((i=0;\ni<2;\ni++))\n	<for math> <for math> <for>
+if (( 1\n	<if math>
+if (( 1 )) && [[ a\n	<if cmdand cond>
+if [[ a &&\nb ]]; then\n	<if cond> <then>
+if [[ a &&\nb ]]\n	<if cond> <if>
+if ! a\n	<if>
+if { a\n	<if cursh>
+if { a } {\n	<then>
+if ( a\n	<if subsh>
+if a; then b; else if c; then\n	<else then>
+if a; then b; else if c; then d; fi\n	<else>
+if a; then if b; then c; fi\n	<then>
+if a; then b; elif c; then d; elif e\n	<elif>
+if a; then b; done\n	<elif>
+if a; then b; esac\n	<elif>
+if a; then b; }\n	<elif>
+if a; then }\n	<elif>
+if a; else\n	ok
+if a; elif\n	ok
+if; then\n	<then>
+while [[ a\n	<while cond>
+while (( 1\n	<while math>
+while { a\n	<while cursh>
+while a | b\n	<while>
+while a &&\n	<while cmdand>
+while a; do b &&\n	<while cmdand>
+while a; do b; done <\n	ok
+while; do\n	<while>
+while a; do while b\n	<while while>
+until while a; do\n	<until while>
+select x in "a\n	<select dquote>
+select x (a\n	<select>
+repeat 3 {\na\n	<repeat> <repeat>
+repeat 3 if a; then\n	<repeat then>
+repeat 3 (\n	<repeat subsh>
+repeat 2 repeat 3; do\n	<repeat repeat>
+[[ -n $(\n	<cond cmdsubst>
+[[ a = "b\n	<cond dquote>
+[[ ( a && ( b ||\n	<cond>
+[[ a && ! b\n	<cond>
+[[ a =~ (b\n	<cond>
+[[ a < \n	<cond>
+[[ a < b\n	<cond>
+[[ a -eq\n	<cond>
+[[ -f a &&\n\n\n	<cond> <cond> <cond>
+[[ a ]] ||\n	<cmdor>
+[[ a ]] && [[ b\n	<cmdand cond>
+[[ a\n]]\n	<cond> ok
+[[ \n	<cond>
+[[ $((1\n	<cond mathsubst>
+(( a = $(b\n	<math cmdsubst>
+(( a["b\n	<math>
+(( ( a\n	<math>
+(( a ?\n	<math>
+((\n1\n	<math> <math>
+((a) &&\n	<subsh cmdand>
+((a); b\n	<subsh>
+$((\n	<mathsubst>
+$(a\n	<cmdsubst>
+$(a) &&\n	<cmdand>
+${a\n	<braceparam>
+"a\n	<dquote>
+'a\n	<quote>
+`a\n	<bquote>
+"a" "b\n	<dquote>
+a"b"'c\n	<quote>
+a'b"c\n	<quote>
+a"b'c\n	<dquote>
+echo $"a\n	<dquote>
+echo "a$'b\n	<dquote>
+echo ${(j:,:)a\n	<braceparam>
+echo ${a[$(b\n	<braceparam cmdsubst>
+echo ${a["b\n	<braceparam dquote>
+echo ${a//"b\n	<braceparam dquote>
+echo "${a["b\n	<dquote braceparam dquote>
+echo "${a:-'b\n	<dquote braceparam>
+echo "${a:-`b\n	<dquote braceparam bquote>
+echo "${a:-${b:-"c\n	<dquote braceparam braceparam dquote>
+echo "$((${a\n	<dquote mathsubst braceparam>
+echo "$(( $(a "b\n	<dquote mathsubst cmdsubst dquote>
+echo $(( "a\n	<mathsubst>
+echo $((a) | (b\n	<cmdsubst pipe subsh>
+echo $( (a) | (b\n	<cmdsubst pipe subsh>
+echo $( { a\n	<cmdsubst cursh>
+echo $( case x in a)\n	<cmdsubst case>
+echo $( case x in a) b;; esac\n	<cmdsubst>
+echo $(a <<E\nb\n	<cmdsubst heredoc> <cmdsubst heredoc>
+echo $(a <<E\nb\nE\n	<cmdsubst heredoc> <cmdsubst heredoc> <cmdsubst>
+echo `a $(b\n	<bquote>
+echo `a \\`b\n	<bquote>
+echo <(a <(b\n	<cmdsubst cmdsubst>
+echo =(a "b\n	<cmdsubst dquote>
+a[$((1\n	<mathsubst>
+a[${b\n	<braceparam>
+a["b\n	<dquote>
+a[b]="c\n	<dquote>
+a=${b\n	<braceparam>
+a=`b\n	<bquote>
+a=$'b\n	<quote>
+a=( b (c\n	<array>
+a=( b\n)\n	<array> ok
+a=( b\n) c &&\n	<array> <cmdand>
+a=(b) d=(c\n	<array>
+a=(b)\n	ok
+a+=\n	ok
+local a=(b\n	<array>
+export a="b\n	<dquote>
+typeset -A a=(b\nc)\n	<array> ok
+readonly a=( $(b\n	<array cmdsubst>
+print a > $(b\n	<cmdsubst>
+print a > ${b\n	<braceparam>
+print a 2>&1 |\n	<pipe>
+print a >&2 &&\n	<cmdand>
+cat <<E <<-F\na\nE\n	<heredoc> <heredoc> <heredocd>
+cat <<E <<-F\na\nE\nb\n\tF\n	<heredoc> <heredoc> <heredocd> <heredocd> ok
+cat <<E; cat <<F\na\nE\n	<heredoc> <heredoc> <heredoc>
+cat <<E; if a; then\n	<then heredoc>
+cat <<E; if a; then\nx\nE\n	<then heredoc> <then heredoc> <then>
+cat <<\\E\n	<heredoc>
+cat <<"E F"\na\nE F\n	<heredoc> <heredoc> ok
+cat <<E\n$(\n	<heredoc> <heredoc>
+cat <<E\n$(\nE\n	<heredoc> <heredoc> ok
+cat <<E\na\\\nE\n	<heredoc> <heredoc> <heredoc>
+cat <<E\na\\\nE\nE\n	<heredoc> <heredoc> <heredoc> ok
+cat <<'E'\na\\\nE\n	<heredoc> <heredoc> ok
+cat <<E &\n	<heredoc>
+cat <<E ||\nx\nE\n\n	<cmdor heredoc> <cmdor heredoc> <cmdor> <cmdor>
+cat <<E |\nx\nE\ncat <<F\n	<pipe heredoc> <pipe heredoc> <pipe> <pipe heredoc>
+cat <<<"a\n	<dquote>
+cat <<<$(a\n	<cmdsubst>
+a || b || c ||\n	<cmdor cmdor cmdor>
+a || b && c | d |\n	<cmdor cmdand pipe pipe>
+a | b && c | d ||\n	<cmdand cmdor>
+a | b | c | d |\n	<pipe pipe pipe pipe>
+a; b && c; d |\n	<pipe>
+a & b &&\n	<cmdand>
+a &| b |\n	<pipe>
+a && { b; } &&\n	<cmdand cmdand>
+a && ( b ) |\n	<cmdand pipe>
+a && b\n	ok
+a && b;\n	ok
+{ a; b; } | { c\n	<pipe cursh>
+{ a && b\n	<cursh>
+{ a && b;\n	<cursh>
+{ a &\n	<cursh>
+( a &\n	<subsh>
+( a |& \n	<subsh errpipe>
+(a;b) && (c\n	<cmdand subsh>
+( { [[ a = b\n	<subsh cursh cond>
+{ { { {\n	<cursh cursh cursh cursh>
+( ( ( (\n	<subsh subsh subsh subsh>
+{ a } { b\n	ok
+{ a } b\n	ok
+{}\n	ok
+{ }\n	ok
+( )\n	ok
+()\n{\n	<function> <function>
+a\\\n\\\nb\n	<> <> ok
+a \\\n&&\n	<> <cmdand>
+a &\\\n&\n	<> ok
+i\\\nf a\n	<> <if>
+if a; th\\\nen\n	<if> <then>
+"a\\\nb\n	<dquote> <dquote>
+'a\\\nb\n	<quote> <quote>
+$\\\n(a\n	<> <cmdsubst>
+$(a \\\n	<cmdsubst>
+${a\\\n	<braceparam>
+a#b\n	ok
+a \#\n	ok
+print a#"b\n	<dquote>
+{ # a\n	<cursh>
+echo a{b,\n	ok
+echo *(a\n	<>
+echo (a b\n	<>
+echo (a b)\n	ok
+echo ((a\n	<>
+echo a=(b\n	<>
+echo a=(b c\n	<>
+echo ~[a\n	ok
+echo [a\n	ok
+echo ^(a\n	<>
+echo x(#qa\n	<>
+x() y &&\n	<cmdand>
+if [[ a ]] b\n	ok
+if [[ a ]] b &&\n	<then cmdand>
+if (( 1 )) b; else\n	ok
+if [[ a ]] { b } c\n	<elif>
+while [[ a ]] b |\n	<while pipe>
+always\n	ok
+{ a } always b\n	ok
+{ a }; always {\n	ok
+end\n	ok
+in\n	ok
+]]\n	ok
+))\n	ok
+done }\n	ok
+{ a ))\n	ok
+( a ))\n	ok
+while a; do b }\n	ok
+{ while a; do b; }\n	ok
+( while a; do b )\n	ok
+( if a; then b )\n	<subsh elif>
+[[ a = b )\n	ok
+[[ a b\n	<cond>
+[[ a b c\n	<cond>
+for x in a; b }\n	ok
+f( {\n	<>
+f(a) {\n	ok
+function\nf\n	<function> ok
+function f\n\n{\n	<function> <function> <function>
+&& a\n	ok
+| a\n	ok
+; a\n	ok
+;\n	ok
+a ;; b\n	ok
+a |||\n	ok
+a &&&\n	ok
+a &&&&\n	ok
+< \n	ok
+<<\n	ok
+<<<\n	ok
+> > a\n	ok

@@ -3473,6 +3473,7 @@ fn a_widget_can_repeat_the_last_vi_change() {
     assert_eq!(play(&mut session, &mut terminal, false).0, "cdef");
 }
 mod options;
+mod second_prompt;
 
 #[path = "../tests/compctl_differential.rs"]
 mod compctl_differential;
