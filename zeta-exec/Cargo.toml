@@ -1,9 +1,12 @@
 [package]
 name = "zeta-exec"
+description = "zeta's engine: expansion, builtins, jobs, modules, history and the line editor"
 edition.workspace = true
 version.workspace = true
-license-file.workspace = true
-exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 # Native descriptor inheritance requires narrowly scoped system calls in platform/.
 [lints.rust]
@@ -15,14 +18,14 @@ pty-driver = []
 
 [dependencies]
 blake3 = "1.8.9"
-# self_cell is used under its Apache-2.0 licence (see LICENSE.md).
+# self_cell is used under its Apache-2.0 licence (see THIRD-PARTY-NOTICES.md).
 self_cell = "1.3.0"
 zeta-lex = { path = "../zeta-lex" }
 zeta-parse = { path = "../zeta-parse" }
 tempfile = { version = "3", default-features = false }
 libc = "0.2"
-# The Liminal Net signal client (T997b): POSIX pass-through on Unix, the node network on Windows.
-liminal-net = { path = "../../net/liminal-net" }
+# The signal client: a pass-through to kill(2) on Unix, named pipes on Windows.
+liminal-net = { path = "../liminal-net" }
 unicode-width = "0.2"
 onig = { version = "6.5.3", default-features = false }
 pcre2-sys = "=0.2.10"

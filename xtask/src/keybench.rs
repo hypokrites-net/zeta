@@ -320,7 +320,7 @@ fn measure(
         ("ZDOTDIR", Some(OsStr::new(&home_var))),
         ("XDG_CACHE_HOME", Some(fixture.cache.as_os_str())),
         ("LOCALAPPDATA", Some(fixture.cache.as_os_str())),
-        ("ZSH_FORKS", Some(OsStr::new(&plugins))),
+        ("ZETA_PLUGIN_DIR", Some(OsStr::new(&plugins))),
         fixture.function_env(),
         ("TERM", Some(OsStr::new("xterm-256color"))),
         ("NO_POWERLINE", (!powerline).then(|| OsStr::new("1"))),
@@ -513,18 +513,7 @@ pub(super) fn run() -> io::Result<bool> {
     let reference = env::var_os("REFDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("xtask/tests/keybench"));
-    let forks = env::var_os("ZSH_FORKS")
-        .or_else(|| env::var_os("ZETA_PLUGIN_DIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(
-                env::var_os("HOME")
-                    .or_else(|| env::var_os("USERPROFILE"))
-                    .unwrap_or_default(),
-            )
-            .join("zsh-forks")
-        });
-    let forks = std::path::absolute(forks)?;
+    let forks = std::path::absolute(xtask::plugin_dir()?)?;
     for name in [
         "zsh-completions/src",
         "zsh-syntax-highlighting/zsh-syntax-highlighting.zsh",
@@ -533,7 +522,7 @@ pub(super) fn run() -> io::Result<bool> {
         "powerline/scripts/powerline-render",
     ] {
         fs::metadata(forks.join(name))
-            .map_err(|e| io::Error::other(format!("ZSH_FORKS/{name}: {e}")))?;
+            .map_err(|e| io::Error::other(format!("ZETA_PLUGIN_DIR/{name}: {e}")))?;
     }
     let target = root.join("target");
     let binary = if let Some(exe) = env::var_os("ZETA_KEYBENCH_BIN") {

@@ -1,5 +1,5 @@
 // Common prefix/suffix edits as in mkundoent, Src/Zle/zle_utils.c.
-// Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::editor::Line;
 
 #[derive(Clone)]

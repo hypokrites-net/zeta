@@ -29,6 +29,7 @@ fn main() {
         "src",
         "../zeta-parse/src",
         "../zeta-lex/src",
+        "../liminal-net/src",
         "../zeta/src",
     ] {
         println!("cargo:rerun-if-changed={input}");

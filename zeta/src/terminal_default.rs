@@ -1,13 +1,9 @@
-//! Z1-DEFAULT on Windows: `zeta --install-default` adds a zeta profile to every
+//! On Windows `zeta --install-default` adds a zeta profile to every
 //! Windows Terminal `settings.json` found (Store, Preview, unpackaged), makes it
 //! the `defaultProfile`, keeps a byte copy of each file beside it and records the
 //! previous default in the state file. `zeta --revert-default` undoes both in one
 //! step. The files are JSON with comments: every change is a splice of the
 //! original text, so comments and layout outside the changed member survive.
-//!
-//! Xiu has no setting for the program its shell tab starts (its Windows starter
-//! takes only cmd, Windows PowerShell, pwsh, wsl and ssh), so the Xiu half is the
-//! [`Xiu`] seam: the real one reports that and changes nothing.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::{
@@ -25,24 +21,6 @@ fn fail<T>(message: impl Into<String>) -> Result<T, (u8, String)> {
 /// The zeta profile's fixed id, so install and revert find it again.
 pub const GUID: &str = "{6f1e2a0c-7a5d-4e9b-9c3e-2d7e5a1b0f4d}";
 const BACKUP_SUFFIX: &str = "zeta-backup";
-
-/// Xiu's default-shell setting. `set` returns the previous value to save.
-pub trait Xiu {
-    fn set(&mut self, zeta: &Path) -> Result<Option<String>, String>;
-    fn restore(&mut self, previous: &str) -> Result<(), String>;
-}
-
-/// Xiu as it is: no default-shell setting exists yet.
-pub struct XiuWithoutSetting;
-
-impl Xiu for XiuWithoutSetting {
-    fn set(&mut self, _: &Path) -> Result<Option<String>, String> {
-        Ok(None)
-    }
-    fn restore(&mut self, _: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 // ---- JSONC scanning: spans into the original text, nothing rewritten ----
 
@@ -527,37 +505,33 @@ fn backup_path(settings: &Path) -> PathBuf {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct State {
     terminals: Vec<(PathBuf, Change)>,
-    xiu: Option<String>,
 }
 
 impl State {
     fn parse(text: &str) -> Option<Self> {
         let mut state = Self::default();
         for line in text.lines() {
-            match line.split_once('=') {
-                Some(("terminal", v)) => {
-                    let f: Vec<_> = v.split('\t').collect();
-                    let [path, guid, added, previous] = f[..] else {
-                        return None;
-                    };
-                    state.terminals.push((
-                        path.into(),
-                        Change {
-                            guid: guid.into(),
-                            created: added.parse().ok()?,
-                            previous: (!previous.is_empty()).then(|| previous.into()),
-                        },
-                    ));
-                }
-                Some(("xiu", v)) => state.xiu = Some(v.into()),
-                _ => {}
-            }
+            let Some(v) = line.strip_prefix("terminal=") else {
+                continue;
+            };
+            let f: Vec<_> = v.split('\t').collect();
+            let [path, guid, added, previous] = f[..] else {
+                return None;
+            };
+            state.terminals.push((
+                path.into(),
+                Change {
+                    guid: guid.into(),
+                    created: added.parse().ok()?,
+                    previous: (!previous.is_empty()).then(|| previous.into()),
+                },
+            ));
         }
-        (!state.terminals.is_empty() || state.xiu.is_some()).then_some(state)
+        (!state.terminals.is_empty()).then_some(state)
     }
     fn render(&self) -> String {
         let mut out =
-            "# zeta --install-default: Windows Terminal and Xiu defaults before zeta\n".to_owned();
+            "# zeta --install-default: Windows Terminal defaults before zeta\n".to_owned();
         for (path, c) in &self.terminals {
             out += &format!(
                 "terminal={}\t{}\t{}\t{}\n",
@@ -566,9 +540,6 @@ impl State {
                 c.created,
                 c.previous.as_deref().unwrap_or("")
             );
-        }
-        if let Some(x) = &self.xiu {
-            out += &format!("xiu={x}\n");
         }
         out
     }
@@ -601,14 +572,10 @@ impl Setup {
         note(out, &format!("{prefix}{action}"))
     }
 
-    pub fn install(&self, xiu: &mut impl Xiu, out: &mut impl Write) -> Outcome {
-        let earlier = match fs::read_to_string(&self.state) {
+    pub fn install(&self, out: &mut impl Write) -> Outcome {
+        let mut state = match fs::read_to_string(&self.state) {
             Ok(text) => State::parse(&text).unwrap_or_default(),
             Err(_) => State::default(),
-        };
-        let mut state = State {
-            terminals: earlier.terminals.clone(),
-            xiu: earlier.xiu.clone(),
         };
         let mut planned = vec![];
         for path in &self.settings {
@@ -649,7 +616,6 @@ impl Setup {
             &format!("save the previous defaults in {}", self.state.display()),
         )?;
         if self.dry_run {
-            note(out, "Xiu: no default-shell setting yet; nothing to change")?;
             return Ok(0);
         }
         for (path, text, next, change) in planned {
@@ -661,16 +627,7 @@ impl Setup {
             state.terminals.retain(|(p, _)| *p != path);
             state.terminals.push((path, change));
         }
-        match xiu.set(&self.zeta) {
-            Ok(Some(previous)) => {
-                if state.xiu.is_none() {
-                    state.xiu = Some(previous);
-                }
-            }
-            Ok(None) => note(out, "Xiu: no default-shell setting yet; nothing changed")?,
-            Err(e) => note(out, &format!("Xiu: {e}"))?,
-        }
-        if state.terminals.is_empty() && state.xiu.is_none() {
+        if state.terminals.is_empty() {
             return Ok(0);
         }
         write_atomically(&self.state, state.render().as_bytes())
@@ -679,7 +636,7 @@ impl Setup {
         Ok(0)
     }
 
-    pub fn revert(&self, xiu: &mut impl Xiu, out: &mut impl Write) -> Outcome {
+    pub fn revert(&self, out: &mut impl Write) -> Outcome {
         let text = match fs::read_to_string(&self.state) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -725,10 +682,6 @@ impl Setup {
             write_atomically(&path, next.as_bytes())
                 .map_err(|e| (1, format!("zeta: {}: {e}", path.display())))?;
         }
-        if let Some(previous) = &state.xiu {
-            xiu.restore(previous)
-                .map_err(|e| (1, format!("zeta: Xiu: {e}")))?;
-        }
         fs::remove_file(&self.state)
             .map_err(|e| (1, format!("zeta: {}: {e}", self.state.display())))?;
         note(out, "previous defaults restored")?;
@@ -756,9 +709,9 @@ pub fn cli(install: bool, dry_run: bool, out: &mut impl Write) -> Outcome {
         dry_run,
     };
     if install {
-        setup.install(&mut XiuWithoutSetting, out)
+        setup.install(out)
     } else {
-        setup.revert(&mut XiuWithoutSetting, out)
+        setup.revert(out)
     }
 }
 
@@ -896,23 +849,6 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct FakeXiu {
-        set: Vec<PathBuf>,
-        restored: Vec<String>,
-    }
-
-    impl Xiu for FakeXiu {
-        fn set(&mut self, zeta: &Path) -> Result<Option<String>, String> {
-            self.set.push(zeta.into());
-            Ok(Some("shell://".into()))
-        }
-        fn restore(&mut self, previous: &str) -> Result<(), String> {
-            self.restored.push(previous.into());
-            Ok(())
-        }
-    }
-
     struct Host {
         dir: tempfile::TempDir,
     }
@@ -939,22 +875,21 @@ mod tests {
         }
     }
 
-    fn run(setup: &Setup, install: bool, xiu: &mut FakeXiu) -> (Outcome, String) {
+    fn run(setup: &Setup, install: bool) -> (Outcome, String) {
         let mut out = vec![];
         let result = if install {
-            setup.install(xiu, &mut out)
+            setup.install(&mut out)
         } else {
-            setup.revert(xiu, &mut out)
+            setup.revert(&mut out)
         };
         (result, String::from_utf8(out).unwrap())
     }
 
     #[test]
-    fn install_keeps_a_backup_and_revert_restores_terminal_and_xiu() {
+    fn install_keeps_a_backup_and_revert_restores_the_file() {
         let host = Host::new();
         let setup = host.setup(false);
-        let mut xiu = FakeXiu::default();
-        let (result, out) = run(&setup, true, &mut xiu);
+        let (result, out) = run(&setup, true);
         assert_eq!(result, Ok(0), "{out}");
         let store = &locations(host.dir.path())[0];
         assert_eq!(
@@ -962,24 +897,24 @@ mod tests {
             WITH_COMMENTS
         );
         assert_eq!(default_of(&host.store()).as_deref(), Some(GUID));
-        assert_eq!(xiu.set, [PathBuf::from(ZETA)]);
         let state = fs::read_to_string(&setup.state).unwrap();
         assert!(
             state.contains("{61c54bbd-c2c6-5271-96e7-009a87ff44bf}"),
             "{state}"
         );
-        assert!(state.contains("\nxiu=shell://\n"), "{state}");
         // A second install keeps the first saved default.
-        assert_eq!(run(&setup, true, &mut xiu).0, Ok(0));
+        assert_eq!(run(&setup, true).0, Ok(0));
         assert_eq!(fs::read_to_string(&setup.state).unwrap(), state);
+        // A line that names nothing zeta knows, as earlier builds could write
+        // one for another terminal, is passed over.
+        fs::write(&setup.state, state + "other=shell://\n").unwrap();
 
-        let (result, out) = run(&setup, false, &mut xiu);
+        let (result, out) = run(&setup, false);
         assert_eq!(result, Ok(0), "{out}");
         assert_eq!(host.store(), WITH_COMMENTS);
-        assert_eq!(xiu.restored, ["shell://"]);
         assert!(!setup.state.exists());
         // Nothing left to revert.
-        let (result, _) = run(&setup, false, &mut xiu);
+        let (result, _) = run(&setup, false);
         assert!(result.unwrap_err().1.contains("nothing to revert"));
     }
 
@@ -987,14 +922,12 @@ mod tests {
     fn dry_run_changes_nothing() {
         let host = Host::new();
         let setup = host.setup(true);
-        let mut xiu = FakeXiu::default();
-        let (result, out) = run(&setup, true, &mut xiu);
+        let (result, out) = run(&setup, true);
         assert_eq!(result, Ok(0));
         assert!(out.contains("dry run: would add the zeta profile"), "{out}");
         assert_eq!(host.store(), WITH_COMMENTS);
         assert!(!setup.state.exists());
         assert!(!backup_path(&locations(host.dir.path())[0]).exists());
-        assert!(xiu.set.is_empty());
     }
 
     #[test]
@@ -1005,7 +938,7 @@ mod tests {
             fs::write(path, "{}").unwrap();
         }
         let setup = host.setup(false);
-        assert_eq!(run(&setup, true, &mut FakeXiu::default()).0, Ok(0));
+        assert_eq!(run(&setup, true).0, Ok(0));
         for path in locations(host.dir.path()) {
             let text = fs::read_to_string(&path).unwrap();
             assert_eq!(
@@ -1015,7 +948,7 @@ mod tests {
                 path.display()
             );
         }
-        assert_eq!(run(&setup, false, &mut FakeXiu::default()).0, Ok(0));
+        assert_eq!(run(&setup, false).0, Ok(0));
         for path in &locations(host.dir.path())[1..] {
             assert_eq!(fs::read_to_string(path).unwrap(), "{}");
         }

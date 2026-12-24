@@ -1,5 +1,5 @@
 // Core builtins follow zsh Src/builtin.c. Paul Falstad's notice applies.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use open_file::descriptor_number;
 #[cfg(unix)]
@@ -1167,14 +1167,33 @@ const SH_LETTERS: &[(char, &str)] = &[
     ('x', "xtrace"),
 ];
 
+pub(super) fn option_letters(sh: bool) -> &'static [(char, &'static str)] {
+    if sh { SH_LETTERS } else { LETTERS }
+}
+
 /// The option a letter names, spelled with `no` when the letter negates it.
 pub(super) fn option_letter(letter: char, sh: bool) -> Option<&'static str> {
-    let letters = if sh { SH_LETTERS } else { LETTERS };
-    letters
+    option_letters(sh)
         .iter()
         .find(|(c, _)| *c == letter)
         .map(|(_, name)| *name)
 }
+
+/// The second names of options, in order. `option_key` maps them.
+pub(super) const OPTION_ALIASES: &[&str] = &[
+    "braceexpand",
+    "dotglob",
+    "hashall",
+    "histappend",
+    "histexpand",
+    "log",
+    "mailwarn",
+    "onecmd",
+    "physical",
+    "promptvars",
+    "stdin",
+    "trackall",
+];
 
 pub(super) fn option_key(name: &str) -> (&str, bool) {
     let (name, negative) = match name {

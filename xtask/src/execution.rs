@@ -1,4 +1,4 @@
-// Follows zsh Test/ztst.zsh's %test status and stream records. See LICENSE.md.
+// Follows zsh Test/ztst.zsh's %test status and stream records. See THIRD-PARTY-NOTICES.md.
 use super::{build_bins, native, probe, runner};
 use std::{
     collections::BTreeMap,
@@ -227,7 +227,7 @@ fn corpus() -> io::Result<Vec<Case>> {
     }
     let mut cases = vec![];
     for (name, titles) in selected {
-        cases.extend(suite(name, &fs::read(test_dir().join(name))?, &titles)?);
+        cases.extend(suite(name, &fs::read(test_dir()?.join(name))?, &titles)?);
     }
     Ok(cases)
 }
@@ -366,7 +366,7 @@ fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
         }
     }
     if suite == "X06termquery.ztst" {
-        let source = fs::read_to_string(test_dir().join(suite))?;
+        let source = fs::read_to_string(test_dir()?.join(suite))?;
         let prep = source
             .split_once("%prep")
             .and_then(|(_, s)| s.split_once("%test"))

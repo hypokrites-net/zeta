@@ -1,4 +1,4 @@
-source "$ZSH_FORKS/zsh-autosuggestions/zsh-autosuggestions.plugin.zsh" || exit 1
+source "$ZETA_PLUGIN_DIR/zsh-autosuggestions/zsh-autosuggestions.plugin.zsh" || exit 1
 # Use the synchronous history strategy so no background worker is needed.
 unset ZSH_AUTOSUGGEST_USE_ASYNC
 print -s 'echo hello'

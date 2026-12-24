@@ -1,4 +1,4 @@
-// Follows zsh Src/exec.c (gethere) and Src/utils.c (getkeystring); zsh's licence applies, see LICENSE.md.
+// Follows zsh Src/exec.c (gethere) and Src/utils.c (getkeystring); zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 use super::SourceEncoding;
 use std::ops::Range;
 

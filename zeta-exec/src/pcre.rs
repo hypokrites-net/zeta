@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/pcre.c. Clint Adams's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! zsh/pcre builtins and conditional expressions.
 use super::*;
 use platform::pcre as re;

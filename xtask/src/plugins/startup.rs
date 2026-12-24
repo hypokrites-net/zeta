@@ -137,7 +137,7 @@ fn exercise(
         ("XDG_CACHE_HOME", &cache),
         ("PATH", &root),
         ("FPATH", &fpath),
-        ("ZSH_FORKS", &plugins),
+        ("ZETA_PLUGIN_DIR", &plugins),
         ("TERM", "xterm-256color"),
         ("LC_ALL", "C"),
     ] {
@@ -169,11 +169,11 @@ fn exercise(
 }
 
 const BENCH_RC: &str = r#"
-source "$ZSH_FORKS/zsh-autosuggestions/zsh-autosuggestions.plugin.zsh" || exit 1
+source "$ZETA_PLUGIN_DIR/zsh-autosuggestions/zsh-autosuggestions.plugin.zsh" || exit 1
 unset ZSH_AUTOSUGGEST_USE_ASYNC
-source "$ZSH_FORKS/zsh-completions/zsh-completions.plugin.zsh" || exit 1
-source "$ZSH_FORKS/zsh-history-substring-search/zsh-history-substring-search.plugin.zsh" || exit 1
-source "$ZSH_FORKS/zsh-syntax-highlighting/zsh-syntax-highlighting.plugin.zsh" || exit 1
+source "$ZETA_PLUGIN_DIR/zsh-completions/zsh-completions.plugin.zsh" || exit 1
+source "$ZETA_PLUGIN_DIR/zsh-history-substring-search/zsh-history-substring-search.plugin.zsh" || exit 1
+source "$ZETA_PLUGIN_DIR/zsh-syntax-highlighting/zsh-syntax-highlighting.plugin.zsh" || exit 1
 (( $+functions[_zsh_autosuggest_start] && $+functions[history-substring-search-up] &&
    $+functions[_zsh_highlight_preexec_hook] )) || exit 1
 [[ -f ${fpath[-1]}/_hello ]] || exit 1
@@ -205,7 +205,7 @@ fn benchmark_requires_cold_parses_and_zero_warm_parses() {
 
 pub(crate) fn bench() -> io::Result<bool> {
     use operator_bench::{MEASURED, WARMUPS, median, percentile};
-    let forks = checkout_root()?;
+    let forks = fs::canonicalize(xtask::plugin_dir()?)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let zeta = operator_bench::build_release(root)?;
     let tmp = tempfile::tempdir()?;
@@ -219,7 +219,7 @@ pub(crate) fn bench() -> io::Result<bool> {
         let mut cmd = std::process::Command::new(&zeta);
         crate::runner::isolate(&mut cmd, home);
         cmd.env("PATH", home)
-            .env("ZSH_FORKS", shell_path(&forks))
+            .env("ZETA_PLUGIN_DIR", shell_path(&forks))
             .env("FPATH", shell_path(&functions))
             .env("TERM", "xterm-256color")
             .env("LC_ALL", "C")
@@ -257,25 +257,6 @@ pub(crate) fn bench() -> io::Result<bool> {
     Ok(true)
 }
 
-fn checkout_root() -> io::Result<PathBuf> {
-    if let Some(dir) = env::var_os("ZETA_PLUGIN_DIR").or_else(|| env::var_os("ZSH_FORKS")) {
-        return fs::canonicalize(dir);
-    }
-    if let Some(dir) = xtask::test_dir().ancestors().nth(2)
-        && dir.join("zsh/Test").is_dir()
-    {
-        return fs::canonicalize(dir);
-    }
-    if let Some(home) = env::home_dir()
-        && home.join("zsh-forks/zsh").is_dir()
-    {
-        return fs::canonicalize(home.join("zsh-forks"));
-    }
-    Err(io::Error::other(
-        "set ZETA_PLUGIN_DIR to the local zsh-forks directory",
-    ))
-}
-
 // Re-publishing an identical tree leaves its mtime alone. Only a decoded
 // hit promotes an existing entry, even on a coarse-resolution filesystem.
 fn age_entries(cache: &Path) -> io::Result<Vec<PathBuf>> {
@@ -301,7 +282,7 @@ fn age_entries(cache: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 pub(crate) fn run(compare: bool) -> io::Result<bool> {
-    let forks = checkout_root()?;
+    let forks = fs::canonicalize(xtask::plugin_dir()?)?;
     let zeta = build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     let oracle = if compare {
         let oracle = env::var_os("ZETA_ORACLE_ZSH")

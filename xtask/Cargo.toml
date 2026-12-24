@@ -1,10 +1,13 @@
 [package]
 name = "xtask"
+description = "zeta's development tools: zsh's own test suites, comparisons with zsh, and benchmarks"
 default-run = "xtask"
 edition.workspace = true
 version.workspace = true
-license-file.workspace = true
-exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true

@@ -1,7 +1,3 @@
-target/
+target*/
 .target/
-target-gemini/
-target-*/
 *.pdb
-REPORT.md
-*.patch

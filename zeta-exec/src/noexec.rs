@@ -1,5 +1,5 @@
 // Non-executing checks at the simple-command boundary follow Src/exec.c and
-// Src/subst.c. Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Src/subst.c. Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::*;
 
 /// Check statically known expansion errors without invoking a command,
@@ -353,6 +353,10 @@ fn check_parameter(
 #[cfg(test)]
 #[test]
 fn noexec_diagnostics_agree_with_the_recorded_oracle() {
+    let name = "noexec_diagnostics_agree_with_the_recorded_oracle";
+    let Some(corpus) = xtask::or_skip(name, xtask::corpus()) else {
+        return;
+    };
     let recorded = include_str!("../../xtask/tests/noexec.tsv")
         .lines()
         .filter(|s| !s.starts_with('#'))
@@ -363,7 +367,7 @@ fn noexec_diagnostics_agree_with_the_recorded_oracle() {
         .collect::<HashMap<_, _>>();
     let mut errors = vec![];
     let mut matched = 0;
-    for chunk in xtask::corpus().unwrap() {
+    for chunk in corpus {
         let source = zeta_parse::decode_source(&chunk.code);
         if let Ok(script) = zeta_parse::parse(&source)
             && let Err(error) = validate(&script, |_| true)

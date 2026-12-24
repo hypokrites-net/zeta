@@ -1,3 +1,5 @@
+// Follows zsh Src/init.c and Src/input.c. Paul Falstad's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! Interactive input events. The caller owns the terminal and edit buffer.
 mod correction;
 #[cfg(test)]
@@ -503,6 +505,7 @@ impl Shell<'_> {
         }
         if self.jump.is_none() && name == "precmd" {
             self.check_mail(fds);
+            self.tell_refused_functions(fds);
         }
         if self.jump.is_none() {
             self.last = status;

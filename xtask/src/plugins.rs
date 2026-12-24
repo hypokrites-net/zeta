@@ -64,18 +64,15 @@ fn fizsh_layout(source: &Path, home: &Path) -> io::Result<()> {
 
 // The checkout can belong to a different user in a sandbox. Exercise the
 // installed layout without relaxing the shell's automatic fpath checks.
-fn plugin_command(zeta: &Path, test: &Path, home: &Path) -> io::Result<Command> {
-    let fork = test.parent().ok_or(io::ErrorKind::InvalidInput)?;
+fn plugin_command(zeta: &Path, home: &Path) -> io::Result<Command> {
     let version = home.join(zeta_exec::ZSH_VERSION);
     let functions = version.join("functions");
     // compaudit checks the immediate parent as well as each fpath entry.
     zeta_exec::create_private_dir(&version)?;
     zeta_exec::create_private_dir(&functions)?;
-    for file in include_str!("../../tools/zsh-functions.list").lines() {
-        let name = Path::new(file)
-            .file_name()
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        fs::copy(fork.join(file), functions.join(name))?;
+    for file in fs::read_dir(xtask::workspace_root().join("functions"))? {
+        let file = file?;
+        fs::copy(file.path(), functions.join(file.file_name()))?;
     }
     let mut cmd = Command::new(zeta);
     runner::isolate(&mut cmd, home);
@@ -93,7 +90,7 @@ fn plugin_command(zeta: &Path, test: &Path, home: &Path) -> io::Result<Command> 
 #[test]
 fn plugin_fpath_passes_the_directory_audit_and_loads_helpers() {
     let home = tempfile::tempdir().unwrap();
-    let cmd = plugin_command(Path::new("zeta"), &xtask::test_dir(), home.path()).unwrap();
+    let cmd = plugin_command(Path::new("zeta"), home.path()).unwrap();
     let setting = |name: &str| {
         cmd.get_envs()
             .find(|(key, _)| *key == name)
@@ -120,13 +117,7 @@ bad=( ${^fpath}(N-f:g+w:,-f:o+w:,-^u0u${EUID}) ${^fpath:h}(N-f:g+w:,-f:o+w:,-^u0
 pub fn run() -> io::Result<bool> {
     let reference = env::var_os("REFDIR").map(PathBuf::from);
     let zeta = super::build_bins(false)?.join(format!("zeta{}", env::consts::EXE_SUFFIX));
-    let test = xtask::shell_test_dir()?;
-    let forks = env::var_os("ZETA_PLUGIN_DIR")
-        .map(PathBuf::from)
-        .or_else(|| test.parent()?.parent().map(Path::to_owned))
-        .ok_or_else(|| {
-            io::Error::other("set ZETA_PLUGIN_DIR to the directory containing the plugin checkouts")
-        })?;
+    let forks = xtask::plugin_dir()?;
     let mut passed = 0;
     let mut failed = 0;
     let mut skipped = 0;
@@ -207,8 +198,8 @@ pub fn run() -> io::Result<bool> {
             failed += 1;
             continue;
         }
-        let mut cmd = plugin_command(&zeta, &test, home.path())?;
-        cmd.env("ZSH_FORKS", std::path::absolute(&forks)?);
+        let mut cmd = plugin_command(&zeta, home.path())?;
+        cmd.env("ZETA_PLUGIN_DIR", std::path::absolute(&forks)?);
         match name {
             "fizsh" => {
                 fizsh_layout(&plugin.join("scripts"), home.path())?;
@@ -241,8 +232,7 @@ pub fn run() -> io::Result<bool> {
         };
         let code =
             format!("setopt zle; zmodload zsh/zle; {load}{{ {assertion} }} && print T76-PASS");
-        cmd.env("ZETA_ZSH_TEST_DIR", &test)
-            .env("XDG_CACHE_HOME", home.path().join("cache"))
+        cmd.env("XDG_CACHE_HOME", home.path().join("cache"))
             .env("LOCALAPPDATA", home.path().join("local"))
             .env("TERM", "xterm")
             .env("T76_ENTRY", entry)

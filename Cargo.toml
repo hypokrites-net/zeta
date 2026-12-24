@@ -1,11 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["zeta-lex", "zeta-parse", "zeta-exec", "zeta", "xtask"]
+members = ["liminal-net", "zeta-lex", "zeta-parse", "zeta-exec", "zeta", "xtask"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.0"
-license-file = "LICENSE.md"
+version = "1.0.0-alpha"
+rust-version = "1.95"
+license = "BSD-3-Clause"
+repository = "https://github.com/hypokrites-net/zeta"
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

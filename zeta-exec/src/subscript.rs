@@ -1,5 +1,5 @@
 // Follows zsh Src/params.c (getindex, getarg) and Src/utils.c (findword).
-// Paul Falstad's zsh notice applies. See LICENSE.md.
+// Paul Falstad's zsh notice applies. See THIRD-PARTY-NOTICES.md.
 use super::*;
 
 /// The flags in front of a subscript, as in `${x[(ws.:.)2]}`.

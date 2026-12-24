@@ -1,4 +1,4 @@
-// fc, history and r follow zsh Src/builtin.c (bin_fc/fclist). See LICENSE.md.
+// fc, history and r follow zsh Src/builtin.c (bin_fc/fclist). See THIRD-PARTY-NOTICES.md.
 use super::*;
 use history::{History, WriteMode};
 use std::io::Read;

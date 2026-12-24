@@ -1051,9 +1051,12 @@ fn plugin_entry_points_use_local_fixtures() {
 #[test]
 #[ignore = "explicit integration with trusted sibling plugin checkouts"]
 fn plugin_entry_points_from_the_sibling_checkouts() {
-    let testdir = xtask::test_dir().canonicalize().unwrap();
-    let forks = testdir.parent().unwrap().parent().unwrap();
-    plugin_entry_points(forks);
+    let name = "plugin_entry_points_from_the_sibling_checkouts";
+    let Some(forks) = xtask::or_skip(name, xtask::plugin_dir()) else {
+        return;
+    };
+    let forks = forks.canonicalize().unwrap();
+    plugin_entry_points(&forks);
     compinit_with_plugin(&forks.join("zsh-completions"));
 }
 
@@ -1218,8 +1221,7 @@ fn installed_compinit_registers_widgets_and_dispatches_a_completion_function() {
 }
 
 fn completion_session(home: &std::path::Path) -> Interactive {
-    let root = xtask::test_dir().canonicalize().unwrap();
-    let dir = root.parent().unwrap().join("Completion");
+    let dir = xtask::workspace_root().join("functions");
     let dir = dir
         .to_str()
         .unwrap()
@@ -1229,9 +1231,7 @@ fn completion_session(home: &std::path::Path) -> Interactive {
     let mut s = plugin_session(home);
     eval(
         &mut s,
-        &format!(
-            "ZDOTDIR=.; fpath=('{dir}' '{dir}/Base/Core' '{dir}/Base/Completer' '{dir}/Base/Utility' '{dir}/Zsh/Command' '{dir}/Zsh/Context' '{dir}/Zsh/Type' '{dir}/Unix/Type' '{dir}/Base/Type'); autoload -Uz compinit; compinit -D -C"
-        ),
+        &format!("ZDOTDIR=.; fpath=('{dir}'); autoload -Uz compinit; compinit -D -C"),
     );
     s
 }
@@ -2075,7 +2075,12 @@ fn refresh_only_writes_changed_cells_and_places_wide_cursor() {
 // zpty_run evaluates setup in the session. Each zletest argument is a burst,
 // with a key timeout between bursts, as in the upstream comptest driver.
 fn upstream(suite: &str, titles: &[&str], vi: bool, setup: &str) {
-    let contents = fs::read_to_string(xtask::test_dir().join(suite)).unwrap();
+    let name = std::thread::current();
+    let name = name.name().unwrap_or(suite);
+    let Some(tests) = xtask::or_skip(name, xtask::test_dir()) else {
+        return;
+    };
+    let contents = fs::read_to_string(tests.join(suite)).unwrap();
     let lines: Vec<_> = contents.lines().collect();
     let all: Vec<_> = lines.iter().filter_map(|s| s.strip_prefix("0:")).collect();
     let titles = if titles.is_empty() {
@@ -2106,7 +2111,7 @@ fn upstream(suite: &str, titles: &[&str], vi: bool, setup: &str) {
         }
         let mut s = session();
         // ztst.zsh puts every Functions directory of the source tree on fpath.
-        let functions = xtask::test_dir().join("..").join("Functions");
+        let functions = tests.join("..").join("Functions");
         let mut fpath: Vec<_> = fs::read_dir(functions)
             .unwrap()
             .filter_map(|d| d.ok().map(|d| d.path()))

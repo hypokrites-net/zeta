@@ -12,7 +12,7 @@ use std::{
 
 pub(super) fn names(arg: &OsStr) -> io::Result<Vec<String>> {
     if arg == "all" {
-        return discover(&xtask::test_dir());
+        return discover(&xtask::test_dir()?);
     }
     let mut suites = Vec::new();
     for name in arg.to_str().unwrap_or("").split(',') {
@@ -371,7 +371,7 @@ fn host_refusal(host: &OsStr, needy: &[&str], has_references: bool) -> Option<St
         format!(
             "{} cannot run {}: it has no named references (local -n). \
              Set ZETA_ORACLE_ZSH to a zsh built from the development version \
-             (docs/1.0-COMPAT.md, \"Running the suites on Linux\")",
+             (docs/TESTING.md, \"zsh's suites\")",
             shell_path(Path::new(host)),
             needy.join(", ")
         )
@@ -508,7 +508,7 @@ fn suite_environment(
 
 pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let limit = timeout(env::var_os("ZETA_SUITE_TIMEOUT_SECS").as_deref())?;
-    let dir = fs::canonicalize(xtask::test_dir())?;
+    let dir = fs::canonicalize(xtask::test_dir()?)?;
     let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
     let objroot = object_root(Path::new(&native), dir.parent().unwrap())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;

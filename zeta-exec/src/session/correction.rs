@@ -1,4 +1,6 @@
-// SPDX-License-Identifier: 0BSD
+// SPDX-License-Identifier: BSD-3-Clause
+// Follows zsh Src/utils.c (spckword and spdist). Paul Falstad's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::{cell::OnceCell, collections::BTreeSet, io::Read};
 

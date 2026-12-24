@@ -1,6 +1,6 @@
 // Login records for zsh/watch. Linux reads the on-disk utmp table.
 // Windows has no utmp and reports that explicitly. This file is original.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
 

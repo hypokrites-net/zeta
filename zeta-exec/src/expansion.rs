@@ -1,5 +1,5 @@
 // Follows zsh Src/subst.c (prefork, paramsubst and command substitution).
-// Paul Falstad's zsh notice applies. See LICENSE.md.
+// Paul Falstad's zsh notice applies. See THIRD-PARTY-NOTICES.md.
 use super::{
     bounds::{MEMORY, room},
     own,

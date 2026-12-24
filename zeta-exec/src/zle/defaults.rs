@@ -1,5 +1,5 @@
 // Default single-byte tables from Src/Zle/zle_bindings.c.
-// Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 
 pub(super) const EMACSBIND: [&str; 32] = [
     "set-mark-command",

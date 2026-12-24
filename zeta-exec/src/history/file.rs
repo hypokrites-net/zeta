@@ -1,4 +1,4 @@
-// Follows readhistline/readhistfile/savehistfile in zsh Src/hist.c (see LICENSE.md).
+// Follows readhistline/readhistfile/savehistfile in zsh Src/hist.c (see THIRD-PARTY-NOTICES.md).
 use super::{Entry, History, now};
 use std::{
     fs::{self, File, OpenOptions},

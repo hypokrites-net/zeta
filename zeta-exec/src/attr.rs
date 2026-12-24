@@ -1,5 +1,5 @@
 // Behavior follows zshmodules(1) for zsh/attr. This file is original.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::io::Write;
 

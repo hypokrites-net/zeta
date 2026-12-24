@@ -1,5 +1,5 @@
 // zformat follows Src/Modules/zutil.c. Copyright (c) 1999 Sven Wischnowsky.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::iter::{Copied, Peekable};
 use std::slice::Iter;

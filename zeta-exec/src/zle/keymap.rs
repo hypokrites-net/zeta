@@ -1,4 +1,4 @@
-// Based on Src/Zle/zle_keymap.c. Paul Falstad's notice applies (LICENSE.md).
+// Based on Src/Zle/zle_keymap.c. Paul Falstad's notice applies (THIRD-PARTY-NOTICES.md).
 use super::defaults::*;
 use crate::{Fault, Result};
 use std::{

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: 0BSD
+// SPDX-License-Identifier: BSD-3-Clause
 //! What an option changes, seen from outside: each case runs with the option
 //! on and off. The expected text is zsh 5.9.3's: set ZETA_ORACLE_ZSH to a zsh
 //! to run the same cases with it.

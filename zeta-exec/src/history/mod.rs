@@ -1,4 +1,4 @@
-//! Shell history, following zsh Src/hist.c. Paul Falstad's notice applies (LICENSE.md).
+//! Shell history, following zsh Src/hist.c. Paul Falstad's notice applies (THIRD-PARTY-NOTICES.md).
 mod expand;
 mod file;
 pub use expand::{Action, Expansion};

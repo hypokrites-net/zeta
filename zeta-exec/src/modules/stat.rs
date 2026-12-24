@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/stat.c. Peter Stephenson's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! Registration for the stat and zstat builtins. The metadata reader in
 //! services.rs uses Unix stat fields directly. Windows exposes no POSIX
 //! permission bits or uid/gid, so it approximates mode from type and the

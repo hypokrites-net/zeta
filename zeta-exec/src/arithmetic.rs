@@ -1,5 +1,5 @@
 // Expression types and the default precedence follow zsh Src/math.c.
-// Paul Falstad's zsh notice applies. See LICENSE.md.
+// Paul Falstad's zsh notice applies. See THIRD-PARTY-NOTICES.md.
 use super::*;
 
 mod compiled;
