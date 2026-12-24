@@ -165,8 +165,8 @@ What a user can meet. Each was tried in this version, except where the line says
 - `setopt CORRECT` asks about the names of commands, and `CORRECT_ALL` about those of files in the present folder. zsh
   asks about words with a path, such as `/usr/bni/id`, as well. Where several names are as near to the typed one, zeta
   can offer another than zsh.
-- A shell in a process of its own, for `&`, `coproc` or `zpty`, on Windows also for `<( )`, does not know the table of `hash`, the list of
-  `sched`, what `disable` took away, and the definitions of `compctl`.
+- A shell in a process of its own, for `&`, `coproc` or `zpty`, on Windows also for `<( )`, does not know the table of
+  `hash`, the list of `sched`, what `disable` took away, and the definitions of `compctl`.
 - When the prompt on the left is wider than the screen, the one on the right (`RPROMPT`) is not shown. zsh puts it into the
   last line of the prompt.
 - A completion function does not get the parameter `redirections`, and in `$((name` it is told of a command instead of an
