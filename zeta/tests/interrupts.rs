@@ -755,6 +755,14 @@ mod editor {
             terminal.key("\x16\x03")?;
             terminal.key("b}.\r")?;
             terminal.until("3.")?;
+            // The keys that would stop or quit a program are free.
+            terminal.line("stty isig; bindkey $'\\x1a' w $'\\x1c' w")?;
+            for key in ["\x1a", "\x1c"] {
+                terminal.typed("print S:")?;
+                terminal.key(key)?;
+                terminal.key("\r")?;
+                terminal.until("S:2")?;
+            }
             Ok(())
         });
     }
@@ -772,6 +780,7 @@ mod editor {
             std::thread::sleep(Duration::from_millis(600));
             terminal.key("\r")?;
             terminal.until("P:2")?;
+            terminal.line("m() { zle -M m:$((1+1)) }; zle -N m; bindkey ^B m")?;
             for stop in [
                 "stty icanon echo susp ^Z </dev/tty; echo u\"\":p; sleep 60",
                 "stty icanon echo </dev/tty; echo u\"\":p; kill -STOP $$; exit 3",
@@ -783,6 +792,8 @@ mod editor {
                 terminal.key("\x1a")?;
                 std::thread::sleep(Duration::from_millis(300));
                 // The editor reads keys one by one again, and shows them.
+                terminal.key("\x02")?;
+                terminal.until("m:2")?;
                 terminal.key("\x1b[Dx\x7f\x05\r")?;
                 terminal.until("Q:2")?;
                 terminal.line("jobs")?;
