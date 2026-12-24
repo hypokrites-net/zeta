@@ -1221,10 +1221,45 @@ pub(crate) struct Saved {
 enum Special {
     HiddenPath,
     Seconds(std::time::Instant, f64),
-    Random(u32),
+    Random(Box<Random>),
     OldPwd(Option<PathBuf>),
     Argv(Arc<Vec<Vec<u8>>>),
     Identity(u32),
+}
+
+/// The 15 bits returned by RANDOM on the Linux reference host come from
+/// a lagged additive generator. Keep its state per shell so that a local
+/// RANDOM or a subshell can restore the exact position in the sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Random {
+    words: [u32; 31],
+    cursor: usize,
+}
+
+impl Random {
+    pub(super) fn seeded(seed: u32) -> Self {
+        let mut words = [0; 31];
+        words[0] = seed.max(1);
+        // Park-Miller initialization takes the seed as a signed word.
+        for i in 1..words.len() {
+            let prev = i64::from(words[i - 1] as i32);
+            words[i] = (prev * 16807).rem_euclid(2147483647) as u32;
+        }
+        let mut state = Self { words, cursor: 3 };
+        for _ in 0..10 * words.len() {
+            state.next();
+        }
+        state
+    }
+
+    fn next(&mut self) -> u32 {
+        let i = self.cursor;
+        let n = self.words.len();
+        let value = self.words[i].wrapping_add(self.words[(i + n - 3) % n]);
+        self.words[i] = value;
+        self.cursor = (i + 1) % n;
+        (value >> 1) & 0x7fff
+    }
 }
 
 pub(crate) fn identifier(name: &str) -> bool {
@@ -1489,8 +1524,7 @@ impl Shell<'_> {
     }
 
     pub(crate) fn next_random(&mut self) -> u32 {
-        self.random = self.random.wrapping_mul(1103515245).wrapping_add(12345);
-        (self.random >> 16) & 32767
+        self.random.next()
     }
 
     pub(crate) fn get(&mut self, name: &str) -> Option<Data> {
@@ -1762,7 +1796,7 @@ impl Shell<'_> {
             environment: self.environment.get(storage).map(OsString::from),
             special: match name {
                 "SECONDS" => Some(Special::Seconds(self.seconds, self.seconds_offset)),
-                "RANDOM" => Some(Special::Random(self.random)),
+                "RANDOM" => Some(Special::Random(Box::new(self.random))),
                 "OLDPWD" => Some(Special::OldPwd(self.old_cwd.clone())),
                 "argv" => Some(Special::Argv(self.positional.clone())),
                 _ => self.saved_identity(name).map(Special::Identity),
@@ -1806,7 +1840,7 @@ impl Shell<'_> {
                 self.seconds = start;
                 self.seconds_offset = offset;
             }
-            Some(Special::Random(seed)) => self.random = seed,
+            Some(Special::Random(state)) => self.random = *state,
             Some(Special::OldPwd(path)) => self.old_cwd = path,
             Some(Special::Argv(args)) => self.positional = args,
             Some(Special::HiddenPath | Special::Identity(_)) | None => {}
@@ -3499,9 +3533,10 @@ impl Shell<'_> {
                     param.numeric_value = None;
                 }
                 "RANDOM" if !param.hide_special => {
-                    self.random = self
+                    let seed = self
                         .math(&String::from_utf8_lossy(&data.scalar()))?
                         .integer() as u32;
+                    self.random = Random::seeded(seed);
                     return Ok(());
                 }
                 // Windows has one user ID and no call to change the others.

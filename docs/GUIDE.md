@@ -1,0 +1,137 @@
+# Using zeta
+
+zeta is Liminal's zsh-compatible shell written in Rust for Windows and Linux. It targets zsh 5.9.3 and serves as Xiu's shell plug-in, while also working as a standalone terminal shell.
+
+## 1. Starting and trying zeta
+
+Run `zeta` in a terminal for an interactive shell, `zeta script.zsh` to run a file, or `zeta -c 'echo hi'` to run a command string. With `-c`, the first argument after the string becomes `$0` and the rest become positional parameters.
+
+To try zeta without changing any files or reading your config:
+
+```sh
+zeta -f                        # interactive shell, skip your startup files
+zeta -f -c 'echo $ZSH_VERSION' # one-off command
+zeta -n script.zsh             # check syntax without running anything
+zeta --version                 # print zsh compatibility and zeta build
+```
+
+Leave zeta with `exit`, or with `Ctrl-D` on an empty line.
+
+Use `--emulate sh` (or `bash`, `ksh`, `zsh`, `csh`) before other options to start in another mode, `-l` or `--login` for a login shell, and `+Z` to disable the line editor.
+
+## 2. Startup and exit files
+
+zeta reads startup files one command at a time, in zsh's order:
+
+1. Global `zshenv` (always read, even with `-f` or `-d`).
+2. User `.zshenv` (skipped with `-f` / `--no-rcs` or `PRIVILEGED`).
+3. Login shells (`-l`, `--login`, or leading `-` in `argv[0]`): global `zprofile`, then user `.zprofile`.
+4. Interactive shells: global `zshrc`, then user `.zshrc`.
+5. Login shells: global `zlogin`, then user `.zlogin`.
+
+Interactive login shells read user `.zlogout` then global `zlogout` before any `EXIT` trap. On Unix, `exec` replaces the shell without running logout files; on Windows, `exec` cannot replace the process, so logout files still run.
+
+- **User directory:** `$ZDOTDIR` if set, otherwise `$HOME`. `ZDOTDIR` is re-read before each file, so `.zshenv` can redirect the rest. On Windows, if `HOME` is unset, zeta sets it from `USERPROFILE` with forward slashes (`USER` and `LOGNAME` default to `USERNAME`).
+- **Global directory:** `/etc` on Linux. On Windows zeta checks `/etc` on the current drive, which normally does not exist. Use `-d` / `--no-global-rcs` to skip global files after `zshenv`, or unset `RCS` / `GLOBAL_RCS` inside an earlier file.
+- **sh / ksh mode:** login shells read `/etc/profile` and `~/.profile`; interactive shells read `$ENV` (or `/etc/suid_profile` when privileged).
+- **Compiled sidecars:** if `file.zwc` exists and is not older than `file` (or `file` is missing), zeta reads it.
+
+## 3. Plugins and themes
+
+zeta identifies itself to scripts as `ZSH_NAME=zsh` and `ZSH_VERSION=5.9.3`, with its own `ZETA_VERSION`.
+
+**What works:** `zsh-autosuggestions`, `zsh-syntax-highlighting`, `zsh-completions`, `zsh-history-substring-search`, `zaw`, Powerline zsh bindings, Oh My Zsh-style `plugins/<name>/<name>.plugin.zsh` layouts, `colors`, and Git `vcs_info` prompts are tested on Windows and Linux.
+
+**Known limits:** `fizsh` still emits startup errors (`setopt correct` and two terminal regex checks). `antigen` hits `compaudit` group-lookup warnings on Windows. `zsh-apple-touchbar` is macOS-only. Third-party compiled `.so`/`.dll` modules cannot be loaded; `zmodload` loads only zeta's built-in module catalog.
+
+**Adding a plugin or theme:** source its entry point in `.zshrc`, and add any completion directory to `fpath` before calling `compinit`:
+
+```sh
+fpath=(/path/to/zsh-completions/src $fpath)
+autoload -Uz compinit && compinit
+source /path/to/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+```
+
+Automatic `fpath` discovery checks `share/zeta` beside the zeta binary first, then `share/zsh` beside a `zsh` on `PATH`. It skips symlinked layouts (such as Homebrew `site-functions` or NixOS profiles). To use a directory you trust, add it to `fpath` in `.zshrc` or set `FPATH` / `ZETA_FPATH` before starting zeta (`;` on Windows, `:` on Linux).
+
+## 4. History, completion and line editor
+
+### History
+- Defaults match zsh: `HISTSIZE=30`, `SAVEHIST=0`, and `HISTFILE` is unset until you set it in `.zshrc`.
+- Set `HISTFILE=~/.zsh_history`, `HISTSIZE=5000`, and `SAVEHIST=5000` to keep history across sessions.
+- Common options work: `APPEND_HISTORY`, `INC_APPEND_HISTORY`, `INC_APPEND_HISTORY_TIME`, `SHARE_HISTORY`, `EXTENDED_HISTORY`, `HIST_IGNORE_DUPS`, `HIST_IGNORE_ALL_DUPS`, `HIST_IGNORE_SPACE`, `HIST_REDUCE_BLANKS`, `HIST_EXPIRE_DUPS_FIRST`.
+- `fc`, `history`, `r`, and `!` history expansion (`BANG_HIST`) work as in zsh.
+- History files are saved privately and must be owned by your user account. On Windows, a file owned by `Administrators` (for example after an elevated session) is refused; point `HISTFILE` at a user-owned file.
+
+### Completion
+- Load zsh's completion system with `autoload -Uz compinit && compinit` (requires packaged or installed zsh functions on `fpath`).
+- Tab completes commands, paths, options, and variables; `COMPLETE_IN_WORD`, `AUTO_PARAM_SLASH`, `LIST_BEEP`, and `GLOB_COMPLETE` work as in zsh.
+- Menu selection (`zmodload zsh/complist`), `zstyle`, `compadd`, `compset`, `compstate`, and legacy `compctl` are supported.
+- Completed suffixes are highlighted in bold until kept or removed (`zle_highlight` defaults match zsh 5.9.3).
+- When `LISTMAX` is exceeded, press `y`, `Space`, or `Tab` to show the list, or any other key to cancel.
+
+### Line editor (ZLE)
+- Uses the `emacs` keymap by default, or `viins` if `VISUAL` or `EDITOR` contains `vi` (unless `-o emacs` or `-o vi` is passed).
+- Switch anytime with `bindkey -e` (emacs) or `bindkey -v` (vi); `bindkey` and `zle` manage bindings and custom widgets.
+- Standard shortcuts work: `Ctrl-A`/`Ctrl-E`, `Ctrl-R` incremental search, `Ctrl-W`/`Ctrl-U`/`Ctrl-K`, `Ctrl-Y` yank, `Ctrl-_` undo, and arrow keys.
+- `Home`, `End`, and `Delete` are unbound by default, as in zsh 5.9.3; bind them in `.zshrc` if you want them.
+- Bracketed paste treats a pasted block as one undoable edit; `vared` edits a parameter inline, and `pushln`/`getln` manage the line stack.
+
+## 5. On Windows
+
+- **Paths and lists:** zeta uses forward slashes in `HOME` (derived from `USERPROFILE`) and accepts drive-letter paths (`C:/...`). Path lists such as `PATH` and `FPATH` use `;` instead of `:`.
+- **`.exe` and scripts:** Native programs run via `CreateProcessW` and batch files via `cmd.exe`, using `PATHEXT` (`.EXE`, `.CMD`, `.BAT`, ...). Extensionless scripts run by their shebang, or with `sh` if none is present. Missing `/bin/sh`, `/bin/bash`, `/usr/bin/sh`, `/usr/bin/bash`, and `/usr/bin/env` fall back to the same program on `PATH`.
+- **Executable mark:** `chmod +x` (from `zsh/files`) marks extensionless files using an NTFS alternate data stream (`file:zeta.x`) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.
+- **Links:** `[[ -h ]]` and `[[ -L ]]` match symbolic links and junctions. `[[ -ef ]]` compares volume and file index (so hard links match). Automatic `fpath` discovery skips reparse points/symlinks.
+- **Folder rights and globs:** `[[ -r ]]` and `[[ -w ]]` check Windows ACLs (and the read-only attribute for `-w`), and `[[ -O ]]`/`[[ -G ]]` check owner and primary group SIDs. Because Windows normally grants `SeChangeNotifyPrivilege` (bypass traverse checking), globs for a known name like `*/file` can still find files inside a directory whose ACL denies traversal, while `*/*` still cannot list unreadable directories.
+- **What Windows does not have:**
+  - Stop/continue signals (`SIGSTOP`/`SIGCONT`): `kill -STOP` fails with "operation not supported", and jobs cannot be suspended.
+  - POSIX file types and bits: `[[ -b ]]`, `-c`, `-p`, `-S`, `-g`, `-u`, `-k` are always false, and there are no native FIFOs (`mkfifo`).
+  - Streaming process substitution: `<(...)` and `>(...)` work via temporary files rather than `/dev/fd` pipes, so producers finish before consumers run.
+  - Some Unix-only features: `zsh/cap`, `zsh/clone`, `log` (utmp), `chown`/`chgrp`, and `$usergroups` in `zsh/parameter` are unavailable; `FLOW_CONTROL`, `HIST_FCNTL_LOCK`, and `TRAPS_ASYNC` have no effect.
+
+## 6. Differences from zsh 5.9.3
+
+zeta follows zsh 5.9.3 (newer unreleased zsh features such as `nameref` and parameter namespaces wait until after 1.0). The nine differences from `docs/1.0-COMPAT.md` you are most likely to meet:
+
+1. **`let` error exit status is 2 (5.9.3: 1):** `let '1/0'; echo $?` prints `2`.
+2. **Changing a read-only parameter ends the script (5.9.3 changes it):** `typeset -r r=1; typeset +r r` (or `-i`, `-a`) fails and stops the script.
+3. **Negated function or `eval` does not trigger `ERR_EXIT` / `ZERR` (5.9.3 does):** `setopt ERR_EXIT; f() { :; }; ! f` keeps running.
+4. **Quotes protect `/` in an unquoted replacement (5.9.3 does not):** `x=a/b; print -r -- ${x/'/'/q}` prints `aqb`.
+5. **`wait` for an unknown ID under `POSIX_BUILTINS` gives 127 (5.9.3: 0):** `setopt POSIX_BUILTINS; wait 999999; echo $?` prints `127`.
+6. **`.` on a missing file gives status 127 (5.9.3: 1):** `. ./no-such-file; echo $?` prints `127`.
+7. **`=(...)` on the left of a pipeline cleans up its temp file (5.9.3 leaves it):** `cat =(echo hi) | cat` removes the temp file after running.
+8. **`autoload -w file` loads functions from the file directly:** `autoload -w myfuncs.zwc` loads them immediately instead of only marking them to search `fpath`.
+9. **Newer zsh wording in some messages:** `kill a` prints `invalid pid: a` (not `illegal pid: a`), and `a=(1); shift 5 a` prints `shift count must be <= ${#a}` (not `$#`).
+
+## 7. Making zeta the default shell (and going back)
+
+Preview any change first with `--dry-run`. Your zsh startup files and history are read in place and never rewritten; unsupported modules, options, or syntax are listed by file and line.
+
+**Linux:**
+```sh
+zeta --install-default --dry-run  # preview changes
+zeta --install-default            # adds zeta to /etc/shells, saves old shell, runs chsh
+zeta --revert-default             # runs chsh back to the saved shell
+```
+If `/etc/shells` is not writable, zeta prints the exact `sudo tee -a /etc/shells` command and exits without changing anything. The previous shell is saved in `$XDG_STATE_HOME/zeta/default-shell` (default `~/.local/state/zeta/default-shell`). Reverting leaves the `/etc/shells` entry for other users.
+
+**Windows:**
+```sh
+zeta --install-default --dry-run             # preview changes
+zeta --install-default                       # adds zeta profile to Windows Terminal settings.json
+zeta --install-default --import-psreadline   # also imports PSReadLine history (load with fc -R)
+zeta --revert-default                        # restores previous defaultProfile and removes imported history
+```
+zeta updates every Windows Terminal `settings.json` (Store, Preview, unpackaged) while keeping JSONC comments, writes a `settings.json.zeta-backup` beside each file, and saves state in `%LOCALAPPDATA%\zeta\default-shell`. Xiu does not have a default-shell setting yet, so zeta leaves Xiu unchanged.
+
+## 8. When something goes wrong
+
+- **Bad config or plugin:** start with `zeta -f` to skip your startup files, or run `zeta -n ~/.zshrc` to find syntax errors without executing anything.
+- **Stale parse cache:** zeta caches parsed startup, sourced, and autoloaded files (`~/.cache/zeta` on Linux, `%LOCALAPPDATA%\zeta\cache` on Windows, 64 MiB cap). Test without it using `zeta --no-cache` (or `ZETA_NO_CACHE=1`), or clear it with `zeta --clear-cache`.
+- **Missing module builtins:** module commands (`zstat`, `zpty`, `zselect`, `zsocket`, ...) only exist after `zmodload <module>`, as in zsh 5.9.3.
+- **Missing completion functions (`compinit` fails):** check `print -l $fpath`. If your functions live under a symlinked directory, add the path explicitly in `.zshrc` or set `FPATH`.
+- **History will not save on Windows:** check that `HISTFILE` is owned by your user account, not `Administrators`.
+- **Terminal or display glitches:** run `ttyctl -u` if terminal modes are frozen, or start with `zeta +Z` to fall back to cooked line input. On Windows, `zpty -df <name>` force-closes a stuck PTY worker.
+- **Performance or parse debugging:** set `ZETA_PARSE_STATS=1` to print the number of file parses on exit, or load `zsh/zprof` (`zprof`) to profile shell functions.
+- **Going back:** run `zeta --revert-default` (or restore `settings.json.zeta-backup` on Windows / `chsh -s /bin/zsh` on Linux).

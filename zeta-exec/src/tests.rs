@@ -7442,6 +7442,21 @@ fn pattern_delimiters_and_quoted_values_survive_nested_expansions() {
 }
 
 #[test]
+fn seeded_random_matches_zsh_on_linux() {
+    expect(
+        "for s in 0 1 -1 417 2147483648 999999; do RANDOM=$s; print $s $RANDOM $RANDOM $RANDOM; done; RANDOM=42; repeat 100 x=$RANDOM; print $x",
+        0,
+        "0 17767 9158 6249\n1 17767 9158 6249\n-1 23355 14028 10760\n417 25154 15971 18747\n2147483648 3421 23264 10016\n999999 27127 24238 18208\n24500\n",
+    );
+    // The seed of a local RANDOM ends with its function, that of a subshell with it.
+    expect(
+        "RANDOM=7; x=$RANDOM; f() { local RANDOM=7; }; RANDOM=42; f; [[ $RANDOM != $x ]] && print kept; RANDOM=42; (RANDOM=7); print $RANDOM $RANDOM",
+        0,
+        "kept\n15942 17508\n",
+    );
+}
+
+#[test]
 fn numeric_declarations_preserve_base_precision_and_scoped_special_state() {
     expect(
         "typeset -i 16 hex=42; typeset -F 2 fixed=2.5; print $hex $fixed; (( hex = -hex )); print $hex $((hex+2)); SECONDS=9000; RANDOM=5; first=$RANDOM; RANDOM=5; f(){ local SECONDS=0 RANDOM=31; : $RANDOM; }; f; test $SECONDS -ge 9000 && test $RANDOM -eq $first",

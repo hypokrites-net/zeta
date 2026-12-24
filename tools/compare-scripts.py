@@ -2,6 +2,7 @@
 
     python3 compare-scripts.py SEED COUNT ZSH ZETA [--show GROUP] [--limit N]
                                [--only GROUP] [--jobs N]
+    python3 compare-scripts.py --whole --help
 
 Each script runs with -c in a folder of its own that is deleted afterwards, and
 is stopped after a few seconds. The status and both outputs are compared. The
@@ -18,6 +19,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 import tempfile
 
 import compare_shells
@@ -356,4 +358,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:2] == ['--whole']:
+        import whole_scripts
+        sys.exit(whole_scripts.main(sys.argv[2:]))
+    else:
+        main()

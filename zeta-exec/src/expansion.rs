@@ -673,6 +673,7 @@ pub(super) enum Mode {
     GlobAssignment,
     Arithmetic,
     Pattern,
+    ParameterPattern,
 }
 
 impl Mode {
@@ -1856,6 +1857,7 @@ impl Shell<'_> {
         let skip_files = matches!(
             mode,
             Mode::Pattern
+                | Mode::ParameterPattern
                 | Mode::Prompt
                 | Mode::HereDoc
                 | Mode::Arithmetic
@@ -1923,6 +1925,7 @@ impl Shell<'_> {
         let ksh_assignment = magic_equals && self.options.contains_id(opt!("kshtypeset"));
         let sh_glob = self.options.contains_id(opt!("shglob"));
         let mut assignment_value = false;
+        let mut pattern_depth = 0usize;
         #[cfg(windows)]
         let native_path = mode == Mode::Argument
             && raw.split_once('\\').is_some_and(|(prefix, tail)| {
@@ -2336,7 +2339,7 @@ impl Shell<'_> {
                 }
                 if quote.is_none()
                     && (matches!(c, '<' | '>') || c == '=' && i == 1)
-                    && mode != Mode::Pattern
+                    && !matches!(mode, Mode::Pattern | Mode::ParameterPattern)
                     && tail.starts_with('(')
                 {
                     // exec.c parsecmd: a body that never closes, as inside
@@ -2367,6 +2370,20 @@ impl Shell<'_> {
                 if quote.is_none() && c == '=' && i > 1 && ksh_assignment {
                     assignment_value = true;
                 }
+                // In a parameter operator a literal pipe only separates
+                // alternatives inside parentheses. Mark this at the source:
+                // an active pattern supplied by $~name has its own syntax.
+                if mode == Mode::ParameterPattern && quote.is_none() {
+                    match c {
+                        '(' => pattern_depth += 1,
+                        ')' => pattern_depth = pattern_depth.saturating_sub(1),
+                        '|' if pattern_depth == 0 => {
+                            field.bytes.push(b'|');
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if quote.is_none()
                     && (c == '~'
                         || c == '='
@@ -2376,6 +2393,7 @@ impl Shell<'_> {
                         || matches!(
                             mode,
                             Mode::Pattern
+                                | Mode::ParameterPattern
                                 | Mode::Argument
                                 | Mode::SplitOperand
                                 | Mode::ParameterOperand
@@ -2506,6 +2524,10 @@ impl Shell<'_> {
 
 impl Shell<'_> {
     pub fn pattern_argument(&mut self, raw: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+        self.pattern_in_mode(raw, fds, Mode::Pattern)
+    }
+
+    fn pattern_in_mode(&mut self, raw: &str, fds: &Descriptors, mode: Mode) -> Result<Vec<u8>> {
         if raw.contains(['\'', '"']) && !self.whole_words(raw) {
             // A quote without its partner, as in "${x#*'}": nothing is
             // expanded and only the pattern characters keep their meaning.
@@ -2519,7 +2541,7 @@ impl Shell<'_> {
             return Ok(pattern);
         }
         Ok(self
-            .fields(raw, fds, Mode::Pattern)?
+            .fields(raw, fds, mode)?
             .iter()
             .map(|f| f.pattern(false))
             .collect::<Vec<_>>()
@@ -2546,7 +2568,7 @@ impl Shell<'_> {
         let PatternUse::Replacement { quoted } = mode else {
             return Ok((
                 if mode == PatternUse::Word {
-                    self.pattern_argument(raw, fds)?
+                    self.pattern_in_mode(raw, fds, Mode::ParameterPattern)?
                 } else {
                     self.subscript_pattern(raw, fds)?
                 },
@@ -2573,7 +2595,7 @@ impl Shell<'_> {
             end += zeta_parse::word_part_end(tail, self.encoding)
                 .map_err(|e| Fault::error(e.message))?;
         }
-        let pattern = self.pattern_argument(&raw[..end], fds)?;
+        let pattern = self.pattern_in_mode(&raw[..end], fds, Mode::ParameterPattern)?;
         Ok((pattern, raw[end..].strip_prefix('/').unwrap_or("")))
     }
 
@@ -3713,7 +3735,7 @@ impl Shell<'_> {
         // The mark in front of what a replacement of `:s` puts to work.
         let mut inserted = None;
         let context = match mode {
-            Mode::Pattern | Mode::Argument if !explicitly_quoted => mode,
+            Mode::Pattern | Mode::ParameterPattern | Mode::Argument if !explicitly_quoted => mode,
             _ => Mode::Scalar,
         };
         let mut expands = false;
@@ -3999,7 +4021,7 @@ impl Shell<'_> {
             if !set && self.options.contains_id(opt!("nounset")) {
                 return Err(self.missing_parameter(name));
             }
-            let p = self.pattern_argument(pat, fds)?;
+            let p = self.pattern_in_mode(pat, fds, Mode::ParameterPattern)?;
             let p = compile_match(self, &p)?;
             let array = matches!(data, Data::Array(_));
             let mut selected = Vec::new();
