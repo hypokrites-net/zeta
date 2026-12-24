@@ -38,6 +38,18 @@ pub(crate) enum Keep {
     Briefly,
 }
 
+/// Where an event comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A line that runs.
+    Typed,
+    /// A typed line without a command to run: it has an error, is a comment or
+    /// was taken back. It stays as it was typed, whatever it seems to be.
+    Idle,
+    /// `print -s`
+    Injected,
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub size: usize,
@@ -310,30 +322,38 @@ impl History {
 
     /// Accept a complete input event (without its terminating newline).
     pub fn record(&mut self, command: &[u8], start: u64) -> Option<usize> {
-        self.record_as(command, start, Keep::Saved)
+        self.record_as(command, start, Origin::Typed, Keep::Saved)
     }
-    pub(crate) fn record_as(&mut self, command: &[u8], start: u64, keep: Keep) -> Option<usize> {
-        self.follow_option();
+    pub(crate) fn record_as(
+        &mut self,
+        command: &[u8],
+        start: u64,
+        origin: Origin,
+        keep: Keep,
+    ) -> Option<usize> {
         if command.trim_ascii().is_empty() {
             self.pass(command);
             return None;
         }
+        self.follow_option();
         let temporary = keep == Keep::Briefly
             || self.settings.ignore_space && command.starts_with(b" ")
-            || self.no_functions && defines_function(command)
-            || self.settings.no_store && history_builtin(command);
+            || origin == Origin::Typed
+                && (self.no_functions && defines_function(command)
+                    || self.settings.no_store && history_builtin(command));
         let keep = if temporary { Keep::Briefly } else { keep };
-        self.insert(command, start, false, keep)
+        self.insert(command, start, origin, keep)
     }
     /// A line came that is not kept. Only one that begins with a space takes
     /// a temporary event away (Src/hist.c, hend).
     pub(crate) fn pass(&mut self, line: &[u8]) {
+        self.follow_option();
         if line.starts_with(b" ") {
             self.discard_temporary();
         }
     }
     pub fn inject(&mut self, command: &[u8]) -> Option<usize> {
-        self.insert(command, now(), true, Keep::Saved)
+        self.insert(command, now(), Origin::Injected, Keep::Saved)
     }
 
     pub(crate) fn inject_words(&mut self, args: &[Vec<u8>]) -> Option<usize> {
@@ -397,10 +417,11 @@ impl History {
             self.discard_last();
         }
     }
-    fn insert(&mut self, command: &[u8], start: u64, injected: bool, keep: Keep) -> Option<usize> {
+    fn insert(&mut self, command: &[u8], start: u64, origin: Origin, keep: Keep) -> Option<usize> {
         self.discard_temporary();
         let temporary = keep == Keep::Briefly;
-        let command = if self.settings.reduce_blanks && !injected {
+        let injected = origin == Origin::Injected;
+        let command = if self.settings.reduce_blanks && origin == Origin::Typed {
             let mut reduced = reduce_blanks(command);
             if self.settings.ignore_space {
                 let leading = command.iter().take_while(|&&b| b == b' ').count();

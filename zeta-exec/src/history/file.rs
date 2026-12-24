@@ -1,6 +1,6 @@
 // Follows readhistline/readhistfile/savehistfile in zsh Src/hist.c (see THIRD-PARTY-NOTICES.md).
 use super::{
-    Entry, History, Keep, comparable, now,
+    Entry, History, Keep, Origin, comparable, now,
     ring::{Repeated, Ring},
 };
 use std::{
@@ -696,7 +696,8 @@ impl History {
         // rewrite exports the retained list using EXTENDED_HISTORY.
         let extended = self.settings.extended
             || (self.settings.share && !compact && policy == WritePolicy::Event);
-        let repeated = if incremental {
+        let by_options = matches!(policy, WritePolicy::Event | WritePolicy::Session);
+        let repeated = if incremental && by_options {
             self.repeated_unsaved()
         } else {
             HashSet::new()
@@ -808,7 +809,8 @@ impl History {
             held.publish(file)?;
         }
         for e in std::sync::Arc::make_mut(&mut self.entries) {
-            if incremental && !e.temporary {
+            // The same line can come again, and be one to save.
+            if incremental && !e.temporary && !e.unsaved {
                 e.written = true;
             }
         }
@@ -842,19 +844,20 @@ impl History {
     }
     /// Import shared events and append a new interactive event under one file lock.
     pub fn accept(&mut self, command: &[u8], start: u64) -> io::Result<Option<usize>> {
-        self.accept_as(command, start, Keep::Saved)
+        self.accept_as(command, start, Origin::Typed, Keep::Saved)
     }
     pub(crate) fn accept_as(
         &mut self,
         command: &[u8],
         start: u64,
+        origin: Origin,
         keep: Keep,
     ) -> io::Result<Option<usize>> {
         let Some(path) = self
             .kept_file()
             .filter(|_| self.settings.share || self.settings.incremental)
         else {
-            return Ok(self.record_as(command, start, keep));
+            return Ok(self.record_as(command, start, origin, keep));
         };
         let access = if self.settings.save > 0 {
             Access::Update
@@ -868,7 +871,7 @@ impl History {
         if staged.settings.share {
             staged.import(&held.path, &loaded.records, true, true);
         }
-        let number = staged.record_as(command, start, keep);
+        let number = staged.record_as(command, start, origin, keep);
         if staged.settings.save > 0 {
             staged.write_locked(held, &mut loaded, WritePolicy::Event, true)?;
         }
@@ -1732,13 +1735,15 @@ mod tests {
     }
 
     #[test]
-    fn no_functions_skips_definitions_only() {
+    fn no_functions_keeps_definitions_only_until_the_next_line() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hist");
         let mut h = option_history(&path, "histnofunctions", true);
         h.settings.incremental = true;
-        assert_eq!(h.accept(b" f () { echo ok; }", 1).unwrap(), None);
-        assert_eq!(h.accept(b"function g {\n :\n}", 2).unwrap(), None);
+        assert_eq!(h.accept(b" f () { echo ok; }", 1).unwrap(), Some(1));
+        assert_eq!(h.accept(b"function g {\n :\n}", 2).unwrap(), Some(1));
+        assert_eq!(h.entries().len(), 1);
+        assert!(!path.exists() || fs::read(&path).unwrap().is_empty());
         assert_eq!(h.accept(b"echo 'f() { :; }'", 3).unwrap(), Some(1));
         assert_eq!(fs::read(&path).unwrap(), b"echo 'f() { :; }'\n");
         let mut normal = option_history(&path, "histnofunctions", false);

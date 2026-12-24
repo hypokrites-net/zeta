@@ -5,7 +5,7 @@ mod correction;
 #[cfg(test)]
 mod tests;
 use super::*;
-use history::{Action, Expansion, History, Keep, Settings};
+use history::{Action, Expansion, History, Keep, Origin, Settings};
 use script_file::{EventSource, incomplete_syntax, recovery_end};
 use std::{ffi::OsStr, path::Path};
 use zeta_parse::DecodedSource;
@@ -27,12 +27,13 @@ static EMPTY: Script<'static> = Script {
     documents: Vec::new(),
 };
 
-/// Whether the history keeps a typed text with this error: one whole word was
-/// read and the start of another, which can be the newline.
-fn read_two_words(typed: &[u8], error: &zeta_parse::Error) -> bool {
+/// The history keeps a line without a command if one whole word of it was read
+/// and the start of another, which can be the newline. `end` is where the
+/// reading stopped.
+fn idle_line(typed: &[u8], end: usize) -> Option<Origin> {
     let words = zeta_parse::history_tokens(&zeta_parse::decode_source(typed), false).words;
-    let first = words.first().map(|word| word.end);
-    first.is_some_and(|end| end <= error.offset && end < typed.len())
+    let first = words.first()?.end;
+    (first <= end && first < typed.len()).then_some(Origin::Idle)
 }
 
 fn incomplete_event(
@@ -496,13 +497,13 @@ impl Shell<'_> {
     /// Put a typed line into the history (Src/hist.c, hend). The functions
     /// `zshaddhistory` see it first, with the newline that ended it, and their
     /// status chooses how it is kept. The history file is not locked yet, so
-    /// they may use the history. Without `listed` the line is not kept in any
-    /// case. False when the line shall not run.
+    /// they may use the history. Without an `origin` the line is not kept in
+    /// any case. False when the line shall not run.
     pub(super) fn keep_line(
         &mut self,
         line: &[u8],
         newline: bool,
-        listed: bool,
+        origin: Option<Origin>,
         fds: &Descriptors,
     ) -> bool {
         let mut keep = Keep::Saved;
@@ -531,13 +532,13 @@ impl Shell<'_> {
         }
         let before = self.history.number;
         self.active_event = None;
-        if listed {
+        if let Some(origin) = origin {
             let start = history::now();
-            self.active_event = match self.history.accept_as(line, start, keep) {
+            self.active_event = match self.history.accept_as(line, start, origin, keep) {
                 Ok(event) => event,
                 Err(e) => {
                     self.unsaved_event(e, fds);
-                    self.history.record_as(line, start, keep)
+                    self.history.record_as(line, start, origin, keep)
                 }
             };
         } else {
@@ -547,7 +548,8 @@ impl Shell<'_> {
             // The line has the number that came next before the hook, unless
             // it takes the place of the last one or of what others wrote.
             let number = self.history.number;
-            let line = if number == before || self.history.settings.share {
+            let settings = &self.history.settings;
+            let line = if number == before || settings.share && settings.file.is_some() {
                 number
             } else {
                 next
@@ -560,7 +562,7 @@ impl Shell<'_> {
                 let number = self.history.number;
                 self.active_event = (number >= next).then_some(number);
             }
-            self.typed_line = (listed && line != self.history.number).then_some(line);
+            self.typed_line = (origin.is_some() && line != self.history.number).then_some(line);
         }
         let runs = !self.takes_line_along();
         if runs {
@@ -568,12 +570,20 @@ impl Shell<'_> {
         }
         runs
     }
+    /// The text of a typed line that the hooks and the history get.
+    fn stored_text<'l>(&self, line: &'l [u8]) -> std::borrow::Cow<'l, [u8]> {
+        if self.options.contains_id(opt!("histallowclobber")) {
+            history::allow_clobber(line).into()
+        } else {
+            line.into()
+        }
+    }
     /// `keep_line` for the input of a session.
     fn keep_input(
         &mut self,
         line: &[u8],
         newline: bool,
-        listed: bool,
+        origin: Option<Origin>,
         fds: &mut Descriptors,
         display: &mut impl FnMut(Progress<'_>) -> io::Result<()>,
     ) -> io::Result<bool> {
@@ -581,7 +591,7 @@ impl Shell<'_> {
             display(Progress::Hook)?;
         }
         let revision = self.fd_revision;
-        let runs = self.keep_line(line, newline, listed, fds);
+        let runs = self.keep_line(line, newline, origin, fds);
         self.update_descriptors(revision, fds);
         Ok(runs)
     }
@@ -689,6 +699,7 @@ impl Shell<'_> {
     /// The value is the first status that is not 0 (Src/utils.c, callhookfunc).
     fn call_hooks(&mut self, name: &str, args: &[Vec<u8>], fds: &Descriptors) -> i32 {
         let mut status = 0;
+        self.hard_error = false;
         // The first function can still change the array.
         if self.call_hook(name, name.as_bytes(), args, &mut status, fds)
             && let Some(Data::Array(more)) = self.get(&format!("{name}_functions"))
@@ -1321,7 +1332,7 @@ impl Interactive {
         let newline = input.ends_with(b"\n");
         let line = input.strip_suffix(b"\n").unwrap_or(input);
         if line.trim_ascii().is_empty() {
-            sh.keep_input(line, newline, true, &mut self.fds, &mut display)?;
+            sh.keep_input(line, newline, None, &mut self.fds, &mut display)?;
             return Ok(sh.pass_line(&self.fds));
         }
         let saved_sub = sh.history.substitution.clone();
@@ -1344,8 +1355,9 @@ impl Interactive {
                         sh.report(Fault::error(message), &self.fds, None);
                     }
                     let newline = read.ends_with(b"\n");
-                    let line = read.strip_suffix(b"\n").unwrap_or(&read);
-                    sh.keep_input(line, newline, failure.kept, &mut self.fds, &mut display)?;
+                    let line = sh.stored_text(read.strip_suffix(b"\n").unwrap_or(&read));
+                    let origin = failure.kept.then_some(Origin::Idle);
+                    sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
                     return Ok(sh.fail_line(&self.fds));
                 }
             }
@@ -1357,7 +1369,7 @@ impl Interactive {
             }
         };
         if action == Action::Recall {
-            sh.keep_input(&line, newline, false, &mut self.fds, &mut display)?;
+            sh.keep_input(&line, newline, None, &mut self.fds, &mut display)?;
             return Ok(match sh.pass_line(&self.fds) {
                 InputResult::Complete => InputResult::Recall(line),
                 exit => exit,
@@ -1392,23 +1404,24 @@ impl Interactive {
             sh.history.substitution = saved_sub;
             return Ok(InputResult::Continue);
         }
-        let line = if sh.options.contains_id(opt!("histallowclobber")) {
-            std::borrow::Cow::Owned(history::allow_clobber(&line))
-        } else {
-            std::borrow::Cow::Borrowed(&line)
-        };
+        let line = sh.stored_text(&line);
         let mut script = match parsed {
             Ok(v) => v,
             Err(e) => {
                 // A line whose first word is wrong is not kept.
                 let end: &[u8] = if newline { b"\n" } else { b"" };
-                let listed = read_two_words(&[&input, end].concat(), &e);
+                let origin = idle_line(&[&input, end].concat(), e.offset);
                 sh.report(Fault::error(e.message), &self.fds, None);
-                sh.keep_input(&line, newline, listed, &mut self.fds, &mut display)?;
+                sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
                 return Ok(sh.fail_line(&self.fds));
             }
         };
-        let runs = sh.keep_input(&line, newline, true, &mut self.fds, &mut display)?;
+        let origin = if script.list.is_empty() {
+            Origin::Idle
+        } else {
+            Origin::Typed
+        };
+        let runs = sh.keep_input(&line, newline, Some(origin), &mut self.fds, &mut display)?;
         if sh.jump.is_some_and(Jump::exits) {
             return Ok(InputResult::Exit);
         }
@@ -1475,19 +1488,18 @@ impl Interactive {
         let line = read.strip_suffix(b"\n").unwrap_or(read);
         let cwd = sh.cwd.clone();
         let expansion = if sh.options.contains_id(opt!("banghist")) {
-            sh.history.expand(line, false, &cwd).ok()
+            let comments = sh.options.contains_id(opt!("interactivecomments"));
+            let failed = &mut Vec::new();
+            let result = sh.history.expand_input(line, false, &cwd, comments, failed);
+            result.ok()
         } else {
             None
         };
-        let mut typed = expansion.map_or_else(|| line.to_vec(), |expansion| expansion.line);
-        typed.push(b'\n');
-        let source = zeta_parse::decode_source(&typed);
-        let listed = match zeta_parse::parse_with(&source, sh.parser_options()) {
-            Ok(script) => !script.list.is_empty(),
-            Err(e) => read_two_words(&typed, &e),
-        };
-        let line = &typed[..typed.len() - 1];
-        sh.keep_input(line, true, listed, &mut self.fds, &mut display)?;
+        let line = expansion.map_or_else(|| line.to_vec(), |expansion| expansion.line);
+        let line = sh.stored_text(&line);
+        let typed = [&line, b"\n".as_slice()].concat();
+        let origin = idle_line(&typed, typed.len());
+        sh.keep_input(&line, true, origin, &mut self.fds, &mut display)?;
         sh.pass_line(&self.fds);
         Ok(())
     }

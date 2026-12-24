@@ -109,10 +109,38 @@ fpath+=($zsh/Functions/**/*(/N) $zsh/Completion/**/*(/N))
 - Defaults match zsh: `HISTSIZE=30`, `SAVEHIST=0`, and `HISTFILE` is unset until you set it in `.zshrc`.
 - Set `HISTFILE=~/.zsh_history`, `HISTSIZE=5000`, and `SAVEHIST=5000` to keep history across sessions.
 - Common options work: `APPEND_HISTORY`, `INC_APPEND_HISTORY`, `INC_APPEND_HISTORY_TIME`, `SHARE_HISTORY`, `EXTENDED_HISTORY`, `HIST_IGNORE_DUPS`, `HIST_IGNORE_ALL_DUPS`, `HIST_IGNORE_SPACE`, `HIST_REDUCE_BLANKS`, `HIST_EXPIRE_DUPS_FIRST`.
-- `fc`, `history`, `r`, and `!` history expansion (`BANG_HIST`) work as in zsh. The hook `zshaddhistory` is not called.
+- `fc`, `history`, `r`, and `!` history expansion (`BANG_HIST`) work as in zsh.
+- To choose which lines the history keeps, see [below](#keeping-lines-out-of-the-history).
 - History files are saved privately and must be owned by your user account. On Windows, a file owned by `Administrators` (for example after an elevated session) is refused; point `HISTFILE` at a user-owned file.
 - A history that cannot be locked is read without the lock, and one that cannot be read or saved is reported with its name. The shell starts all the same, and keeps its exit status. A file that could not be read is not replaced.
 - Of a history over 64 MiB or 1,000,000 lines zeta reads the newest part.
+
+### Keeping lines out of the history
+Define a function `zshaddhistory`. It gets each line that you type, with its newline, before the line runs:
+
+```zsh
+# no very short lines, and none with a password
+zshaddhistory() {
+  emulate -L zsh
+  local line=${1%$'\n'}
+  (( $#line > 3 )) && [[ $line != *(password|token)* ]]
+}
+```
+
+Its status decides:
+
+| Status | The line |
+|---|---|
+| 0 | goes into the history |
+| 1 | can be recalled until you type the next one, then it is gone |
+| 2 | is in the history of this session, but is not added to the file |
+
+- For several functions use `autoload -Uz add-zsh-hook; add-zsh-hook zshaddhistory NAME`. The first status that is not 0 counts.
+- Use status 1 for secrets. `fc -W` and `fc -A` write the lines with status 2 too, and so does the end of the shell
+  under `NO_APPEND_HISTORY`. That is so in zsh as well.
+- An error in the function counts as status 1. `^C` while it runs takes the line back.
+- `fc -p FILE` in the function sends this one line to another file, if `INC_APPEND_HISTORY`,
+  `INC_APPEND_HISTORY_TIME` or `SHARE_HISTORY` is set.
 
 ### Completion
 - Load zsh's completion system with `autoload -Uz compinit && compinit`. For completions of programs such as `git` see [above](#functions-of-zsh-that-are-not-here).

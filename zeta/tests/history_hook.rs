@@ -89,7 +89,7 @@ fn without_echo(text: &str) -> String {
 fn the_history_keeps_the_lines_that_zsh_keeps() {
     let text = include_str!("history_hook_5_9_3.txt").replace('\r', "");
     let cases: Vec<_> = text.split("=== ").skip(1).collect();
-    assert_eq!(cases.len(), 98);
+    assert_eq!(cases.len(), 117);
     let next = Mutex::new(cases.iter());
     let wrong = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -239,6 +239,30 @@ hook $'exit 0\n' 0 3
 later
 preexec exit 0 4
 "
+    );
+}
+
+/// `${name?}` ends a line whose hook runs into it. An earlier one does not count
+/// when ^Z ends the hook: the line runs.
+#[cfg(unix)]
+#[test]
+fn a_stop_in_the_hook_lets_the_line_run() {
+    let shown = typed(
+        r#"
+setopt monitor nocheckjobs
+zshaddhistory() { [[ $1 = *stop* ]] && { print u'':p; sleep 60 }; return 0 }
+precmd() { L "precmd $? $HISTCMD" }
+"#,
+        &[
+            ("R> ", "L a ${nope?x}\r"),
+            ("R> ", "L stop\r"),
+            ("u:p", "\x1a"),
+            ("R> ", "L b; kill -9 %1\r"),
+        ],
+    );
+    assert_eq!(
+        shown,
+        "precmd 0 1\nprecmd 1 2\nstop\nprecmd 0 3\nb\nprecmd 0 3\n"
     );
 }
 

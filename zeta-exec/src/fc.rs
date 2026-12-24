@@ -1,6 +1,6 @@
 // fc, history and r follow zsh Src/builtin.c (bin_fc/fclist). See THIRD-PARTY-NOTICES.md.
 use super::*;
-use history::{History, WriteMode};
+use history::{History, Origin, WriteMode};
 use std::io::Read;
 
 #[derive(Clone)]
@@ -583,11 +583,15 @@ impl Shell<'_> {
         let mut echo = code.clone();
         echo.push(b'\n');
         crate::redirect::write_fd(self, fds, 2, &echo)?;
-        if self.options.contains_id(opt!("interactive")) {
+        // The event is a line of its own only where the shell reads lines, not
+        // in a sourced file (Src/hist.c, hbegin).
+        if self.options.contains_id(opt!("interactive"))
+            && self.options.contains_id(opt!("shinstdin"))
+        {
             if let Some(line) = self.active_event.take() {
                 self.history.finish(line, history::now());
             }
-            if !self.keep_line(&code, true, true, fds) {
+            if !self.keep_line(&code, true, Some(Origin::Typed), fds) {
                 return Ok(self.last);
             }
         }

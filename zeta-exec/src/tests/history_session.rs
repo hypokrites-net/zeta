@@ -134,6 +134,23 @@ fn timed_append_includes_print_only_but_skips_exit_with_no_rcs() {
 }
 
 #[test]
+fn an_empty_line_leaves_the_history_file_alone() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    // Nothing can be written there, and that is told.
+    fs::create_dir(dir.path().join("out")).unwrap();
+    submit(
+        &mut s,
+        " HISTFILE=out SAVEHIST=10; setopt inc_append_history",
+    );
+    submit(&mut s, "");
+    submit(&mut s, "  ");
+    assert_eq!(stream(&s, 2), "");
+    submit(&mut s, ": a");
+    assert!(stream(&s, 2).starts_with("zsh: saving history in "));
+}
+
+#[test]
 fn history_options_are_recognized_as_active() {
     for name in ["HIST_LEX_WORDS", "INC_APPEND_HISTORY_TIME"] {
         assert_eq!(compat::option_support(name), compat::OptionSupport::Active);
