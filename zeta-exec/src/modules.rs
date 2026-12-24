@@ -540,10 +540,11 @@ pub(super) struct Modules {
     // The first use enables every feature (zmodload -ab, not -aF).
     whole: FeatureSet,
     // zsh/parameter specials that `unset` hid until the next assignment, and
-    // those `typeset -r` and `typeset -U` marked.
+    // those `typeset -r`, `typeset -U`, or `typeset +H` marked.
     unset: FeatureSet,
     frozen: FeatureSet,
     unique: FeatureSet,
+    visible_values: FeatureSet,
     dependencies: Arc<BTreeMap<String, BTreeSet<String>>>,
     aliases: Arc<BTreeMap<String, String>>,
     // User registrations with no catalog entry or a different owner.
@@ -556,7 +557,7 @@ pub(super) struct Modules {
 #[derive(Clone, PartialEq)]
 pub(super) struct Snapshot {
     loaded: Loaded,
-    sets: [FeatureSet; 7],
+    sets: [FeatureSet; 8],
 }
 
 impl Snapshot {
@@ -575,7 +576,7 @@ impl Snapshot {
             .iter()
             .map(|b| u64::from_le_bytes(*b));
         let loaded = Loaded(words.next()?);
-        let mut sets = [FeatureSet::EMPTY; 7];
+        let mut sets = [FeatureSet::EMPTY; 8];
         for word in sets.iter_mut().flat_map(|set| &mut set.0) {
             *word = words.next()?;
         }
@@ -592,6 +593,7 @@ impl Default for Modules {
             unset: FeatureSet::EMPTY,
             frozen: FeatureSet::EMPTY,
             unique: FeatureSet::EMPTY,
+            visible_values: FeatureSet::EMPTY,
             dependencies: DEPENDENCIES.clone(),
             autoload: INDEX.defaults,
             stubs: INDEX.defaults,
@@ -621,6 +623,7 @@ impl Modules {
                 self.unset,
                 self.frozen,
                 self.unique,
+                self.visible_values,
             ],
         }
     }
@@ -635,6 +638,7 @@ impl Modules {
             self.unset,
             self.frozen,
             self.unique,
+            self.visible_values,
         ] = snapshot.sets;
     }
 
@@ -931,7 +935,12 @@ impl Modules {
         for id in INDEX.offsets[m]..INDEX.offsets[m + 1] {
             self.enabled.set(id, false);
             self.stubs.set(id, self.autoload.has(id));
-            for marks in [&mut self.unset, &mut self.frozen, &mut self.unique] {
+            for marks in [
+                &mut self.unset,
+                &mut self.frozen,
+                &mut self.unique,
+                &mut self.visible_values,
+            ] {
                 marks.set(id, false);
             }
         }
@@ -998,6 +1007,7 @@ impl Modules {
         }
         self.unset.set(id, true);
         self.unique.set(id, false);
+        self.visible_values.set(id, false);
         Ok(true)
     }
 
@@ -1021,6 +1031,16 @@ impl Modules {
         if let Some((_, id)) = feature('p', name) {
             self.frozen.set(id, frozen);
             self.unique.set(id, unique);
+        }
+    }
+
+    pub(super) fn table_value_hidden(&self, name: &str) -> bool {
+        feature('p', name).is_some_and(|(_, id)| !self.visible_values.has(id))
+    }
+
+    pub(super) fn set_table_value_hidden(&mut self, name: &str, hidden: bool) {
+        if let Some((_, id)) = feature('p', name) {
+            self.visible_values.set(id, !hidden);
         }
     }
 

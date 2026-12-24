@@ -2468,7 +2468,7 @@ impl Shell<'_> {
                     .expect("every zsh/parameter special has a value"),
                 readonly: table.readonly || frozen,
                 live: !table.readonly,
-                hide_value: true,
+                hide_value: self.modules.table_value_hidden(name),
                 unique,
                 ..Default::default()
             };
@@ -3190,6 +3190,19 @@ impl Shell<'_> {
                 return Ok(());
             }
         }
+        // An element of a module's table that only shows something: langinfo's
+        // entries are read-only each, the others as a whole.
+        if let Some(sub) = index
+            && matches!(name, "langinfo" | "terminfo")
+            && !self.variables.contains_key(name)
+            && self.modules.available('p', name)
+        {
+            if name == "terminfo" {
+                return Err(Fault::read_only(name));
+            }
+            let key = self.association_key(subscript::without_flags(sub), fds)?;
+            return Err(Fault::read_only(String::from_utf8_lossy(&key)));
+        }
         let found;
         let settled = match index {
             Some(sub) => self.settled(name, sub, fds)?,
@@ -3381,6 +3394,7 @@ impl Shell<'_> {
                 if matches!(param.data, Data::Scalar(_)) {
                     param.case = None;
                     param.justification = None;
+                    param.exported &= self.declaring || self.options.contains_id(opt!("allexport"));
                 }
                 param.number = Numeric::None;
                 param.numeric_value = None;

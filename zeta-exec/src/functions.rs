@@ -352,13 +352,7 @@ impl Function {
             FunctionKind::Defined(def) => (def.tree()?, true),
             // zsh prints a loaded file's body from its wordcode (getpermtext).
             FunctionKind::Body { tree, .. } => (tree, false),
-            FunctionKind::Pending {
-                ksh,
-                no_alias,
-                explicit_style,
-                fallback,
-                ..
-            } => {
+            FunctionKind::Pending { .. } => {
                 out.write_all(&expansion::quote_bytes(name))?;
                 out.write_all(b" () {\n")?;
                 out.write_all(indent.as_bytes())?;
@@ -368,19 +362,7 @@ impl Function {
                     out.write_all(b"# traced\n")?;
                 }
                 out.write_all(indent.as_bytes())?;
-                out.write_all(&self.raw_listing())?;
-                for (include, flag) in [
-                    (*no_alias, b'U'),
-                    (self.trace.nested, b't'),
-                    (self.trace.local, b'T'),
-                    (*explicit_style && *ksh, b'k'),
-                    (*explicit_style && !*ksh, b'z'),
-                    (*fallback, b'c'),
-                ] {
-                    if include {
-                        out.write_all(&[flag])?;
-                    }
-                }
+                out.write_all(&self.mark())?;
                 out.write_all(b"\n}")?;
                 return Ok(());
             }
@@ -477,7 +459,54 @@ impl Function {
         match &self.kind {
             FunctionKind::Defined(d) => d.definition.to_vec(),
             FunctionKind::Body { source, .. } => source.to_vec(),
-            FunctionKind::Pending { .. } => b"builtin autoload -X".into(),
+            // zsh/parameter names these two marks and no more.
+            FunctionKind::Pending { no_alias, .. } => {
+                let mut out = b"builtin autoload -X".to_vec();
+                out.extend(no_alias.then_some(b'U'));
+                out.extend(self.trace.nested.then_some(b't'));
+                out
+            }
+        }
+    }
+
+    /// The command that marks a function that is not loaded yet as it is. Its
+    /// folder is quoted, unlike in zsh, so that the text can be run again.
+    fn mark(&self) -> Vec<u8> {
+        match &self.kind {
+            FunctionKind::Defined(_) | FunctionKind::Body { .. } => Vec::new(),
+            FunctionKind::Pending {
+                path,
+                ksh,
+                no_alias,
+                explicit_style,
+                fallback,
+            } => {
+                let mut out = b"builtin autoload -X".to_vec();
+                for (include, flag) in [
+                    (*no_alias, b'U'),
+                    (self.trace.nested, b't'),
+                    (self.trace.local, b'T'),
+                    (*explicit_style && *ksh, b'k'),
+                    (*explicit_style && !*ksh, b'z'),
+                    (*fallback, b'c'),
+                ] {
+                    if include {
+                        out.push(flag);
+                    }
+                }
+                if let Some(dir) = path.as_deref().and_then(|p| {
+                    if zwc::is_digest(p) {
+                        Some(p)
+                    } else {
+                        p.parent().filter(|parent| !parent.as_os_str().is_empty())
+                    }
+                }) {
+                    let dir = word::directory_bytes(dir);
+                    out.push(b' ');
+                    out.extend(expansion::quote_parameter(&dir, false, ""));
+                }
+                out
+            }
         }
     }
 }
@@ -1220,7 +1249,15 @@ impl Shell<'_> {
             self.options.contains_id(opt!("kshautoload"))
         };
         let no_alias = *no_alias;
-        let (path, code) = self.autoload_file(name, path.as_deref(), *fallback, fds)?;
+        let resolved;
+        let lookup = match path.as_deref() {
+            Some(p) if !p.is_absolute() => {
+                resolved = self.cwd.join(p);
+                Some(resolved.as_path())
+            }
+            other => other,
+        };
+        let (path, code) = self.autoload_file(name, lookup, *fallback, fds)?;
         let (raw, ksh) = code.read(&path, ksh)?;
         let compiled = self.compile_file(raw, &path.to_string_lossy(), no_alias)?;
         let bytes = compiled.bytes;
@@ -1721,7 +1758,15 @@ impl Shell<'_> {
             };
             let path = match args {
                 [] => None,
-                [dir] => Some(self.cwd.join(word::native(dir)?).join(word::native(&name)?)),
+                [dir] => {
+                    let base = std::path::Path::new(word::native(dir)?);
+                    let base = if base.is_absolute() || dir.starts_with(b"/") {
+                        base.to_path_buf()
+                    } else {
+                        self.cwd.join(base)
+                    };
+                    Some(base.join(word::native(&name)?))
+                }
                 _ => return Err(error("-X: too many arguments".into())),
             };
             self.register_autoload(&name, path, &flags, fds)?;
@@ -1757,7 +1802,7 @@ impl Shell<'_> {
                 status |= i32::from(preload);
                 continue;
             }
-            let path = file.map(|file| self.cwd.join(file));
+            let path = file.map(PathBuf::from);
             self.register_autoload(name, path, &flags, fds)?;
             if preload && let Err(error) = self.load_function(name, fds) {
                 // +X tries every name and leaves unsuccessful entries pending.
@@ -1806,7 +1851,15 @@ impl Shell<'_> {
             }
         }
         if flags.contains(['r', 'R']) {
-            match self.autoload_file(name, path.as_deref(), fallback, fds) {
+            let resolved;
+            let lookup = match path.as_deref() {
+                Some(p) if !p.is_absolute() => {
+                    resolved = self.cwd.join(p);
+                    Some(resolved.as_path())
+                }
+                other => other,
+            };
+            match self.autoload_file(name, lookup, fallback, fds) {
                 Ok((resolved, _)) => path = Some(resolved),
                 Err(e) if flags.contains('R') => {
                     // A required lookup aborts this input even in an OR list.
@@ -2250,6 +2303,112 @@ mod tests {
         assert_eq!(
             out, "a\nb\nf () {\n   print a\n   if true\n   then\n      print b\n   fi\n}\n",
             "{err}"
+        );
+    }
+
+    #[test]
+    fn autoload_by_path_lists_its_folder_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected_frame = "abs () {\n\t# undefined\n\tbuiltin autoload -XUz /nosuch\n}\n";
+        let (status, out, err) = eval_at(
+            r#"zmodload zsh/parameter
+autoload -Uz /nosuch/abs
+functions abs
+print -- ---
+functions
+print -- ---
+functions -u
+print -- ---
+which abs
+print -- ---
+print -r -- "$functions[abs]""#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            format!(
+                "{expected_frame}---\n{expected_frame}---\n{expected_frame}---\n{expected_frame}---\nbuiltin autoload -XU\n"
+            )
+        );
+
+        // Name-only autoload omits any folder.
+        let (status, out, err) = eval_at(
+            r#"zmodload zsh/parameter
+autoload -Uz plain
+functions plain
+functions -u
+which plain
+print -r -- "$functions[plain]""#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(err, "");
+        let plain_frame = "plain () {\n\t# undefined\n\tbuiltin autoload -XUz\n}\n";
+        let expected = format!("{plain_frame}{plain_frame}{plain_frame}builtin autoload -XU\n");
+        assert_eq!(out, expected);
+
+        // Special characters in the folder are quoted as ${(q)...} does.
+        let (status, out, err) = eval_at(
+            r#"folder="/nosuch/a b/c'd\$e#f*g"
+autoload -Uz "$folder/abs"
+expected="builtin autoload -XUz ${(q)folder}"
+[[ "$(functions abs)" == *"$expected"* ]] && print match
+functions abs
+autoload -Uz /nosuch/abs plain
+whence -v abs plain"#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "match\nabs () {\n\t# undefined\n\tbuiltin autoload -XUz /nosuch/a\\ b/c\\'d\\$e\\#f\\*g\n}\n\
+             abs is an autoload shell function from /nosuch/abs\nplain is an autoload shell function\n"
+        );
+
+        // Re-evaluating the printed text marks the function with the same folder.
+        let (status, out, err) = eval_at(
+            r#"autoload -Uz /nosuch/abs
+saved=$(functions abs)
+unfunction abs
+eval "$saved"
+abs 2>/dev/null
+functions abs"#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(err, "");
+        assert_eq!(out, expected_frame);
+
+        // A real folder with special characters round-trips through eval and clears once loaded.
+        let special = dir.path().join("a b'c");
+        std::fs::create_dir(&special).unwrap();
+        std::fs::write(special.join("myfn"), "print loaded:$1\n").unwrap();
+        let (status, out, err) = eval_at(
+            r#"zmodload zsh/parameter
+fpath=()
+autoload -Uz "$PWD/a b'c/myfn"
+saved=$(functions myfn)
+unfunction myfn
+eval "$saved"
+myfn ok
+functions myfn
+print -- ---
+functions -u
+print -- ---
+which myfn
+print -- ---
+print -r -- "$functions[myfn]""#,
+            dir.path(),
+        );
+        assert_eq!(status.last, 0, "{err}");
+        assert_eq!(err, "");
+        let loaded_frame = "myfn () {\n\tprint loaded:$1\n}\n";
+        assert_eq!(
+            out,
+            format!("loaded:ok\n{loaded_frame}---\n---\n{loaded_frame}---\n\tprint loaded:$1\n")
         );
     }
 

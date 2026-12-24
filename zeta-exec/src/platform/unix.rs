@@ -67,11 +67,55 @@ pub(crate) fn locale_info(env: &Environment) -> BTreeMap<Vec<u8>, Vec<u8>> {
             "LC_TIME",
             libc::LC_TIME_MASK,
             &[
+                ("D_T_FMT", libc::D_T_FMT),
                 ("D_FMT", libc::D_FMT),
                 ("T_FMT", libc::T_FMT),
-                ("D_T_FMT", libc::D_T_FMT),
+                ("T_FMT_AMPM", libc::T_FMT_AMPM),
                 ("AM_STR", libc::AM_STR),
                 ("PM_STR", libc::PM_STR),
+                ("ABDAY_1", libc::ABDAY_1),
+                ("ABDAY_2", libc::ABDAY_2),
+                ("ABDAY_3", libc::ABDAY_3),
+                ("ABDAY_4", libc::ABDAY_4),
+                ("ABDAY_5", libc::ABDAY_5),
+                ("ABDAY_6", libc::ABDAY_6),
+                ("ABDAY_7", libc::ABDAY_7),
+                ("DAY_1", libc::DAY_1),
+                ("DAY_2", libc::DAY_2),
+                ("DAY_3", libc::DAY_3),
+                ("DAY_4", libc::DAY_4),
+                ("DAY_5", libc::DAY_5),
+                ("DAY_6", libc::DAY_6),
+                ("DAY_7", libc::DAY_7),
+                ("ABMON_1", libc::ABMON_1),
+                ("ABMON_2", libc::ABMON_2),
+                ("ABMON_3", libc::ABMON_3),
+                ("ABMON_4", libc::ABMON_4),
+                ("ABMON_5", libc::ABMON_5),
+                ("ABMON_6", libc::ABMON_6),
+                ("ABMON_7", libc::ABMON_7),
+                ("ABMON_8", libc::ABMON_8),
+                ("ABMON_9", libc::ABMON_9),
+                ("ABMON_10", libc::ABMON_10),
+                ("ABMON_11", libc::ABMON_11),
+                ("ABMON_12", libc::ABMON_12),
+                ("MON_1", libc::MON_1),
+                ("MON_2", libc::MON_2),
+                ("MON_3", libc::MON_3),
+                ("MON_4", libc::MON_4),
+                ("MON_5", libc::MON_5),
+                ("MON_6", libc::MON_6),
+                ("MON_7", libc::MON_7),
+                ("MON_8", libc::MON_8),
+                ("MON_9", libc::MON_9),
+                ("MON_10", libc::MON_10),
+                ("MON_11", libc::MON_11),
+                ("MON_12", libc::MON_12),
+                ("ERA", libc::ERA),
+                ("ERA_D_FMT", libc::ERA_D_FMT),
+                ("ERA_D_T_FMT", libc::ERA_D_T_FMT),
+                ("ERA_T_FMT", libc::ERA_T_FMT),
+                ("ALT_DIGITS", libc::ALT_DIGITS),
             ][..],
         ),
         (
@@ -84,18 +128,24 @@ pub(crate) fn locale_info(env: &Environment) -> BTreeMap<Vec<u8>, Vec<u8>> {
             libc::LC_MESSAGES_MASK,
             &[("YESEXPR", libc::YESEXPR), ("NOEXPR", libc::NOEXPR)][..],
         ),
+        (
+            "LC_MONETARY",
+            libc::LC_MONETARY_MASK,
+            &[("CRNCYSTR", libc::CRNCYSTR)][..],
+        ),
     ] {
         let name = ["LC_ALL", category, "LANG"]
             .into_iter()
             .find_map(|key| env.get(key).filter(|n| !n.is_empty()))
             .unwrap_or_else(|| OsStr::new("C"));
-        let Ok(name) = CString::new(name.as_bytes()) else {
-            continue;
-        };
         // SAFETY: this locale belongs to this call. Copy every returned C string
         // before freeing it. No process-wide locale is changed.
         unsafe {
-            let locale = libc::newlocale(mask, name.as_ptr(), ptr::null_mut());
+            let locale = CString::new(name.as_bytes())
+                .ok()
+                .map(|c| libc::newlocale(mask, c.as_ptr(), ptr::null_mut()))
+                .filter(|l| !l.is_null())
+                .unwrap_or_else(|| libc::newlocale(mask, c"C".as_ptr(), ptr::null_mut()));
             if locale.is_null() {
                 continue;
             }
@@ -104,7 +154,7 @@ pub(crate) fn locale_info(env: &Environment) -> BTreeMap<Vec<u8>, Vec<u8>> {
                 if !value.is_null() {
                     result.insert(
                         name.as_bytes().to_vec(),
-                        std::ffi::CStr::from_ptr(value).to_bytes().to_vec(),
+                        CStr::from_ptr(value).to_bytes().to_vec(),
                     );
                 }
             }

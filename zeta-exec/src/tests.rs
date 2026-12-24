@@ -8657,7 +8657,7 @@ fn zstat_reads_metadata_and_supports_output_modes_and_element_formatting() {
             "multi_no_name:\n",
             "6\n",
             "0\n",
-            "typed:size\t6\n",
+            "typed:size 6\n",
             "arr_len:14:size=6:link=<>\n",
             "arr_multi:6 0\n",
             "arr_named:hello.txt 6 empty.txt 0\n",
