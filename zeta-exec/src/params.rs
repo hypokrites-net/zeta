@@ -1,7 +1,10 @@
 // Follows zsh Src/params.c (parameter tables, local levels and getindex).
 // Paul Falstad's zsh notice applies. See THIRD-PARTY-NOTICES.md.
 use super::{subscript::Want, *};
-use std::ffi::OsString;
+use std::{
+    ffi::OsString,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// The parameters by name, in buckets that snapshots share. A write copies the
 /// list of the buckets, one bucket and one parameter, each only while a
@@ -1211,10 +1214,20 @@ impl Shell<'_> {
 
 #[derive(Clone)]
 pub(crate) struct Saved {
+    /// Counts up with every binding saved: the last one goes back first.
+    order: u64,
     parameter: Option<Arc<Parameter>>,
-    environment: Option<OsString>,
+    /// The variable of the environment, name and value.
+    environment: Option<(OsString, OsString)>,
     special: Option<Special>,
     pub(super) private: bool,
+}
+
+impl Saved {
+    fn next_order() -> u64 {
+        static ORDER: AtomicU64 = AtomicU64::new(0);
+        ORDER.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1515,9 +1528,11 @@ impl Shell<'_> {
         };
         let active = self.snapshot(&name);
         let saved = self.scopes[i][&name].clone();
+        let order = saved.order;
         self.restore_one(&name, saved);
         let result = operation(self, &name);
-        let updated = self.snapshot(&name);
+        let mut updated = self.snapshot(&name);
+        updated.order = order;
         self.scopes[i].insert(name.clone(), updated);
         self.restore_one(&name, active);
         result
@@ -1725,13 +1740,15 @@ impl Shell<'_> {
     pub(super) fn hide_privates(&mut self) -> usize {
         let depth = self.hidden_privates.len();
         for i in (0..self.scopes.len()).rev() {
-            let names: Vec<String> = self.scopes[i]
+            let mut names: Vec<(u64, String)> = self.scopes[i]
                 .iter()
                 .filter(|&(_, v)| v.private)
-                .map(|(k, _)| k.clone())
+                .map(|(k, v)| (v.order, k.clone()))
                 .collect();
-            for name in names {
-                let current = self.snapshot(&name);
+            names.sort_unstable_by(|a, b| b.cmp(a));
+            for (order, name) in names {
+                let mut current = self.snapshot(&name);
+                current.order = order;
                 let outer = self.scopes[i].remove(&name).unwrap();
                 self.restore_one(&name, outer);
                 self.hidden_privates.push((i, name, current));
@@ -1745,6 +1762,7 @@ impl Shell<'_> {
             let (i, name, current) = self.hidden_privates.pop().unwrap();
             let mut outer = self.snapshot(&name);
             outer.private = true;
+            outer.order = current.order;
             self.scopes[i].insert(name.clone(), outer);
             self.restore_one(&name, current);
         }
@@ -1752,7 +1770,7 @@ impl Shell<'_> {
 
     pub(super) fn export_hidden_privates(&self, environment: &mut platform::Environment) {
         for (i, name, saved) in &self.hidden_privates {
-            if let Some(value) = &saved.environment
+            if let Some((_, value)) = &saved.environment
                 && saved.parameter.as_ref().is_some_and(|p| p.exported)
                 && !self.scopes.iter().skip(i + 1).any(|s| s.contains_key(name))
             {
@@ -1784,8 +1802,9 @@ impl Shell<'_> {
             && let Some(p) = self.variables.shared(name).filter(|p| p.hide_special)
         {
             return Saved {
+                order: Saved::next_order(),
                 parameter: Some(p.clone()),
-                environment: self.environment.get(name).map(OsString::from),
+                environment: self.environment.entry(name).cloned(),
                 special: Some(Special::HiddenPath),
                 private: false,
             };
@@ -1802,6 +1821,7 @@ impl Shell<'_> {
             .filter(|saved| saved.special.is_none())
         {
             return Saved {
+                order: Saved::next_order(),
                 parameter: saved.parameter.clone(),
                 environment: saved.environment.clone(),
                 special: None,
@@ -1809,12 +1829,13 @@ impl Shell<'_> {
             };
         }
         Saved {
+            order: Saved::next_order(),
             parameter: if self.scalar_aliases(name).is_empty() {
                 self.variables.shared(storage).cloned()
             } else {
                 Some(Arc::new(self.current(name)))
             },
-            environment: self.environment.get(storage).map(OsString::from),
+            environment: self.environment.entry(storage).cloned(),
             special: if self.variables.get(name).is_some_and(|p| p.hide_special) {
                 None
             } else {
@@ -1837,8 +1858,9 @@ impl Shell<'_> {
     pub(super) fn snapshot_binding(&mut self, name: &str, scope: BindingScope) -> Saved {
         if matches!(scope, BindingScope::Hidden) && path_scalar(name).is_some() {
             return Saved {
+                order: Saved::next_order(),
                 parameter: self.variables.shared(name).cloned(),
-                environment: self.environment.get(name).map(OsString::from),
+                environment: self.environment.entry(name).cloned(),
                 special: Some(Special::HiddenPath),
                 private: false,
             };
@@ -1880,6 +1902,10 @@ impl Shell<'_> {
         }
     }
     pub fn restore(&mut self, saved: HashMap<String, Saved>) {
+        // Bindings can share a value, as names do on Windows that differ in case
+        // only. Each one was saved with what those before it had changed.
+        let mut saved: Vec<_> = saved.into_iter().collect();
+        saved.sort_unstable_by_key(|(_, entry)| std::cmp::Reverse(entry.order));
         let mut identities = Vec::new();
         for (name, entry) in saved {
             if let Some(Special::Identity(id)) = entry.special {
@@ -1925,10 +1951,13 @@ impl Shell<'_> {
             let value = self.next_random().to_string();
             Arc::make_mut(p).data = Data::Scalar(value.as_bytes().into());
             self.environment.set(&storage, value.as_ref());
-        } else if let Some(v) = entry.environment {
-            self.environment.set(&storage, &v);
-        } else if self.environment.get(&storage).is_some() {
-            self.environment.remove(&storage);
+        } else if let Some(variable) = entry.environment {
+            let present = self.environment.entry(&storage);
+            if variable.0 == *storage || !present.is_some_and(|v| self.is_anothers(&storage, v)) {
+                self.environment.set_entry(variable);
+            }
+        } else {
+            self.leave_environment(&storage);
         }
         if let Some(v) = entry.parameter {
             self.update_scalar_aliases(&storage, &v);
@@ -2335,7 +2364,7 @@ impl Shell<'_> {
                     if other.exported
                         && let Data::Scalar(bytes) = &other.data
                     {
-                        saved.environment = Some(word::native(bytes)?.to_owned());
+                        saved.environment = Some((peer.into(), word::native(bytes)?.to_owned()));
                     }
                     saved.parameter = Some(Arc::new(other));
                 } else {
@@ -2348,6 +2377,26 @@ impl Shell<'_> {
         }
         self.store_single(name, param)
     }
+    /// Names that differ in case only are one variable of the environment on
+    /// Windows. It belongs to the exported parameter spelled as it is there,
+    /// not to a parameter `outer` beside `OUTER` or `path` beside `PATH`.
+    fn is_anothers(&self, name: &str, (owner, _): &(OsString, OsString)) -> bool {
+        cfg!(windows)
+            && owner != name
+            && owner.to_str().is_some_and(|owner| {
+                let exported = |p: &Parameter| p.exported && !p.unset;
+                path_scalar(name) == Some(owner) || self.variables.get(owner).is_some_and(exported)
+            })
+    }
+    /// The parameter `name` is not exported, or no more.
+    pub(super) fn leave_environment(&mut self, name: &str) {
+        if let Some(variable) = self.environment.entry(name)
+            && !self.is_anothers(name, variable)
+        {
+            self.environment.remove(name);
+        }
+    }
+
     pub(super) fn store_single(&mut self, name: &str, mut param: Parameter) -> Result<()> {
         if param.exported && !param.unset && matches!(param.data, Data::Scalar(_)) {
             let mut bytes = param.data.clone().scalar();
@@ -2364,18 +2413,8 @@ impl Shell<'_> {
                 commands::normalize_path_list(&mut bytes);
             }
             self.environment.set(name, word::native(&bytes)?);
-        } else if !(cfg!(windows)
-            && param.tied_to.as_ref().is_some_and(|(peer, _)| {
-                peer.eq_ignore_ascii_case(name)
-                    && self
-                        .variables
-                        .get(peer)
-                        .is_some_and(|p| p.exported && !p.unset)
-            }))
-        {
-            // On Windows an array named "outer" shares an environment slot
-            // with the exported scalar "OUTER". Only its scalar owns the slot.
-            self.environment.remove(name);
+        } else {
+            self.leave_environment(name);
         }
         let auto_name = self.options.contains_id(opt!("autonamedirs"));
         if (auto_name || param.named_directory)

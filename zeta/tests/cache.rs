@@ -99,7 +99,8 @@ fn busy_writer_skips_publication_until_lock_is_released() {
     lock.try_lock().unwrap();
     f.source(false);
     assert!(!entry.exists());
-    drop(lock);
+    // A program that another test is starting may still have a copy of the file.
+    lock.unlock().unwrap();
     f.source(false);
     assert!(entry.is_file());
 }
