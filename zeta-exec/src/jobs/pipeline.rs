@@ -290,6 +290,8 @@ impl<'a> Shell<'a> {
         self.finish_standby_launches();
         crate::commands::finish_searches();
         if !ids.alone(self.threads()) {
+            // The fork would have given the terminal its modes back.
+            platform::apply_deferred_terminal_modes();
             return None;
         }
         let run = |child: &mut Self, fds: Descriptors| {
@@ -297,7 +299,7 @@ impl<'a> Shell<'a> {
             child.last_command = crate::last_command(body)
                 .map(|cmd| (std::ptr::from_ref(cmd) as usize, child.subshell_level));
             child.list(body, &fds);
-            child.dispatch_trap("EXIT", &fds);
+            child.exit_hooks(&fds);
             Ok(child.close_redirections()?)
         };
         let child = self
@@ -595,6 +597,7 @@ impl Shell<'_> {
                     }
                     return self.spawn_stage(
                         &source,
+                        Some((cmd, i == 0)),
                         effective,
                         launch,
                         pipeline_result.filter(|_| link.is_none()),
@@ -708,7 +711,7 @@ impl Shell<'_> {
         );
         self.jobs.spawned(id);
         if self.options.contains_id(opt!("monitor")) {
-            writeln!(platform::file(fds, 2)?, "{}", self.jobs.spawn_line(id))?;
+            self.announce_job(id, fds)?;
         }
         Ok(vec![0])
     }

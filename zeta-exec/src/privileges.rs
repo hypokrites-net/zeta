@@ -346,22 +346,23 @@ impl Shell<'_> {
         pipeline: &Pipeline<'_>,
     ) -> Option<Arc<dyn Credentials>> {
         let ids = self.credentials.clone()?;
-        // Without rights only a stage that shows an assignment gets one, like
+        // Without rights only a stage that shows a need for it gets one, like
         // any other subshell with an assignment.
-        let assigns = || {
-            ["UID", "GID", "USERNAME"]
-                .iter()
-                .any(|name| pipeline.source.contains(name))
-        };
+        let has = |text: &str| pipeline.source.contains(text);
+        let assigns = || ["UID", "GID", "USERNAME"].iter().any(|name| has(name));
+        // One that sends a signal to the shell must not get it too.
+        let signals = || has("sysparams") || has("kill") && has("$$");
         // A copy of the shell cannot take the threads of the others along.
         let clones = self.modules.available('b', "clone");
-        if !ids.rights() && !assigns() && !clones {
+        if !ids.rights() && !assigns() && !signals() && !clones {
             return None;
         }
         #[cfg(target_os = "linux")]
         self.finish_standby_launches();
-        // Whoever starts the stages has to wait for them.
-        if self.isolation == Isolation::Contained {
+        // Whoever starts the stages has to wait for them. For the sake of a
+        // signal alone a subshell does not lose its jobs.
+        let needed = ids.rights() || assigns() || clones;
+        if self.isolation == Isolation::Contained && (needed || !self.has_own_jobs()) {
             self.isolate();
         }
         let alone = if clones {
@@ -448,6 +449,35 @@ impl Shell<'_> {
             }
         }
         true
+    }
+
+    /// `$$` and the signals sent to it are the shell's. Where they must not mean
+    /// this subshell too, it goes on in a process of its own.
+    #[cfg(unix)]
+    pub(super) fn leave_shell_process(&mut self) {
+        if self.isolation == Isolation::Contained && std::process::id() == self.shell_pid {
+            #[cfg(target_os = "linux")]
+            crate::commands::finish_searches();
+            self.isolate();
+        }
+    }
+
+    /// Jobs that only the process that started them can wait for.
+    fn has_own_jobs(&self) -> bool {
+        !self.jobs.inherited && self.jobs.count() != 0
+    }
+
+    /// `$sysparams[pid]` is about to be read: that of a subshell is not `$$`.
+    /// One with jobs keeps the shell's, as only the process that started them
+    /// can wait for them.
+    #[cfg(unix)]
+    pub(super) fn own_process_id(&mut self) {
+        if self.isolation == Isolation::Contained
+            && self.modules.available('p', "sysparams")
+            && !self.has_own_jobs()
+        {
+            self.leave_shell_process();
+        }
     }
 
     /// An external command's assignments are made in its own process. True if
