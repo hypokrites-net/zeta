@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1985: all 81 suites of zsh ran again on both systems, and what had slipped is repaired. A line that history expansion changed is shown on the terminal and no longer mixed into a redirected standard error. `unset -m` removes what a named reference stands for. `typeset -h +g -m '*'` makes local ones of `$#`, `$?` and the like too, and `unset -m '*'` removes them. `( disown )` under job control says `can't manipulate jobs in subshell`. Listings print floats as `NaN` and `Inf`. What a widget prints never takes the bold of a completed suffix or a highlighted line. Character ranges follow `PRINT_EIGHT_BIT`. The suite runner says so when the zsh in `ZETA_ORACLE_ZSH` cannot run the completion suites.
 - Added a user guide in `docs/GUIDE.md`, linked from `README.md`.
 - T1996 compared sixty new scripts with zsh 5.9.3 on Linux and ran them on Windows too. Parameter patterns now treat a bare `|` as text outside parentheses, so `${row%%|*}` keeps the first column. Seeding `RANDOM` reproduces the Linux reference sequence on both hosts. Windows globs keep the server and share together when looking up functions such as the Git backend of `vcs_info`.
 - What a widget prints after a completed folder name is no longer bold: a repainted line leaves no attributes on, as in zsh.

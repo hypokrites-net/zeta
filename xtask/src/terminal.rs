@@ -358,6 +358,54 @@ fn object_root<'a>(native: &'a Path, source: &'a Path) -> io::Result<&'a Path> {
     Ok(root)
 }
 
+/// Whether a suite needs more of the shell that runs it than zsh 5.9.3 has.
+/// `comptest` declares named references. W02 sends the output of `zpty -r`
+/// through a pipe, where the releases have closed the terminal.
+fn needs_development_host(suite: &str, text: &str) -> bool {
+    suite == "W02jobs" || text.lines().any(|line| line.trim() == ". $ZTST_comptest")
+}
+
+/// One message in place of a failure for every case of these suites.
+fn host_refusal(host: &OsStr, needy: &[&str], has_references: bool) -> Option<String> {
+    (!has_references && !needy.is_empty()).then(|| {
+        format!(
+            "{} cannot run {}: it has no named references (local -n). \
+             Set ZETA_ORACLE_ZSH to a zsh built from the development version \
+             (docs/1.0-COMPAT.md, \"Running the suites on Linux\")",
+            shell_path(Path::new(host)),
+            needy.join(", ")
+        )
+    })
+}
+
+/// Refuse before the first suite when the native zsh has to run one that it cannot.
+fn check_host(host: &OsStr, compare: bool, suites: &[String], dir: &Path) -> io::Result<()> {
+    let mut needy = vec![];
+    for suite in suites {
+        // The job and completion suites run in the host, the others in the
+        // shell that they test.
+        if (compare || suite.starts_with('Y') || suite == "W02jobs")
+            && needs_development_host(
+                suite,
+                &fs::read_to_string(dir.join(format!("{suite}.ztst")))?,
+            )
+        {
+            needy.push(suite.as_str());
+        }
+    }
+    if needy.is_empty() {
+        return Ok(());
+    }
+    let home = tempfile::tempdir()?;
+    let mut probe = Command::new(host);
+    runner::isolate(&mut probe, home.path());
+    probe
+        .args(["-fc", "f() { local -nu r=$1 }; f x"])
+        .stdin(Stdio::null());
+    let has_references = runner::capture(&mut probe, None)?.status.success();
+    host_refusal(host, &needy, has_references).map_or(Ok(()), |text| Err(io::Error::other(text)))
+}
+
 fn configure_driver(cmd: &mut Command, work: &Path) {
     runner::isolate(cmd, work);
     // Request native symlinks and leave globbing to the shell. A second
@@ -464,6 +512,9 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
     let objroot = object_root(Path::new(&native), dir.parent().unwrap())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
+    if compare || !cfg!(windows) {
+        check_host(&native, compare, suites, &dir)?;
+    }
     let bins = build_bins(false)?;
     let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     // Several upstream cases inspect the basename of argv[0]. Invoke the
@@ -1379,6 +1430,30 @@ fn process_substitution_suite_is_not_skipped_for_want_of_a_config() {
         let config = fs::read_to_string(Path::new(root).join("config.h")).unwrap_or_default();
         assert_eq!(config.contains("#define HAVE_FIFOS"), candidate);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_host_without_named_references_is_refused_with_one_message() {
+    let comptest = "%prep\n  if zmodload zsh/zpty; then\n    . $ZTST_comptest\n    comptestinit\n";
+    assert!(needs_development_host("Y01completion", comptest));
+    assert!(needs_development_host("X01zleemacs", comptest));
+    assert!(needs_development_host("W02jobs", "zpty -r zsh | sed\n"));
+    assert!(!needs_development_host("W03jobparameters", "%prep\n"));
+    assert!(!needs_development_host("A01grammar", "# comptest\n"));
+
+    let host = OsStr::new("/usr/bin/zsh");
+    let text = host_refusal(host, &["W02jobs", "Y01completion"], false).unwrap();
+    for part in [
+        "/usr/bin/zsh",
+        "W02jobs, Y01completion",
+        "local -n",
+        "ZETA_ORACLE_ZSH",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(host_refusal(host, &["Y01completion"], true), None);
+    assert_eq!(host_refusal(host, &[], false), None);
 }
 
 #[cfg(test)]

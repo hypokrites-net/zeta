@@ -16,6 +16,26 @@ fn startup_options(argv0: &std::ffi::OsStr) -> zeta_exec::StartupOptions {
     }
 }
 
+/// The terminal the shell belongs to, also when its streams lead elsewhere.
+fn controlling_terminal() -> Option<std::fs::File> {
+    let path = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
+    std::fs::File::options().write(true).open(path).ok()
+}
+
+/// A line that history expansion changed is shown to the person at the
+/// terminal. Standard error gets it only when there is no terminal.
+fn show_expansion(
+    line: &[u8],
+    terminal: Option<impl Write>,
+    mut error: impl Write,
+) -> io::Result<()> {
+    let text = [line, b"\n"].concat();
+    match terminal {
+        Some(mut terminal) => terminal.write_all(&text),
+        None => error.write_all(&text),
+    }
+}
+
 type DefaultFlags = Result<(bool, bool, bool), (u8, String)>;
 
 /// `--install-default`/`--revert-default` with `--dry-run` and, for install,
@@ -322,9 +342,13 @@ fn run(
             }
             match session
                 .submit_with(&buffer, count == 0, |line| {
-                    let mut err = io::stderr().lock();
-                    err.write_all(line)?;
-                    writeln!(err)
+                    let err = io::stderr().lock();
+                    let terminal = if err.is_terminal() {
+                        None
+                    } else {
+                        controlling_terminal()
+                    };
+                    show_expansion(line, terminal, err)
                 })
                 .map_err(io_error)?
             {
@@ -434,6 +458,14 @@ mod tests {
         let args: Vec<_> = args.iter().map(OsString::from).collect();
         run("zeta".as_ref(), &args, input, &mut output)?;
         Ok(String::from_utf8(output).unwrap())
+    }
+    #[test]
+    fn an_expanded_line_goes_to_the_terminal_and_else_to_the_error_stream() {
+        let (mut terminal, mut error) = (vec![], vec![]);
+        show_expansion(b"print a b", Some(&mut terminal), &mut error).unwrap();
+        assert_eq!((terminal.as_slice(), error.len()), (&b"print a b\n"[..], 0));
+        show_expansion(b"print a b", None::<Vec<u8>>, &mut error).unwrap();
+        assert_eq!(error, b"print a b\n");
     }
     #[test]
     fn command_option_requires_a_string_after_the_option_terminator() {

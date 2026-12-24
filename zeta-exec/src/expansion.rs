@@ -831,6 +831,7 @@ impl Field {
         &self,
         ccl: bool,
         multibyte: bool,
+        eight_bit: bool,
     ) -> Result<Option<(usize, usize, Vec<Field>)>> {
         // Prefer the outermost choice. A comma in a nested pair belongs to that pair.
         for (index, &open) in self
@@ -879,7 +880,10 @@ impl Field {
                             {
                                 return Ok(Some((open, at, values)));
                             }
-                            if let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>()) {
+                            // Without MULTIBYTE a longer character is no single one.
+                            if (multibyte || s.is_ascii())
+                                && let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>())
+                            {
                                 if (lo as u32).abs_diff(hi as u32) > 100_000 {
                                     return Err(Fault::error("brace expansion too large"));
                                 }
@@ -888,7 +892,9 @@ impl Field {
                                         // Control characters are the text
                                         // zsh shows for them (MB_NICECHAR).
                                         bytes: match u8::try_from(c) {
-                                            Ok(b) if c.is_control() => range_byte(b),
+                                            Ok(b) if c.is_control() && !(eight_bit && b >= 128) => {
+                                                range_byte(b)
+                                            }
                                             _ => c.encode_utf8(&mut [0; 4]).as_bytes().into(),
                                         },
                                         keep: true,
@@ -1037,6 +1043,7 @@ impl Field {
             if let Some((open, close, values)) = field.alternatives(
                 sh.options.contains_id(opt!("braceccl")),
                 sh.options.contains_id(opt!("multibyte")),
+                sh.options.contains_id(opt!("printeightbit")),
             )? {
                 if pending.len() + out.len() + values.len() > FIELD_COUNT {
                     return Err(Fault::error("brace expansion too large"));
@@ -1233,6 +1240,7 @@ fn range_byte(byte: u8) -> Vec<u8> {
     match byte {
         b'\n' => b"\\n".to_vec(),
         b'\t' => b"\\t".to_vec(),
+        0x89 | 0x8a => [b"\\M-".to_vec(), range_byte(byte & 127)].concat(),
         _ => visible_byte(byte),
     }
 }

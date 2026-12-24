@@ -1318,8 +1318,13 @@ impl Shell<'_> {
     }
 
     /// `unset -m`: the error of one that may not go ends the script, and leaves
-    /// the status alone.
-    fn unset_matching(&mut self, patterns: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+    /// the status alone. `indirect`: a matching reference stands for its target.
+    fn unset_matching(
+        &mut self,
+        patterns: &[Vec<u8>],
+        indirect: bool,
+        fds: &Descriptors,
+    ) -> Result<i32> {
         let mut found = false;
         let mut status = 0;
         for source in patterns {
@@ -1329,24 +1334,30 @@ impl Shell<'_> {
                 status = 1;
                 continue;
             };
-            let names = self
+            let mut names = self
                 .parameter_names()
                 .into_iter()
-                .filter(|name| params::identifier(name) && pattern.matches(name.as_bytes()))
+                .filter(|name| pattern.matches(name.as_bytes()))
                 .map(String::from)
                 .collect::<Vec<_>>();
+            // `$#`, `$?` and the like come last: the first that is read-only is named.
+            names.sort_by_key(|name| !params::identifier(name));
             found |= !names.is_empty();
             for name in names {
                 // ARGC aliases the positional count, which has no binding to unset.
                 if name == "ARGC" && !self.variables.contains_key(&name) {
                     continue;
                 }
-                self.unset_parameter(&name, None, fds)
-                    .map_err(|error| Fault {
-                        code: 0,
-                        ends_list: true,
-                        ..error
-                    })?;
+                if indirect {
+                    self.with_reference(&name, |s, n| s.unset_parameter(n, None, fds))
+                } else {
+                    self.unset_parameter(&name, None, fds)
+                }
+                .map_err(|error| Fault {
+                    code: 0,
+                    ends_list: true,
+                    ..error
+                })?;
             }
         }
         Ok(if found { status } else { 1 })
@@ -2641,7 +2652,8 @@ impl Shell<'_> {
                         .into_iter()
                         .filter(|n| {
                             pattern.matches(n.as_bytes())
-                                && (flags.contains('p') || params::identifier(n))
+                                // `-h` makes local ones of `$#`, `$?` and so on too.
+                                && (flags.contains(['p', 'h']) || params::identifier(n))
                         })
                         .map(str::to_owned),
                 );
@@ -2764,7 +2776,8 @@ impl Shell<'_> {
                 continue;
             }
             if !params::identifier(name)
-                && !(flags.contains('p') && self.has_listed_parameter(name))
+                && !((flags.contains('p') || pattern_declaration)
+                    && self.has_listed_parameter(name))
                 || !flags.contains('p') && !params::nameable(name)
             {
                 return Err(invalid_name(name));
@@ -3974,7 +3987,7 @@ impl Shell<'_> {
                     args = rest;
                 }
                 if patterns {
-                    return self.unset_matching(args, fds);
+                    return self.unset_matching(args, indirect, fds);
                 }
                 for arg in args {
                     let n = String::from_utf8_lossy(arg);
