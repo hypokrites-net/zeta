@@ -1,11 +1,17 @@
 // Follows zsh Test/ztst.zsh (ZTST_getline and ZTST_getchunk); zsh's licence applies, see LICENSE.md.
 pub mod builtins;
 pub mod licences;
-pub mod package;
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
 };
+
+/// The folder that holds the workspace.
+pub fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lies in the workspace")
+}
 
 pub struct Chunk {
     pub id: String,
@@ -174,6 +180,13 @@ mod tests {
         ] {
             assert_eq!(case_chunks(name, data).len(), count, "{name}");
         }
+    }
+
+    #[test]
+    fn function_install_keeps_the_compatibility_version() {
+        let script = include_str!("../../tools/install-zsh-functions.sh");
+        assert!(script.contains(zeta_exec::ZSH_VERSION));
+        assert!(!script.contains(zeta_exec::PUBLIC_BUILD));
     }
 
     #[test]

@@ -358,8 +358,7 @@ mod tests {
 
     #[test]
     fn repo_root_has_no_builtin_problems() {
-        let problems =
-            builtin_problems(crate::package::workspace_root()).expect("read classification");
+        let problems = builtin_problems(crate::workspace_root()).expect("read classification");
         assert!(problems.is_empty(), "{problems:#?}");
     }
 

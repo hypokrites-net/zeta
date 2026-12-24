@@ -1418,7 +1418,7 @@ mod tests {
 
     #[test]
     fn repo_root_has_no_licence_problems() {
-        let problems = licence_problems(crate::package::workspace_root()).expect("read inventory");
+        let problems = licence_problems(crate::workspace_root()).expect("read inventory");
         assert!(problems.is_empty(), "{problems:#?}");
     }
 

@@ -1,9 +1,12 @@
 [package]
 name = "zeta-exec"
+description = "zeta's engine: expansion, builtins, jobs, modules, history and the line editor"
 edition.workspace = true
 version.workspace = true
-license-file.workspace = true
-exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 # Native descriptor inheritance requires narrowly scoped system calls in platform/.
 [lints.rust]
