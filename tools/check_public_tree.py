@@ -29,6 +29,8 @@ WORDS = [
     ),
     ("home folder", re.compile(r"[A-Za-z]:[/\\]+Users[/\\]+[\w.-]+|/mnt/[a-z]/Users/[\w.-]+|/home/[\w.-]+|\bOneDrive\b", re.I)),
     ("user name", re.compile(r"ciara|pcxmac|300025796", re.I)),
+    # Zeta is under the BSD 3-Clause licence.
+    ("header with another licence", re.compile(r"SPDX-License-Identifier: *(?!BSD-3-Clause\b)\S+")),
     ("link to a private repository", re.compile(r"github\.com[/:]+pcxmac-dev/[\w.-]*", re.I)),
     (
         "word of our own work",
@@ -42,6 +44,8 @@ ALLOWED = [
     ("name of an agent or another program", r"liminal-net/.*|THIRD-PARTY-NOTICES\.md", r"Liminal"),
     # Homes of nobody in tests and examples.
     ("home folder", r".*", r".*[/\\](?:me|you|user|ana|test|example|project(?:-area)?)"),
+    # A test of the check for licences.
+    ("header with another licence", r"xtask/tests/functions\.rs", r".*MPL-2\.0\",?"),
     # Rows of a table in a script.
     ("decision number", r"tools/whole/csv\.zsh", r"D[24]"),
     # Functions of zsh: an option, characters in hexadecimal and programs of others.

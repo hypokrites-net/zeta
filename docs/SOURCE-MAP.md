@@ -30,6 +30,7 @@ The code follows the structure of zsh's, so it helps to have zsh's sources besid
 | `Src/init.c` | `zeta/src/main.rs`, `zeta-exec/src/session.rs` | start, startup files, the interactive loop |
 | `Src/module.c`, `Src/Modules/` | `zeta-exec/src/modules.rs` and the folder of that name | modules |
 | `Src/Zle/`, `Src/prompt.c` | `zeta-exec/src/zle/mod.rs` and its folder | the line editor, completion, prompts |
+| the C library's time zones | `zeta-exec/src/zone.rs` | the zone that `TZ` names |
 | the system | `zeta-exec/src/platform/mod.rs`, `zeta-exec/src/platform/unix.rs`, `zeta-exec/src/platform/windows.rs` | starting programs, files, terminals |
 | `Test/` | `xtask/src/terminal.rs`, `xtask/src/execution.rs` | running zsh's suites |
 

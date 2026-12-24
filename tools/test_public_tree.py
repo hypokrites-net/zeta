@@ -111,6 +111,7 @@ class PublicTree(unittest.TestCase):
             ("home folder", "// C:\\\\Users\\\\jane"),
             ("home folder", "// /mnt/c/Users/jane"),
             ("user name", "// github.com/pcxmac-dev"),
+            ("header with another licence", "// SPDX-License-Identifier: 0BSD"),
             ("link to a private repository", "// github.com/pcxmac-dev/liminal"),
             ("commit hash", f"// since {ours}"),
             ("commit hash", f"// since {ours[:7]}"),
