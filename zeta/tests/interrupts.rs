@@ -205,6 +205,17 @@ fn a_subshell_answers_an_interrupt_with_its_own_trap() {
 }
 
 #[test]
+fn a_subshell_does_not_call_the_trap_function_of_the_shell() {
+    session(&[], |terminal| {
+        terminal.line("TRAPINT() { print T$((1+1)); return 0 }")?;
+        let text = terminal.press("(print u''p; while :; do :; done; print N$((1+1)))", "\x03")?;
+        assert_eq!(text.matches("T2").count(), 1, "{text:?}");
+        assert!(!text.contains("N2"), "{text:?}");
+        Ok(())
+    });
+}
+
+#[test]
 fn an_interrupt_ends_a_substitution_and_a_loop() {
     for line in [
         "x=$(print -u2 u''p; while :; do :; done); print N$((1+1))",
@@ -234,6 +245,7 @@ fn an_interrupt_ends_builtins_that_wait() {
     }
     assert_ended("select x in u''p; do :; done; print N$((1+1))");
     assert_ended("zmodload zsh/system; print u''p; sysread -t 60 x; print N$((1+1))");
+    assert_ended("zmodload zsh/zselect; (print u''p; zselect -t 6000; print N$((1+1)))");
 }
 
 #[test]
@@ -350,6 +362,10 @@ mod jobs {
             assert_ended(&line);
         }
         session(&[], |terminal| {
+            // The first process of a pipeline decides, whatever the status is.
+            let line = format!("{SLEEP} | /bin/sh -c 'trap : INT; cat; cat; exit 0'");
+            let text = terminal.press(&format!("{line}; print N$((1+1))"), "\x03")?;
+            assert!(!text.contains("N2"), "{text:?}");
             let text = terminal.press(&format!("{SLEEP}; print N$((1+1))"), "\x1c")?;
             assert!(!text.contains("N2") && text.ends_with("st=131"), "{text:?}");
             Ok(())
@@ -385,11 +401,14 @@ mod jobs {
     #[test]
     fn a_job_that_survives_an_interrupt_leaves_the_line_alone() {
         session(&[], |terminal| {
-            let line = "(/bin/sh -c 'x=; trap x=1 INT; echo u\"\"p; \
-                        until [ $x ]; do sleep 0.05; done; exit 5'); \
-                        print M$?; print N$((1+1))";
-            let text = terminal.press(line, "\x03")?;
-            assert!(text.contains("M5") && text.contains("N2"), "{text:?}");
+            let job = "/bin/sh -c 'x=; trap x=1 INT; echo u\"\"p; \
+                       until [ $x ]; do sleep 0.05; done; exit 5'";
+            // The last command takes the place of its subshell.
+            for line in [format!("({job})"), format!("( ({job}) )")] {
+                let line = format!("{line}; print M$?; print N$((1+1))");
+                let text = terminal.press(&line, "\x03")?;
+                assert!(text.contains("M5") && text.contains("N2"), "{text:?}");
+            }
             Ok(())
         });
     }

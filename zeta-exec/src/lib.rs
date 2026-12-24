@@ -3191,6 +3191,8 @@ impl<'a> Shell<'a> {
                 }
                 let mut child = self.subshell(false);
                 if self.ends_process(cmd) {
+                    // Nothing in this process runs after it.
+                    child.owns_process = self.owns_process;
                     child.last_command = last_command(body)
                         .map(|cmd| (std::ptr::from_ref(cmd) as usize, child.subshell_level));
                 }
