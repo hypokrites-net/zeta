@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    fs::{OpenOptions, TryLockError},
+    fs::TryLockError,
     time::{Duration, Instant},
 };
 
@@ -310,10 +310,14 @@ impl Shell<'_> {
             return Ok(0);
         }
         let fd = self.unused_descriptor(fds)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(!shared)
-            .open(self.cwd.join(word::native(path)?))
+        let native = word::native(path)?;
+        let opts = platform::FileOpen {
+            read: true,
+            write: !shared,
+            ..Default::default()
+        };
+        let file = self
+            .open_file(native, &self.locate(native), &opts, fds)
             .map_err(|error| {
                 let action = if shared { "reading" } else { "writing" };
                 let path = String::from_utf8_lossy(path);

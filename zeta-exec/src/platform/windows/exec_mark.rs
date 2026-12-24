@@ -113,16 +113,9 @@ pub(crate) fn mode_execute(mode: &[u8]) -> Option<bool> {
 }
 
 fn command_is_chmod(name: &OsStr) -> bool {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    let base = base
-        .len()
-        .checked_sub(4)
-        .filter(|&n| base[n..].eq_ignore_ascii_case(".exe"))
-        .map_or(base, |n| &base[..n]);
-    base.eq_ignore_ascii_case("chmod")
+    Path::new(name).file_name().is_some_and(|base| {
+        base.eq_ignore_ascii_case("chmod") || base.eq_ignore_ascii_case("chmod.exe")
+    })
 }
 
 /// Mirror an external `chmod` launched through zeta onto the marks of the
@@ -282,5 +275,23 @@ mod tests {
         assert!(marked(&b));
         run("chmod", &["-R", "--", "644", "b"]);
         assert!(!marked(&b));
+    }
+
+    // T2060: the last four bytes of a name can begin inside a character.
+    #[test]
+    fn a_command_name_of_any_characters_is_compared() {
+        for c in ["é", "日", "🦀"] {
+            for tail in ["", "a", "ab", "abc", "abcd", ".exe"] {
+                for name in [format!("{c}{tail}"), format!("x{c}{c}{tail}")] {
+                    assert!(!command_is_chmod(OsStr::new(&name)), "{name}");
+                }
+            }
+        }
+        for name in ["chmod", "Chmod.EXE", "C:/bin/chmod.exe"] {
+            assert!(command_is_chmod(OsStr::new(name)), "{name}");
+        }
+        for name in ["chmod.com", "日/chmo", ".exe", ""] {
+            assert!(!command_is_chmod(OsStr::new(name)), "{name}");
+        }
     }
 }

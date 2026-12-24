@@ -312,7 +312,7 @@ impl Shell<'_> {
             }
             [path] if !tcp => {
                 let listen = has('l');
-                let file = socket::local(&self.cwd.join(path), listen).map_err(|e| {
+                let file = socket::local(&self.locate(path), listen).map_err(|e| {
                     let text = system_text(&e);
                     fail(if listen {
                         format!("could not bind to {path}: {text}")

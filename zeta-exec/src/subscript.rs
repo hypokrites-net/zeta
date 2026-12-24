@@ -1079,10 +1079,10 @@ impl Reach {
             end
         }
         .max(start);
-        if start > 1_000_000 {
+        let start = start as usize;
+        if !bounds::room_for_elements(len, start) {
             return Err(invalid());
         }
-        let start = start as usize;
         if start > values.len() {
             values.resize(start, Vec::new());
         }

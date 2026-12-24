@@ -985,7 +985,7 @@ impl Shell<'_> {
             let mut status = 0;
             for i in 0..args.len().max(1) {
                 let info = if let Some(path) = args.get(i) {
-                    std::fs::metadata(self.cwd.join(path))
+                    std::fs::metadata(self.locate(path))
                 } else {
                     platform::file(fds, 0)?.metadata()
                 };

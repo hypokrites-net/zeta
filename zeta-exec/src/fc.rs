@@ -283,7 +283,7 @@ impl Shell<'_> {
         fresh.settings.file = args
             .first()
             .filter(|s| !s.is_empty())
-            .map(|v| word::native(v).map(|s| self.cwd.join(s)))
+            .map(|v| word::native(v).map(|s| self.locate(s)))
             .transpose()?;
         if let Some(path) = fresh.settings.file.clone() {
             fresh.read_file(&path, false)?;
@@ -424,7 +424,7 @@ impl Shell<'_> {
         }
         if flags.options.iter().any(|b| b"RWA".contains(b)) {
             let path = match args.first() {
-                Some(s) => Some(self.cwd.join(word::native(s)?)),
+                Some(s) => Some(self.system_path(word::native(s)?, fds)?),
                 None => self.history.settings.file.clone(),
             };
             if let Some(p) = path {

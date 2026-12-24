@@ -756,10 +756,14 @@ impl Interactive {
         if self.exited() {
             return Ok(InputResult::Exit);
         }
-        if let Err(e) =
-            self.shell
-                .evaluate_script(script, source, "zsh", &self.fds, Some(first_line), options)
-        {
+        if let Err(e) = self.shell.evaluate_script_in_place(
+            script,
+            source,
+            "zsh",
+            &mut self.fds,
+            Some(first_line),
+            options,
+        ) {
             self.shell.last = self.shell.report(e, &self.fds, None);
             return Ok(InputResult::Exit);
         }
@@ -823,9 +827,10 @@ impl Interactive {
     ) -> io::Result<Self> {
         #[cfg(feature = "trace-keys")]
         crate::keytrace::enable();
-        let mut s = Self::with_io(env::current_dir()?, platform::inherited()?, ignore_space)?;
+        let mut s = Self::with_io(start_directory(), platform::inherited()?, ignore_space)?;
+        s.shell.stand_here();
         let window = startup.window;
-        s.shell.worker = Some(env::current_exe()?);
+        s.shell.worker = platform::own_program();
         s.shell.own_process_ids();
         s.shell.host = Some(Default::default());
         s.prepare_input(startup, interactive, args)?;
@@ -1148,7 +1153,7 @@ impl Interactive {
             widget_refresh: None,
         };
         nested.active_event = event;
-        nested.list(&script.list, &self.fds);
+        nested.list_in_place(&script.list, &mut self.fds);
         nested.job_warning_delay = nested.job_warning_delay.saturating_sub(1);
         nested.finish_history_event();
         sh.update_descriptors(revision, &mut self.fds);
@@ -1340,11 +1345,7 @@ impl SessionOptions {
         .then(|| self.process_name.clone().or_else(|| env::args_os().next()))
         .flatten();
         let argzero = process_name.as_deref().map(|s| s.to_string_lossy());
-        let state = new_runtime(
-            argzero.as_deref().unwrap_or(name),
-            env::current_dir()?,
-            args,
-        );
+        let state = new_runtime(argzero.as_deref().unwrap_or(name), start_directory(), args);
         let input_parameter = match input {
             CliInput::Command | CliInput::CommandWithProcessName => Some((
                 "ZSH_EXECUTION_STRING",
@@ -1389,7 +1390,7 @@ impl SessionOptions {
     ) -> std::result::Result<i32, (u8, String)> {
         let io_error = |e: io::Error| (1, e.to_string());
         let name = file.to_string_lossy();
-        let state = new_runtime(&name, env::current_dir().map_err(io_error)?, args);
+        let state = new_runtime(&name, start_directory(), args);
         let (mut state, fds, _terminal) = self
             .start_cli(
                 state,
@@ -1441,8 +1442,14 @@ impl SessionOptions {
             .filter(|p| !p.is_empty())
             .into_iter()
             .flat_map(env::split_paths);
-        let path = commands::script_path(&state.cwd, file, search_path).ok_or_else(missing)?;
-        let file = std::fs::File::open(&path).map_err(|_| missing())?;
+        let path = if state.named_descriptor(file, &fds).is_some() {
+            file.into()
+        } else {
+            commands::script_path(&state.place(), file, search_path).ok_or_else(missing)?
+        };
+        let file = state
+            .open_to_read(file, &path, &fds)
+            .map_err(|_| missing())?;
         let mut text = ScriptText::open(file).map_err(|_| missing())?;
         if let Some(inspect) = inspect {
             let source = text.decoded();
@@ -1476,6 +1483,7 @@ impl SessionOptions {
             widget_refresh: None,
         };
         shell.own_process_ids();
+        shell.stand_here();
         let window = self.window;
         let stdin = self.command_stdin || input_parameter.is_none();
         self.apply_input(
@@ -1485,7 +1493,7 @@ impl SessionOptions {
             stdin,
             interactive && run_startup,
         )?;
-        shell.worker = Some(env::current_exe()?);
+        shell.worker = platform::own_program();
         shell.host = Some(Default::default());
         shell.owns_process = true;
         let terminal = if run_startup {
@@ -1642,8 +1650,9 @@ impl SessionOptions {
         };
         if !script.list.is_empty() && !shell.exits() {
             let revision = shell.fd_revision;
+            let options = shell.parser_options();
             let result =
-                shell.evaluate_script(script, source, name, &fds, Some(1), shell.parser_options());
+                shell.evaluate_script_in_place(script, source, name, &mut fds, Some(1), options);
             shell.last = match result {
                 Ok(status) => status,
                 Err(err) => shell.report_at(err, &fds, 1),

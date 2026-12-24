@@ -19,10 +19,12 @@ mod empty_command_words;
 mod expansion_leftovers_differential;
 mod inshell_differential;
 mod local_specials_differential;
+mod nameless_nomatch_differential;
 mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;
 mod script_reading_differential;
+mod size_limits;
 mod small_answers;
 mod special_types;
 
@@ -1265,11 +1267,11 @@ fn worker_preamble_preserves_sticky_and_trace_attributes() {
 fn source_and_eval_share_a_nesting_limit_and_recover() {
     let dir = tempdir().unwrap();
     // A finite backstop also makes it safe to exercise this on an unguarded build.
-    fs::write(dir.path().join("a"), "(( ++n < 40 )) && source ./b").unwrap();
+    fs::write(dir.path().join("a"), "(( ++n < 2600 )) && source ./b").unwrap();
     fs::write(dir.path().join("b"), "eval 'source ./a'").unwrap();
     for code in [
         "source ./a",
-        r#"again='(( ++n < 100 )) && eval "$again"'; eval "$again""#,
+        r#"again='(( ++n < 5200 )) && eval "$again"'; eval "$again""#,
     ] {
         let (status, out, err) = eval_at(&format!("n=0; {code}; print recovered"), dir.path());
         assert_eq!(
@@ -1444,12 +1446,14 @@ fn recursive_qualifiers_and_file_substitutions_reach_their_depth_checks() {
     for (call, expected) in [
         (": *(Ne:f:)", "glob qualifier nested too deeply"),
         (": *(No+f)", "glob qualifier nested too deeply"),
-        (": =(f)", "substitution nested too deeply"),
+        (": =(f)", ""),
+        (": =(: ${(e)x})", "substitution nested too deeply"),
     ] {
         let (_, _, err) = eval(&format!(
-            "integer level=0; f() {{ (( ++level < 75 )) && {call}; }}; f"
+            "x='${{(e)x}}'; integer level=0; f() {{ (( ++level < 75 )) && {call}; }}; f"
         ));
         assert!(err.contains(expected), "{call}: {err}");
+        assert_eq!(err.is_empty(), expected.is_empty(), "{call}: {err}");
     }
 }
 
@@ -2701,27 +2705,32 @@ fn a_symbolic_link_loop_is_named_without_the_error_number() {
 #[cfg(unix)]
 #[test]
 fn launch_enoent_for_an_existing_executable_is_command_not_found() {
-    // A missing child cwd makes launch fail with ENOENT after /bin/sh has
-    // passed lookup, just as a missing ELF loader would.
+    use std::os::unix::fs::PermissionsExt;
+    // A missing ELF loader makes launch fail with ENOENT after the program
+    // has passed lookup.
     let dir = tempdir().unwrap();
-    let missing_cwd = dir.path().join("missing");
-    assert!(std::path::Path::new("/bin/sh").is_file());
+    let mut program = fs::read("/bin/sh").unwrap();
+    let loader = program.windows(4).position(|w| w == b"/ld-").unwrap();
+    program[loader + 1] = b'?';
+    let tool = dir.path().join("tool");
+    fs::write(&tool, program).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
     for (source, message) in [
-        ("/bin/sh", "No such file or directory: /bin/sh"),
-        ("PATH=/bin; sh", "command not found: sh"),
+        ("./tool", "No such file or directory: ./tool"),
+        ("PATH=$PWD; tool", "command not found: tool"),
     ] {
-        let (status, out, err) = eval_at(source, &missing_cwd);
+        let (status, out, err) = eval_at(source, dir.path());
         assert_eq!(status.last, 127, "{source}: {err}");
         assert!(out.is_empty(), "{out}");
         assert!(err.contains(message), "{err}");
     }
     let (status, out, err) = eval_at(
-        "PATH=/bin; command_not_found_handler() { print HANDLER $1; return 9; }; sh",
-        &missing_cwd,
+        "PATH=$PWD; command_not_found_handler() { print HANDLER $1; return 9; }; tool",
+        dir.path(),
     );
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
-        (9, "HANDLER sh\n", "")
+        (9, "HANDLER tool\n", "")
     );
 }
 
@@ -4659,11 +4668,11 @@ fn upstream_d04_array_limits() {
     let sh = &mut session.shell;
     sh.assign("items", Data::Array(vec![vec![b'x']; 1024]), false, &fds)
         .unwrap();
-    sh.assign("large", Data::Scalar(vec![b'y'; 16385]), false, &fds)
+    sh.assign("large", Data::Scalar(vec![b'y'; 1 << 20]), false, &fds)
         .unwrap();
     for raw in [
-        format!("${{(j.{}.)items}}", "a".repeat(16401)),
-        format!("${{(~j.{}.)items}}", "*".repeat(4096)),
+        format!("${{(j.{}.)items}}", "a".repeat(1100 << 10)),
+        format!("${{(~j.{}.)items}}", "*".repeat(1 << 17)),
         "${items:^^large}".to_owned(),
     ] {
         assert!(matches!(sh.fields(&raw, &fds, expansion::Mode::Argument),

@@ -402,6 +402,7 @@ fn run(
 }
 
 fn main() {
+    zeta_exec::own_descriptors();
     let mut args = env::args_os();
     let argv0 = args.next().unwrap_or_default();
     let args: Vec<_> = args.collect();

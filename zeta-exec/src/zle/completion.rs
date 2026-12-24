@@ -1638,7 +1638,7 @@ impl Shell<'_> {
         };
         match self.get(name) {
             Some(Data::Scalar(value)) if !value.is_empty() => {
-                word::native(&value).is_ok_and(|path| self.cwd.join(path).is_dir())
+                word::native(&value).is_ok_and(|path| self.locate(path).is_dir())
             }
             _ => false,
         }
@@ -1698,7 +1698,7 @@ impl Shell<'_> {
                 .join(word::native(&self.current("HOME").data.scalar()).unwrap_or_default())
                 .join(tail)
         } else {
-            self.cwd.join(prefix)
+            self.locate(prefix)
         };
         if let Ok(entries) = path.read_dir() {
             for (index, entry) in entries.enumerate() {
@@ -1963,7 +1963,7 @@ impl Shell<'_> {
                 continue;
             }
             let mut name = String::from_utf8(path).ok()?;
-            if menu && !name.ends_with('/') && self.cwd.join(&name).is_dir() {
+            if menu && !name.ends_with('/') && self.locate(&name).is_dir() {
                 name.push('/');
             }
             retain_candidate(files.len(), &mut budget, name.len())?;
@@ -3311,8 +3311,8 @@ impl Shell<'_> {
             let mut allow_space = true;
             if filenames {
                 let path = match &file_prefix {
-                    Some(dir) => self.cwd.join(format!("{dir}{core}")),
-                    None => self.cwd.join(format!("{match_prefix}{core}")),
+                    Some(dir) => self.locate(format!("{dir}{core}")),
+                    None => self.locate(format!("{match_prefix}{core}")),
                 };
                 allow_space = path.exists();
                 if !core.ends_with('/') {

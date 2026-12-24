@@ -175,7 +175,7 @@ impl Shell<'_> {
             {
                 return Err(Fault::error(format!("cannot tie {name}")));
             }
-            let path = self.cwd.join(word::native(path)?);
+            let path = self.locate(word::native(path)?);
             let mut open = OpenOptions::new();
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);

@@ -276,7 +276,7 @@ impl<'a> Shell<'a> {
     ) -> Result<i32> {
         if let Some(pipeline) = pipeline {
             let started = self.start_timing()?;
-            let info = self.eval_pipeline_inner(pipeline, fds);
+            let info = self.eval_pipeline_inner(pipeline, &mut fds.clone());
             let status = self.last;
             self.finish_timing(pipeline, &info, started, None, fds)?;
             Ok(status)

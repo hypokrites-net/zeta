@@ -4,13 +4,15 @@
 //! Each alias stays blocked until its replacement and all nested replacements
 //! have been scanned.
 
-use super::*;
+use super::{bounds::MEMORY, *};
 use std::collections::VecDeque;
 use zeta_lex::heredoc::HereDoc;
 use zeta_lex::{Context, Kind, substitution_starts};
 
-const MAX_FRAMES: usize = 64;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FRAMES: usize = 1024;
+/// Words that aliases may add to a text: a chain of aliases that each name the
+/// next one twice has no other end.
+const MAX_ADDED: usize = 1_000_000;
 
 struct Frame {
     text: String,
@@ -148,7 +150,7 @@ fn scan(
             break;
         }
         steps += 1;
-        if steps > 100_000 || output.len() > MAX_BYTES {
+        if steps > source.len() + MAX_ADDED || output.len() > MEMORY {
             return Err(Fault::error("alias expansion too large"));
         }
         let context = cursor.context();
@@ -173,7 +175,7 @@ fn scan(
                 // Each speculative scan owns a copy of the remaining input.
                 // Bound total work even for a word with many substitutions.
                 probe_bytes = probe_bytes.saturating_add(tail.len() - start);
-                if probe_bytes > MAX_BYTES {
+                if probe_bytes > MEMORY {
                     return Err(Fault::error("alias expansion too large"));
                 }
                 let mut consumed = 0;
@@ -188,7 +190,7 @@ fn scan(
                 else {
                     continue;
                 };
-                if tail.len() - consumed + body.len() > MAX_BYTES {
+                if tail.len() - consumed + body.len() > MEMORY {
                     return Err(Fault::error("alias expansion too large"));
                 }
                 resume = start + body.len();
@@ -803,7 +805,7 @@ impl Cursor {
             if end == 0 {
                 break;
             }
-            if output.len() + end > MAX_BYTES {
+            if output.len() + end > MEMORY {
                 return Err(Fault::error("alias expansion too large"));
             }
             output.push_str(&rest[..end]);

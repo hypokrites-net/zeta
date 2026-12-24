@@ -2732,7 +2732,10 @@ fn perform<T: Terminal>(
             shell.invoke(&w, &[], fds)
         };
         let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
-        if matches!(shell.jump, Some(Jump::Unsupported | Jump::EndInput)) {
+        if matches!(
+            shell.jump,
+            Some(Jump::Unsupported | Jump::TooDeep | Jump::EndInput)
+        ) {
             shell.jump = None;
         }
         shell.editor.as_mut().unwrap().finish_change(code == 0);

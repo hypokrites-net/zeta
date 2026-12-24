@@ -3142,7 +3142,7 @@ impl Shell<'_> {
 
     /// Whether `name` is an association that only holds its entries: writing
     /// one of them concerns nothing else in the shell.
-    fn plain_association(&self, name: &str) -> bool {
+    pub(super) fn plain_association(&self, name: &str) -> bool {
         self.variables.get(name).is_some_and(|p| {
             matches!(p.data, Data::Association(_))
                 && !p.readonly
@@ -3191,7 +3191,7 @@ impl Shell<'_> {
                     return Err(Fault::read_only("0"));
                 }
                 &mut self.argzero
-            } else if i <= 1_000_000 {
+            } else if bounds::room_for_elements(self.positional.len(), i) {
                 let args = Arc::make_mut(&mut self.positional);
                 if args.len() < i {
                     args.resize(i, vec![]);
@@ -3247,7 +3247,7 @@ impl Shell<'_> {
                 }
                 let key = self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
                 if name == "mapfile" {
-                    return self.mapfile_write(&key, &data.scalar(), append);
+                    return self.mapfile_write(&key, &data.scalar(), append, fds);
                 }
                 let entry = self.hlgroups.entry(key).or_default();
                 if !append {
@@ -3264,7 +3264,7 @@ impl Shell<'_> {
             }
             if name == "mapfile" {
                 for pair in pairs.as_chunks::<2>().0 {
-                    self.mapfile_write(&pair[0], &pair[1], false)?;
+                    self.mapfile_write(&pair[0], &pair[1], false, fds)?;
                 }
             } else {
                 if !append {
