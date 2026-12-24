@@ -153,7 +153,7 @@ impl Shell<'_> {
 
     /// Forget what belongs to the first shell, and leave it as it is there.
     #[cfg(unix)]
-    fn leave_first_shell(&mut self) {
+    pub(super) fn leave_first_shell(&mut self) {
         self.jobs.forget();
         self.substitutions.forget();
         self.output_substitutions.forget();

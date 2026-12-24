@@ -146,7 +146,7 @@ pub const CASES: &[Case] = &[
             Second("P own; exit"),
             // A stage of a pipeline is a process, however deep it is.
             First(
-                r#"g() { if (( $1 )); then g $(( $1 - 1 )); else clone /dev/null | :; P $pipestatus; fi }; g 100; M end"#,
+                r#"g() { if (( $1 )); then g $(( $1 - 1 )); else clone /dev/null | :; P $pipestatus; fi }; g 400; M end"#,
             ),
             Wait(&["end.first"]),
         ],
@@ -206,8 +206,13 @@ pub const CASES: &[Case] = &[
             First("sleep .3"),
             First(r#"[[ -e /proc/$! ]]; P "gone $?"; M last"#),
             Wait(&["last.first"]),
+            // A job that ends at the same time does run it.
+            First(
+                "trap 'P both' CHLD; clone /dev/null; (( $! )) || exit; sleep .1 & zselect -t 40; zselect -t 1; trap - CHLD; M both",
+            ),
+            Wait(&["both.first"]),
         ],
-        first: "gone 1\n127 0\ngone 1\n",
+        first: "gone 1\n127 0\ngone 1\nboth\n",
         second: "bye 7\n",
         files: &[("chld", None)],
         ..CASE
@@ -309,12 +314,18 @@ pub const CASES: &[Case] = &[
                 r#"f() { clone /dev/null; [[ $(role) == second ]] && { M f; exit }; W f.second; P "$(<$1)" }; f <(sleep .3; print in); M a"#,
             ),
             Wait(&["a.first"]),
+            // It can read from one as well.
+            First(
+                r#"h() { clone /dev/null; [[ $(role) == second ]] && { P "$(<$1)"; M h; exit }; W h.second }; h <(print two); M c"#,
+            ),
+            Wait(&["c.first"]),
             First(
                 r#"g() { clone /dev/null; [[ $(role) == second ]] && { M g; exit }; W g.second; print out }; g > >(sleep .3; cat > got; M got); M b"#,
             ),
             Wait(&["b.first", "got.first"]),
         ],
         first: "in\n",
+        second: "two\n",
         files: &[("got", Some("out\n"))],
         ..CASE
     },
@@ -530,15 +541,15 @@ W end.second
             Wait(&["more.first"]),
             // One that ends the first shell, here a subshell.
             First(
-                "for i in {51..75}; do (turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; kill -TERM 0; sleep 9) & wait; done; M last",
+                "for i in {51..200}; do (turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; kill -TERM 0; sleep 9) & wait; done; M last",
             ),
             Wait(&["last.first"]),
             First(
-                "n=0; until [[ $(wc -l < second) -ge 75 ]] || (( n++ > 99 )); do sleep .05; done; P $(sort -u second | wc -l); M end",
+                "n=0; until [[ $(wc -l < second) -ge 200 ]] || (( n++ > 99 )); do sleep .05; done; P $(sort -u second | wc -l); M end",
             ),
             Wait(&["end.first"]),
         ],
-        first: "75\n",
+        first: "200\n",
         second: "*",
         files: &[("caught", None)],
         // zsh does not hold such a signal back from the copy.

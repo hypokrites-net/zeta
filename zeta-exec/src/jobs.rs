@@ -3555,6 +3555,32 @@ mod tests {
         session
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_of_the_shell_forgets_what_the_first_one_started() {
+        let mut session = monitored_session();
+        let sh = &mut session.shell;
+        let children = [
+            Simulated::insert(&mut sh.jobs, 71, "job", None),
+            Simulated::insert(&mut sh.substitutions, 72, "in", None),
+            Simulated::insert(&mut sh.output_substitutions, 73, "out", None),
+        ];
+        sh.worker = Some(PathBuf::from("zeta"));
+        sh.owns_process = true;
+        let (standby, _launch) = sh.plan_standby(&Descriptors::new()).unwrap();
+        sh.standby.push_back(Arc::new(standby));
+        sh.pipeline_result = Some(Arc::new(crate::tests::tempfile().unwrap()));
+        sh.leave_first_shell();
+        assert_eq!(sh.jobs.count(), 0);
+        assert_eq!(sh.substitutions.count(), 0);
+        assert_eq!(sh.output_substitutions.count(), 0);
+        assert!(sh.standby.is_empty() && sh.pipeline_result.is_none());
+        // Nobody waited for one of them or sent it a signal.
+        for child in children {
+            assert!(child.trace.lock().unwrap().is_empty());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn foreground_wait_can_block_with_an_idle_signal_host() {
