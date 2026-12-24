@@ -2364,7 +2364,9 @@ fn perform<T: Terminal>(
             |sh| {
                 sh.plain_output()?;
                 sh.run_schedules(fds);
-                sh.check_idle(fds);
+                if sh.jump.is_none() {
+                    sh.check_idle(fds);
+                }
                 Ok(0)
             },
             t,

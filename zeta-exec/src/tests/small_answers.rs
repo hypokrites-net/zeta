@@ -176,19 +176,14 @@ fn unset_by_pattern_follows_references() {
 fn messages_show_control_characters_of_names() {
     let shown = r"a^[]0;b^G\n\tc";
     let name = r"n=$'a\e]0;b\a\n\tc'; ";
-    for (code, message) in [
-        (
-            "cd $n",
-            format!("zsh:cd:1: No such file or directory: {shown}\n"),
-        ),
+    // The systems have their own words for a file that is not there.
+    for (code, end) in [
+        ("cd $n", format!(": {shown}\n")),
+        ("print <$n", format!(": {shown}\n")),
         ("$n", format!("zsh:1: command not found: {shown}\n")),
         (
             "print -r -- *$n",
             format!("zsh:1: no matches found: *{shown}\n"),
-        ),
-        (
-            "print <$n",
-            format!("zsh:1: No such file or directory: {shown}\n"),
         ),
         (
             "trap : $n",
@@ -202,7 +197,7 @@ fn messages_show_control_characters_of_names() {
         ("print -rnu2 -- $n", "a\x1b]0;b\x07\n\tc".into()),
     ] {
         let (_, _, err) = eval(&format!("{name}{code}"));
-        assert_eq!(err, message, "{code}");
+        assert!(err.ends_with(&end), "{code}: {err:?}");
     }
 }
 

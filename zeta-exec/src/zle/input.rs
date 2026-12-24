@@ -161,30 +161,25 @@ impl Decoder {
         let mut data = Vec::new();
         let mut matched = 0;
         let mut oversized = false;
-        loop {
-            match self.raw(t, Some(PAUSE)).inspect_err(|_| {
-                if !oversized {
-                    self.push(&data);
-                    self.push(trigger);
-                }
-            })? {
-                Input::Byte(b) => {
-                    // Drain oversized pastes all the way through the closing
-                    // sequence. Never interpret their tail as editor commands.
-                    matched = if b == END[matched] {
-                        matched + 1
-                    } else {
-                        usize::from(b == END[0])
-                    };
-                    if !oversized {
-                        data.push(b);
-                        oversized = data.len() - matched > limit;
-                    }
-                    if matched == END.len() {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Input::Byte(b) = self.raw(t, Some(PAUSE)).inspect_err(|_| {
+            if !oversized {
+                self.push(&data);
+                self.push(trigger);
+            }
+        })? {
+            // Drain oversized pastes all the way through the closing
+            // sequence. Never interpret their tail as editor commands.
+            matched = if b == END[matched] {
+                matched + 1
+            } else {
+                usize::from(b == END[0])
+            };
+            if !oversized {
+                data.push(b);
+                oversized = data.len() - matched > limit;
+            }
+            if matched == END.len() {
+                break;
             }
         }
         data.truncate(data.len().saturating_sub(matched));

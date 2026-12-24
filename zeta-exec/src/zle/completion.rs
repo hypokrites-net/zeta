@@ -3748,7 +3748,7 @@ mod y01 {
                 let mut context = Context::new(&line(&format!("print {quote}")));
                 context.bang = true;
                 let word = context.render(name, false, true);
-                assert_eq!(word.contains("\\\n"), false, "{word:?}");
+                assert!(!word.contains("\\\n"), "{word:?}");
                 // History expansion takes the backslash before `!`.
                 let typed = if quote == "\"" {
                     word.replace("\\!", "!")
