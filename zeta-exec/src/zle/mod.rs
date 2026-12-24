@@ -47,6 +47,7 @@ pub(super) fn confirm_removal(
     question: &str,
     beep: bool,
     wait: bool,
+    interrupted: impl Fn() -> bool,
 ) -> io::Result<bool> {
     term.bracketed_paste(false);
     term.enter()?;
@@ -77,7 +78,9 @@ pub(super) fn confirm_removal(
         false
     } else {
         loop {
-            match term.read(None)? {
+            // ^C can come as a signal and not as a key.
+            match term.read(Some(Duration::from_millis(100)))? {
+                _ if interrupted() => break false,
                 Input::Byte(b'y' | b'Y') => break true,
                 Input::Byte(b'n' | b'N' | b'\r' | b'\n' | 3 | 4) | Input::Eof => break false,
                 Input::Byte(_) => term.write(bell)?,

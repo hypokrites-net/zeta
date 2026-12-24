@@ -1281,6 +1281,19 @@ fn a_command_reads_lines_again_after_a_program_that_took_single_keys() {
     });
 }
 
+#[test]
+fn an_interrupt_answers_the_question_of_rm() {
+    session(&[], |terminal| {
+        terminal.line("print -n >one; rm *; print N:$((1+1))")?;
+        terminal.until("[yn]? ")?;
+        terminal.key("\x03")?;
+        assert!(!terminal.until("R> ")?.contains("N:2"));
+        terminal.line("print -r -- L:$(print *)")?;
+        terminal.until("L:one")?;
+        Ok(())
+    });
+}
+
 /// CORRECT asks about a word that names nothing. The history and preexec get
 /// the line as it is after the answer.
 #[test]

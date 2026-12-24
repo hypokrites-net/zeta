@@ -127,7 +127,7 @@ fn rm_star_counts_visible_entries_and_requires_a_fresh_answer() {
             raw: false,
         };
         assert_eq!(
-            zle::confirm_removal(&mut term, &question, true, false).unwrap(),
+            zle::confirm_removal(&mut term, &question, true, false, || false).unwrap(),
             yes
         );
         let answer = if yes { 'y' } else { 'n' };

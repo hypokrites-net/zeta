@@ -2755,6 +2755,7 @@ impl<'a> Shell<'a> {
             &question,
             self.options.contains_id(opt!("beep")),
             self.options.contains_id(opt!("rmstarwait")),
+            || self.interrupt_waits(),
         )?)
     }
 
