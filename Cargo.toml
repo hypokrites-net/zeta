@@ -1,10 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["zeta-lex", "zeta-parse", "zeta-exec", "zeta", "xtask"]
+members = ["liminal-net", "zeta-lex", "zeta-parse", "zeta-exec", "zeta", "xtask"]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+rust-version = "1.95"
+publish = false
 license-file = "LICENSE.md"
 
 [workspace.lints.rust]
