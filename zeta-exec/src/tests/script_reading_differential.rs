@@ -7,6 +7,8 @@
 
 type Case = (&'static str, i32, &'static str, &'static str);
 
+include!("trap_noexec_cases.rs");
+
 /// Where the shell reads the script.
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
@@ -44,7 +46,7 @@ fn main() {
     let root = env::temp_dir().join(format!("zeta-t1840-{}", std::process::id()));
     let mut found = Vec::new();
     let mut total = 0;
-    for (cases, input, option) in [
+    let groups = [
         (FILES, Input::File, ""),
         (SOURCED, Input::Source, ""),
         (STDIN, Input::Stdin, ""),
@@ -59,7 +61,19 @@ fn main() {
         (MODIFIERS, Input::String, ""),
         (TRAPS, Input::File, ""),
         (TRAPS_STDIN, Input::Stdin, ""),
-    ] {
+    ];
+    let only_new = env::args().any(|arg| arg == "--t2000");
+    let groups = groups
+        .into_iter()
+        .filter(|_| !only_new)
+        .chain(
+            T2000
+                .iter()
+                .chain(T2000_UNIX)
+                .map(|&(cases, input)| (cases, input, "")),
+        )
+        .chain(std::iter::once((T2000_NESTED_EXIT, Input::String, "")));
+    for (cases, input, option) in groups {
         total += cases.len();
         found.extend(differences(cases, |script| {
             fs::create_dir(&root).unwrap();
@@ -978,5 +992,24 @@ mod tests {
     #[test]
     fn trap_functions_on_standard_input() {
         check(TRAPS_STDIN, Input::Stdin, "");
+    }
+
+    fn check_groups(groups: &[(&[Case], Input)]) {
+        let found = groups
+            .iter()
+            .flat_map(|&(cases, input)| differences(cases, |script| evaluate(script, input, "")))
+            .collect::<Vec<_>>();
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    #[test]
+    fn trap_returns_substitution_errors_and_noexec() {
+        check_groups(T2000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traps_from_a_subshell_on_unix() {
+        check_groups(T2000_UNIX);
     }
 }

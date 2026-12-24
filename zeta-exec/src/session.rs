@@ -753,7 +753,15 @@ impl Interactive {
         self.shell.update_descriptors(revision, &mut self.fds);
         Ok(
             if self.exited()
-                || self.shell.jump == Some(Jump::Return)
+                || matches!(
+                    self.shell.jump,
+                    Some(
+                        Jump::Return
+                            | Jump::TrapReturn
+                            | Jump::TrapInterrupt
+                            | Jump::EvalTrapReturn
+                    )
+                )
                 || self.shell.options.contains_id(opt!("singlecommand"))
             {
                 InputResult::Exit
