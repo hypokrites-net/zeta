@@ -736,7 +736,7 @@ struct Runtime {
     /// The output format of the expression under way or one inside it.
     math_format: arithmetic::OutputFormat,
     expand_depth: usize,
-    random: u32,
+    random: params::Random,
     prompt_attributes: zle::Attributes,
     substitution_status: Option<i32>,
     environment: platform::Environment,
@@ -1503,11 +1503,13 @@ fn runtime_from_environment(
         math_format: arithmetic::OutputFormat::PLAIN,
         expand_depth: 0,
         prompt_attributes: Default::default(),
-        random: std::process::id()
-            ^ std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos(),
+        random: params::Random::seeded(
+            std::process::id()
+                ^ std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos(),
+        ),
         substitution_status: None,
         environment,
         last: 0,

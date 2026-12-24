@@ -370,6 +370,7 @@ pub(super) const JOINED: &[Case] = &[
 /// Defaults, slices, patterns, `(P)`, `(e)`, `(g)` and `(Q)`.
 #[rustfmt::skip]
 pub(super) const OTHER: &[Case] = &[
+    (r"x=a\|b; p=a\|b; a=(a b a\|b); print -r -- ${x%%|*} ${x#*|} ${x//|/-} ${x/(a|b)|b/d}; print -r -- ${a:#a|b} / ${a:#$~p}; print -r -- ${x/$~p/C} ${x//[|]/-} ${x/\|/-} ${x//(a|b)/!}", 0, "a b a-b d\na b / a|b\nC|b a-b a-b !|!\n", ""),
     (words!("a=(\"\" a \"\" b \"\"); p x${a}y"), 0, "4 <x> <a> <b> <y>\n", ""),
     (words!("a=(a b); x=${a}; p \"$x\""), 0, "1 <a b>\n", ""),
     (words!("a=(1 \"\" 2); p ${nope:-$a}"), 0, "2 <1> <2>\n", ""),

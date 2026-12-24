@@ -18,6 +18,44 @@ pub(super) struct Group {
     budget: ScanBudget,
 }
 
+fn glob_root(source: &[u8]) -> usize {
+    // A UNC server and share form one root. Walking from just the two
+    // separators would resolve the server as a child of the current drive.
+    #[cfg(windows)]
+    if let Some(unc) = source.strip_prefix(b"//") {
+        let mut parts = unc.split(|&b| b == b'/');
+        if let (Some(server), Some(share)) = (parts.next(), parts.next())
+            && !server.is_empty()
+            && !share.is_empty()
+            && !magic(server, false)
+            && !magic(share, false)
+            && server != b"."
+        {
+            let end = 3 + server.len() + share.len();
+            return end + source[end..].iter().take_while(|&&b| b == b'/').count();
+        }
+    }
+    let drive = if cfg!(windows)
+        && source.len() >= 2
+        && source[0].is_ascii_alphabetic()
+        && source[1] == b':'
+    {
+        2
+    } else {
+        0
+    };
+    drive + source[drive..].iter().take_while(|&&b| b == b'/').count()
+}
+
+#[cfg(windows)]
+#[test]
+fn glob_root_keeps_the_unc_share_together() {
+    // Parsing only. Never contact a share in a unit test.
+    let root = ["", "", "server", "share", ""].join("/");
+    let pattern = format!("{root}functions/VCS_INFO_*");
+    assert_eq!(glob_root(pattern.as_bytes()), root.len());
+}
+
 struct ScanBudget {
     visits: usize,
     pending: usize,
@@ -1532,17 +1570,8 @@ impl Shell<'_> {
             };
             Pattern::compile_in(part, ext, flags, Some(self))
         };
-        let mut prefix = vec![];
-        if cfg!(windows)
-            && source.len() >= 2
-            && source[0].is_ascii_alphabetic()
-            && source[1] == b':'
-        {
-            prefix.extend(&source[..2]);
-            source = &source[2..];
-        }
-        let rooted = source.iter().take_while(|&&b| b == b'/').count();
-        prefix.extend_from_slice(&source[..rooted]);
+        let rooted = glob_root(source);
+        let prefix = source[..rooted].to_vec();
         let path = self.cwd.join(word::native(&prefix)?);
         let trailing = source.ends_with(b"/");
         let ext_repeat = ext

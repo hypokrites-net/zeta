@@ -1,5 +1,6 @@
 ## Unreleased
 
+- T1996 compared sixty new scripts with zsh 5.9.3 on Linux and ran them on Windows too. Parameter patterns now treat a bare `|` as text outside parentheses, so `${row%%|*}` keeps the first column. Seeding `RANDOM` reproduces the Linux reference sequence on both hosts. Windows globs keep the server and share together when looking up functions such as the Git backend of `vcs_info`.
 - What a widget prints after a completed folder name is no longer bold: a repainted line leaves no attributes on, as in zsh.
 - Control characters of a character range are visible text, as in zsh: `{$'\1'..$'\3'}` is `^A ^B ^C`.
 - T1979: The Windows suite runner reports the seven D107 cases as inapplicable and flags listed cases that pass. D02glob uses real directory ACLs and checks the results of Windows traverse privileges.
