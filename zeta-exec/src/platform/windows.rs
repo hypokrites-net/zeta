@@ -1912,6 +1912,49 @@ mod signal_tests {
     }
 }
 
+/// The zone that is set in Windows at a time: seconds east of UTC and its name.
+pub(crate) fn system_offset(stamp: i64) -> Option<(i64, String)> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{
+            FileTimeToSystemTime, GetTimeZoneInformation, SystemTimeToFileTime,
+            SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_INFORMATION,
+        },
+    };
+    // Tenths of a microsecond since 1601.
+    let ticks = u64::try_from(stamp.checked_add(11_644_473_600)?.checked_mul(10_000_000)?).ok()?;
+    let time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    let mut shown = FILETIME::default();
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    // SAFETY: all pointers are to local values. A null zone is the present one.
+    unsafe {
+        if FileTimeToSystemTime(&time, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) == 0
+            || SystemTimeToFileTime(&local, &mut shown) == 0
+        {
+            return None;
+        }
+        GetTimeZoneInformation(&mut zone);
+    }
+    let shown = u64::from(shown.dwHighDateTime) << 32 | u64::from(shown.dwLowDateTime);
+    let east = (i64::try_from(shown).ok()? - i64::try_from(ticks).ok()?) / 10_000_000;
+    let standard = east == -60 * i64::from(zone.Bias + zone.StandardBias);
+    let name = if standard {
+        &zone.StandardName
+    } else {
+        &zone.DaylightName
+    };
+    let end = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    Some((east, String::from_utf16_lossy(&name[..end])))
+}
+
 pub(crate) struct Foreground;
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalModes(u32, u32);

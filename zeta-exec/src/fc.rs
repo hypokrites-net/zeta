@@ -189,8 +189,10 @@ impl<'a> Flags<'a> {
     }
 }
 
-fn local_stamp(start: u64, flags: &Flags) -> Option<String> {
-    let (year, month, day, hour, min) = platform::local_date(start)?;
+fn local_stamp(start: u64, flags: &Flags, zone: &Zone) -> Option<String> {
+    let t = zone.calendar(start.try_into().ok()?)?;
+    let (year, month, day) = (t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+    let (hour, min) = (t.tm_hour, t.tm_min);
     let date = if flags.has(b'i') {
         format!("{year:04}-{month:02}-{day:02} ")
     } else if flags.has(b'E') {
@@ -456,9 +458,7 @@ impl Shell<'_> {
         {
             return Err(Fault::error("no interactive history within ZLE"));
         }
-        let zone = self
-            .get("TZ")
-            .and_then(|v| modules::fixed_zone(&v.scalar()));
+        let zone = self.zone();
         let selected = flags
             .select(self.history.entries(), self.history_now(), args)
             .map_err(|fault| Fault {
@@ -494,11 +494,12 @@ impl Shell<'_> {
                     write!(out, "{:5}{} ", e.number, if e.foreign { '*' } else { ' ' })?;
                 }
                 if let Some(format) = flags.date {
+                    let start = e.start as i64;
                     let date =
-                        modules::format_time_signed(format, e.start as i64, 0, zone.as_ref())?;
+                        modules::format_time_signed(format, start, 0, zone.at(start).as_ref())?;
                     write!(out, "{date}  ")?;
                 } else if flags.options.iter().any(|b| b"dfiE".contains(b))
-                    && let Some(date) = local_stamp(e.start, &flags)
+                    && let Some(date) = local_stamp(e.start, &flags, &zone)
                 {
                     write!(out, "{date}  ")?;
                 }

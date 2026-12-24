@@ -351,7 +351,14 @@ fn fc_read_write_append_incrementally_and_list_dates() {
     ] {
         submit(&mut s, line);
     }
-    let (y, m, dn, h, min) = platform::local_date(1609556640).unwrap();
+    let t = crate::zone::Zone::Host.calendar(1609556640).unwrap();
+    let (y, m, dn, h, min) = (
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min,
+    );
     assert_eq!(stream(&s, 2), "");
     assert_eq!(
         stream(&s, 1),

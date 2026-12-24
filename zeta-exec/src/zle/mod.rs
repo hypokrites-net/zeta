@@ -912,10 +912,9 @@ impl Shell<'_> {
             _ => vec![],
         };
         let tty = self.setting("TTY", "");
-        // Without TZ the time is the computer's own, with an empty one it is UTC.
         let zone = self
-            .get("TZ")
-            .and_then(|value| crate::modules::fixed_zone(&value.scalar()));
+            .zone()
+            .at(i64::try_from(crate::history::now()).unwrap_or(0));
         let nearcolor = self.nearcolor_mode();
         let hlgroups = self.modules.available('p', ".zle.hlgroups");
         let cwd = crate::word::directory_bytes(&self.cwd);

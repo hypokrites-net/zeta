@@ -261,6 +261,7 @@ mod version;
 pub use version::{PUBLIC_BUILD, ZSH_PATCHLEVEL, ZSH_VERSION};
 mod word;
 pub mod zle;
+mod zone;
 
 use params::{Data, Parameter, Saved};
 use platform::Descriptors;
@@ -276,6 +277,7 @@ use std::{
 };
 use zeta_lex::nice_text;
 use zeta_parse::{ParseSource, SourceEncoding, ast::*};
+use zone::Zone;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Status {

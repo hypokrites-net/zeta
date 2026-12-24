@@ -362,19 +362,9 @@ pub(crate) fn get_limit(_: u32) -> io::Result<[u64; 2]> {
 pub(crate) use unix::locale_info;
 #[cfg(windows)]
 pub(crate) use windows::{
-    end_programs, hold_launches, locale_info, protect_programs, validate_limit,
+    end_programs, hold_launches, locale_info, protect_programs, system_offset, validate_limit,
 };
 
-pub(crate) fn local_date(start: u64) -> Option<(i32, i32, i32, i32, i32)> {
-    let t = calendar_time(start, false)?;
-    Some((
-        t.tm_year + 1900,
-        t.tm_mon + 1,
-        t.tm_mday,
-        t.tm_hour,
-        t.tm_min,
-    ))
-}
 pub(crate) fn calendar_time(start: u64, utc: bool) -> Option<libc::tm> {
     calendar_time_signed(start.try_into().ok()?, utc)
 }

@@ -10,9 +10,9 @@ use std::io::{Read, Seek, SeekFrom};
 #[cfg(not(unix))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A fixed-offset zone from the shell's TZ: seconds east of UTC and the name for %Z.
-/// Handles UTC aliases and POSIX `NAME[+-]hh[:mm[:ss]]` without a DST part; anything
-/// else returns None and the host's local time applies.
+/// A zone without summer time from a value of TZ: seconds east of UTC and the name
+/// for %Z. Handles UTC aliases and POSIX `NAME[+-]hh[:mm[:ss]]`. For anything else it
+/// returns None.
 pub(crate) fn fixed_zone(tz: &[u8]) -> Option<(i64, String)> {
     if tz.is_empty() {
         return Some((0, "UTC".into()));
@@ -427,9 +427,9 @@ fn open_with_flags(
     }
 }
 
-// Parse numeric calendar fields with the same fixed-zone convention as format_time.
+// Parse numeric calendar fields as a time of the zone.
 // Missing fields default to midnight on January 1, 1900.
-fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<(i64, bool)> {
+fn reverse_time(format: &[u8], mut value: &[u8], zone: &Zone) -> Option<(i64, bool)> {
     fn digits(input: &mut &[u8], width: usize, min: i64, max: i64) -> Option<i64> {
         let len = input
             .iter()
@@ -542,22 +542,29 @@ fn reverse_time(format: &[u8], mut value: &[u8], zone: Option<i64>) -> Option<(i
         h += 12;
     }
     let civil = civil_seconds(y, m, d, h, min, sec);
-    if let Some(offset) = zone {
-        return Some((civil - offset, value.is_empty()));
-    }
     // Resolve the local offset at the requested date, including seasonal changes.
     let mut stamp = civil;
     for _ in 0..3 {
-        let t = platform::calendar_time(stamp.max(0) as u64, false)?;
-        let local = civil_seconds(
-            i64::from(t.tm_year) + 1900,
-            i64::from(t.tm_mon) + 1,
-            i64::from(t.tm_mday),
-            i64::from(t.tm_hour),
-            i64::from(t.tm_min),
-            i64::from(t.tm_sec),
-        );
-        let next = civil - (local - stamp.max(0));
+        let start = match zone {
+            // The C library of Windows knows no time before 1970.
+            Zone::Host => stamp.max(0),
+            _ => stamp,
+        };
+        let local = match zone.at(start) {
+            Some((east, _)) => start + east,
+            None => {
+                let t = platform::calendar_time_signed(start, false)?;
+                civil_seconds(
+                    i64::from(t.tm_year) + 1900,
+                    i64::from(t.tm_mon) + 1,
+                    i64::from(t.tm_mday),
+                    i64::from(t.tm_hour),
+                    i64::from(t.tm_min),
+                    i64::from(t.tm_sec),
+                )
+            }
+        };
+        let next = civil - (local - start);
         if next == stamp {
             break;
         }
@@ -2073,13 +2080,12 @@ impl Shell<'_> {
         check_arity(args, 1, 3)?;
         let (format, stamps) = args.split_first().unwrap();
         let dest = dest.map(system_parameter).transpose()?;
-        let zone = self.get("TZ").and_then(|v| fixed_zone(&v.scalar()));
+        let zone = self.zone_of_strftime();
         let s = if reverse {
             let Some(value) = stamps.first() else {
                 return Err(Fault::error("timestring expected"));
             };
-            let Some((stamp, complete)) = reverse_time(format, value, zone.as_ref().map(|z| z.0))
-            else {
+            let Some((stamp, complete)) = reverse_time(format, value, &zone) else {
                 if quiet {
                     return Ok(1);
                 }
@@ -2131,7 +2137,7 @@ impl Shell<'_> {
                 let (seconds, nanos) = self.clock.wall_time();
                 (seconds, u64::from(nanos))
             };
-            format_time_signed(format, sec, ns, zone.as_ref())?
+            format_time_signed(format, sec, ns, zone.at(sec).as_ref())?
         };
         if let Some(p) = dest {
             self.assign(p, scalar(s), false, fds)?;
@@ -2351,9 +2357,9 @@ impl Shell<'_> {
         let show_name = show_name_opt.unwrap_or(stdout_mode && target_count > 1);
         let show_type = show_type_opt.unwrap_or(stdout_mode && element.is_none());
         let zone = if gmt {
-            Some((0, "GMT".to_owned()))
+            Zone::Fixed((0, "GMT".to_owned()))
         } else {
-            self.get("TZ").and_then(|v| fixed_zone(&v.scalar()))
+            self.zone()
         };
         let fmt = StatFormat {
             octal,
@@ -2531,7 +2537,7 @@ struct StatFormat<'a> {
     raw: bool,
     string: bool,
     time_format: Option<&'a [u8]>,
-    zone: Option<(i64, String)>,
+    zone: Zone,
 }
 
 fn resolve_stat_element(name: &str) -> std::result::Result<usize, String> {
@@ -2697,9 +2703,9 @@ fn format_mode(mode: u32) -> String {
     s
 }
 
-fn format_stat_time(sec: i64, fmt: &[u8], zone: Option<&(i64, String)>) -> Result<String> {
+fn format_stat_time(sec: i64, fmt: &[u8], zone: &Zone) -> Result<String> {
     if let Ok(u) = u64::try_from(sec) {
-        format_time(fmt, u, 0, zone)
+        format_time(fmt, u, 0, zone.at(sec).as_ref())
     } else {
         Ok(sec.to_string())
     }
@@ -2761,10 +2767,10 @@ fn format_stat_value(info: &StatInfo, idx: usize, fmt: &StatFormat<'_>) -> Resul
             };
             let raw = sec.to_string();
             if let Some(tfmt) = fmt.time_format {
-                let text = format_stat_time(sec, tfmt, fmt.zone.as_ref())?;
+                let text = format_stat_time(sec, tfmt, &fmt.zone)?;
                 combine(raw, text)
             } else if fmt.string {
-                let text = format_stat_time(sec, b"%a %b %e %k:%M:%S", fmt.zone.as_ref())?;
+                let text = format_stat_time(sec, b"%a %b %e %k:%M:%S", &fmt.zone)?;
                 combine(raw, text)
             } else {
                 raw.into_bytes()

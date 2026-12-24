@@ -45,6 +45,20 @@ fn decimal(input: &mut &[u8]) -> Option<i64> {
     }
 }
 
+fn sched_stamp(when: i64, zone: &Zone) -> Result<String> {
+    let local = zone
+        .calendar(when)
+        .ok_or_else(|| named("bad time specifier"))?;
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][local.tm_wday as usize];
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][local.tm_mon as usize];
+    Ok(format!(
+        "{weekday} {month} {:2} {:2}:{:02}:{:02}",
+        local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec
+    ))
+}
+
 impl Shell<'_> {
     pub(super) fn sched_builtin(&mut self, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut rest = if args.first().is_some_and(|arg| arg == b"--") {
@@ -126,10 +140,10 @@ impl Shell<'_> {
     }
 
     fn list_sched(&mut self, fds: &Descriptors) -> Result<i32> {
-        let zone = self.sched_zone();
+        let zone = self.zone();
         let mut out = platform::file(fds, 1)?;
         for (i, event) in self.sched_events.iter().enumerate() {
-            let stamp = self.sched_stamp(event.when, zone.as_ref())?;
+            let stamp = sched_stamp(event.when, &zone)?;
             let flag = if event.original { "-o " } else { "" };
             let separator = if event.command.starts_with(b"-") {
                 "-- "
@@ -141,27 +155,6 @@ impl Shell<'_> {
             out.write_all(b"\n")?;
         }
         Ok(0)
-    }
-
-    fn sched_zone(&mut self) -> Option<(i64, String)> {
-        self.get("TZ")
-            .and_then(|value| modules::fixed_zone(&value.scalar()))
-    }
-
-    fn sched_stamp(&self, when: i64, zone: Option<&(i64, String)>) -> Result<String> {
-        let offset = zone.map_or(0, |(offset, _)| *offset);
-        let local = when
-            .checked_add(offset)
-            .and_then(|stamp| platform::calendar_time_signed(stamp, zone.is_some()))
-            .ok_or_else(|| named("bad time specifier"))?;
-        let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][local.tm_wday as usize];
-        let month = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ][local.tm_mon as usize];
-        Ok(format!(
-            "{weekday} {month} {:2} {:2}:{:02}:{:02}",
-            local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec
-        ))
     }
 
     fn sched_instant(&mut self, spec: &[u8]) -> Option<i64> {
@@ -201,13 +194,11 @@ impl Shell<'_> {
         }
     }
 
-    /// The next HH:MM[:SS] in the shell's TZ. A time that has already passed
+    /// The next HH:MM[:SS] in the shell's zone. A time that has already passed
     /// today is scheduled for tomorrow.
     fn absolute_clock(&mut self, now: i64, hour: i64, min: i64, sec: i64) -> Option<i64> {
-        let zone = self.sched_zone();
-        let offset = zone.as_ref().map(|(seconds, _)| *seconds).unwrap_or(0);
-        let shifted = now.checked_add(offset)?;
-        let local = platform::calendar_time_signed(shifted, zone.is_some())?;
+        let zone = self.zone();
+        let local = zone.calendar(now)?;
         let sod = i64::from(local.tm_hour) * 3600
             + i64::from(local.tm_min) * 60
             + i64::from(local.tm_sec);
@@ -215,10 +206,7 @@ impl Shell<'_> {
             .checked_mul(3600)?
             .checked_add(min.checked_mul(60)?)?
             .checked_add(sec)?;
-        let mut when = shifted
-            .checked_sub(sod)?
-            .checked_add(target)?
-            .checked_sub(offset)?;
+        let mut when = now.checked_sub(sod)?.checked_add(target)?;
         if when < now {
             when = when.checked_add(86_400)?;
         }

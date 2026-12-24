@@ -39,7 +39,7 @@ struct WatchFormat<'a> {
     record: &'a LoginRecord,
     on: bool,
     stamp: i64,
-    zone: Option<&'a (i64, String)>,
+    zone: &'a Zone,
 }
 
 fn braces(fmt: &[u8]) -> Option<(Vec<u8>, &[u8])> {
@@ -66,7 +66,7 @@ impl WatchFormat<'_> {
         let Ok(stamp) = u64::try_from(self.stamp) else {
             return String::new();
         };
-        modules::format_time(fmt, stamp, 0, self.zone).unwrap_or_default()
+        modules::format_time(fmt, stamp, 0, self.zone.at(self.stamp).as_ref()).unwrap_or_default()
     }
 
     fn render<'a>(
@@ -340,9 +340,7 @@ impl Shell<'_> {
         let mut old = if force { &[][..] } else { previous.as_slice() };
         let mut new = records.as_slice();
         let render = self.watch_format();
-        let zone = self
-            .get("TZ")
-            .and_then(|value| modules::fixed_zone(&value.scalar()));
+        let zone = self.zone();
         let terminal = self.options.contains_id(opt!("interactive"))
             && self
                 .get("TERM")
@@ -377,7 +375,7 @@ impl Shell<'_> {
                     record: rec,
                     on,
                     stamp: if on { rec.time } else { now },
-                    zone: zone.as_ref(),
+                    zone: &zone,
                 };
                 format.render(
                     &render,
