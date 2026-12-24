@@ -89,6 +89,11 @@ fn a_closed_terminal_ends_a_shell_that_waits() {
         LONG,
         &format!("{LONG} | $ZETA -fc 'read x'"),
         &format!("x=$({LONG})"),
+        // Builtins that wait in a subshell, forked or in the shell's process.
+        "( zmodload zsh/zselect; print one >ready; zselect -t 6000; print never >>log )",
+        // The terminal is closed after its next output.
+        "( zmodload zsh/zselect; print one >ready; zselect -t 100; print -u2 x; \
+         zselect -t 6000; print never >>log ) >a >b",
         // Windows ends the program first, and the next command may still run.
         &format!(
             "( {LONG}; {} )",
