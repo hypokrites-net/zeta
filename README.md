@@ -1,8 +1,11 @@
 # zeta
 
 zeta is a command shell that behaves like [zsh](https://www.zsh.org) 5.9.3. It is written in Rust and runs on
-Windows and Linux as a native program. Scripts, startup files and completion functions written for zsh work in it
-unchanged, and so do the [plugins that were tried](docs/PLUGINS.md).
+Windows and Linux as a native program. It is for people who know zsh and want the same shell on both. Scripts, startup
+files, completion functions and plugins written for zsh are meant to work in it unchanged. The
+[plugins that were tried](docs/PLUGINS.md) do.
+
+zeta is a project of its own. The developers of zsh do not make it and do not answer for it.
 
 **This is an alpha, version 1.0.0a.** It is good enough to try, and it still has faults. Keep your present shell at
 hand, and do not give it work that you cannot repeat.
@@ -39,9 +42,19 @@ distributions, macOS and ARM computers were not tried.
 
 ## Building
 
-You need Rust 1.95 or newer from [rustup](https://rustup.rs) and a C compiler: on Windows the "Desktop development with
-C++" part of the Visual Studio Build Tools, on Linux `gcc`. It was built with Rust 1.99 and 1.100. The first
-build fetches the libraries that zeta uses from crates.io and takes some minutes.
+There are no ready-made programs yet, so you build zeta yourself. You need Git, Rust 1.95 or newer from
+[rustup](https://rustup.rs) and a C compiler: on Windows the "Desktop development with C++" part of the Visual Studio
+Build Tools, on Linux `gcc`. It was built with Rust 1.99 and 1.100. The first build fetches the libraries that zeta
+uses from crates.io. It took three to five minutes on the computer it was tried on.
+
+On Linux type this first, in the same terminal. zeta does not take functions from a folder that others may change, and
+on some systems your group may change each new folder:
+
+```sh
+umask 022
+```
+
+Then, on both systems:
 
 ```sh
 git clone https://github.com/hypokrites-net/zeta
@@ -49,17 +62,27 @@ cd zeta
 cargo build --release --locked -p zeta
 ```
 
+On Windows clone into a folder below your home folder. On other drives every account can often change what is there.
+
 ## Trying it
 
 This starts zeta without your startup files and without your history. It leaves your files alone and makes two small
 folders of its own ([which](docs/GUIDE.md#what-zeta-writes)). Leave it with `exit`.
 
+Linux:
+
 ```sh
-target/release/zeta -f          # Linux
-target\release\zeta.exe -f      # Windows
+target/release/zeta -f
 ```
 
-Without `-f` it reads the startup files of zsh, `.zshenv` and `.zshrc`, in your home folder.
+Windows:
+
+```powershell
+target\release\zeta.exe -f
+```
+
+Without `-f` it reads the startup files of zsh, `.zshenv` and `.zshrc`, in your home folder, and uses the history file
+that they name.
 
 ## Installing
 
