@@ -1519,7 +1519,10 @@ impl Shell<'_> {
             }
             self.unset_tied_peer(name, &p);
             self.mark_colon_tie_absent(name);
-            let storage = params::path_scalar(name).unwrap_or(name);
+            // A hidden local `path` stands apart from PATH.
+            let storage = params::path_scalar(name)
+                .filter(|_| !p.hide_special)
+                .unwrap_or(name);
             if params::has_default(name)
                 || (modules::table_parameter(name).is_some()
                     || p.hide_special
@@ -1538,7 +1541,7 @@ impl Shell<'_> {
             } else {
                 self.variables.remove(storage);
             }
-            self.environment.remove(storage);
+            self.leave_environment(storage);
         }
         Ok(())
     }

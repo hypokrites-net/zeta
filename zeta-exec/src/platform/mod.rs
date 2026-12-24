@@ -730,13 +730,17 @@ impl Environment {
         }
     }
     pub fn get(&self, name: &str) -> Option<&OsStr> {
+        self.entry(name).map(|(_, value)| value.as_os_str())
+    }
+    /// The variable with its name as it is spelled there.
+    pub fn entry(&self, name: &str) -> Option<&(OsString, OsString)> {
         #[cfg(windows)]
         let owned = Self::key(OsStr::new(name));
         #[cfg(windows)]
         let key: &OsStr = owned.as_ref();
         #[cfg(unix)]
         let key = OsStr::new(name);
-        self.values.get(key).map(|(_, v)| v.as_os_str())
+        self.values.get(key)
     }
     pub(crate) fn search_path(&self) -> impl Iterator<Item = PathBuf> {
         self.get("PATH")
@@ -745,8 +749,10 @@ impl Environment {
             .flat_map(env::split_paths)
     }
     pub fn set(&mut self, name: &str, value: &OsStr) {
-        let key = Self::key(OsStr::new(name));
-        Arc::make_mut(&mut self.values).insert(key, (name.into(), value.into()));
+        self.set_entry((name.into(), value.into()));
+    }
+    pub fn set_entry(&mut self, entry: (OsString, OsString)) {
+        Arc::make_mut(&mut self.values).insert(Self::key(&entry.0), entry);
     }
     pub fn remove(&mut self, name: &str) {
         let key = Self::key(OsStr::new(name));

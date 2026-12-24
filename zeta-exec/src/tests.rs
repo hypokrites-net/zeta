@@ -12,6 +12,7 @@ mod arithmetic_order_differential;
 mod array_elements;
 mod assignment_subscript_differential;
 mod association_order;
+mod binding_order;
 #[path = "tests/builtin_differential.rs"]
 mod builtin_differential;
 mod builtins_differential;
