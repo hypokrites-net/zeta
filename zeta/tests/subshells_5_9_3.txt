@@ -584,6 +584,30 @@
 1|a 4
 1|b 4
 1|x 0
+### zshexit() { print bye $? >&2 }; cat <(print a; exit 3)
+@unix
+= 0
+1|a
+2|bye 3
+2|bye 0
+### zshexit() { print bye $? >&2 }; print a > >(cat; exit 3); wait
+@unix
+= 0
+1|a
+2|bye 3
+2|bye 0
+### zshexit() { print bye $? }; command_not_found_handler() { print H; exit 5 }; nosuch; print x $?
+= 0
+1|H
+1|bye 5
+1|x 5
+1|bye 0
+### zshexit() { print bye $? }; setopt monitor; (exit 3); print x $?
+@tty
+= 0
+1|bye 3
+1|x 3
+1|bye 0
 ### (kill $$; print in); print out
 @unix
 = 143
@@ -967,6 +991,10 @@
 2|+f:0> print b
 2|b
 2|+f:0> :
+### TIMEFMT='<%J>'; f() { time ( : ) }; f; time ( : )
+= 0
+2|<>
+2|<( :; )>
 ### setopt monitor; { zselect -t 500 } & exit 3; print x
 @tty
 = 0
@@ -1115,6 +1143,19 @@
 1|[1] PID
 1|[1]  + running    { zselect -t 500; }
 2|s:4: warning: 1 jobs SIGHUPed
+### setopt monitor
++++ alias nop=:
++++ { zselect -t 500 } &
++++ jobs
++++ nop
++++ nop
++++ exit 3
+@file
+= 1
+1|[1] PID
+1|[1]  + running    { zselect -t 500; }
+2|s:7: you have running jobs.
+2|s:8: warning: 1 jobs SIGHUPed
 ### setopt monitor
 +++ { zselect -t 500 } &
 +++ exit 3
