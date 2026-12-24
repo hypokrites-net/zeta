@@ -60,12 +60,9 @@ impl Preset {
         self.found.get_or_init(|| {
             let (value, refused) = match &self.origin {
                 None => discover(),
-                Some([path, test_dir]) => search(
-                    env::current_exe().ok().as_deref(),
-                    Some(path),
-                    Some(test_dir),
-                    None,
-                ),
+                Some([path, test_dir]) => {
+                    search(program().as_deref(), Some(path), Some(test_dir), None)
+                }
             };
             Found {
                 name: "FPATH".into(),
@@ -386,8 +383,17 @@ fn beside(exe: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// This program. Tests of this crate name one where they need it: where their
+/// own lies, and who may write there, must not change what they see.
+fn program() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    env::current_exe().ok()
+}
+
 fn discover() -> (OsString, Option<Refused>) {
-    let exe = env::current_exe().ok();
+    let exe = program();
     let path = env::var_os("PATH");
     let test_dir = env::var_os("ZETA_ZSH_TEST_DIR");
     let fpath = env::var_os("FPATH");

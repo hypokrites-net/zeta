@@ -252,6 +252,30 @@ fn cli_fixture_discards_parent_history_trace_and_startup_settings() {
         );
     }
 }
+/// The unit tests of the search leave out where the program itself lies.
+#[test]
+fn functions_beside_the_program_are_loaded() {
+    // The folder for temporary files may be one that others can change.
+    let dir = tempfile::tempdir_in(std::env::home_dir().unwrap()).unwrap();
+    let program = dir
+        .path()
+        .join(std::path::Path::new(SHELL).file_name().unwrap());
+    fs::copy(SHELL, &program).unwrap();
+    let functions = dir.path().join("functions");
+    fs::create_dir(&functions).unwrap();
+    let function = functions.join("is-at-least");
+    fs::write(&function, "print -r -- mine $1\n").unwrap();
+    #[cfg(unix)]
+    for (path, mode) in [(&functions, 0o755), (&function, 0o644)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mut command = Command::new(&program);
+    common::isolate(&mut command, dir.path());
+    command.args(["-fc", "autoload -Uz is-at-least; is-at-least 1"]);
+    check(command.output().unwrap(), 0, b"mine 1\n");
+}
+
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
