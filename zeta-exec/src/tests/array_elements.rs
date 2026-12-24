@@ -7,8 +7,10 @@ fn run(state: &mut Runtime, script: &str) {
     crate::session::run_script(script, "test", state, Descriptors::new());
 }
 
-/// Where the elements of `a` keep their texts, and the texts.
-fn elements(state: &Runtime) -> Vec<(*const u8, String)> {
+/// Where an element keeps its text, and the text.
+type Element = (*const u8, String);
+
+fn elements(state: &Runtime) -> Vec<Element> {
     match &state.variables.get("a").unwrap().data {
         Data::Array(values) => values
             .iter()
@@ -18,22 +20,20 @@ fn elements(state: &Runtime) -> Vec<(*const u8, String)> {
     }
 }
 
-/// Run `script` with `a=(e1 .. e40)`. Gives the number of arrays copied, that
-/// of the elements that are still where they were, and the first texts.
-fn change(before: &str, script: &str) -> (usize, usize, String) {
+/// Run `script` with `a=(e1 .. e40)`. Gives the number of arrays copied, and
+/// the elements before and after.
+fn change(before: &str, script: &str) -> (usize, Vec<Element>, Vec<Element>) {
     let mut state = new_runtime("zsh", std::env::temp_dir(), &[]);
     run(&mut state, &format!("a=(e{{1..40}}); {before}"));
     let old = elements(&state);
     ARRAY_COPIES.set(0);
     run(&mut state, script);
-    let copies = ARRAY_COPIES.get();
-    let new = elements(&state);
-    let kept = new
-        .iter()
-        .filter(|(place, _)| old.iter().any(|(other, _)| place == other))
-        .count();
-    let texts: Vec<_> = new.iter().take(4).map(|(_, text)| text.as_str()).collect();
-    (copies, kept, texts.join(" "))
+    (ARRAY_COPIES.get(), old, elements(&state))
+}
+
+fn first_texts(elements: &[Element]) -> String {
+    let texts: Vec<_> = elements.iter().take(4).map(|(_, text)| &**text).collect();
+    texts.join(" ")
 }
 
 #[test]
@@ -72,9 +72,12 @@ fn an_element_is_written_without_a_copy_of_the_array() {
             "e1 x e3 e4",
         ),
     ] {
+        let (copies, old, new) = change(before, script);
+        // An address alone may have been given out again.
+        let same = new.iter().filter(|element| old.contains(element)).count();
         assert_eq!(
-            change(before, script),
-            (0, kept, texts.to_owned()),
+            (copies, same, &*first_texts(&new)),
+            (0, kept, texts),
             "{before}; {script}"
         );
     }
@@ -90,11 +93,10 @@ fn arithmetic_writes_into_the_element_itself() {
         ("(( a[i+1] += 1 ))", "e1 24 e3 e4"),
     ] {
         let before = format!("i=1; a[2]=20; repeat 3 {script}");
-        assert_eq!(
-            change(&before, script),
-            (0, 40, texts.to_owned()),
-            "{script}"
-        );
+        let (copies, old, new) = change(&before, script);
+        assert_eq!((copies, &*first_texts(&new)), (0, texts), "{script}");
+        let places = |elements: &[Element]| elements.iter().map(|e| e.0).collect::<Vec<_>>();
+        assert_eq!(places(&new), places(&old), "{script}");
     }
 }
 
