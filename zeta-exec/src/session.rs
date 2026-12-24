@@ -505,6 +505,7 @@ impl Shell<'_> {
         }
         if self.jump.is_none() && name == "precmd" {
             self.check_mail(fds);
+            self.tell_refused_functions(fds);
         }
         if self.jump.is_none() {
             self.last = status;
