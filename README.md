@@ -40,8 +40,8 @@ distributions, macOS and ARM computers were not tried.
 ## Building
 
 You need Rust 1.95 or newer from [rustup](https://rustup.rs) and a C compiler: on Windows the "Desktop development with
-C++" part of the Visual Studio Build Tools, on Linux `gcc`. It was built with Rust 1.99 and 1.100. The first build fetches the libraries that zeta
-uses from crates.io.
+C++" part of the Visual Studio Build Tools, on Linux `gcc`. It was built with Rust 1.99 and 1.100. The first
+build fetches the libraries that zeta uses from crates.io and takes some minutes.
 
 ```sh
 git clone https://github.com/hypokrites-net/zeta
