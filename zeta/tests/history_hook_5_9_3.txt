@@ -1,0 +1,3846 @@
+=== the argument
+zshaddhistory() { print -r -- "$# ${(qqqq)1} $? $HISTCMD" }
+---
+print a
+if true; then
+  print b
+fi
+
+   
+	
+# comment
+setopt interactivecomments
+# comment
+print c # comment
+print a\
+b
+read -r x <<E
+here
+E
+!!
+print !print:1
+print x;   
+   print y
+!!:p
+!!:s/y/z/
+print )
+fi
+alias ll='print hello'
+ll
+print a >f
+setopt histallowclobber
+print a >f
+setopt histreduceblanks
+print   a    b
+fc -l 1
+---
+OUT
+1 $'print a\n' 0 0
+a
+1 $'if true; then\n  print b\nfi\n' 0 1
+b
+1 $'\n' 0 2
+1 $'   \n' 0 2
+1 $'\t\n' 0 2
+1 $'# comment\n' 0 2
+1 $'setopt interactivecomments\n' 127 3
+1 $'# comment\n' 0 4
+1 $'print c # comment\n' 0 5
+c
+1 $'print a\\\nb\n' 0 6
+ab
+1 $'read -r x <<E\nhere\nE\n' 0 7
+1 $'read -r x <<E\nhere\nE\n' 0 8
+1 $'print a\\\nb\n' 0 9
+ab
+1 $'print x;   \n' 0 10
+x
+1 $'   print y\n' 0 11
+y
+1 $'   print y\n' 0 12
+1 $'   print z\n' 0 13
+z
+1 $'print )\n' 0 14
+1 $'fi\n' 1 15
+1 $'alias ll=\'print hello\'\n' 1 15
+1 $'ll\n' 0 16
+hello
+1 $'print a >f\n' 0 17
+1 $'setopt histallowclobber\n' 0 18
+1 $'print a >|f\n' 0 19
+1 $'setopt histreduceblanks\n' 0 20
+1 $'print   a    b\n' 0 21
+a b
+1 $'fc -l 1\n' 0 22
+    1  print a
+    2  if true; then\n  print b\nfi
+    3  # comment
+    4  setopt interactivecomments
+    5  # comment
+    6  print c # comment
+    7  print a\\nb
+    8  read -r x <<E\nhere\nE
+    9  read -r x <<E\nhere\nE
+   10  print a\\nb
+   11  print x;   
+   12     print y
+   13     print y
+   14     print z
+   15  print )
+   16  alias ll='print hello'
+   17  ll
+   18  print a >f
+   19  setopt histallowclobber
+   20  print a >|f
+   21  setopt histreduceblanks
+   22  print a b
+ERR
+zsh: command not found: #
+read -r x <<E
+here
+E
+print a\
+b
+   print y
+   print z
+zsh: parse error near `)'
+zsh: parse error near `fi'
+STATUS 0
+FILE f
+a
+FILE hist
+print a
+if true; then\
+  print b\
+fi
+# comment
+setopt interactivecomments
+# comment
+print c # comment
+print a\\
+b
+read -r x <<E\
+here\
+E
+read -r x <<E\
+here\
+E
+print a\\
+b
+print x;   
+   print y
+   print y
+   print z
+print )
+alias ll='print hello'
+ll
+print a >f
+setopt histallowclobber
+print a >|f
+setopt histreduceblanks
+print a b
+fc -l 1
+
+=== status 1
+zshaddhistory() { [[ $1 != *no* ]] }
+---
+print a
+print no
+print b
+print no2
+fc -l 1
+print no3
+fc -l -3
+print no4
+!!
+print c
+---
+OUT
+a
+no
+b
+no2
+    1  print a
+    2  print b
+no3
+    1  print a
+    2  print b
+    3  fc -l 1
+no4
+no4
+c
+ERR
+print no4
+STATUS 0
+FILE hist
+print a
+print b
+fc -l 1
+fc -l -3
+print c
+
+=== status 2
+zshaddhistory() { [[ $1 != *no* ]] || return 2 }
+---
+print a
+print no
+print b
+fc -l 1
+print no
+!!
+print no
+---
+OUT
+a
+no
+b
+    1  print a
+    2  print no
+    3  print b
+no
+no
+no
+ERR
+print no
+STATUS 0
+FILE hist
+print a
+print b
+fc -l 1
+
+=== status 3 and others
+zshaddhistory() { return $r }
+---
+r=3
+print a
+r=-1
+print b
+r=2
+print c
+r=256
+print d
+r=255
+print e
+r=0
+fc -l 1
+---
+OUT
+a
+b
+c
+d
+e
+    1  r=3
+    2  print c
+    3  r=256
+ERR
+STATUS 0
+FILE hist
+r=3
+fc -l 1
+
+=== several functions
+zshaddhistory() { print -r z ${1%$'\n'}; return $z }
+a() { print -r a ${1%$'\n'}; return $a }
+b() { print -r b ${1%$'\n'}; return $b }
+zshaddhistory_functions=(a nosuch b a)
+z=0 a=0 b=0
+---
+print 000
+a=1
+print 010
+b=2
+print 012
+a=2 b=1
+print 021
+z=2
+print 221
+z=1 a=2 b=0
+print 120
+z=0 a=0 b=0
+fc -l 1
+---
+OUT
+z print 000
+a print 000
+b print 000
+a print 000
+000
+z a=1
+a a=1
+b a=1
+a a=1
+z print 010
+a print 010
+b print 010
+a print 010
+010
+z b=2
+a b=2
+b b=2
+a b=2
+z print 012
+a print 012
+b print 012
+a print 012
+012
+z a=2 b=1
+a a=2 b=1
+b a=2 b=1
+a a=2 b=1
+z print 021
+a print 021
+b print 021
+a print 021
+021
+z z=2
+a z=2
+b z=2
+a z=2
+z print 221
+a print 221
+b print 221
+a print 221
+221
+z z=1 a=2 b=0
+a z=1 a=2 b=0
+b z=1 a=2 b=0
+a z=1 a=2 b=0
+z print 120
+a print 120
+b print 120
+a print 120
+120
+z z=0 a=0 b=0
+a z=0 a=0 b=0
+b z=0 a=0 b=0
+a z=0 a=0 b=0
+z fc -l 1
+a fc -l 1
+b fc -l 1
+a fc -l 1
+    1  print 000
+    2  a=1
+    3  print 021
+    4  z=2
+    5  print 221
+    6  z=1 a=2 b=0
+ERR
+STATUS 0
+FILE hist
+print 000
+a=1
+fc -l 1
+
+=== scalar in place of the array
+a() { print -r a ${1%$'\n'}; [[ $1 != *no* ]] }
+zshaddhistory_functions=a
+---
+print no
+print yes
+fc -l 1
+---
+OUT
+no
+yes
+    1  print no
+    2  print yes
+ERR
+STATUS 0
+FILE hist
+print no
+print yes
+fc -l 1
+
+=== an error in the hook
+zshaddhistory() { print hook; : ${nosuch?bad}; print after }
+b() { print b }
+zshaddhistory_functions=(b)
+---
+print a
+print b
+fc -l 1
+print st $?
+---
+OUT
+hook
+hook
+hook
+hook
+ERR
+zshaddhistory: nosuch: bad
+zshaddhistory: nosuch: bad
+zshaddhistory: nosuch: bad
+zshaddhistory: nosuch: bad
+STATUS 0
+
+=== an error in the hook of the array
+zshaddhistory() { print hook }
+b() { print b1; : ${nosuch?bad}; print after }
+c() { print c }
+zshaddhistory_functions=(b c)
+---
+print a
+fc -l 1
+print st $?
+---
+OUT
+hook
+b1
+hook
+b1
+hook
+b1
+ERR
+b: nosuch: bad
+b: nosuch: bad
+b: nosuch: bad
+STATUS 0
+
+=== a syntax error through eval in the hook
+zshaddhistory() { eval 'print )'; print after $? }
+---
+print a
+rt 5
+print st $?
+fc -l 1
+---
+OUT
+after 1
+a
+after 1
+after 1
+st 5
+after 1
+    1  print a
+    2  rt 5
+    3  print st $?
+ERR
+(eval):1: parse error near `)'
+(eval):1: parse error near `)'
+(eval):1: parse error near `)'
+(eval):1: parse error near `)'
+STATUS 0
+FILE hist
+print a
+rt 5
+print st $?
+fc -l 1
+
+=== return in the hook
+zshaddhistory() { return 1; print never }
+---
+print a
+rt 4
+print $?
+fc -l 1
+---
+OUT
+a
+4
+    1  fc -l 1
+ERR
+STATUS 0
+
+=== the status before and after
+zshaddhistory() { print "in $? $pipestatus"; rt 9; return 0 }
+---
+true
+rt 3
+print $?
+false | true | rt 5
+print $? $pipestatus
+fc -l 1
+---
+OUT
+in 0 0
+in 0 0
+in 3 3
+3
+in 0 0
+in 5 1 0 5
+5 1 0 5
+in 0 0
+    1  true
+    2  rt 3
+    3  print $?
+    4  false | true | rt 5
+    5  print $? $pipestatus
+ERR
+STATUS 0
+FILE hist
+true
+rt 3
+print $?
+false | true | rt 5
+print $? $pipestatus
+fc -l 1
+
+=== status with a refusing hook
+zshaddhistory() { print "in $? $pipestatus"; return 1 }
+---
+rt 3
+print $?
+false | true | rt 5
+print $? $pipestatus
+---
+OUT
+in 0 0
+in 3 3
+3
+in 0 0
+in 5 1 0 5
+5 1 0 5
+ERR
+STATUS 0
+
+=== fc -p twice and fc -ap
+setopt incappendhistory
+zshaddhistory() { fc -p h2; fc -p h3; f }
+f() { fc -ap h4 }
+---
+print a
+print ${HISTFILE:t} $HISTCMD
+fc -l 1
+---
+OUT
+a
+hist 0
+ERR
+fc: no such event: 1
+STATUS 1
+FILE h3
+print a
+print ${HISTFILE:t} $HISTCMD
+fc -l 1
+
+=== fc -p only for some
+setopt incappendhistory
+zshaddhistory() { [[ $1 = *local* ]] && fc -p h2; return 0 }
+---
+print a
+print local
+print b
+print local 2
+fc -l 1
+---
+OUT
+a
+local
+b
+local 2
+    1  print a
+    2  print b
+ERR
+STATUS 0
+FILE h2
+print local
+print local 2
+FILE hist
+print a
+print b
+fc -l 1
+
+=== fc -p and status 2
+setopt incappendhistory
+zshaddhistory() { fc -p h2; return 2 }
+---
+print a
+print b
+fc -l 1
+---
+OUT
+a
+b
+ERR
+fc: no such event: 1
+STATUS 1
+
+=== fc -P in the hook
+setopt incappendhistory
+zshaddhistory() { [[ $1 = *back* ]] && fc -P; return 0 }
+---
+print a
+fc -p h2
+print b
+print back
+print c
+fc -l 1
+---
+OUT
+a
+b
+back
+c
+    1  print a
+    2  fc -p h2
+    3  print back
+    4  print c
+ERR
+STATUS 0
+FILE h2
+print b
+FILE hist
+print a
+fc -p h2
+print back
+print c
+fc -l 1
+
+=== fc -p on the line itself with a hook
+setopt incappendhistory
+zshaddhistory() { print hook $HISTFILE:t; return 0 }
+---
+print a
+fc -p h2
+print b
+fc -P
+print c
+fc -l 1
+---
+OUT
+hook hist
+a
+hook hist
+hook h2
+b
+hook h2
+hook hist
+c
+hook hist
+    1  print a
+    2  fc -p h2
+    3  print c
+ERR
+STATUS 0
+FILE h2
+print b
+fc -P
+FILE hist
+print a
+fc -p h2
+print c
+fc -l 1
+
+=== print -S in the hook
+zshaddhistory() { print -S "${1%$'\n'} 'x  y'"; [[ $1 != *no* ]] }
+---
+print a
+print no
+print !-2:2
+print -l "$historywords[@]"
+fc -l 1
+---
+OUT
+a
+no
+x  y
+'x  y'
+"$historywords[@]"
+-l
+print
+'x  y'
+print
+'x  y'
+'x  y'
+print
+'x  y'
+no
+print
+a
+print
+'x  y'
+a
+print
+    1  print a 'x  y'
+    2  print a
+    3  print no 'x  y'
+    4  print 'x  y' 'x  y'
+    5  print 'x  y'
+    6  print -l "$historywords[@]" 'x  y'
+    7  print -l "$historywords[@]"
+    8  fc -l 1 'x  y'
+    9  fc -l 1
+ERR
+print 'x  y'
+STATUS 0
+FILE hist
+print a 'x  y'
+print a
+print no 'x  y'
+print 'x  y' 'x  y'
+print 'x  y'
+print -l "$historywords[@]" 'x  y'
+print -l "$historywords[@]"
+fc -l 1 'x  y'
+fc -l 1
+
+=== print -s after a refused line
+zshaddhistory() { [[ $1 != *no* ]] }
+---
+print a
+print no; print -s added; print $HISTCMD
+print b $HISTCMD
+fc -l 1
+---
+OUT
+a
+no
+2
+b 3
+    1  print a
+    2  added
+    3  print b $HISTCMD
+ERR
+STATUS 0
+FILE hist
+print a
+added
+print b $HISTCMD
+fc -l 1
+
+=== HISTCMD
+zshaddhistory() { print "hook $HISTCMD"; [[ $1 != *no* ]] }
+preexec() { print "preexec $HISTCMD <$1>" }
+precmd() { print "precmd $HISTCMD" }
+---
+print a $HISTCMD
+print no $HISTCMD
+print no2 $HISTCMD
+print b $HISTCMD
+fc -l 1
+---
+OUT
+precmd 1
+hook 0
+preexec 1 <print a $HISTCMD>
+a 1
+precmd 2
+hook 1
+preexec 2 <print no $HISTCMD>
+no 2
+precmd 3
+hook 2
+preexec 2 <print no2 $HISTCMD>
+no2 2
+precmd 3
+hook 2
+preexec 2 <print b $HISTCMD>
+b 2
+precmd 3
+hook 2
+preexec 3 <fc -l 1>
+    1  print a $HISTCMD
+    2  print b $HISTCMD
+precmd 4
+ERR
+STATUS 0
+FILE hist
+print a $HISTCMD
+print b $HISTCMD
+fc -l 1
+
+=== fc in the hook
+zshaddhistory() { print -r "== $1"; fc -l; fc -l -1; fc -l 1; fc -l -2 -1; print -l "h $#history ${(k)history}" "n $history[$HISTCMD]"; return 0 }
+zmodload zsh/parameter
+---
+print a
+print b
+print c
+---
+OUT
+== print a
+
+h 0 
+n 
+a
+== print b
+
+    1  print a
+    1  print a
+    1  print a
+    1  print a
+h 0 
+n print a
+b
+== print c
+
+    1  print a
+    2  print b
+    2  print b
+    1  print a
+    2  print b
+    1  print a
+    2  print b
+h 1 1
+n print b
+c
+ERR
+zshaddhistory:fc: no such event: 1
+zshaddhistory:fc: no such event: 0
+zshaddhistory:fc: no such event: 1
+zshaddhistory:fc: no such event: 0
+STATUS 0
+FILE hist
+print a
+print b
+print c
+
+=== fc in a refusing hook
+zshaddhistory() { print -r "== $1"; fc -l; fc -l -1; fc -l 1; fc -l -2 -1; print -l "h $#history ${(k)history}" "n $history[$HISTCMD]"; return 1 }
+zmodload zsh/parameter
+---
+print a
+print b
+print c
+---
+OUT
+== print a
+
+h 0 
+n 
+a
+== print b
+
+    1  print a
+    1  print a
+    1  print a
+    1  print a
+h 0 
+n print a
+b
+== print c
+
+    1  print b
+    1  print b
+    1  print b
+    1  print b
+h 0 
+n print b
+c
+ERR
+zshaddhistory:fc: no such event: 1
+zshaddhistory:fc: no such event: 0
+zshaddhistory:fc: no such event: 1
+zshaddhistory:fc: no such event: 0
+STATUS 0
+
+=== fc -l in the hook after print -s
+zshaddhistory() { print -s one; print -s two; fc -l; print $HISTCMD; return 0 }
+---
+print a
+print b
+print c
+---
+OUT
+    1  one
+    2  two
+2
+a
+    1  one
+    2  two
+    3  print a
+    4  one
+    5  two
+5
+b
+    1  one
+    2  two
+    3  print a
+    4  one
+    5  two
+    6  print b
+    7  one
+    8  two
+8
+c
+ERR
+STATUS 0
+FILE hist
+one
+two
+print a
+one
+two
+print b
+one
+two
+print c
+
+=== running an event in the hook
+zshaddhistory() { [[ $1 = *run* ]] && { fc -s 1; r print; }; return 0 }
+---
+print a
+print b
+print run
+fc -l 1
+---
+OUT
+a
+b
+a
+b
+run
+    1  print a
+    2  print b
+    3  print a
+    4  print b
+    5  print run
+ERR
+print a
+print b
+STATUS 0
+FILE hist
+print a
+print b
+print a
+print b
+print run
+fc -l 1
+
+=== running an event with a refused line
+zshaddhistory() { [[ $1 != *no* ]] }
+---
+print a
+print no
+fc -e - -1
+fc -l 1
+r print
+fc -l 1
+print x no
+r
+fc -l 1
+---
+OUT
+a
+no
+a
+    1  print a
+    2  fc -e - -1
+    3  print a
+a
+    1  print a
+    2  fc -e - -1
+    3  print a
+    4  fc -l 1
+    5  r print
+    6  print a
+x no
+    1  print a
+    2  fc -e - -1
+    3  print a
+    4  fc -l 1
+    5  r print
+    6  print a
+    7  fc -l 1
+    8  r
+    1  print a
+    2  fc -e - -1
+    3  print a
+    4  fc -l 1
+    5  r print
+    6  print a
+    7  fc -l 1
+    8  r
+    9  fc -l 1
+ERR
+print a
+print a
+fc -l 1
+STATUS 0
+FILE hist
+print a
+fc -e - -1
+print a
+fc -l 1
+r print
+print a
+fc -l 1
+r
+fc -l 1
+fc -l 1
+
+=== soft errors in the hook
+zshaddhistory() { print "hook $?"; [[ $1 = *div* ]] && print $((1/0)); [[ $1 = *ro* ]] && ro=2; [[ $1 = *syn* ]] && eval 'print )'; [[ $1 = *nocmd* ]] && nosuchcmd; [[ $1 = *glob* ]] && print /nosuch/*; return 0 }
+b() { print b }
+zshaddhistory_functions=(b)
+typeset -r ro=1
+---
+print a
+rt 5
+print div $?
+print st $?
+rt 5
+print ro $?
+rt 5
+print syn $?
+rt 5
+print nocmd $?
+rt 5
+print glob $?
+print st $?
+fc -l 1
+---
+OUT
+hook 0
+b
+a
+hook 0
+b
+hook 5
+div 5
+hook 0
+b
+st 0
+hook 0
+b
+hook 5
+ro 5
+hook 0
+b
+hook 5
+b
+syn 5
+hook 0
+b
+hook 5
+b
+nocmd 5
+hook 0
+b
+hook 5
+glob 5
+hook 0
+b
+st 0
+hook 0
+b
+    1  print a
+    2  rt 5
+    3  print st $?
+    4  rt 5
+    5  rt 5
+    6  print syn $?
+    7  rt 5
+    8  print nocmd $?
+    9  rt 5
+   10  print st $?
+ERR
+zshaddhistory: division by zero
+zshaddhistory: read-only variable: ro
+(eval):1: parse error near `)'
+zshaddhistory: command not found: nosuchcmd
+zshaddhistory: no matches found: /nosuch/*
+STATUS 0
+FILE hist
+print a
+rt 5
+print st $?
+rt 5
+rt 5
+print syn $?
+rt 5
+print nocmd $?
+rt 5
+print st $?
+fc -l 1
+
+=== a hard error in preexec
+preexec() { print "hook $?"; [[ $1 = *bad* ]] && : ${nosuch?bad}; return 0 }
+b() { print b }
+preexec_functions=(b)
+---
+rt 5
+print bad
+print st $?
+rt 5
+print bad
+print st $?
+fc -l 1
+---
+OUT
+hook 0
+b
+hook 5
+hook 5
+b
+st 5
+hook 0
+b
+hook 5
+hook 5
+b
+st 5
+hook 0
+b
+    1  rt 5
+    2  print bad
+    3  print st $?
+    4  rt 5
+    5  print bad
+    6  print st $?
+ERR
+preexec: nosuch: bad
+preexec: nosuch: bad
+STATUS 0
+FILE hist
+rt 5
+print bad
+print st $?
+rt 5
+print bad
+print st $?
+fc -l 1
+
+=== errors in a later function
+z() { print z; return 2 }
+a() { print a; print $((1/0)) }
+b() { print b; return 1 }
+zshaddhistory_functions=(z a b)
+---
+print x
+print y
+fc -l 1
+---
+OUT
+z
+a
+x
+z
+a
+y
+z
+a
+    1  print x
+    2  print y
+ERR
+a: division by zero
+a: division by zero
+a: division by zero
+STATUS 0
+
+=== err return in the hook
+zshaddhistory() { print hook; false; print after; return 0 }
+---
+print a
+setopt errreturn
+print b
+print c
+unsetopt errreturn
+fc -l 1
+---
+OUT
+hook
+after
+a
+hook
+after
+hook
+b
+hook
+c
+hook
+hook
+after
+    1  print a
+    2  setopt errreturn
+ERR
+STATUS 0
+FILE hist
+print a
+setopt errreturn
+fc -l 1
+
+=== traps around the hook
+zshaddhistory() { false; return 1 }
+TRAPZERR() { print zerr $? }
+TRAPDEBUG() { print -r "debug $ZSH_DEBUG_CMD" }
+---
+print a
+print b
+---
+OUT
+debug false
+zerr 1
+debug return 1
+zerr 1
+debug print a
+a
+debug false
+zerr 1
+debug return 1
+zerr 1
+debug print b
+b
+ERR
+STATUS 0
+
+=== options and emulate in the hook
+zshaddhistory() { emulate -L zsh; setopt extendedglob histignorespace; [[ $1 != ${~HISTORY_IGNORE} ]] }
+HISTORY_IGNORE='(fc *|print no)
+'
+---
+print a
+print no
+print no2
+ print sp
+fc -l 1
+---
+OUT
+a
+no
+no2
+sp
+    1  print a
+    2  print no2
+    3   print sp
+ERR
+STATUS 0
+FILE hist
+print a
+print no2
+ print sp
+
+=== options set for good in the hook
+zshaddhistory() { setopt histignorespace; HISTSIZE=3 }
+---
+ print sp
+print a
+print b
+print c
+print d
+fc -l 1
+---
+OUT
+sp
+a
+b
+c
+d
+    3  print c
+    4  print d
+ERR
+STATUS 0
+FILE hist
+print c
+print d
+fc -l 1
+
+=== HISTFILE set in the hook
+setopt incappendhistory
+zshaddhistory() { HISTFILE=$ZDOTDIR/h2 }
+---
+print a
+print b
+---
+OUT
+a
+b
+ERR
+STATUS 0
+FILE h2
+print a
+print b
+
+=== hist ignore space with the hook
+setopt histignorespace
+zshaddhistory() { print -r "hook <${1%$'\n'}>"; [[ $1 = *two* ]] && return 2; [[ $1 != *no* ]] }
+---
+print a
+ print sp
+!!
+ print two
+print two
+fc -l 1
+ print no
+print no
+
+print x
+fc -l 1
+---
+OUT
+hook <print a>
+a
+hook < print sp>
+sp
+hook < print sp>
+sp
+hook < print two>
+two
+hook <print two>
+two
+hook <fc -l 1>
+    1  print a
+    2  print two
+hook < print no>
+no
+hook <print no>
+no
+hook <>
+hook <print x>
+x
+hook <fc -l 1>
+    1  print a
+    2  print two
+    3  fc -l 1
+    4  print x
+ERR
+ print sp
+STATUS 0
+FILE hist
+print a
+fc -l 1
+print x
+fc -l 1
+
+=== hist no functions with the hook
+setopt histnofunctions
+zshaddhistory() { print -r "hook <${1%$'\n'}>"; return 0 }
+---
+print a
+f() { print b }
+fc -l 1
+function g { print c }
+fc -l 1
+---
+OUT
+hook <print a>
+a
+hook <f() { print b }>
+hook <fc -l 1>
+    1  print a
+hook <function g { print c }>
+hook <fc -l 1>
+    1  print a
+    2  fc -l 1
+ERR
+STATUS 0
+FILE hist
+print a
+fc -l 1
+fc -l 1
+
+=== hist ignore dups with status 2
+setopt histignoredups
+zshaddhistory() { [[ $1 = *two* ]] && return 2; return 0 }
+---
+print a
+print a
+print two
+print two
+print two
+print b
+fc -l 1
+---
+OUT
+a
+a
+two
+two
+two
+b
+    1  print a
+    2  print two
+    3  print two
+    4  print two
+    5  print b
+ERR
+STATUS 0
+FILE hist
+print a
+print b
+fc -l 1
+
+=== status 2 after the same line
+setopt histignoredups
+zshaddhistory() { return $r }
+---
+r=0
+print a
+r=2; r=0
+print a
+print a
+r=2
+print a
+print a
+r=0
+print a
+fc -l 1
+---
+OUT
+a
+a
+a
+a
+a
+a
+    1  r=0
+    2  print a
+    3  r=2; r=0
+    4  print a
+    5  r=2
+    6  print a
+    7  print a
+    8  r=0
+    9  print a
+ERR
+STATUS 0
+FILE hist
+r=0
+print a
+r=2; r=0
+print a
+r=2
+print a
+fc -l 1
+
+=== hist ignore all dups with status 2
+setopt histignorealldups
+zshaddhistory() { return $r }
+---
+r=0
+print a
+print b
+r=2
+print a
+r=1
+print b
+r=0
+fc -l 1
+print a
+fc -l 1
+---
+OUT
+a
+b
+a
+b
+    1  r=0
+    3  print b
+    4  r=2
+    5  print a
+    6  r=1
+a
+    1  r=0
+    3  print b
+    4  r=2
+    6  r=1
+    8  print a
+ERR
+STATUS 0
+FILE hist
+r=0
+print b
+r=2
+print a
+fc -l 1
+
+=== hist save no dups with status 2
+setopt histsavenodups
+zshaddhistory() { [[ $1 = *#two* ]] && return 2; return $r }
+---
+r=0
+print a
+r=2
+print a
+print b
+r=0
+print b
+---
+OUT
+a
+a
+b
+b
+ERR
+STATUS 0
+FILE hist
+r=2
+print b
+
+=== status 2 without append
+unsetopt appendhistory
+zshaddhistory() { [[ $1 = *two* ]] && return 2; [[ $1 != *no* ]] }
+---
+print a
+print two
+print no
+print b
+---
+OUT
+a
+two
+no
+b
+ERR
+STATUS 0
+FILE hist
+print a
+print two
+print b
+
+=== status 2 with fc -W and fc -A
+zshaddhistory() { [[ $1 = *two* ]] && return 2; [[ $1 != *no* ]] }
+---
+print a
+print two
+fc -W w1
+fc -A a1
+fc -AI ai1
+fc -WI wi1
+print b
+fc -AI ai1
+print two; fc -W w2
+print no
+fc -W w3
+---
+OUT
+a
+two
+b
+two
+no
+ERR
+STATUS 0
+FILE a1
+print a
+print two
+fc -W w1
+fc -A a1
+FILE ai1
+print a
+fc -W w1
+fc -A a1
+fc -AI ai1
+print b
+fc -AI ai1
+FILE hist
+fc -W w3
+FILE w1
+print a
+print two
+fc -W w1
+FILE w2
+print a
+print two
+fc -W w1
+fc -A a1
+fc -AI ai1
+fc -WI wi1
+print b
+fc -AI ai1
+print two; fc -W w2
+FILE w3
+print a
+print two
+fc -W w1
+fc -A a1
+fc -AI ai1
+fc -WI wi1
+print b
+fc -AI ai1
+print two; fc -W w2
+fc -W w3
+FILE wi1
+fc -WI wi1
+
+=== inc append with the hook
+setopt incappendhistory
+zshaddhistory() { [[ $1 = *two* ]] && return 2; [[ $1 != *no* ]] }
+---
+print a
+print no; print -r -- "$(<hist)"
+print two; print -r -- "$(<hist)"
+print b; print -r -- "$(<hist)"
+---
+OUT
+a
+no
+print a
+two
+print a
+b
+print a
+print b; print -r -- "$(<hist)"
+ERR
+STATUS 0
+FILE hist
+print a
+print b; print -r -- "$(<hist)"
+
+=== inc append time with the hook
+setopt incappendhistorytime
+zshaddhistory() { [[ $1 = *two* ]] && return 2; [[ $1 != *no* ]] }
+---
+print a
+print no; print -r -- "$(<hist)"
+print two; print -r -- "$(<hist)"
+print b; print -r -- "$(<hist)"
+---
+OUT
+a
+no
+print a
+two
+print a
+b
+print a
+ERR
+STATUS 0
+FILE hist
+print a
+print b; print -r -- "$(<hist)"
+
+=== share with the hook
+setopt sharehistory
+zshaddhistory() { [[ $1 = *two* ]] && return 2; [[ $1 != *no* ]] }
+---
+print a
+print no; print -r -- "$(<hist)"
+print two; print -r -- "$(<hist)"
+print b; print -r -- "$(<hist)"
+fc -l 1
+---
+OUT
+a
+no
+: T:0;print a
+two
+: T:0;print a
+b
+: T:0;print a
+: T:0;print b; print -r -- "$(<hist)"
+    1  print a
+    2  print two; print -r -- "$(<hist)"
+    3  print b; print -r -- "$(<hist)"
+ERR
+STATUS 0
+FILE hist
+print a
+print b; print -r -- "$(<hist)"
+fc -l 1
+
+=== share and ignore space without a hook
+setopt sharehistory histignorespace
+---
+print a
+ print no; print -r -- ': 1700000000:0;print other' >>hist
+print $HISTCMD
+fc -l 1
+---
+OUT
+a
+no
+3
+    1  print a
+    2* print other
+    3  print $HISTCMD
+ERR
+STATUS 0
+FILE hist
+print a
+print other
+print $HISTCMD
+fc -l 1
+
+=== comments with the hook
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }
+---
+print a
+# x
+setopt interactivecomments
+# x
+  # y
+# no
+print b # z
+fc -l 1
+---
+OUT
+h $'print a\n' 0 0
+a
+h $'# x\n' 0 1
+h $'setopt interactivecomments\n' 127 2
+h $'# x\n' 0 3
+h $'  # y\n' 0 4
+h $'# no\n' 0 5
+h $'print b # z\n' 0 6
+b
+h $'fc -l 1\n' 0 6
+    1  print a
+    2  # x
+    3  setopt interactivecomments
+    4  # x
+    5    # y
+    6  print b # z
+ERR
+zsh: command not found: #
+STATUS 0
+FILE hist
+print a
+# x
+setopt interactivecomments
+# x
+  # y
+print b # z
+fc -l 1
+
+=== aliases that are nothing
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }
+alias e='' f=' '
+---
+e
+f
+print a
+fc -l 1
+---
+OUT
+h $'e\n' 0 0
+h $'f\n' 0 1
+h $'print a\n' 0 2
+a
+h $'fc -l 1\n' 0 3
+    1  e
+    2  f
+    3  print a
+ERR
+STATUS 0
+FILE hist
+e
+f
+print a
+fc -l 1
+
+=== history expansion errors with the hook
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }
+---
+print a
+!nosuch
+print !nosuch
+print x !nosuch y
+print st $?
+if true; then
+print !nosuch
+fi
+print "!nosuch"
+^a^b^
+^q^b^
+print !!:s/zz/y/
+print $HISTCMD
+fc -l 1
+---
+OUT
+h $'print a\n' 0 0
+a
+h $'print ' 1 1
+h $'print x y\n' 1 1
+h $'print st $?\n' 1 2
+st 1
+h $'if true; then\nprint ' 0 3
+h $'fi\n' 1 4
+h $'print "\n' 1 4
+h $'\n' 1 5
+h $'\n' 1 5
+h $'print \n' 1 5
+h $'print $HISTCMD\n' 1 5
+6
+h $'fc -l 1\n' 0 6
+    1  print a
+    2  print x y
+    3  print st $?
+    4  if true; then\nprint 
+    5  print "
+    6  print $HISTCMD
+ERR
+zsh: event not found: nosuch
+zsh: event not found: nosuch
+zsh: event not found: nosuch
+zsh: event not found: nosuch
+zsh: parse error near `fi'
+zsh: event not found: nosuch
+zsh: substitution failed
+zsh: substitution failed
+zsh: substitution failed
+STATUS 0
+FILE hist
+print a
+print x y
+print st $?
+if true; then\
+print 
+print "
+print $HISTCMD
+fc -l 1
+
+=== hist verify with the hook
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }
+setopt histverify
+---
+print a
+!!
+print b
+!print:p
+fc -l 1
+---
+OUT
+h $'print a\n' 0 0
+a
+h $'print a\n' 0 1
+h $'print b\n' 0 1
+b
+h $'print b\n' 0 2
+h $'fc -l 1\n' 0 2
+    1  print a
+    2  print b
+ERR
+STATUS 0
+FILE hist
+print a
+print b
+fc -l 1
+
+=== replays in the hook
+zshaddhistory() { print -r -- "h ${(qqqq)1} $HISTCMD"; [[ $1 = *run* ]] && fc -s 1; return 0 }
+---
+print a
+print b
+print run
+fc -l 1
+---
+OUT
+h $'print a\n' 0
+a
+h $'print b\n' 1
+b
+h $'print run\n' 2
+h $'print a\n' 2
+a
+run
+h $'fc -l 1\n' 4
+    1  print a
+    2  print b
+    3  print a
+    4  print run
+ERR
+print a
+STATUS 0
+FILE hist
+print a
+print b
+print a
+print run
+fc -l 1
+
+=== replays
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 = *two* ]] && return 2; [[ $1 != *no* ]] }
+---
+print a
+print b
+fc -s 1
+fc -e - print
+fc -s a=no 1; print $HISTCMD
+print -r x$HISTCMD
+fc -s a=two 1; print $HISTCMD
+fc -s 1; print $HISTCMD
+r b
+fc -l 1
+---
+OUT
+h $'print a\n' 0 0
+a
+h $'print b\n' 0 1
+b
+h $'fc -s 1\n' 0 2
+h $'print a\n' 0 3
+a
+h $'fc -e - print\n' 0 4
+h $'print a\n' 0 5
+a
+h $'fc -s a=no 1; print $HISTCMD\n' 0 6
+h $'print no\n' 0 7
+no
+7
+h $'print -r x$HISTCMD\n' 0 7
+x7
+h $'fc -s a=two 1; print $HISTCMD\n' 0 7
+h $'print two\n' 0 8
+two
+9
+h $'fc -s 1; print $HISTCMD\n' 0 9
+h $'print a\n' 0 10
+a
+11
+h $'r b\n' 0 11
+h $'fc -l 1\n' 1 12
+    1  print a
+    2  print b
+    3  fc -s 1
+    4  print a
+    5  fc -e - print
+    6  print a
+    7  print -r x$HISTCMD
+    8  fc -s a=two 1; print $HISTCMD
+    9  print two
+   10  fc -s 1; print $HISTCMD
+   11  print a
+   12  r b
+ERR
+print a
+print a
+print no
+print two
+print a
+fc: event not found: b
+STATUS 0
+FILE hist
+print a
+print b
+fc -s 1
+print a
+fc -e - print
+print a
+print -r x$HISTCMD
+fc -s 1; print $HISTCMD
+print a
+r b
+fc -l 1
+
+=== replays of several lines
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }
+---
+print a
+print b
+if true; then
+print c
+fi
+fc -e - 1 3
+fc -l 1
+---
+OUT
+h $'print a\n' 0 0
+a
+h $'print b\n' 0 1
+b
+h $'if true; then\nprint c\nfi\n' 0 2
+c
+h $'fc -e - 1 3\n' 0 3
+h $'print a\nprint b\nif true; then\nprint c\nfi\n' 0 4
+a
+b
+c
+h $'fc -l 1\n' 0 5
+    1  print a
+    2  print b
+    3  if true; then\nprint c\nfi
+    4  fc -e - 1 3
+    5  print a\nprint b\nif true; then\nprint c\nfi
+ERR
+print a
+print b
+if true; then
+print c
+fi
+STATUS 0
+FILE hist
+print a
+print b
+if true; then\
+print c\
+fi
+fc -e - 1 3
+print a\
+print b\
+if true; then\
+print c\
+fi
+fc -l 1
+
+=== an edited event
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }
+ed() { print -r -- 'print edited' >$1 }
+---
+print a
+fc -e ed 1
+fc -l 1
+---
+OUT
+h $'print a\n' 0 0
+a
+h $'fc -e ed 1\n' 0 1
+h $'print edited\n' 0 2
+edited
+h $'fc -l 1\n' 0 3
+    1  print a
+    2  fc -e ed 1
+    3  print edited
+ERR
+print edited
+STATUS 0
+FILE hist
+print a
+fc -e ed 1
+print edited
+fc -l 1
+
+=== replayed hook that refuses in the middle
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != print* ]] }
+---
+true a
+print b
+fc -s 1; fc -l 1
+fc -s true=print 1; fc -l 1
+true z
+fc -l 1
+---
+OUT
+h $'true a\n' 0 0
+h $'print b\n' 0 1
+b
+h $'fc -s 1; fc -l 1\n' 0 2
+h $'true a\n' 0 2
+    1  true a
+    2  fc -s 1; fc -l 1
+h $'fc -s true=print 1; fc -l 1\n' 0 3
+h $'print a\n' 0 4
+a
+    1  true a
+    2  fc -s 1; fc -l 1
+    3  true a
+    4  fc -s true=print 1; fc -l 1
+h $'true z\n' 0 5
+h $'fc -l 1\n' 0 5
+    1  true a
+    2  fc -s 1; fc -l 1
+    3  true a
+    4  fc -s true=print 1; fc -l 1
+    5  true z
+ERR
+true a
+print a
+STATUS 0
+FILE hist
+true a
+fc -s 1; fc -l 1
+true a
+fc -s true=print 1; fc -l 1
+true z
+fc -l 1
+
+=== a line that defines the hook
+---
+print a
+zshaddhistory() { print hook; return 1 }
+print b
+unfunction zshaddhistory
+print c
+fc -l 1
+---
+OUT
+a
+hook
+b
+hook
+c
+    1  print a
+    2  zshaddhistory() { print hook; return 1 }
+    3  print c
+ERR
+STATUS 0
+FILE hist
+print a
+zshaddhistory() { print hook; return 1 }
+print c
+fc -l 1
+
+=== read and vared in the hook
+zshaddhistory() { local x; read -r x; print "got $x"; return 0 }
+---
+print a
+for the hook
+print b
+for the hook 2
+fc -l 1
+---
+OUT
+got for the hook
+a
+got for the hook 2
+b
+got 
+    1  print a
+    2  print b
+ERR
+STATUS 0
+FILE hist
+print a
+print b
+fc -l 1
+
+=== alias in the hook line
+zshaddhistory() { print -r -- "h ${(qqqq)1}"; return 0 }
+alias p='print hi' -g G='>&2'
+---
+p x G
+\p
+fc -l 1
+---
+OUT
+h $'p x G\n'
+hi x G
+h $'\\p\n'
+h $'fc -l 1\n'
+    1  p x G
+    2  \p
+ERR
+zsh: command not found: p
+STATUS 0
+FILE hist
+p x G
+\p
+fc -l 1
+
+=== csh junkie and no bang
+setopt nobanghist
+zshaddhistory() { print -r -- "h ${(qqqq)1}"; return 0 }
+---
+print !!
+print a
+fc -l 1
+---
+OUT
+h $'print !!\n'
+!!
+h $'print a\n'
+a
+h $'fc -l 1\n'
+    1  print !!
+    2  print a
+ERR
+STATUS 0
+FILE hist
+print !!
+print a
+fc -l 1
+
+=== functions in the array are gone
+zshaddhistory() { unfunction b; return 0 }
+b() { print b }
+c() { print c }
+zshaddhistory_functions=(b c)
+---
+print a
+print b
+---
+OUT
+c
+a
+c
+b
+ERR
+zshaddhistory:unfunction: no such hash table element: b
+STATUS 0
+FILE hist
+print a
+print b
+
+=== the hook unsets itself
+zshaddhistory() { print once; unfunction zshaddhistory; zshaddhistory_functions=(); return 1 }
+b() { print b }
+zshaddhistory_functions=(b)
+---
+print a
+print b
+fc -l 1
+---
+OUT
+once
+a
+b
+    1  print b
+ERR
+STATUS 0
+FILE hist
+print b
+fc -l 1
+
+=== the line of preexec
+setopt incappendhistory histreduceblanks
+zshaddhistory() { [[ $1 = *local* ]] && { fc -p h2; return 0 }; [[ $1 = *both* ]] && { print -sr -- ${1%$'\n'}; fc -p h2; return 0 }; [[ $1 = *#two* ]] && return 2; [[ $1 != *no* ]] }
+preexec() { print -r "<$1> $HISTCMD ${(k)#history}" }
+---
+print   a
+print   local; print $HISTCMD; fc -l
+print   local 2; print $HISTCMD; fc -l
+print   both; print $HISTCMD; fc -l
+print   both 2; print $HISTCMD; fc -l
+print   two
+print   no; fc -l
+print   b; fc -l
+fc -l 1
+---
+OUT
+<print a> 1 0
+a
+<> 1 0
+local
+1
+    1  print a
+<> 1 0
+local 2
+1
+    1  print a
+<print   both; print $HISTCMD; fc -l> 2 1
+both
+2
+    1  print a
+<print   both 2; print $HISTCMD; fc -l> 3 2
+both 2
+3
+    1  print a
+    2  print   both; print $HISTCMD; fc -l
+<print two> 4 3
+two
+<print no; fc -l> 5 4
+no
+    1  print a
+    2  print   both; print $HISTCMD; fc -l
+    3  print   both 2; print $HISTCMD; fc -l
+    4  print two
+<print b; fc -l> 5 4
+b
+    1  print a
+    2  print   both; print $HISTCMD; fc -l
+    3  print   both 2; print $HISTCMD; fc -l
+    4  print two
+<fc -l 1> 6 5
+    1  print a
+    2  print   both; print $HISTCMD; fc -l
+    3  print   both 2; print $HISTCMD; fc -l
+    4  print two
+    5  print b; fc -l
+ERR
+STATUS 0
+FILE h2
+print local; print $HISTCMD; fc -l
+print local 2; print $HISTCMD; fc -l
+print both; print $HISTCMD; fc -l
+print both 2; print $HISTCMD; fc -l
+FILE hist
+print a
+print   both; print $HISTCMD; fc -l
+print   both 2; print $HISTCMD; fc -l
+print two
+print b; fc -l
+fc -l 1
+
+=== fc -s with a hook that pushes
+setopt incappendhistory
+zshaddhistory() { [[ $1 = *local* ]] && { fc -p h2 }; return 0 }
+---
+print a
+print local
+fc -s a=local 1; fc -l 1; print $HISTCMD
+print b
+fc -l 1
+---
+OUT
+a
+local
+    1  print a
+1
+b
+    1  print a
+    2  print b
+ERR
+fc: current history line would recurse endlessly, aborted
+STATUS 0
+FILE h2
+print local
+fc -s a=local 1; fc -l 1; print $HISTCMD
+FILE hist
+print a
+print b
+fc -l 1
+
+=== the end of the input after a refused line
+zshaddhistory() { [[ $1 != *no* ]] }
+setopt incappendhistory
+---
+print a
+print no
+---
+OUT
+a
+no
+ERR
+STATUS 0
+FILE hist
+print a
+
+=== exit with a refused line
+zshaddhistory() { [[ $1 != *exit* ]] }
+---
+print a
+exit 3
+---
+OUT
+a
+ERR
+STATUS 3
+FILE hist
+print a
+
+=== a hook that is not there
+zshaddhistory_functions=(nosuch)
+---
+print a
+fc -l 1
+---
+OUT
+a
+    1  print a
+ERR
+STATUS 0
+FILE hist
+print a
+fc -l 1
+
+=== an autoloaded hook
+print 'print -r "auto ${1%$'"'\\\\n'"'}"; [[ $1 != *no* ]]' >zshaddhistory
+fpath=($PWD $fpath)
+autoload -Uz zshaddhistory
+---
+print a
+print no
+fc -l 1
+---
+OUT
+auto print a
+a
+auto print no
+no
+auto fc -l 1
+    1  print a
+ERR
+STATUS 0
+FILE hist
+print a
+fc -l 1
+FILE zshaddhistory
+print -r "auto ${1%$'\n'}"; [[ $1 != *no* ]]
+
+=== an autoloaded hook that is missing
+autoload -Uz zshaddhistory
+---
+print a
+fc -l 1
+print b
+---
+OUT
+a
+    1  fc -l 1
+b
+ERR
+zsh: zshaddhistory: function definition file not found
+zsh: zshaddhistory: function definition file not found
+zsh: zshaddhistory: function definition file not found
+STATUS 0
+
+=== print -z and the stack in the hook
+zshaddhistory() { print -z -- "print stacked"; return 0 }
+---
+print a
+print b
+---
+OUT
+a
+b
+ERR
+STATUS 0
+FILE hist
+print a
+print b
+
+=== HISTSIZE of one
+HISTSIZE=1
+zshaddhistory() { [[ $1 != *no* ]] }
+---
+print a; print $HISTCMD
+print no; print $HISTCMD
+print b; print $HISTCMD
+fc -l 1
+---
+OUT
+a
+1
+no
+2
+b
+2
+    3  fc -l 1
+ERR
+STATUS 0
+FILE hist
+fc -l 1
+
+=== one unfinished word
+---
+print a
+'abc
+---
+OUT
+a
+ERR
+zsh: unmatched '
+STATUS 1
+FILE hist
+print a
+
+=== an unfinished second word
+---
+print a
+print 'abc
+---
+OUT
+a
+ERR
+zsh: unmatched '
+STATUS 1
+FILE hist
+print a
+print 'abc
+
+=== an open parenthesis in a word
+---
+$(print
+---
+OUT
+ERR
+zsh: parse error near `$(print'
+STATUS 1
+
+=== a wrong first word
+---
+;; print
+---
+OUT
+ERR
+zsh: parse error near `;;'
+STATUS 1
+
+=== a wrong ampersand
+---
+& print a
+---
+OUT
+ERR
+zsh: parse error near `&'
+STATUS 1
+
+=== a wrong second word
+---
+true ;; print
+---
+OUT
+ERR
+zsh: parse error near `;;'
+STATUS 1
+FILE hist
+true ;; print
+
+=== a wrong pipe
+---
+| cat
+---
+OUT
+ERR
+zsh: parse error near `|'
+STATUS 1
+
+=== a replay in the hook and the numbers
+zshaddhistory() { [[ $1 = *run* ]] && fc -s 1; print "$HISTCMD"; fc -l; return 0 }
+preexec() { print -r "<$1> $HISTCMD" }
+---
+print a
+print b
+print run; fc -l
+fc -l 1
+---
+OUT
+0
+<print a> 1
+a
+1
+    1  print a
+<print b> 2
+b
+2
+    1  print a
+    2  print b
+a
+3
+    1  print a
+    2  print b
+<> 4
+run
+    1  print a
+    2  print b
+    3  print a
+    4  print run; fc -l
+4
+    1  print a
+    2  print b
+    3  print a
+    4  print run; fc -l
+<fc -l 1> 5
+    1  print a
+    2  print b
+    3  print a
+    4  print run; fc -l
+ERR
+zshaddhistory:fc: no such event: 1
+print a
+STATUS 0
+FILE hist
+print a
+print b
+print a
+print run; fc -l
+fc -l 1
+
+=== a hook that calls itself through fc
+FUNCNEST=20
+zshaddhistory() { fc -s 1 }
+---
+print a
+print b
+print c
+---
+OUT
+a
+b
+c
+ERR
+zshaddhistory:fc: current history line would recurse endlessly, aborted
+zshaddhistory:fc: current history line would recurse endlessly, aborted
+zshaddhistory:fc: current history line would recurse endlessly, aborted
+STATUS 0
+
+=== blank lines and removed repeats without a hook
+---
+print a
+print b
+print a
+setopt histignorealldups; fc -l 1
+
+fc -l 1
+print z
+fc -l 1
+---
+OUT
+a
+b
+a
+    1  print a
+    2  print b
+    3  print a
+    2  print b
+    3  print a
+    4  setopt histignorealldups; fc -l 1
+z
+    2  print b
+    3  print a
+    4  setopt histignorealldups; fc -l 1
+    6  print z
+ERR
+STATUS 0
+FILE hist
+print b
+print a
+setopt histignorealldups; fc -l 1
+print z
+fc -l 1
+
+=== local options and traps
+zshaddhistory() { setopt localoptions localtraps errexit; trap 'print t' EXIT; return 1 }
+---
+print a
+print b
+fc -l 1
+---
+OUT
+t
+ERR
+STATUS 1
+
+=== a hook in a hook
+zshaddhistory() { eval "print x"; print -s added; fc -p; fc -P; return 0 }
+---
+print a $HISTCMD
+print b $HISTCMD
+fc -l 1
+---
+OUT
+x
+a 2
+x
+b 4
+x
+    1  added
+    2  print a $HISTCMD
+    3  added
+    4  print b $HISTCMD
+    5  added
+    6  fc -l 1
+ERR
+STATUS 0
+FILE hist
+added
+print a $HISTCMD
+added
+print b $HISTCMD
+added
+fc -l 1
+
+=== a hook that removes the array
+b() { unset zshaddhistory_functions; return 2 }
+c() { return 1 }
+zshaddhistory_functions=(b c)
+---
+print a
+print b
+fc -l 1
+---
+OUT
+a
+b
+    1  print a
+    2  print b
+ERR
+STATUS 0
+FILE hist
+print b
+fc -l 1
+
+=== an associative array in place of the array
+typeset -A zshaddhistory_functions=(b c)
+b() { print b; return 1 }
+---
+print a
+fc -l 1
+---
+OUT
+a
+    1  print a
+ERR
+STATUS 0
+FILE hist
+print a
+fc -l 1
+
+=== history words
+zmodload zsh/parameter
+zshaddhistory() { print -r -- "${(j:|:)historywords}"; [[ $1 != *no* ]] }
+---
+print a b
+print no c
+print d
+---
+OUT
+
+a b
+
+no c
+b|a|print
+d
+ERR
+STATUS 0
+FILE hist
+print a b
+print d
+
+=== a hook set by add-zsh-hook
+autoload -Uz add-zsh-hook
+keep() { [[ $1 != *no* ]] }
+add-zsh-hook zshaddhistory keep
+---
+print a
+print no
+add-zsh-hook -d zshaddhistory keep
+print no2
+fc -l 1
+---
+OUT
+a
+no
+no2
+    1  print a
+    2  add-zsh-hook -d zshaddhistory keep
+    3  print no2
+ERR
+STATUS 0
+FILE hist
+print a
+add-zsh-hook -d zshaddhistory keep
+print no2
+fc -l 1
+
+=== the example of the guide
+zshaddhistory() {
+  emulate -L zsh
+  local line=${1%$'\n'}
+  (( $#line > 3 )) && [[ $line != *(password|token)* ]]
+}
+---
+print a
+:
+: my password
+: ok
+fc -l 1
+---
+OUT
+a
+    1  print a
+    2  : ok
+ERR
+STATUS 0
+FILE hist
+print a
+\: ok
+fc -l 1
+
+=== a replay in a sourced file
+zshaddhistory() { print -r "h ${1%$'\n'}"; return 0 }
+print 'fc -s 1; [[ -o shinstdin ]]; print $? $HISTCMD; fc -l 1' >src
+---
+print one
+. ./src
+eval 'fc -s 1'
+f() { fc -s 1; print $HISTCMD }
+f
+fc -l 1
+---
+OUT
+h print one
+one
+h . ./src
+one
+1 2
+    1  print one
+h eval 'fc -s 1'
+h print one
+one
+h f() { fc -s 1; print $HISTCMD }
+h f
+h print one
+one
+7
+h fc -l 1
+    1  print one
+    2  . ./src
+    3  eval 'fc -s 1'
+    4  print one
+    5  f() { fc -s 1; print $HISTCMD }
+    6  f
+    7  print one
+ERR
+print one
+print one
+print one
+STATUS 0
+FILE hist
+print one
+. ./src
+eval 'fc -s 1'
+print one
+f() { fc -s 1; print $HISTCMD }
+f
+print one
+fc -l 1
+FILE src
+fc -s 1; [[ -o shinstdin ]]; print $? $HISTCMD; fc -l 1
+
+=== a replay in a sourced file without a hook
+print 'fc -s 1; print $HISTCMD; fc -l 1; fc -s 1' >src
+---
+print one
+. ./src
+fc -l 1
+---
+OUT
+one
+one
+2
+    1  print one
+one
+    1  print one
+    2  . ./src
+ERR
+print one
+print one
+STATUS 0
+FILE hist
+print one
+. ./src
+fc -l 1
+FILE src
+fc -s 1; print $HISTCMD; fc -l 1; fc -s 1
+
+=== blanks of wrong lines and comments
+setopt histreduceblanks interactivecomments
+zshaddhistory() { return 0 }
+---
+print   a   b
+  #   y   z
+print   b   )
+print   a   !nosuch   b
+fc -l 1
+---
+OUT
+a b
+    1  print a b
+    2    #   y   z
+    3  print   b   )
+    4  print   a     b
+ERR
+zsh: parse error near `)'
+zsh: event not found: nosuch
+STATUS 0
+FILE hist
+print a b
+  #   y   z
+print   b   )
+print   a     b
+fc -l 1
+
+=== wrong lines and HIST_NO_STORE
+setopt histnostore histnofunctions histignorespace
+---
+history )
+fc -l )
+history a !nosuch b
+f() { print a } )
+ print x )
+fc -W h1
+print h1
+---
+OUT
+h1
+ERR
+zsh: parse error near `)'
+zsh: parse error near `)'
+zsh: event not found: nosuch
+zsh: parse error near `)'
+zsh: parse error near `)'
+STATUS 0
+FILE h1
+history )
+fc -l )
+history a b
+f() { print a } )
+fc -W h1
+FILE hist
+history )
+fc -l )
+history a b
+f() { print a } )
+fc -W h1
+print h1
+
+=== the hook with HIST_ALLOW_CLOBBER and an expansion that fails
+setopt histallowclobber
+zshaddhistory() { print -r -- "h ${(qqqq)1}"; return 0 }
+---
+print a > f !nosuch b
+print a > f )
+fc -l 1
+---
+OUT
+h $'print a >| f b\n'
+h $'print a >| f )\n'
+h $'fc -l 1\n'
+    1  print a >| f b
+    2  print a >| f )
+ERR
+zsh: event not found: nosuch
+zsh: parse error near `)'
+STATUS 0
+FILE hist
+print a >| f b
+print a >| f )
+fc -l 1
+
+=== SHARE_HISTORY without a file
+unset HISTFILE
+setopt sharehistory
+zshaddhistory() { print -s x; return 0 }
+preexec() { print -r "<$1> $HISTCMD" }
+---
+print a
+fc -l 1
+---
+OUT
+<> 2
+a
+<> 4
+    1  x
+    2  print a
+    3  x
+    4  fc -l 1
+ERR
+STATUS 0
+
+=== an unsaved line and the same line again
+setopt incappendhistory histignoredups
+zshaddhistory() { [[ $1 = *two* && -z $once ]] && { once=1; print -s inj; return 2 }; return 0 }
+---
+print one
+print two
+print two
+---
+OUT
+one
+two
+two
+ERR
+STATUS 0
+FILE hist
+print one
+inj
+print two
+
+=== fc -AI and the same line again
+setopt histignoredups
+zshaddhistory() { return $r }
+---
+r=2; fc -AI x
+r=0
+r=2
+fc -AI x
+r=0; :
+fc -AI x
+fc -AI x
+---
+OUT
+ERR
+STATUS 0
+FILE x
+r=2; fc -AI x
+r=2
+fc -AI x
+
+=== fc -AI and HIST_SAVE_NO_DUPS
+setopt histsavenodups
+zshaddhistory() { return ${r:-0} }
+---
+print a
+print b; r=2
+print a; r=0
+fc -AI other
+fc -WI third
+---
+OUT
+a
+b
+a
+ERR
+STATUS 0
+FILE other
+print a
+print b; r=2
+fc -AI other
+FILE third
+fc -WI third
+
+=== a descriptor and a folder that the hook changes
+zshaddhistory() { [[ $1 = *open* ]] && { exec 3>log; mkdir sub; cd sub }; return 0 }
+---
+: open
+print written >&3; print ${PWD:t}
+---
+OUT
+sub
+ERR
+STATUS 0
+FILE hist
+\: open
+print written >&3; print ${PWD:t}
+FILE log
+written
+
+=== a soft error behind status 0
+zshaddhistory() { while :; do : $((1/0)); done }
+---
+print a
+fc -l 1
+---
+OUT
+a
+    1  fc -l 1
+ERR
+zshaddhistory: division by zero
+zshaddhistory: division by zero
+STATUS 0
+
+=== an error behind a loop
+a() { for x in 1; do eval ': ${nosuch?bad}'; done }
+zshaddhistory_functions=(a)
+---
+print a
+fc -l 1
+---
+OUT
+ERR
+(eval):1: nosuch: bad
+(eval):1: nosuch: bad
+STATUS 0
+
+=== a line of another shell comes with the hook
+setopt sharehistory
+zshaddhistory() { [[ $1 = *first* ]] && print -r -- ': 1700000000:0;print other' >hist; return 0 }
+preexec() { print -r "<$1> $HISTCMD" }
+---
+print first; fc -l 1
+---
+OUT
+<print first; fc -l 1> 2
+first
+    1* print other
+ERR
+STATUS 0
+FILE hist
+print other
+print first; fc -l 1
+
+=== a hard error in the hook and a preexec
+zshaddhistory() { [[ $1 = *bad* ]] && : ${nosuch?bad}; return 0 }
+preexec() { print -r "<$1>" }
+---
+print bad
+print good
+---
+OUT
+<print good>
+good
+ERR
+zshaddhistory: nosuch: bad
+STATUS 0
+FILE hist
+print good
+
+=== an empty line removes repeats
+precmd() { (( HISTCMD > 1 )) && fc -ln 1; print end }
+---
+print a
+print b
+print a
+setopt histignorealldups
+
+print c
+---
+OUT
+end
+a
+print a
+end
+b
+print a
+print b
+end
+a
+print a
+print b
+print a
+end
+print a
+print b
+print a
+setopt histignorealldups
+end
+print b
+print a
+setopt histignorealldups
+end
+c
+print b
+print a
+setopt histignorealldups
+print c
+end
+ERR
+STATUS 0
+FILE hist
+print b
+print a
+setopt histignorealldups
+print c
+
+=== fc -AI, HIST_SAVE_NO_DUPS and an unsaved repeat
+setopt histsavenodups
+zshaddhistory() { (( ++n == 3 )) && return 2; return 0 }
+---
+print a
+print b
+print a
+fc -AI other
+fc -WI third
+---
+OUT
+a
+b
+a
+ERR
+STATUS 0
+FILE other
+print a
+print b
+fc -AI other
+FILE third
+fc -WI third
+
+=== print -s in the hook and the next prompt
+zshaddhistory() { print -s "s ${1%$'\n'}"; return 0 }
+precmd() { print "pre $HISTCMD" }
+---
+print a
+unfunction zshaddhistory
+print b
+---
+OUT
+pre 1
+a
+pre 3
+pre 5
+b
+pre 6
+ERR
+STATUS 0
+FILE hist
+s print a
+print a
+s unfunction zshaddhistory
+unfunction zshaddhistory
+print b
+
+=== a hard error and a soft one in the hook
+zshaddhistory() { { : ${nosuch?bad} } always { TRY_BLOCK_ERROR=0 }; print on; : $((1/0)) }
+---
+print a
+---
+OUT
+on
+a
+ERR
+zshaddhistory: nosuch: bad
+zshaddhistory: division by zero
+STATUS 0
+
+=== a hard error that is cleared in the hook
+zshaddhistory() { { : ${nosuch?bad} } always { TRY_BLOCK_ERROR=0 }; print on; return 0 }
+---
+print a
+fc -l 1
+---
+OUT
+on
+a
+on
+    1  print a
+ERR
+zshaddhistory: nosuch: bad
+zshaddhistory: nosuch: bad
+STATUS 0
+FILE hist
+print a
+fc -l 1
+
+=== no hook: blank lines and spaces
+setopt histignorespace
+---
+print a
+ print b
+fc -l 1
+
+ print c
+   
+fc -l 1
+ print d
+	
+fc -l 1
+---
+OUT
+a
+b
+    1  print a
+c
+    1  print a
+    2  fc -l 1
+d
+    1  print a
+    2  fc -l 1
+    3  fc -l 1
+ERR
+STATUS 0
+FILE hist
+print a
+fc -l 1
+fc -l 1
+fc -l 1
+
+=== no hook: replays
+---
+print a
+print b
+fc -s 1
+fc -e - print
+fc -s a=no 1; print $HISTCMD
+print -r x$HISTCMD
+fc -s 1; print $HISTCMD; fc -l 1
+fc -l 1
+---
+OUT
+a
+b
+a
+a
+no
+8
+x9
+a
+11
+    1  print a
+    2  print b
+    3  fc -s 1
+    4  print a
+    5  fc -e - print
+    6  print a
+    7  fc -s a=no 1; print $HISTCMD
+    8  print no
+    9  print -r x$HISTCMD
+   10  fc -s 1; print $HISTCMD; fc -l 1
+    1  print a
+    2  print b
+    3  fc -s 1
+    4  print a
+    5  fc -e - print
+    6  print a
+    7  fc -s a=no 1; print $HISTCMD
+    8  print no
+    9  print -r x$HISTCMD
+   10  fc -s 1; print $HISTCMD; fc -l 1
+   11  print a
+ERR
+print a
+print a
+print no
+print a
+STATUS 0
+FILE hist
+print a
+print b
+fc -s 1
+print a
+fc -e - print
+print a
+fc -s a=no 1; print $HISTCMD
+print no
+print -r x$HISTCMD
+fc -s 1; print $HISTCMD; fc -l 1
+print a
+fc -l 1
+
+=== no hook: an edited event
+ed() { print -r -- 'print edited' >$1 }
+---
+print a
+fc -e ed 1
+fc -l 1
+---
+OUT
+a
+edited
+    1  print a
+    2  fc -e ed 1
+    3  print edited
+ERR
+print edited
+STATUS 0
+FILE hist
+print a
+fc -e ed 1
+print edited
+fc -l 1
+
+=== no hook: preexec text
+setopt histignorespace
+preexec() { print -r "<$1> $HISTCMD" }
+---
+print a
+ print b
+fc -l 1 >f; fc -p h2; print x
+print $HISTCMD
+fc -P
+print $HISTCMD
+---
+OUT
+<print a> 1
+a
+< print b> 2
+b
+<fc -l 1 >f; fc -p h2; print x> 2
+x
+<print $HISTCMD> 1
+1
+<fc -P> 2
+<print $HISTCMD> 3
+3
+ERR
+STATUS 0
+FILE f
+    1  print a
+FILE h2
+print $HISTCMD
+fc -P
+FILE hist
+print a
+fc -l 1 >f; fc -p h2; print x
+print $HISTCMD
+
+=== the example of the manual, with INC_APPEND_HISTORY
+setopt incappendhistory
+zshaddhistory() { print -sr -- ${1%%$'\n'}; fc -p .zsh_local_history }
+---
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+print b; print $HISTCMD
+fc -l 1
+---
+OUT
+a
+hist 100 100 2
+b
+3
+    1  print a
+    2  print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+    3  print b; print $HISTCMD
+ERR
+STATUS 0
+FILE .zsh_local_history
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+print b; print $HISTCMD
+fc -l 1
+FILE hist
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+print b; print $HISTCMD
+fc -l 1
+
+=== the example of the manual, with SHARE_HISTORY
+setopt sharehistory
+zshaddhistory() { print -sr -- ${1%%$'\n'}; fc -p .zsh_local_history }
+---
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+fc -l 1
+---
+OUT
+a
+hist 100 100 2
+    1  print a
+    2  print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+ERR
+STATUS 0
+FILE .zsh_local_history
+: T:0;print a
+: T:0;print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+: T:0;fc -l 1
+FILE hist
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+fc -l 1
+
+=== the example of the manual, with INC_APPEND_HISTORY_TIME
+setopt incappendhistorytime
+zshaddhistory() { print -sr -- ${1%%$'\n'}; fc -p .zsh_local_history }
+---
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+fc -l 1
+---
+OUT
+a
+hist 100 100 2
+    1  print a
+    2  print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+ERR
+STATUS 0
+FILE .zsh_local_history
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+fc -l 1
+FILE hist
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+fc -l 1
+
+=== the example of the manual, with neither
+zshaddhistory() { print -sr -- ${1%%$'\n'}; fc -p .zsh_local_history }
+---
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+fc -l 1
+---
+OUT
+a
+hist 100 100 2
+    1  print a
+    2  print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+ERR
+STATUS 0
+FILE hist
+print a
+print ${HISTFILE:t} $HISTSIZE $SAVEHIST $HISTCMD
+fc -l 1
+
+=== the other example of the manual
+zshaddhistory() {
+  emulate -L zsh
+  [[ $1 != ${~HISTORY_IGNORE} ]]
+}
+HISTORY_IGNORE='(print pass*|fc *)'
+---
+print a
+print password
+print $HISTCMD
+fc -l 1
+---
+OUT
+a
+password
+2
+    1  print a
+    2  print $HISTCMD
+ERR
+STATUS 0
+FILE hist
+print a
+print $HISTCMD
+
+=== print -s in the hook, and numbers
+zshaddhistory() { print -s "s ${1%$'\n'}"; print "n $HISTCMD"; [[ $1 != *no* ]] }
+preexec() { print -r "<$1>" }
+---
+print a
+print $HISTCMD
+print no; print $HISTCMD; fc -l
+print b $HISTCMD; fc -l
+fc -l 1
+---
+OUT
+n 1
+<>
+a
+n 3
+<>
+4
+n 5
+<>
+no
+6
+    1  s print a
+    2  print a
+    3  s print $HISTCMD
+    4  print $HISTCMD
+    5  s print no; print $HISTCMD; fc -l
+    6  print no; print $HISTCMD; fc -l
+n 6
+<print b $HISTCMD; fc -l>
+b 7
+    1  s print a
+    2  print a
+    3  s print $HISTCMD
+    4  print $HISTCMD
+    5  s print no; print $HISTCMD; fc -l
+    6  s print b $HISTCMD; fc -l
+n 8
+<>
+    1  s print a
+    2  print a
+    3  s print $HISTCMD
+    4  print $HISTCMD
+    5  s print no; print $HISTCMD; fc -l
+    6  s print b $HISTCMD; fc -l
+    7  print b $HISTCMD; fc -l
+    8  s fc -l 1
+    9  fc -l 1
+ERR
+STATUS 0
+FILE hist
+s print a
+print a
+s print $HISTCMD
+print $HISTCMD
+s print no; print $HISTCMD; fc -l
+s print b $HISTCMD; fc -l
+print b $HISTCMD; fc -l
+s fc -l 1
+fc -l 1
+
+=== wrong lines
+zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }
+---
+print a
+print ) x
+fi
+fi x
+print b ) c
+print st $?
+for x in
+do print; done; } more
+if true; then
+print )
+print no )
+print 'unfinished
+end' ) z
+((
+))
+) x
+print "$(print )"
+fc -l 1
+---
+OUT
+h $'print a\n' 0 0
+a
+h $'print ) x\n' 0 1
+h $'fi\n' 1 2
+h $'fi x\n' 1 2
+h $'print b ) c\n' 1 2
+h $'print st $?\n' 1 3
+st 1
+h $'for x in\ndo print; done; } more\n' 0 4
+h $'if true; then\nprint )\nprint no )\n' 1 5
+h $'print \'unfinished\nend\' ) z\n' 1 6
+h $'((\n))\n' 1 6
+h $') x\n' 1 7
+h $'print "$(print )"\n' 1 7
+
+h $'fc -l 1\n' 0 8
+    1  print a
+    2  print ) x
+    3  print b ) c
+    4  print st $?
+    5  for x in\ndo print; done; } more
+    6  print 'unfinished\nend' ) z
+    7  ((\n))
+    8  print "$(print )"
+ERR
+zsh: parse error near `)'
+zsh: parse error near `fi'
+zsh: parse error near `fi'
+zsh: parse error near `)'
+zsh: parse error near `}'
+zsh: parse error near `print'
+zsh: parse error near `)'
+zsh: parse error near `)'
+STATUS 0
+FILE hist
+print a
+print ) x
+print b ) c
+print st $?
+for x in\
+do print; done; } more
+print 'unfinished\
+end' ) z
+((\
+))
+print "$(print )"
+fc -l 1
+
+=== the end of the input without a newline
+zshaddhistory() { print -r -- "h ${(qqqq)1}"; return 0 }
+---
+print a
+print 'b
+---
+OUT
+h $'print a\n'
+a
+h $'print \'b\n'
+ERR
+zsh: unmatched '
+STATUS 1
+FILE hist
+print a
+print 'b
+
+=== HIST_NO_STORE with the hook
+setopt histnostore
+zshaddhistory() { print -r "hook <${1%$'\n'}>"; [[ $1 = *two* ]] && return 2; return 0 }
+---
+print a
+history
+fc -l 1; : two
+fc -l 1
+r
+fc -l 1
+---
+OUT
+hook <print a>
+a
+hook <history>
+    1  print a
+hook <fc -l 1; : two>
+    1  print a
+hook <fc -l 1>
+    1  print a
+hook <r>
+hook <print a>
+a
+hook <fc -l 1>
+    1  print a
+    2  print a
+ERR
+print a
+STATUS 0
+FILE hist
+print a
+print a
+
+=== HIST_ALLOW_CLOBBER and the hook
+setopt histallowclobber
+zshaddhistory() { print -r -- "h ${(qqqq)1}"; return 0 }
+---
+print a >f
+print b >>f; print -r -- "$(<f)"
+fc -l 1
+---
+OUT
+h $'print a >|f\n'
+h $'print b >>|f; print -r -- "$(<f)"\n'
+a
+b
+h $'fc -l 1\n'
+    1  print a >|f
+    2  print b >>|f; print -r -- "$(<f)"
+ERR
+STATUS 0
+FILE f
+a
+b
+FILE hist
+print a >|f
+print b >>|f; print -r -- "$(<f)"
+fc -l 1
+
+=== an interrupt by a signal and the next lines
+zshaddhistory() { print "hook $?"; [[ $1 = *stop* ]] && kill -INT $$; print after; return 0 }
+b() { print b }
+zshaddhistory_functions=(b)
+precmd() { print "pre $?" }
+---
+rt 5
+: stop
+: st $?
+print st $?
+fc -l 1
+---
+OUT
+pre 0
+hook 0
+after
+b
+pre 5
+hook 5
+pre 5
+hook 5
+after
+b
+pre 0
+hook 0
+after
+b
+st 0
+pre 0
+hook 0
+after
+b
+    1  rt 5
+    2  : st $?
+    3  print st $?
+pre 0
+ERR
+STATUS 0
+FILE hist
+rt 5
+\: st $?
+print st $?
+fc -l 1
+
+=== an interrupt by a signal after status 2
+zshaddhistory() { return 2 }
+b() { [[ $1 = *stop* ]] && kill -INT $$; print after }
+zshaddhistory_functions=(b)
+---
+rt 5
+print stop
+print st $?
+fc -l 1
+---
+OUT
+after
+after
+st 5
+after
+    1  rt 5
+    2  print stop
+    3  print st $?
+ERR
+STATUS 0
+
+=== an interrupt by a signal after status 0
+b() { [[ $1 = *stop* ]] && kill -INT $$; print after }
+c() { print c }
+zshaddhistory_functions=(b c)
+---
+print stop
+print st $?
+print stop
+!!
+fc -l 1
+---
+OUT
+after
+c
+st 0
+after
+c
+    1  print st $?
+ERR
+print stop
+STATUS 0
+FILE hist
+print st $?
+fc -l 1
+
+=== a trapped signal in the hook
+trap 'print trapped' INT
+zshaddhistory() { [[ $1 = *stop* ]] && kill -INT $$; print after; return 0 }
+---
+print stop
+print st $?
+fc -l 1
+---
+OUT
+trapped
+after
+stop
+after
+st 0
+after
+    1  print stop
+    2  print st $?
+ERR
+STATUS 0
+FILE hist
+print stop
+print st $?
+fc -l 1
+
+=== an array that changes between two functions
+precmd() { print p; precmd_functions=(c) }
+b() { print b }
+c() { print c }
+precmd_functions=(b)
+---
+print a
+---
+OUT
+p
+c
+a
+p
+c
+ERR
+STATUS 0
+FILE hist
+print a
+
+=== a line that an alias makes
+zshaddhistory() { [[ $1 != secret* ]] }
+alias secret='print hidden' s=secret
+---
+secret 1
+s 2
+fc -l 1
+---
+OUT
+hidden 1
+hidden 2
+    1  s 2
+ERR
+STATUS 0
+FILE hist
+s 2
+fc -l 1
+
+=== exit and return in functions of the hook
+zshaddhistory() { inner; return $? }
+inner() { return 2 }
+setopt incappendhistory
+---
+print a
+fc -l 1
+---
+OUT
+a
+    1  print a
+ERR
+STATUS 0
+
+=== the history is off
+unset HISTFILE; HISTSIZE=2 SAVEHIST=0
+zshaddhistory() { [[ $1 != *no* ]] }
+---
+print a
+print no
+print b
+print c
+fc -l 1
+---
+OUT
+a
+no
+b
+c
+    3  print c
+ERR
+STATUS 0
+
+=== an interrupt by a signal in preexec
+preexec() { print "hook $?"; [[ $1 = *stop* ]] && kill -INT $$; print after; return 0 }
+---
+rt 5
+print stop
+print st $?
+fc -l 1
+---
+OUT
+hook 0
+after
+hook 5
+hook 5
+after
+st 5
+hook 0
+after
+    1  rt 5
+    2  print stop
+    3  print st $?
+ERR
+STATUS 0
+FILE hist
+rt 5
+print stop
+print st $?
+fc -l 1

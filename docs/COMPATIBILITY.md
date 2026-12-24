@@ -136,6 +136,9 @@ These are zeta's own:
 - A redirection that fails is always reported. zsh says nothing when the error output of that command was redirected.
 - There is no restricted mode. `zeta -r`, `setopt restricted` and a program name that begins with `r` end the shell with
   a message, so that no shell only seems to be confined.
+- If the hook `zshaddhistory` itself runs `exit`, `fc -W` or `fc -A`, the newest line before it is written to the file too.
+  zsh leaves that one out. `^C` in the hook always keeps its line out of the history. In zsh the line can stay when the
+  hook was in a loop.
 - Very large results end with a message such as `brace expansion too large`, where zsh goes on until memory is used up.
   The limit for one expansion is 1 GiB. Functions may call each other 500 deep as in zsh, and up to 5000 deep with
   `FUNCNEST`.
@@ -146,7 +149,6 @@ What a user can meet. Each was tried in this version, except where the line says
 
 - `exec >file` inside a function, a sourced file or `eval` lets go of the old output only when that function, file or
   `eval` ends. Who reads that output through a pipe waits as long. At the top of a script it is let go at once.
-- The hook `zshaddhistory` is not called, so it cannot keep a line out of the history.
 - `(exit)` does not run the `zshexit` hook in the subshell. zsh does.
 - The line editor does not call the widgets `zle-keymap-select`, `zle-isearch-update`, `zle-isearch-exit` and
   `zle-history-line-set`.
