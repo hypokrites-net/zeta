@@ -6836,7 +6836,7 @@ impl Shell<'_> {
             let mut b = [0];
             if ahead.is_some() {
                 // A file is always ready. A trap may read from it too.
-                if self.polls_signals() && self.signal_ready() {
+                if self.interruptible() && self.signal_ready() {
                     drop(ahead.take());
                     self.pending_signals(fds);
                     if self.jump.is_some() {
@@ -6846,7 +6846,7 @@ impl Shell<'_> {
                 }
             } else if let Some(input) = input
                 && !buffered_line
-                && (self.polls_signals() || timeout.is_some())
+                && (self.interruptible() || timeout.is_some())
             {
                 if self.signal_ready() {
                     self.pending_signals(fds);

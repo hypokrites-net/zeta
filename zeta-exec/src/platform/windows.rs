@@ -2143,6 +2143,15 @@ impl Drop for Pty {
         }
     }
 }
+/// A process can inherit that it ignores ^C, say from a program that started
+/// it as a process group. An interactive shell and its commands never do.
+pub(crate) fn heed_interrupts() -> io::Result<()> {
+    // SAFETY: without a handler the call only clears that flag.
+    if unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 #[derive(Default)]
 pub(crate) struct SignalHandlers(u32);
 static CONSOLE_SIGNALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

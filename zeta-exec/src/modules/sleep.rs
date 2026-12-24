@@ -1,6 +1,6 @@
 // Follows zsh Src/Modules/sleep.c. See THIRD-PARTY-NOTICES.md.
 use super::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const NAME: &str = "zsh/sleep";
 pub(super) const FEATURES: &[&str] = &["b:sleep"];
@@ -69,8 +69,29 @@ impl Shell<'_> {
                 "sum of time intervals must be a non-negative number".into(),
             ));
         }
-        std::thread::sleep(Duration::try_from_secs_f64(sec).unwrap_or(Duration::MAX));
-        Ok(0)
+        let time = Duration::try_from_secs_f64(sec).unwrap_or(Duration::MAX);
+        if !self.interruptible() {
+            std::thread::sleep(time);
+            return Ok(0);
+        }
+        // A trap ends the wait as it ends nanosleep.
+        let start = Instant::now();
+        loop {
+            if self.signal_ready() {
+                let caught = self.pending_signals(fds).is_some();
+                if self.jump.is_some() {
+                    return Ok(self.last);
+                }
+                if caught {
+                    return Ok(1);
+                }
+            }
+            let left = time.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(0);
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
     }
 }
 
