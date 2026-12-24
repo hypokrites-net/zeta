@@ -277,7 +277,7 @@ fn the_key_is_made_once_and_shared() {
 
 #[tokio::test]
 async fn a_length_prefix_cut_off_is_a_frame_cut_off_not_a_clean_end() {
-    // The review of 2026-11-21 (item 26): one to three bytes of a length, then the end, was read as the other end
+    // One to three bytes of a length, then the end, was read as the other end
     // closing between frames.
     for cut in 1..4usize {
         let mut part = std::io::Cursor::new(5u32.to_be_bytes()[..cut].to_vec());

@@ -62,7 +62,7 @@ pub struct Case {
     files: &'static [(&'static str, Option<&'static str>)],
     /// What only the screen can tell: text that the second terminal shows.
     screen: &'static [&'static str],
-    /// zsh 5.9.3 answers otherwise, for a reason that docs/1.0-COMPAT.md gives.
+    /// zsh 5.9.3 answers otherwise, for a reason that docs/COMPATIBILITY.md gives.
     pub differs: bool,
 }
 

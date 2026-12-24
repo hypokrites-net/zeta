@@ -249,12 +249,12 @@ fn row6_problems(gaps: &str) -> Vec<String> {
 fn changelog_problems(log: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let Some(unreleased) = log.split("## Unreleased").nth(1) else {
-        problems.push("CHANGELOG.md has no Unreleased section".to_string());
+        problems.push("docs/1.0-CHANGELOG.md has no Unreleased section".to_string());
         return problems;
     };
     let section = unreleased.split("\n## ").next().unwrap_or(unreleased);
     if !section.contains("1.0-BUILTINS.md") {
-        problems.push("CHANGELOG.md Unreleased must name 1.0-BUILTINS.md".to_string());
+        problems.push("docs/1.0-CHANGELOG.md Unreleased must name 1.0-BUILTINS.md".to_string());
     }
     problems
 }
@@ -342,7 +342,7 @@ fn documents(test: &str) -> Option<Documents> {
         Ok(Documents {
             gaps: read("docs/1.0-GAPS.md")?,
             doc: read("docs/1.0-BUILTINS.md")?,
-            log: read("CHANGELOG.md")?,
+            log: read("docs/1.0-CHANGELOG.md")?,
         })
     };
     xtask::or_skip(test, all())

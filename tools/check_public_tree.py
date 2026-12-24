@@ -40,7 +40,9 @@ ALLOWED = [
     ("user name", r"liminal-net/(?:README\.md|LICENSE|Cargo\.toml)|THIRD-PARTY-NOTICES\.md", r"pcxmac"),
     ("name of an agent or another program", r"liminal-net/.*", r"Liminal"),
     # Homes of nobody in tests and examples.
-    ("home folder", r".*", r".*[/\\](?:me|you|user|ana|test|example|project)"),
+    ("home folder", r".*", r".*[/\\](?:me|you|user|ana|test|example|project(?:-area)?)"),
+    # Rows of a table in a script.
+    ("decision number", r"tools/whole/csv\.zsh", r"D[24]"),
 ]
 HASH = re.compile(r"(?<![0-9A-Za-z_#])[0-9a-f]{7,40}(?![0-9A-Za-z_])")
 # Commits of zsh that the texts name.
