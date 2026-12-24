@@ -1,3 +1,5 @@
+// Follows zsh Src/init.c (loop and source). Paul Falstad's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! Script files, startup files and sourced files, read command by command as
 //! zsh's loop() reads them. An alias, an option or a disabled word that one
 //! line sets counts for the next, and a syntax error ends the file after the

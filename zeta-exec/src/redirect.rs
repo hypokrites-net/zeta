@@ -1,4 +1,4 @@
-// Follows zsh Src/exec.c (addfd and multios). See LICENSE.md.
+// Follows zsh Src/exec.c (addfd and multios). See THIRD-PARTY-NOTICES.md.
 use crate::{
     Data, Fault, Result, Shell,
     params::Numeric,

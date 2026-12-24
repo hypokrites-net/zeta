@@ -1,5 +1,5 @@
 // Non-executing checks at the simple-command boundary follow Src/exec.c and
-// Src/subst.c. Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Src/subst.c. Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::*;
 
 /// Check statically known expansion errors without invoking a command,

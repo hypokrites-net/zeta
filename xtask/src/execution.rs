@@ -1,4 +1,4 @@
-// Follows zsh Test/ztst.zsh's %test status and stream records. See LICENSE.md.
+// Follows zsh Test/ztst.zsh's %test status and stream records. See THIRD-PARTY-NOTICES.md.
 use super::{build_bins, native, probe, runner};
 use std::{
     collections::BTreeMap,

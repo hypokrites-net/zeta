@@ -1,5 +1,5 @@
 // Stateful completion helpers follow Src/Zle/computil.c.
-// Copyright (c) 1999 Sven Wischnowsky. See LICENSE.md.
+// Copyright (c) 1999 Sven Wischnowsky. See THIRD-PARTY-NOTICES.md.
 mod arguments;
 use crate::*;
 use std::collections::{BTreeSet, VecDeque};

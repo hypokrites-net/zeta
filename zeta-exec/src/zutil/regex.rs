@@ -1,5 +1,5 @@
 // zregexparse grammar and matching semantics follow Src/Modules/zutil.c.
-// Copyright (c) 1999 Sven Wischnowsky. See LICENSE.md.
+// Copyright (c) 1999 Sven Wischnowsky. See THIRD-PARTY-NOTICES.md.
 use super::*;
 use pattern::{End, Flags, Pattern, Subject};
 

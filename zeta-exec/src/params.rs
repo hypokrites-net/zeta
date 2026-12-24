@@ -1,5 +1,5 @@
 // Follows zsh Src/params.c (parameter tables, local levels and getindex).
-// Paul Falstad's zsh notice applies. See LICENSE.md.
+// Paul Falstad's zsh notice applies. See THIRD-PARTY-NOTICES.md.
 use super::{subscript::Want, *};
 use std::ffi::OsString;
 

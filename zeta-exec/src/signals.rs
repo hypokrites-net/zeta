@@ -1,5 +1,5 @@
 // Trap dispatch follows Src/signals.c. Copyright (c) 1992-1997 Paul Falstad.
-// See LICENSE.md. Windows uses the Linux signal vocabulary at the shell boundary.
+// See THIRD-PARTY-NOTICES.md. Windows uses the Linux signal vocabulary at the shell boundary.
 use super::*;
 use std::sync::{
     Mutex,

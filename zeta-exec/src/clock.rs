@@ -1,5 +1,5 @@
 // Shell clock for sched, login checks and zprof. Production reads the host.
-// Tests install ManualClock. This file is original. See LICENSE.md.
+// Tests install ManualClock. This file is original. See THIRD-PARTY-NOTICES.md.
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

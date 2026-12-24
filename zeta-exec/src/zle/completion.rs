@@ -1,6 +1,6 @@
 // Completion parameters, compadd and insertion follow Src/Zle/complete.c,
 // compcore.c and compresult.c. Copyright (c) 1999 Sven Wischnowsky.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 use super::display::visible;
 use super::editor::Line;
 use super::listing::{

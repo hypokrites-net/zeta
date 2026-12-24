@@ -1,5 +1,5 @@
 // Linux resource limits follow Src/Builtins/rlimits.c.
-// Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::*;
 #[cfg(target_os = "linux")]
 use std::{ffi::OsString, os::unix::process::CommandExt, process::Command};

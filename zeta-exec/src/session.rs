@@ -1,3 +1,5 @@
+// Follows zsh Src/init.c and Src/input.c. Paul Falstad's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! Interactive input events. The caller owns the terminal and edit buffer.
 mod correction;
 #[cfg(test)]

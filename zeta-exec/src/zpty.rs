@@ -1,5 +1,5 @@
 // Follows Src/Modules/zpty.c. Copyright (c) 2000 Sven Wischnowsky.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use platform::{JobBackend, JobState};
 #[cfg(windows)]

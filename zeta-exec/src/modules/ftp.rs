@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/zftp.c. Peter Stephenson's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::{
     io::{BufRead, BufReader, IsTerminal, Read},

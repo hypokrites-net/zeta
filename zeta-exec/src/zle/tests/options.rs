@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: 0BSD
+// SPDX-License-Identifier: BSD-3-Clause
 //! What the options of the editor change. The expected lines and output are
 //! those of zsh 5.9.3 on a pseudoterminal, its attributes left out.
 use super::*;

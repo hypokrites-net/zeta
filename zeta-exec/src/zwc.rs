@@ -1,3 +1,5 @@
+// Follows zsh Src/parse.c (bin_zcompile and the dump files). Paul Falstad's
+// notice applies. See THIRD-PARTY-NOTICES.md.
 // zsh dump files contain two copies of the same programs, one for
 // each byte order. Offsets in the directory are in words, lengths in bytes.
 use super::*;

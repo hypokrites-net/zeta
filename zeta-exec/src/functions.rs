@@ -1,5 +1,5 @@
 // Function lookup and invocation follow zsh Src/builtin.c and Src/exec.c.
-// Paul Falstad's zsh notice applies. See LICENSE.md.
+// Paul Falstad's zsh notice applies. See THIRD-PARTY-NOTICES.md.
 use super::*;
 
 pub(super) struct FunctionSource {

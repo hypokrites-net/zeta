@@ -1,5 +1,5 @@
 // Core builtins follow zsh Src/builtin.c. Paul Falstad's notice applies.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use params::Numeric;
 #[cfg(unix)]

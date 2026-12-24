@@ -1,5 +1,5 @@
 // Follows zsh Src/exec.c (execlist, execpline, execpline2) and Src/jobs.c
-// (storepipestats). Paul Falstad's zsh notice applies; see LICENSE.md.
+// (storepipestats). Paul Falstad's zsh notice applies; see THIRD-PARTY-NOTICES.md.
 #[cfg(feature = "trace-keys")]
 mod keytrace;
 macro_rules! key_span {

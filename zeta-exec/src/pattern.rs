@@ -1,4 +1,4 @@
-//! Rust pattern implementation modelled on zsh Src/pattern.c. See LICENSE.md.
+//! Rust pattern implementation modelled on zsh Src/pattern.c. See THIRD-PARTY-NOTICES.md.
 use crate::{Data, Descriptors, Fault, Result, Runtime, Shell};
 use std::{
     collections::{HashMap, HashSet},

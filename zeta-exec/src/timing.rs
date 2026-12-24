@@ -1,5 +1,5 @@
 // TIMEFMT follows Src/jobs.c. Copyright (c) 1992-1997 Paul Falstad.
-// See LICENSE.md.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::fmt::Write as _;
 fn format_time(

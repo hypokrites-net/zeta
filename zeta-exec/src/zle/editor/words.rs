@@ -1,5 +1,5 @@
 // Word runs follow Src/Zle/zle_word.c. Text objects follow Src/Zle/textobjects.c.
-// Paul Falstad's and Oliver Kiddle's notices apply. See LICENSE.md.
+// Paul Falstad's and Oliver Kiddle's notices apply. See THIRD-PARTY-NOTICES.md.
 use super::{Editor, Range};
 
 // ZLE's word classification includes printable non-spacing characters.

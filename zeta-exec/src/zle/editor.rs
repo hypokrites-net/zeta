@@ -1,5 +1,5 @@
 // Editing, word motion, kill buffers and vi operators follow Src/Zle/zle_{misc,move,word,vi,utils}.c.
-// Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::undo::Change;
 use crate::{
     Data, Fault, Parameter, Result,

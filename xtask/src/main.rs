@@ -62,6 +62,7 @@ enum Oracle {
     Cases(PathBuf),
     Exec(Option<PathBuf>),
     ExecCorpus,
+    Notices,
     Suites { compare: bool, names: Vec<String> },
 }
 
@@ -82,6 +83,7 @@ impl Oracle {
             }
             [cmd, flag] if cmd == "bench" && flag == "--plugins" => Ok(Self::PluginBench),
             [cmd] if cmd == "bench" => Ok(Self::Bench),
+            [cmd] if cmd == "notices" => Ok(Self::Notices),
             [cmd] if cmd == "keybench" => Ok(Self::Keybench),
             [cmd] if cmd == "plugins" => Ok(Self::Plugins),
             [cmd, flag] if cmd == "plugins" && flag == "--zshrc" => {
@@ -104,7 +106,7 @@ impl Oracle {
                 Ok(Self::Cases(path.into()))
             }
             _ => Err(io::Error::other(
-                "usage: cargo run -p xtask -- {bench [--plugins] | keybench | plugins [--zshrc [--oracle]] | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
+                "usage: cargo run -p xtask -- {notices | bench [--plugins] | keybench | plugins [--zshrc [--oracle]] | exec-corpus | oracle [--exec] [--cases FILE] | {exec-corpus | oracle --exec} --suites all|SUITE,...}",
             )),
         }
     }
@@ -141,6 +143,9 @@ fn oracle(mode: Oracle) -> io::Result<bool> {
         Oracle::PluginStartup { compare } => return plugins::startup::run(*compare),
         Oracle::PluginBench => return plugins::startup::bench(),
         Oracle::Bench => return operator_bench::run(),
+        Oracle::Notices => {
+            return xtask::notices::write(xtask::workspace_root()).map(|()| true);
+        }
         Oracle::Keybench => return keybench::run(),
         Oracle::Upstream => corpus()?,
         Oracle::Cases(path) => case_chunks(&path.to_string_lossy(), &fs::read(path)?),

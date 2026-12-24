@@ -1,5 +1,5 @@
 // Job selection, events and printing follow Src/jobs.c.
-// Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::*;
 use platform::{Foreground, JobBackend, JobState};
 use std::{

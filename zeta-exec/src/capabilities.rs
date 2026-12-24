@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/cap.c. Andrew Main's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 
 impl Shell<'_> {

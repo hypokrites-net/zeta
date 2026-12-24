@@ -1,4 +1,4 @@
-// Event, word and modifier parsing follows zsh Src/hist.c. See LICENSE.md.
+// Event, word and modifier parsing follows zsh Src/hist.c. See THIRD-PARTY-NOTICES.md.
 use super::{Entry, History, file::Cursor, words};
 use std::{
     borrow::Cow,

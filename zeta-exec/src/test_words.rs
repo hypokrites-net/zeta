@@ -1,5 +1,5 @@
 //! How `test` and `[` read their words: testlex in Src/builtin.c and the
-//! functions around par_cond in Src/parse.c. See LICENSE.md.
+//! functions around par_cond in Src/parse.c. See THIRD-PARTY-NOTICES.md.
 use super::{Fault, Result};
 
 /// One test, or tests that `-a`, `-o` and `!` put together.

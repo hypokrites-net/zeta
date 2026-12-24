@@ -1,5 +1,5 @@
 // Public interfaces of zsh's parameter, system, datetime, mathfunc and
-// langinfo modules. The per-file upstream notices are in LICENSE.md.
+// langinfo modules. The per-file upstream notices are in THIRD-PARTY-NOTICES.md.
 use super::*;
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-// Follows zsh Src/parse.c (par_if, par_for, par_while, par_repeat, par_case); zsh's licence applies, see LICENSE.md.
+// Follows zsh Src/parse.c (par_if, par_for, par_while, par_repeat, par_case); zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::borrow::Cow;
 

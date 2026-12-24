@@ -1,3 +1,5 @@
+// Follows zsh Src/Zle/computil.c. Sven Wischnowsky's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 use super::{Specs, split_spec, unescape_spec};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
