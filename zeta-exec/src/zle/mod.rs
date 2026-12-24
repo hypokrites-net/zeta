@@ -898,8 +898,12 @@ impl Shell<'_> {
         run: impl FnOnce(&mut Prompt<'_>) -> T,
     ) -> T {
         let home = self.setting("HOME", "");
-        let login = self.setting("USERNAME", "");
-        let user = self.setting("USER", &login);
+        // %n names the account, whatever USER says.
+        let user = self
+            .username()
+            .map(|name| String::from_utf8_lossy(&name).into_owned())
+            .or_else(|| crate::platform::id_name(self.identity("UID"), false))
+            .unwrap_or_else(|| self.setting("USER", ""));
         let computer = self.setting("COMPUTERNAME", "");
         let host = self.setting("HOST", &host_name(&computer));
         let level = self.setting("SHLVL", "1").parse().unwrap_or(1);
@@ -908,7 +912,10 @@ impl Shell<'_> {
             _ => vec![],
         };
         let tty = self.setting("TTY", "");
-        let zone = crate::modules::fixed_zone(self.setting("TZ", "").as_bytes());
+        // Without TZ the time is the computer's own, with an empty one it is UTC.
+        let zone = self
+            .get("TZ")
+            .and_then(|value| crate::modules::fixed_zone(&value.scalar()));
         let nearcolor = self.nearcolor_mode();
         let hlgroups = self.modules.available('p', ".zle.hlgroups");
         let cwd = crate::word::directory_bytes(&self.cwd);
