@@ -208,11 +208,11 @@ mod tests {
             options(&text),
             crate::builtins::OPTION_NAMES.len() + 12 + zeta_and_special
         );
-        // Each name and letter that is listed is taken.
+        // zeta takes each name that is listed, and what a letter stands for.
         for line in text.split_once("Named options:").unwrap().1.lines() {
-            if let Some(name) = line.strip_prefix("  --") {
-                let name = name.split(' ').next().unwrap();
-                assert_ne!(option_support(name), OptionSupport::Unknown, "{name}");
+            for name in line.split("--").skip(1) {
+                let name = name.split(' ').next().unwrap().replace('-', "");
+                assert_ne!(option_support(&name), OptionSupport::Unknown, "{line}");
             }
         }
         assert!(usage("sh", Some("sh")).contains("\n  -f    equivalent to --no-glob\n"));
