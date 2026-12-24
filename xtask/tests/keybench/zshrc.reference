@@ -18,7 +18,7 @@ unsetopt flow_control
 
 # ---- PATH and fpath ------------------------------------------------------
 typeset -U path fpath
-fpath=("$ZSH_FORKS/zsh-completions/src" $fpath)
+fpath=("$ZETA_PLUGIN_DIR/zsh-completions/src" $fpath)
 
 # ---- completion ----------------------------------------------------------
 autoload -Uz compinit && compinit -d "$ZDOT/.zcompdump"
@@ -68,13 +68,13 @@ PROMPT='%B%F{green}%n@%m%f%b %F{blue}%~%f${vcs_info_msg_0_} %(?.%F{green}.%F{red
 RPROMPT='%(?..%F{red}[%?]%f)'
 
 # ---- plugins -------------------------------------------------------------
-if [[ -r $ZSH_FORKS/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
-  source "$ZSH_FORKS/zsh-autosuggestions/zsh-autosuggestions.zsh"
+if [[ -r $ZETA_PLUGIN_DIR/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
+  source "$ZETA_PLUGIN_DIR/zsh-autosuggestions/zsh-autosuggestions.zsh"
   ZSH_AUTOSUGGEST_STRATEGY=(history completion)
 fi
 
-if [[ -r $ZSH_FORKS/zsh-history-substring-search/zsh-history-substring-search.zsh ]]; then
-  source "$ZSH_FORKS/zsh-history-substring-search/zsh-history-substring-search.zsh"
+if [[ -r $ZETA_PLUGIN_DIR/zsh-history-substring-search/zsh-history-substring-search.zsh ]]; then
+  source "$ZETA_PLUGIN_DIR/zsh-history-substring-search/zsh-history-substring-search.zsh"
   bindkey '^[[A' history-substring-search-up
   bindkey '^[[B' history-substring-search-down
   bindkey '^[OA' history-substring-search-up
@@ -90,17 +90,17 @@ fi
 _pl_python=${commands[python3]:-python}
 [[ $_pl_python == */WindowsApps/* && -n ${commands[python]} ]] && _pl_python=${commands[python]}
 _pl_py()     { "$_pl_python" "$@"; }
-_pl_config() { _pl_py "$ZSH_FORKS/powerline/scripts/powerline-config" "$@"; }
-_pl_render() { _pl_py "$ZSH_FORKS/powerline/scripts/powerline-render" "$@"; }
-if [[ -z $NO_POWERLINE && -r $ZSH_FORKS/powerline/powerline/bindings/zsh/powerline.zsh ]] &&
-   PYTHONPATH="$ZSH_FORKS/powerline" _pl_render shell left >/dev/null 2>&1; then
-  export PYTHONPATH="$ZSH_FORKS/powerline${PYTHONPATH:+:$PYTHONPATH}"
+_pl_config() { _pl_py "$ZETA_PLUGIN_DIR/powerline/scripts/powerline-config" "$@"; }
+_pl_render() { _pl_py "$ZETA_PLUGIN_DIR/powerline/scripts/powerline-render" "$@"; }
+if [[ -z $NO_POWERLINE && -r $ZETA_PLUGIN_DIR/powerline/powerline/bindings/zsh/powerline.zsh ]] &&
+   PYTHONPATH="$ZETA_PLUGIN_DIR/powerline" _pl_render shell left >/dev/null 2>&1; then
+  export PYTHONPATH="$ZETA_PLUGIN_DIR/powerline${PYTHONPATH:+:$PYTHONPATH}"
   POWERLINE_CONFIG_COMMAND=_pl_config
   POWERLINE_COMMAND=_pl_render
-  source "$ZSH_FORKS/powerline/powerline/bindings/zsh/powerline.zsh"
+  source "$ZETA_PLUGIN_DIR/powerline/powerline/bindings/zsh/powerline.zsh"
 fi
 
 # zsh-syntax-highlighting must be sourced last.
-if [[ -r $ZSH_FORKS/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
-  source "$ZSH_FORKS/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
+if [[ -r $ZETA_PLUGIN_DIR/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+  source "$ZETA_PLUGIN_DIR/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh"
 fi

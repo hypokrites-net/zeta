@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          repository: pcxmac-dev/zsh
+          repository: zsh-users/zsh
           ref: a37653f18db2cc0cc05378b3d6d21d95bcd6f7de
           path: upstream
       # The Windows workspace is on D:, where BUILTIN\Users may add files to

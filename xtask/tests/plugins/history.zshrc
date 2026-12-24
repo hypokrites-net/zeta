@@ -1,4 +1,4 @@
-source "$ZSH_FORKS/zsh-history-substring-search/zsh-history-substring-search.plugin.zsh" || exit 1
+source "$ZETA_PLUGIN_DIR/zsh-history-substring-search/zsh-history-substring-search.plugin.zsh" || exit 1
 print -s 'echo needle first'
 print -s 'echo needle second'
 print -s 'echo unrelated'

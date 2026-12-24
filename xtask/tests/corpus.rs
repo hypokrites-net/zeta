@@ -4,6 +4,9 @@ use zeta_parse::{Options, decode_source, parse, parse_with};
 
 #[test]
 fn upstream_chunks() {
+    let Some(chunks) = xtask::or_skip("upstream_chunks", corpus()) else {
+        return;
+    };
     let mut expected = BTreeMap::new();
     for line in include_str!("expectations.tsv")
         .lines()
@@ -16,7 +19,6 @@ fn upstream_chunks() {
         assert!(!fields.next().unwrap().is_empty(), "{id} needs a reason");
         assert!(expected.insert(id, kind).is_none(), "duplicate {id}");
     }
-    let chunks = corpus().unwrap();
     let mut errors = vec![];
     let (mut positives, mut defaults, mut suite, mut negatives) = (0, 0, 0, 0);
     for chunk in &chunks {

@@ -1,9 +1,11 @@
-// Follows zsh Test/ztst.zsh (ZTST_getline and ZTST_getchunk); zsh's licence applies, see LICENSE.md.
-pub mod builtins;
+// Follows zsh Test/ztst.zsh (ZTST_getline and ZTST_getchunk); zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 pub mod notices;
 use std::{
-    env, fs, io,
+    collections::BTreeSet,
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 /// The folder that holds the workspace.
@@ -90,18 +92,58 @@ pub fn case_chunks(name: &str, input: &[u8]) -> Vec<Chunk> {
     chunks
 }
 
-pub fn test_dir() -> PathBuf {
-    if let Some(dir) = env::var_os("ZETA_ZSH_TEST_DIR") {
-        return dir.into();
+/// The folder an environment variable names, which docs/TESTING.md explains.
+fn outside(variable: &str, holds: &str) -> io::Result<PathBuf> {
+    match env::var_os(variable).filter(|dir| !dir.is_empty()) {
+        Some(dir) if Path::new(&dir).is_dir() => Ok(dir.into()),
+        Some(dir) => Err(io::Error::other(format!(
+            "{variable}: no folder {}",
+            Path::new(&dir).display()
+        ))),
+        None => Err(io::Error::other(format!(
+            "{variable} is not set: it names {holds} (docs/TESTING.md)"
+        ))),
     }
-    // The dispatch worktree sits one level below the Liminal source root.
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../zsh-forks/zsh/Test")
 }
+
+/// zsh's own tests, the folder `Test` of its source tree.
+pub fn test_dir() -> io::Result<PathBuf> {
+    outside("ZETA_ZSH_TEST_DIR", "the folder Test of a zsh source tree")
+}
+
+/// The folder that holds the checkouts of zsh plugins.
+pub fn plugin_dir() -> io::Result<PathBuf> {
+    outside(
+        "ZETA_PLUGIN_DIR",
+        "the folder with the checkouts of zsh plugins",
+    )
+}
+
+/// For a test that needs an outside folder: the folder, or `None` and one
+/// line that says why the test did not run. The line goes past the capture
+/// of the test runner, which hides what passing tests print.
+pub fn or_skip<T>(test: &str, needed: io::Result<T>) -> Option<T> {
+    // A test may ask more than once.
+    static TOLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let why = match needed {
+        Ok(found) => return Some(found),
+        Err(why) => why,
+    };
+    if TOLD.lock().is_ok_and(|mut told| told.insert(test.into())) {
+        let _ = writeln!(io::stderr(), "{}", skip_line(test, &why));
+    }
+    None
+}
+
+fn skip_line(test: &str, why: &io::Error) -> String {
+    format!("skipped {test}: {why}")
+}
+
 /// The Test directory as zeta reads it from ZETA_ZSH_TEST_DIR. zeta refuses
 /// an fpath root with `..` components, and on Unix `path::absolute` keeps
-/// them, so the default dispatch path is resolved there.
+/// them, so the path is resolved there.
 pub fn shell_test_dir() -> io::Result<PathBuf> {
-    shell_dir(&test_dir())
+    shell_dir(&test_dir()?)
 }
 fn shell_dir(dir: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
@@ -111,12 +153,7 @@ fn shell_dir(dir: &Path) -> io::Result<PathBuf> {
 }
 pub fn suite_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = vec![];
-    for entry in fs::read_dir(dir).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            "set ZETA_ZSH_TEST_DIR to the fork's Test directory",
-        )
-    })? {
+    for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "ztst") && path.is_file() {
             files.push(path)
@@ -131,7 +168,7 @@ pub fn suite_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
 
 pub fn corpus() -> io::Result<Vec<Chunk>> {
     let mut all = vec![];
-    for file in suite_files(&test_dir())? {
+    for file in suite_files(&test_dir()?)? {
         let name = file.file_name().unwrap().to_string_lossy();
         all.extend(chunks(&name, &fs::read(&file)?))
     }
@@ -187,6 +224,20 @@ mod tests {
         let script = include_str!("../../tools/install-zsh-functions.sh");
         assert!(script.contains(zeta_exec::ZSH_VERSION));
         assert!(!script.contains(zeta_exec::PUBLIC_BUILD));
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_skips_a_test_with_one_line() {
+        let name = "ZETA_NO_SUCH_VARIABLE";
+        let missing = outside(name, "a folder").unwrap_err();
+        assert_eq!(
+            skip_line("a_test", &missing),
+            "skipped a_test: ZETA_NO_SUCH_VARIABLE is not set: it names a folder (docs/TESTING.md)"
+        );
+        assert!(or_skip("an example", outside(name, "a folder")).is_none());
+        assert_eq!(or_skip("an example", Ok(1)), Some(1));
+        // The folder of the package stands for one that is there.
+        assert!(outside("CARGO_MANIFEST_DIR", "a folder").is_ok());
     }
 
     #[test]

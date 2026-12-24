@@ -1,6 +1,6 @@
 use super::*;
 
-// zsh 5.9.3 with the fork's compaudit, modes 0700, 0755, 0777 and 0770,
+// zsh 5.9.3 with its compaudit, modes 0700, 0755, 0777 and 0770,
 // and no private group named after the user. No external utilities here.
 #[test]
 fn completion_audit_keeps_private_and_packaged_directories() {
@@ -17,19 +17,15 @@ fn completion_audit_keeps_private_and_packaged_directories() {
     );
     let lib = root.join("box/share/zeta/5.9.3/functions");
     fs::create_dir_all(&lib).unwrap();
-    let completion = xtask::test_dir().parent().unwrap().join("Completion");
+    let functions = xtask::workspace_root().join("functions");
     for name in [
         "compaudit",
         "compinit",
         "compdump",
         "compinstall",
-        "Base/Core/_main_complete",
+        "_main_complete",
     ] {
-        fs::copy(
-            completion.join(name),
-            lib.join(std::path::Path::new(name).file_name().unwrap()),
-        )
-        .unwrap();
+        fs::copy(functions.join(name), lib.join(name)).unwrap();
     }
     p.session.shell.startup_files(&mut p.fds, root).unwrap();
     assert_eq!(

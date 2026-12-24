@@ -2,7 +2,7 @@
 # Keep it small: only what scripts need too.
 
 # Where the zsh plugin forks live (zsh-users forks + powerline).
-export ZSH_FORKS="${ZSH_FORKS:-$HOME/zsh-forks}"
+export ZETA_PLUGIN_DIR="${ZETA_PLUGIN_DIR:-$HOME/zsh-forks}"
 
 # User-local programs first, no duplicates.
 typeset -U path PATH
