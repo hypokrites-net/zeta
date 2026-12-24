@@ -1,4 +1,4 @@
-// Follows zsh Src/parse.c; zsh's licence applies, see LICENSE.md.
+// Follows zsh Src/parse.c; zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 use zeta_lex::heredoc::HereDoc;
 
 #[derive(Debug, PartialEq, Eq)]

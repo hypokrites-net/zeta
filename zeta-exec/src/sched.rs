@@ -1,6 +1,6 @@
 // zsh/sched. Times follow zshmodules(1): +HH:MM[:SS], HH:MM[:SS], +seconds
 // and epoch seconds. Events run from the precmd hook, before the prompt.
-// This file is original. See LICENSE.md.
+// This file is original. See THIRD-PARTY-NOTICES.md.
 use std::io::Write;
 
 use super::*;

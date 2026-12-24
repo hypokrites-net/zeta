@@ -1,3 +1,5 @@
+// Follows zsh Src/Zle/compctl.c. Paul Falstad's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! Command-specific completion rules shared by ordinary ZLE and compcall.
 use super::*;
 

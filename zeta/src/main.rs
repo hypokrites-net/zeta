@@ -137,15 +137,21 @@ fn run(
                 writeln!(stdout, "{}", path.display()).map_err(|e| (1, e.to_string()))?;
                 return Ok(0);
             }
+            Some("--help") => {
+                let name = argv0.to_string_lossy();
+                let usage = zeta_exec::compat::usage(&name, startup.emulation);
+                stdout
+                    .write_all(usage.as_bytes())
+                    .map_err(|e| (1, e.to_string()))?;
+                return Ok(0);
+            }
             // Like zsh, a release shows no patch level here.
             Some("--version") => {
-                let class = zeta_exec::parity_label(zeta_exec::parity_policy());
                 writeln!(
                     stdout,
-                    "zsh {} (zeta {} {} {}-{})",
+                    "zsh {} (zeta {} {}-{})",
                     zeta_exec::ZSH_VERSION,
                     zeta_exec::PUBLIC_BUILD,
-                    class,
                     env::consts::ARCH,
                     env::consts::OS
                 )
@@ -532,25 +538,24 @@ mod tests {
     #[test]
     fn version_banner_uses_the_public_build_and_keeps_compatibility_names() {
         let banner = check(&["-f", "--version"], b")").unwrap();
-        let class = zeta_exec::parity_label(zeta_exec::parity_policy());
         assert_eq!(
             banner,
             format!(
-                "zsh {} (zeta {} {} {}-{})\n",
-                zeta_exec::ZSH_VERSION,
-                zeta_exec::PUBLIC_BUILD,
-                class,
+                "zsh 5.9.3 (zeta 1.0.0a {}-{})\n",
                 env::consts::ARCH,
                 env::consts::OS
             )
         );
-        assert_eq!(zeta_exec::PUBLIC_BUILD, "0.1.1.0");
-        assert_eq!(
-            zeta_exec::parity_policy(),
-            zeta_exec::ReleaseClass::Development
-        );
-        assert_eq!(zeta_exec::ZSH_VERSION, "5.9.3");
-        assert_eq!(zeta_exec::ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
+    }
+    #[test]
+    fn help_prints_the_usage_and_runs_nothing() {
+        let usage = check(&["-f", "--help", "-c", "exit 3"], b"").unwrap();
+        assert!(usage.starts_with("Usage: zeta [<options>]"), "{usage}");
+        assert_eq!(usage, zeta_exec::compat::usage("zeta", None));
+        let sh = check(&["--emulate", "sh", "--help"], b"").unwrap();
+        assert_eq!(sh, zeta_exec::compat::usage("zeta", Some("sh")));
+        // Behind the command string it is an argument of the script.
+        assert_eq!(check(&["-fnc", "true", "--help"], b""), Ok(String::new()));
     }
     #[test]
     fn login_flag_combines_with_fast_start_and_command() {

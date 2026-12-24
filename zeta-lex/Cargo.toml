@@ -1,9 +1,12 @@
 [package]
 name = "zeta-lex"
+description = "zeta's lexer: words, quotes, substitutions and here-documents of the zsh language"
 edition.workspace = true
 version.workspace = true
-license-file.workspace = true
-exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true

@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/files.c. Andrew Main's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! zsh/files. All operands resolve against the shell's working directory.
 use crate::{Descriptors, Fault, Result, Shell, fpath, platform, system_text, word};
 use std::{

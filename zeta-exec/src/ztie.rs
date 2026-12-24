@@ -29,6 +29,19 @@ fn field(input: &mut &[u8]) -> Result<Vec<u8>> {
     Ok(value.to_vec())
 }
 
+/// Whether a file starts with one of GDBM's magic numbers (gdbmconst.h), in
+/// either byte order.
+fn gdbm(bytes: &[u8]) -> bool {
+    bytes.first_chunk::<4>().is_some_and(|magic| {
+        [u32::from_le_bytes(*magic), u32::from_be_bytes(*magic)]
+            .iter()
+            .any(|magic| {
+                // The older format, 32 and 64 bits, and both with a counter.
+                matches!(magic, 0x1357_9acd..=0x1357_9ad1)
+            })
+    })
+}
+
 impl Database {
     pub(super) fn read(&self) -> Result<Data> {
         let mut bytes = Vec::new();
@@ -40,7 +53,16 @@ impl Database {
             if bytes.len() > LIMIT {
                 return Err(invalid());
             }
-            let mut input = bytes.strip_prefix(MAGIC).ok_or_else(invalid)?;
+            let mut input = match bytes.strip_prefix(MAGIC) {
+                Some(input) => input,
+                None if gdbm(&bytes) => {
+                    return Err(Fault::error(format!(
+                        "{}: a GDBM file; zeta keeps databases in a format of its own",
+                        self.path.display()
+                    )));
+                }
+                None => return Err(invalid()),
+            };
             while !input.is_empty() {
                 let key = field(&mut input)?;
                 let value = field(&mut input)?;

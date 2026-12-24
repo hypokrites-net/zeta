@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/tcp.c and Src/Modules/socket.c. Peter Stephenson's
+// notices apply. See THIRD-PARTY-NOTICES.md.
 use super::*;
 use platform::socket;
 use std::{fs::File, net::SocketAddr};

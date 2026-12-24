@@ -1,5 +1,5 @@
 // Longest binding, pushback and KEYTIMEOUT follow Src/Zle/zle_keymap.c.
-// Copyright (c) 1992-1997 Paul Falstad. See LICENSE.md.
+// Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::{
     keymap::{Binding, Map},
     terminal::{Input, Terminal},

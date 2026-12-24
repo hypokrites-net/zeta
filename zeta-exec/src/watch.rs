@@ -1,6 +1,6 @@
 // zsh/watch: the log builtin and the watch, WATCH, WATCHFMT and LOGCHECK
 // parameters. Behaviour follows zshmodules(1) and zshparam(1). This file is
-// original. See LICENSE.md.
+// original. See THIRD-PARTY-NOTICES.md.
 use std::io::Write;
 #[cfg(test)]
 use std::sync::Arc;

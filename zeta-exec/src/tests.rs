@@ -4328,7 +4328,11 @@ fn local_options_associations_shadow_the_live_table_until_return() {
 
 #[test]
 fn upstream_d06_and_d07_pattern_searches() {
-    let source = fs::read_to_string(xtask::test_dir().join("D06subscript.ztst")).unwrap();
+    let name = "upstream_d06_and_d07_pattern_searches";
+    let Some(tests) = xtask::or_skip(name, xtask::test_dir()) else {
+        return;
+    };
+    let source = fs::read_to_string(tests.join("D06subscript.ztst")).unwrap();
     let prep = source
         .split_once("%prep")
         .unwrap()
@@ -4346,7 +4350,7 @@ fn upstream_d06_and_d07_pattern_searches() {
             "Array pattern subscripts",
         ],
     );
-    let source = fs::read_to_string(xtask::test_dir().join("D07multibyte.ztst")).unwrap();
+    let source = fs::read_to_string(tests.join("D07multibyte.ztst")).unwrap();
     check_literal_cases(
         &source,
         "setopt multibyte extendedglob; a=ténébreux",
@@ -4367,6 +4371,10 @@ fn upstream_d06_and_d07_pattern_searches() {
 // are handled here. Error cases use the diagnostic assertions above.
 #[test]
 fn upstream_a06_and_d04_assignments() {
+    let name = "upstream_a06_and_d04_assignments";
+    let Some(tests) = xtask::or_skip(name, xtask::test_dir()) else {
+        return;
+    };
     for (suite, titles) in [
         (
             "A06assign.ztst",
@@ -4380,7 +4388,7 @@ fn upstream_a06_and_d04_assignments() {
         ),
         ("D04parameter.ztst", &["::= respects expansion flags"][..]),
     ] {
-        let source = fs::read_to_string(xtask::test_dir().join(suite)).unwrap();
+        let source = fs::read_to_string(tests.join(suite)).unwrap();
         check_literal_cases(&source, "", titles);
     }
 }
@@ -4388,7 +4396,12 @@ fn upstream_a06_and_d04_assignments() {
 // Literal records shared by zsh 5.9 and the fork. Run these without the
 // external suite driver so a failure in an earlier case can't hide them.
 fn d04_cases(titles: &[&str]) {
-    let source = fs::read_to_string(xtask::test_dir().join("D04parameter.ztst")).unwrap();
+    let name = std::thread::current();
+    let name = name.name().unwrap_or("a test of D04parameter");
+    let Some(tests) = xtask::or_skip(name, xtask::test_dir()) else {
+        return;
+    };
+    let source = fs::read_to_string(tests.join("D04parameter.ztst")).unwrap();
     check_literal_cases(&source, "", titles);
 }
 
@@ -5693,9 +5706,14 @@ fn zeta_version_is_the_one_public_build() {
         out,
         format!("zsh {PUBLIC_BUILD} {ZSH_VERSION} {ZSH_PATCHLEVEL}\n")
     );
-    assert_eq!(PUBLIC_BUILD, "0.1.1.0");
-    assert_ne!(PUBLIC_BUILD, env!("CARGO_PKG_VERSION"));
-    assert_eq!(parity_policy(), ReleaseClass::Development);
+    assert_eq!(PUBLIC_BUILD, "1.0.0a");
+    let functions = xtask::workspace_root().join("functions");
+    let (_, out, err) = eval(&format!(
+        "fpath=('{}'); autoload -Uz is-at-least
+        for v in 1.0.0a 1.0 0.1.1.0 1.0.0b 1.1; do is-at-least $v $ZETA_VERSION; print -n $?; done",
+        functions.display()
+    ));
+    assert_eq!((out.as_str(), err.as_str()), ("00011", ""));
     assert_eq!(ZSH_VERSION, "5.9.3");
     assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
 }

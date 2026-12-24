@@ -1,13 +1,17 @@
-// Locate the installed zsh library, or the uninstalled Functions and Completion trees.
+// Locate zsh's shell functions: those that come with zeta, those of an
+// installed zsh, or the Functions and Completion trees of zsh's source.
 use super::{Data, Parameter};
 use std::{
     collections::HashSet,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// The `FPATH` of a shell that was given none. The search takes some 200
@@ -18,12 +22,23 @@ pub(super) struct Preset {
     /// `ZETA_ZSH_TEST_DIR`. Without it, those of this process.
     origin: Option<[OsString; 2]>,
     found: OnceLock<Found>,
+    /// Whether the person at the prompt was told of a refused folder.
+    told: AtomicBool,
 }
 
 struct Found {
     name: String,
     parameter: Arc<Parameter>,
     dirs: HashSet<PathBuf>,
+    refused: Option<Refused>,
+}
+
+/// A folder with functions that the search passed over, for others than the
+/// user could change what is in it.
+#[derive(Debug, PartialEq, Eq)]
+struct Refused {
+    folder: PathBuf,
+    reason: String,
 }
 
 impl Preset {
@@ -43,17 +58,15 @@ impl Preset {
 
     fn found(&self) -> &Found {
         self.found.get_or_init(|| {
-            let value = match &self.origin {
+            let (value, refused) = match &self.origin {
                 None => discover(),
-                Some([path, test_dir]) => discover_with(
-                    env::current_exe().ok().as_deref(),
-                    Some(path),
-                    Some(test_dir),
-                    None,
-                ),
+                Some([path, test_dir]) => {
+                    search(program().as_deref(), Some(path), Some(test_dir), None)
+                }
             };
             Found {
                 name: "FPATH".into(),
+                refused,
                 dirs: if value.is_empty() {
                     HashSet::new()
                 } else {
@@ -69,6 +82,12 @@ impl Preset {
 
     pub(super) fn searched(&self) -> bool {
         self.found.get().is_some()
+    }
+
+    /// The refused folder, once and only after a search.
+    fn untold(&self) -> Option<&Refused> {
+        let refused = self.found.get()?.refused.as_ref()?;
+        (!self.told.swap(true, Ordering::Relaxed)).then_some(refused)
     }
 
     pub(super) fn parameter(&self) -> (&String, &Arc<Parameter>) {
@@ -124,8 +143,11 @@ impl PartialEq for Automatic {
     }
 }
 
+fn trusted_owner(owner: u32) -> bool {
+    owner == 0 || owner == super::platform::identity("EUID")
+}
 fn trusted(owner: u32, mode: u32) -> bool {
-    (owner == 0 || owner == super::platform::identity("EUID")) && mode & 0o022 == 0
+    trusted_owner(owner) && mode & 0o022 == 0
 }
 pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
@@ -144,19 +166,57 @@ fn trusted_dir(path: &Path) -> bool {
     directory_trust(path, false)
 }
 fn directory_trust(path: &Path, ancestor: bool) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| {
-        if !meta.is_dir() || linked(&meta) {
-            return false;
-        }
-        #[cfg(windows)]
-        if ancestor {
-            return super::platform::ancestor_access(path)
-                .is_ok_and(|(owner, _, mode)| trusted(owner, mode));
-        }
-        #[cfg(unix)]
+    distrust(path, ancestor).is_none()
+}
+/// Why a folder is not trusted. Of a folder above, only what could replace
+/// the one below counts.
+fn distrust(path: &Path, ancestor: bool) -> Option<&'static str> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Some("cannot be looked at");
+    };
+    if linked(&meta) {
+        return Some("is a link");
+    }
+    if !meta.is_dir() {
+        return Some("is not a folder");
+    }
+    #[cfg(windows)]
+    let access = if ancestor {
+        super::platform::ancestor_access(path)
+    } else {
+        super::platform::file_access(path, &meta, false)
+    };
+    #[cfg(unix)]
+    let access = {
         let _ = ancestor;
         super::platform::file_access(path, &meta, false)
-            .is_ok_and(|(owner, _, mode)| trusted(owner, mode))
+    };
+    match access {
+        Err(_) => Some("cannot be looked at"),
+        Ok((owner, ..)) if !trusted_owner(owner) => Some("belongs to another account"),
+        Ok((owner, _, mode)) => {
+            (!trusted(owner, mode)).then_some("can be changed by other accounts")
+        }
+    }
+}
+/// Why the functions in `folder` are not used, though they are there.
+fn refusal(folder: &Path) -> Option<Refused> {
+    let mut places = folder.ancestors();
+    let reason = places
+        .next()
+        .and_then(|dir| Some((dir, distrust(dir, false)?)))
+        .or_else(|| places.find_map(|dir| Some((dir, distrust(dir, true)?))))
+        .map(|(dir, why)| format!("{} {why}", dir.display()))
+        .or_else(|| {
+            let file = folder.join(MARK);
+            let refused = matches!(checked_file(&file), Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
+            refused.then(|| {
+                format!("{} belongs to or can be changed by other accounts", file.display())
+            })
+        })?;
+    Some(Refused {
+        folder: folder.into(),
+        reason,
     })
 }
 fn trusted_ancestors(dir: &Path) -> bool {
@@ -249,6 +309,9 @@ fn tree(root: &Path, paths: &mut Vec<PathBuf>) {
     }
 }
 
+/// The function that marks a folder with zsh's functions.
+const MARK: &str = "is-at-least";
+
 fn installed(share: &Path) -> Vec<PathBuf> {
     // Some distributions omit the version component or flatten all functions.
     // Packaged trees hold both autoloadable functions and Completion.
@@ -271,10 +334,7 @@ fn installed(share: &Path) -> Vec<PathBuf> {
         for root in roots {
             tree(&root, &mut paths);
         }
-        if paths
-            .iter()
-            .any(|p| checked_file(&p.join("is-at-least")).is_ok())
-        {
+        if paths.iter().any(|p| checked_file(&p.join(MARK)).is_ok()) {
             let mut site = ["site-functions", "vendor-functions", "vendor-completions"]
                 .map(|name| share.join(name))
                 .into_iter()
@@ -296,12 +356,48 @@ fn packaged_share(exe: &Path) -> Option<PathBuf> {
     Some(exe.parent()?.parent()?.join("share/zeta"))
 }
 
-fn discover() -> OsString {
-    let exe = env::current_exe().ok();
+/// The function folder below a `share` folder, whoever may change it.
+fn library(share: &Path) -> Option<PathBuf> {
+    std::iter::once(share.into())
+        .chain(children(share))
+        .flat_map(|root| ["functions", "functions/Misc"].map(|name| root.join(name)))
+        .find(|dir| dir.join(MARK).is_file())
+}
+
+/// Where the functions that come with zeta lie without a prefix: in a folder
+/// beside the program, or in the source tree whose build it is.
+fn beside(exe: &Path) -> Vec<PathBuf> {
+    let Some(bin) = exe.parent() else {
+        return vec![];
+    };
+    // target/debug, target/debug/deps, or target/TRIPLE/debug/deps.
+    let source = bin
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .find(|dir| dir.join("zeta-exec/Cargo.toml").is_file());
+    std::iter::once(bin)
+        .chain(source)
+        .map(|dir| dir.join("functions"))
+        .filter(|dir| dir.join(MARK).is_file())
+        .collect()
+}
+
+/// This program. Tests of this crate name one where they need it: where their
+/// own lies, and who may write there, must not change what they see.
+fn program() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    env::current_exe().ok()
+}
+
+fn discover() -> (OsString, Option<Refused>) {
+    let exe = program();
     let path = env::var_os("PATH");
     let test_dir = env::var_os("ZETA_ZSH_TEST_DIR");
     let fpath = env::var_os("FPATH");
-    discover_with(
+    search(
         exe.as_deref(),
         path.as_deref(),
         test_dir.as_deref(),
@@ -309,21 +405,33 @@ fn discover() -> OsString {
     )
 }
 
-fn discover_with(
+/// The function directories, and the first folder with functions that was
+/// refused on the way to them.
+fn search(
     exe: Option<&Path>,
     path: Option<&OsStr>,
     test_dir: Option<&OsStr>,
     fpath: Option<&OsStr>,
-) -> OsString {
+) -> (OsString, Option<Refused>) {
     if fpath.is_some_and(|value| value.is_empty()) {
-        return OsString::new();
+        return Default::default();
     }
-    if let Some(exe) = exe
-        && let Some(share) = packaged_share(exe)
-        && trusted_ancestors(&share)
-        && let Some(discovered) = installed_path(&share)
-    {
-        return discovered;
+    let mut refused = None;
+    if let Some(exe) = exe {
+        if let Some(share) = packaged_share(exe) {
+            if trusted_ancestors(&share)
+                && let Some(discovered) = installed_path(&share)
+            {
+                return (discovered, refused);
+            }
+            refused = library(&share).as_deref().and_then(refusal);
+        }
+        for own in beside(exe) {
+            if trusted_ancestors(&own) && checked_file(&own.join(MARK)).is_ok() {
+                return (join(&[own]), refused);
+            }
+            refused = refused.or_else(|| refusal(&own));
+        }
     }
     for bin in path.iter().flat_map(env::split_paths) {
         if !trusted_ancestors(&bin) {
@@ -339,27 +447,33 @@ fn discover_with(
                 .parent()
                 .and_then(Path::parent)
                 .map(|p| p.join("share/zsh"))
-                && trusted_ancestors(&share)
-                && let Some(discovered) = installed_path(&share)
             {
-                return discovered;
+                if trusted_ancestors(&share)
+                    && let Some(discovered) = installed_path(&share)
+                {
+                    return (discovered, refused);
+                }
+                refused = refused.or_else(|| library(&share).as_deref().and_then(refusal));
             }
         }
     }
 
     if let Some(test) = test_dir
         && let Some(root) = Path::new(test).parent()
-        && trusted_ancestors(&root.join("Functions/Misc"))
-        && checked_file(&root.join("Functions/Misc/is-at-least")).is_ok()
+        && let misc = root.join("Functions/Misc")
+        && misc.join(MARK).is_file()
     {
-        let mut paths = vec![];
-        for child in children(&root.join("Functions")) {
-            tree(&child, &mut paths);
+        if trusted_ancestors(&misc) && checked_file(&misc.join(MARK)).is_ok() {
+            let mut paths = vec![];
+            for child in children(&root.join("Functions")) {
+                tree(&child, &mut paths);
+            }
+            tree(&root.join("Completion"), &mut paths);
+            return (join(&paths), refused);
         }
-        tree(&root.join("Completion"), &mut paths);
-        return join(&paths);
+        refused = refused.or_else(|| refusal(&misc));
     }
-    OsString::new()
+    (OsString::new(), refused)
 }
 
 fn join(paths: &[PathBuf]) -> OsString {
@@ -386,6 +500,21 @@ fn join(paths: &[PathBuf]) -> OsString {
 }
 
 impl super::Shell<'_> {
+    /// Before a prompt: say once that a folder with functions is not used.
+    /// Without the line, only a missing `compinit` would show it.
+    pub(super) fn tell_refused_functions(&self, fds: &super::Descriptors) {
+        if let Automatic::Preset(preset) = &self.automatic_fpath
+            && let Some(Refused { folder, reason }) = preset.untold()
+            && let Ok(mut out) = super::platform::file(fds, 2)
+        {
+            let folder = folder.display();
+            let _ = writeln!(
+                out,
+                "zeta: the functions in {folder} are not used: {reason}"
+            );
+        }
+    }
+
     pub(super) fn autoload_file(
         &mut self,
         name: &[u8],
@@ -442,6 +571,15 @@ impl super::Shell<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discover_with(
+        exe: Option<&Path>,
+        path: Option<&OsStr>,
+        test_dir: Option<&OsStr>,
+        fpath: Option<&OsStr>,
+    ) -> OsString {
+        search(exe, path, test_dir, fpath).0
+    }
 
     fn check_autoload(root: &Path, script: &str, expected: &str) {
         let (status, out, err) = crate::tests::eval_at(script, root);
@@ -872,6 +1010,120 @@ mod tests {
         assert!(!paths.is_empty());
         assert!(paths.iter().any(|p| p.join("compinit").is_file()));
         assert!(paths.iter().any(|p| p.join("is-at-least").is_file()));
+    }
+
+    #[test]
+    fn functions_beside_the_program_and_in_the_source_tree_are_found() {
+        let tmp = trusted_tempdir();
+        // Deep enough that no search from below reaches this source tree.
+        let root = &tmp.path().join("a/b/c");
+        make_trusted(root);
+        let own = root.join("functions");
+        make_trusted(&own);
+        fs::write(own.join(MARK), []).unwrap();
+        let found = |exe: &str| {
+            let (dirs, refused) = search(Some(&root.join(exe)), None, None, None);
+            assert_eq!(refused, None, "{exe}");
+            // An empty text would be one empty path.
+            let dirs = env::split_paths(&dirs).filter(|dir| !dir.as_os_str().is_empty());
+            dirs.collect::<Vec<_>>()
+        };
+        assert_eq!(found("zeta"), std::slice::from_ref(&own));
+        // A folder above the program counts only in a source tree of zeta.
+        let builds = ["debug/zeta", "debug/deps/t", "x/debug/deps/t"];
+        let builds = builds.map(|exe| format!("target/{exe}"));
+        for exe in &builds {
+            assert!(found(exe).is_empty(), "{exe}");
+        }
+        fs::create_dir(root.join("zeta-exec")).unwrap();
+        fs::write(root.join("zeta-exec/Cargo.toml"), []).unwrap();
+        for exe in &builds {
+            assert_eq!(found(exe), std::slice::from_ref(&own), "{exe}");
+        }
+        // Those of an installation come first.
+        let share = root.join("share/zeta");
+        make_packaged_share(&share);
+        assert!(
+            found("target/zeta")
+                .iter()
+                .all(|dir| dir.starts_with(&share))
+        );
+    }
+
+    #[test]
+    fn a_folder_that_others_may_change_is_named_with_the_reason() {
+        let tmp = trusted_tempdir();
+        let exe = tmp.path().join("bin/zeta");
+        let bin = exe.parent().unwrap();
+        make_trusted(bin);
+        assert_eq!(search(Some(&exe), None, None, None), Default::default());
+        let own = bin.join("functions");
+        make_untrusted(&own);
+        fs::write(own.join(MARK), []).unwrap();
+        let (found, refused) = search(Some(&exe), None, None, None);
+        let refused = refused.unwrap();
+        assert_eq!((found.len(), &refused.folder), (0, &own));
+        assert_eq!(
+            refused.reason,
+            format!("{} can be changed by other accounts", own.display())
+        );
+        // A folder above it counts as well, and the reason names that one.
+        let inner = own.join("zeta");
+        fs::create_dir_all(inner.join("functions")).unwrap();
+        #[cfg(unix)]
+        for dir in [&inner, &inner.join("functions")] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(inner.join("functions").join(MARK), []).unwrap();
+        let (_, refused) = search(Some(&inner.join("zeta")), None, None, None);
+        let refused = refused.unwrap();
+        assert_eq!(refused.folder, inner.join("functions"));
+        assert!(refused.reason.ends_with("can be changed by other accounts"));
+        #[cfg(unix)]
+        assert!(refused.reason.starts_with(&format!("{} ", own.display())));
+        // The same for the library of an installation.
+        let share = tmp.path().join("share/zeta");
+        make_packaged_share(&share);
+        make_untrusted(&share.join("5.9"));
+        let functions = share.join("5.9/functions");
+        fs::create_dir_all(&functions).unwrap();
+        fs::write(functions.join(MARK), []).unwrap();
+        let (_, refused) = search(Some(&exe), None, None, None);
+        assert_eq!(refused.unwrap().folder, functions);
+    }
+
+    #[test]
+    fn a_refused_folder_is_told_once_before_a_prompt() {
+        let tmp = trusted_tempdir();
+        let root = tmp.path().join("zsh-src");
+        let (test, _) = make_discoverable_test_tree(&root);
+        let misc = root.join("Functions/Misc");
+        make_untrusted(&misc);
+        fs::write(misc.join(MARK), []).unwrap();
+        let err = tmp.path().join("err");
+        let file = Arc::new(File::create(&err).unwrap());
+        let fds: crate::Descriptors = [(2, Some(file))].into_iter().collect();
+        let mut session =
+            crate::Interactive::with_io(tmp.path().into(), fds.clone(), false).unwrap();
+        let preset = Arc::new(Preset::of_shell(OsStr::new(""), test.as_os_str()));
+        session.shell.variables.preset_fpath(preset.clone());
+        session.shell.automatic_fpath = Automatic::Preset(preset);
+        // Nothing asked for the functions yet.
+        session.cooked_precmd();
+        assert_eq!(fs::read_to_string(&err).unwrap(), "");
+        session.shell.evaluate(b"x=$#fpath", "zsh", &fds).unwrap();
+        for _ in 0..2 {
+            session.cooked_precmd();
+            assert_eq!(
+                fs::read_to_string(&err).unwrap(),
+                format!(
+                    "zeta: the functions in {0} are not used: \
+                     {0} can be changed by other accounts\n",
+                    misc.display()
+                )
+            );
+        }
     }
 
     #[test]

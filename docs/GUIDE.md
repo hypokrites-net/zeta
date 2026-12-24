@@ -1,6 +1,6 @@
 # Using zeta
 
-zeta is Liminal's zsh-compatible shell written in Rust for Windows and Linux. It targets zsh 5.9.3 and serves as Xiu's shell plug-in, while also working as a standalone terminal shell.
+zeta is a zsh-compatible shell written in Rust for Windows and Linux. It targets zsh 5.9.3.
 
 ## 1. Starting and trying zeta
 
@@ -125,7 +125,7 @@ zeta --install-default                       # adds zeta profile to Windows Term
 zeta --install-default --import-psreadline   # also imports PSReadLine history (load with fc -R)
 zeta --revert-default                        # restores previous defaultProfile and removes imported history
 ```
-zeta updates every Windows Terminal `settings.json` (Store, Preview, unpackaged) while keeping JSONC comments, writes a `settings.json.zeta-backup` beside each file, and saves state in `%LOCALAPPDATA%\zeta\default-shell`. Xiu does not have a default-shell setting yet, so zeta leaves Xiu unchanged.
+zeta updates every Windows Terminal `settings.json` (Store, Preview, unpackaged) while keeping JSONC comments, writes a `settings.json.zeta-backup` beside each file, and saves state in `%LOCALAPPDATA%\zeta\default-shell`.
 
 ## 8. When something goes wrong
 

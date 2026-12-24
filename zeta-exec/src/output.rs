@@ -1,5 +1,5 @@
 // Follows zsh Src/builtin.c (bin_print, BIN_ECHO) and Src/utils.c
-// (getkeystring). Paul Falstad's zsh notice applies; see LICENSE.md.
+// (getkeystring). Paul Falstad's zsh notice applies; see THIRD-PARTY-NOTICES.md.
 use crate::arithmetic::Number;
 use crate::{Data, Descriptors, Fault, Result, Shell, expansion, platform};
 use std::io::Write;

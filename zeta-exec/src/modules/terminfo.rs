@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/terminfo.c. The notice of Sven Wischnowsky and Clint
+// Adams applies. See THIRD-PARTY-NOTICES.md.
 // The zsh/terminfo view of a terminal: compiled entries as term(5) lays them
 // out, and one built-in entry where the host has no terminfo database.
 use super::*;

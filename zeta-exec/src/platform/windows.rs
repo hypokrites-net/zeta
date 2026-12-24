@@ -712,7 +712,7 @@ impl Drop for Attributes {
 }
 
 // Batch files have cmd.exe's argument grammar. Follow Rust std's
-// sys/args/windows.rs batch escaping (MIT notice in LICENSE.md).
+// sys/args/windows.rs batch escaping (MIT notice in THIRD-PARTY-NOTICES.md).
 fn batch_arg(s: &str, force_quotes: bool) -> io::Result<String> {
     if s.contains(['\r', '\n', '\0']) {
         return Err(io::Error::new(

@@ -290,10 +290,7 @@ pub fn run() -> io::Result<bool> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or_else(|| io::Error::other("workspace root"))?;
-    let forks = env::var_os("ZSH_FORKS")
-        .or_else(|| env::var_os("ZETA_PLUGIN_DIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../zsh-forks"));
+    let forks = xtask::plugin_dir()?;
     let mut hide = Vec::new();
     for key in ["USERPROFILE", "HOME", "TEMP", "TMP"] {
         if let Some(value) = env::var_os(key) {
@@ -1136,7 +1133,7 @@ fn keybench_once(zeta: &Path, forks: &Path) -> io::Result<(i32, String)> {
     let exe = env::current_exe()?;
     let output = Command::new(exe)
         .arg("keybench")
-        .env("ZSH_FORKS", forks)
+        .env("ZETA_PLUGIN_DIR", forks)
         .env("ZETA_KEYBENCH_BIN", zeta)
         .output()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1379,7 +1376,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
         }
     }
     text.push_str("\n## Interactive key trace\n\n");
-    text.push_str("Command: the same binary with argument `keybench`, `ZSH_FORKS` pointed at the local fork checkouts, and `ZETA_KEYBENCH_BIN` pointed at this release zeta. For matched 150 ms trials the first-write rows give startup to settled prompt and PTY input-to-first-write times in ms for each key of `echo history-li`. The gates use the last write.\n\n");
+    text.push_str("Command: the same binary with argument `keybench`, `ZETA_PLUGIN_DIR` pointed at the plugin checkouts, and `ZETA_KEYBENCH_BIN` pointed at this release zeta. For matched 150 ms trials the first-write rows give startup to settled prompt and PTY input-to-first-write times in ms for each key of `echo history-li`. The gates use the last write.\n\n");
     text.push_str(&format!(
         "Exit codes in order (a gate failure is 1 and is repeated up to three times; any other non-zero stops): `{}`.\n",
         if key_codes.is_empty() {

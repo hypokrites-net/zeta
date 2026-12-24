@@ -44,3 +44,32 @@ fn database_builtins_follow_named_reference_to_hidden_local() {
     assert!(out.trim_end().ends_with("store\n0"), "{out}");
     assert!(err.is_empty(), "{err}");
 }
+
+#[test]
+fn a_file_of_gdbm_itself_is_refused_with_the_reason_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("real");
+    // The start of a file that GDBM 1.23 made.
+    let start = b"\xcf\x9a\x57\x13\x00\x10\0\0\0\x10\0\0\0\0\0\0";
+    std::fs::write(&file, start).unwrap();
+    std::fs::write(dir.path().join("other"), "neither").unwrap();
+    let tie = |name: &str| {
+        eval_at(
+            &format!("zmodload zsh/db/gdbm; ztie -d db/gdbm -f {name} base; print $? ${{+base}}"),
+            dir.path(),
+        )
+    };
+    let (_, out, err) = tie("real");
+    assert_eq!(out, "1 0\n");
+    assert!(
+        err.ends_with("real: a GDBM file; zeta keeps databases in a format of its own\n"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), start);
+    let (_, out, err) = tie("other");
+    assert_eq!(out, "1 0\n");
+    assert!(
+        err.ends_with("invalid or oversized zeta database\n"),
+        "{err}"
+    );
+}

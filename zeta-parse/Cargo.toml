@@ -1,9 +1,12 @@
 [package]
 name = "zeta-parse"
+description = "zeta's parser: a syntax tree for zsh scripts"
 edition.workspace = true
 version.workspace = true
-license-file.workspace = true
-exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true

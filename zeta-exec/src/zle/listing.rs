@@ -1,5 +1,5 @@
 // Match groups and list colors follow Src/Zle/compresult.c and complist.c.
-// Copyright (c) 1999 Sven Wischnowsky. See LICENSE.md.
+// Copyright (c) 1999 Sven Wischnowsky. See THIRD-PARTY-NOTICES.md.
 use super::completion::display_only;
 use crate::pattern::{Flags, Pattern};
 use std::{collections::HashSet, path::Path};

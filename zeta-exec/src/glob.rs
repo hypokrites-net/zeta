@@ -1,4 +1,4 @@
-//! Filename generation follows zsh Src/glob.c. Paul Falstad's notice applies (LICENSE.md).
+//! Filename generation follows zsh Src/glob.c. Paul Falstad's notice applies (THIRD-PARTY-NOTICES.md).
 use super::{
     Data, Descriptors, Fault, Result, Shell, bounds,
     pattern::{Flags, Pattern},

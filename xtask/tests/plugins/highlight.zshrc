@@ -6,4 +6,4 @@ _registered() {
 _observe() {
   [[ $region_highlight == *"0 5 fg=green"* ]] && print -r -- "$BUFFER|green"
 }
-source "$ZSH_FORKS/zsh-syntax-highlighting/zsh-syntax-highlighting.plugin.zsh" || exit 1
+source "$ZETA_PLUGIN_DIR/zsh-syntax-highlighting/zsh-syntax-highlighting.plugin.zsh" || exit 1

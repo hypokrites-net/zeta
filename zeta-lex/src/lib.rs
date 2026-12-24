@@ -1,4 +1,4 @@
-// Follows zsh Src/lex.c and Src/zsh.h; zsh's licence applies, see LICENSE.md.
+// Follows zsh Src/lex.c and Src/zsh.h; zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 pub mod heredoc;
 mod word;
 pub use word::substitution_starts;

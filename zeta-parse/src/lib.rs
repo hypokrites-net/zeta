@@ -1,4 +1,4 @@
-// Follows zsh Src/parse.c; zsh's licence applies, see LICENSE.md.
+// Follows zsh Src/parse.c; zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 pub mod ast;
 pub mod binary;
 mod compound;

@@ -1,4 +1,4 @@
-// Follows zsh Src/parse.c (par_cond); zsh's licence applies, see LICENSE.md.
+// Follows zsh Src/parse.c (par_cond); zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 use super::*;
 use zeta_lex::Context::{Condition as Cond, Pattern};
 

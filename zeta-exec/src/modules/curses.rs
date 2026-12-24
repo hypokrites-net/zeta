@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/curses.c. Clint Adams's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 //! Buffered VT windows. Subwindows address a rectangle in their root's grid.
 use super::*;
 use crate::zle::{Console, Input, Terminal};

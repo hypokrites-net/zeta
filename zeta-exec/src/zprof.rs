@@ -1,5 +1,5 @@
 // zsh/zprof. Call counts and self/total time follow zshmodules(1).
-// This file is original. See LICENSE.md.
+// This file is original. See THIRD-PARTY-NOTICES.md.
 use std::io::Write;
 
 use super::*;

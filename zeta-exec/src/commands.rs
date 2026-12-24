@@ -1,3 +1,5 @@
+// Follows zsh Src/hashtable.c and Src/exec.c (the command table). Paul Falstad's
+// notice applies. See THIRD-PARTY-NOTICES.md.
 //! PATH directory indexes and the entries exposed by the shell's command hash.
 use super::*;
 use std::{

@@ -1,4 +1,4 @@
-// Follows zsh Src/Modules/sleep.c. See LICENSE.md.
+// Follows zsh Src/Modules/sleep.c. See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::time::Duration;
 

@@ -1,9 +1,12 @@
 [package]
 name = "zeta"
+description = "zeta, a zsh-compatible shell for Windows and Linux"
 edition.workspace = true
 version.workspace = true
-license-file.workspace = true
-exclude = ["REPORT.md", "*.patch", "target-gemini/", "target-*/"]
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true

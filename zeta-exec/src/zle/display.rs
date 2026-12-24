@@ -1,5 +1,5 @@
 // Prompt escapes and virtual/physical lines follow Src/prompt.c and Src/Zle/zle_refresh.c.
-// Paul Falstad's zsh notice applies (LICENSE.md).
+// Paul Falstad's zsh notice applies (THIRD-PARTY-NOTICES.md).
 use super::terminal::Terminal;
 use std::io;
 use std::{fmt::Write, iter::Peekable, str::Chars};

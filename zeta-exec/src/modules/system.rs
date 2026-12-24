@@ -1,3 +1,5 @@
+// Follows zsh Src/Modules/system.c. Peter Stephenson's notice applies.
+// See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::{
     fs::TryLockError,

@@ -1,4 +1,4 @@
-// Follows zsh Src/lex.c; zsh's licence applies, see LICENSE.md.
+// Follows zsh Src/lex.c; zsh's licence applies, see THIRD-PARTY-NOTICES.md.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

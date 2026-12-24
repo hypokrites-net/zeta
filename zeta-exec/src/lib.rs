@@ -1,5 +1,5 @@
 // Follows zsh Src/exec.c (execlist, execpline, execpline2) and Src/jobs.c
-// (storepipestats). Paul Falstad's zsh notice applies; see LICENSE.md.
+// (storepipestats). Paul Falstad's zsh notice applies; see THIRD-PARTY-NOTICES.md.
 #[cfg(feature = "trace-keys")]
 mod keytrace;
 macro_rules! key_span {
@@ -254,10 +254,7 @@ mod control_status_tests {
 }
 mod timing;
 mod version;
-pub use version::{
-    PUBLIC_BUILD, ReleaseClass, ZSH_PATCHLEVEL, ZSH_VERSION, parity_label, parity_policy,
-    release_class,
-};
+pub use version::{PUBLIC_BUILD, ZSH_PATCHLEVEL, ZSH_VERSION};
 mod word;
 pub mod zle;
 

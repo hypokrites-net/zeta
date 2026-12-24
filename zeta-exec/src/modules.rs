@@ -1,5 +1,5 @@
 // zmodload follows the feature and dependency model of Src/module.c.
-// Copyright (c) 1996-1997 Zoltan Hidvegi. See LICENSE.md.
+// Copyright (c) 1996-1997 Zoltan Hidvegi. See THIRD-PARTY-NOTICES.md.
 use super::*;
 use std::{collections::BTreeSet, sync::LazyLock};
 
