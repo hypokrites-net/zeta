@@ -304,8 +304,8 @@ fn nested_compound_commands_fit_the_main_stack() {
     check(out, 0, b"bottom\n");
 }
 
-/// A line that history expansion changed is shown before it runs, also when
-/// the standard error is no terminal.
+/// A line that history expansion changed is shown before it runs: on the
+/// terminal of the shell, or on the standard error when it has none.
 #[test]
 fn an_expanded_line_is_shown() {
     let dir = tempdir().unwrap();
@@ -318,7 +318,13 @@ fn an_expanded_line_is_shown() {
         .unwrap();
     assert_eq!(out.stdout, b"a b\nprint a b\n");
     let shown = String::from_utf8_lossy(&out.stderr);
-    assert!(shown.ends_with("print print a b\n"), "{shown}");
+    let terminal = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
+    let has_terminal = fs::File::options().write(true).open(terminal).is_ok();
+    assert_eq!(
+        shown.ends_with("print print a b\n"),
+        !has_terminal,
+        "{shown}"
+    );
 }
 
 #[test]

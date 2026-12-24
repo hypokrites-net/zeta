@@ -80,6 +80,10 @@ fn driver(source: &str) -> io::Result<String> {
             "ZTST_rundir=$ZTST_objroot/Test/rundirs.tmp/${${ZTST_testfile#$ZTST_srcroot/Test/}%.ztst}",
             "ZTST_rundir=$ZETA_TEST_WORK/run",
         ),
+        (
+            "ZTST_comptest=$ZTST_srcroot/Test/comptest",
+            "ZTST_comptest=$ZETA_TEST_WORK/comptest",
+        ),
     ] {
         if !code.lines().any(|line| line == old) {
             return Err(io::Error::other(format!(
@@ -156,6 +160,32 @@ pub(super) fn filter() -> io::Result<()> {
     use io::Write;
     let raw = runner::read_output(io::stdin().lock())?;
     io::stdout().write_all(&job_output(&raw))
+}
+
+/// `comptest` of the development version for shells without named references,
+/// zsh 5.9.3 among them: they refuse `local -nu` and then edit another `log`.
+/// The body becomes a function of its own that edits the `log` of its caller,
+/// and the caller copies the named parameter in and out.
+fn portable_comptest(source: &str) -> io::Result<String> {
+    let source = source.replace("\r\n", "\n");
+    let old = "zpty_handle_dputs() {\n  local -nu log=$1\n";
+    if source.matches(old).count() != 1 || source.matches("local -nu").count() != 1 {
+        return Err(io::Error::other("unrecognized comptest named reference"));
+    }
+    let new = r#"zpty_handle_dputs() {
+  [[ -v $1 ]] || return 0
+  local _xtask_log=${(P)1}
+  () {
+    local log=$_xtask_log
+    _xtask_handle_dputs
+    _xtask_log=$log
+  }
+  : ${(P)1::=$_xtask_log}
+}
+
+_xtask_handle_dputs() {
+"#;
+    Ok(source.replace(old, new))
 }
 
 /// The comptest lines that undo ConPTY's row-end repaint controls.
@@ -464,6 +494,7 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
     let native = env::var_os("ZETA_ORACLE_ZSH").unwrap_or_else(|| "zsh".into());
     let objroot = object_root(Path::new(&native), dir.parent().unwrap())?;
     let source = driver(&fs::read_to_string(dir.join("ztst.zsh"))?)?;
+    let comptest = portable_comptest(&fs::read_to_string(dir.join("comptest"))?)?;
     let bins = build_bins(false)?;
     let port = bins.join(format!("zeta{}", env::consts::EXE_SUFFIX));
     // Several upstream cases inspect the basename of argv[0]. Invoke the
@@ -500,6 +531,14 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
             for (label, target) in targets {
                 let work = tempfile::tempdir()?;
                 fs::create_dir(work.path().join("run"))?;
+                let adapted = if cfg!(windows) && suite.starts_with('Y') {
+                    conpty_comptest(&comptest)?
+                } else if cfg!(windows) && label == "zeta" && suite == "X05zleincarg" {
+                    conpty_incarg(&comptest)?
+                } else {
+                    comptest.clone()
+                };
+                fs::write(work.path().join("comptest"), adapted)?;
                 let script = work.path().join("ztst.zsh");
                 let jobs = matches!(suite, "W02jobs" | "W03jobparameters");
                 if cfg!(windows) && jobs {
@@ -517,24 +556,6 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     fs::write(&adapted, conpty_highlight(&fs::read_to_string(&test)?)?)?;
                     fs::write(&script, &source)?;
                     test = adapted;
-                } else if cfg!(windows)
-                    && (suite.starts_with('Y') || label == "zeta" && suite == "X05zleincarg")
-                {
-                    let setting = "ZTST_comptest=$ZTST_srcroot/Test/comptest";
-                    if !source.lines().any(|line| line == setting) {
-                        return Err(io::Error::other("unrecognized ztst comptest setting"));
-                    }
-                    let comptest = fs::read_to_string(dir.join("comptest"))?;
-                    let comptest = if suite == "X05zleincarg" {
-                        conpty_incarg(&comptest)?
-                    } else {
-                        conpty_comptest(&comptest)?
-                    };
-                    fs::write(work.path().join("comptest"), comptest)?;
-                    fs::write(
-                        &script,
-                        source.replace(setting, "ZTST_comptest=$ZETA_TEST_WORK/comptest"),
-                    )?;
                 } else if cfg!(windows) && label == "zeta" && suite == "E01options" {
                     fs::write(&script, skip_windows_cases(&source, suite)?)?;
                 } else if cfg!(windows) && label == "zeta" && suite == "D02glob" {
@@ -1379,6 +1400,34 @@ fn process_substitution_suite_is_not_skipped_for_want_of_a_config() {
         let config = fs::read_to_string(Path::new(root).join("config.h")).unwrap_or_default();
         assert_eq!(config.contains("#define HAVE_FIFOS"), candidate);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn comptest_without_named_references_edits_the_named_parameter() {
+    let head = "zpty_handle_dputs() {\n  local -nu log=$1\n";
+    // A stand-in body with the same effect: report what it removes from the log.
+    let body = "  while [[ $log = *BUG* ]]; do print -r -- \"[$1]\"; log=${log/BUG/}; done\n}\n";
+    let source = format!("{head}{body}");
+    let adapted = portable_comptest(&source).unwrap();
+    assert!(!adapted.contains("local -n"));
+    assert!(adapted.ends_with(body));
+    let script = format!(
+        r#"{adapted}
+        exec 1>/dev/null
+        log=aBUGbBUG; zpty_handle_dputs log; [[ $log == ab ]] || return 1
+        f() {{ local junk=$'BUG\n\n'; zpty_handle_dputs junk; [[ $junk == $'\n\n' ]] }}; f || return 2
+        [[ $log == ab ]] || return 3
+        unset gone; zpty_handle_dputs gone; [[ ! -v gone ]] || return 4
+        return 0"#
+    );
+    let parsed = zeta_parse::parse(script.as_str()).unwrap();
+    let status = zeta_exec::execute(&parsed, script.as_str(), "zsh").unwrap();
+    assert_eq!(status.last, 0);
+
+    assert!(portable_comptest(body).is_err());
+    assert!(portable_comptest(&source.repeat(2)).is_err());
+    assert!(portable_comptest(&format!("{source}local -nu other=$2\n")).is_err());
 }
 
 #[cfg(test)]

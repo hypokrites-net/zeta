@@ -2902,11 +2902,7 @@ impl Shell<'_> {
         if self.inherited_jobs && name == "disown" {
             return Err(Fault {
                 builtin: Some("disown"),
-                ..Fault::error(if args.is_empty() {
-                    "no current job"
-                } else {
-                    "can't manipulate jobs in subshell"
-                })
+                ..Fault::error("can't manipulate jobs in subshell")
             });
         }
         if name == "kill" {
@@ -3709,6 +3705,35 @@ mod tests {
         assert_eq!(transcript(fds, 1), "\n0\n\n[1]  + 47 running    outer\n");
         assert!(transcript(fds, 2).contains("%1: no such job"));
         parent.emit(Done(0));
+    }
+
+    /// Recorded with zsh 5.9.3. Only a shell with job control passes its jobs
+    /// on, and those may be listed but not disowned.
+    #[test]
+    fn disown_in_a_subshell_refuses_the_jobs_of_the_parent() {
+        let refused = "disown:1: can't manipulate jobs in subshell\n";
+        let none = "disown:1: no current job\n";
+        for (monitor, job, script, want) in [
+            (true, true, "( disown )", refused),
+            (true, true, "( disown %1 )", refused),
+            (true, false, "( disown )", none),
+            (false, false, "( disown )", none),
+        ] {
+            let mut session = monitored_session();
+            let (sh, fds) = (&mut session.shell, &session.fds);
+            sh.options.remove_id(opt!("interactive"));
+            if !monitor {
+                sh.options.remove_id(opt!("monitor"));
+            }
+            let parent = job.then(|| Simulated::insert(&mut sh.jobs, 47, "outer", None));
+            sh.evaluate(format!("{script}; print $?").as_bytes(), "zsh", fds)
+                .unwrap();
+            assert_eq!(transcript(fds, 1), "1\n", "{script}");
+            assert!(transcript(fds, 2).ends_with(want), "{monitor} {script}");
+            if let Some(parent) = parent {
+                parent.emit(Done(0));
+            }
+        }
     }
 
     #[test]

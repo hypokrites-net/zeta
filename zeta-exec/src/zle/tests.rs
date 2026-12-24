@@ -2753,6 +2753,43 @@ fn status_message_is_cleared_before_a_widget_prints_the_buffer() {
     assert!(!region.contains("unsupported"));
 }
 
+/// As in zsh 5.9.3, whose terminal gets `\e[1m/\e[0m` and `\e[4mab\e[24m`
+/// before what a widget prints. Suite Y01 reads such output on Windows.
+#[test]
+fn what_a_widget_prints_is_not_styled_like_the_end_of_the_line() {
+    for direct in [true, false] {
+        let mut s = session();
+        eval(
+            &mut s,
+            r#"
+            PS1='<P>'
+            words() { compadd -S / dir1; }
+            zle -C words complete-word words
+            show() { print -n "<A>"; }
+            zle -N show
+            line() { region_highlight=("0 $#BUFFER underline"); zle -R; print -n "<B>"; }
+            zle -N line
+            bindkey '^I' words; bindkey '^Xa' show; bindkey '^Xb' line
+            "#,
+        );
+        let mut t = Scripted {
+            size: Some((80, 24)),
+            direct,
+            transcript: Some(platform::file(&s.fds, 1).unwrap().try_clone().unwrap()),
+            ..Default::default()
+        };
+        t.keys(b": \t\x18a\x15ab\x18b\r");
+        s.edit(&mut t).unwrap();
+        let transcript = output(&s, 1);
+        for (marker, style) in [("<A>", "\x1b[1m"), ("<B>", "\x1b[4m")] {
+            let (before, _) = transcript.split_once(marker).expect(marker);
+            let on = before.rfind(style).expect(style);
+            let off = before.rfind("\x1b[0m").unwrap();
+            assert!(on < off, "{marker} {transcript:?}");
+        }
+    }
+}
+
 #[test]
 fn vi_clipboard_paste_after() {
     check_clipboard_output("echo \x1b\"*p", "YWZ0ZXI=", "after");

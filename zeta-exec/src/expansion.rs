@@ -830,6 +830,7 @@ impl Field {
         &self,
         ccl: bool,
         multibyte: bool,
+        eight_bit: bool,
     ) -> Result<Option<(usize, usize, Vec<Field>)>> {
         // Prefer the outermost choice. A comma in a nested pair belongs to that pair.
         for (index, &open) in self
@@ -878,16 +879,14 @@ impl Field {
                             {
                                 return Ok(Some((open, at, values)));
                             }
-                            if let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>()) {
+                            if (multibyte || s.is_ascii())
+                                && let (Ok(lo), Ok(hi)) = (a.parse::<char>(), b.parse::<char>())
+                            {
                                 if (lo as u32).abs_diff(hi as u32) > 100_000 {
                                     return Err(Fault::error("brace expansion too large"));
                                 }
                                 let mut values: Vec<_> = (lo.min(hi)..=lo.max(hi))
-                                    .map(|c| Field {
-                                        bytes: c.encode_utf8(&mut [0; 4]).as_bytes().into(),
-                                        keep: true,
-                                        syntax: vec![],
-                                    })
+                                    .map(|c| Field::literal(range_member(c, eight_bit)))
                                     .collect();
                                 if lo > hi {
                                     values.reverse();
@@ -903,7 +902,7 @@ impl Field {
                                 .all(|i| self.syntax.binary_search(i).is_ok())
                         {
                             let mut values: Vec<_> = (a.min(b)..=a.max(b))
-                                .map(|v| Field::literal(visible_byte(v)))
+                                .map(|v| Field::literal(range_member(v.into(), eight_bit)))
                                 .collect();
                             if a > b {
                                 values.reverse();
@@ -1031,6 +1030,7 @@ impl Field {
             if let Some((open, close, values)) = field.alternatives(
                 sh.options.contains_id(opt!("braceccl")),
                 sh.options.contains_id(opt!("multibyte")),
+                sh.options.contains_id(opt!("printeightbit")),
             )? {
                 if pending.len() + out.len() + values.len() > FIELD_COUNT {
                     return Err(Fault::error("brace expansion too large"));
@@ -1220,6 +1220,24 @@ fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>
         })
         .collect();
     Ok(Some(values))
+}
+
+/// A member of a character range such as `{a..z}`. As in zsh, one that cannot
+/// be printed stands as text that shows it: `^A` and `\n` are two characters.
+fn range_member(c: char, eight_bit: bool) -> Vec<u8> {
+    fn control(c: u8) -> Vec<u8> {
+        match c {
+            b'\n' => b"\\n".into(),
+            b'\t' => b"\\t".into(),
+            _ => visible_byte(c),
+        }
+    }
+    match c {
+        '\0'..='\x7f' => control(c as u8),
+        '\u{80}'..='\u{9f}' if !eight_bit => [b"\\M-".into(), control(c as u8 & 127)].concat(),
+        '\u{2028}' | '\u{2029}' if !eight_bit => format!("\\u{:04x}", c as u32).into_bytes(),
+        _ => c.to_string().into_bytes(),
+    }
 }
 
 pub(super) fn visible_byte(byte: u8) -> Vec<u8> {

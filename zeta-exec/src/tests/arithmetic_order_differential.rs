@@ -1,8 +1,9 @@
 //! The order in which arithmetic works an expression out (zsh's Src/math.c),
 //! and rules of expansions that depend on it. The answers are those of zsh
-//! 5.9.3, recorded with `zsh -fc` on Linux. Two follow the suites of the
-//! development version instead: `invalid` for 5.9.3's `illegal character`, and
-//! the status 2 of `let` after an error.
+//! 5.9.3, recorded with `zsh -fc` on Linux. Three follow the suites of the
+//! development version instead: `invalid` for 5.9.3's `illegal character`,
+//! the status 2 of `let` after an error, and `Inf` and `NaN` in listings, where
+//! 5.9.3 has the C library's `inf` and `-nan` (suite B02).
 
 use super::eval_at;
 use crate::arithmetic::without_trees;
@@ -236,7 +237,8 @@ const ARITHMETIC: &[Case] = &[
     (r#"print -r -- $(( #a )) $(( ##a )) $(( ##\n )) $(( ##^A )); x=hello; print -r -- $(( #x )) $(( #x + 1 )) $(( #nope ))"#, 0, "0 97 10 1\n104 105 0\n", ""),
     ("setopt cprecedences; print -r -- $(( 1 | 2 == 2 )); unsetopt cprecedences; print -r -- $(( 1 | 2 == 2 )) $(( 1 << 2 + 1 )) $(( 6 & 3 + 1 ))", 0, "1\n0 5 3\n", ""),
     ("integer n=-9223372036854775808; print -r -- $n $(( n )); typeset -i 16 n; print -r -- $n; typeset +i n; print -r -- $n", 0, "-922337203685477580 -922337203685477580\n-16#CCCCCCCCCCCCCCC\n-16#CCCCCCCCCCCCCCC\n", "zsh:1: number truncated after 18 digits: 9223372036854775808\n"),
-    ("float -F 2 f; (( f = 1.0 / 0 )); print -r -- $f; typeset -p f; (( f = -f )); typeset -p f", 0, "Inf\ntypeset -F f=inf\ntypeset -F f=-inf\n", ""),
+    ("float -F 2 f; (( f = 1.0 / 0 )); print -r -- $f; typeset -p f; (( f = -f )); typeset -p f", 0, "Inf\ntypeset -F f=Inf\ntypeset -F f=-Inf\n", ""),
+    ("typeset -E f=nan g=-inf; print -r -- $f $g; typeset -p f g; float -F h=nan; typeset -p h; typeset -m h", 0, "NaN -Inf\ntypeset -E f=NaN\ntypeset -E g=-Inf\ntypeset -F h=NaN\nh=NaN\n", ""),
 ];
 
 #[rustfmt::skip]

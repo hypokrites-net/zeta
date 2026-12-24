@@ -3917,15 +3917,6 @@ impl Parameter {
             out.extend(n.integer().to_string().bytes());
             return out;
         }
-        if let Some(arithmetic::Number::Float(f)) = self.numeric_value
-            && !f.is_finite()
-        {
-            // A listing takes the spelling of the C library.
-            let sign = if f.is_sign_negative() { "-" } else { "" };
-            let text = if f.is_nan() { "nan" } else { "inf" };
-            out.extend(format!("{sign}{text}").bytes());
-            return out;
-        }
         let word = declaration_word;
         let items = match &self.data {
             Data::Scalar(v) => {

@@ -283,6 +283,9 @@ pub(super) struct Redisplay {
     no_right: bool,
     combining: bool,
     single_line: bool,
+    /// Shell code goes on after this: what it prints takes no attributes
+    /// from the end of the line.
+    plain: bool,
 }
 
 impl Redisplay {
@@ -338,6 +341,7 @@ impl Redisplay {
             no_right: false,
             combining: options.contains("combiningchars"),
             single_line: options.contains("singlelinezle"),
+            plain: false,
         }
     }
 
@@ -350,7 +354,14 @@ impl Redisplay {
     ) -> io::Result<()> {
         key_span!(Paint);
         if let Some(raw) = &self.raw {
-            return term.write(raw);
+            if self.plain {
+                display.reset_attributes(term)?;
+            }
+            return if raw.is_empty() {
+                Ok(())
+            } else {
+                term.write(raw)
+            };
         }
         let (left, right) = self
             .prompts
@@ -402,7 +413,11 @@ impl Redisplay {
         }
         display.set_view(self.combining, self.single_line);
         let right = if self.no_right { "" } else { right };
-        display.draw(term, left, right, &self.buffer, self.cursor, &self.status)
+        display.draw(term, left, right, &self.buffer, self.cursor, &self.status)?;
+        if self.plain {
+            display.reset_attributes(term)?;
+        }
+        Ok(())
     }
 }
 
@@ -1013,8 +1028,25 @@ impl Shell<'_> {
             .modules
             .available('p', ".zle.hlgroups")
             .then(|| self.hlgroups.0.clone());
-        let frame = Redisplay::take(self.editor.as_mut().unwrap(), options, hlgroups, palette);
+        let mut frame = Redisplay::take(self.editor.as_mut().unwrap(), options, hlgroups, palette);
+        frame.plain = true;
         Self::send_refresh(output, frame)
+    }
+
+    /// The line may end in a bold suffix or a highlighted region, and the
+    /// terminal keeps those attributes. Turn them off before a function runs.
+    fn plain_output(&self) -> Result<()> {
+        match self.widget_refresh.clone() {
+            Some(output) => Self::send_refresh(
+                output,
+                Redisplay {
+                    raw: Some(vec![]),
+                    plain: true,
+                    ..Default::default()
+                },
+            ),
+            None => Ok(()),
+        }
     }
 
     // A local binding can disappear before the next key or even before a
@@ -1608,9 +1640,11 @@ impl Shell<'_> {
         self.editor.as_mut().unwrap().combining = combining;
         let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
         let result = if let Some(f) = self.widgets.get(w).cloned() {
-            self.call_function(&f, args, fds)
+            self.plain_output()
+                .and_then(|()| self.call_function(&f, args, fds))
         } else if let Some((base, func)) = self.completion_widgets.get(w).cloned() {
-            self.complete(base.trim_start_matches('.'), Some(&func), fds)
+            self.plain_output()
+                .and_then(|()| self.complete(base.trim_start_matches('.'), Some(&func), fds))
         } else if let Some(base) = self.builtin_widget(w).map(str::to_owned) {
             self.invoke_builtin(&base, args, fds)
         } else {
@@ -2308,6 +2342,7 @@ fn perform<T: Terminal>(
                 if *widget {
                     sh.invoke(&String::from_utf8_lossy(func), &args, fds)
                 } else {
+                    sh.plain_output()?;
                     sh.call_function(func, &args, fds)
                 }
             },
