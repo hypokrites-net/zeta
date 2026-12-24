@@ -450,9 +450,9 @@ mod tests {
         let listed: Vec<_> = include_str!("../../tools/zsh-functions.list")
             .lines()
             .map(|path| path.rsplit('/').next().unwrap())
-            .chain(["LICENCE"])
+            .chain(["LICENCE", "README.md"])
             .collect();
-        assert_eq!(listed.len(), 273);
+        assert_eq!(listed.len(), 1201);
         let mut there: Vec<_> = fs::read_dir(crate::workspace_root().join("functions"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
