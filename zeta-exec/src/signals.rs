@@ -173,6 +173,30 @@ fn trap_name(raw: &[u8]) -> Option<(&'static str, Option<&'static str>)> {
 pub(super) const SIGNAL_TRAPS: u64 = u32::MAX as u64 & !1;
 
 impl Shell<'_> {
+    #[cfg(unix)]
+    pub(super) fn signal_traps(&self) -> u32 {
+        NAMES.iter().enumerate().skip(1).fold(0, |bits, (n, sig)| {
+            let trapped = self.traps.contains_key(sig) || self.has_trap_function(sig);
+            bits | u32::from(trapped) << n
+        })
+    }
+
+    /// In-process subshells share the original shell's pid on Unix. Queue its
+    /// traps for delivery after the child ends, as when the child is a process.
+    #[cfg(unix)]
+    pub(super) fn queue_parent_signal(&self, pid: u32, sig: i32) -> bool {
+        if !(1..32).contains(&sig)
+            || matches!(NAMES[sig as usize], "KILL" | "STOP")
+            || self.parent_traps & (1 << sig) == 0
+            || self.shell_pid != std::process::id()
+            || pid != self.shell_pid
+        {
+            return false;
+        }
+        self.local_signals.fetch_or(1 << sig, Ordering::Release);
+        true
+    }
+
     pub(super) fn signal_pid(&self, fallback: u32) -> u32 {
         #[cfg(windows)]
         if let Some(target) = &self.signal_target {
@@ -575,14 +599,15 @@ impl Shell<'_> {
             if !returned || sig == "EXIT" || self.jump.is_some() {
                 r
             } else if signal {
-                self.abort_expansion();
+                let interrupt = matches!(sig, "INT" | "QUIT");
+                self.jump = Some(if interrupt {
+                    Jump::TrapInterrupt
+                } else {
+                    Jump::TrapReturn
+                });
                 // An interrupt keeps the status that the function chose, for
                 // the others the kill that sent the signal has succeeded.
-                if queued || matches!(sig, "INT" | "QUIT") {
-                    r
-                } else {
-                    Ok(0)
-                }
+                if queued || interrupt { r } else { Ok(0) }
             } else {
                 self.jump = Some(Jump::Return);
                 r
@@ -687,15 +712,24 @@ impl Shell<'_> {
             }
             return caught;
         }
-        if self.host.is_none() || self.active_traps != 0 {
+        if self.active_traps != 0 {
             return None;
         }
         #[cfg(windows)]
-        self.child_trap(fds);
-        if PENDING.load(Ordering::Relaxed) == 0 {
-            return None;
+        if self.host.is_some() {
+            self.child_trap(fds);
         }
-        let bits = PENDING.swap(0, Ordering::Relaxed);
+        let bits = if self.host.is_some() && PENDING.load(Ordering::Relaxed) != 0 {
+            PENDING.swap(0, Ordering::Relaxed)
+        } else {
+            0
+        };
+        #[cfg(unix)]
+        let bits = if self.subshell_level == 0 && self.local_signals.load(Ordering::Acquire) != 0 {
+            bits | self.local_signals.swap(0, Ordering::AcqRel)
+        } else {
+            bits
+        };
         if bits == 0 {
             return None;
         }

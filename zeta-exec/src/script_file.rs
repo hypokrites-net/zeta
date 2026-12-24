@@ -348,6 +348,21 @@ impl AliasWatch {
 }
 
 impl Shell<'_> {
+    /// The standalone parse failed after the outer parser accepted the word.
+    /// Report the inner error here, then let word expansion fail in its caller.
+    pub(super) fn command_substitution_error(
+        &self,
+        error: zeta_parse::Error,
+        source: &zeta_parse::DecodedSource<'_>,
+        name: &str,
+        fds: &Descriptors,
+        line: usize,
+    ) -> Result<i32> {
+        let report = error.report(name, source, (!self.reads_stdin()).then_some(line), false);
+        writeln!(platform::file(fds, 2)?, "{report}")?;
+        Err(Fault::ends_list("parse error in command substitution"))
+    }
+
     /// Parse the first event of `source` with the options and aliases that
     /// count now.
     pub(super) fn read_event<'s>(

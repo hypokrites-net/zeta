@@ -40,9 +40,9 @@ Interactive login shells read user `.zlogout` then global `zlogout` before any `
 
 zeta identifies itself to scripts as `ZSH_NAME=zsh` and `ZSH_VERSION=5.9.3`, with its own `ZETA_VERSION`.
 
-**What works:** `zsh-autosuggestions`, `zsh-syntax-highlighting`, `zsh-completions`, `zsh-history-substring-search`, `zaw`, Powerline zsh bindings, Oh My Zsh-style `plugins/<name>/<name>.plugin.zsh` layouts, `colors`, and Git `vcs_info` prompts are tested on Windows and Linux.
+**What works:** `zsh-autosuggestions`, `zsh-syntax-highlighting`, `zsh-completions`, `zsh-history-substring-search`, `zaw`, `fizsh`, `antigen`, Powerline zsh bindings, Oh My Zsh-style `plugins/<name>/<name>.plugin.zsh` layouts, `colors`, and Git `vcs_info` prompts are tested on Windows and Linux.
 
-**Known limits:** `fizsh` still emits startup errors (`setopt correct` and two terminal regex checks). `antigen` hits `compaudit` group-lookup warnings on Windows. `zsh-apple-touchbar` is macOS-only. Third-party compiled `.so`/`.dll` modules cannot be loaded; `zmodload` loads only zeta's built-in module catalog.
+**Known limits.** `zsh-apple-touchbar` requires macOS and iTerm2. `zmodload` loads only built-in modules. Third-party compiled `.so` and `.dll` modules are unsupported.
 
 **Adding a plugin or theme:** source its entry point in `.zshrc`, and add any completion directory to `fpath` before calling `compinit`:
 
@@ -88,7 +88,7 @@ Automatic `fpath` discovery checks `share/zeta` beside the zeta binary first, th
   - Stop/continue signals (`SIGSTOP`/`SIGCONT`): `kill -STOP` fails with "operation not supported", and jobs cannot be suspended.
   - POSIX file types and bits: `[[ -b ]]`, `-c`, `-p`, `-S`, `-g`, `-u`, `-k` are always false, and there are no native FIFOs (`mkfifo`).
   - Streaming process substitution: `<(...)` and `>(...)` work via temporary files rather than `/dev/fd` pipes, so producers finish before consumers run.
-  - Some Unix-only features: `zsh/cap`, `zsh/clone`, `log` (utmp), `chown`/`chgrp`, and `$usergroups` in `zsh/parameter` are unavailable; `FLOW_CONTROL`, `HIST_FCNTL_LOCK`, and `TRAPS_ASYNC` have no effect.
+  - Some Unix-only features: `zsh/cap`, `zsh/clone`, `log` (utmp), and `chown`/`chgrp` are unavailable. Windows [group lookups](1.0-COMPAT.md#windows-zshparameter) cover the groups in the process token. `FLOW_CONTROL`, `HIST_FCNTL_LOCK`, and `TRAPS_ASYNC` have no effect.
 
 ## 6. Differences from zsh 5.9.3
 
