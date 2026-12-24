@@ -960,7 +960,21 @@ fn startup_files_come_only_from_a_folder_that_administrators_keep() {
     assert_eq!(trusted_folder(system.clone()), Ok(system));
     let data = program_data().unwrap();
     assert!(kept_by_administrators(&data, true).unwrap());
-    assert!(!kept_by_administrators(&data, false).unwrap());
+    // In the folder itself anyone may make one named zeta.
+    let reason = trusted_folder(data.clone()).unwrap_err();
+    assert!(
+        reason.ends_with(&format!("can change {}", data.display())),
+        "{reason}"
+    );
+    // A folder in order may hold what others change.
+    let users = data.parent().unwrap().join("Users");
+    if kept_by_administrators(&users, false).is_ok_and(|kept| kept) {
+        let reason = trusted_folder(users.clone()).unwrap_err();
+        assert!(
+            reason.contains(&format!("{}\\", users.display())),
+            "{reason}"
+        );
+    }
 
     // This user made these, so an administrator must not trust them, whatever
     // the access list says.
@@ -978,6 +992,21 @@ fn startup_files_come_only_from_a_folder_that_administrators_keep() {
         assert!(!kept_by_administrators(&dir.join("zshenv"), false).unwrap());
     }
     assert_eq!(trusted_folder(tmp.path().join("none")), Ok(PathBuf::new()));
+
+    // Its owner can give back every right that the list denies.
+    let dir = tmp.path().join("closed");
+    fixture_directory_acl(&dir, "");
+    let file = File::options()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir)
+        .unwrap();
+    let sd = Descriptor::from_sddl("D:P(A;;FR;;;WD)").unwrap();
+    // SAFETY: the handle and the descriptor live through the call.
+    let set =
+        unsafe { SetKernelObjectSecurity(file.as_raw_handle(), DACL_SECURITY_INFORMATION, sd.0) };
+    assert_ne!(set, 0);
+    assert!(!kept_by_administrators(&dir, false).unwrap());
 }
 
 #[test]
