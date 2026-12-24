@@ -1005,3 +1005,29 @@ fn commands_are_found_in_a_path_that_is_not_exported() {
         "zsh:25: command not found: tool\n"
     );
 }
+
+/// As in zsh 5.9.3. Its completion of commands declares `local -A +h commands`.
+#[test]
+fn a_local_table_with_plus_h_and_the_second_names_of_options() {
+    let output = shell_command()
+        .args([
+            "-fc",
+            r#"
+            zmodload zsh/parameter
+            here() { :; }
+            shown() { local -A +h functions; print $+functions[here] $(( $#functions > 2 )) }
+            hidden() { local -A functions; print $+functions[here] $#functions }
+            shown; hidden; print $+functions[here]
+            print ${(ok)options[(I)(braceexpand|log|stdin|trackall)]}
+            setopt ignorebraces hashcmds
+            typeset -A o=(${(kv)options}); print $o[braceexpand] $o[trackall]
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1 1\n0 0\n1\nbraceexpand log stdin trackall\noff on\n",
+        "{output:?}"
+    );
+}

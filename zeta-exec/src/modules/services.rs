@@ -1135,17 +1135,20 @@ impl Shell<'_> {
                     })
                     .collect(),
             ),
-            "options" => assoc(builtins::OPTION_NAMES.iter().enumerate().map(|(i, &s)| {
-                let (name, invert) = builtins::option_name(s);
-                (
-                    name,
-                    if self.options.contains_id(builtins::OptionId::from_index(i)) != invert {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                )
-            })),
+            "options" => {
+                let state = |on| if on { "on" } else { "off" };
+                let options = builtins::OPTION_NAMES.iter().enumerate().map(|(i, &s)| {
+                    let (name, invert) = builtins::option_name(s);
+                    let set = self.options.contains_id(builtins::OptionId::from_index(i));
+                    (name, state(set != invert))
+                });
+                // The second names count as well, such as `braceexpand`.
+                let aliases = builtins::OPTION_ALIASES.iter().map(|&name| {
+                    let (key, invert) = builtins::option_key(name);
+                    (name, state(self.options.contains(key) != invert))
+                });
+                assoc(options.chain(aliases))
+            }
             "builtins" => {
                 let mut map = BTreeMap::new();
                 for name in builtins::BUILTINS {

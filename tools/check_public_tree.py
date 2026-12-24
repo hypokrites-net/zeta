@@ -44,6 +44,10 @@ ALLOWED = [
     ("home folder", r".*", r".*[/\\](?:me|you|user|ana|test|example|project(?:-area)?)"),
     # Rows of a table in a script.
     ("decision number", r"tools/whole/csv\.zsh", r"D[24]"),
+    # Functions of zsh: an option, characters in hexadecimal and programs of others.
+    ("decision number", r"functions/(?:_valgrind|define-composed-chars)", r"D[1-9]"),
+    ("home folder", r"functions/_rclone", r"onedrive"),
+    ("name of an agent or another program", r"functions/_htop", r"CoPilot"),
 ]
 HASH = re.compile(r"(?<![0-9A-Za-z_#])[0-9a-f]{7,40}(?![0-9A-Za-z_])")
 # Commits of zsh that the texts name.

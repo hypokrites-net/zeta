@@ -292,7 +292,8 @@ impl Rules {
 
     // Decode a complete option word. Prefer the full name over a possible stack.
     fn options_in<'a>(&'a self, word: &str, stacking: bool) -> Vec<(&'a str, usize)> {
-        if !word.starts_with(['-', '+']) {
+        // A lone `-` is an argument, also when it is an option of the rules.
+        if !word.starts_with(['-', '+']) || word.len() < 2 {
             return vec![];
         }
         if let Some((name, _)) = self.options.get_key_value(word) {
@@ -859,6 +860,9 @@ mod tests {
         let spec = complete(&rules, &["perl", "-d:De"]);
         assert_eq!(tags(&spec), ["option-d\\:-1"]);
         assert_eq!(spec.ignored, 3);
+        let spec = complete(&["-[login]", "1:user:_u"], &["su", "-"]);
+        assert_eq!(tags(&spec), ["argument-1"]);
+        assert_eq!(lines(&spec.buckets[0]), ["-:login"]);
         let spec = complete(&["-x:*:command:_c"], &["x", "-x", ""]);
         assert_eq!(tags(&spec), ["option-x-rest"]);
     }
