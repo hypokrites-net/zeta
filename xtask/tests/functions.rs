@@ -149,6 +149,7 @@ fn a_refused_licence_is_seen() {
         "# This file is released under the GPLv2.",
         "## it under the terms of the GNU General Public License as published by",
         "# License: LGPL-2.1-or-later",
+        "# Licence: GPL",
         "# SPDX-License-Identifier: MPL-2.0",
         "# Mozilla Public Licence",
         "# CC-BY-SA 4.0",

@@ -940,6 +940,18 @@ fn a_failed_exec_names_the_program_without_its_control_characters() {
 
 /// `local PATH=...` in a function makes a `PATH` that programs do not get.
 /// Commands are still looked for in it, by every kind of subshell too.
+#[cfg(windows)]
+#[test]
+fn a_folder_in_path_that_windows_cannot_have_is_passed_over() {
+    let output = shell_command()
+        .args(["-fc", "PATH=\"C:/a*b;$PATH\"; no-such-program"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.trim(), "zsh:1: command not found: no-such-program");
+}
+
 #[test]
 fn commands_are_found_in_a_path_that_is_not_exported() {
     let dir = tempdir().unwrap();

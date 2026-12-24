@@ -539,7 +539,8 @@ impl Rules {
                 spec.single = Some(if next { "next" } else { "" });
             }
             let direct = matches!(rule.attachment, Attachment::Direct | Attachment::Either)
-                || rule.attachment == Attachment::OptionalEquals && stacking;
+                || rule.attachment == Attachment::OptionalEquals
+                    && (stacking || words.len() > current);
             let equal = matches!(
                 rule.attachment,
                 Attachment::Equals | Attachment::OptionalEquals
@@ -740,6 +741,10 @@ mod tests {
     use super::*;
 
     fn complete(rules: &[&str], words: &[&str]) -> Specs {
+        complete_at(rules, words, words.len(), true)
+    }
+
+    fn complete_at(rules: &[&str], words: &[&str], current: usize, stacking: bool) -> Specs {
         let bytes = |v: &[&str]| {
             v.iter()
                 .map(|s| s.as_bytes().to_owned())
@@ -748,9 +753,9 @@ mod tests {
         let mut spec = Specs::default();
         let line = CommandLine {
             words: &bytes(words),
-            current: words.len(),
-            prefix: words.last().unwrap(),
-            stacking: true,
+            current,
+            prefix: words[current - 1],
+            stacking,
             terminators: 1,
             nonarg: None,
         };
@@ -804,6 +809,10 @@ mod tests {
         // An excluded argument passes its words on.
         let spec = complete(&["(1)-n", "1:one:_1", "2:two:_2"], &["x", "-n", ""]);
         assert_eq!(tags(&spec), ["argument-2"]);
+        // The last one was given in the place of the optional one before it.
+        let rules = ["::one:_1", ":two:_2", "*:more:_m"];
+        let spec = complete(&rules, &["x", "1", ""]);
+        assert_eq!(tags(&spec), ["argument-2", "argument-rest"]);
         // Of an option as well.
         let rules = ["-o::one:_1::two:_2", "-q", ":first:_a"];
         let spec = complete(&rules, &["x", "-o", ""]);
@@ -839,6 +848,28 @@ mod tests {
         let spec = complete(&rules, &["x", "-bc"]);
         assert_eq!(spec.single, None);
         assert!(spec.complete);
+        // Letters go on after one whose argument is the next word.
+        let spec = complete(&["-a:arg:_a", "-b[B]", "-c[C]"], &["x", "-ab"]);
+        assert_eq!(spec.single, Some(""));
+        assert_eq!(lines(&spec.buckets[0]), ["-c:C"]);
+    }
+
+    #[test]
+    fn an_option_with_an_equals_sign_takes_the_word_when_another_follows() {
+        let rules = ["--file=:file:_f", "*:rest:_r"];
+        for stacking in [false, true] {
+            let spec = complete_at(&rules, &["x", "--file"], 2, stacking);
+            assert_eq!(tags(&spec), ["argument-rest"]);
+            let spec = complete_at(&rules, &["x", "--file", "y"], 2, stacking);
+            assert_eq!(tags(&spec), ["option--file-1"]);
+        }
+    }
+
+    #[test]
+    fn an_option_that_excludes_all_options_leaves_the_longer_ones() {
+        let rules = ["(-)-h[H]", "-b[B]", "--long[L]"];
+        let spec = complete(&rules, &["x", "-h"]);
+        assert_eq!(lines(&spec.buckets[0]), ["--long:L"]);
     }
 
     #[test]

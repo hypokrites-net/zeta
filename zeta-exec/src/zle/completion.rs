@@ -1267,7 +1267,7 @@ struct Context {
     bang: bool,
     /// The word is a name in a `${` that is still open and stands before it.
     open_brace: bool,
-    /// Text stands before the `$` of the name.
+    /// Text or a quote stands before the `$` of the name.
     glued: bool,
     /// The name is in a `${` within another.
     nested: bool,
@@ -1320,9 +1320,6 @@ fn parameter_reference(word: &str) -> Option<Reference<'_>> {
     }
     let dollar = at;
     at += 1;
-    if matches!(bytes.get(at), Some(b'(' | b'[')) {
-        return None;
-    }
     let brace = bytes.get(at) == Some(&b'{');
     if brace {
         if crate::expansion::balanced(&word[at..], '{', '}').is_ok() {
@@ -2325,7 +2322,7 @@ impl Shell<'_> {
                 };
                 if !matches!(found.place, Place::Other) {
                     let before = &written[..found.dollar];
-                    ctx.glued = !before.is_empty();
+                    ctx.glued = opening > 0 || !before.is_empty();
                     // In `${${name` the outer one goes on after the name.
                     ctx.nested = found.brace
                         && before.rfind(['{', '}']).is_some_and(|at| {

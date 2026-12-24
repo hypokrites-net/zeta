@@ -1400,6 +1400,8 @@ fn the_shipped_functions_complete_common_commands() {
     for (keys, line) in [
         ("colon -d:al\t", "colon -d:alpha "),
         ("gzip --decomp\t", "gzip --decompress "),
+        // Every letter is there.
+        ("letters -ab\t", "letters -ab "),
         ("setopt noautoremoves\t", "setopt noautoremoveslash "),
         ("which forea\t", "which foreach "),
         ("ssh -o StrictHostK\t", "ssh -o StrictHostKeyChecking="),
@@ -1409,12 +1411,18 @@ fn the_shipped_functions_complete_common_commands() {
         ("print \"a $HISTCH\t", "print \"a $HISTCHARS "),
         ("print \"$HISTCH\t", "print \"$HISTCHARS "),
         ("print ${${HISTCH\t", "print ${${HISTCHARS}}"),
+        ("print $mydirec\t", "print $mydirectory/"),
+        ("print ${mydirec\t", "print ${mydirectory}/"),
+        ("print a$mydirec\t", "print a$mydirectory "),
+        ("print \"${mydirec\t", "print \"${mydirectory} "),
     ] {
         let dir = tempdir().unwrap();
         let mut s = completion_session(dir.path());
         eval(
             &mut s,
-            "_colon() { _arguments '-d\\:-[a]:b:(alpha)' '-d[c]' }; compdef _colon colon",
+            "_colon() { _arguments '-d\\:-[a]:b:(alpha)' '-d[c]' }; compdef _colon colon
+             _letters() { _arguments -s '-a[x]' '-b[y]' }; compdef _letters letters
+             mydirectory=$PWD",
         );
         let records = completion_burst(&mut s, keys);
         let lines = completion_lines(&records);
