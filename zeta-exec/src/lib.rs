@@ -72,6 +72,8 @@ mod redirect;
 mod script_file;
 #[cfg(target_os = "linux")]
 pub use limits::limited_exec;
+#[cfg(target_os = "linux")]
+pub use platform::account;
 mod signals;
 mod temp;
 mod test_words;

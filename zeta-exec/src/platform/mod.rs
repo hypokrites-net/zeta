@@ -128,6 +128,8 @@ pub(crate) fn user_terminal_modes() {
     unix::apply_deferred_terminal_modes();
 }
 #[cfg(target_os = "linux")]
+pub use unix::account;
+#[cfg(target_os = "linux")]
 pub(crate) use unix::{anonymous_file, read_with_fds, send_with_fds, socket_pair};
 #[cfg(target_os = "linux")]
 pub(crate) use unix::{clone_tty, get_limit, set_limit};

@@ -1292,6 +1292,13 @@ pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
         }
     }
 }
+/// The real and the effective user ID, and the name of the real one.
+#[cfg(target_os = "linux")]
+pub fn account() -> (u32, u32, Option<String>) {
+    let uid = identity("UID");
+    (uid, identity("EUID"), id_name(uid, false))
+}
+
 pub(crate) fn id_name(id: u32, group: bool) -> Option<String> {
     let mut buf = vec![0; 1024];
     loop {
