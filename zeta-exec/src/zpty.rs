@@ -48,7 +48,12 @@ pub fn read_cooked_line(
         && let Some(mode) = platform::cooked_input(reader.get_ref())
         && let Some(line) = SilentLine::for_mode(mode)
     {
-        return line.read_line(buffer, || platform::console_key(reader.get_ref()));
+        return line.read_line(buffer, || {
+            if signals::hangup_pending() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            platform::console_key(reader.get_ref())
+        });
     }
     reader.read_until(b'\n', buffer)
 }

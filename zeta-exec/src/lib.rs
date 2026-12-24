@@ -627,6 +627,11 @@ struct Runtime {
     #[cfg(unix)]
     process_host: Option<signals::Host>,
     in_startup_files: bool,
+    /// The shell runs its last files and hooks. A hangup does not cut them short.
+    ending: bool,
+    /// The terminal went away or HUP came: the shell ends without waiting for
+    /// the job in the foreground.
+    hung_up: bool,
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
     traps: signals::Traps,
@@ -1189,7 +1194,7 @@ pub(crate) fn run_with(
         }
         shell.update_descriptors(revision, &mut fds);
     }
-    shell.dispatch_trap("EXIT", &fds);
+    shell.exit_hooks(&fds);
     shell.hangup_jobs(&fds);
     drop(fds);
     let last = if shell.close_redirections().is_err() {
@@ -1420,6 +1425,8 @@ fn runtime_from_environment(
         #[cfg(unix)]
         process_host: None,
         in_startup_files: false,
+        ending: false,
+        hung_up: false,
         #[cfg(windows)]
         signal_target: None,
         traps: Default::default(),

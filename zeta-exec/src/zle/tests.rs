@@ -471,7 +471,7 @@ fn play(s: &mut Interactive, t: &mut Scripted, vi: bool) -> (String, usize) {
     result
 }
 fn play_on(s: &mut Interactive, t: &mut impl Terminal, vi: bool) -> (String, usize) {
-    s.shell.history_settings().unwrap();
+    s.shell.history_settings();
     let initial = s
         .shell
         .buffer_stack

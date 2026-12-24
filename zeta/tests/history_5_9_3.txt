@@ -1,0 +1,363 @@
+# What zsh 5.9.3 lists with `fc -l 1` after typed lines, some of which read a history
+# file. Of each case: its .zshrc, the files h1 and h2, the typed lines, the list. A `|`
+# ends a line.
+
+rc:
+h1: true b|true a|true d|true c|true b|true a|true x| true x|true  x|true  x|true a|true x|
+h2: true d|true  x|true  x|true x|true  x|true b|true x|
+in: HISTSIZE=9 SAVEHIST=5|setopt histexpiredupsfirst|HISTFILE=$PWD/h1|fc -R h1|fc -RI h2|fc -l 1|
+is:     4  fc -R h1|    7  true d|    8  true c|    9  true b|   14  true  x|   15  true a|   16  true x|   17  fc -RI h2|
+
+rc: HISTSIZE=2 SAVEHIST=0|setopt histignorealldups histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|
+h1: true b|true b|true c|true d|true a|true a|true d|true c|true d|true a|true c|true c|true b|
+h2: true c|true a|true a|true a|true d|true a|true c|true d|true a|
+in: fc -RI h2|fc -l 1|
+is:    21  true a|
+
+rc:
+h1: true b|true c|true c|true a|true c|true c|true a|true d|true a|
+h2: true b|true a|true a|
+in: HISTSIZE=5 SAVEHIST=1|setopt histignorealldups histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|fc -R h1|true d|fc -l 1|
+is:     5  true b|   10  true c|   13  true a|   14  true d|
+
+rc: HISTSIZE=9 SAVEHIST=3|setopt histreduceblanks histignoredups|HISTFILE=$PWD/h1|
+h1: true b|true a|true c|
+h2: true d|true b|true d|true b|true d|true b|
+in: true c|true b|fc -R h2|fc -l 1|
+is:     4  true b|    5  fc -R h2|    6  true d|    7  true b|    8  true d|    9  true b|   10  true d|   11  true b|
+
+rc:
+h1: true a|true d|true a|true a|true a|true a|true c|true b|true d|
+h2: true d|true d|true c|true b|true a|
+in: HISTSIZE=5 SAVEHIST=1|setopt histexpiredupsfirst|HISTFILE=$PWD/h1|fc -R h1|true b|true d|fc -R h2|fc -l 1|
+is:    18  true d|   19  true c|   20  true b|   21  true a|
+
+rc:
+h1: true b|e=|true 'p  q'|true b| true x|
+h2: true 'p  q'|
+in: HISTSIZE=7 SAVEHIST=0|HISTFILE=$PWD/h1|fc -R h1|e= |fc -l 1|
+is:     4  true b|    5  e=|    6  true 'p  q'|    7  true b|    8   true x|    9  e= |
+
+rc:
+h1: true d|true b|true c|true d|true  x|true c|true b|
+h2:  true x| true x| true x|true b|true b|true d|true b|
+in: HISTSIZE=6 SAVEHIST=1|setopt histignorealldups histexpiredupsfirst|HISTFILE=$PWD/h1|fc -R h1|true d|true c|true c|fc -R h2|true  x|true a|fc -l 1|
+is:    14  fc -R h2|   20  true d|   21  true b|   22  true  x|   23  true a|
+
+rc:
+h1: f=|true 'p q'|e=|true c|true 'p q'|true 'p q'|true 'p q'|true x|true x|e=| true x|e= |true d|
+h2: true c|true 'p q'|true 'p q'|true x|e= |
+in: HISTSIZE=9 SAVEHIST=5|setopt histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|true d| true x|true 'p q'|true b|true 'p q'|true a|e= | true x|fc -l 1|
+is:    18  true d|   19  true x|   20  true 'p q'|   21  true b|   22  true 'p q'|   23  true a|   24  e=|   25  true x|
+
+rc:
+h1: true c|true c|true b|true d|
+h2: true d|true a|
+in: HISTSIZE=6 SAVEHIST=1|setopt histexpiredupsfirst histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|true c|fc -RI h2|true b|fc -RI h2|fc -R h2|true d|true a|true d|fc -l 1|
+is:    18  fc -R h2|   20  true a|   21  true d|   22  true a|   23  true d|
+
+rc:
+h1: true 'p q'|e= |e= |
+h2: true d|f=|e=|
+in: HISTSIZE=8 SAVEHIST=9|setopt histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -RI h2|true c|true  x|e= |true  x|fc -RI h2|fc -l 1|
+is:    13  true  x|   14  e= |   15  true  x|   16  fc -RI h2|   17  true d|   18  f=|   19  e=|
+
+rc:
+h1: true d|
+h2: true b|true b|true d|true a|true a|true b|true c|
+in: HISTSIZE=5 SAVEHIST=1|setopt histignorealldups histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|fc -R h1|true a|fc -RI h2|fc -R h2|fc -RI h2|true c|fc -R h2|fc -l 1|
+is:    26  true d|   28  true a|   29  true b|   30  true c|
+
+rc:
+h1: true c|true d|true c|true b|true d|true c|true c|
+h2: e=|true b|e= |true a|true c|
+in: HISTSIZE=5 SAVEHIST=0|setopt histignorealldups|HISTFILE=$PWD/h1|fc -R h1|true b|g=|true b|true  x| true x|true 'p  q'| true x|true 'p q'|fc -l 1|
+is:    13  g=|   14  true b|   17   true x|   18  true 'p q'|
+
+rc:
+h1: true c|true  x|true c|true d|true b|true x|true b|
+h2: true x| true x|
+in: HISTSIZE=8 SAVEHIST=1|setopt histignorealldups histignoredups|HISTFILE=$PWD/h1|fc -R h1|true  x|fc -l 1|
+is:     2  setopt histignorealldups histignoredups|    3  HISTFILE=$PWD/h1|    4  fc -R h1|    7  true c|    8  true d|   11  true b|   12  true  x|
+
+rc: HISTSIZE=7 SAVEHIST=5|setopt histreduceblanks|HISTFILE=$PWD/h1|
+h1: true d|true c|true b|true a|true a|true d|
+h2: true b|true a|true a|
+in: true d|true a|true b|true a|true c|fc -R h2|true b|fc -l 1|
+is:    11  true c|   12  fc -R h2|   13  true b|   14  true a|   15  true a|   16  true b|
+
+rc: HISTSIZE=7 SAVEHIST=5|setopt histignorealldups|HISTFILE=$PWD/h1|
+h1: true b|true c|true b|true b|true d|
+h2: true c|true c|
+in: true c|fc -R h2|fc -RI h2|fc -RI h2|fc -R h2|fc -l 1|
+is:     4  true b|    5  true d|   10  fc -RI h2|   11  fc -R h2|   13  true c|
+
+rc:
+h1: e=|true a|e=|true a|true a|true x|true x| true x|true a|e= |true a|true b|true d|true 'p q'|
+h2: true b|g=|true b|e=|true c|
+in: HISTSIZE=5 SAVEHIST=3|setopt histignorealldups histexpiredupsfirst|HISTFILE=$PWD/h1|fc -R h1|true d|e=|true  x|true 'p  q'|true 'p  q'|true  x|true d|true  x|true  x|fc -l 1|
+is:    20  e=|   22  true 'p  q'|   24  true d|   25  true  x|
+
+rc: HISTSIZE=6 SAVEHIST=5|setopt histignorealldups histignoredups|HISTFILE=$PWD/h1|
+h1: true  x|true a|true  x|e=| true x|
+h2: g=|true d|f=|e= |true  x|g=| true x|
+in: true c|fc -R h2|e= |e= |true c|true c|true b|g=|true 'p  q'|fc -l 1|
+is:    15  e= |   16  true c|   17  true b|   18  g=|   19  true 'p  q'|
+
+rc:
+h1: true c|true c|true b|true d|true d|
+h2: true a|true a|true d|true c|true a|true d|true a|true d|true a|
+in: HISTSIZE=8 SAVEHIST=1|setopt histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|true c|fc -RI h2|true a|true a|true d|true d|true b|true b|fc -RI h2|fc -l 1|
+is:    14  true a|   15  true d|   16  true d|   17  true b|   18  true b|   19  fc -RI h2|   20  true c|
+
+rc: HISTSIZE=8 SAVEHIST=1|setopt histignorealldups histreduceblanks|HISTFILE=$PWD/h1|
+h1: true c|true a|true c|true b|true b|true a|true d|
+h2: true d|
+in: true c|fc -l 1|
+is:     5  true b|    6  true a|    7  true d|    8  true c|
+
+rc: HISTSIZE=5 SAVEHIST=1|HISTFILE=$PWD/h1|
+h1: true b|true c|true d|true b|true c|true d|true c|
+h2: true d|true c|true a|true d|true b|true d|true a|true b|
+in: true d|fc -R h2|fc -R h2|fc -l 1|
+is:    23  true b|   24  true d|   25  true a|   26  true b|
+
+rc:
+h1: true x| true x|true b|true d|true b| true x|
+h2: true b|true c| true x| true x|true x|true b|
+in: HISTSIZE=2 SAVEHIST=1|setopt histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -RI h2|fc -RI h2|true a|true c|true c|fc -l 1|
+is:    22  true c|
+
+rc:
+h1: true d|true a|true c|true a|true b|true d|true b|
+h2: true d|true b|
+in: HISTSIZE=5 SAVEHIST=1|setopt histignorealldups histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|fc -l 1|
+is:     8  true a|   12  fc -R h2|   13  true d|   14  true b|
+
+rc:
+h1: true  x|true  x|true a|true c|true a|true  x|true b|
+h2: true  x|true d|
+in: HISTSIZE=9 SAVEHIST=1|setopt histexpiredupsfirst histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|true b|fc -R h2|true a| true x|fc -R h2|true d|true x|true b|fc -l 1|
+is:    16  true a|   17  true x|   18  fc -R h2|   19  true  x|   20  true d|   21  true d|   22  true x|   23  true b|
+
+rc:
+h1: true 'p q'|true x|true 'p q'|true d|true  x|e= |true 'p q'|true 'p q'|true c|e= |f=|true d|
+h2: f=|f=|true d|e= |true a|e=|e=|true d|g=|
+in: HISTSIZE=8 SAVEHIST=1|setopt histignoredups|HISTFILE=$PWD/h1|fc -R h1|true c|true d|fc -l 1|
+is:    12  true 'p q'|   13  true c|   14  e= |   15  f=|   16  true d|   17  true c|   18  true d|
+
+rc: HISTSIZE=8 SAVEHIST=3|setopt histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|
+h1: true b|true b|true x|true x|true x|true x|true a|true x|true c|true b|true  x|
+h2: true x|true b|true a| true x|true a|true c|
+in: true d|true  x|true c|true c|fc -RI h2|true b|fc -l 1|
+is:     7  true a|   11  true  x|   12  true d|   13  true  x|   14  true c|   15  fc -RI h2|   16  true b|
+
+rc:
+h1: true b|true 'p  q'|true  x| true x|e= |f=|e= |g=| true x|
+h2: true 'p  q'|true 'p  q'|f=| true x| true x|
+in: HISTSIZE=7 SAVEHIST=0|setopt histignorealldups histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|e= |true b|fc -l 1|
+is:    10  f=|   11  e= |   12  g=|   13   true x|   14  e=|   15  true b|
+
+rc: HISTSIZE=5 SAVEHIST=9|setopt histignorealldups histexpiredupsfirst histreduceblanks|HISTFILE=$PWD/h1|
+h1: e=|true  x|true 'p q'| true x|e= |g=|true c|true d|e=|f=| true x|e= |true b|
+h2: true b|true 'p q'|
+in: true b|fc -RI h2|true 'p q'|fc -l 1|
+is:    12  e= |   13  true b|   14  fc -RI h2|   15  true 'p q'|
+
+rc: HISTSIZE=9 SAVEHIST=0|setopt histexpiredupsfirst histreduceblanks histignoredups|HISTFILE=$PWD/h1|
+h1: true 'p q'| true x|true c|true  x|f=|e= |true d|
+h2: true x|
+in: true 'p  q'|fc -l 1|
+is:     1  true 'p q'|    2   true x|    3  true c|    4  true  x|    5  f=|    6  e= |    7  true d|    8  true 'p  q'|
+
+rc:
+h1: true d|true a|true b|true a|true c|true c|true d|true a|true c|true b|true b|true a|true d|true b|
+h2: true c|true b|true c|true d|true b|true d|true c|true a|
+in: HISTSIZE=4 SAVEHIST=1|setopt histignorealldups histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|fc -RI h2|true a|fc -R h2|fc -l 1|
+is:    39  true d|   40  true c|   41  true a|
+
+rc:
+h1: e= |g=|true 'p  q'|true a|true  x| true x|true 'p  q'|true  x|f=|true d|
+h2: true c|
+in: HISTSIZE=9 SAVEHIST=0|setopt histexpiredupsfirst histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|g=|g=|e= |true c|true c|f=|true 'p  q'|true 'p q'|fc -l 1|
+is:    15  g=|   16  g=|   17  e=|   18  true c|   19  true c|   20  f=|   21  true 'p  q'|   22  true 'p q'|
+
+rc: HISTSIZE=7 SAVEHIST=3|setopt histreduceblanks histignoredups|HISTFILE=$PWD/h1|
+h1: true a|true c|true b|true d|true d|true b|true d|true d|true a|true b|
+h2: true c|true b|true b|true b|true d|true b|true d|
+in: fc -R h2|true d|true c|true d|fc -l 1|
+is:    15  true b|   16  true d|   17  true b|   18  true d|   19  true c|   20  true d|
+
+rc:
+h1: true c|true x|true a|true x|true b|
+h2: true x|true d|true x|true  x|true  x|
+in: HISTSIZE=9 SAVEHIST=1|setopt histignorealldups histexpiredupsfirst histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|true x|true b|true  x|true a|fc -l 1|
+is:     1  HISTSIZE=9 SAVEHIST=1|    2  setopt histignorealldups histexpiredupsfirst histreduceblanks|    3  HISTFILE=$PWD/h1|    4  fc -R h1|    5  true c|   11  true b|   12  true x|   13  true a|
+
+rc:
+h1: true d|true a|true d|true c|true c|true a|
+h2: true d|true b|true d|true a|true b|
+in: HISTSIZE=7 SAVEHIST=1|setopt histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|fc -R h2|true b|fc -l 1|
+is:    17  fc -R h2|   18  true d|   19  true b|   20  true d|   21  true a|   22  true b|
+
+rc:
+h1: true d|true d|true b|true b|true c|
+h2: true d|true d|true b|true d|true c|true b|true a|true c|true c|
+in: HISTSIZE=5 SAVEHIST=3|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|true b|true b|true a|true a|fc -RI h2|fc -l 1|
+is:    24  true d|   25  true b|   26  true c|   27  true a|
+
+rc: HISTSIZE=9 SAVEHIST=9|setopt histignoredups|HISTFILE=$PWD/h1|
+h1: true d|true 'p q'|f=|true  x|e=|true b|g=|true  x|true d|g=|e=|true x|true b|
+h2: true b| true x|true 'p  q'|true a|true 'p  q'| true x|true  x|
+in: true 'p  q'|f=|true x|true d|true c|fc -l 1|
+is:    11  e=|   12  true x|   13  true b|   14  true 'p  q'|   15  f=|   16  true x|   17  true d|   18  true c|
+
+rc:
+h1: true d|true c|true c|true a|true b|true a|true a|
+h2: true d|true d|true a|true c|true a|true d|true d|true d|true d|
+in: HISTSIZE=7 SAVEHIST=3|setopt histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|fc -R h1|true b|fc -l 1|
+is:     4  fc -R h1|    5  true d|    7  true c|   10  true a|   11  true a|   12  true b|
+
+rc:
+h1: e=|true d|true d|true 'p q'|
+h2: true 'p q'|
+in: HISTSIZE=6 SAVEHIST=3|setopt histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|fc -R h1|true a|true d|true 'p q'|true 'p  q'|fc -R h2|e=|g=|fc -l 1|
+is:    10  true d|   12  fc -R h2|   13  true 'p q'|   14  e=|   15  g=|
+
+rc:
+h1: true d|true b|true b|true c|true c|true b|true b|true a|true a|true a|
+h2: true a|true d|true d|true a|true b|
+in: HISTSIZE=7 SAVEHIST=9|setopt histexpiredupsfirst histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|true d|true a|true c|true c|true d|fc -R h2|fc -RI h2|fc -l 1|
+is:    17  true c|   19  fc -R h2|   22  true d|   23  true a|   24  true b|   25  fc -RI h2|
+
+rc:
+h1: true d|e= |true c|e= | true x|e=|f=|true c|e= |f=|true x|g=|
+h2: true c|true d| true x|
+in: HISTSIZE=8 SAVEHIST=3|setopt histignorealldups histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|true d|e=|true c|true a|true 'p  q'|fc -l 1|
+is:    15  true x|   16  g=|   17  true d|   18  e=|   19  true c|   20  true a|   21  true 'p  q'|
+
+rc:
+h1:  true x|true  x|true c|true b|true d|true  x|true x|true d| true x|true b|true x|true d|true  x|
+h2: true x|true c| true x| true x|
+in: HISTSIZE=7 SAVEHIST=0|setopt histexpiredupsfirst histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|true c|true b|fc -l 1|
+is:    19  true x|   20  true c|   21   true x|   22   true x|   23  true c|   24  true b|
+
+rc:
+h1: e=| true x|true x|true  x|
+h2: true b|true 'p  q'|true d|true  x|
+in: HISTSIZE=6 SAVEHIST=5|setopt histignorealldups histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|true x|true 'p q'|true a|true c|true b|true a|fc -RI h2|g=|true x|fc -l 1|
+is:    13  true a|   14  fc -RI h2|   15  true d|   17  g=|   18  true x|
+
+rc:
+h1: true a|
+h2: true c|true a|true c|true a|true d|
+in: HISTSIZE=9 SAVEHIST=9|setopt histexpiredupsfirst histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|true b|fc -l 1|
+is:     1  HISTSIZE=9 SAVEHIST=9|    2  setopt histexpiredupsfirst histreduceblanks histignoredups|    3  HISTFILE=$PWD/h1|    4  fc -R h1|    5  true a|    6  true b|
+
+rc:
+h1: true a|true d|true d|true d|
+h2: true a|true a|true b|true b|true c|
+in: HISTSIZE=7 SAVEHIST=0|setopt histignorealldups histexpiredupsfirst|HISTFILE=$PWD/h1|fc -R h1|fc -RI h2|true c|fc -R h2|fc -RI h2|true c|true c|fc -RI h2|fc -l 1|
+is:     8  true d|   12  fc -R h2|   14  true a|   16  true b|   19  true c|   20  fc -RI h2|
+
+rc: HISTSIZE=9 SAVEHIST=3|setopt histignorealldups histignoredups|HISTFILE=$PWD/h1|
+h1: f=|true c|true d|
+h2: f=|
+in: true 'p q'|true x|e=|fc -l 1|
+is:     1  f=|    2  true c|    3  true d|    4  true 'p q'|    5  true x|    6  e=|
+
+rc:
+h1: true d|true a|true b|true c|true d|true d|true a|true a|true d|true d|
+h2: true d|true d|true b|true d|true a|true a|true d|true d|
+in: HISTSIZE=8 SAVEHIST=3|setopt histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|true a|fc -R h2|true a|true c|fc -l 1|
+is:    29  true d|   30  true a|   31  true a|   32  true d|   33  true d|   34  true a|   35  true c|
+
+rc:
+h1: true a|true b|true d|true a|true b|true b|
+h2: true a|true a|true c|
+in: HISTSIZE=9 SAVEHIST=3|setopt histexpiredupsfirst|HISTFILE=$PWD/h1|fc -R h1|true a|true b|true a|fc -RI h2|true c|fc -l 1|
+is:     3  HISTFILE=$PWD/h1|    4  fc -R h1|    7  true d|   12  true b|   13  true a|   14  fc -RI h2|   15  true c|   16  true c|
+
+rc: HISTSIZE=7 SAVEHIST=5|setopt histignorealldups histexpiredupsfirst|HISTFILE=$PWD/h1|
+h1: true a|true a|true x|
+h2:  true x| true x|true d|true b|true a| true x|true d| true x|
+in: fc -RI h2|fc -l 1|
+is:     2  true a|    3  true x|    4  fc -RI h2|    5  true d|    6  true b|
+
+rc:
+h1:  true x|true x|true 'p  q'|true c|true 'p q'|true b|true b|true  x|true 'p q'|
+h2: true d|true 'p  q'|e= |true b|true x|true b|true x|
+in: HISTSIZE=7 SAVEHIST=3|setopt histignorealldups histexpiredupsfirst histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|e=|e=|fc -l 1|
+is:     4  fc -R h1|    8  true c|   11  true b|   12  true  x|   13  true 'p q'|   14  e=|
+
+rc: HISTSIZE=8 SAVEHIST=1|setopt histexpiredupsfirst|HISTFILE=$PWD/h1|
+h1: e=|g=|g=|true a| true x| true x|true x|true b|
+h2: true x|true 'p q'|true b|e=|
+in: true  x|fc -RI h2|true 'p  q'|true d|e=|fc -RI h2|true 'p q'|fc -l 1|
+is:     9  true  x|   13  true 'p  q'|   14  true d|   15  e=|   16  fc -RI h2|   17  true b|   18  true 'p q'|
+
+rc:
+h1: true d|true d|true c|true d|true c|true d|true a|true a|true c|true a|true b|true d|
+h2: true c|true d|true b|true a|true c|true a|true c|true c|true d|
+in: HISTSIZE=3 SAVEHIST=5|setopt histignorealldups histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|fc -RI h2|fc -R h2|true d|fc -l 1|
+is:    42  true c|   43  true d|
+
+rc:
+h1: true b|true c|true a|true b|true a|true d|true d|true c|
+h2: true b|true a|
+in: HISTSIZE=4 SAVEHIST=3|setopt histignorealldups histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|fc -RI h2|true b|true d|true d|fc -RI h2|true d|true a|true d|fc -l 1|
+is:    18  fc -RI h2|   21  true a|   22  true d|
+
+rc:
+h1: true  x| true x|true d|true x| true x|true d|
+h2: true x|true  x|
+in: HISTSIZE=8 SAVEHIST=0|setopt histexpiredupsfirst|HISTFILE=$PWD/h1|fc -R h1|true  x|true d|true a|fc -l 1|
+is:     7  true d|    8  true x|    9   true x|   10  true d|   11  true  x|   12  true d|   13  true a|
+
+rc:
+h1: true d|true a|true b|true b|true a|true c|
+h2: true b|true a|true c|true b|true d|true c|true d|true b|true d|
+in: HISTSIZE=5 SAVEHIST=5|setopt histignorealldups histexpiredupsfirst histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|true c|true a|true b|true b|true b|true b|fc -l 1|
+is:     5  true d|   10  true c|   11  true a|   12  true b|
+
+rc: HISTSIZE=7 SAVEHIST=0|setopt histignorealldups histexpiredupsfirst histignoredups|HISTFILE=$PWD/h1|
+h1: true  x|true b|g=|f=|g=|
+h2: e= |f=|true x|true b|true d|
+in: true a|true c|true 'p q'|fc -RI h2|true x|e=|fc -l 1|
+is:    10  e= |   11  f=|   13  true b|   14  true d|   15  true x|   16  e=|
+
+rc:
+h1: true b| true x|true d|true b| true x| true x|true x| true x|
+h2: true x|true a|true x|
+in: HISTSIZE=6 SAVEHIST=3|setopt histignorealldups histexpiredupsfirst histreduceblanks|HISTFILE=$PWD/h1|fc -R h1|fc -RI h2|true x|true x|fc -l 1|
+is:     7  true d|    8  true b|   13  fc -RI h2|   14  true a|   15  true x|
+
+rc:
+h1: true c|true c|true b|
+h2: true a|true a|
+in: HISTSIZE=8 SAVEHIST=3|setopt histignoredups|HISTFILE=$PWD/h1|fc -R h1|true a|true a|fc -R h2|true a|true b|fc -l 1|
+is:     6  true c|    7  true b|    8  true a|    9  fc -R h2|   10  true a|   11  true a|   12  true b|
+
+rc:
+h1: true b|true  x| true x| true x|true x|true x|true a|true d|true x|
+h2: true a|true x|true  x|
+in: HISTSIZE=6 SAVEHIST=3|setopt histignorealldups histreduceblanks histignoredups|HISTFILE=$PWD/h1|fc -R h1|fc -R h2|true d|true b| true x|true c|fc -R h2|fc -l 1|
+is:    19  true b|   21  true c|   22  fc -R h2|   23  true a|   25  true  x|
+
+rc: HISTSIZE=2 SAVEHIST=5|HISTFILE=$PWD/h1|
+h1: true  x| true x|true a|true a|true c|true a| true x|true b|true d| true x|true b|true d|
+h2: true c|true b|true c|true d|true a| true x|
+in: true x|true a|true  x|fc -RI h2|fc -l 1|
+is:    22   true x|
+
+rc: HISTSIZE=5 SAVEHIST=1|HISTFILE=$PWD/h1|
+h1: true c|true c|true a|true c|true b|true a|true b|
+h2: true a|true a|true c|true c|true b|true a|
+in: fc -R h2|fc -R h2|fc -R h2|fc -R h2|true d|fc -l 1|
+is:    33  true c|   34  true b|   35  true a|   36  true d|
+
+rc: HISTSIZE=6 SAVEHIST=0|setopt histignorealldups histexpiredupsfirst histreduceblanks|HISTFILE=$PWD/h1|
+h1: e=|true 'p q'|true c|true c|true  x|e=|e= |true b|true x|true 'p  q'|g=|e= |true 'p  q'|true  x|
+h2: true 'p  q'|true a|true d|true c|true 'p  q'|e=|true a|true 'p  q'|
+in: true 'p q'|true a|true x|true c|true a|true c| true x|fc -l 1|
+is:    12  e= |   15  true 'p q'|   19  true a|   20  true c|   21  true x|

@@ -74,6 +74,77 @@ fn default_flags(args: &[OsString]) -> Option<DefaultFlags> {
     Some(Ok((install, rest.contains(&Some("--dry-run")), psreadline)))
 }
 
+/// Read and run lines until the input or the shell ends.
+fn read_lines(session: &mut zeta_exec::Interactive) -> io::Result<()> {
+    // Reading ahead here would steal data from a following shell read or child.
+    let mut reader = io::BufReader::with_capacity(1, session.stdin()?);
+    let mut buffer = vec![];
+    let mut refusals = 0;
+    while !session.exited() {
+        let terminal = io::stdin().is_terminal();
+        if buffer.is_empty() {
+            if terminal && session.editor_enabled() {
+                return session.edit(&mut zeta_exec::zle::Console::default());
+            }
+            if terminal {
+                session.cooked_partial_line()?;
+            }
+            session.cooked_precmd();
+            if session.exited() {
+                break;
+            }
+        }
+        if terminal {
+            session.cooked_prompt(!buffer.is_empty())?;
+            // NOTIFY: report background jobs while waiting for a line.
+            session.wait_for_cooked_input()?;
+            if session.exited() {
+                break;
+            }
+        }
+        session.wait_for_line()?;
+        if session.exited() {
+            break;
+        }
+        let start = buffer.len();
+        let count = zeta_exec::read_cooked_line(&mut reader, &mut buffer)?;
+        if terminal {
+            let mut line = buffer.split_off(start);
+            session.keyboard_hack(&mut line);
+            buffer.append(&mut line);
+        }
+        if count == 0 && buffer.is_empty() {
+            if session.refuse_eof(&mut refusals)? {
+                continue;
+            }
+            if io::stdin().is_terminal() && !session.confirm_eof()? {
+                continue;
+            }
+            break;
+        }
+        refusals = 0;
+        if buffer.ends_with(b"\r\n") {
+            buffer.truncate(buffer.len() - 2);
+            buffer.push(b'\n');
+        }
+        match session.submit_with(&buffer, count == 0, |line| {
+            let err = io::stderr().lock();
+            let terminal = if err.is_terminal() {
+                None
+            } else {
+                controlling_terminal()
+            };
+            show_expansion(line, terminal, err)
+        })? {
+            zeta_exec::InputResult::Continue => continue,
+            zeta_exec::InputResult::Exit => break,
+            _ => {}
+        }
+        buffer.clear();
+    }
+    Ok(())
+}
+
 fn run(
     argv0: &std::ffi::OsStr,
     mut args: &[OsString],
@@ -295,75 +366,10 @@ fn run(
         if !edit {
             session.disable_editor();
         }
-        // Reading ahead here would steal data from a following shell read or child.
-        let mut reader = io::BufReader::with_capacity(1, session.stdin().map_err(io_error)?);
-        let mut buffer = vec![];
-        let mut refusals = 0;
-        while !session.exited() {
-            let terminal = io::stdin().is_terminal();
-            if buffer.is_empty() {
-                if terminal && session.editor_enabled() {
-                    let result = session.edit(&mut zeta_exec::zle::Console::default());
-                    return result.and(session.close()).map_err(io_error);
-                }
-                if terminal {
-                    session.cooked_partial_line().map_err(io_error)?;
-                }
-                session.cooked_precmd();
-                if session.exited() {
-                    break;
-                }
-            }
-            if terminal {
-                session
-                    .cooked_prompt(!buffer.is_empty())
-                    .map_err(io_error)?;
-                // NOTIFY: report background jobs while waiting for a line.
-                session.wait_for_cooked_input().map_err(io_error)?;
-                if session.exited() {
-                    break;
-                }
-            }
-            let start = buffer.len();
-            let count = zeta_exec::read_cooked_line(&mut reader, &mut buffer).map_err(io_error)?;
-            if terminal {
-                let mut line = buffer.split_off(start);
-                session.keyboard_hack(&mut line);
-                buffer.append(&mut line);
-            }
-            if count == 0 && buffer.is_empty() {
-                if session.refuse_eof(&mut refusals).map_err(io_error)? {
-                    continue;
-                }
-                if io::stdin().is_terminal() && !session.confirm_eof().map_err(io_error)? {
-                    continue;
-                }
-                break;
-            }
-            refusals = 0;
-            if buffer.ends_with(b"\r\n") {
-                buffer.truncate(buffer.len() - 2);
-                buffer.push(b'\n');
-            }
-            match session
-                .submit_with(&buffer, count == 0, |line| {
-                    let err = io::stderr().lock();
-                    let terminal = if err.is_terminal() {
-                        None
-                    } else {
-                        controlling_terminal()
-                    };
-                    show_expansion(line, terminal, err)
-                })
-                .map_err(io_error)?
-            {
-                zeta_exec::InputResult::Continue => continue,
-                zeta_exec::InputResult::Exit => break,
-                _ => {}
-            }
-            buffer.clear();
-        }
-        return session.close().map_err(io_error);
+        // Whatever ends the reading, the shell closes: the history is saved
+        // and the last hooks run.
+        let result = read_lines(&mut session);
+        return session.close_after(result).map_err(io_error);
     }
     let (name, bytes, positional) = match (command, args) {
         (true, [source, rest @ ..]) if stdin_input => (
@@ -448,7 +454,8 @@ fn main() {
         Ok(status) => zeta_exec::exit(status),
         Err((code, msg)) => {
             if !msg.is_empty() {
-                eprintln!("{msg}");
+                // The terminal may be gone.
+                let _ = writeln!(io::stderr(), "{msg}");
             }
             zeta_exec::exit(i32::from(code))
         }

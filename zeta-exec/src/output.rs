@@ -672,7 +672,7 @@ impl Shell<'_> {
             if split_history && values.len() > 1 {
                 return Err(print_error("option -S takes a single argument"));
             }
-            self.history_settings()?;
+            self.history_settings();
             let event = if split_history {
                 self.history
                     .inject(values.first().map_or(&[], Vec::as_slice))
@@ -809,7 +809,7 @@ impl Shell<'_> {
             out
         };
         if history {
-            self.history_settings()?;
+            self.history_settings();
             let event = self.history.inject(&bytes);
             if event == self.active_event {
                 self.active_event = None;

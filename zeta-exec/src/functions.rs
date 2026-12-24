@@ -1446,7 +1446,7 @@ impl Shell<'_> {
         self.function_depth -= 1;
         self.current_shell_depth -= 1;
         if !self.history_stack.is_empty() {
-            self.pop_function_history()?;
+            self.pop_function_history(fds);
         }
         result
     }

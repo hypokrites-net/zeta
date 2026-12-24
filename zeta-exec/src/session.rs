@@ -209,12 +209,22 @@ impl Shell<'_> {
         }
         if global {
             if self.options.contains_id(opt!("globalrcs")) {
-                self.source_rc(fds, etc.join(file))?;
+                self.system_rc(fds, etc, file)?;
             }
         } else {
             self.home_rc_file(fds, &format!(".{file}"))?;
         }
         Ok(())
+    }
+
+    /// A file of the system folder `etc`. Its name is empty when there is no
+    /// folder to trust, and one without a drive would be a folder of the
+    /// current drive or share, which others may have made.
+    fn system_rc(&mut self, fds: &mut Descriptors, etc: &Path, file: &str) -> io::Result<()> {
+        if !etc.is_absolute() {
+            return Ok(());
+        }
+        self.source_rc(fds, etc.join(file))
     }
 
     pub(super) fn startup_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
@@ -230,11 +240,11 @@ impl Shell<'_> {
     fn source_startup_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
         if self.posix_startup() {
             if self.options.contains_id(opt!("login")) {
-                self.source_rc(fds, etc.join("profile"))?;
+                self.system_rc(fds, etc, "profile")?;
             }
             // The user's files must not steer a privileged shell.
             if self.options.contains_id(opt!("privileged")) {
-                return self.source_rc(fds, etc.join("suid_profile"));
+                return self.system_rc(fds, etc, "suid_profile");
             }
             if self.options.contains_id(opt!("login")) {
                 self.home_rc_file(fds, ".profile")?;
@@ -253,7 +263,7 @@ impl Shell<'_> {
         #[cfg(windows)]
         self.functions.install_group_lookup();
         // The system zshenv is unconditional, even under -f or -d.
-        self.source_rc(fds, etc.join("zshenv"))?;
+        self.system_rc(fds, etc, "zshenv")?;
         if !self.options.contains_id(opt!("privileged")) {
             self.rc_file(fds, etc, "zshenv", false)?;
         }
@@ -273,6 +283,8 @@ impl Shell<'_> {
     }
 
     pub(super) fn exit_files(&mut self, fds: &mut Descriptors, etc: &Path) -> io::Result<()> {
+        self.ending = true;
+        signals::finish();
         // zsh's zexit sources the logout files before the EXIT trap.
         if self.options.contains_id(opt!("interactive")) && self.options.contains_id(opt!("login"))
         {
@@ -290,8 +302,27 @@ impl Shell<'_> {
             self.last = status;
             self.exit_previous_status = None;
         }
-        self.dispatch_trap("EXIT", fds);
+        self.exit_hooks(fds);
         Ok(())
+    }
+
+    /// The last that a shell runs: the EXIT trap and, unless it is a subshell,
+    /// the zshexit functions. They see the status it ends with, and an exit in
+    /// them chooses another (Src/builtin.c, zexit).
+    pub(super) fn exit_hooks(&mut self, fds: &Descriptors) {
+        self.dispatch_trap("EXIT", fds);
+        if self.subshell_level != 0
+            || self.replaced
+            || !self.functions.contains_key(b"zshexit".as_slice())
+                && !self.variables.contains_key("zshexit_functions")
+        {
+            return;
+        }
+        let status = self.last;
+        self.jump = None;
+        self.explicit_exit_status = None;
+        self.run_hook("zshexit", &[], fds);
+        self.last = self.explicit_exit_status.take().unwrap_or(status);
     }
 
     /// Use the first successful array reply. Skip active hooks because
@@ -493,6 +524,8 @@ impl Shell<'_> {
             if self.functions.contains_key(&hook) {
                 match self.call_function(&hook, args, fds) {
                     Ok(_) if self.jump.is_none() => {}
+                    // The shell is ending already: `exit` only sets the status.
+                    Ok(_) if name == "zshexit" => self.jump = None,
                     Ok(_) => break,
                     Err(error) => {
                         self.report(error, fds, None);
@@ -509,7 +542,7 @@ impl Shell<'_> {
             self.pipeline = pipeline;
         }
     }
-    pub(crate) fn history_settings(&mut self) -> Result<()> {
+    pub(crate) fn history_settings(&mut self) {
         let mut size = |name: &str| {
             let base = |p: &params::Parameter| p.number != params::Numeric::Integer(10);
             // In another base the text of the number is not a plain one.
@@ -528,8 +561,8 @@ impl Shell<'_> {
             .get("HISTFILE")
             .map(Data::scalar)
             .filter(|v| !v.is_empty())
-            .map(|p| word::native(&p).map(|n| self.cwd.join(n)))
-            .transpose()?;
+            // Bytes that name no file here are as good as no HISTFILE.
+            .and_then(|p| word::native(&p).ok().map(|n| word::file_path(&self.cwd, n)));
         let options = self.options;
         let opt = |s: &str| options.contains(s);
         let timed = options.contains_id(opt!("incappendhistorytime"));
@@ -554,13 +587,59 @@ impl Shell<'_> {
             expire_dups_first: self.options.contains_id(opt!("histexpiredupsfirst")),
             find_no_dups: self.options.contains_id(opt!("histfindnodups")),
         };
-        if settings.ignore_all_dups && !self.history.settings.ignore_all_dups {
-            self.history.deduplicate();
-        }
         self.history.settings = settings;
         self.history.configure_save_options(opt);
         self.history.resize();
-        Ok(())
+    }
+
+    /// Say what is wrong with a history file. The shell goes on without it.
+    fn history_fault(&mut self, what: &str, path: &Path, reason: &str, fds: &Descriptors) {
+        let path = word::directory_bytes(path);
+        let path = String::from_utf8_lossy(&path);
+        let fault = Fault::error(format!("{what} {path}: {reason}"));
+        self.report(fault, fds, None);
+    }
+    /// An error in the words of %e in zsh's messages.
+    fn reason(error: io::Error) -> String {
+        let mut text = Fault::from(error).message;
+        if text.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase) {
+            text[..1].make_ascii_lowercase();
+        }
+        text
+    }
+    /// A history that could not be locked was read all the same.
+    pub(super) fn unlocked_history(&mut self, path: &Path, reason: io::Error, fds: &Descriptors) {
+        let reason = Self::reason(reason) + ": reading anyway";
+        self.history_fault("locking failed for", path, &reason, fds);
+    }
+    /// Read HISTFILE at the start. Whatever is wrong with it, the shell starts.
+    fn start_history(&mut self, fds: &Descriptors) {
+        self.history_settings();
+        let Some(path) = self.history.settings.file.clone() else {
+            return;
+        };
+        match self.history.read_file(&path, false) {
+            Ok(None) => {}
+            Ok(Some(reason)) => self.unlocked_history(&path, reason, fds),
+            Err(e) => {
+                self.history_fault("failed to read history file", &path, &Self::reason(e), fds);
+            }
+        }
+    }
+    /// Save the history as a session or `fc -P` ends. A failure is told, and
+    /// neither stops what goes on nor changes a status.
+    pub(super) fn save_history(&mut self, fds: &Descriptors) {
+        if let Err(e) = self.history.save()
+            && let Some(path) = self.history.settings.file.clone()
+        {
+            self.history_fault("failed to write history file", &path, &Self::reason(e), fds);
+        }
+    }
+    /// An event could not be written while the session goes on.
+    fn unsaved_event(&mut self, e: io::Error, fds: &Descriptors) {
+        if let Some(path) = self.history.settings.file.clone() {
+            self.history_fault("saving history in", &path, &Self::reason(e), fds);
+        }
     }
 
     // INC_APPEND_HISTORY_TIME normally writes when returning to the prompt.
@@ -571,7 +650,7 @@ impl Shell<'_> {
             && !self.history.settings.share
             && let Err(e) = self.history.append_finished()
         {
-            self.report(Fault::error(format!("saving history: {e}")), fds, None);
+            self.unsaved_event(e, fds);
         }
     }
 }
@@ -829,7 +908,7 @@ impl Interactive {
             .acquire_job_terminal(|| platform::start_monitor(interactive))?;
         if !interactive {
             s.shell.start_window(window());
-            s.source_input_startup(Path::new("/etc"), false)?;
+            s.source_input_startup(platform::system_files(), false)?;
             return Ok(s);
         }
         let mode = s
@@ -852,13 +931,8 @@ impl Interactive {
             s.shell.start_window(window());
         }
         s.shell.initialize_signals()?;
-        s.source_input_startup(Path::new("/etc"), true)?;
-        s.shell
-            .history_settings()
-            .map_err(|e| io::Error::other(e.message))?;
-        if let Some(path) = s.shell.history.settings.file.clone() {
-            s.shell.history.read_file(&path, false)?;
-        }
+        s.source_input_startup(platform::system_files(), true)?;
+        s.shell.start_history(&s.fds);
         Ok(s)
     }
     pub(super) fn with_io(cwd: PathBuf, fds: Descriptors, ignore_space: bool) -> io::Result<Self> {
@@ -879,9 +953,7 @@ impl Interactive {
         if ignore_space {
             shell.options.insert_id(opt!("histignorespace"));
         }
-        shell
-            .history_settings()
-            .map_err(|e| io::Error::other(e.message))?;
+        shell.history_settings();
         Ok(Self {
             shell,
             fds,
@@ -969,6 +1041,31 @@ impl Interactive {
             }
         }
         Ok(())
+    }
+    /// Wait until there is something to read. A read that is blocked goes on
+    /// after a signal, so a hangup is noticed here.
+    pub fn wait_for_line(&mut self) -> io::Result<()> {
+        let file = self.stdin()?;
+        // A console read is cancelled as the console closes, and has to be
+        // there for the line to be edited.
+        #[cfg(windows)]
+        if platform::cooked_input(&file).is_some() {
+            return Ok(());
+        }
+        loop {
+            if signals::hangup_pending() {
+                self.shell.pending_signals(&self.fds);
+            }
+            if self.exited() {
+                return Ok(());
+            }
+            match platform::read_event(&file, std::time::Duration::from_millis(100)) {
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(Some(_)) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
     }
     pub fn confirm_eof(&mut self) -> io::Result<bool> {
         self.shell
@@ -1100,11 +1197,7 @@ impl Interactive {
         let event = match sh.history.accept(&line, start) {
             Ok(n) => n,
             Err(e) => {
-                sh.report(
-                    Fault::error(format!("saving history: {e}")),
-                    &self.fds,
-                    None,
-                );
+                sh.unsaved_event(e, &self.fds);
                 sh.history.record(&line, start)
             }
         };
@@ -1142,8 +1235,7 @@ impl Interactive {
         nested.job_warning_delay = nested.job_warning_delay.saturating_sub(1);
         nested.finish_history_event();
         sh.update_descriptors(revision, &mut self.fds);
-        sh.history_settings()
-            .map_err(|e| io::Error::other(e.message))?;
+        sh.history_settings();
         if matches!(sh.jump, Some(Jump::Exit | Jump::ExpansionExit)) {
             return Ok(InputResult::Exit);
         }
@@ -1157,12 +1249,27 @@ impl Interactive {
         })
     }
     pub fn close(self) -> io::Result<i32> {
-        self.close_at(Path::new("/etc"))
+        self.close_at(platform::system_files())
+    }
+
+    /// Close a session whose input ended with `result`. When a terminal can no
+    /// longer be read the last hooks see the status 1.
+    pub fn close_after(mut self, result: io::Result<()>) -> io::Result<i32> {
+        if result.is_err() && !self.exited() {
+            self.shell.last = 1;
+        }
+        let status = self.close();
+        result.and(status)
     }
 
     fn close_at(mut self, etc: &Path) -> io::Result<i32> {
+        // The order of zsh's zexit: a slow or failing logout file or hook
+        // cannot cost the history.
         self.shell.end_input();
-        self.shell.exit_files(&mut self.fds, etc)?;
+        // The end of the input and HUP come together when a terminal closes.
+        if signals::hangup_pending() {
+            self.shell.pending_signals(&self.fds);
+        }
         self.shell.hangup_jobs(&self.fds);
         // With -f the fork keeps incremental writes as-is at EOF. An
         // explicit fc -P still saves and compacts its history normally.
@@ -1170,12 +1277,11 @@ impl Interactive {
             && !self.shell.options.contains_id(opt!("norcs"))
         {
             while !self.shell.history_stack.is_empty() {
-                self.shell
-                    .pop_history()
-                    .map_err(|e| io::Error::other(e.message))?;
+                self.shell.pop_history(&self.fds);
             }
-            self.shell.history.save()?;
+            self.shell.save_history(&self.fds);
         }
+        self.shell.exit_files(&mut self.fds, etc)?;
         self.fds.clear();
         self.shell.close_redirections()?;
         Ok(self.shell.last)
@@ -1357,7 +1463,7 @@ impl SessionOptions {
             interactive,
             &mut state,
             fds,
-            Path::new("/etc"),
+            platform::system_files(),
         )
     }
 
@@ -1398,7 +1504,7 @@ impl SessionOptions {
                 interactive,
                 &mut state,
                 fds,
-                Path::new("/etc"),
+                platform::system_files(),
             )
             .map_err(io_error);
         }
@@ -1441,7 +1547,8 @@ impl SessionOptions {
                 .map_err(|e| (1, e.diagnostic(&name, &source, true)))?;
             return inspect(&script, &source, &name);
         }
-        Self::finish_file(&mut text, &name, &mut state, fds, Path::new("/etc")).map_err(io_error)
+        Self::finish_file(&mut text, &name, &mut state, fds, platform::system_files())
+            .map_err(io_error)
     }
 
     pub(super) fn start_cli<T>(
@@ -1491,7 +1598,7 @@ impl SessionOptions {
         }
         Self::set_input_parameter(&mut shell, &fds, input_parameter)?;
         if run_startup {
-            shell.startup_files(&mut fds, Path::new("/etc"))?;
+            shell.startup_files(&mut fds, platform::system_files())?;
             if shell.jump == Some(Jump::EndInput) {
                 shell.jump = Some(Jump::ExpansionExit);
             }

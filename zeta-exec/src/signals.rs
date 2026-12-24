@@ -3,7 +3,7 @@
 use super::*;
 use std::sync::{
     Mutex,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 static PENDING: AtomicU32 = AtomicU32::new(0);
 #[cfg(unix)]
@@ -14,7 +14,31 @@ pub(crate) fn pending() -> bool {
     PENDING.load(Ordering::Relaxed) != 0
 }
 
+/// A hangup waits to be taken: whatever blocks the shell is to give up.
+pub(crate) fn hangup_pending() -> bool {
+    PENDING.load(Ordering::Relaxed) & (1 << 1) != 0
+}
+
+/// No trap takes HUP: it ends this shell.
+static HUP_ENDS: AtomicBool = AtomicBool::new(false);
+static HUNG_UP: AtomicBool = AtomicBool::new(false);
+/// A hangup ends the shell. Its subshells in this process end with it.
+pub(crate) fn hung_up() -> bool {
+    HUNG_UP.load(Ordering::Relaxed)
+}
+/// The shell runs its last files and hooks, which a hangup does not end.
+pub(super) fn finish() {
+    HUP_ENDS.store(false, Ordering::Relaxed);
+    if HUNG_UP.swap(false, Ordering::Relaxed) {
+        #[cfg(unix)]
+        platform::limit_hangup(false);
+    }
+}
+
 pub(crate) fn queue(sig: i32) {
+    if sig == 1 && HUP_ENDS.load(Ordering::Relaxed) && !HUNG_UP.swap(true, Ordering::Relaxed) {
+        platform::hang_up_group();
+    }
     if (1..32).contains(&sig) {
         PENDING.fetch_or(1 << sig, Ordering::Relaxed);
     }
@@ -248,7 +272,7 @@ impl Shell<'_> {
     }
     pub(super) fn initialize_signals(&self) -> io::Result<()> {
         for sig in [
-            "QUIT", "INT", "TERM", "TSTP", "TTIN", "TTOU", "CHLD", "WINCH",
+            "HUP", "QUIT", "INT", "TERM", "TSTP", "TTIN", "TTOU", "CHLD", "WINCH",
         ] {
             self.sync_trap(sig)
                 .map_err(|e| io::Error::other(e.message))?;
@@ -264,7 +288,7 @@ impl Shell<'_> {
         };
         clear_pending();
         if self.options.contains_id(opt!("interactive")) {
-            for sig in [libc::SIGINT, libc::SIGTERM] {
+            for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
                 self.environment
                     .substitution_dispositions
                     .entry(sig)
@@ -312,6 +336,9 @@ impl Shell<'_> {
         {
             let interactive = self.options.contains_id(opt!("interactive"));
             let installed = self.traps.contains_key(sig) || self.has_trap_function(sig);
+            if sig == "HUP" {
+                HUP_ENDS.store(interactive && !installed, Ordering::Relaxed);
+            }
             let mut host = host.lock().unwrap();
             #[cfg(unix)]
             if self
@@ -339,7 +366,7 @@ impl Shell<'_> {
                     && matches!(sig, "TSTP" | "TTIN" | "TTOU")
             {
                 host.ignore(n as i32)?;
-            } else if interactive && matches!(sig, "INT" | "CHLD" | "WINCH") {
+            } else if interactive && matches!(sig, "HUP" | "INT" | "CHLD" | "WINCH") {
                 host.watch(n as i32)?;
             } else {
                 host.unwatch(n as i32);
@@ -364,6 +391,9 @@ impl Shell<'_> {
             && let Some(sig) = NAMES.iter().position(|&s| s == name)
             && sig != 0
         {
+            if name == "HUP" {
+                HUP_ENDS.store(false, Ordering::Relaxed);
+            }
             let mut host = host.lock().unwrap();
             #[cfg(unix)]
             if ignored
@@ -681,6 +711,11 @@ impl Shell<'_> {
         PENDING.fetch_or(held, Ordering::Relaxed);
     }
     pub(super) fn pending_signals(&mut self, fds: &Descriptors) -> Option<i32> {
+        if self.host.is_none() && self.subshell_level != 0 && hung_up() {
+            self.last = 1;
+            self.jump = Some(Jump::Exit);
+            return None;
+        }
         #[cfg(windows)]
         if let Some(target) = self.signal_target.clone() {
             let mut caught = None;
@@ -738,11 +773,19 @@ impl Shell<'_> {
             if bits & (1 << n) == 0 {
                 continue;
             }
-            if self.traps.get(sig).is_some_and(Vec::is_empty) {
+            // Windows ends the shell with its console, whatever the traps say.
+            let closed = sig == "HUP" && platform::console_closed();
+            if !closed && self.traps.get(sig).is_some_and(Vec::is_empty) {
                 continue;
             }
             if self.run_trap(sig, fds, true) {
                 caught = Some(n as i32);
+                if closed {
+                    self.hang_up();
+                }
+            } else if sig == "HUP" {
+                self.terminate_curses(sig);
+                self.hang_up();
             } else if !self.terminate_curses(sig)
                 && !matches!(sig, "CHLD" | "WINCH" | "CONT" | "URG" | "QUIT")
                 && !(self.options.contains_id(opt!("interactive"))
@@ -762,6 +805,15 @@ impl Shell<'_> {
             }
         }
         caught
+    }
+    /// End the shell as `exit` does, with the status of zsh, unless it is at
+    /// its end already.
+    fn hang_up(&mut self) {
+        if !self.ending {
+            self.hung_up = true;
+            self.last = 1;
+            self.jump = Some(Jump::Exit);
+        }
     }
 }
 
