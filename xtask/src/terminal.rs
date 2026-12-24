@@ -537,6 +537,8 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     )?;
                 } else if cfg!(windows) && label == "zeta" && suite == "E01options" {
                     fs::write(&script, skip_windows_cases(&source, suite)?)?;
+                } else if cfg!(windows) && label == "zeta" && suite == "D02glob" {
+                    fs::write(&script, windows_glob_driver(&source)?)?;
                 } else {
                     fs::write(&script, &source)?;
                 }
@@ -573,28 +575,39 @@ pub(super) fn run(compare: bool, suites: &[String]) -> io::Result<bool> {
                     .env("ZETA_TEST_WORK", shell_path(work.path()))
                     .env("ZETA_TEST_SHELL", shell_path(Path::new(target)))
                     .stdin(Stdio::null());
-                let output = match runner::suite_output(&mut cmd, start, limit)? {
-                    Ok(output) => output,
-                    Err(partial) => {
-                        println!("{suite} ({label}) {}", Tally::of(&partial, declared));
-                        return Ok(Outcome::TimedOut(start.elapsed()));
-                    }
-                };
-                let tally = Tally::of(&output.stdout, declared);
-                println!("{suite} ({label}) {tally}");
-                let mut result = outcome(output.status.code(), &output.stdout, &shell_path(&test));
-                if cfg!(windows)
-                    && label == "zeta"
-                    && matches!(result, Outcome::Passed | Outcome::Failed)
-                {
-                    let (na, rest) = not_applicable(suite, &output.stdout);
-                    for (case, reason) in &na {
-                        println!("{suite}: n/a (windows): {case}: {reason}");
-                    }
-                    if !na.is_empty() && rest == 0 && tally.complete_with(na.len()) {
-                        result = Outcome::NotApplicable(na.len());
-                    }
+                let output = runner::suite_output(&mut cmd, start, limit);
+                #[cfg(windows)]
+                if label == "zeta" && suite == "D02glob" {
+                    let cleanup = super::execution::restore_glob_directories(work.path());
+                    let removed = work.close();
+                    cleanup.and(removed)?;
                 }
+                let output = output?;
+                let test_name = shell_path(&test);
+                let (status, stdout, mut result) = match &output {
+                    Ok(output) => (
+                        output.status.code(),
+                        output.stdout.as_slice(),
+                        outcome(output.status.code(), &output.stdout, &test_name),
+                    ),
+                    Err(partial) => (None, partial.as_slice(), Outcome::TimedOut(start.elapsed())),
+                };
+                let mut tally = Tally::of(stdout, declared);
+                if cfg!(windows) && label == "zeta" {
+                    result = windows_outcome(
+                        suite,
+                        stdout,
+                        &test_name,
+                        status,
+                        result,
+                        &mut tally,
+                        |line| println!("{line}"),
+                    );
+                }
+                println!("{suite} ({label}) {tally}");
+                let Ok(output) = output else {
+                    return Ok(result);
+                };
                 println!("{suite} ({label}) {result:?} ({})", output.status);
                 ok &= result != Outcome::Failed;
                 candidate_skipped |= label == "zeta" && result == Outcome::Skipped;
@@ -666,9 +679,7 @@ enum Outcome {
     Failed,
 }
 
-/// Upstream cases with no meaning on Windows: owner decision 2026-12-19
-/// (T986, docs/1.0-COMPAT.md "Windows file conditions"). zeta keeps zsh's
-/// answer for a missing feature (false); the case is reported, not passed.
+/// Windows exceptions recorded in docs/1.0-COMPAT.md, including decision D107.
 const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
     (
         "C02cond",
@@ -706,6 +717,41 @@ const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
         "RM_STAR_SILENT",
         "ConPTY can emit BEL before the painted question regardless of the original write order (T1789)",
     ),
+    (
+        "A01grammar",
+        "`exec' with -l option",
+        "drive letter and .exe in argv[0]",
+    ),
+    (
+        "A01grammar",
+        "command -p in combination",
+        "drive letter and .EXE in command path",
+    ),
+    (
+        "A01grammar",
+        "command -p in combination, using expansion",
+        "drive letter and .EXE in command path",
+    ),
+    (
+        "A05execution",
+        "wait for stopped and continued process",
+        "no stop and continue signals",
+    ),
+    (
+        "D03procsubst",
+        "proc subst fd in forked subshell closed in parent",
+        "MSYS FIFO is unavailable to native processes",
+    ),
+    (
+        "D04parameter",
+        "ZSH_EXEPATH",
+        "absolute path starts with a drive letter",
+    ),
+    (
+        "Y01completion",
+        "ignore backslashes when sorting completion matches",
+        "backslash and pipe are forbidden in filenames",
+    ),
 ];
 
 /// Cases that block or cannot measure the behavior they assert through ConPTY.
@@ -736,95 +782,206 @@ fn skip_windows_cases(source: &str, suite: &str) -> io::Result<String> {
     Ok(out)
 }
 
-/// The failed or skipped cases of one ztst run that are not applicable on
-/// Windows, and how many other cases failed.
-fn not_applicable(suite: &str, stdout: &[u8]) -> (Vec<(String, &'static str)>, usize) {
+fn windows_glob_driver(source: &str) -> io::Result<String> {
+    let module = "zmodload zsh/parameter\n";
+    let compare =
+        "      if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout; then\n";
+    if source.matches(module).count() != 1 || source.matches(compare).count() != 1 {
+        return Err(io::Error::other("unrecognized ztst directory glob driver"));
+    }
+    // SeChangeNotifyPrivilege allows lookup of known paths under 000 and
+    // 444. It does not allow enumerating 000 or 111. Change only the two
+    // expected stdout records, leaving the suite and actual output intact.
+    // The first print fills across rows (-a). The second fills down columns.
+    let expected = r#"      case $ZTST_message in
+        ('names inside unreadable directories can be globbed if searchable')
+          print -rl -- \
+            'glob.tmp/secret-d444/dir   glob.tmp/secret-d444/file' \
+            'glob.tmp/secret-s444/dir   glob.tmp/secret-s444/file' \
+            'glob.tmp/secret-d000/file  glob.tmp/secret-d111/file' \
+            'glob.tmp/secret-d444/file  glob.tmp/secret-s000/file' \
+            'glob.tmp/secret-s111/file  glob.tmp/secret-s444/file' >$ZTST_out || exit 1
+          ;;
+        ('glob files in readable directories inside unreadable directories')
+          print -rl -- \
+            'glob.tmp/secret-d000/dir/file  glob.tmp/secret-s000/dir/file' \
+            'glob.tmp/secret-d111/dir/file  glob.tmp/secret-s111/dir/file' \
+            'glob.tmp/secret-d444/dir/file  glob.tmp/secret-s444/dir/file' >$ZTST_out || exit 1
+          ;;
+      esac
+"#;
+    Ok(source
+        .replace(
+            module,
+            &format!("{module}zmodload -F zsh/files b:mkdir b:chmod || exit 1\n"),
+        )
+        .replace(compare, &format!("{expected}{compare}")))
+}
+
+fn windows_outcome(
+    suite: &str,
+    stdout: &[u8],
+    test: &str,
+    status: Option<i32>,
+    result: Outcome,
+    tally: &mut Tally,
+    mut report: impl FnMut(String),
+) -> Outcome {
     let output = String::from_utf8_lossy(stdout);
-    let mut na = vec![];
-    let mut rest = 0;
-    for (case, skipped) in output.lines().filter_map(|l| {
-        if let Some(case) = l.strip_prefix("Was testing: ") {
-            return Some((case, false));
-        }
-        let case = l
-            .strip_prefix("Test case skipped: ")?
-            .strip_prefix(SKIPPED_NA)?
-            .strip_prefix(": ")?;
-        Some((case, true))
-    }) {
-        match NOT_APPLICABLE_ON_WINDOWS
-            .iter()
-            .find(|(s, c, _)| *s == suite && *c == case)
-        {
-            Some((_, _, reason)) if skipped || suite != "E01options" => {
-                na.push((case.to_owned(), *reason));
+    let mut failed_na = 0;
+    let mut skipped_na = 0;
+    for (_, title, reason) in NOT_APPLICABLE_ON_WINDOWS
+        .iter()
+        .filter(|(s, _, _)| *s == suite)
+    {
+        for block in case_blocks(&output).filter(|block| block.lines().next() == Some(title)) {
+            let skip = format!("Test case skipped: {SKIPPED_NA}: {title}");
+            if block.lines().any(|line| line == "Test successful.")
+                || cases(block, test, "XPassed") == 1
+            {
+                report(format!("{suite}: listed n/a (windows) but passed: {title}"));
+            } else if block.lines().any(|line| line == skip) {
+                report(format!("{suite}: n/a (windows): {title}: {reason}"));
+                skipped_na += 1;
+            } else if suite != "E01options" && cases(block, test, "failed") == 1 {
+                report(format!("{suite}: n/a (windows): {title}: {reason}"));
+                failed_na += 1;
             }
-            _ => rest += 1,
         }
     }
-    (na, rest)
+    let only_na_failures = tally.failed == failed_na
+        && cases(&output, test, "failed") == failed_na
+        && tally.na == skipped_na;
+    tally.failed -= failed_na.min(tally.failed);
+    tally.na += failed_na;
+    if tally.na > 0 && only_na_failures && tally.complete() {
+        if result == Outcome::Passed || (status == Some(1) && tally.xpassed == 0 && failed_na > 0) {
+            return Outcome::NotApplicable(tally.na);
+        }
+        if status == Some(1) && tally.xpassed > 0 {
+            return Outcome::XPassed;
+        }
+    }
+    result
 }
 
 #[test]
-fn not_applicable_cases_are_reported_apart_and_never_hide_a_failure() {
-    let out = b"Was testing: -c cond\nWas testing: -u cond\n";
-    let (na, rest) = not_applicable("C02cond", out);
-    assert_eq!(na.len(), 2);
-    assert_eq!(rest, 0);
-    let (na, rest) = not_applicable("C02cond", b"Was testing: -c cond\nWas testing: -h cond\n");
-    assert_eq!((na.len(), rest), (1, 1));
-    // Only the named suite's cases.
-    assert_eq!(not_applicable("C03traps", out).1, 2);
-    let w02 = b"Was testing: fg %- with function superjob does not pick internal job as previous\n";
+fn windows_glob_driver_uses_builtin_permissions_and_compares_real_output() {
+    let compare =
+        "      if [[ $ZTST_flags != *d* ]] && ! $ZTST_diff $diff_out $ZTST_out $ZTST_tout; then\n";
+    let source = format!("zmodload zsh/parameter\nZTST_execchunk\n{compare}");
+    let driver = windows_glob_driver(&source).unwrap();
+    assert!(driver.starts_with(
+        "zmodload zsh/parameter\nzmodload -F zsh/files b:mkdir b:chmod || exit 1\nZTST_execchunk\n"
+    ));
+    assert!(driver.ends_with(compare));
+    assert_eq!(driver.matches(">$ZTST_out || exit 1").count(), 2);
+    assert!(driver.contains("glob.tmp/secret-d000/file  glob.tmp/secret-d111/file"));
+    assert!(driver.contains("glob.tmp/secret-d444/dir/file  glob.tmp/secret-s444/dir/file"));
+    assert!(windows_glob_driver(compare).is_err());
+    assert!(windows_glob_driver("zmodload zsh/parameter\n").is_err());
+}
+
+fn case_blocks(output: &str) -> impl Iterator<Item = &str> {
+    let mut blocks = output.split("\nRunning test: ");
+    let first = blocks
+        .next()
+        .and_then(|block| block.strip_prefix("Running test: "));
+    first.into_iter().chain(blocks)
+}
+
+#[test]
+fn windows_exceptions_keep_their_own_verdicts() {
+    fn assess(
+        suite: &str,
+        output: &str,
+        declared: usize,
+        code: i32,
+    ) -> (Outcome, Tally, Vec<String>) {
+        let stdout = output.as_bytes();
+        let status = Some(code);
+        let result = outcome(status, stdout, "test.ztst");
+        let mut tally = Tally::of(stdout, declared);
+        let mut lines = vec![];
+        let result = windows_outcome(
+            suite,
+            stdout,
+            "test.ztst",
+            status,
+            result,
+            &mut tally,
+            |line| lines.push(line),
+        );
+        (result, tally, lines)
+    }
+
+    let failed = "Running test: ZSH_EXEPATH\ntest.ztst: test failed.\n";
+    let passed = "Running test: ZSH_EXEPATH\nTest successful.\ntest.ztst: all tests successful.\n";
+    let xpassed = "Running test: cleanup\ntest.ztst: test XPassed.\n";
+    let other = "Running test: ZSH_EXEPATH extra\ntest.ztst: test failed.\n";
+    let (result, tally, lines) = assess("D04parameter", failed, 1, 1);
+    assert_eq!(result, Outcome::NotApplicable(1));
+    assert_eq!((tally.matched, tally.failed, tally.na), (0, 0, 1));
+    assert!(lines[0].contains("absolute path starts with a drive letter"));
+    let (result, tally, lines) = assess("D04parameter", passed, 1, 0);
+    assert_eq!(result, Outcome::Passed);
+    assert_eq!((tally.matched, tally.na), (1, 0));
     assert_eq!(
-        not_applicable("W02jobs", w02),
-        (
-            vec![(
-                "fg %- with function superjob does not pick internal job as previous".to_string(),
-                NOT_APPLICABLE_ON_WINDOWS[5].2
-            )],
-            0
-        )
+        lines,
+        ["D04parameter: listed n/a (windows) but passed: ZSH_EXEPATH"]
     );
     assert_eq!(
-        not_applicable("W02jobs", b"Was testing: jobs -d\n").1,
-        1,
-        "only that case"
+        assess("D04parameter", &format!("{failed}{xpassed}"), 2, 1).0,
+        Outcome::XPassed
     );
-    // A driver skip is counted as n/a and does not count as a match.
-    let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
-    for (suite, case) in [
+    assert_eq!(
+        assess("D04parameter", &format!("{failed}{other}"), 2, 1).0,
+        Outcome::Failed
+    );
+    assert_eq!(assess("D04parameter", failed, 2, 1).0, Outcome::Failed);
+    // A skip that the list does not know keeps the suite's own verdict.
+    let unlisted = format!("Running test: other\nTest case skipped: {SKIPPED_NA}: other\n{failed}");
+    assert_eq!(assess("D04parameter", &unlisted, 2, 1).0, Outcome::Failed);
+    assert_eq!(assess("D04parameter", failed, 1, 3).0, Outcome::Failed);
+    assert_eq!(assess("C02cond", failed, 1, 1).0, Outcome::Failed);
+    for (suite, title) in [
+        ("A01grammar", "`exec' with -l option"),
+        ("A01grammar", "command -p in combination"),
+        ("A01grammar", "command -p in combination, using expansion"),
+        ("A05execution", "wait for stopped and continued process"),
         (
-            "W02jobs",
-            "fg %- with function superjob does not pick internal job as previous",
+            "D03procsubst",
+            "proc subst fd in forked subshell closed in parent",
         ),
-        ("E01options", "RM_STAR_SILENT"),
+        (
+            "Y01completion",
+            "ignore backslashes when sorting completion matches",
+        ),
     ] {
+        let failed = format!("Running test: {title}\ntest.ztst: test failed.\n");
+        assert_eq!(assess(suite, &failed, 1, 1).0, Outcome::NotApplicable(1));
+    }
+
+    let run = "      ZTST_execchunk <$ZTST_in >$ZTST_tout 2>$ZTST_terr\n";
+    for &(suite, case) in SKIP_ON_WINDOWS {
         let driver = skip_windows_cases(run, suite).unwrap();
         assert!(driver.contains(&format!("if [[ $ZTST_message = \"{case}\" ]]; then")));
         assert!(driver.contains(&format!("else\n{run}      fi\n")));
-        let skipped = format!("Test case skipped: {SKIPPED_NA}: {case}\n");
-        let (na, rest) = not_applicable(suite, skipped.as_bytes());
-        assert_eq!((na.len(), rest), (1, 0));
-        assert_eq!(na[0].0, case);
-        // One n/a case beside a pass is a complete run, one that died is not.
-        let done = format!("Running test: a\nTest successful.\nRunning test: b\n{skipped}");
-        assert!(Tally::of(done.as_bytes(), 2).complete_with(1));
-        assert!(!Tally::of(done.as_bytes(), 3).complete_with(1));
-        let died = format!("Running test: a\nRunning test: b\n{skipped}");
-        assert!(!Tally::of(died.as_bytes(), 2).complete_with(1));
+        let skipped = format!(
+            "Running test: {case}\nTest case skipped: {SKIPPED_NA}: {case}\ntest.ztst: all tests successful.\n"
+        );
+        assert_eq!(assess(suite, &skipped, 1, 0).0, Outcome::NotApplicable(1));
+        assert_eq!(assess(suite, &skipped, 2, 1).0, Outcome::Failed);
+        let failed = format!("Running test: {case}\ntest.ztst: test failed.\n");
+        let expected = if suite == "E01options" {
+            Outcome::Failed
+        } else {
+            Outcome::NotApplicable(1)
+        };
+        assert_eq!(assess(suite, &failed, 1, 1).0, expected);
         assert!(skip_windows_cases("", suite).is_err());
     }
-    // A real E01 failure must never be recategorized as a driver skip.
-    assert_eq!(
-        not_applicable("E01options", b"Was testing: RM_STAR_SILENT\n"),
-        (vec![], 1)
-    );
     assert_eq!(skip_windows_cases(run, "W03jobparameters").unwrap(), run);
-    assert_eq!(
-        not_applicable("W02jobs", b"Test case skipped: no zpty\n").0,
-        vec![]
-    );
     let mut lines = vec![];
     let ok = run_suites(
         &["C02cond".into(), "A01x".into()],
@@ -1085,7 +1242,7 @@ struct Tally {
     failed: usize,
     xpassed: usize,
     skipped: usize,
-    /// Skipped by the driver as not applicable.
+    /// Failed or skipped cases classified as not applicable.
     na: usize,
 }
 
@@ -1096,7 +1253,7 @@ impl Tally {
             declared,
             ..Self::default()
         };
-        for block in output.split("Running test: ").skip(1) {
+        for block in case_blocks(&output) {
             let has = |text: &str| block.lines().any(|line| line.trim_end().ends_with(text));
             *if has("Test successful.") || has("Test failed, as expected.") {
                 &mut tally.matched
@@ -1118,10 +1275,9 @@ impl Tally {
         self.declared.saturating_sub(started)
     }
 
-    /// Whether every case but these not applicable ones matched. A driver
-    /// that died leaves cases without a verdict, which must not pass as n/a.
-    fn complete_with(&self, na: usize) -> bool {
-        self.matched + self.skipped + na == self.declared
+    /// Every declared case has a verdict other than failure.
+    fn complete(&self) -> bool {
+        self.matched + self.skipped + self.xpassed + self.na == self.declared
     }
 }
 
