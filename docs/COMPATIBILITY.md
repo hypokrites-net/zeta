@@ -148,6 +148,8 @@ What a user can meet. Each was tried in this version, except where the line says
   `eval` ends. Who reads that output through a pipe waits as long. At the top of a script it is let go at once.
 - The hook `zshaddhistory` is not called, so it cannot keep a line out of the history.
 - `(exit)` does not run the `zshexit` hook in the subshell. zsh does.
+- On Linux `^C` does not end a widget of the line editor that loops or sleeps.
+- `^Z` does nothing on a subshell whose output goes to several files, as in `( sleep 20 ) >a >b`.
 - `wait %1` in a subshell does not know the jobs of the shell around it.
 - `ztie -d db/gdbm` keeps files in a format of zeta's own and cannot read those of zsh ([modules](MODULES.md#databases)).
 - `zsh/newuser` and compiled modules of others cannot be loaded.
