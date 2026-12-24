@@ -290,6 +290,8 @@ impl<'a> Shell<'a> {
         self.finish_standby_launches();
         crate::commands::finish_searches();
         if !ids.alone(self.threads()) {
+            // The fork would have given the terminal its modes back.
+            platform::apply_deferred_terminal_modes();
             return None;
         }
         let run = |child: &mut Self, fds: Descriptors| {
