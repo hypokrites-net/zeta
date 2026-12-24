@@ -17,6 +17,7 @@ mod builtin_differential;
 mod builtins_differential;
 mod empty_command_words;
 mod inshell_differential;
+mod local_specials_differential;
 mod option_errors;
 mod parameter_differential;
 mod quotes_alias_readonly_differential;
@@ -7448,20 +7449,20 @@ fn seeded_random_matches_zsh_on_linux() {
         0,
         "0 17767 9158 6249\n1 17767 9158 6249\n-1 23355 14028 10760\n417 25154 15971 18747\n2147483648 3421 23264 10016\n999999 27127 24238 18208\n24500\n",
     );
-    // The seed of a local RANDOM ends with its function, that of a subshell with it.
+    // A local restores its saved draw as a seed. A subshell keeps its own stream.
     expect(
-        "RANDOM=7; x=$RANDOM; f() { local RANDOM=7; }; RANDOM=42; f; [[ $RANDOM != $x ]] && print kept; RANDOM=42; (RANDOM=7); print $RANDOM $RANDOM",
+        "RANDOM=42; f() { local RANDOM=7; }; f; print $RANDOM $RANDOM; RANDOM=42; (RANDOM=7); print $RANDOM $RANDOM",
         0,
-        "kept\n15942 17508\n",
+        "10362 8340\n15942 17508\n",
     );
 }
 
 #[test]
 fn numeric_declarations_preserve_base_precision_and_scoped_special_state() {
     expect(
-        "typeset -i 16 hex=42; typeset -F 2 fixed=2.5; print $hex $fixed; (( hex = -hex )); print $hex $((hex+2)); SECONDS=9000; RANDOM=5; first=$RANDOM; RANDOM=5; f(){ local SECONDS=0 RANDOM=31; : $RANDOM; }; f; test $SECONDS -ge 9000 && test $RANDOM -eq $first",
+        "typeset -i 16 hex=42; typeset -F 2 fixed=2.5; print $hex $fixed; (( hex = -hex )); print $hex $((hex+2)); SECONDS=9000; RANDOM=5; f(){ local SECONDS=0 RANDOM=31; : $RANDOM; }; f; print $(( SECONDS >= 9000 )) $RANDOM",
         0,
-        "16#2A 2.50\n-16#2A -40\n",
+        "16#2A 2.50\n-16#2A -40\n1 29551\n",
     );
 }
 

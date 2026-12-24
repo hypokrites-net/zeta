@@ -3685,7 +3685,7 @@ impl<'a> Shell<'a> {
         if self.callstack.is_empty() {
             self.script_file.get_or_insert_with(|| caller.0.clone());
             // A function or an eval outside of all others is called from $0.
-            if let Some(zero) = zero {
+            if let Some(zero) = zero.or_else(|| function.then_some(self.argzero.as_slice())) {
                 let zero = String::from_utf8_lossy(zero);
                 caller.0 = zero.as_ref().into();
                 caller_function.0 = caller.0.clone();
@@ -3756,9 +3756,12 @@ impl<'a> Shell<'a> {
         self.calls += 1;
         let argv = std::mem::replace(&mut self.positional, Arc::new(args.to_vec()));
         let zero = if self.options.contains_id(opt!("functionargzero")) {
-            std::mem::replace(&mut self.argzero, name.unwrap_or(b"(anon)").into())
+            Some(std::mem::replace(
+                &mut self.argzero,
+                name.unwrap_or(b"(anon)").into(),
+            ))
         } else {
-            self.argzero.clone()
+            None
         };
         let private_depth = self.hide_privates();
         self.scopes.push(empty_scope());
@@ -3783,7 +3786,7 @@ impl<'a> Shell<'a> {
             self.options.remove_id(opt!("warnnestedvar"));
         }
         let emulation = self.emulation;
-        self.push_frame(name.unwrap_or(b"(anon)"), location, true, Some(&zero));
+        self.push_frame(name.unwrap_or(b"(anon)"), location, true, zero.as_deref());
         let optind = (self.variables.contains_key("OPTIND")
             || self.environment.get("OPTIND").is_some())
         .then(|| self.snapshot("OPTIND"));
@@ -3792,6 +3795,7 @@ impl<'a> Shell<'a> {
             self.optchar = 0;
             if optind.is_some() {
                 self.variables.remove("OPTIND");
+                self.environment.remove("OPTIND");
             }
         }
         let saved_traps = self.traps.clone();
@@ -3897,17 +3901,7 @@ impl<'a> Shell<'a> {
             }
             self.exit_trap_posix = true;
         }
-        if !self.options.contains_id(opt!("posixbuiltins")) {
-            if let Some(optind) = optind {
-                self.restore_one("OPTIND", optind);
-            } else {
-                self.variables.remove("OPTIND");
-                if self.environment.get("OPTIND").is_some() {
-                    self.environment.remove("OPTIND");
-                }
-            }
-            self.optchar = optchar;
-        }
+        let restore_getopts = !self.options.contains_id(opt!("posixbuiltins"));
         self.callstack.pop();
         self.local_trace = parent_trace;
         self.local_warn_nested = parent_warn;
@@ -3958,9 +3952,24 @@ impl<'a> Shell<'a> {
             self.jump = None;
         }
         self.leave_parameter_scope();
+        // A local OPTIND saves the function's initial value. The frame's
+        // getopts state belongs to the caller and is restored after that local.
+        if restore_getopts {
+            if let Some(optind) = optind {
+                self.restore_one("OPTIND", optind);
+            } else {
+                self.variables.remove("OPTIND");
+                if self.environment.get("OPTIND").is_some() {
+                    self.environment.remove("OPTIND");
+                }
+            }
+            self.optchar = optchar;
+        }
         self.name_identity_errors(name);
         self.positional = argv;
-        self.argzero = zero;
+        if let Some(zero) = zero {
+            self.argzero = zero;
+        }
         self.calls -= 1;
         // A return from the body ends this frame. A return executed by
         // its string EXIT trap is evaluated in the caller's frame.
