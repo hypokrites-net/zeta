@@ -1449,11 +1449,11 @@ impl Shell<'_> {
         Some(esc)
     }
     fn locale_info(&self) -> Data {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             Data::association(platform::locale_info(&self.environment))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             assoc([("CODESET", "UTF-8")].into_iter())
         }
@@ -2887,5 +2887,119 @@ mod tests {
         let next = shell.math("rand48(seed)").unwrap().float();
         assert_eq!(next, 0x5deece678_u64 as f64 / (1u64 << 48) as f64);
         assert_eq!(shell.get("seed").unwrap().scalar(), b"e678deec0005");
+    }
+
+    #[test]
+    fn langinfo_exposes_all_55_zsh_names_and_is_readonly() {
+        let expected = [
+            ("D_T_FMT", "%a %b %e %H:%M:%S %Y"),
+            ("D_FMT", "%m/%d/%y"),
+            ("T_FMT", "%H:%M:%S"),
+            ("T_FMT_AMPM", "%I:%M:%S %p"),
+            ("AM_STR", "AM"),
+            ("PM_STR", "PM"),
+            ("RADIXCHAR", "."),
+            ("THOUSEP", ""),
+            ("YESEXPR", "^[yY]"),
+            ("NOEXPR", "^[nN]"),
+            ("CRNCYSTR", "-"),
+            ("ABDAY_1", "Sun"),
+            ("ABDAY_2", "Mon"),
+            ("ABDAY_3", "Tue"),
+            ("ABDAY_4", "Wed"),
+            ("ABDAY_5", "Thu"),
+            ("ABDAY_6", "Fri"),
+            ("ABDAY_7", "Sat"),
+            ("DAY_1", "Sunday"),
+            ("DAY_2", "Monday"),
+            ("DAY_3", "Tuesday"),
+            ("DAY_4", "Wednesday"),
+            ("DAY_5", "Thursday"),
+            ("DAY_6", "Friday"),
+            ("DAY_7", "Saturday"),
+            ("ABMON_1", "Jan"),
+            ("ABMON_2", "Feb"),
+            ("ABMON_3", "Mar"),
+            ("ABMON_4", "Apr"),
+            ("ABMON_5", "May"),
+            ("ABMON_6", "Jun"),
+            ("ABMON_7", "Jul"),
+            ("ABMON_8", "Aug"),
+            ("ABMON_9", "Sep"),
+            ("ABMON_10", "Oct"),
+            ("ABMON_11", "Nov"),
+            ("ABMON_12", "Dec"),
+            ("MON_1", "January"),
+            ("MON_2", "February"),
+            ("MON_3", "March"),
+            ("MON_4", "April"),
+            ("MON_5", "May"),
+            ("MON_6", "June"),
+            ("MON_7", "July"),
+            ("MON_8", "August"),
+            ("MON_9", "September"),
+            ("MON_10", "October"),
+            ("MON_11", "November"),
+            ("MON_12", "December"),
+            ("ERA", ""),
+            ("ERA_D_FMT", ""),
+            ("ERA_D_T_FMT", ""),
+            ("ERA_T_FMT", ""),
+            ("ALT_DIGITS", ""),
+        ];
+
+        let (status, out, err) = crate::tests::eval(
+            "export LC_ALL=C; zmodload zsh/langinfo; \
+             print -r -- $langinfo[DAY_1] $langinfo[ABDAY_1] $langinfo[MON_12] \
+             $langinfo[ABMON_1] $langinfo[AM_STR] $langinfo[YESEXPR]",
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (0, "Sunday Sun December Jan AM ^[yY]\n", "")
+        );
+
+        let (status, out, err) = crate::tests::eval(
+            "export LC_ALL=C; zmodload zsh/langinfo; \
+             print -r -- $#langinfo; print -rl -- ${(k)langinfo}",
+        );
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some("55"));
+        let mut keys: Vec<&str> = lines.collect();
+        let mut expected_keys: Vec<&str> = expected.iter().map(|&(k, _)| k).collect();
+        expected_keys.push("CODESET");
+        expected_keys.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(keys, expected_keys);
+
+        let mut script = String::from(
+            "export LC_ALL=C; zmodload zsh/langinfo; \
+             print -r -- \"${+langinfo[CODESET]}:${langinfo[CODESET]}\"\n",
+        );
+        for &(name, _) in &expected {
+            script.push_str(&format!(
+                "print -r -- \"{name}=${{+langinfo[{name}]}}:${{langinfo[{name}]}}\"\n"
+            ));
+        }
+        script.push_str("print -r -- \"${+langinfo[NOSUCHNAME]}:${langinfo[NOSUCHNAME]}\"\n");
+        let (status, out, err) = crate::tests::eval(&script);
+        assert_eq!((status.last, err.as_str()), (0, ""));
+        let mut lines = out.lines();
+        let codeset_line = lines.next().unwrap();
+        assert!(codeset_line.starts_with("1:"), "{codeset_line}");
+        #[cfg(windows)]
+        assert_eq!(codeset_line, "1:UTF-8");
+        #[cfg(target_os = "linux")]
+        assert!(codeset_line.len() > 2, "{codeset_line}");
+        for &(name, value) in &expected {
+            assert_eq!(lines.next(), Some(format!("{name}=1:{value}").as_str()));
+        }
+        assert_eq!(lines.next(), Some("0:"));
+        assert_eq!(lines.next(), None);
+
+        let (status, _out, err) =
+            crate::tests::eval("export LC_ALL=C; zmodload zsh/langinfo; langinfo[DAY_1]=Funday");
+        assert_ne!(status.last, 0);
+        assert!(err.contains("read-only variable: langinfo"), "{err}");
     }
 }
