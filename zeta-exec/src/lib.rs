@@ -3027,9 +3027,6 @@ impl<'a> Shell<'a> {
             Stage::Finished(self.report_command(e, &io.fds, token, unnumbered))
         });
         if keep_redirections && self.job_descriptors.is_none() {
-            if let Some(fds) = &mut trap_fds {
-                fds.clone_from(&io.fds);
-            }
             self.job_descriptors = Some(io.fds.clone());
         }
         // Once the child owns the descriptors, the launcher must release its

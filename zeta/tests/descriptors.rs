@@ -326,11 +326,12 @@ fn a_startup_file_can_change_the_directory() {
     let (out, err) = place.run_from_sh(
         "mkdir sub; echo 'print sourced' >sub/script; echo 'cd sub' >.zshenv
          commands='print *; . ./script; /bin/ls'; export ZDOTDIR=$PWD
-         echo \"$commands\" | \"$0\"; \"$0\" -c \"$commands\"",
+         echo \"$commands\" | \"$0\"; \"$0\" -c \"$commands\"
+         \"$0\" -ic \"$commands\" </dev/null",
     );
     assert_eq!(
         (&*out, &*err),
-        (&*"script\nsourced\nscript\n".repeat(2), "")
+        (&*"script\nsourced\nscript\n".repeat(3), "")
     );
 }
 
@@ -422,6 +423,16 @@ fn a_job_starts_while_many_numbers_are_in_use() {
         .output()
         .unwrap();
     assert_eq!(output.stdout, b"one\ntwo\n", "{output:?}");
+    // Why a program did not start is still told.
+    let script = script.replace("/bin/echo one", "./bad");
+    place.run("print '#!/nonexistent/x' >bad; /bin/chmod +x bad");
+    let output = place
+        .command("timeout")
+        .args(["20", SHELL, "-fc", &script])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("bad interpreter: /nonexistent/x"), "{err}");
 }
 
 /// Descriptors that trade places, and one that stands for several.
