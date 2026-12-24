@@ -723,6 +723,7 @@ fn worker_receives_history_gaps_times_and_injected_word_boundaries() {
     }
     parent.settings.size = 39;
     parent.resize();
+    parent.record_as(b"unsaved", 1, Origin::Typed, Keep::Unsaved);
     parent.inject_words(&[b"one word".to_vec(), Vec::new(), b"three".to_vec()]);
     let mut child = History::default();
     child

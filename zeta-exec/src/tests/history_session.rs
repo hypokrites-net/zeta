@@ -134,6 +134,20 @@ fn timed_append_includes_print_only_but_skips_exit_with_no_rcs() {
 }
 
 #[test]
+fn a_line_kept_out_of_the_file_leaves_it_alone_after_it_ran() {
+    let dir = tempdir().unwrap();
+    let mut s = session(dir.path());
+    fs::create_dir(dir.path().join("out")).unwrap();
+    submit(
+        &mut s,
+        " HISTFILE=out SAVEHIST=10; zshaddhistory() { return 2 }; setopt inc_append_history_time",
+    );
+    submit(&mut s, ": a");
+    assert_eq!(s.history().entries().len(), 1);
+    assert_eq!(stream(&s, 2), "");
+}
+
+#[test]
 fn an_empty_line_leaves_the_history_file_alone() {
     let dir = tempdir().unwrap();
     let mut s = session(dir.path());

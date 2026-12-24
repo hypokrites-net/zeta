@@ -25,7 +25,10 @@ rt() { return $1 }
 fn session(rc: &str, input: &str) -> String {
     let home = tempfile::tempdir().unwrap();
     let path = home.path();
-    fs::write(path.join(".zshrc"), format!("{RC}{rc}")).unwrap();
+    // Where add-zsh-hook is.
+    let functions = concat!(env!("CARGO_MANIFEST_DIR"), "/../functions").replace('\\', "/");
+    let start = format!("{RC}fpath=('{functions}' $fpath)\n");
+    fs::write(path.join(".zshrc"), start + rc).unwrap();
     fs::write(path.join("input"), input).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_zeta"));
     common::isolate(&mut command, path);
@@ -89,7 +92,7 @@ fn without_echo(text: &str) -> String {
 fn the_history_keeps_the_lines_that_zsh_keeps() {
     let text = include_str!("history_hook_5_9_3.txt").replace('\r', "");
     let cases: Vec<_> = text.split("=== ").skip(1).collect();
-    assert_eq!(cases.len(), 117);
+    assert_eq!(cases.len(), 120);
     let next = Mutex::new(cases.iter());
     let wrong = Mutex::new(Vec::new());
     std::thread::scope(|scope| {

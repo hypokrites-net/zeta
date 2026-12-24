@@ -2951,6 +2951,49 @@ fc -AI other
 FILE third
 fc -WI third
 
+=== a descriptor and a folder that the hook changes
+zshaddhistory() { [[ $1 = *open* ]] && { exec 3>log; mkdir sub; cd sub }; return 0 }
+---
+: open
+print written >&3; print ${PWD:t}
+---
+OUT
+sub
+ERR
+STATUS 0
+FILE hist
+\: open
+print written >&3; print ${PWD:t}
+FILE log
+written
+
+=== a soft error behind status 0
+zshaddhistory() { while :; do : $((1/0)); done }
+---
+print a
+fc -l 1
+---
+OUT
+a
+    1  fc -l 1
+ERR
+zshaddhistory: division by zero
+zshaddhistory: division by zero
+STATUS 0
+
+=== an error behind a loop
+a() { for x in 1; do eval ': ${nosuch?bad}'; done }
+zshaddhistory_functions=(a)
+---
+print a
+fc -l 1
+---
+OUT
+ERR
+(eval):1: nosuch: bad
+(eval):1: nosuch: bad
+STATUS 0
+
 === no hook: blank lines and spaces
 setopt histignorespace
 ---
