@@ -23,6 +23,8 @@ const READS: &[u8] = b"\x1b[?2004h";
 
 /// `role` says which shell runs, by its process and not by its terminal. `P`
 /// writes a line to the file of that shell, and `M` makes a file as a sign.
+/// `turn` succeeds once for each number: a loop that makes copies ends even if
+/// the copies do not know what they are.
 const SETUP: &str = r#"zmodload zsh/clone
 unsetopt banghist promptsp
 F=$$ T1=$TTY
@@ -30,6 +32,7 @@ role() { [[ $$ == $F ]] && print first || print second }
 P() { print -r -- "$*" >> $D/$(role) }
 M() { : > $D/$1.$(role) }
 W() { local -i n; while [[ ! -e $D/$1 ]] && (( n++ < 2000 )); do sleep .01; done }
+turn() { setopt localoptions noclobber; { print -n > turn.$1 } 2> /dev/null }
 line() { case $TTY in ($T1) print T1;; ($T2) print T2;; (*) print "[$TTY]";; esac }
 cd $D
 "#;
@@ -236,7 +239,7 @@ pub const CASES: &[Case] = &[
         steps: &[
             First("exec 5> five; coproc cat"),
             First(
-                r#"f() { { { clone $T2 } > a; print mid $(role) } > b; print low $(role) }; f > c; print end $(role); print -u5 $(role); print -p co 2> /dev/null; P $?; M done"#,
+                r#"f() { { { clone $T2; [[ $(role) == first ]] || P $(ls -l /proc/$$/fd | grep -c -- "$T1\$") } > a; print mid $(role) } > b; print low $(role) }; f > c; print end $(role); print -u5 $(role); print -p co 2> /dev/null; P $?; M done"#,
             ),
             Wait(&["done.first", "done.second"]),
             Second("P $(ls -l /proc/$$/fd | grep -c -- \"$T1\\$\"); M end"),
@@ -244,7 +247,7 @@ pub const CASES: &[Case] = &[
             First("coproc exit"),
         ],
         first: "0\n",
-        second: "1\n0\n",
+        second: "0\n1\n0\n",
         files: &[
             ("a", Some("")),
             ("b", Some("mid first\n")),
@@ -260,8 +263,14 @@ pub const CASES: &[Case] = &[
                 r#"{ { clone $T2 } > a; print x; M done; [[ $(role) == first ]] || { W go; M end } } | cat > cat.out; P "$? $(<cat.out)"; : > go"#,
             ),
             Wait(&["done.first", "done.second", "first", "end.second"]),
+            // The copy is still inside of everything that writes to the pipe.
+            First(
+                r#"f() { { clone /dev/null; [[ $(role) == first ]] || { W went; P waited; M in; exit } } > a; print x }; { f; print y } | cat > cat.out; P $(<cat.out); : > went"#,
+            ),
+            Wait(&["went", "in.second"]),
         ],
-        first: "0 x\n",
+        first: "0 x\nx y\n",
+        second: "waited\n",
         ..CASE
     },
     Case {
@@ -274,8 +283,13 @@ pub const CASES: &[Case] = &[
             Wait(&["free.first"]),
             Second("zsystem flock -t 0 lock; P $?; M end"),
             Wait(&["end.second"]),
+            First(
+                r#"g() { clone /dev/null; if [[ $(role) == first ]]; then zsystem flock -u $fd; M unlocked; W in.second; else W unlocked.first; zsystem flock -t 0 other; P $?; M in; exit; fi }"#,
+            ),
+            First("h() { print > other; zsystem flock -f fd other; { g } > c }; h > d; M last"),
+            Wait(&["last.first", "in.second"]),
         ],
-        second: "0\n",
+        second: "0\n0\n",
         ..CASE
     },
     Case {
@@ -429,16 +443,27 @@ W end.second
         name: "a_signal_for_the_first_shells_group",
         // It comes right after each fork, when the copy may not have left yet.
         steps: &[
-            First("trap '(( $! )) || : > caught' INT"),
+            First("trap '(( $! )) || : > caught' INT USR1"),
             First(
-                "for i in {1..25}; do clone /dev/null; (( $! )) || { P $i; exit }; kill -INT 0; done; trap - INT; M done",
+                "for i in {1..25}; do turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; kill -INT 0; done; M done",
             ),
             Wait(&["done.first"]),
+            // One that arrives just before the fork.
             First(
-                "n=0; until [[ $(wc -l < second) -ge 25 ]] || (( n++ > 99 )); do sleep .05; done; M end",
+                "repeat 100000 kill -USR1 $F & for i in {26..50}; do turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; done; kill %1; wait; trap - INT USR1; M more",
+            ),
+            Wait(&["more.first"]),
+            // One that ends the first shell, here a subshell.
+            First(
+                "for i in {51..75}; do (turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; kill -TERM 0; sleep 9) & wait; done; M last",
+            ),
+            Wait(&["last.first"]),
+            First(
+                "n=0; until [[ $(wc -l < second) -ge 75 ]] || (( n++ > 99 )); do sleep .05; done; P $(sort -u second | wc -l); M end",
             ),
             Wait(&["end.first"]),
         ],
+        first: "75\n",
         second: "*",
         files: &[("caught", None)],
         // zsh does not hold such a signal back from the copy.
@@ -450,7 +475,7 @@ W end.second
         steps: &[
             // PATH is scanned in the background while the first line is typed.
             First(
-                r#"rehash; for i in {1..25}; do clone /dev/null; (( $! )) || { P $i; exit }; done; M done"#,
+                r#"rehash; for i in {1..25}; do turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; done; M done"#,
             ),
             Wait(&["done.first"]),
             First(
