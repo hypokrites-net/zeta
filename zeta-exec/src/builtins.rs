@@ -4598,7 +4598,7 @@ impl Shell<'_> {
             }
         } else if let Some(p) = detail {
             if verbose && category == "hashed" {
-                let shown = fc::nice_line(n.as_bytes());
+                let shown = zeta_lex::nice_line(n.as_bytes());
                 out.write_all(&shown)?;
                 write!(out, " is hashed to ")?;
             } else if verbose {
@@ -6850,9 +6850,10 @@ impl Shell<'_> {
             {
                 if self.signal_ready() {
                     self.pending_signals(fds);
-                    if self.jump.is_some() {
-                        return Ok(self.last);
-                    }
+                }
+                self.check_idle(fds);
+                if self.jump.is_some() {
+                    return Ok(self.last);
                 }
                 // zsh's -t checks availability before consuming the first byte.
                 let remaining = timeout.map(|d| d.saturating_sub(started.elapsed()));
@@ -6906,7 +6907,12 @@ impl Shell<'_> {
                     ended |= !from_stack;
                     break;
                 }
-                Ok(_) => timeout = None,
+                Ok(_) => {
+                    timeout = None;
+                    if let Some(e) = &mut self.editor {
+                        e.key_arrived();
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
             }

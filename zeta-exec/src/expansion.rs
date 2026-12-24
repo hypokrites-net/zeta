@@ -2734,7 +2734,8 @@ impl Shell<'_> {
                     } else {
                         &e.message
                     };
-                writeln!(platform::file(fds, 2)?, "{}:{line}: {message}", self.name)?;
+                let name = nice_text(self.name);
+                writeln!(platform::file(fds, 2)?, "{name}:{line}: {message}")?;
                 self.abort_expansion();
                 self.last = 1;
                 return Ok(Data::default());

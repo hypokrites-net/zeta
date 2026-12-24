@@ -36,10 +36,11 @@ use keymap::Binding;
 pub(crate) use keymap::Keymaps;
 use std::{
     io::{self, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub(crate) use terminal::drawing_size;
 pub use terminal::{Console, Input, Terminal};
+use zeta_lex::nice_text;
 
 pub(super) fn confirm_removal(
     term: &mut dyn Terminal,
@@ -184,6 +185,8 @@ pub(super) enum WidgetRead {
     Size,
     Raw(Option<Duration>),
     Character,
+    /// Reads nothing: the time at which TMOUT runs out has changed.
+    Alarm(Option<Instant>),
 }
 pub(super) enum WidgetGot {
     Key(input::Key),
@@ -211,6 +214,10 @@ fn serve_read(
     Ok(match read {
         WidgetRead::Size => WidgetGot::Size(t.reported_size()?),
         WidgetRead::Raw(timeout) => WidgetGot::Raw(decoder.raw(t, timeout)?),
+        WidgetRead::Alarm(at) => {
+            decoder.alarm = at;
+            WidgetGot::Raw(Input::Timeout)
+        }
         WidgetRead::Character => match decoder.raw(t, None)? {
             Input::Byte(b) => WidgetGot::Character(decoder.character(t, b, wait)?),
             other => WidgetGot::Raw(other),
@@ -308,7 +315,7 @@ impl Redisplay {
                 s.query
             )
         } else if let Some(n) = &e.named {
-            format!("execute: {n}")
+            format!("execute: {}", nice_text(n))
         } else {
             e.message.clone()
         };
@@ -1368,18 +1375,16 @@ impl Shell<'_> {
                 }
                 result.map(|()| 0)
             }
-            // Invalidate the display before the widget prints. The refresh
-            // shows the line as it is now; the following redraw makes the next
-            // paint start from a blank model instead of patching over output
-            // the widget is about to write.
+            // Invalidate the display before the widget prints. The next paint
+            // draws the whole line below that output instead of patching the
+            // screen above it.
             b'I' => {
                 let editor = self.editor.as_mut().unwrap();
-                let redraw = editor.redraw;
                 let clear_screen = editor.clear_screen;
                 editor.trash = true;
                 self.paint_pending_redisplay()?;
                 if let Some(editor) = self.editor.as_mut() {
-                    editor.redraw = redraw;
+                    editor.redraw = true;
                     editor.clear_screen = clear_screen;
                 }
                 Ok(0)
@@ -1518,6 +1523,45 @@ impl Shell<'_> {
             self.report(error, fds, None);
         }
     }
+    fn idle_limit(&mut self) -> Option<Duration> {
+        let limit = self.get("TMOUT")?.scalar();
+        let seconds = self.math(&String::from_utf8_lossy(&limit)).ok()?.integer();
+        let seconds = u64::try_from(seconds).ok().filter(|&n| n > 0)?;
+        Some(Duration::from_secs(seconds))
+    }
+    /// Let the time of TMOUT begin with this line.
+    fn start_alarm(&mut self) {
+        let limit = self.idle_limit();
+        let e = self.editor.as_mut().unwrap();
+        e.alarm = limit.and_then(|limit| e.last_key.checked_add(limit));
+    }
+    /// TMOUT has run out (Src/signals.c, SIGALRM): run the ALRM trap, or end
+    /// the shell unless a key came in the meantime.
+    pub(crate) fn check_idle(&mut self, fds: &Descriptors) {
+        let Some(e) = &self.editor else { return };
+        if e.level != self.subshell_level || e.alarm.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        let trapped = self.run_trap("ALRM", fds, true);
+        let limit = self.idle_limit();
+        let e = self.editor.as_mut().unwrap();
+        let from = if trapped { Instant::now() } else { e.last_key };
+        e.alarm = limit.and_then(|limit| from.checked_add(limit));
+        if !trapped && e.alarm.is_some_and(|at| at <= Instant::now()) {
+            e.timed_out = true;
+            self.last = 14;
+            self.jump = Some(Jump::Exit);
+        }
+    }
+    /// The editor of a finished line. Once the line is off the screen, TMOUT
+    /// tells why the shell ends.
+    fn end_editor(&mut self, fds: &Descriptors) -> Editor {
+        let editor = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
+        if editor.timed_out {
+            self.report(Fault::error("timeout"), fds, None);
+        }
+        editor
+    }
     // A shell widget can refresh the screen and then block in read -k.
     // Keep the terminal on its owning thread while the widget evaluates.
     fn with_refresh(
@@ -1612,6 +1656,19 @@ impl Shell<'_> {
                 match output.read(read.clone(), std::mem::take(&mut pushed)) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                         self.pending_signals(fds);
+                        let before = self.editor.as_ref().unwrap().alarm;
+                        self.check_idle(fds);
+                        let alarm = self.editor.as_ref().unwrap().alarm;
+                        if alarm != before {
+                            output.read(WidgetRead::Alarm(alarm), vec![])?;
+                        }
+                        if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
+                            // The way out needs no message.
+                            return Err(Fault {
+                                code: self.last,
+                                ..Fault::error("")
+                            });
+                        }
                         if self.jump.is_none() && self.active_traps == 0 {
                             continue;
                         }
@@ -1623,7 +1680,10 @@ impl Shell<'_> {
                         }
                         return Err(e.into());
                     }
-                    got => return Ok(got?),
+                    got => {
+                        self.editor.as_mut().unwrap().key_arrived();
+                        return Ok(got?);
+                    }
                 }
             }
         }
@@ -1649,7 +1709,7 @@ impl Shell<'_> {
             self.invoke_builtin(&base, args, fds)
         } else {
             // zsh says so below the line and rings the bell.
-            self.editor.as_mut().unwrap().message = format!("No such widget `{w}'");
+            self.editor.as_mut().unwrap().message = format!("No such widget `{}'", nice_text(w));
             Ok(1)
         };
         self.editor.as_mut().unwrap().widget = previous;
@@ -1706,13 +1766,19 @@ impl Shell<'_> {
                     self.invoke("zle-line-pre-redraw", &[], fds)?;
                 }
                 self.paint_pending_redisplay()?;
-                perform(self, fds, &mut term, &mut decoder, wait, |_, frame| {
+                let paint = |_: &mut dyn Terminal, frame: &Redisplay| {
                     if let Some(output) = output.clone() {
                         Self::send_refresh(output, frame.clone())
                             .map_err(|_| io::Error::other("editor output closed"))?;
                     }
                     Ok(())
-                })?;
+                };
+                match perform(self, fds, &mut term, &mut decoder, wait, paint) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    done => {
+                        done?;
+                    }
+                }
                 if self.editor.as_ref().unwrap().result != Outcome::Editing
                     || self.jump == Some(Jump::Exit)
                 {
@@ -1729,8 +1795,13 @@ impl Shell<'_> {
         if decoder.queued() > 0 {
             e.pushed_keys.push(decoder.take_queue());
         }
-        let status = i32::from(e.result == Outcome::Interrupt);
+        let interrupted = e.result == Outcome::Interrupt;
         e.result = Outcome::Editing;
+        let status = if self.exits() {
+            self.last
+        } else {
+            i32::from(interrupted)
+        };
         result.map(|()| status)
     }
 
@@ -2282,14 +2353,37 @@ fn perform<T: Terminal>(
     mut paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
 ) -> io::Result<bool> {
     decoder.signal_aware = shell.host.is_some();
-    let signal = crate::signals::pending();
+    // Only a shell with a host takes them; for another one they stay.
+    let mut signal = decoder.signal_aware && crate::signals::pending();
     shell.pending_signals(fds);
-    if shell.jump == Some(Jump::Return) {
-        shell.jump = None;
-        shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
+    let alarm = shell.editor.as_ref().unwrap().alarm;
+    if shell.jump.is_none()
+        && (shell.schedule_due() || alarm.is_some_and(|at| Instant::now() >= at))
+    {
+        signal = true;
+        let result = shell.with_refresh(
+            |sh| {
+                sh.plain_output()?;
+                sh.run_schedules(fds);
+                if sh.jump.is_none() {
+                    sh.check_idle(fds);
+                }
+                Ok(0)
+            },
+            t,
+            &mut paint,
+        );
+        if let Err(e) = result {
+            shell.report(e, fds, None);
+        }
+    }
+    decoder.alarm = shell.editor.as_ref().unwrap().alarm;
+    if shell.jump == Some(Jump::Exit) {
         return Ok(true);
     }
-    if shell.jump == Some(Jump::Exit) {
+    // An interrupt, or a trap that returned an error, ends the line.
+    if shell.jump.take().is_some() {
+        shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
         return Ok(true);
     }
     if shell.options.contains("notify") {
@@ -2371,6 +2465,7 @@ fn perform<T: Terminal>(
     let e = shell.editor.as_ref().unwrap();
     if let Some(w) = e.pending.clone() {
         if let Input::Byte(b) = decoder.raw(t, None)? {
+            shell.editor.as_mut().unwrap().key_arrived();
             let bytes = decoder.character(t, b, wait)?;
             let c = String::from_utf8_lossy(&bytes)
                 .chars()
@@ -2483,6 +2578,7 @@ fn perform<T: Terminal>(
     let e = shell.editor.as_deref_mut().unwrap();
     e.terminal_pending = t.pending_input();
     e.queued = decoder.queued();
+    e.key_arrived();
     e.keys = keys;
     e.message.clear();
     let builtin = w.trim_start_matches('.');
@@ -2522,6 +2618,12 @@ fn perform<T: Terminal>(
                 name.pop();
                 e.named = Some(name);
                 return Ok(true);
+            }
+            "bracketed-paste" => {
+                let text = decoder.paste(t, &e.keys);
+                name.push_str(text.as_deref().unwrap_or_default());
+                e.named = Some(name);
+                return text.map(|_| true);
             }
             _ => {
                 name.push_str(&String::from_utf8_lossy(&e.keys));
@@ -2743,8 +2845,10 @@ fn perform<T: Terminal>(
             bell(t)?;
         }
     }
-    shell.last = status;
-    shell.pipeline = pipeline;
+    if !shell.exits() {
+        shell.last = status;
+        shell.pipeline = pipeline;
+    }
     let e = shell.editor.as_mut().unwrap();
     for (reg, text) in e.copies.drain(..) {
         terminal::copy_clipboard(t, reg, text.as_bytes())?;
@@ -2852,6 +2956,7 @@ impl Interactive {
             }
             editor.line.event = number;
             self.shell.editor = Some(crate::Shared::new(editor));
+            self.shell.start_alarm();
             let cursor = std::sync::Mutex::new(cursor::Cursor::new(&mut self.shell));
             let mut integration = terminal::Integration::default();
             let mut modkeys = false;
@@ -3006,7 +3111,7 @@ impl Interactive {
             // The accepted line may fork; no standby launch thread may remain.
             #[cfg(target_os = "linux")]
             self.shell.finish_standby_launches();
-            let e = std::sync::Arc::unwrap_or_clone(self.shell.editor.take().unwrap().0);
+            let e = self.shell.end_editor(&self.fds);
             memory = e.memory;
             self.shell.buffer_stack.append(&mut memory.stack);
             run.and(restore)?;
@@ -3358,7 +3463,7 @@ impl Shell<'_> {
             self.vared_read_line(fds)?
         };
         let Some(edited) = edited else {
-            return Ok(1);
+            return Ok(if self.exits() { self.last } else { 1 });
         };
         match kind {
             VaredKind::Scalar => {
@@ -3471,6 +3576,7 @@ impl Shell<'_> {
             |s: Option<&[u8]>| String::from_utf8_lossy(s.unwrap_or_default()).into_owned();
         editor.vared_prompts = Some((raw_prompt(edit.prompt), raw_prompt(edit.rprompt)));
         self.editor = Some(crate::Shared::new(editor));
+        self.start_alarm();
         let cursor = std::sync::Mutex::new(cursor::Cursor::new(self));
         let mut decoder = Decoder::default();
         let run = (|| -> io::Result<()> {
@@ -3554,7 +3660,7 @@ impl Shell<'_> {
             self.transformed(fds, term, |t| display.finish(t))
         })();
         let restore = cursor.into_inner().unwrap().finish(self, term, T::restore);
-        let e = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
+        let e = self.end_editor(fds);
         if let Some(history) = saved_history {
             self.history = history;
         }

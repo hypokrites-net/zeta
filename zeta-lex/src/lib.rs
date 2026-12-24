@@ -213,14 +213,15 @@ impl Error {
         first_line: Option<usize>,
         by_line: bool,
     ) -> String {
+        let name = nice_text(name);
         let prefix = |end: usize| {
             let (first, start) = match (first_line, self.lines_from) {
-                (None, _) => return name.to_owned(),
+                (None, _) => return name.to_string(),
                 (_, Some(start)) => (0, start),
                 (Some(first), None) => (first, 0),
             };
             match first + source[start..end].matches('\n').count() {
-                0 => name.to_owned(),
+                0 => name.to_string(),
                 line => format!("{name}:{line}"),
             }
         };
@@ -298,6 +299,46 @@ impl Error {
         } else {
             Self::new(offset, format!("parse error near `{near}'"))
         }
+    }
+}
+
+/// Control characters as nicezputs of Src/utils.c shows them.
+pub fn nice_line(line: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(line.len());
+    for chunk in line.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\n' => out.extend_from_slice(b"\\n"),
+                '\t' => out.extend_from_slice(b"\\t"),
+                '\0'..'\x20' => out.extend_from_slice(&[b'^', c as u8 + 0x40]),
+                '\x7f' => out.extend_from_slice(b"^?"),
+                '\u{80}'..='\u{9f}' => {
+                    out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+                }
+                _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            }
+        }
+        for &b in chunk.invalid() {
+            out.extend_from_slice(b"\\M-");
+            match b & 0x7f {
+                c @ 0..0x20 => out.extend_from_slice(&[b'^', c + 0x40]),
+                0x7f => out.extend_from_slice(b"^?"),
+                c => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+/// `nice_line` for text that is about to reach a terminal: a name from outside
+/// must not send it any sequence.
+pub fn nice_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(char::is_control) {
+        String::from_utf8_lossy(&nice_line(text.as_bytes()))
+            .into_owned()
+            .into()
+    } else {
+        text.into()
     }
 }
 

@@ -1285,6 +1285,13 @@ impl Interactive {
         // cannot cost the history.
         self.shell.end_input();
         // The end of the input and HUP come together when a terminal closes.
+        if !self.shell.hung_up
+            && self
+                .stdin()
+                .is_ok_and(|file| platform::terminal_gone(&file))
+        {
+            signals::await_hangup();
+        }
         if signals::hangup_pending() {
             self.shell.pending_signals(&self.fds);
         }
@@ -1525,7 +1532,8 @@ impl SessionOptions {
         let missing = || {
             let executable = word::directory_bytes(Path::new(argv0));
             let executable = String::from_utf8_lossy(&executable);
-            (127, format!("{executable}: can't open input file: {name}"))
+            let message = format!("{executable}: can't open input file: {name}");
+            (127, zeta_lex::nice_text(&message).into_owned())
         };
         let path = if state.options.contains_id(opt!("pathscript")) {
             state.variables.get("PATH").map_or_else(

@@ -905,3 +905,35 @@ fn an_ended_shell_leaves_no_entry_in_the_signal_groups() {
     assert_eq!(left(), [alive.as_str()]);
     assert!(scope.join(&alive).join(&alive).exists());
 }
+
+#[test]
+fn a_missing_script_is_named_without_its_control_characters() {
+    let output = shell_command()
+        .args(["-f", "no\x1b]0;such\x07file"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.ends_with(": can't open input file: no^[]0;such^Gfile\n"),
+        "{message:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_exec_names_the_program_without_its_control_characters() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let program = dir.path().join("a\x1b]0;b\x07");
+    fs::write(&program, b"\x7fELF\x02\x01\x01\0 no program").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = shell_command()
+        .args(["-fc", "exec $1", "sh"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("a^[]0;b^G"), "{message:?}");
+    assert!(!message.contains('\x1b'), "{message:?}");
+}

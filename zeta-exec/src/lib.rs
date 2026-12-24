@@ -272,6 +272,7 @@ use std::{
     sync::Arc,
     thread,
 };
+use zeta_lex::nice_text;
 use zeta_parse::{ParseSource, SourceEncoding, ast::*};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2068,22 +2069,24 @@ impl<'a> Shell<'a> {
         // An autoload explains itself before the failure it led to.
         self.autoload_notices(fds, line);
         if let Ok(mut err) = platform::file(fds, 2) {
+            let message = nice_text(&e.message);
             if let Some((name, line)) = &e.location {
+                let name = nice_text(name);
                 if *line == 0 {
-                    let _ = writeln!(err, "{name}: {}", e.message);
+                    let _ = writeln!(err, "{name}: {message}");
                 } else {
-                    let _ = writeln!(err, "{name}:{line}: {}", e.message);
+                    let _ = writeln!(err, "{name}:{line}: {message}");
                 }
                 return e.code;
             }
             if self.reads_stdin() {
-                let _ = writeln!(err, "{}: {}", e.builtin.unwrap_or("zsh"), e.message);
+                let _ = writeln!(err, "{}: {message}", e.builtin.unwrap_or("zsh"));
                 if e.fatal {
                     self.jump = Some(e.jump());
                 }
                 return e.code;
             }
-            let _ = write!(err, "{}:", self.name);
+            let _ = write!(err, "{}:", nice_text(self.name));
             if let Some(builtin) = e.builtin {
                 let _ = write!(err, "{builtin}:");
             }
@@ -2092,9 +2095,9 @@ impl<'a> Shell<'a> {
                     && e.builtin.is_some()
                     && self.options.contains_id(opt!("interactive"))
             {
-                let _ = writeln!(err, " {}", e.message);
+                let _ = writeln!(err, " {message}");
             } else {
-                let _ = writeln!(err, "{line}: {}", e.message);
+                let _ = writeln!(err, "{line}: {message}");
             }
         }
         if e.fatal {
