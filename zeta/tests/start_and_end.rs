@@ -281,6 +281,12 @@ fn nothing_starts_a_restricted_shell() {
         &["-fc", "setopt restricted; print ran"],
         &["-fc", "set -r; print ran"],
         &["-fc", "set -o restricted; print ran"],
+        &["-fc", "options[restricted]=on; print ran"],
+        &["-fc", "emulate zsh -o restricted; print ran"],
+        &[
+            "-fc",
+            "f() { setopt localoptions restricted }; f; print ran",
+        ],
         &["-fc", "eval 'setopt restricted'; print ran"],
         &["-fc", "setopt restricted || print ran; print ran"],
     ] {

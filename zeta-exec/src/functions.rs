@@ -2027,6 +2027,10 @@ impl Shell<'_> {
                         .to_owned()
                 };
                 let (key, invert) = builtins::option_key(&option);
+                if key == "restricted" && (*sign == b'-') ^ invert {
+                    self.option(key, true, fds)
+                        .map_err(|fault| error(fault.message))?;
+                }
                 if !builtins::OPTION_NAMES.contains(&key) {
                     return Err(error(format!("no such option: {option}")));
                 }

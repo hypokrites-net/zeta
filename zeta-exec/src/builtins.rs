@@ -5639,6 +5639,7 @@ impl Shell<'_> {
         if key == "restricted" && enable {
             // A shell that was to be confined ends: it cannot be, and must not
             // go on without limits. The words are those of zsh's successor.
+            self.last = 1;
             self.jump = Some(Jump::Exit);
             return Err(Fault::error("no support for restricted mode"));
         }
