@@ -137,7 +137,7 @@ pub(crate) use unix::{primary_group, sync_files};
 pub(crate) use windows::STAMP_QUERIES;
 #[cfg(windows)]
 pub(crate) use windows::{
-    MissingInterpreter, chmod, mirror_external_chmod, mkdir, owned, posix_program,
+    MissingInterpreter, chmod, mirror_external_chmod, mkdir, owned, posix_program, process_ended,
     replace_open_file,
 };
 pub(crate) fn ready(file: &File, timeout: std::time::Duration) -> io::Result<bool> {

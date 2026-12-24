@@ -30,7 +30,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{
         DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        ERROR_INVALID_HANDLE, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     },
     Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -102,8 +102,13 @@ fn copy_inherited(handle: HANDLE) -> io::Result<Option<Arc<File>>> {
         return Ok(None);
     }
     // SAFETY: the startup handle belongs to this process. Only the duplicate is owned.
-    let handle = unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
-    Ok(Some(Arc::new(handle.into())))
+    match unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned() {
+        Ok(handle) => Ok(Some(Arc::new(handle.into()))),
+        // A launcher can name a handle that it closed or did not let the
+        // shell inherit. That descriptor is closed, as after `<&-`.
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_HANDLE as i32) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) fn pipe() -> io::Result<(File, File)> {
@@ -778,13 +783,17 @@ fn native_arguments_are_quoted() {
 }
 
 fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathBuf, String)> {
-    let batch = path
+    // Windows drops spaces and dots at the end of a name: "run.bat " starts
+    // run.bat too. Decide by the file that CreateProcess finds, or arguments
+    // of a batch file would go to cmd.exe without its quoting.
+    let resolved = std::path::absolute(path)?;
+    let batch = resolved
         .extension()
         .and_then(OsStr::to_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
     if batch {
         let cmd = system_directory()?.join("cmd.exe");
-        let path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let path = resolved.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{unc}")
         } else {
@@ -807,12 +816,17 @@ fn command_line(path: &Path, name: &OsStr, args: &[&OsStr]) -> io::Result<(PathB
             .to_str()
             .filter(|s| !s.contains(['"', '\0']))
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut line = format!("\"{name}\"");
         // cmd.exe parses the tail of /c and /k as command text. Quoting a
         // bare command or switch changes its meaning in that grammar.
-        let cmd = path
+        let cmd = resolved
             .file_name()
             .is_some_and(|file| file.eq_ignore_ascii_case("cmd.exe"));
+        let mut line = if cmd {
+            // It looks for switches in its own name too: /cmd.exe is a /c.
+            format!("\"{}\"", name.replace('/', "\\"))
+        } else {
+            format!("\"{name}\"")
+        };
         for arg in args {
             line.push(' ');
             let arg = arg.to_string_lossy();
@@ -1528,6 +1542,20 @@ fn probe_process(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether no process has this pid any more. One that may not be opened runs.
+pub(crate) fn process_ended(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::ERROR_INVALID_PARAMETER, System::Threading::PROCESS_SYNCHRONIZE,
+    };
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: the handle was just opened. It outlives the wait.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+}
+
 /// A process named only by its pid, as `kill PID` gives it.
 struct ProcessId(u32);
 impl SignalTarget for ProcessId {
@@ -2197,20 +2225,28 @@ pub(crate) fn read_event(
     file: &File,
     timeout: std::time::Duration,
 ) -> io::Result<Option<ReadEvent>> {
-    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Pipes::PeekNamedPipe};
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT, Storage::FileSystem::FILE_TYPE_DISK, System::Pipes::PeekNamedPipe,
+    };
     let handle = file.as_raw_handle();
     if let Some(event) = console_text_event(handle, timeout)? {
         return Ok(event);
     }
     // SAFETY: file owns the handle. Only the byte count is requested from the pipe.
-    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
-        return match unsafe {
-            WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
-        } {
-            WAIT_OBJECT_0 => Ok(Some(ReadEvent::Data)),
-            WAIT_TIMEOUT => Ok(None),
-            _ => Err(io::Error::last_os_error()),
-        };
+    match unsafe { GetFileType(handle) } {
+        FILE_TYPE_PIPE => {}
+        // A file or a device such as NUL answers a read at once, with its
+        // end if there is nothing. Not every device signals its handle.
+        FILE_TYPE_DISK | FILE_TYPE_CHAR => return Ok(Some(ReadEvent::Data)),
+        _ => {
+            return match unsafe {
+                WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128 - 1) as u32)
+            } {
+                WAIT_OBJECT_0 => Ok(Some(ReadEvent::Data)),
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(io::Error::last_os_error()),
+            };
+        }
     }
     let start = std::time::Instant::now();
     loop {
