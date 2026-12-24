@@ -250,6 +250,8 @@ impl Shell<'_> {
             }
             return Ok(());
         }
+        #[cfg(windows)]
+        self.functions.install_group_lookup();
         // The system zshenv is unconditional, even under -f or -d.
         self.source_rc(fds, etc.join("zshenv"))?;
         if !self.options.contains_id(opt!("privileged")) {

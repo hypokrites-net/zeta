@@ -856,7 +856,15 @@ fn access(file: &File, ancestor: bool) -> io::Result<(u32, u32, u32)> {
                 }
             }
         }
-        Ok((id(owner), id(group), mode))
+        // Group qualifiers and zstat use the same relative IDs as EGID
+        // and usergroups. The owner trust classes above aren't group IDs.
+        // Keep all write decisions on full SIDs, never on relative IDs.
+        let gid = if group.is_null() {
+            None
+        } else {
+            relative_id(group)
+        };
+        Ok((id(owner), gid.unwrap_or(u32::MAX), mode))
     }
 }
 

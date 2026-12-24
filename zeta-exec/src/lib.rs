@@ -25,6 +25,8 @@ mod sched;
 mod subscript;
 mod watch;
 mod zprof;
+#[cfg(feature = "pty-driver")]
+pub use cache::create_private_dir;
 pub use cache::{clear_cache, file_parse_count};
 mod commands;
 mod expansion;
