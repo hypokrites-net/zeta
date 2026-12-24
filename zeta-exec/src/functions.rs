@@ -2631,8 +2631,8 @@ mod speed_tests {
 }
 
 #[cfg(test)]
-#[path = "tests/p5_assignment_functions.rs"]
-mod p5_assignment_functions;
+#[path = "tests/assignment_functions.rs"]
+mod assignment_functions;
 
 /// utils.c's quotedzputs: a word with a character the locale cannot print
 /// is written as $'...' with nicechar's \M- and \C- escapes.

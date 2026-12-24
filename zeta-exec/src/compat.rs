@@ -1,4 +1,4 @@
-//! Read-only lookups for the install-time compatibility scan (T1312): which
+//! Read-only lookups for the install-time compatibility scan: which
 //! `zmodload` modules zeta's catalog holds and how far zeta acts on an option.
 
 use crate::{StartupOptions, session::SessionOptions};

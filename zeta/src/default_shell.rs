@@ -1,4 +1,4 @@
-//! Z1-DEFAULT on Linux: `zeta --install-default` registers zeta as the user's
+//! On Linux `zeta --install-default` registers zeta as the user's
 //! login shell and `zeta --revert-default` puts the previous shell back.
 //!
 //! Every file is read under [`Setup::root`] (`/` for real use, a temporary

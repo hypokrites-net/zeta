@@ -30,7 +30,8 @@ const MONITORED_SUBSTITUTION: u8 = 7;
 const MAX_PACKET: u64 = 128 << 20;
 
 // sigqueue carries a value only for an individual process. Use the
-// existing signal client for both native and Liminal delivery.
+// existing signal client for both ways of delivery: the system's
+// and that of liminal-net.
 fn queued_signal(pid: i32, sig: i32, value: i64) -> io::Result<()> {
     use liminal_net::{Outcome, Signal, SignalTarget, Signals, signals::SendOptions};
     if pid <= 0 {
@@ -2234,7 +2235,7 @@ impl Shell<'_> {
         if self.editor.is_some() {
             return self.editor_substitution(code, fds);
         }
-        // T575: a fork here would make the rest of the key pay a copy-on-write
+        // A fork here would make the rest of the key pay a copy-on-write
         // fault for each page it touches. Without a ready worker, fork.
         #[cfg(target_os = "linux")]
         if self.editor.is_some() {
@@ -3109,7 +3110,7 @@ impl Shell<'_> {
                                 (Some(pid), _, _) => {
                                     format!("pid {pid} is not a child of this shell")
                                 }
-                                // A05execution pins the fork's wait diagnostics.
+                                // A05execution pins zsh's wait diagnostics.
                                 (_, "wait", "%") => "%%: no such job".into(),
                                 (_, "wait", "%%" | "%+" | "%-") => format!("{s}: no such job"),
                                 _ => error.message,
@@ -4165,9 +4166,9 @@ mod tests {
     fn marks(table: &Table) -> String {
         table.entries.keys().map(|&id| table.mark(id)).collect()
     }
-    // zsh 5.9.999 (the fork's Src/jobs.c bin_fg, setprevjob, deletejob).
+    // zsh 5.9.999 (Src/jobs.c bin_fg, setprevjob, deletejob).
     #[test]
-    fn fg_and_bg_reorder_current_and_previous_as_the_fork_does() {
+    fn fg_and_bg_reorder_current_and_previous_as_zsh_does() {
         // One stopped job: `fg %+` keeps it current.
         let mut table = marked_table(&[true]);
         table.resumed(1, false);

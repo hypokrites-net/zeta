@@ -29,7 +29,7 @@
 //!   a pipe open. `enter_terminal` gives them another file.
 //! - The editor reads standard input and asks the system for the size and the
 //!   modes of the terminal at each prompt. It has no state of the terminal but
-//!   the modes to put back, and these are restored before the fork.
+//!   the modes to put back, and these are restored before `fork()`.
 use super::*;
 
 fn failed(message: impl Into<String>) -> Fault {

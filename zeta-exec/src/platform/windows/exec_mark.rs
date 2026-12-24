@@ -1,4 +1,4 @@
-// T974b: zeta's own executable mark for files without a PATHEXT suffix.
+// zeta's own executable mark for files without a PATHEXT suffix.
 //
 // Windows has no execute bit that `chmod +x` can set on an ordinary file:
 // the inherited ACL usually grants execute already, and Windows runs a file
@@ -205,7 +205,7 @@ mod tests {
         }
     }
 
-    // T991: B13whence; a link chain to a marked file is executable, as on Unix.
+    // B13whence; a link chain to a marked file is executable, as on Unix.
     #[test]
     fn a_symbolic_link_carries_its_targets_mark() {
         let tmp = tempfile::tempdir().unwrap();
@@ -277,7 +277,7 @@ mod tests {
         assert!(!marked(&b));
     }
 
-    // T2060: the last four bytes of a name can begin inside a character.
+    // The last four bytes of a name can begin inside a character.
     #[test]
     fn a_command_name_of_any_characters_is_compared() {
         for c in ["é", "日", "🦀"] {

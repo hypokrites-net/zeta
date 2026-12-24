@@ -1713,7 +1713,7 @@ pub(crate) fn signal_failure(_target: &str, error: io::Error) -> io::Error {
     error
 }
 pub(crate) fn send_signal(pid: i32, sig: i32) -> io::Result<()> {
-    // Through the Liminal Net client, a POSIX pass-through here. It never takes
+    // Through the client of liminal-net, a POSIX pass-through here. It never takes
     // 0 or -1 (kill(2)'s "my group" and "everyone"); kill(2) itself does.
     let target = match pid {
         p if p > 0 => Some(liminal_net::SignalTarget::Pid(p as u32)),
@@ -2060,14 +2060,14 @@ impl Drop for Foreground {
 }
 
 /// The user's terminal modes while the editor has handed the tty back for a
-/// command but no process has started yet (T503). In that gap the tty has
+/// command but no process has started yet. In that gap the tty has
 /// the user's output modes and ^C still interrupts a builtin, but input typed
 /// ahead of the next prompt is left for the editor: no SIGTSTP for ^Z or
 /// SIGQUIT for ^\, no flow control for ^S/^Q, no line editing (^R, ^W, ^U,
-/// ^V, ^O) and no echo. A slow line acceptance (T567's PATH stamps under WSL)
+/// ^V, ^O) and no echo. A slow line acceptance (stamps of PATH directories under WSL)
 /// otherwise let the kernel take those keys. The full modes return before the
 /// shell's own thread starts a child or a builtin reads the tty, and when the
-/// editor exits. Helper threads (standby workers, T575) start processes that
+/// editor exits. Helper threads (standby workers) start processes that
 /// never read the tty, and must not hand the modes back early.
 static DEFERRED_MODES: std::sync::Mutex<
     Option<(libc::c_int, TerminalModes, std::thread::ThreadId)>,

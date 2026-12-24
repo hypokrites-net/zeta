@@ -444,7 +444,7 @@ fn colour_database(path: &OsStr) -> Option<std::path::PathBuf> {
 
 // V01 reads config.modules from the object tree and each moddeps assignment
 // from the source tree. Describe the actual statically linked candidate,
-// including modules with no matching descriptor in the fork.
+// including modules with no matching descriptor in zsh's tree.
 fn write_modules(work: &Path) -> io::Result<()> {
     let mut config = String::new();
     // List standalone modules first. The prep loop returns the status of
@@ -730,43 +730,27 @@ enum Outcome {
     Failed,
 }
 
-/// Windows exceptions recorded in docs/1.0-COMPAT.md, including decision D107.
+/// Cases that cannot apply on Windows, each with the reason.
 const NOT_APPLICABLE_ON_WINDOWS: &[(&str, &str, &str)] = &[
-    (
-        "C02cond",
-        "-c cond",
-        "no character devices (owner decision 2026-12-19)",
-    ),
-    (
-        "C02cond",
-        "-g cond",
-        "no setgid bit (owner decision 2026-12-19)",
-    ),
-    (
-        "C02cond",
-        "-k cond",
-        "no sticky bit (owner decision 2026-12-19)",
-    ),
-    (
-        "C02cond",
-        "-u cond",
-        "no setuid bit (owner decision 2026-12-19)",
-    ),
+    ("C02cond", "-c cond", "no character devices"),
+    ("C02cond", "-g cond", "no setgid bit"),
+    ("C02cond", "-k cond", "no sticky bit"),
+    ("C02cond", "-u cond", "no setuid bit"),
     (
         "C02cond",
         "-r cond",
         "the case's `chmod 000` (MSYS) only sets the read-only attribute, so the \
-         file's ACL still grants read; -r is mapped to the ACL (owner decision 2026-12-19)",
+         file's ACL still grants read; -r is mapped to the ACL",
     ),
     (
         "W02jobs",
         "fg %- with function superjob does not pick internal job as previous",
-        "needs a stopped job; Windows has no stopped jobs (owner decision 2026-12-19, T995)",
+        "needs a stopped job; Windows has no stopped jobs",
     ),
     (
         "E01options",
         "RM_STAR_SILENT",
-        "ConPTY can emit BEL before the painted question regardless of the original write order (T1789)",
+        "ConPTY can emit BEL before the painted question regardless of the original write order",
     ),
     (
         "A01grammar",
@@ -1546,7 +1530,7 @@ fn driver_must_finish_to_claim_a_pass_or_skip() {
 
 #[test]
 fn xpassed_suite_is_counted_separately_and_reported() {
-    // As ZTST_testxpassed and ZTST_testfailed in the fork's Test/ztst.zsh print them.
+    // As ZTST_testxpassed and ZTST_testfailed in zsh's Test/ztst.zsh print them.
     let xpassed = "s.ztst: starting.\nTest s.ztst was expected to fail, but passed.\n\
                    Was testing: a known failure\ns.ztst: test XPassed.\n";
     let failed = "Test s.ztst failed: bad status 1, expected 0 from:\n  false\n\

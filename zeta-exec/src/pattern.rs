@@ -59,7 +59,7 @@ pub(crate) const QUOTE_META: &[u8] = b"*?[]\\()|^~#<>";
 /// (`${~name}`). A backslash before ordinary text is literal. On Windows
 /// that can be a path separator, as in `$fpath` built from `FPATH`.
 /// Treating it as an escape dropped every separator, so compaudit's file count was
-/// 0 and compinit rebuilt its dump on every start (T502). A backslash before a
+/// 0 and compinit rebuilt its dump on every start. A backslash before a
 /// pattern byte (`draft\(v2\)` from completion quoting) still escapes it.
 /// A backslash that ends the value has nothing of its own to quote and is
 /// literal, as in zsh: it must not escape the `|` or `)` that follows the

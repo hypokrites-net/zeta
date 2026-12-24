@@ -62,7 +62,7 @@ pub struct Case {
     files: &'static [(&'static str, Option<&'static str>)],
     /// What only the screen can tell: text that the second terminal shows.
     screen: &'static [&'static str],
-    /// zsh 5.9.3 answers otherwise, for a reason that docs/1.0-COMPAT.md gives.
+    /// zsh 5.9.3 answers otherwise, for a reason that docs/COMPATIBILITY.md gives.
     pub differs: bool,
 }
 
@@ -534,7 +534,7 @@ W end.second
                 "for i in {1..25}; do turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; kill -INT 0; done; M done",
             ),
             Wait(&["done.first"]),
-            // One that arrives just before the fork.
+            // One that arrives just before `fork()`.
             First(
                 "repeat 100000 kill -USR1 $F & for i in {26..50}; do turn $i || exit; clone /dev/null; (( $! )) || { P $i; exit }; done; kill %1; wait; trap - INT USR1; M more",
             ),

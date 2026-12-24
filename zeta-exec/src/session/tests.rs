@@ -198,18 +198,18 @@ fn exported_tie_supplies_the_scalar_to_child_environments() {
     let mut s = session(dir.path());
     submit(
         &mut s,
-        "setopt typesettounset; export t77_list=old; typeset -xT T77_LIST t77_list; t77_list=(red green)",
+        "setopt typesettounset; export tied_list=old; typeset -xT TIED_LIST tied_list; tied_list=(red green)",
     );
     assert_eq!(
-        s.shell.child_environment().get("T77_LIST"),
+        s.shell.child_environment().get("TIED_LIST"),
         Some(std::ffi::OsStr::new("red:green"))
     );
-    assert!(!s.shell.current("t77_list").exported);
+    assert!(!s.shell.current("tied_list").exported);
     assert!(
         s.shell
             .child_environment()
             .names()
-            .any(|name| name == "T77_LIST")
+            .any(|name| name == "TIED_LIST")
     );
 }
 

@@ -1888,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn t1909_small_math_answers_match_zsh() {
+    fn small_math_answers_match_zsh() {
         use super::without_trees;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1959,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn t1914_second_round_math_answers_match_zsh() {
+    fn more_math_answers_match_zsh() {
         use super::without_trees;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2072,7 +2072,7 @@ mod tests {
         assert!(err.is_empty(), "{err}");
     }
     #[test]
-    fn t1914_an_integer_keeps_the_first_base_of_its_own_expression() {
+    fn an_integer_keeps_the_first_base_of_its_own_expression() {
         // Recorded from zsh 5.9.3, `zsh -f`.
         let script = r#"integer n; (( n = 0x1f )); print 1 $n; (( n = 5 )); print $n
 integer m=3; (( m++ + 0x10 )); print 2 $m; (( m += 0x10 )); print $m; (( m++ )); print $m
@@ -2141,7 +2141,7 @@ typeset -i16 jj=16
         assert_eq!(out, expected, "{err}");
     }
     #[test]
-    fn t1914_a_kept_tree_takes_the_same_base_as_the_parser() {
+    fn a_kept_tree_takes_the_same_base_as_the_parser() {
         // Recorded from zsh 5.9.3, `zsh -f`.
         let script = r#"a=(1 2 3 4); for k in 1 2 3; do unset i n; integer i=1 n; (( 0x10 + a[++i] )); (( n = 1 ? 0x10 : 8#7 )); print -r -- $i $n; done"#;
         let expected = "2 8#20\n2 8#20\n2 8#20\n";
@@ -2153,7 +2153,7 @@ typeset -i16 jj=16
     }
 
     #[test]
-    fn t1932_float_text_matches_zsh() {
+    fn float_text_matches_zsh() {
         use super::without_trees;
 
         // Direct unit cases for format_float, recorded from zsh 5.9.3.

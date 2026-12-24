@@ -3,7 +3,7 @@
 // for conflicting options is that of zsh 5.9.3.
 use std::io::{Cursor, Read, Seek, SeekFrom};
 
-/// Dump files written by the fork, in hexadecimal.
+/// Dump files written by zsh, in hexadecimal.
 const VALID: [(&str, &str); 4] = [
     (
         "good",
@@ -111,7 +111,7 @@ multilen multi 80=ffff0000
 multilast multi 92=ff000000
 ";
 
-/// Script, status, output and errors of the fork.
+/// Script, status, output and errors of zsh.
 const ROWS: &str = r#"
 zcompile -t empty :: 1 ::  :: zsh:zcompile:1: invalid zwc file: empty.zwc\n
 zcompile -t empty fn :: 1 ::  :: zsh:zcompile:1: invalid zwc file: empty.zwc\n
@@ -479,7 +479,7 @@ autoload -w good; autoload -w text || print recovered :: 0 :: recovered\n :: zsh
 zcompile -t good fn; zcompile -t wrong fn :: 1 ::  :: zsh:zcompile:1: zwc file has wrong version (zsh-0.0): wrong.zwc\n
 "#;
 
-/// Here the fork reads outside the file or never returns, or takes other
+/// Here zsh reads outside the file or never returns, or takes other
 /// bytes for the code and runs nothing. These are our own outcomes.
 const UNDEFINED_IN_ZSH: &str = r#"
 fpath=(flipped.zwc .); autoload fn; fn arg :: 0 :: ok:arg\n ::
@@ -901,7 +901,7 @@ fn the_newer_of_digest_and_function_file_is_used() {
             .unwrap();
     };
     age("lib/fn", 90);
-    // The fork prints the same for these times.
+    // zsh prints the same for these times.
     for (digest, single, expected) in [(20, 40, "digest\n"), (40, 20, "single\n")] {
         age("lib.zwc", digest);
         age("lib/fn.zwc", single);
@@ -949,7 +949,7 @@ fn files_of_every_version_with_this_wordcode_load() {
 
 #[test]
 fn autoload_w_loads_from_the_named_file() {
-    // The fork marks the functions and then looks for them in fpath.
+    // zsh marks the functions and then looks for them in fpath.
     let dir = tempfile::tempdir().unwrap();
     fixtures(dir.path());
     let (status, out, err) = crate::tests::eval_at(

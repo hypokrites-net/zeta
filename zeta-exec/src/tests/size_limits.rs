@@ -1,5 +1,5 @@
 //! Sizes and depths that scripts reach and zsh takes, and the errors that come
-//! before the memory or the stack ends (T2062). zsh 5.9.3 answers the scripts
+//! before the memory or the stack ends. zsh 5.9.3 answers the scripts
 //! of `expect` the same.
 
 use super::{eval, eval_at, expect};

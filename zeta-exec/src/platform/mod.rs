@@ -324,7 +324,7 @@ impl JobState {
     }
 }
 
-/// Native process ownership and events; a future Liminal Net job can implement
+/// Native process ownership and events. Another backend can implement
 /// the same interface without changing the shell's job spec or wait logic.
 pub(crate) trait JobBackend: Send + Sync {
     fn has_substitution_files(&self) -> bool {
@@ -1055,7 +1055,7 @@ fn finish_driver<T>(
     }
     // Keep input open while the shell works through its last request. Closing
     // a ConPTY input pipe hangs up the console, discarding queued input, so a
-    // close right after the final line raced it (T506: status 130).
+    // close right after the final line raced it (status 130).
     let mut input = Some(input);
     let deadline = std::time::Instant::now() + timeout;
     let mut late = false;
@@ -1122,7 +1122,7 @@ fn pty_driver_keeps_input_open_until_exit_or_deadline_without_force() {
         }
         fn event(&self, _: bool) -> io::Result<Option<JobState>> {
             // The first poll comes before the deadline: input must still be
-            // open, so the shell can read its queued exit request (T506).
+            // open, so the shell can read its queued exit request.
             let polled = self.events.fetch_add(1, Ordering::SeqCst);
             assert_eq!(self.closed.load(Ordering::SeqCst), polled == 1);
             Ok((polled == 1).then_some(JobState::Done(0)))

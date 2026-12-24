@@ -170,7 +170,7 @@ fn connect(addr: SocketAddr, timeout: Option<Duration>) -> io::Result<TcpStream>
     s.set_write_timeout(timeout)?;
     Ok(s)
 }
-// The fork retains at most 255 bytes of each control line. Drain the
+// zsh retains at most 255 bytes of each control line. Drain the
 // remainder so that a long line cannot become the next command's reply.
 // Bound total work as well as retained bytes for unterminated messages.
 fn reply_line(reader: &mut impl BufRead, budget: &mut usize) -> Result<(String, bool)> {

@@ -1,4 +1,4 @@
-# Native zsh -fn diagnostics from the T59 comparison. IDs are chunk start lines.
+# Native zsh -fn diagnostics. IDs are chunk start lines.
 # A trailing space is represented by \s.
 A04redirect.ztst:704	file number expected
 B02typeset.ztst:906	bad subscript for direct array assignment: three

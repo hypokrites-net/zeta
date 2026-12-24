@@ -1,4 +1,4 @@
-// Byte-for-byte expectations from the fork's noninteractive builtins.
+// Byte-for-byte expectations from zsh's noninteractive builtins.
 // Each row contains the script, stdout, exit status and stderr.
 // Exercise the interpreter in process, including diagnostics and exit status.
 use crate::{Descriptors, platform, run, runtime_from_environment};

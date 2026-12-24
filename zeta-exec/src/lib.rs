@@ -4779,7 +4779,7 @@ impl<'a> Shell<'a> {
             self.inherit_substitution_pipes(&mut inherited)?;
             &inherited
         };
-        // T974b: zeta keeps its own execute mark on Windows (see
+        // zeta keeps its own execute mark on Windows (see
         // platform/windows/exec_mark.rs); an external chmod updates it too.
         #[cfg(windows)]
         platform::mirror_external_chmod(native, &argv, &self.cwd);
@@ -4913,5 +4913,5 @@ mod continueonerror_pathscript_printexitvalue;
 mod e01_prompt_print;
 
 #[cfg(test)]
-#[path = "tests/p11_home_tilde.rs"]
-mod p11_home_tilde;
+#[path = "tests/home_tilde.rs"]
+mod home_tilde;

@@ -1,4 +1,4 @@
-//! Z1-DEFAULT migration (T1005): `zeta --install-default` finds the user's zsh
+//! What a user of zsh brings along: `zeta --install-default` finds the user's zsh
 //! startup files and history and reports how zeta will use them. zeta reads
 //! them in place, so nothing is copied or rewritten; constructs zeta cannot
 //! parse are listed, never changed. `--import-psreadline` (Windows) converts

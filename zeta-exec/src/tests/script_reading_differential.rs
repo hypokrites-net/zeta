@@ -1,6 +1,6 @@
 //! Snapshots from zsh 5.9.3 of how a script is read: a file, a sourced file and
-//! standard input command by command, a command string as a whole. Also what
-//! T1840 changed besides: names that builtins refuse, subscripts that are none,
+//! standard input command by command, a command string as a whole. Also
+//! of names that builtins refuse, subscripts that are none,
 //! what `:s` inserts, and the status of trap functions.
 //! To verify the snapshots, compile this file with `rustc --edition=2024`
 //! and run it with ZETA_ORACLE_ZSH pointing to the pinned release.
@@ -43,7 +43,7 @@ fn main() {
     let oracle = env::var_os("ZETA_ORACLE_ZSH").expect("set ZETA_ORACLE_ZSH");
     let version = Command::new(&oracle).arg("--version").output().unwrap();
     assert!(version.status.success() && version.stdout.starts_with(b"zsh 5.9.3 "));
-    let root = env::temp_dir().join(format!("zeta-t1840-{}", std::process::id()));
+    let root = env::temp_dir().join(format!("zeta-snapshots-{}", std::process::id()));
     let mut found = Vec::new();
     let mut total = 0;
     let groups = [
@@ -62,17 +62,17 @@ fn main() {
         (TRAPS, Input::File, ""),
         (TRAPS_STDIN, Input::Stdin, ""),
     ];
-    let only_new = env::args().any(|arg| arg == "--t2000");
+    let only_new = env::args().any(|arg| arg == "--traps-and-noexec");
     let groups = groups
         .into_iter()
         .filter(|_| !only_new)
         .chain(
-            T2000
+            TRAPS_AND_NOEXEC
                 .iter()
-                .chain(T2000_UNIX)
+                .chain(TRAPS_AND_NOEXEC_UNIX)
                 .map(|&(cases, input)| (cases, input, "")),
         )
-        .chain(std::iter::once((T2000_NESTED_EXIT, Input::String, "")));
+        .chain(std::iter::once((NESTED_EXIT, Input::String, "")));
     for (cases, input, option) in groups {
         total += cases.len();
         found.extend(differences(cases, |script| {
@@ -1004,12 +1004,12 @@ mod tests {
 
     #[test]
     fn trap_returns_substitution_errors_and_noexec() {
-        check_groups(T2000);
+        check_groups(TRAPS_AND_NOEXEC);
     }
 
     #[cfg(unix)]
     #[test]
     fn traps_from_a_subshell_on_unix() {
-        check_groups(T2000_UNIX);
+        check_groups(TRAPS_AND_NOEXEC_UNIX);
     }
 }

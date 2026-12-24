@@ -1,4 +1,4 @@
-// Captured from the zsh 5.9.999 fork's list-choices widget in a PTY. The
+// Captured from zsh 5.9.999's list-choices widget in a PTY. The
 // snapshots omit prompt redraws, terminal clearing and echoed query answers.
 // Custom list-colors codes are retained, as is trailing column padding.
 use super::super::editor::{Editor, Memory};

@@ -585,8 +585,8 @@ const GROUPS: &[Group] = &[
     ]),
 ];
 
-// The fork extends or changes these zutil interfaces. Its corpus and existing
-// callers exercise clustered zparseopts flags and zformat quoting flags.
+// zsh's development version extends or changes these zutil interfaces. Its
+// tests and existing callers exercise clustered zparseopts flags and zformat quoting flags.
 #[rustfmt::skip]
 const FORK: &[Case] = &[
     ("zformat v fmt", 1, "", "zsh:zformat:1: one of -afF expected\n"),

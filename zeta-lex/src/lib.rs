@@ -246,7 +246,7 @@ impl Error {
         } else {
             raw
         };
-        // The fork clips the internal token to 20 bytes before rendering
+        // zsh clips the internal token to 20 bytes before rendering
         // control bytes. NUL and shell metacharacters take two bytes each.
         let mut bytes = Vec::with_capacity(24);
         let mut chars = raw.chars().peekable();

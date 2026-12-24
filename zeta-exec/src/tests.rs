@@ -2435,7 +2435,7 @@ fn quoted_association_keys() {
     );
 }
 
-// T991: V12zparseopts' order_assoc; a nested ${(P)name} names the
+// V12zparseopts' order_assoc; a nested ${(P)name} names the
 // parameter, so the outer subscript selects from it inside double quotes too.
 #[test]
 fn quoted_nested_indirect_reference_takes_the_outer_subscript() {
@@ -2447,7 +2447,7 @@ fn quoted_nested_indirect_reference_takes_the_outer_subscript() {
     );
 }
 
-// T991: (q+) quotes as quotedzputs: = # ^ ~ are special anywhere.
+// (q+) quotes as quotedzputs: = # ^ ~ are special anywhere.
 #[test]
 fn quote_plus_quotes_words_with_special_characters_inside() {
     expect(
@@ -2602,10 +2602,10 @@ fn slashless_shebang_retries_with_the_interpreter_from_path() {
     fs::create_dir(&bin).unwrap();
     executable_fixture(
         &bin,
-        "t77-runner",
+        "fixture-runner",
         b"#!/bin/sh\necho \"$#\" \"$1\" \"${2##*/}\" \"$3\"\n",
     );
-    executable_fixture(dir.path(), "script", b"#!t77-runner -a b\n");
+    executable_fixture(dir.path(), "script", b"#!fixture-runner -a b\n");
     let (status, out, err) = eval_at("path=($PWD/bin); ./script arg", dir.path());
     assert_eq!(
         (status.last, out.as_str(), err.as_str()),
@@ -3742,7 +3742,7 @@ fn tied_scalar_updates_the_array_hidden_by_a_local() {
 
 #[test]
 fn listing_a_tie_shows_the_partner_visible_in_the_current_scope() {
-    // B02typeset "uniquifying a hidden tied array": the fork lists the partner
+    // B02typeset "uniquifying a hidden tied array": zsh lists the partner
     // by its name in the current scope, so a local hiding it shows its value.
     expect(
         "typeset -T VAR var=(a b c b a); () { typeset -i var=1; typeset -g -U VAR; typeset -p VAR var }; typeset -p VAR var",
@@ -4367,7 +4367,7 @@ fn upstream_d06_and_d07_pattern_searches() {
     );
 }
 
-// Run the fork's cases in a function, as in
+// Run zsh's cases in a function, as in
 // ztst, so declarations have local scope. Only literal stdout records
 // are handled here. Error cases use the diagnostic assertions above.
 #[test]
@@ -4394,7 +4394,7 @@ fn upstream_a06_and_d04_assignments() {
     }
 }
 
-// Literal records shared by zsh 5.9 and the fork. Run these without the
+// Literal records shared by zsh 5.9 and its development version. Run these without the
 // external suite driver so a failure in an earlier case can't hide them.
 fn d04_cases(titles: &[&str]) {
     let name = std::thread::current();
@@ -7237,7 +7237,7 @@ fn parameters_keep_fields_through_quotes_slices_and_operators() {
         "<two words>\n<>\n<three>\ntwo words,,three\ntwo words\nbcabc abcab Qcabc cab\n",
     );
     expect(
-        "unset t62; print ${t62:=hi} ${t62:+yes} ${t62:-no}; f(){ print $#; }; x='hi there'; f $x; setopt SH_WORD_SPLIT; f $x; unsetopt shwordsplit; f $x",
+        "unset v62; print ${v62:=hi} ${v62:+yes} ${v62:-no}; f(){ print $#; }; x='hi there'; f $x; setopt SH_WORD_SPLIT; f $x; unsetopt shwordsplit; f $x",
         0,
         "hi yes hi\n1\n2\n1\n",
     );
@@ -10532,17 +10532,17 @@ fn glob_subst_keeps_native_fpath_separators_for_the_compinit_file_count() {
     // compaudit counts `${^~fpath:/.}/^([^_]*|*~|*.zwc)(N)` and compinit
     // reuses its dump only when that count matches the dump's `#files:`.
     // A native Windows path lost its backslashes under GLOB_SUBST, the count
-    // was 0 and every warm compinit rebuilt the dump (T502).
+    // was 0 and every warm compinit rebuilt the dump.
     let dir = tempdir().unwrap();
     for name in ["_one", "_two", "plain", "_three.zwc"] {
         fs::write(dir.path().join(name), ":").unwrap();
     }
     let mut env = platform::Environment::default();
     env.set("ZETA_NO_CACHE", "1".as_ref());
-    env.set("T502_DIR", dir.path().as_os_str());
+    env.set("FIXTURE_DIR", dir.path().as_os_str());
     let state = runtime_from_environment("zsh", dir.path().into(), &[], env);
     let (status, out, err) = eval_in(
-        "setopt extendedglob; fpath=($T502_DIR); a=( ${^~fpath:/.}/^([^_]*|*~|*.zwc)(N) ); print $#a",
+        "setopt extendedglob; fpath=($FIXTURE_DIR); a=( ${^~fpath:/.}/^([^_]*|*~|*.zwc)(N) ); print $#a",
         state,
     );
     assert_eq!((status.last, out.as_str(), err.as_str()), (0, "2\n", ""));
@@ -11240,7 +11240,7 @@ fn module_conditions_appear_in_the_condition_trace() {
     );
 }
 
-// T978: expected listings are zsh 5.9's own `which` output (text.c layout).
+// Expected listings are zsh 5.9's own `which` output (text.c layout).
 #[test]
 fn function_listing_deparses_if_and_assignments() {
     expect(
@@ -11305,8 +11305,7 @@ fn function_listing_deparses_simple_commands_and_pipelines() {
     );
 }
 
-// T986: Windows mapping of the Unix file-mode conditions (docs/1.0-COMPAT.md,
-// "Windows file conditions"). Every file is created in a private temp dir.
+// Windows mapping of the Unix file-mode conditions. Every file is created in a private temp dir.
 #[cfg(windows)]
 #[test]
 fn windows_owner_and_group_conditions_use_the_file_sids() {
@@ -11365,7 +11364,7 @@ fn windows_link_and_same_file_conditions() {
     assert_eq!(out, "-h 0\n-L 0\nsym 0\nhard 0\n", "{err}");
 }
 
-// T993: zsh exit_trap_posix. A POSIX_TRAPS EXIT trap belongs to the shell:
+// zsh exit_trap_posix. A POSIX_TRAPS EXIT trap belongs to the shell:
 // a function neither hides nor runs it, LOCAL_TRAPS does not restore it, and
 // a native function-local EXIT trap set over it gives it back afterwards.
 #[test]
@@ -11387,7 +11386,7 @@ fn posix_exit_traps_outlive_the_function_that_sets_them() {
     );
 }
 
-// T993: zsh bin_set prints printoptionstates for a lone -o or +o.
+// zsh bin_set prints printoptionstates for a lone -o or +o.
 #[test]
 fn set_o_alone_lists_every_option_state() {
     let (status, out, err) = eval("emulate sh -c 'set -o'; set +o");
@@ -11399,7 +11398,7 @@ fn set_o_alone_lists_every_option_state() {
     assert!(out.lines().any(|l| l == "set +o allexport"));
 }
 
-// T993: zsh exectry: the status an always construct ends with is not a new
+// zsh exectry: the status an always construct ends with is not a new
 // failure for ERR_EXIT or the ZERR trap; its lists already applied them.
 #[test]
 fn always_construct_status_does_not_trigger_errexit_again() {
