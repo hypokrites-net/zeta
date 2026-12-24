@@ -247,10 +247,7 @@ mod control_status_tests {
 }
 mod timing;
 mod version;
-pub use version::{
-    PUBLIC_BUILD, ReleaseClass, ZSH_PATCHLEVEL, ZSH_VERSION, parity_label, parity_policy,
-    release_class,
-};
+pub use version::{PUBLIC_BUILD, ZSH_PATCHLEVEL, ZSH_VERSION};
 mod word;
 pub mod zle;
 

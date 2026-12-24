@@ -5684,9 +5684,7 @@ fn zeta_version_is_the_one_public_build() {
         out,
         format!("zsh {PUBLIC_BUILD} {ZSH_VERSION} {ZSH_PATCHLEVEL}\n")
     );
-    assert_eq!(PUBLIC_BUILD, "0.1.1.0");
-    assert_ne!(PUBLIC_BUILD, env!("CARGO_PKG_VERSION"));
-    assert_eq!(parity_policy(), ReleaseClass::Development);
+    assert_eq!(PUBLIC_BUILD, "1.0.0a");
     assert_eq!(ZSH_VERSION, "5.9.3");
     assert_eq!(ZSH_PATCHLEVEL, "zsh-5.9.3-0-gb028730");
 }
