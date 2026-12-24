@@ -2518,9 +2518,6 @@ impl Shell<'_> {
                     }
                     continue;
                 }
-                if !declarations && !attributes.is_empty() && self.table_parameter(name).is_some() {
-                    continue;
-                }
                 if declarations && self.omits_printed_special(name) {
                     continue;
                 }
@@ -2528,18 +2525,14 @@ impl Shell<'_> {
                 if p.unset && (p.is_unset_special(name) || p.hide_special && !p.declared) {
                     continue;
                 }
-                if declarations {
-                    if kind == "export" && !p.exported
-                        || kind == "readonly" && !p.readonly
-                        || flags.contains('x') && !p.exported
-                        || flags.contains('r') && !p.readonly
-                        || flags.contains('n') && p.reference_depth.is_none()
-                    {
+                if !attributes.is_empty() {
+                    // The type of some parameters is known only with their value.
+                    self.populate_listing_value(name, &mut p);
+                    if !attributes.chars().any(|flag| p.has_attribute(flag)) {
                         continue;
                     }
-                    if !attributes.is_empty() && !names_only {
-                        self.populate_listing_value(name, &mut p);
-                    }
+                }
+                if declarations {
                     if posix_listing {
                         if match p.data {
                             Data::Array(_) => !flags.contains('a'),
@@ -2561,15 +2554,12 @@ impl Shell<'_> {
                         )?;
                     }
                 } else if !attributes.is_empty() {
-                    if p.unset && p.reference_depth.is_none()
-                        || !attributes.chars().any(|flag| p.has_attribute(flag))
-                    {
+                    if p.unset && p.reference_depth.is_none() {
                         continue;
                     }
                     if names_only {
                         writeln!(out, "{quoted}")?;
                     } else {
-                        self.populate_listing_value(name, &mut p);
                         out.write_all(&p.assignment_text(&quoted, false, false))?;
                         writeln!(out)?;
                     }
@@ -2620,7 +2610,7 @@ impl Shell<'_> {
                         let description = p.type_description(name, local);
                         let attributes = description.strip_suffix(name).unwrap_or("");
                         writeln!(out, "{attributes}{quoted}")?;
-                    } else if !p.hide_value {
+                    } else {
                         out.write_all(&listed_assignment(&p, &quoted))?;
                         out.write_all(b"\n")?;
                     }
@@ -7753,6 +7743,22 @@ mod tests {
                 0,
                 "association aliases\ntypeset -A aliases\n\
                  association-hide-hideval-special association-hide-hideval-special\n",
+                ""
+            )
+        );
+
+        let (status, out, err) = fresh_listing(
+            "zmodload zsh/parameter; typeset -A foo=(a b) bar=(c d); typeset -H bar; \
+             typeset -A | while read -r line; do [[ $line = (foo|bar|options|dirstack)* ]] && print -r -- $line; done; \
+             typeset -m 'ba?'; typeset -pA | while read -r _ _ name _; do print -rn -- \"$name \"; done",
+        );
+        assert_eq!(
+            (status.last, out.as_str(), err.as_str()),
+            (
+                0,
+                "bar\nfoo=( [a]=b )\noptions\nbar=( [c]=d )\n\
+                 aliases bar commands dis_aliases dis_functions dis_galiases dis_saliases \
+                 foo=( functions galiases nameddirs options saliases ",
                 ""
             )
         );
