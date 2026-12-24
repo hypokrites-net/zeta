@@ -17,12 +17,12 @@ set up its functions, widgets and hooks. Those with "used" in the table were als
 
 | Plugin | Result |
 |---|---|
-| [zsh-autosuggestions](https://github.com/zsh-users/zsh-autosuggestions) | used: typing shows the suggestion from the history |
+| [zsh-autosuggestions](https://github.com/zsh-users/zsh-autosuggestions) | used: typing shows the suggestion from the history. On Linux also with `ZSH_AUTOSUGGEST_STRATEGY=(history completion)`. On Windows the second strategy cannot work, for the console drops the NUL characters around the plugin's answer |
 | [zsh-syntax-highlighting](https://github.com/zsh-users/zsh-syntax-highlighting) | used: a builtin is coloured while it is typed |
 | [zsh-completions](https://github.com/zsh-users/zsh-completions) | used: Tab completes with one of its functions |
 | [zsh-history-substring-search](https://github.com/zsh-users/zsh-history-substring-search) | used: a key finds an older command |
 | plugins laid out as for Oh My Zsh, `plugins/NAME/NAME.plugin.zsh` | used, with two made-up plugins. Oh My Zsh itself was not tried |
-| [zaw](https://github.com/zsh-users/zaw) | loads and sets up |
+| [zaw](https://github.com/zsh-users/zaw) | used: its key shows the list of sources |
 | [fizsh](https://github.com/zsh-users/fizsh) | loads and sets up |
 | [antigen](https://github.com/zsh-users/antigen) | loads and tells its version. Fetching plugins with it was not tried |
 | [Powerline](https://github.com/powerline/powerline)'s file for zsh | loads and sets up. Its program that draws the prompt was not tried |
