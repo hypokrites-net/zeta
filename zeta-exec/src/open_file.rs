@@ -49,12 +49,24 @@ pub(crate) fn descriptor_number(path: &[u8]) -> Option<i32> {
 }
 
 impl Runtime {
-    /// The shell is where its process is. Keep hold of that directory.
+    /// Keep hold of the directory the shell starts in: the one of its process,
+    /// which may have no name any more.
     pub(crate) fn stand_here(&mut self) {
         #[cfg(unix)]
         {
             self.cwd_anchor = platform::DirectoryAnchor::open(Path::new(".")).map(Arc::new);
         }
+    }
+
+    /// `name` as a path that the system can open, for what takes no file.
+    pub(crate) fn system_path(&self, name: &OsStr, fds: &Descriptors) -> io::Result<PathBuf> {
+        #[cfg(unix)]
+        if let Some(file) = self.named_descriptor(name, fds) {
+            let file = file.ok_or(io::ErrorKind::NotFound)?;
+            return Ok(platform::descriptor_path(file));
+        }
+        let _ = fds;
+        Ok(self.locate(name))
     }
 
     /// Where relative names start: the working directory, by another path if

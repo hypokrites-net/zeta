@@ -424,7 +424,7 @@ impl Shell<'_> {
         }
         if flags.options.iter().any(|b| b"RWA".contains(b)) {
             let path = match args.first() {
-                Some(s) => Some(self.locate(word::native(s)?)),
+                Some(s) => Some(self.system_path(word::native(s)?, fds)?),
                 None => self.history.settings.file.clone(),
             };
             if let Some(p) = path {

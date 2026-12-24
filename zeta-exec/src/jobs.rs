@@ -1764,6 +1764,11 @@ fn execute_worker_with(fd: i32, mut fds: Descriptors, install_handlers: bool) ->
     let cwd = control.as_ref().map_or(cwd, |(_, _, cwd)| cwd.clone());
     let mut state = new_runtime("zsh", cwd, &[]);
     state.stand_here();
+    // A standby worker was told its directory, which has that name.
+    #[cfg(target_os = "linux")]
+    if control.is_some() {
+        state.cwd_anchor = platform::DirectoryAnchor::open(&state.cwd).map(Arc::new);
+    }
     #[cfg(windows)]
     {
         state.zpty_worker = matches!(mode, 1 | 2);

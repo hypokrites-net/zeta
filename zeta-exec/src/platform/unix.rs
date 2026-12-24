@@ -235,6 +235,16 @@ pub(crate) fn substitution_fd(file: &File, descriptors: &Descriptors) -> io::Res
     duplicate(file.as_raw_fd(), min.max(10)).map(File::from)
 }
 
+/// A path to the file that is open as `file`, in this process.
+pub(crate) fn descriptor_path(file: &File) -> PathBuf {
+    let directory = if cfg!(target_os = "linux") {
+        DESCRIPTOR_DIRECTORY
+    } else {
+        "/dev/fd"
+    };
+    format!("{directory}/{}", file.as_raw_fd()).into()
+}
+
 /// Open the file of `file` again: with its own position, and truncated if
 /// `opts` say so, as opening /dev/fd/N does.
 pub(super) fn reopen(
@@ -243,10 +253,6 @@ pub(super) fn reopen(
     environment: &Environment,
     flags: i32,
 ) -> io::Result<File> {
-    #[cfg(target_os = "linux")]
-    let directory = DESCRIPTOR_DIRECTORY;
-    #[cfg(not(target_os = "linux"))]
-    let directory = "/dev/fd";
     // It exists: neither a mode nor the mask counts.
     let opts = FileOpen {
         create: false,
@@ -254,8 +260,7 @@ pub(super) fn reopen(
         mode: None,
         ..*opts
     };
-    let path = format!("{directory}/{}", file.as_raw_fd());
-    opts.open_with_flags(Path::new(&path), environment, flags)
+    opts.open_with_flags(&descriptor_path(file), environment, flags)
 }
 
 pub(crate) fn pipe() -> io::Result<(File, File)> {

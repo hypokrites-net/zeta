@@ -145,6 +145,13 @@ fn links_and_other_spellings_reach_the_same_descriptor() {
     }
     place.run("cd /dev/fd; { print relative >3 } 3>$OLDPWD/log; :");
     assert_eq!(place.read("log"), "relative\n");
+    // Each opening starts anew, and what the system opens by name works too.
+    let out = place.run(
+        "{ print longer >&3; print x >/dev/fd/3 } 3>log; print -r -- $(<log)
+         print -l one two >log; { read a </dev/fd/3; read b </dev/fd/3; print $a $b } 3<log
+         print 'echo old' >log; { fc -R /dev/fd/3 } 3<log; fc -ln",
+    );
+    assert_eq!(out, "x\none one\necho old\n");
 }
 
 /// Whoever reads the caller's pipe sees its end as soon as the shell has let
@@ -280,13 +287,14 @@ fn commands_run_in_the_directory_itself_after_it_was_renamed_or_removed() {
         "/bin/mkdir gone old; cd gone; /bin/rmdir ../gone; /bin/echo external; ( /bin/echo sub )
          { /bin/echo job } & wait; x=$(/bin/echo capture); print $x; read y < <(/bin/echo process)
          print $y; cd .; print $?; cd ..; print $? ${PWD:t}
-         cd old; /bin/mv ../old ../new; /bin/mkdir ../old; /bin/pwd; print text >file; print *
+         cd old; /bin/mv ../old ../new; /bin/mkdir ../old; /bin/pwd
+         read y < <(/bin/pwd); print ${y:t}; print text >file; print *
          [[ -f file ]] && print there; print 'print sourced' >script; . ./script
          print 'echo ran' >tool; /bin/chmod +x tool; ./tool; umask 077; /bin/pwd
          print ${PWD:t}; exec /bin/pwd",
     );
     let expected = format!(
-        "external\nsub\njob\ncapture\nprocess\n0\n0 {}\n{root}/new\nfile\nthere\nsourced\nran\n\
+        "external\nsub\njob\ncapture\nprocess\n0\n0 {}\n{root}/new\nnew\nfile\nthere\nsourced\nran\n\
          {root}/new\nold\n{root}/new\n",
         root.rsplit_once('/').unwrap().1
     );
@@ -308,6 +316,18 @@ fn the_shell_starts_in_a_directory_that_is_gone() {
         (out, err.as_str()),
         (format!("external\n0 {name}\nscript\ninput\n"), "")
     );
+}
+
+/// What the shell holds on to is the directory that a startup file left it in.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_startup_file_can_change_the_directory() {
+    let place = Place::new();
+    let (out, err) = place.run_from_sh(
+        "mkdir sub; echo 'print sourced' >sub/script; echo 'cd sub' >.zshenv
+         echo 'print *; . ./script; /bin/ls' | ZDOTDIR=$PWD \"$0\"",
+    );
+    assert_eq!((&*out, &*err), ("script\nsourced\nscript\n", ""));
 }
 
 /// A directory that a program cannot enter is not the command's fault.

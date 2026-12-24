@@ -184,6 +184,11 @@ impl Shell<'_> {
         if self.standby.len() >= STANDBY_POOL || !self.owns_process || self.subshell_level != 0 {
             return None;
         }
+        // The worker is told the directory by its name.
+        #[cfg(target_os = "linux")]
+        if *self.place() != *self.cwd {
+            return None;
+        }
         let exe = self.worker.clone()?;
         // Never keep an unrelated pipe or a redirected file open in an idle child.
         use std::io::IsTerminal;
@@ -649,6 +654,25 @@ mod tests {
         assert!(base.compatible(sh));
         sh.dir_stack = Shared::new(vec![b"/x".to_vec()]);
         assert!(!base.compatible(sh));
+    }
+
+    // It is told the directory by a name that leads elsewhere by now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_standby_starts_in_a_directory_that_was_renamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("old");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut session = Interactive::with_io(cwd.clone(), Descriptors::new(), false).unwrap();
+        let sh = &mut session.shell;
+        sh.worker = Some("simulated".into());
+        sh.owns_process = true;
+        sh.cwd_anchor = platform::DirectoryAnchor::open(&cwd).map(Arc::new);
+        let fds = Descriptors::new();
+        assert!(sh.plan_standby(&fds).is_some());
+        std::fs::rename(&cwd, tmp.path().join("new")).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        assert!(sh.plan_standby(&fds).is_none());
     }
 
     #[test]

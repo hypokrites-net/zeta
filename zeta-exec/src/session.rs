@@ -1473,6 +1473,7 @@ impl SessionOptions {
             widget_refresh: None,
         };
         shell.own_process_ids();
+        shell.stand_here();
         let window = self.window;
         let stdin = self.command_stdin || input_parameter.is_none();
         self.apply_input(
@@ -1482,7 +1483,6 @@ impl SessionOptions {
             stdin,
             interactive && run_startup,
         )?;
-        shell.stand_here();
         shell.worker = platform::own_program();
         shell.host = Some(Default::default());
         shell.owns_process = true;

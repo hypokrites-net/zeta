@@ -7,7 +7,16 @@ use std::{
 };
 
 pub(crate) fn inherited_mask() -> io::Result<u32> {
-    std::fs::read_to_string("/proc/thread-self/status")?
+    let Ok(status) = std::fs::read_to_string("/proc/thread-self/status") else {
+        // Without /proc a mask can only be read by setting one.
+        // SAFETY: the calls take numbers only.
+        return Ok(unsafe {
+            let mask = libc::umask(0o077);
+            libc::umask(mask);
+            mask
+        });
+    };
+    status
         .lines()
         .find_map(|line| u32::from_str_radix(line.strip_prefix("Umask:")?.trim(), 8).ok())
         .ok_or_else(|| io::Error::other("cannot read the inherited umask"))

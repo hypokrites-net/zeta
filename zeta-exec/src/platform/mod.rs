@@ -815,6 +815,8 @@ pub(crate) fn inherited() -> io::Result<Descriptors> {
 }
 pub(crate) use os::mirror;
 pub use os::own_descriptors;
+#[cfg(unix)]
+pub(crate) use unix::descriptor_path;
 
 /// Open what an open descriptor leads to, for a name such as /dev/fd/3.
 pub(crate) fn reopen(
