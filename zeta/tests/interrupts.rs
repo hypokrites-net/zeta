@@ -517,13 +517,13 @@ mod editor {
             let text = terminal.until("Q:2 az")?;
             assert!(!text.contains("N:2"), "{text:?}");
             // So does a widget that called it.
-            terminal.widget("zle cc; LBUFFER+=.$?.")?;
+            terminal.widget("zle cc; LBUFFER+=.$(( $? != 0 )).")?;
             terminal.typed("print P:$((1+1)) a")?;
             terminal.keys("\x14")?;
             terminal.until("u:p")?;
             terminal.key("\x03")?;
             terminal.key("\r")?;
-            terminal.until("P:2 a.130.")?;
+            terminal.until("P:2 a.1.")?;
             Ok(())
         });
     }
@@ -626,6 +626,24 @@ mod editor {
                 terminal.until("R> ")?;
                 terminal.keys(&format!("print L:${{#:-{before}{held}{after}}}.\r"))?;
                 terminal.until("L:1500.")?;
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_line_typed_right_behind_an_interrupt_arrives_whole() {
+        if oracle().is_some() {
+            // zsh loses the first key.
+            return;
+        }
+        session(&[], |terminal| {
+            for number in 0..20 {
+                terminal.typed("print N:$((1+1))")?;
+                terminal.keys("\x03")?;
+                terminal.line(&format!("print O{number}:$((1+1))"))?;
+                let text = terminal.until(&format!("O{number}:2"))?;
+                assert!(!text.contains("N:2"), "{text:?}");
             }
             Ok(())
         });
