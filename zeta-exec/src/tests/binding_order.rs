@@ -40,6 +40,17 @@ fn histchars_under_both_names_come_back_after_a_function() {
 }
 
 #[test]
+fn a_write_through_a_reference_keeps_the_order() {
+    assert_eq!(
+        each_round(
+            "typeset -n ref=HISTCHARS; f() { local HISTCHARS=abc histchars='@#%'; ref=xyz; }",
+            "histchars='!^#'; f; print -r -- $histchars $HISTCHARS"
+        ),
+        "xyz xyz"
+    );
+}
+
+#[test]
 fn a_hidden_local_path_leaves_the_search_path_alone() {
     let dir = tempfile::tempdir().unwrap();
     let fds = Descriptors::new();
@@ -93,6 +104,13 @@ mod names_that_differ_in_case {
         );
         assert_eq!(
             each_round(
+                "f() { local abc=2; ABC=5; }",
+                "export ABC=1; f; print $aBC $ABC"
+            ),
+            "5 5"
+        );
+        assert_eq!(
+            each_round(
                 "export PATH=/one; f() { typeset -h path; print -n ${#pATH} ''; }",
                 "f; print $(( ${#pATH} == ${#PATH} ))"
             ),
@@ -100,32 +118,25 @@ mod names_that_differ_in_case {
         );
         // PATH as the shell got it, which nothing has set yet.
         assert_eq!(
-            each_round("f() { typeset -h path; print $(( ${#pATH} > 0 )); }", "f"),
-            "1"
+            each_round(
+                "f() { typeset -h path; print -n $(( ${#pATH} > 0 ));
+                       unset path; print $(( ${#pATH} > 0 )); }",
+                "f"
+            ),
+            "11"
         );
     }
 
     #[test]
-    fn a_write_through_a_reference_keeps_the_order() {
+    fn a_call_with_private_parameters_leaves_nothing_behind() {
         assert_eq!(
             each_round(
-                "typeset -n ref=ABC; f() { local -x ABC=2 Abc=3; ref=9; }",
-                "export ABC=1; f; print $aBC $ABC"
+                "zmodload zsh/param/private; g() { print -n \"[$aBC]\"; }
+                 f() { private -x ABC=2 Abc=3 aBc=4; g; print -n \"[$aBC]\"; }
+                 h() { private -x ABC=2; local Abc=3; g; print -n \"[$aBC]\"; }",
+                "f; print -n \"[$aBC]\"; h; print \"[$aBC]\""
             ),
-            "9 9"
-        );
-    }
-
-    #[test]
-    fn a_call_with_private_parameters_keeps_the_order() {
-        assert_eq!(
-            each_round(
-                "zmodload zsh/param/private; export ABC=1; g() { print -n $aBC ''; }
-                 f() { private -x ABC=2 Abc=3 aBc=4; g; print -n $aBC ''; }
-                 h() { private -x ABC=2; local -x Abc=3; g; print -n $aBC ''; }",
-                "f; print -n $aBC ''; h; print $aBC"
-            ),
-            "1 4 1 1 3 1"
+            "[][4][][][2][]"
         );
     }
 }
