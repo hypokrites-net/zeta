@@ -42,6 +42,19 @@ shell is zeta; on Linux it is `ZETA_ORACLE_ZSH`. A release up to 5.9.3 cannot do
 named references, which the driver uses. Set the variable to a zsh built from the development version, installed or in
 its build tree after `make MODDIR="$PWD/Test/Modules" install.modules` there.
 
+## Comparing with zsh on made-up scripts
+
+Three scripts make shell code up, run it in a zsh and in zeta, and list what differs. They were used on Linux with zsh 5.9.3.
+The first number chooses the scripts, the second says how many:
+
+```sh
+python3 tools/compare-arithmetic.py 7 200 /path/to/zsh target/debug/zeta
+python3 tools/compare-expansions.py 7 200 /path/to/zsh target/debug/zeta
+python3 tools/compare-scripts.py 7 200 /path/to/zsh target/debug/zeta
+```
+
+`tools/compare-scripts.py --whole --help` tells how to do the same with the longer scripts in `tools/whole`.
+
 ## Function folders
 
 zeta takes the shell functions from `functions` only when no other account may change that folder or replace one above

@@ -17,7 +17,13 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FOLDERS = ["zeta", "zeta-exec", "zeta-lex", "zeta-parse", "xtask", "liminal-net", "tools", ".github"]
 FILES = ["Cargo.toml", ".gitignore", ".gitattributes"]
-INTERNAL = {"tools/remove_marks.py", "xtask/tests/internal_docs.rs"}
+INTERNAL = {
+    "tools/remove_marks.py",
+    "tools/public-tree.sh",
+    "tools/check_public_tree.py",
+    "tools/test_public_tree.py",
+    "xtask/tests/internal_docs.rs",
+}
 TASK = r"T\d{2,4}[a-z]?"
 
 # Test files named after rounds of work: old name, new name.
