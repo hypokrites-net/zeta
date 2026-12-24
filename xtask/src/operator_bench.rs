@@ -3,7 +3,7 @@
 use super::runner;
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs, io,
     io::{BufRead, Read, Write},
     path::{Path, PathBuf},
@@ -15,7 +15,6 @@ use std::{
 pub(super) const WARMUPS: usize = 5;
 pub(super) const MEASURED: usize = 30;
 const CONFIRM: usize = 3;
-const PIN: &str = "a37653f18db2cc0cc05378b3d6d21d95bcd6f7de";
 const COMPINIT_COLD_US: u128 = 720_000;
 const COMPINIT_WARM_US: u128 = 70_000;
 
@@ -301,7 +300,6 @@ pub fn run() -> io::Result<bool> {
     hide.push(root.to_string_lossy().into_owned());
     let revision = command_text(root, &["rev-parse", "HEAD"]);
     let dirty = command_text(root, &["status", "--porcelain"]);
-    let zsh_revision = command_text(&forks.join("zsh"), &["rev-parse", "HEAD"]);
     let host = host_notes();
     let rustc = tool_version("rustc");
     let cargo = tool_version("cargo");
@@ -313,8 +311,7 @@ pub fn run() -> io::Result<bool> {
     }
     let mut meter = Meter::start();
     let staged = tempfile::tempdir()?;
-    let completion = completion_pin(zsh.as_ref().map(|p| p.as_os_str()));
-    let fpath = stage_fpath(&forks, staged.path(), completion)?;
+    let fpath = stage_fpath(&forks, staged.path())?;
     hide.push(staged.path().to_string_lossy().into_owned());
     let glob_root = env::temp_dir().join("zeta-bench-glob");
     if glob_root.exists() {
@@ -374,8 +371,6 @@ pub fn run() -> io::Result<bool> {
         &Report {
             revision: &revision,
             dirty: &dirty,
-            zsh_revision: &zsh_revision,
-            completion,
             host: &host,
             rustc: &rustc,
             cargo: &cargo,
@@ -570,89 +565,25 @@ fn search_path_returns_an_absolute_zsh() {
     );
 }
 
-// The newer compinit and compdump of zsh's development version use
-// substitutions that zsh 5.9 rejects. Use the same compatible completion scripts in both shells.
-pub(super) const ZSH_59: &str = "73d317384c9225e46d66444f93b46f0fbe7084ef";
-
-pub(super) fn completion_pin(zsh: Option<&OsStr>) -> &'static str {
-    if let Some(shell) = zsh
-        && let Ok(out) = Command::new(shell).arg("--version").output()
-        && out.status.success()
-    {
-        return pin_for_version(&String::from_utf8_lossy(&out.stdout));
-    }
-    PIN
-}
-
-fn pin_for_version(version: &str) -> &'static str {
-    let mut words = version.split_whitespace();
-    match (words.next(), words.next()) {
-        (Some("zsh"), Some("5.9")) => ZSH_59,
-        _ => PIN,
-    }
-}
-
-fn function_pin(line: &str, completion: &'static str) -> &'static str {
-    match line {
-        "Completion/compinit" | "Completion/compdump" | "Completion/compaudit" => completion,
-        _ => PIN,
-    }
-}
-
-pub(super) fn stage_functions(
-    forks: &Path,
-    root: &Path,
-    completion: &'static str,
-) -> io::Result<PathBuf> {
-    let functions = write_functions(forks, root, completion)?;
+pub(super) fn stage_functions(root: &Path) -> io::Result<PathBuf> {
+    let functions = write_functions(root)?;
     restrict(&root.join("private"))?;
     restrict(&functions)?;
     Ok(functions)
 }
 
-pub(super) fn write_functions(
-    forks: &Path,
-    root: &Path,
-    completion: &'static str,
-) -> io::Result<PathBuf> {
-    let private = root.join("private");
-    let functions = private.join("functions");
-    fs::create_dir_all(&functions)?;
-    let list_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/zsh-functions.list");
-    let list = fs::read_to_string(&list_path)?;
-    let zsh = forks.join("zsh");
-    let mut count = 0;
-    for line in list.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let name = Path::new(line)
-            .file_name()
-            .ok_or_else(|| io::Error::other(format!("bad function path {line}")))?;
-        let spec = format!("{}:{line}", function_pin(line, completion));
-        let out = Command::new("git")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .arg("-C")
-            .arg(&zsh)
-            .args(["show", &spec])
-            .output()?;
-        if !out.status.success() {
-            return Err(io::Error::other(format!(
-                "missing reviewed function {line}"
-            )));
-        }
-        fs::write(functions.join(name), &out.stdout)?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(io::Error::other("reviewed function list was empty"));
-    }
+/// A private copy of the folder `functions`, for all shells that are measured.
+pub(super) fn write_functions(root: &Path) -> io::Result<PathBuf> {
+    let functions = root.join("private/functions");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../functions"),
+        &functions,
+    )?;
     Ok(functions)
 }
 
-fn stage_fpath(forks: &Path, root: &Path, completion: &'static str) -> io::Result<OsString> {
-    let functions = stage_functions(forks, root, completion)?;
+fn stage_fpath(forks: &Path, root: &Path) -> io::Result<OsString> {
+    let functions = stage_functions(root)?;
     let completions = root.join("private/completions");
     let source = forks.join("zsh-completions/src");
     if !source.is_dir() {
@@ -1173,8 +1104,6 @@ fn opt_peak(values: &[u64]) -> (Option<u64>, Option<u64>) {
 struct Report<'a> {
     revision: &'a str,
     dirty: &'a str,
-    zsh_revision: &'a str,
-    completion: &'a str,
     host: &'a str,
     rustc: &'a str,
     cargo: &'a str,
@@ -1188,8 +1117,6 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
     let Report {
         revision,
         dirty,
-        zsh_revision,
-        completion,
         host,
         rustc,
         cargo,
@@ -1229,9 +1156,7 @@ fn render(report: &Report<'_>, rows: &[Row]) -> String {
         format!("dirty\n```\n{}\n```", scrub(dirty, hide))
     };
     text.push_str(&format!("- Worktree: {worktree}\n"));
-    text.push_str(&format!(
-        "- zsh checkout: `{zsh_revision}` (function bodies from `{PIN}`, compinit/compdump/compaudit from `{completion}`)\n"
-    ));
+    text.push_str("- Shell functions: those in the folder `functions`, for both shells\n");
     text.push_str("- Optimization: ");
     text.push_str(release_note(include_str!("../../Cargo.toml")));
     text.push_str("\n- Terminal: non-interactive console for the script series. keybench uses a pseudo-terminal.\n");
@@ -1554,8 +1479,6 @@ mod tests {
             &Report {
                 revision: "rev",
                 dirty: "",
-                zsh_revision: "zsh",
-                completion: PIN,
                 host: "CPU=x\n",
                 rustc: "rustc",
                 cargo: "cargo",
@@ -1572,18 +1495,16 @@ mod tests {
     }
 
     #[test]
-    fn compatible_completion_is_shared_without_replacing_other_functions() {
-        assert_eq!(pin_for_version("zsh 5.9 (x86_64-ubuntu-linux-gnu)"), ZSH_59);
-        assert_eq!(pin_for_version("zsh 5.9.1"), PIN);
-        for file in [
-            "Completion/compinit",
-            "Completion/compdump",
-            "Completion/compaudit",
-        ] {
-            assert_eq!(function_pin(file, ZSH_59), ZSH_59);
-            assert_eq!(function_pin(file, PIN), PIN);
+    fn the_functions_of_the_repository_are_staged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = write_functions(tmp.path()).unwrap();
+        let list = include_str!("../../tools/zsh-functions.list");
+        let names = list
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        for name in names.map(|l| l.rsplit('/').next().unwrap()) {
+            assert!(staged.join(name).is_file(), "{name}");
         }
-        assert_eq!(function_pin("Functions/Misc/colors", ZSH_59), PIN);
     }
 
     #[test]

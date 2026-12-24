@@ -552,11 +552,7 @@ pub(super) fn run() -> io::Result<bool> {
     });
     let cache = tempfile::tempdir()?;
     #[cfg(unix)]
-    let functions = super::operator_bench::stage_functions(
-        &forks,
-        cache.path(),
-        super::operator_bench::completion_pin(zsh.as_deref()),
-    )?;
+    let functions = super::operator_bench::stage_functions(cache.path())?;
     #[cfg(windows)]
     let functions = xtask::shell_test_dir()?;
     let fixture = Fixture {

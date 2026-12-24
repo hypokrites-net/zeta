@@ -209,7 +209,7 @@ pub(crate) fn bench() -> io::Result<bool> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let zeta = operator_bench::build_release(root)?;
     let tmp = tempfile::tempdir()?;
-    let functions = operator_bench::write_functions(&forks, tmp.path(), operator_bench::ZSH_59)?;
+    let functions = operator_bench::write_functions(tmp.path())?;
     let mut samples = [Vec::new(), Vec::new()];
     let mut counts = [None; 2];
     for pair in 0..WARMUPS + MEASURED {
@@ -289,17 +289,14 @@ pub(crate) fn run(compare: bool) -> io::Result<bool> {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/usr/bin/zsh"));
         let oracle = fs::canonicalize(oracle)?;
-        if operator_bench::completion_pin(Some(oracle.as_os_str())) != operator_bench::ZSH_59 {
-            return Err(io::Error::other("--oracle requires a native zsh 5.9"));
-        }
         Some(oracle)
     } else {
         None
     };
-    // Use the same reviewed function library in both shells, including
-    // compinit from 5.9. The plugins themselves stay in their checkouts.
+    // Both shells get the functions of this repository. The plugins themselves
+    // stay in their checkouts.
     let tmp = tempfile::tempdir()?;
-    let functions = operator_bench::write_functions(&forks, tmp.path(), operator_bench::ZSH_59)?;
+    let functions = operator_bench::write_functions(tmp.path())?;
     let mut ok = true;
     for case in CASES {
         let cache = tempfile::tempdir()?;
@@ -328,7 +325,7 @@ pub(crate) fn run(compare: bool) -> io::Result<bool> {
             return Err(io::Error::other("--no-cache published entries"));
         }
         if let Some(shell) = &oracle {
-            check("zsh 5.9", shell, off.path(), false);
+            check("zsh", shell, off.path(), false);
         }
     }
     Ok(ok)
