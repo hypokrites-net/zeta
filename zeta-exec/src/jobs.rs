@@ -1095,6 +1095,18 @@ pub(super) struct Table {
     subshell: bool,
 }
 impl Table {
+    pub(super) fn for_subshell(&mut self, inherit_jobs: bool) {
+        if inherit_jobs {
+            self.recent.clear();
+            self.subshell = true;
+        } else {
+            *self = Self {
+                subshell: true,
+                ..Self::default()
+            };
+        }
+    }
+
     /// After a fork: the jobs keep the state they had.
     #[cfg(unix)]
     pub(super) fn leave_to_parent(&self) {
@@ -1125,6 +1137,10 @@ impl Table {
     }
 
     fn retire(&mut self, id: usize, status: i32) {
+        self.retire_with_status(id, status, id);
+    }
+
+    fn retire_with_status(&mut self, id: usize, status: i32, saved_id: usize) {
         let job = &self.entries[&id];
         #[cfg(windows)]
         {
@@ -1134,7 +1150,7 @@ impl Table {
             self.recent.pop_front();
         }
         self.recent.push_back(FinishedJob {
-            id,
+            id: saved_id,
             pid: job.pid,
             last_pid: job.last_pid,
             status,
@@ -2150,10 +2166,7 @@ fn literal(buf: &mut Vec<u8>, value: &[u8]) {
 impl Shell<'_> {
     fn local_job_table(&mut self) {
         if self.inherited_jobs {
-            self.jobs = Table {
-                subshell: true,
-                ..Table::default()
-            };
+            self.jobs.for_subshell(false);
             self.inherited_jobs = false;
         }
     }
@@ -2241,8 +2254,8 @@ impl Shell<'_> {
                         child.standby_launches = Default::default();
                     }
                     child.subshell_level += 1;
-                    child.inherited_jobs = true;
-                    child.jobs = Table::default();
+                    child.inherited_jobs = false;
+                    child.jobs.for_subshell(false);
                     child.substitutions = Table::default();
                     child.output_substitutions = Table::default();
                     child.ptys = Default::default();
@@ -3050,8 +3063,10 @@ impl Shell<'_> {
                 },
             };
             // Nothing to wait for (Src/jobs.c, bin_fg after entersubsh).
+            let inherited = self.inherited_jobs;
             #[cfg(unix)]
-            if name == "wait" && self.jobs.is_parents(id) {
+            let inherited = inherited || self.jobs.is_parents(id);
+            if name == "wait" && inherited {
                 result = 0;
                 if let Target::Spec(s) = target
                     && let Ok(pid) = s.parse::<u32>()
@@ -3191,7 +3206,13 @@ impl Shell<'_> {
                                 #[cfg(windows)]
                                 self.child_trap(fds);
                                 result = finished.exit_status().unwrap();
-                                self.jobs.remove(id);
+                                if matches!(target, Target::Spec(s) if s.parse::<u32>().is_ok()) {
+                                    self.jobs.remove(id);
+                                } else if self.jobs.entries.contains_key(&id) {
+                                    // A job-based wait reaps the job, but leaves
+                                    // its exit status available to a later PID wait.
+                                    self.jobs.retire_with_status(id, result, 0);
+                                }
                                 if name == "fg" && self.options.contains_id(opt!("monitor")) {
                                     self.refresh_window();
                                 }
@@ -3650,6 +3671,44 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn wait_for_all_jobs_preserves_each_pid_status_for_one_wait() {
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        sh.options.remove_id(opt!("interactive"));
+        sh.options.remove_id(opt!("monitor"));
+        for (pid, status) in [(81, 4), (82, 7)] {
+            Simulated::insert(&mut sh.jobs, pid, "producer", None).emit(Done(status));
+        }
+
+        sh.evaluate(b"wait; wait 82; print $?; wait 81; print $?", "zsh", fds)
+            .unwrap();
+        assert_eq!(transcript(fds, 1), "7\n4\n");
+        assert_eq!(transcript(fds, 2), "");
+        assert_eq!(sh.job_builtin("wait", &[b"82".to_vec()], fds).unwrap(), 127);
+        assert!(transcript(fds, 2).contains("pid 82 is not a child of this shell"));
+    }
+
+    #[test]
+    fn unmonitored_subshells_do_not_list_parent_jobs() {
+        let mut session = monitored_session();
+        let (sh, fds) = (&mut session.shell, &session.fds);
+        sh.options.remove_id(opt!("interactive"));
+        sh.options.remove_id(opt!("monitor"));
+        let parent = Simulated::insert(&mut sh.jobs, 47, "outer", None);
+        sh.evaluate(
+            b"(jobs); jobs | { read -r line; print -r -- \"$line\"; }
+              print ${#$(jobs)}; jobs -p | { read -r line; print -r -- \"$line\"; }
+              jobs %1 | :; jobs -p",
+            "zsh",
+            fds,
+        )
+        .unwrap();
+        assert_eq!(transcript(fds, 1), "\n0\n\n[1]  + 47 running    outer\n");
+        assert!(transcript(fds, 2).contains("%1: no such job"));
+        parent.emit(Done(0));
     }
 
     #[test]

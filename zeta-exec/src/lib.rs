@@ -332,6 +332,8 @@ struct Fault {
     fatal: bool,
     /// A match succeeded, but its captures could not be stored.
     capture: bool,
+    /// The comparison result when an arithmetic operand failed.
+    condition_value: Option<bool>,
     keep_command_list: bool,
     /// The command list ends with this error, as after zsh's zerr, although
     /// a builtin or a loop reports it.
@@ -348,6 +350,7 @@ impl Fault {
             location: None,
             fatal: false,
             capture: false,
+            condition_value: None,
             keep_command_list: false,
             ends_list: false,
             builtin: None,
@@ -1585,7 +1588,13 @@ impl<'a> Shell<'a> {
         child.helpers += std::mem::take(&mut child.crossed);
         child.waiting = 0;
         child.moved_command = false;
-        child.inherited_jobs = true;
+        // A monitored shell saves its job table for listings in subshells.
+        // Background jobs and their exit statuses belong to the parent.
+        let inherit_jobs = !self.options.contains_id(opt!("posixjobs"))
+            && (self.inherited_jobs || self.options.contains_id(opt!("monitor")))
+            && child.jobs.count() != 0;
+        child.inherited_jobs = inherit_jobs;
+        child.jobs.for_subshell(inherit_jobs);
         child.ancestor_loops |= child.loops != 0;
         child.loops = 0;
         child.pipeline_result = None;
@@ -2850,6 +2859,7 @@ impl<'a> Shell<'a> {
                 && prepared.exec.is_some()
                 && prepared.words.is_empty()
             {
+                self.previous_arg.clear();
                 for &fd in &io.changed {
                     self.persist_descriptor(fd, io.fds.get(&fd).cloned().flatten());
                 }
@@ -3346,6 +3356,11 @@ impl<'a> Shell<'a> {
                     self.trace_line(&[b"[[".as_slice(), &text, b" ]]"].concat(), fds)?;
                 }
                 match result {
+                    Err(fault) if let Some(value) = fault.condition_value => Err(Fault {
+                        code: i32::from(!value),
+                        ends_list: true,
+                        ..fault
+                    }),
                     // cond.c warns where the condition ran and returns status 3.
                     Err(fault) if fault.code == 3 => {
                         self.report_at(fault, fds, self.line);
