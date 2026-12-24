@@ -285,7 +285,13 @@ fn an_interrupt_counts_as_an_error_for_errexit() {
 
 #[test]
 fn the_line_after_an_interrupted_hook_runs() {
-    session(&[], |terminal| {
+    the_line_after_a_hook(&[]);
+    #[cfg(unix)]
+    the_line_after_a_hook(&["+Z"]);
+}
+
+fn the_line_after_a_hook(options: &[&str]) {
+    session(options, |terminal| {
         terminal.line("precmd() { print u''p; while [[ -z $go ]]; do :; done; go= }")?;
         for _ in 0..2 {
             terminal.until("up")?;
@@ -309,9 +315,7 @@ fn the_line_after_an_interrupted_hook_runs() {
         terminal.line("print N$((1+1))")?;
         terminal.until("up")?;
         terminal.key("\x03")?;
-        terminal.until("R> ")?;
-        terminal.line("print E$((1+1))")?;
-        assert!(!terminal.until("E2")?.contains("N2"));
+        assert!(!terminal.status()?.contains("N2"));
         Ok(())
     });
 }
@@ -451,8 +455,12 @@ mod jobs {
             // zsh suspends it.
             return;
         }
-        // Two outputs keep this subshell inside the shell's own process.
+        // Two outputs keep this subshell inside the shell's own process. The
+        // system stops no process of a session's first shell, so use another.
         session(&[], |terminal| {
+            terminal.line("export PS1; print u''p; $SHELL_UNDER_TEST -f -i")?;
+            terminal.until("up")?;
+            terminal.until("R> ")?;
             terminal.line(&format!(
                 "({WAIT} >/dev/tty; print N$((1+1)) >/dev/tty) >one >two"
             ))?;
@@ -466,7 +474,7 @@ mod jobs {
             terminal.key("\x03")?;
             let text = terminal.status()?;
             assert!(!text.contains("N2") && text.ends_with("st=130"), "{text:?}");
-            Ok(())
+            terminal.line("exit 0")
         });
     }
 
@@ -517,6 +525,23 @@ mod jobs {
             terminal.keys("ab''c")?;
             terminal.until("T2")?;
             terminal.line("print O$((1+1))")?;
+            terminal.until("O2")?;
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_trap_that_fails_does_not_take_the_next_line() {
+        if oracle().is_some() {
+            // Without the editor zsh loses that line.
+            return;
+        }
+        session(&["+Z"], |terminal| {
+            terminal.line("TRAPUSR1() { print T$((1+1)); return 1 }")?;
+            terminal.line("(sleep 0.2; kill -USR1 $$; print u''p) &!")?;
+            terminal.until("up")?;
+            terminal.line("print O$((1+1))")?;
+            terminal.until("T2")?;
             terminal.until("O2")?;
             Ok(())
         });
@@ -601,6 +626,14 @@ mod jobs {
             let output = String::from_utf8_lossy(&output.stdout);
             assert_eq!(output.trim_end(), expected, "inherited: {script}");
         }
+        // With job control the stages of a pipeline start in another way.
+        session(&[], |terminal| {
+            terminal.line("trap '' USR1")?;
+            terminal
+                .line("{ /bin/sh -c 'kill -USR1 $$; echo s\"\"afe' } | cat; print M$((1+1))")?;
+            assert!(terminal.until("M2")?.contains("safe"));
+            Ok(())
+        });
         // A signal with a trap of its own is not ignored.
         assert_eq!(run(&format!("trap : USR1; {HIT}; print end")), "end\n");
     }
