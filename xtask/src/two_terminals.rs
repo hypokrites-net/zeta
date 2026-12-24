@@ -309,6 +309,20 @@ pub const CASES: &[Case] = &[
         ..CASE
     },
     Case {
+        name: "the_file_that_fc_edits",
+        steps: &[
+            First("true"),
+            First(
+                r#"ed() { clone /dev/null; [[ $(role) == second ]] || { W fc.second; sleep .2; P "$(<$1)" }; }; fc -e ed; M fc"#,
+            ),
+            Wait(&["fc.first", "fc.second"]),
+        ],
+        first: "true\n",
+        // In zsh the copy removes it, and fc of the first shell fails.
+        differs: true,
+        ..CASE
+    },
+    Case {
         name: "a_subshell_goes_on_twice",
         steps: &[
             First(r#"(clone $T2; P "$(line) $? $ZSH_SUBSHELL"; M a); P after; M b"#),

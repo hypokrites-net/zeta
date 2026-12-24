@@ -91,9 +91,10 @@ pub(crate) fn child_ended() -> bool {
 /// its standard streams and, if the system allows it, its controlling terminal.
 ///
 /// Every other descriptor that leads to the old terminal or the old standard
-/// input goes to the new one, and pipes, sockets and the files in `release` are let go, as the first shell
-/// waits for their end. `keep` has the exceptions. Owners of such descriptors
-/// further up the stack still close them, so their numbers stay in use.
+/// input goes to the new one. Pipes, sockets and the files in `release` are let
+/// go, as the first shell waits for their end. `keep` has the exceptions.
+/// Owners of such descriptors further up the stack still close them, so their
+/// numbers stay in use.
 ///
 /// Returns new handles for the three streams and whether the terminal is this
 /// session's.

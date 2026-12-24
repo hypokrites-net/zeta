@@ -43,6 +43,7 @@ cases! {
     a_lock_belongs_to_the_first_shell
     a_session_of_zpty_outlives_the_copy
     temporary_files_are_the_first_shells
+    the_file_that_fc_edits
     a_subshell_goes_on_twice
     a_pipeline_goes_on_in_its_last_stage
     from_hooks_widgets_and_traps
