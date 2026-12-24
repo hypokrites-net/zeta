@@ -356,22 +356,31 @@ impl Editor {
                     return false;
                 };
                 self.settle();
+                self.chained = false;
+                let mut done = true;
                 while let Some(change) = self.undo.last()
                     && change.number > target
                 {
-                    if change.event != self.line.event || !change.apply(&mut self.line, false) {
-                        return false;
+                    let event = change.event;
+                    if event != self.line.event {
+                        self.visit(h, event, cx.hook);
                     }
-                    let change = self.undo.pop().unwrap();
-                    self.redo.push(change);
+                    done = self.undo.last().is_some_and(|change| {
+                        change.event == self.line.event && change.apply(&mut self.line, false)
+                    });
+                    if !done {
+                        break;
+                    }
+                    self.redo.extend(self.undo.pop());
+                    self.rebase();
                 }
-                if let Some(base) = &mut self.base {
-                    *base = self.line.clone();
-                }
+                return done;
             }
             "undo" | "redo" => {
                 self.settle();
+                self.chained = false;
                 let redo = w == "redo";
+                let mut joined = false;
                 loop {
                     let stack = if redo { &mut self.redo } else { &mut self.undo };
                     let Some(change) = stack.last() else {
@@ -381,13 +390,18 @@ impl Editor {
                         let (event, cursor) = (change.event, change.cursor(!redo));
                         let found = self.visit(h, event, cx.hook);
                         self.line.cursor = cursor.min(self.line.text.len());
+                        // Changes of one widget can be in several lines.
+                        if joined && !redo && found && self.line.event == event {
+                            continue;
+                        }
                         return found;
                     }
                     if !change.apply(&mut self.line, redo) {
                         return false;
                     }
                     let change = stack.pop().unwrap();
-                    let joined = if redo {
+                    self.rebase();
+                    joined = if redo {
                         self.undo.push(change);
                         self.redo.last().is_some_and(|next| next.joined)
                     } else {
@@ -399,9 +413,6 @@ impl Editor {
                         break;
                     }
                 }
-                if self.base.is_some() {
-                    self.base = Some(self.line.clone());
-                }
             }
             "split-undo" => {
                 if self.vi_start.is_some() {
@@ -409,6 +420,7 @@ impl Editor {
                     self.vi_start = Some(self.changes);
                 }
                 self.settle();
+                self.chained = false;
             }
             "kill-region" | "copy-region-as-kill" => {
                 self.cut(self.region(), true, false, w.starts_with("copy"))
@@ -1030,6 +1042,7 @@ impl Editor {
                 let Some((mut find, c)) = self.last_find.clone() else {
                     return false;
                 };
+                let last = self.last_find.clone();
                 if w == "vi-rev-repeat-find" {
                     find = if find.contains("next") {
                         find.replace("next", "prev")
@@ -1037,7 +1050,23 @@ impl Editor {
                         find.replace("prev", "next")
                     };
                 }
-                return self.literal(&find, c);
+                // The next match can be right behind the cursor, where `t` stops.
+                let beside = if find.contains("next") != negative {
+                    Some(p + 1)
+                } else {
+                    p.checked_sub(1)
+                };
+                if find.ends_with("skip")
+                    && let Some(at) = beside.filter(|&at| self.line.text.get(at) == Some(&c))
+                {
+                    self.line.cursor = at;
+                }
+                let found = self.literal(&find, c);
+                if !found {
+                    self.line.cursor = p;
+                }
+                self.last_find = last;
+                return found;
             }
             "vi-replace-chars" if negative || n == 0 => return false,
             "vi-replace-chars" if self.visual.is_none() && p + n > eol && !self.replaying => {

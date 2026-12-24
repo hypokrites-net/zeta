@@ -143,6 +143,11 @@ impl Editor {
         // What the hook did to the line is no change that undo knows.
         self.base = based.then(|| self.line.clone());
     }
+    /// Set the cursor and the mark, in what the user's hook left of the line.
+    fn go_to(&mut self, cursor: usize, mark: usize) {
+        let len = self.line.text.len();
+        (self.line.cursor, self.line.mark) = (cursor.min(len), mark.min(len));
+    }
     /// The line of an event as the user left it.
     fn event_line(&self, h: &History, event: usize) -> Option<Line> {
         if event == self.line.event {
@@ -302,7 +307,7 @@ impl Editor {
                 }
                 let line = self.line.clone();
                 self.set_line(line.clone(), hook);
-                (self.line.cursor, self.line.mark) = (line.cursor, line.mark);
+                self.go_to(line.cursor, line.mark);
                 if self.search.as_ref().unwrap().query == "^" {
                     self.line.cursor = 0;
                 }
@@ -386,7 +391,8 @@ impl Editor {
             return std::mem::replace(&mut s.failed, true);
         };
         self.set_line(line, hook);
-        self.line.cursor = if forward { range.end } else { range.start };
+        let cursor = if forward { range.end } else { range.start };
+        self.go_to(cursor, self.line.mark);
         self.memory.match_span = range.clone();
         let s = self.search.as_mut().unwrap();
         s.at = range.start;
@@ -407,7 +413,7 @@ impl Editor {
         self.memory.last_aborted.clone_from(&s.query);
         let origin = s.origin.clone();
         self.set_line(origin.clone(), hook);
-        (self.line.cursor, self.line.mark) = (origin.cursor, origin.mark);
+        self.go_to(origin.cursor, origin.mark);
     }
     /// Search for what was typed after `/` or `?`, or once more for the last.
     pub(in crate::zle) fn finish_vi_search(

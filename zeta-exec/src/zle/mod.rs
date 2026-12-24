@@ -1436,7 +1436,8 @@ impl Shell<'_> {
         // A builtin widget is $WIDGET while it runs, but a motion's operator
         // looks for its own name there.
         let own = !self.widgets.contains_key(name) && !self.completion_widgets.contains_key(name);
-        let mut names = own && !editor::operator(name.trim_start_matches('.'));
+        let base = self.builtin_widget(name);
+        let mut names = own && !base.is_some_and(editor::operator);
         while let Some((flags, tail)) = args.split_first()
             && let Some(mut flags) = flags.strip_prefix(b"-")
         {
@@ -1848,6 +1849,7 @@ impl Shell<'_> {
         let previous = names.then(|| std::mem::replace(widget, w.into()));
         let scope = self.scopes.len() + 1;
         let scope = std::mem::replace(&mut self.editor.as_mut().unwrap().scope, scope);
+        let input = self.fd_revision;
         let function = self.widgets.get(w).cloned();
         let missing = function
             .as_ref()
@@ -1861,9 +1863,11 @@ impl Shell<'_> {
                 None => Ok(1),
             }
         } else if let Some(f) = function {
-            self.plain_output()
+            let result = self
+                .plain_output()
                 .and_then(|()| self.widget_descriptors(fds))
-                .and_then(|fds| self.call_function(&f, args, &fds))
+                .and_then(|fds| self.call_function(&f, args, &fds));
+            self.after_error(result, w, args, fds)
         } else if let Some((base, func)) = self.completion_widgets.get(w).cloned() {
             let base = base.trim_start_matches('.');
             self.plain_output()
@@ -1876,12 +1880,40 @@ impl Shell<'_> {
             self.editor.as_mut().unwrap().message = format!("No such widget `{}'", nice_text(w));
             Ok(1)
         };
+        let changed = self.permanent_fds.get(&0);
+        if changed.is_some_and(|(revision, _)| *revision > input) {
+            // `exec` changed the standard input of the widget only.
+            self.persist_descriptor(0, fds.get(&0).cloned().flatten());
+        }
         let editor = self.editor.as_mut().unwrap();
         editor.scope = scope;
         if let Some(previous) = previous {
             editor.widget = previous;
         }
         result
+    }
+
+    /// When the user's function ends with an error, the builtin widget of the
+    /// same name does its work. So Enter still runs a line.
+    fn after_error(
+        &mut self,
+        result: Result<i32>,
+        w: &str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+    ) -> Result<i32> {
+        let failed = result.as_ref().is_err_and(|error| error.ends_list)
+            || self.jump == Some(Jump::EndInput);
+        let editing = self.editor.as_ref().unwrap().result == Outcome::Editing;
+        let base = self.builtin_widget(&format!(".{w}")).map(str::to_owned);
+        let Some(base) = base.filter(|_| failed && editing) else {
+            return result;
+        };
+        if let Err(error) = result {
+            self.report(error, fds, None);
+        }
+        self.forget_error();
+        self.invoke_builtin(&base, args, fds)
     }
 
     fn show_widget_list(&mut self, values: &[Vec<u8>]) {
@@ -1928,7 +1960,7 @@ impl Shell<'_> {
         let outside = std::mem::replace(&mut e.within, within);
         let mut base = e.base.take();
         if !within && let Some(old) = base.take() {
-            e.remember(old);
+            e.end_changes(old);
         }
         let dispatch = std::mem::replace(&mut e.dispatch, Dispatch::Key);
         e.key_ran = true;
@@ -1984,10 +2016,11 @@ impl Shell<'_> {
             e.numeric = None;
         }
         e.read_status = 1;
+        let search = e.search.take();
         let done = |e: &Editor| e.pending.is_none() && e.operator.is_none();
         let result = self.read_keys(true, fds, done);
         let e = self.editor.as_mut().unwrap();
-        (e.last, e.numeric) = (last, numeric);
+        (e.last, e.numeric, e.search) = (last, numeric, search);
         if operator {
             e.moving = outer;
         }
@@ -1998,7 +2031,7 @@ impl Shell<'_> {
             Outcome::Eof => e.result = Outcome::Editing,
             Outcome::Interrupt => {
                 e.result = Outcome::Editing;
-                self.interrupt_key(fds);
+                self.end_widget();
             }
             _ => {}
         }
@@ -2036,8 +2069,10 @@ impl Shell<'_> {
             return Ok(1);
         }
         e.recursion += 1;
+        let search = e.search.take();
         let result = self.read_keys(false, fds, |_| false);
         let e = self.editor.as_mut().unwrap();
+        e.search = search;
         e.recursion -= 1;
         let interrupted = e.result == Outcome::Interrupt;
         e.result = Outcome::Editing;
@@ -2741,7 +2776,21 @@ fn perform<T: Terminal>(
                 shell.run_traps(fds, t, &mut paint, input, |sh| sh.interrupt_key(fds));
                 return Ok(true);
             }
-            let bytes = decoder.character(t, b, wait)?;
+            let mut bytes = decoder.character(t, b, wait)?;
+            // These two read it with the keys of insert mode (vigetkey).
+            let mut stops = false;
+            if w.starts_with("vi-find-") || w == "vi-replace-chars" {
+                let main = shell.keymaps.get("main");
+                if let Some(Binding::Widget(key)) = main.and_then(|map| map.get(&bytes)) {
+                    stops = matches!(key.as_str(), "send-break" | "vi-cmd-mode");
+                    if matches!(key.as_str(), "quoted-insert" | "vi-quoted-insert") {
+                        match decoder.raw(t, None)? {
+                            Input::Byte(b) => bytes = decoder.character(t, b, wait)?,
+                            _ => stops = true,
+                        }
+                    }
+                }
+            }
             let c = String::from_utf8_lossy(&bytes)
                 .chars()
                 .next()
@@ -2756,11 +2805,6 @@ fn perform<T: Terminal>(
                 }
                 shell.editor.as_mut().unwrap().widget = widget;
             }
-            // In these two a key that leaves insert mode is not the character.
-            let stops = (w.starts_with("vi-find-") || w == "vi-replace-chars")
-                && shell.keymaps.get("main").and_then(|map| map.get(&bytes[..1])).is_some_and(
-                    |key| matches!(key, Binding::Widget(w) if matches!(w.as_str(), "send-break" | "vi-cmd-mode")),
-                );
             let e = shell.editor.as_mut().unwrap();
             e.record_literal(&bytes);
             let run = |sh: &mut Shell<'_>| {
@@ -2781,7 +2825,7 @@ fn perform<T: Terminal>(
                 if !ok {
                     bell(t)?;
                 }
-                e.remember(old);
+                e.end_changes(old);
             }
             e.numeric = None;
             if let Some(operator) = e.ran.take() {
@@ -2977,7 +3021,7 @@ fn perform<T: Terminal>(
         }
         let e = shell.editor.as_mut().unwrap();
         if let Some(old) = e.base.take() {
-            e.remember(old);
+            e.end_changes(old);
         }
         if let SearchEnd::Again = step.end {
             decoder.push(&e.keys);
@@ -3050,9 +3094,15 @@ fn perform<T: Terminal>(
     }
     let status = shell.last;
     let pipeline = shell.pipeline.clone();
+    let mut paste = None;
     if w == "bracketed-paste" && !shell.widgets.contains_key(&w) {
-        let keys = shell.editor.as_ref().unwrap().keys.clone();
-        let text = decoder.paste(t, &keys)?;
+        let e = shell.editor.as_ref().unwrap();
+        let motion = e.operator.is_some();
+        let keys = e.keys.clone();
+        // As the range of an operator it fails.
+        paste = Some(decoder.paste(t, &keys)?).filter(|_| !motion);
+    }
+    if let Some(text) = paste {
         if let Err(e) = shell.insert_text(&text, fds) {
             shell.report(e, fds, None);
         }
@@ -3089,12 +3139,7 @@ fn perform<T: Terminal>(
             shell.run_key(&w, fds)
         };
         let code = result.unwrap_or_else(|e| shell.report(e, fds, None));
-        if matches!(
-            shell.jump,
-            Some(Jump::Unsupported | Jump::TooDeep | Jump::EndInput)
-        ) {
-            shell.jump = None;
-        }
+        shell.forget_error();
         let e = shell.editor.as_mut().unwrap();
         e.finish_change(code == 0);
         e.read_status = i32::from(code != 0);
@@ -3114,7 +3159,7 @@ fn perform<T: Terminal>(
     let old = e.base.take().unwrap_or(old);
     // Inside a widget of the user it is a part of what that one does.
     if !e.within {
-        e.remember(old);
+        e.end_changes(old);
     }
     if !std::mem::take(&mut e.prefix) && e.pending.is_none() {
         e.numeric = None;

@@ -596,3 +596,165 @@
 = 0 4 fg=green memo=x
 = 0 4 fg=green memo=x
 = 0 4 bold memo=x
+
+# a hook shortens the line during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$MARK|$LASTWIDGET" }; zle -N h; bindkey '^T' h; zle-history-line-set() { BUFFER=${BUFFER%?} }; zle -N zle-history-line-set; zle-isearch-update() { note "u $LBUFFER" }; zle -N zle-isearch-update
+> abc^R
+> ^G^T
+> x^T
+> ^R
+> on
+> ^M
+> ^T
+= u abc
+= ab|2|0|history-incremental-search-backward
+= abx|3|0|self-insert
+= u abx
+= u echo tw
+= u echo 
+= |0|0|history-incremental-search-backward
+
+# a hook empties the line during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$MARK|$LASTWIDGET" }; zle -N h; bindkey '^T' h; zle-history-line-set() { BUFFER= }; zle -N zle-history-line-set
+> abc^R
+> e^T
+> x^T
+> ^P^T
+> ^N^T
+= |0|0|history-incremental-search-backward
+= x|1|0|self-insert
+= |0|0|up-line-or-history
+= |0|0|down-line-or-history
+
+# a hook edits by itself during a search
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; n=0; zle-history-line-set() { (( n++ )) || { zle recursive-edit; note "r $?" } }; zle -N zle-history-line-set
+> ^R
+> o
+> z^M
+> ^T
+> ^T
+= r 0
+= echo twoz|7|history-incremental-search-backward
+= echo twoz|7|h
+
+# an operator behind another name
+: bindkey -v; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; zle -A vi-delete orig-del; f() { zle orig-del; note "$? $WIDGET" }; zle -N vi-delete f
+> one two\e0
+> dw^T
+> dd^T
+> x^T
+= 0 vi-delete
+= two|0|vi-delete
+= 0 vi-delete
+= |0|vi-delete
+= |0|vi-delete-char
+
+# a hook with an error of the shell
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET|$KEYMAP" }; zle -N h; bindkey '^T' h; bindkey -a '^T' h; zle-isearch-update() { note "u $BUFFER"; : ${x:?no} }; zle -N zle-isearch-update; zle-keymap-select() { note "k"; : ${x:?no} }; zle -N zle-keymap-select; w() { zle -K vicmd; note after }; zle -N w; bindkey '^Y' w
+> ab^R
+> e
+> c
+> ^E^T
+> ^Y^T
+= u ab
+= u print three
+= u echo two
+= echo two|8|end-of-line|main
+= k
+= after
+= echo two|7|w|vicmd
+
+# a trap that fails and a widget that waits
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; TRAPINT() { note T; return $((128+$1)) }; w() { zle vi-find-next-char; note no }; zle -N w; bindkey '^Y' w; v() { zle history-incremental-search-backward; note no }; zle -N v; bindkey '^U' v; x() { zle vi-delete; note no }; zle -N x; bindkey '^O' x
+> ab^Y^C
+> cd^U^C
+> ef^O^C
+> gh^T
+= T
+= T
+= T
+= gh|2|self-insert
+
+# undo over a move in the history
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$((HISTNO-HISTCMD))" }; zle -N h; bindkey '^T' h; bindkey '^X' undo; w() { local n=$UNDO_CHANGE_NO; LBUFFER+=x; zle up-history; LBUFFER+=y; note "$BUFFER"; zle undo $n; note "$?" }; zle -N w; bindkey '^Y' w; v() { LBUFFER+=a; n=$UNDO_CHANGE_NO; LBUFFER+=b }; zle -N v; bindkey '^U' v
+> abc^Y^T
+= print threey
+= 0
+= abc|3|0
+
+# changes of one widget are undone together
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$((HISTNO-HISTCMD))" }; zle -N h; bindkey '^T' h; bindkey '^X' undo; v() { LBUFFER+=a; n=$UNDO_CHANGE_NO; LBUFFER+=b }; zle -N v; bindkey '^U' v; w() { LBUFFER+=1; zle up-history; LBUFFER+=2 }; zle -N w; bindkey '^Y' w; bindkey '^O' redo
+> d^U^T
+> ^X^T
+> ^O^T
+> ^X^T
+> ^X^T
+> ab^Y^T
+> ^X^T
+= dab|3|0
+= d|1|0
+= dab|3|0
+= d|1|0
+= |0|0
+= print three2|12|-1
+= ab|2|0
+
+# the builtin widget runs when that of the user fails
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; backward-char() { note try; : /nonexist*; note no }; zle -N backward-char; bindkey '^B' backward-char; w() { zle backward-char; note "$? $CURSOR" }; zle -N w; bindkey '^Y' w
+> abc^B^T
+> ^Y^T
+= try
+= abc|2|backward-char
+= try
+= 0 1
+= abc|1|w
+
+# paste after an operator
+: bindkey -v; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h; w() { zle vi-delete; note "$? $BUFFER" }; zle -N w; bindkey -a gw w
+> one two\e0
+> d\e[200~foo\e[201~^T
+> w^T
+> gw\e[200~foo\e[201~^T
+> w^T
+= one two|0|vi-delete
+= one two|4|vi-forward-word
+= 1 one two
+= one two|4|w
+= one two|6|vi-forward-word
+
+# finds of vi
+: bindkey -v; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey -a '^T' h
+> axbxcxdx\e0
+> fx^T
+> ;^T
+> ,^T
+> ;^T
+> ,^T
+> 0tx^T
+> ;^T
+> ;^T
+> ,^T
+> $Tx^T
+> ;^T
+> 0d;^T
+> u0tx
+> d;^T
+> u
+> $Fx,^T
+> 0r^M^T
+> f^Vb^T
+> 2,^T
+= axbxcxdx|1|vi-find-next-char
+= axbxcxdx|3|vi-repeat-find
+= axbxcxdx|1|vi-rev-repeat-find
+= axbxcxdx|3|vi-repeat-find
+= axbxcxdx|1|vi-rev-repeat-find
+= axbxcxdx|0|vi-find-next-char-skip
+= axbxcxdx|2|vi-repeat-find
+= axbxcxdx|4|vi-repeat-find
+= axbxcxdx|2|vi-rev-repeat-find
+= axbxcxdx|6|vi-find-prev-char-skip
+= axbxcxdx|4|vi-repeat-find
+= axbxcxdx|0|vi-delete
+= |0|vi-delete
+= |0|vi-rev-repeat-find

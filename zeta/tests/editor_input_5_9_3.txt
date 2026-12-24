@@ -324,11 +324,17 @@
 > a^F
 = snap self-insert main () $'a' 1 0
 
-# the input of handlers and sched
-: bindkey -e; zmodload zsh/sched; h() { [[ -t 0 ]]; note "$1 $WIDGET $?"; }; f() { h fd; zle -F $1; exec {fd}<&-; }; g() { h fdw; zle -F $1; exec {fe}<&-; }; zle -N g; exec {fd}< <(print x); zle -F $fd f; exec {fe}< <(print x); zle -F -w $fe g; sched +1 h sched
+# the input of handlers
+: bindkey -e; h() { [[ -t 0 ]]; note "$1 $WIDGET $?"; }; f() { h fd; zle -F $1; exec {fd}<&-; }; g() { h fdw; zle -F $1; exec {fe}<&-; }; zle -N g; exec {fd}< <(print x); zle -F $fd f; exec {fe}< <(print x); zle -F -w $fe g
 > :
 = fd  0
 = fdw g 1
+> ^F
+= snap self-insert main () $':' 1 0
+
+# the input of sched
+: bindkey -e; zmodload zsh/sched; h() { [[ -t 0 ]]; note "$1 $WIDGET $?"; }; sched +1 h sched
+> :
 > sleep 1.5
 = sched  0
 > ^F
@@ -380,3 +386,36 @@
 = 0 y
 > b^F
 = snap self-insert main () $'ab' 2 0
+
+# errors before a line and in accept-line
+: bindkey -e; h() { note "$BUFFER|$CURSOR|$LASTWIDGET" }; zle -N h; bindkey '^T' h; bindkey '^X' accept-line; precmd() { note "pre" }; zle-line-init() { note i; : ${x:?no} }; zle -N zle-line-init; accept-line() { : /nonexist*; zle .accept-line }; zle -N accept-line
+> note one^X
+= pre
+= i
+= one
+= pre
+= i
+> note two^T^X
+= note two|8|self-insert
+= two
+= pre
+= i
+
+# exec in a widget
+: bindkey -e; w() { exec </dev/tty; note "in" }; zle -N w; bindkey '^Y' w; v() { read x; note "read $?" }; zle -N v; bindkey '^U' v; u() { exec </dev/null }; zle -N u; bindkey '^O' u; bindkey '^X' accept-line
+> ^Y
+= in
+> ^U
+= read 1
+> ^O
+> read y; note "got $y"^X
+> sleep 0.2
+> abc^M
+= got abc
+> v; read z; note "z $z"^X
+> sleep 0.2
+> def^M
+= read 0
+> sleep 0.2
+> ghi^M
+= z ghi

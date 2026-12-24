@@ -330,6 +330,17 @@ impl Editor {
             self.begin_insert(hook);
         }
     }
+    /// Enter takes the place of all characters, another one that of each.
+    fn replace_all(&mut self, range: Range<usize>, c: char) {
+        let line = &mut self.line;
+        if matches!(c, '\r' | '\n') && !range.is_empty() {
+            line.cursor = range.start + 1;
+            line.text.splice(range, ['\n']);
+        } else {
+            line.cursor = range.end.saturating_sub(1);
+            line.text[range].fill(c);
+        }
+    }
     pub(in crate::zle) fn literal(&mut self, w: &str, c: char) -> bool {
         let l = &mut self.line;
         let p = l.cursor;
@@ -371,15 +382,13 @@ impl Editor {
                     } else {
                         start..(end + 1).min(l.text.len())
                     };
-                    l.text[range.clone()].fill(c);
-                    l.cursor = range.end.saturating_sub(1);
+                    self.replace_all(range, c);
                     return true;
                 }
                 if p + n > l.eol(p) {
                     return false;
                 }
-                l.text[p..p + n].fill(c);
-                l.cursor = (p + n).saturating_sub(1);
+                self.replace_all(p..p + n, c);
             }
             "delete-to-char" | "zap-to-char" => {
                 let zap = w == "zap-to-char";

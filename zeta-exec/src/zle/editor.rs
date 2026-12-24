@@ -318,6 +318,8 @@ pub(crate) struct Editor {
     redo: Vec<Change>,
     /// The number of the last change.
     changes: usize,
+    /// The running widget has recorded a change.
+    chained: bool,
     /// The line as the running widget found it: edits since then are not yet
     /// on the undo list (UNDO_CHANGE_NO and undo N record them).
     pub(super) base: Option<Line>,
@@ -482,6 +484,7 @@ impl Editor {
             previous: None,
             replaying: false,
             changes: usize::from(!line.text.is_empty()),
+            chained: false,
             undo: Change::between(&Line::new("", event), &line)
                 .into_iter()
                 .collect(),
@@ -577,7 +580,19 @@ impl Editor {
             self.redo.clear();
             self.changes += 1;
             change.number = self.changes;
+            change.joined = std::mem::replace(&mut self.chained, true);
             self.undo.push(change);
+        }
+    }
+    /// The last change of a widget. All that it did is undone together.
+    pub(super) fn end_changes(&mut self, old: Line) {
+        self.remember(old);
+        self.chained = false;
+    }
+    /// The line as it is now is not the widget's doing.
+    fn rebase(&mut self) {
+        if let Some(base) = &mut self.base {
+            base.clone_from(&self.line);
         }
     }
     /// What the running widget did so far becomes a change of its own.

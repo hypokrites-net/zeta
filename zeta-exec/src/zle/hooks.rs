@@ -6,7 +6,7 @@ use super::{
     Decoder, Descriptors, Duration, Editor, Outcome, Redisplay, Result, Shell, Terminal,
     editor::{Hook, Memory, SearchEnd, SearchKey},
 };
-use crate::history::History;
+use crate::{Jump, history::History};
 use std::io;
 
 pub(super) const REDRAW: &str = "zle-line-pre-redraw";
@@ -82,7 +82,10 @@ impl Shell<'_> {
             return;
         }
         let status = (self.last, self.pipeline.clone());
-        let last = self.editor.as_ref().unwrap().last.clone();
+        let editor = self.editor.as_ref().unwrap();
+        let last = editor.last.clone();
+        // What the hook does with keys has nothing to do with this search.
+        let search = editor.search.clone();
         let args: Vec<_> = arg.map(|arg| arg.as_bytes().to_vec()).into_iter().collect();
         if let Err(error) = self.invoke(name, &args, fds) {
             self.report(error, fds, None);
@@ -92,7 +95,22 @@ impl Shell<'_> {
         }
         // It becomes $LASTWIDGET, except the one for each redraw.
         let last = if name == REDRAW { last } else { name.into() };
-        self.editor.as_mut().unwrap().last = last;
+        let editor = self.editor.as_mut().unwrap();
+        editor.last = last;
+        if search.is_some() {
+            editor.search = search;
+        }
+        // An error ends the hook only, but an interrupt all that runs.
+        if editor.result != Outcome::Interrupt {
+            self.forget_error();
+        }
+    }
+
+    /// An error in a widget does not end what the shell does next.
+    pub(super) fn forget_error(&mut self) {
+        if let Some(Jump::Unsupported | Jump::TooDeep | Jump::EndInput) = self.jump {
+            self.jump = None;
+        }
     }
 
     /// Call a hook between two keys, with the terminal lent to it.
@@ -115,6 +133,7 @@ impl Shell<'_> {
         if let Err(error) = self.with_refresh_input(run, term, paint, input) {
             self.report(error, fds, None);
         }
+        self.forget_error();
     }
 
     /// Run what may call hooks in the middle, with the terminal lent if there
@@ -138,6 +157,7 @@ impl Shell<'_> {
         if let Err(error) = self.with_refresh_input(run, term, paint, input) {
             self.report(error, fds, None);
         }
+        self.forget_error();
         result
     }
 
@@ -375,6 +395,13 @@ impl Shell<'_> {
         (ends && only, false)
     }
 
+    /// ^C came while a widget read keys, and its trap has run: the widget and
+    /// the line end too.
+    pub(super) fn end_widget(&mut self) {
+        self.last = 130;
+        self.jump = Some(Jump::TrapInterrupt);
+    }
+
     /// A widget began a search: it goes on when the search is over.
     pub(super) fn search_in_widget(&mut self, fds: &Descriptors) -> Result<i32> {
         self.read_keys(false, fds, |editor| editor.search.is_none())?;
@@ -382,7 +409,7 @@ impl Shell<'_> {
         if editor.read_status < 0 {
             // ^C ends the widget too.
             editor.read_status = 0;
-            self.interrupt_key(fds);
+            self.end_widget();
             return Ok(1);
         }
         if let Some(search) = editor.search.take() {
