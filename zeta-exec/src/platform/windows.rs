@@ -868,7 +868,7 @@ fn an_invalid_inherited_handle_is_a_closed_descriptor() {
         System::Threading::CREATE_NO_WINDOW,
     };
     const PROBE: &str = "inherited-probe";
-    let file = tempfile::tempfile().unwrap();
+    let file = crate::tests::tempfile().unwrap();
     assert!(copy_inherited(file.as_raw_handle()).unwrap().is_some());
     if std::env::args().any(|arg| arg == PROBE) {
         // This is the child that is started below.
