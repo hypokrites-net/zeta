@@ -53,7 +53,7 @@ mod limits;
 mod noexec;
 mod output;
 mod own;
-pub use noexec::check_noexec;
+pub use noexec::{check_noexec, check_noexec_diagnostic};
 mod netsig;
 mod params;
 mod pattern;
@@ -282,7 +282,15 @@ enum Jump {
     EndEval,
     EndInput,
     Return,
-    ErrReturn { trapped: bool },
+    /// A trap function can set both the error and the return flags.
+    TrapReturn,
+    /// SIGINT and SIGQUIT set the interrupt flag, which eval cannot clear.
+    TrapInterrupt,
+    /// Eval cleared the trap's error and left the enclosing return in effect.
+    EvalTrapReturn,
+    ErrReturn {
+        trapped: bool,
+    },
     Break(usize),
     Continue(usize),
     Unsupported,
@@ -302,12 +310,20 @@ impl Jump {
     }
     /// Whether a command whose words did this does not run.
     fn ends_command(self) -> bool {
-        !matches!(self, Self::Return | Self::Break(_) | Self::Continue(_))
+        !matches!(
+            self,
+            Self::Return | Self::EvalTrapReturn | Self::Break(_) | Self::Continue(_)
+        )
     }
     fn is_expansion_error(self) -> bool {
         matches!(
             self,
-            Self::ExpansionExit | Self::Funcnest | Self::EndEval | Self::EndInput
+            Self::ExpansionExit
+                | Self::Funcnest
+                | Self::EndEval
+                | Self::EndInput
+                | Self::TrapReturn
+                | Self::TrapInterrupt
         )
     }
 }
@@ -610,6 +626,10 @@ struct Runtime {
     #[cfg(windows)]
     signal_target: Option<Arc<netsig::Subshell>>,
     traps: signals::Traps,
+    #[cfg(unix)]
+    local_signals: Arc<std::sync::atomic::AtomicU32>,
+    #[cfg(unix)]
+    parent_traps: u32,
     active_traps: u64,
     replaced: bool,
     owns_process: bool,
@@ -1399,6 +1419,10 @@ fn runtime_from_environment(
         #[cfg(windows)]
         signal_target: None,
         traps: Default::default(),
+        #[cfg(unix)]
+        local_signals: Default::default(),
+        #[cfg(unix)]
+        parent_traps: 0,
         active_traps: 0,
         replaced: false,
         owns_process: false,
@@ -1564,6 +1588,10 @@ impl<'a> Shell<'a> {
             child.standby_launches = Default::default();
         }
         child.subshell_level += 1;
+        #[cfg(unix)]
+        if self.subshell_level == 0 && self.has_any_traps() {
+            child.parent_traps = self.signal_traps();
+        }
         child.fork_calls = child.calls;
         child.defer_exit = false;
         child.explicit_exit_status = None;
@@ -1807,6 +1835,9 @@ impl<'a> Shell<'a> {
         let script = match parsed {
             Ok(script) => script,
             Err(error) => {
+                if self.eval_context.last().is_some_and(|s| s == "cmdsubst") {
+                    return self.command_substitution_error(error, source, name, fds, start);
+                }
                 let report = error.report(name, source, Some(start), false);
                 writeln!(platform::file(fds, 2)?, "{report}")?;
                 return Ok(1);
@@ -2113,13 +2144,12 @@ impl<'a> Shell<'a> {
             && self.eval_context.as_slice() == ["toplevel"];
         for item in list {
             if !self.options.contains_id(opt!("exec")) {
-                let checked = noexec::check_item(item, |name| self.get(name).is_none());
-                self.last = checked.map_or_else(
-                    |msg| self.report(Fault::error(msg), effective, Some(item.source)),
-                    |()| 0,
-                );
-                if self.last != 0 {
-                    break;
+                match noexec::check_item(item, self.last, |name| self.get(name).is_none()) {
+                    Ok(status) => self.last = status,
+                    Err((at, msg)) => {
+                        self.last = self.report(Fault::ends_list(msg), effective, Some(at));
+                        break;
+                    }
                 }
                 continue;
             }
@@ -2166,6 +2196,18 @@ impl<'a> Shell<'a> {
                     break;
                 }
                 if op.is_none_or(|op| (self.last == 0) == (*op == Logic::And)) {
+                    if !self.options.contains_id(opt!("exec")) {
+                        match noexec::check_pipeline(pipe, self.last, |name| {
+                            self.get(name).is_none()
+                        }) {
+                            Ok(status) => self.last = status,
+                            Err((at, msg)) => {
+                                self.last = self.report(Fault::ends_list(msg), effective, Some(at));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     let suppress = self.suppress_error;
                     if i < item.rest.len() || pipe.prefix == Some(Prefix::Not) {
                         self.suppress_error = ErrorSuppression::ExitAndReturn;
@@ -2241,7 +2283,11 @@ impl<'a> Shell<'a> {
                 // A script that an error ends fails, whatever its last
                 // command returned.
                 let script = file_input || top_level && self.depth == 1 && self.is_stdin_event();
-                if script && self.jump == Some(Jump::ExpansionExit) && self.last == 0 {
+                if script
+                    && self.last == 0
+                    && (self.jump == Some(Jump::ExpansionExit)
+                        || self.jump == Some(Jump::TrapReturn) && !self.can_resume_input())
+                {
                     self.last = 1;
                 }
                 // CONTINUE_ON_ERROR drops the rest of the lines read so far.
@@ -2609,7 +2655,10 @@ impl<'a> Shell<'a> {
     }
 
     fn can_resume_input(&self) -> bool {
-        self.jump == Some(Jump::ExpansionExit) && self.options.contains_id(opt!("continueonerror"))
+        matches!(
+            self.jump,
+            Some(Jump::ExpansionExit | Jump::TrapReturn | Jump::EvalTrapReturn)
+        ) && self.options.contains_id(opt!("continueonerror"))
     }
 
     fn command(
@@ -3394,7 +3443,8 @@ impl<'a> Shell<'a> {
                     return Ok(code);
                 }
                 let mut jump = self.jump.take();
-                let error = jump.is_some_and(Jump::is_expansion_error);
+                let interrupted = jump == Some(Jump::TrapInterrupt);
+                let error = jump.is_some_and(Jump::is_expansion_error) && !interrupted;
                 let saved_error = self.snapshot("TRY_BLOCK_ERROR");
                 self.variables.insert(
                     "TRY_BLOCK_ERROR".into(),
@@ -3412,7 +3462,7 @@ impl<'a> Shell<'a> {
                 let outer_pending = self.cleanup_status;
                 if let Some(Jump::DeferredExit(status)) = jump {
                     self.cleanup_status = Some(CleanupStatus::Exit(status));
-                } else if jump == Some(Jump::Return) {
+                } else if matches!(jump, Some(Jump::Return | Jump::EvalTrapReturn)) {
                     self.cleanup_status = Some(CleanupStatus::Return(code));
                 }
                 let cleanup_status = self.list_in_place(cleanup, fds);
@@ -3422,14 +3472,14 @@ impl<'a> Shell<'a> {
                         .get("TRY_BLOCK_ERROR")
                         .is_none_or(|value| value.scalar() == b"0")
                 {
-                    jump = None;
+                    jump = (jump == Some(Jump::TrapReturn)).then_some(Jump::Return);
                 }
                 self.restore_one("TRY_BLOCK_ERROR", saved_error);
                 if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                     return Ok(cleanup_status);
                 }
                 // An error that the cleanup did not clear outlives its `return`.
-                if error && jump.is_some() {
+                if interrupted || error && jump.is_some() {
                     self.jump = jump;
                     return Ok(code);
                 }
@@ -3912,7 +3962,7 @@ impl<'a> Shell<'a> {
         self.calls -= 1;
         // A return from the body ends this frame. A return executed by
         // its string EXIT trap is evaluated in the caller's frame.
-        self.function_returned = self.jump == Some(Jump::Return);
+        self.function_returned = matches!(self.jump, Some(Jump::Return | Jump::EvalTrapReturn));
         if self.function_returned {
             self.jump = None;
         }
@@ -3935,7 +3985,7 @@ impl<'a> Shell<'a> {
                 && matches!(self.jump, None | Some(Jump::Return))
             {
                 self.last = code;
-                self.abort_expansion();
+                self.jump = Some(Jump::TrapReturn);
             }
             status = Ok(self.last);
             self.traps.remove("EXIT");

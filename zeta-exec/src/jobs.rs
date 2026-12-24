@@ -3457,6 +3457,10 @@ impl Shell<'_> {
                     Ok(())
                 })
             } else if let Ok(pid) = target.parse::<i32>() {
+                #[cfg(unix)]
+                if self.queue_parent_signal(pid as u32, sig) {
+                    continue;
+                }
                 if pid == self.signal_pid(std::process::id()) as i32
                     && sig > 0
                     && let Some(&name) = signals::NAMES.get(sig as usize)

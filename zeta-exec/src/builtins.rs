@@ -4079,6 +4079,10 @@ impl Shell<'_> {
                 self.eval_line = saved_line;
                 self.eval_context.pop();
                 self.in_eval = outer;
+                if self.jump == Some(Jump::TrapReturn) {
+                    self.jump = Some(Jump::EvalTrapReturn);
+                    return result.map(|status| status.max(1));
+                }
                 if self.jump == Some(Jump::EndEval) {
                     self.jump = None;
                     // The error counts even when its command returned 0.
