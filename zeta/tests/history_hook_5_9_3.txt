@@ -2994,6 +2994,165 @@ ERR
 (eval):1: nosuch: bad
 STATUS 0
 
+=== a line of another shell comes with the hook
+setopt sharehistory
+zshaddhistory() { [[ $1 = *first* ]] && print -r -- ': 1700000000:0;print other' >hist; return 0 }
+preexec() { print -r "<$1> $HISTCMD" }
+---
+print first; fc -l 1
+---
+OUT
+<print first; fc -l 1> 2
+first
+    1* print other
+ERR
+STATUS 0
+FILE hist
+print other
+print first; fc -l 1
+
+=== a hard error in the hook and a preexec
+zshaddhistory() { [[ $1 = *bad* ]] && : ${nosuch?bad}; return 0 }
+preexec() { print -r "<$1>" }
+---
+print bad
+print good
+---
+OUT
+<print good>
+good
+ERR
+zshaddhistory: nosuch: bad
+STATUS 0
+FILE hist
+print good
+
+=== an empty line removes repeats
+precmd() { (( HISTCMD > 1 )) && fc -ln 1; print end }
+---
+print a
+print b
+print a
+setopt histignorealldups
+
+print c
+---
+OUT
+end
+a
+print a
+end
+b
+print a
+print b
+end
+a
+print a
+print b
+print a
+end
+print a
+print b
+print a
+setopt histignorealldups
+end
+print b
+print a
+setopt histignorealldups
+end
+c
+print b
+print a
+setopt histignorealldups
+print c
+end
+ERR
+STATUS 0
+FILE hist
+print b
+print a
+setopt histignorealldups
+print c
+
+=== fc -AI, HIST_SAVE_NO_DUPS and an unsaved repeat
+setopt histsavenodups
+zshaddhistory() { (( ++n == 3 )) && return 2; return 0 }
+---
+print a
+print b
+print a
+fc -AI other
+fc -WI third
+---
+OUT
+a
+b
+a
+ERR
+STATUS 0
+FILE other
+print a
+print b
+fc -AI other
+FILE third
+fc -WI third
+
+=== print -s in the hook and the next prompt
+zshaddhistory() { print -s "s ${1%$'\n'}"; return 0 }
+precmd() { print "pre $HISTCMD" }
+---
+print a
+unfunction zshaddhistory
+print b
+---
+OUT
+pre 1
+a
+pre 3
+pre 5
+b
+pre 6
+ERR
+STATUS 0
+FILE hist
+s print a
+print a
+s unfunction zshaddhistory
+unfunction zshaddhistory
+print b
+
+=== a hard error and a soft one in the hook
+zshaddhistory() { { : ${nosuch?bad} } always { TRY_BLOCK_ERROR=0 }; print on; : $((1/0)) }
+---
+print a
+---
+OUT
+on
+a
+ERR
+zshaddhistory: nosuch: bad
+zshaddhistory: division by zero
+STATUS 0
+
+=== a hard error that is cleared in the hook
+zshaddhistory() { { : ${nosuch?bad} } always { TRY_BLOCK_ERROR=0 }; print on; return 0 }
+---
+print a
+fc -l 1
+---
+OUT
+on
+a
+on
+    1  print a
+ERR
+zshaddhistory: nosuch: bad
+zshaddhistory: nosuch: bad
+STATUS 0
+FILE hist
+print a
+fc -l 1
+
 === no hook: blank lines and spaces
 setopt histignorespace
 ---
@@ -3266,6 +3425,66 @@ STATUS 0
 FILE hist
 print a
 print $HISTCMD
+
+=== print -s in the hook, and numbers
+zshaddhistory() { print -s "s ${1%$'\n'}"; print "n $HISTCMD"; [[ $1 != *no* ]] }
+preexec() { print -r "<$1>" }
+---
+print a
+print $HISTCMD
+print no; print $HISTCMD; fc -l
+print b $HISTCMD; fc -l
+fc -l 1
+---
+OUT
+n 1
+<>
+a
+n 3
+<>
+4
+n 5
+<>
+no
+6
+    1  s print a
+    2  print a
+    3  s print $HISTCMD
+    4  print $HISTCMD
+    5  s print no; print $HISTCMD; fc -l
+    6  print no; print $HISTCMD; fc -l
+n 6
+<print b $HISTCMD; fc -l>
+b 7
+    1  s print a
+    2  print a
+    3  s print $HISTCMD
+    4  print $HISTCMD
+    5  s print no; print $HISTCMD; fc -l
+    6  s print b $HISTCMD; fc -l
+n 8
+<>
+    1  s print a
+    2  print a
+    3  s print $HISTCMD
+    4  print $HISTCMD
+    5  s print no; print $HISTCMD; fc -l
+    6  s print b $HISTCMD; fc -l
+    7  print b $HISTCMD; fc -l
+    8  s fc -l 1
+    9  fc -l 1
+ERR
+STATUS 0
+FILE hist
+s print a
+print a
+s print $HISTCMD
+print $HISTCMD
+s print no; print $HISTCMD; fc -l
+s print b $HISTCMD; fc -l
+print b $HISTCMD; fc -l
+s fc -l 1
+fc -l 1
 
 === wrong lines
 zshaddhistory() { print -r -- "h ${(qqqq)1} $? $HISTCMD"; [[ $1 != *no* ]] }

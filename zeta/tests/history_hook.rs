@@ -92,7 +92,7 @@ fn without_echo(text: &str) -> String {
 fn the_history_keeps_the_lines_that_zsh_keeps() {
     let text = include_str!("history_hook_5_9_3.txt").replace('\r', "");
     let cases: Vec<_> = text.split("=== ").skip(1).collect();
-    assert_eq!(cases.len(), 120);
+    assert_eq!(cases.len(), 128);
     let next = Mutex::new(cases.iter());
     let wrong = Mutex::new(Vec::new());
     std::thread::scope(|scope| {

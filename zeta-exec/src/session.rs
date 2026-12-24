@@ -734,7 +734,7 @@ impl Shell<'_> {
         }
         let ended = failed || self.jump.is_some();
         if *status == 0 {
-            *status = if ended { code.max(1) } else { code };
+            *status = code;
         }
         !ended
     }
