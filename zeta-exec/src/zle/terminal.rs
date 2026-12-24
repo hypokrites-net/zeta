@@ -24,9 +24,7 @@ pub trait Terminal {
         false
     }
     /// Functions of the user run now, or have ended. ^C is a signal meanwhile.
-    fn user_code(&mut self, _running: bool) -> io::Result<()> {
-        Ok(())
-    }
+    fn user_code(&mut self, _running: bool) {}
     /// A transferable writer allows a widget to paint directly, including from
     /// a nested evaluation stack. Thread-affine host terminals use the relay.
     fn widget_writer(&mut self) -> Option<&mut (dyn Terminal + Send)> {
@@ -91,11 +89,14 @@ impl Terminal for Console {
     fn interrupts(&self) -> bool {
         true
     }
-    fn user_code(&mut self, running: bool) -> io::Result<()> {
+    fn user_code(&mut self, running: bool) {
+        // The next read reports a terminal that has gone.
         #[cfg(windows)]
-        return self.heed_interrupts(running);
+        let _ = self.heed_interrupts(running);
         #[cfg(unix)]
-        if running { Ok(()) } else { self.raw_again() }
+        if !running {
+            let _ = self.raw_again();
+        }
     }
     #[cfg(windows)]
     fn write_cooked(&mut self, bytes: &[u8]) -> io::Result<()> {

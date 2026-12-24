@@ -1589,13 +1589,13 @@ impl Shell<'_> {
         paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
         input: Option<(&mut input::Decoder, Option<Duration>)>,
     ) -> Result<i32> {
-        term.user_code(true)?;
+        term.user_code(true);
         let status = (self.last, self.pipeline.clone());
         let result = self.lend_terminal(run, term, paint, input);
         if !self.exits() {
             (self.last, self.pipeline) = status;
         }
-        term.user_code(false)?;
+        term.user_code(false);
         result
     }
     /// with_refresh for the traps of signals, whose status counts.
@@ -1605,8 +1605,8 @@ impl Shell<'_> {
         term: &mut impl Terminal,
         paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
         run: impl FnOnce(&mut Shell<'_>) + Send,
-    ) -> io::Result<()> {
-        term.user_code(true)?;
+    ) {
+        term.user_code(true);
         let run = |sh: &mut Shell<'_>| {
             sh.plain_output()?;
             run(sh);
@@ -1615,7 +1615,7 @@ impl Shell<'_> {
         if let Err(error) = self.lend_terminal(run, term, paint, None) {
             self.report(error, fds, None);
         }
-        term.user_code(false)
+        term.user_code(false);
     }
     fn lend_terminal(
         &mut self,
@@ -2401,7 +2401,7 @@ fn perform<T: Terminal>(
     if signal {
         shell.run_traps(fds, t, &mut paint, |sh| {
             sh.pending_signals(fds);
-        })?;
+        });
     } else {
         shell.pending_signals(fds);
     }
@@ -2610,7 +2610,7 @@ fn perform<T: Terminal>(
             if matches!(w.as_str(), "undefined-key" | "self-insert" | "send-break"))
     {
         shell.editor.as_mut().unwrap().key_arrived();
-        shell.run_traps(fds, t, &mut paint, |sh| sh.interrupt_key(fds))?;
+        shell.run_traps(fds, t, &mut paint, |sh| sh.interrupt_key(fds));
         return Ok(true);
     }
     shell.editor.as_mut().unwrap().pasted = None;
@@ -3025,14 +3025,14 @@ impl Interactive {
                 let reported = term.reported_size()?;
                 self.shell.editor_dimensions(reported);
                 let size = drawing_size(reported);
-                term.user_code(true)?;
+                term.user_code(true);
                 let status = self.shell.last;
                 let (mut left, right) = self.shell.prompts(!pre.is_empty(), size.0, &self.fds);
                 // ^C ends what the prompt runs. The line is still to come.
                 if self.shell.interrupt_waits() {
                     self.shell.pending_signals(&self.fds);
                 }
-                term.user_code(false)?;
+                term.user_code(false);
                 if self.shell.jump == Some(Jump::TrapInterrupt) {
                     self.shell.jump = None;
                     self.shell.last = status;

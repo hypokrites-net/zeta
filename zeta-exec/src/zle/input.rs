@@ -57,7 +57,7 @@ impl Decoder {
     /// An aborted line takes the keys along that wait for it. A paste that has
     /// begun stays one, or the rest of it would be typed as commands.
     pub fn line_aborted(&mut self) {
-        if !self.queue.iter().zip(PASTE).all(|(a, b)| a == b) {
+        if self.queue.len() < PASTE.len() || !self.queue.iter().zip(PASTE).all(|(a, b)| a == b) {
             self.queue.clear();
         }
     }
