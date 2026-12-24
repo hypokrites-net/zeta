@@ -246,7 +246,7 @@ fn bad(detail: &str) -> Fault {
     Fault::error(format!("bad math expression: {detail}"))
 }
 /// What was expected where `text` stands. Ten characters of it are shown.
-fn expected(what: &str, text: &str, multibyte: bool) -> Fault {
+pub(super) fn expected(what: &str, text: &str, multibyte: bool) -> Fault {
     let text = text.trim_start();
     let end = if multibyte {
         text.char_indices().nth(10).map(|(at, _)| at)
@@ -1192,7 +1192,7 @@ impl Shell<'_> {
                 p.stands_alone() && matches!(p.data, Data::Array(_)) && p.numeric_value.is_none()
             })
         {
-            let n = i64::from(self.integer(index, &fds)? as i32);
+            let n = i64::from(self.flagless_integer(index, &fds)? as i32);
             let element = match self.variables.get(name).map(|p| &p.data) {
                 Some(Data::Array(values)) => {
                     let zero = self.options.contains_id(opt!("kshzerosubscript"));
@@ -1238,7 +1238,7 @@ impl Shell<'_> {
             if subscript::has_flags(index) {
                 self.subscript(data, index, &fds)?.unwrap_or_default()
             } else {
-                let key = self.association_key(index, &fds)?;
+                let key = self.flagless_key(index, &fds)?;
                 // A key that would be read in another way is worked out again.
                 let plain = |b: &u8| b.is_ascii_alphanumeric() || b"_.-+:/, ".contains(b);
                 if !key.is_empty() && key.iter().all(plain) {
@@ -1247,7 +1247,7 @@ impl Shell<'_> {
                 Data::Scalar(map.get(&key).cloned().unwrap_or_default())
             }
         } else if simple(index) {
-            let n = (self.integer(index, &fds)? as i32).to_string();
+            let n = (self.flagless_integer(index, &fds)? as i32).to_string();
             target = format!("{name}[{n}]");
             // Working out the subscript may have changed the parameter.
             let data = self.get(name).unwrap_or_default();

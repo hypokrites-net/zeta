@@ -10,6 +10,8 @@ enum DollarContext {
     HereDoc,
 }
 
+const ARITHMETIC_ERROR: &str = "parse error in arithmetic expression";
+
 impl Lexer<'_> {
     /// Advance over one word character, escape, quoted string or substitution.
     pub fn word_part_end(mut self) -> Result<usize> {
@@ -149,11 +151,7 @@ impl Lexer<'_> {
                     }
                     if let DollarContext::Word(start) = context {
                         let raw = &self.source[start..err.offset];
-                        return Err(Error::near(
-                            err.offset,
-                            raw.strip_suffix(')').unwrap_or(raw),
-                            self.encoding,
-                        ));
+                        return Err(Error::near(err.offset, raw, self.encoding));
                     }
                     err.incomplete = true;
                     return Err(self.expansion_error(err, context));
@@ -183,16 +181,11 @@ impl Lexer<'_> {
             Err(e) if e.is_nesting_limit() => Err(e),
             // Without the first closing parenthesis there is no complete
             // subshell to try instead. Keep the arithmetic spelling intact.
-            Err(e)
-                if math.rest().is_empty()
-                    && e.message == "parse error in arithmetic expression" =>
-            {
-                Err(Error::near(
-                    math.pos,
-                    &self.source[self.pos + 2..],
-                    self.encoding,
-                ))
-            }
+            Err(e) if math.rest().is_empty() && e.message == ARITHMETIC_ERROR => Err(Error::near(
+                math.pos,
+                &self.source[self.pos + 2..],
+                self.encoding,
+            )),
             _ => {
                 super::math_failed(at, true);
                 Ok(false)
@@ -230,7 +223,10 @@ impl Lexer<'_> {
                 }
                 ')' if parens > 0 => parens -= 1,
                 ']' if brackets > 0 => brackets -= 1,
-                ')' | ']' => break,
+                // What has no partner is not part of the text any more.
+                ')' | ']' => {
+                    return Err(Error::new(self.pos - 1, ARITHMETIC_ERROR));
+                }
                 ';' if parens == 0 && brackets == 0 => {
                     if let Some(offsets) = semis.as_mut()
                         && offsets.len() < 2
@@ -241,7 +237,7 @@ impl Lexer<'_> {
                 _ => {}
             }
         }
-        Err(Error::new(self.pos, "parse error in arithmetic expression"))
+        Err(Error::new(self.pos, ARITHMETIC_ERROR))
     }
     fn quoted_parameter(&mut self, depth: usize, context: DollarContext) -> Result<()> {
         self.check_depth(depth)?;

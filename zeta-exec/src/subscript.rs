@@ -4,7 +4,7 @@ use super::*;
 
 /// The flags in front of a subscript, as in `${x[(ws.:.)2]}`.
 #[derive(Default)]
-struct Flags<'a> {
+struct Flags {
     /// Count words, not characters.
     word: bool,
     /// What ends a word. IFS does without one.
@@ -12,18 +12,20 @@ struct Flags<'a> {
     /// One of `r`, `R`, `i`, `I`, `k` and `K`.
     search: Option<char>,
     exact: bool,
-    count: Option<&'a str>,
-    begin: Option<&'a str>,
+    count: Option<i64>,
+    begin: Option<i64>,
 }
 
-impl<'a> Flags<'a> {
+impl Flags {
     /// The flags and what follows them. Without valid flags the parentheses
     /// belong to the expression.
-    fn split(sub: &'a str) -> (Self, &'a str) {
-        Self::parse(sub).unwrap_or((Self::default(), sub))
+    fn split(sub: &str) -> (Self, &str) {
+        Self::parse(sub, &mut Vec::new()).unwrap_or((Self::default(), sub))
     }
 
-    fn parse(sub: &'a str) -> Option<(Self, &'a str)> {
+    /// The same, or nothing. The text of each number, that of `n` and `b`,
+    /// goes to `numbers` even when a later letter is no flag.
+    fn parse<'a>(sub: &'a str, numbers: &mut Vec<(char, &'a str)>) -> Option<(Self, &'a str)> {
         let mut rest = sub.strip_prefix('(')?;
         let mut flags = Self::default();
         let mut escapes = false;
@@ -52,8 +54,7 @@ impl<'a> Flags<'a> {
                     let (text, tail) = rest[open.len_utf8()..].split_once(close)?;
                     rest = tail;
                     match letter {
-                        'n' => flags.count = Some(text),
-                        'b' => flags.begin = Some(text),
+                        'n' | 'b' => numbers.push((letter, text)),
                         _ if escapes => {
                             let mut separator = Vec::new();
                             output::escapes(text.as_bytes(), &mut separator, false);
@@ -80,12 +81,15 @@ pub(super) fn matches_many(sub: &str) -> bool {
 }
 
 pub(super) fn has_flags(sub: &str) -> bool {
-    Flags::parse(sub).is_some()
+    Flags::parse(sub, &mut Vec::new()).is_some()
 }
 
-/// The key that follows the flags.
-pub(super) fn without_flags(sub: &str) -> &str {
-    Flags::split(sub).1
+/// Whether text in parentheses at the start of a subscript, tried as flags,
+/// has numbers in it.
+pub(super) fn has_flag_numbers(sub: &str) -> bool {
+    let mut numbers = Vec::new();
+    Flags::parse(sub, &mut numbers);
+    !numbers.is_empty()
 }
 
 /// What the flags of `${(k)x[...]}` and `${(kv)x[...]}` ask for.
@@ -120,7 +124,7 @@ impl Want {
     }
 
     /// Whether a subscript yields its number and not the element.
-    fn number(self, flags: &Flags<'_>) -> bool {
+    fn number(self, flags: &Flags) -> bool {
         let index = matches!(flags.search, Some('i' | 'I'));
         match self {
             Self::Default | Self::Both => index,
@@ -291,7 +295,7 @@ const OPERAND_MISSING: &str = "bad math expression: operand expected at end of s
 
 /// One side of a subscript.
 struct Side<'a> {
-    flags: Flags<'a>,
+    flags: Flags,
     expr: &'a str,
     /// The one after the comma.
     last: bool,
@@ -323,47 +327,55 @@ impl Shell<'_> {
         want: Want,
         fds: &Descriptors,
     ) -> Result<Reach> {
+        self.reach_or_number(data, sub, want, fds, &mut Data::default())
+    }
+
+    /// The same. A number cannot begin a range, and an error can end the search
+    /// for it; `number_found` tells what there is when that error is forgotten.
+    fn reach_or_number(
+        &mut self,
+        data: &Data,
+        sub: &str,
+        want: Want,
+        fds: &Descriptors,
+        number_found: &mut Data,
+    ) -> Result<Reach> {
         let range = params::subscript_range(sub);
         let (first, last) = range.map_or((sub, None), |(first, last)| (first, Some(last)));
-        let (flags, expr) = Flags::split(first);
+        let flags = Flags::split(first).0;
         let number = if matches!(data, Data::Array(_)) {
             want.number(&flags)
         } else {
             Want::Default.number(&flags)
         };
-        let side = Side {
-            flags,
-            expr,
-            last: false,
-            alone: last.is_none(),
-        };
-        let found = self.position(data, &side, fds);
+        let found = self.side(first, false, last.is_none());
+        let found = found.and_then(|side| self.position(data, &side, fds));
+        if number && found.is_err() {
+            *number_found = Data::Scalar(b"0".to_vec());
+        }
         let (mut start, word_end) = self.before(found, last)?;
         if number {
-            if last.is_some() {
-                return Err(Fault::error("invalid subscript"));
-            }
             start = i64::from(start as i32);
             if start > 0 && self.options.contains_id(opt!("ksharrays")) {
                 start -= 1;
             }
-            return Ok(Reach {
+            let reach = Reach {
                 start,
                 end: start.saturating_add(1),
                 kind: Kind::Number,
-            });
+            };
+            if last.is_some() {
+                *number_found = reach.read(data).unwrap_or_default();
+                return Err(Fault::error("invalid subscript"));
+            }
+            return Ok(reach);
         }
         let mut end = match last {
             Some(last) => {
                 let next = params::subscript_range(last);
                 let overlong = next.is_some();
-                let (flags, expr) = Flags::split(next.map_or(last, |(last, _)| last));
-                let side = Side {
-                    flags,
-                    expr,
-                    last: true,
-                    alone: false,
-                };
+                let last = next.map_or(last, |(last, _)| last);
+                let side = self.side(last, true, false)?;
                 let end = self.position(data, &side, fds)?.0;
                 if overlong {
                     // The parameter as a whole stands for the odd subscript.
@@ -415,28 +427,83 @@ impl Shell<'_> {
         {
             return Ok(None);
         }
+        // An index has 32 bits. KSH_ARRAYS looks at its sign before that.
+        let index = |n: i64| match n as i32 {
+            0 if n < 0 => (i64::from(i32::MIN) * 2).to_string(),
+            n => n.to_string(),
+        };
         let Some((first, last)) = params::subscript_range(sub) else {
-            return Ok(Some((self.integer(sub, fds)? as i32).to_string()));
+            return Ok(Some(index(self.flagless_integer(sub, fds)?)));
         };
         if has_flags(last) || params::subscript_range(last).is_some() {
             return Ok(None);
         }
-        let found = self.integer(first, fds).map(|n| (n, None));
-        let first = self.before(found, Some(last))?.0 as i32;
-        let last = self.integer(last, fds)? as i32;
+        let found = self.flagless_integer(first, fds).map(|n| (n, None));
+        let first = index(self.before(found, Some(last))?.0);
+        let last = index(self.flagless_integer(last, fds)?);
         Ok(Some(format!("{first},{last}")))
     }
 
-    /// The number of a subscript flag, `(n:2:)` or `(b:2:)`. zsh forgets an
-    /// error in it when it goes on to expand the text behind the flags.
-    fn flag_number(&mut self, expr: &str, text: &str, fds: &Descriptors) -> Result<i64> {
-        match self.integer(expr, fds) {
-            Err(error) if !error.fatal && expands(text) => {
-                self.forget(error);
-                Ok(0)
-            }
-            result => result,
+    /// Read the flags of a subscript and work out their numbers. zsh tries
+    /// text in parentheses as flags first, letter by letter: in `(b - 5)` it
+    /// works out `-` as the number of `b` before it finds no flags there. It
+    /// forgets an error in a number when it goes on to expand the text behind
+    /// the flags, and works out no more numbers after one.
+    fn take_flags<'a>(&mut self, sub: &'a str) -> Result<(Flags, &'a str)> {
+        if !sub.starts_with('(') {
+            return Ok((Flags::default(), sub));
         }
+        let mut numbers = Vec::new();
+        let found = Flags::parse(sub, &mut numbers);
+        let (mut flags, text) = found.unwrap_or((Flags::default(), sub));
+        let mut wrong = None;
+        for (letter, expr) in numbers {
+            let number = match &wrong {
+                // Its text is not expanded.
+                None => match self.math_argument(expr) {
+                    Ok(number) => number.integer(),
+                    Err(error) => {
+                        wrong = Some(error);
+                        0
+                    }
+                },
+                Some(_) => 0,
+            };
+            *match letter {
+                'n' => &mut flags.count,
+                _ => &mut flags.begin,
+            } = Some(number);
+        }
+        if let Some(error) = wrong {
+            if error.fatal || self.jump.is_some() || !expands(text) {
+                return Err(error);
+            }
+            self.forget(error);
+        }
+        Ok((flags, text))
+    }
+
+    fn side<'a>(&mut self, sub: &'a str, last: bool, alone: bool) -> Result<Side<'a>> {
+        let (flags, expr) = self.take_flags(sub)?;
+        Ok(Side {
+            flags,
+            expr,
+            last,
+            alone,
+        })
+    }
+
+    /// The number of a subscript that has no flags, after the attempt to find
+    /// some.
+    pub(super) fn flagless_integer(&mut self, sub: &str, fds: &Descriptors) -> Result<i64> {
+        let (_, expr) = self.take_flags(sub)?;
+        self.integer(expr, fds)
+    }
+
+    /// The key that follows the flags of a subscript.
+    pub(super) fn flagless_key(&mut self, sub: &str, fds: &Descriptors) -> Result<Vec<u8>> {
+        let (_, key) = self.take_flags(sub)?;
+        self.association_key(key, fds)
     }
 
     /// Where a part starts. zsh forgets an error in that too when it goes on
@@ -472,9 +539,10 @@ impl Shell<'_> {
             self.math_argument(first)
         };
         match found {
-            Err(error) if error.message == OPERAND_MISSING => Err(Fault::error(format!(
-                "bad math expression: operand expected at `{rest}'"
-            ))),
+            Err(error) if error.message == OPERAND_MISSING => {
+                let multibyte = self.options.contains_id(opt!("multibyte"));
+                Err(arithmetic::expected("operand", rest, multibyte))
+            }
             found => Ok(found?.integer()),
         }
     }
@@ -520,7 +588,7 @@ impl Shell<'_> {
         })
     }
 
-    fn words<'t>(&mut self, text: &'t [Vec<u8>], flags: &Flags<'_>) -> Words<'t> {
+    fn words<'t>(&mut self, text: &'t [Vec<u8>], flags: &Flags) -> Words<'t> {
         Words {
             text,
             separator: flags.separator.as_deref().map(params::characters),
@@ -537,19 +605,10 @@ impl Shell<'_> {
         fds: &Descriptors,
     ) -> Result<(i64, Option<i64>)> {
         let flags = &side.flags;
-        let count = match flags.count {
-            Some(expr) => self.flag_number(expr, side.expr, fds)?,
-            None => 1,
-        };
+        let count = flags.count.unwrap_or(1);
         let reverse = search.is_ascii_uppercase() != (count < 0);
         let nth = count.unsigned_abs().max(1) - 1;
-        let begin = match flags.begin {
-            Some(expr) => Some(match self.flag_number(expr, side.expr, fds)? {
-                n if n > 0 => n - 1,
-                n => n,
-            }),
-            None => None,
-        };
+        let begin = flags.begin.map(|n| if n > 0 { n - 1 } else { n });
         let mut key = self.search_pattern(side.expr, flags.exact, fds)?;
         let scalar = match data {
             Data::Scalar(value) if !word => Some(value),
@@ -705,9 +764,29 @@ impl Shell<'_> {
         if let Data::Association(map) = data {
             return self.association_subscript(map, sub, want, fds);
         }
-        let reach = self.reach(&data, sub, want, fds)?;
+        // An index whose error is forgotten counts as zero.
+        *absent = nothing_at(&data);
+        let reach = self.reach_or_number(&data, sub, want, fds, absent)?;
         *absent = reach.absent(&data);
         Ok(reach.read(&data))
+    }
+
+    /// What the first subscript of `${(P)name[...]}` selects as the name. A
+    /// range of an array stands for the whole of it.
+    pub(super) fn name_subscript(
+        &mut self,
+        data: Data,
+        sub: &str,
+        fds: &Descriptors,
+    ) -> Result<Option<Data>> {
+        if !matches!(data, Data::Array(_)) || matches!(sub, "@" | "*") {
+            return self.subscript(data, sub, fds);
+        }
+        let reach = self.reach(&data, sub, Want::Default, fds)?;
+        Ok(match reach.kind {
+            Kind::Element | Kind::Number => reach.read(&data),
+            Kind::Range | Kind::Nowhere => Some(data),
+        })
     }
 
     fn association_subscript(
@@ -717,14 +796,15 @@ impl Shell<'_> {
         want: Want,
         fds: &Descriptors,
     ) -> Result<Option<Data>> {
-        let (flags, sub) = Flags::split(sub);
+        let (flags, sub) = self.take_flags(sub)?;
         let Some(mut search) = flags.search else {
             let key = self.association_key(sub, fds)?;
-            return Ok(map.get(&key).cloned().map(Data::Scalar));
+            return Ok(map
+                .get(&key)
+                .cloned()
+                .map(|value| Data::Scalar(if want == Want::Keys { key } else { value })));
         };
-        if let Some(expr) = flags.count
-            && self.flag_number(expr, sub, fds)? < 0
-        {
+        if flags.count.is_some_and(|count| count < 0) {
             search = if search.is_ascii_lowercase() {
                 search.to_ascii_uppercase()
             } else {
@@ -781,6 +861,16 @@ impl Shell<'_> {
             },
         ))
     }
+}
+
+/// What a place in front of `data` counts as.
+pub(super) fn nothing_at(data: &Data) -> Data {
+    Reach {
+        start: -1,
+        end: 0,
+        kind: Kind::Nowhere,
+    }
+    .absent(data)
 }
 
 /// The element at `at`, which counts from the end when it is negative.

@@ -1664,10 +1664,21 @@ impl Shell<'_> {
                 match self.current(name).number {
                     Numeric::Fixed(p) => format!("{elapsed:.p$}"),
                     Numeric::Scientific(p) => format!("{:.*e}", p.saturating_sub(1), elapsed),
+                    Numeric::Integer(base) if format => {
+                        self.integer_text(self.elapsed_seconds(), base, true)
+                    }
                     _ => self.elapsed_seconds().to_string(),
                 }
             }
-            "RANDOM" => self.next_random().to_string(),
+            "RANDOM" => {
+                let n = self.next_random();
+                match self.variables.get(name).map(|p| p.number) {
+                    Some(Numeric::Integer(base)) if format => {
+                        self.integer_text(n.into(), base, true)
+                    }
+                    _ => n.to_string(),
+                }
+            }
             "PWD" | "OLDPWD" if name == "PWD" || self.old_cwd.is_some() => {
                 let dir = if name == "PWD" {
                     &self.cwd
@@ -2817,7 +2828,15 @@ impl Shell<'_> {
         ) && let Some(data) = self.get(name)
         {
             p.data = data;
-            p.numeric_value = None;
+            // A listing shows the number itself where the text has a base.
+            p.numeric_value = match p.number {
+                Numeric::Integer(10) => None,
+                Numeric::Integer(_) if name == "SECONDS" => {
+                    Some(arithmetic::Number::Int(self.elapsed_seconds()))
+                }
+                Numeric::Integer(_) => p.numeric_value,
+                _ => None,
+            };
         } else if !self.variables.contains_key(name)
             && self.table_parameter(name).is_none()
             && self.modules.available('p', name)
@@ -3295,7 +3314,7 @@ impl Shell<'_> {
             && self.plain_association(name)
             && !subscript::searches(sub)
         {
-            let key = self.association_key(subscript::without_flags(sub), fds)?;
+            let key = self.flagless_key(sub, fds)?;
             if self.plain_association(name)
                 && let Some(Parameter {
                     data: Data::Association(map),
@@ -3317,7 +3336,7 @@ impl Shell<'_> {
             if name == "terminfo" {
                 return Err(Fault::read_only(name));
             }
-            let key = self.association_key(subscript::without_flags(sub), fds)?;
+            let key = self.flagless_key(sub, fds)?;
             return Err(Fault::read_only(String::from_utf8_lossy(&key)));
         }
         let found;
@@ -3371,7 +3390,9 @@ impl Shell<'_> {
             });
         }
         if matches!(name, "HISTSIZE" | "SAVEHIST" | "ZLE_RPROMPT_INDENT") && !param.hide_special {
-            param.number = Numeric::Integer(10);
+            if !matches!(param.number, Numeric::Integer(_)) {
+                param.number = Numeric::Integer(10);
+            }
             if append && param.numeric_value.is_none() {
                 let previous = self.get(name).map(Data::scalar).unwrap_or_default();
                 param.numeric_value = Some(arithmetic::Number::Int(
@@ -3480,7 +3501,7 @@ impl Shell<'_> {
                         }));
                     }
                     let map = Arc::make_mut(map);
-                    let key = self.association_key(subscript::without_flags(index), fds)?;
+                    let key = self.flagless_key(index, fds)?;
                     if param.live && !param.hide_special {
                         let mut value = if append {
                             map.remove(&key).unwrap_or_default()
@@ -3563,9 +3584,12 @@ impl Shell<'_> {
             if !matches!(param.number, Numeric::None) {
                 let bytes = data.scalar();
                 let mut n = self.math(&String::from_utf8_lossy(&bytes))?;
+                // The base of a value does not become that of a special one.
+                let special = || special_type(name).is_some_and(SpecialType::numeric);
                 if let Numeric::Integer(current) = param.number
                     && current == 10
                     && !param.fixed_base
+                    && (param.hide_special || !special())
                     && let Some(base) = arithmetic::last_base()
                 {
                     param.number = Numeric::Integer(base);
@@ -3601,7 +3625,10 @@ impl Shell<'_> {
                         .integer()
                         .max(i64::from(name == "HISTSIZE"));
                     param.numeric_value = Some(arithmetic::Number::Int(n));
-                    data = Data::Scalar(n.to_string().into_bytes());
+                    data = Data::Scalar(match param.number {
+                        Numeric::Integer(base) => self.integer_text(n, base, true).into_bytes(),
+                        _ => n.to_string().into_bytes(),
+                    });
                     if name == "HISTSIZE" {
                         self.history.settings.size = n as usize;
                         self.history.resize();

@@ -510,12 +510,20 @@ impl Shell<'_> {
         }
     }
     pub(crate) fn history_settings(&mut self) -> Result<()> {
-        let size = |d: Option<Data>| {
-            d.and_then(|d| String::from_utf8(d.scalar()).ok()?.parse::<usize>().ok())
-                .unwrap_or(0)
+        let mut size = |name: &str| {
+            let base = |p: &params::Parameter| p.number != params::Numeric::Integer(10);
+            // In another base the text of the number is not a plain one.
+            if let Some(p) = self.variables.get(name).filter(|p| !p.unset && base(p))
+                && let Some(n) = p.numeric_value
+            {
+                return usize::try_from(n.integer()).unwrap_or(0);
+            }
+            let text = self.get(name).map(Data::scalar).unwrap_or_default();
+            let text = std::str::from_utf8(&text).ok();
+            text.and_then(|text| text.parse().ok()).unwrap_or(0)
         };
-        let size_limit = size(self.get("HISTSIZE"));
-        let save = size(self.get("SAVEHIST"));
+        let size_limit = size("HISTSIZE");
+        let save = size("SAVEHIST");
         let file = self
             .get("HISTFILE")
             .map(Data::scalar)

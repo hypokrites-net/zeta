@@ -526,6 +526,11 @@ impl Editor {
                 | "KEYS"
         )
     }
+    /// Whether a completion function runs, so that `compadd` can add matches.
+    #[cfg(windows)]
+    pub(crate) fn completes(&self) -> bool {
+        self.matches.is_some()
+    }
     pub(crate) fn parameter(&self, name: &str) -> Option<Parameter> {
         let l = &self.line;
         let s: String = match name {

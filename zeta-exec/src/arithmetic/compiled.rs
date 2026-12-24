@@ -351,6 +351,7 @@ impl Compiler<'_> {
                 let bracketed = &text[start..end];
                 if skip(inside).is_empty()
                     || subscript::has_flags(bracketed)
+                    || subscript::has_flag_numbers(bracketed)
                     || params::subscript_range(bracketed).is_some()
                     || params::index_expression(bracketed).1.is_some()
                 {
