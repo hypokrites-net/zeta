@@ -1602,6 +1602,7 @@ impl Shell<'_> {
     }
     // A shell widget can refresh the screen and then block in read -k.
     // Keep the terminal on its owning thread while the widget evaluates.
+    #[cfg(test)]
     fn with_refresh(
         &mut self,
         run: impl FnOnce(&mut Shell<'_>) -> Result<i32> + Send,
@@ -1634,6 +1635,7 @@ impl Shell<'_> {
         fds: &Descriptors,
         term: &mut impl Terminal,
         paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
+        input: (&mut Decoder, Option<Duration>),
         run: impl FnOnce(&mut Shell<'_>) + Send,
     ) {
         term.user_code(true);
@@ -1642,7 +1644,7 @@ impl Shell<'_> {
             run(sh);
             Ok(0)
         };
-        if let Err(error) = self.lend_terminal(run, term, paint, None) {
+        if let Err(error) = self.lend_terminal(run, term, paint, Some(input)) {
             self.report(error, fds, None);
         }
         term.user_code(false);
@@ -1767,6 +1769,65 @@ impl Shell<'_> {
         }
         Ok(got)
     }
+    /// Whether keys are read through the editor.
+    pub(crate) fn reads_keys(&self) -> bool {
+        let lent = matches!(
+            self.widget_refresh,
+            Some(Refresh::Direct(_, Some(_)) | Refresh::Relay(_, true))
+        );
+        lent && self.edits_line()
+    }
+    /// Whether the line editor is active here. In a subshell it is not.
+    pub(crate) fn edits_line(&self) -> bool {
+        let editor = self.editor.as_ref();
+        editor.is_some_and(|editor| editor.level == self.subshell_level)
+    }
+    /// Read that many characters for `read -k`: first the keys of `zle -U`,
+    /// then what is typed. False if the time ran out for one.
+    pub(crate) fn typed_keys(
+        &mut self,
+        count: usize,
+        wait: Option<Duration>,
+        fds: &Descriptors,
+    ) -> Result<(Vec<u8>, bool)> {
+        let multibyte = self.options.contains("multibyte");
+        let (mut keys, mut chars, mut start) = (vec![], 0, 0);
+        while chars < count {
+            match self.widget_read(WidgetRead::Raw(wait), fds)? {
+                WidgetGot::Raw(Input::Byte(byte)) => keys.push(byte),
+                WidgetGot::Raw(Input::Resize) => {
+                    if let WidgetGot::Size(size) = self.widget_read(WidgetRead::Size, fds)? {
+                        self.editor_dimensions(size);
+                    }
+                    continue;
+                }
+                _ => return Ok((keys, false)),
+            }
+            let part = std::str::from_utf8(&keys[start..]);
+            if !multibyte || !part.is_err_and(|error| error.error_len().is_none()) {
+                chars += 1;
+                start = keys.len();
+            }
+        }
+        Ok((keys, true))
+    }
+    /// The descriptors of a widget: it reads nothing from the terminal by
+    /// accident (execzlefunc). A closed input stays closed.
+    fn widget_descriptors(&self, fds: &Descriptors) -> Result<Descriptors> {
+        static NULL: std::sync::OnceLock<crate::Arc<std::fs::File>> = std::sync::OnceLock::new();
+        let mut fds = fds.clone();
+        if let Some(Some(input)) = fds.get_mut(&0) {
+            *input = match NULL.get() {
+                Some(null) => null.clone(),
+                None => {
+                    let name = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                    let null = std::fs::File::options().read(true).write(true).open(name)?;
+                    NULL.get_or_init(|| crate::Arc::new(null)).clone()
+                }
+            };
+        }
+        Ok(fds)
+    }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         self.invoke_as(w, args, fds, true)
     }
@@ -1797,10 +1858,13 @@ impl Shell<'_> {
             }
         } else if let Some(f) = function {
             self.plain_output()
-                .and_then(|()| self.call_function(&f, args, fds))
+                .and_then(|()| self.widget_descriptors(fds))
+                .and_then(|fds| self.call_function(&f, args, &fds))
         } else if let Some((base, func)) = self.completion_widgets.get(w).cloned() {
+            let base = base.trim_start_matches('.');
             self.plain_output()
-                .and_then(|()| self.complete(base.trim_start_matches('.'), Some(&func), fds))
+                .and_then(|()| self.widget_descriptors(fds))
+                .and_then(|fds| self.complete(base, Some(&func), &fds))
         } else if let Some(base) = self.builtin_widget(w).map(str::to_owned) {
             self.invoke_builtin(&base, args, fds)
         } else {
@@ -1892,18 +1956,15 @@ impl Shell<'_> {
         result
     }
 
-    // The outer function resumes with its original key sequence.
     fn recursive_edit(&mut self, fds: &Descriptors) -> Result<i32> {
         let e = self.editor.as_mut().unwrap();
         if e.recursion >= 8 {
             return Ok(1);
         }
         e.recursion += 1;
-        let keys = std::mem::take(&mut e.keys);
         let result = self.read_keys(fds, |_| false);
         let e = self.editor.as_mut().unwrap();
         e.recursion -= 1;
-        e.keys = keys;
         let interrupted = e.result == Outcome::Interrupt;
         e.result = Outcome::Editing;
         let status = if self.exits() {
@@ -2476,7 +2537,7 @@ fn perform<T: Terminal>(
     // Only a shell with a host takes them; for another one they stay.
     let mut signal = decoder.signal_aware && crate::signals::pending();
     if signal {
-        shell.run_traps(fds, t, &mut paint, |sh| {
+        shell.run_traps(fds, t, &mut paint, (&mut *decoder, wait), |sh| {
             sh.pending_signals(fds);
         });
     } else {
@@ -2487,7 +2548,7 @@ fn perform<T: Terminal>(
         && (shell.schedule_due() || alarm.is_some_and(|at| Instant::now() >= at))
     {
         signal = true;
-        let result = shell.with_refresh(
+        let result = shell.with_refresh_input(
             |sh| {
                 sh.plain_output()?;
                 sh.run_schedules(fds);
@@ -2498,6 +2559,7 @@ fn perform<T: Terminal>(
             },
             t,
             &mut paint,
+            Some((&mut *decoder, wait)),
         );
         if let Err(e) = result {
             shell.report(e, fds, None);
@@ -2563,7 +2625,7 @@ fn perform<T: Terminal>(
             }
         }
         dispatched = true;
-        let result = shell.with_refresh(
+        let result = shell.with_refresh_input(
             |sh| {
                 if *widget {
                     sh.invoke(&String::from_utf8_lossy(func), &args, fds)
@@ -2574,6 +2636,7 @@ fn perform<T: Terminal>(
             },
             t,
             &mut paint,
+            Some((&mut *decoder, wait)),
         );
         if let Err(e) = result {
             shell.report(e, fds, None);
@@ -2696,7 +2759,8 @@ fn perform<T: Terminal>(
             if matches!(w.as_str(), "undefined-key" | "self-insert" | "send-break"))
     {
         shell.editor.as_mut().unwrap().key_arrived();
-        shell.run_traps(fds, t, &mut paint, |sh| sh.interrupt_key(fds));
+        let input = (&mut *decoder, wait);
+        shell.run_traps(fds, t, &mut paint, input, |sh| sh.interrupt_key(fds));
         return Ok(true);
     }
     shell.editor.as_mut().unwrap().pasted = None;

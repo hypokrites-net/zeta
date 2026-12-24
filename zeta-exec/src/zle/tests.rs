@@ -3333,6 +3333,63 @@ mod options;
 #[path = "../tests/compctl_differential.rs"]
 mod compctl_differential;
 
+/// What the user's widgets draw, in the order that zsh 5.9.3 shows it.
+#[test]
+fn a_prompt_shows_the_keymap_at_once() {
+    let mode = "PS1='${${KEYMAP/vicmd/[N]}/(main|viins)/[I]}> '
+        zle-keymap-select() { zle reset-prompt }; zle -N zle-line-init zle-keymap-select";
+    let right = "RPS1='$MODE'; PS1='> '
+        zle-keymap-select() { MODE=\"<$KEYMAP from $1>\"; zle reset-prompt; zle -R; MODE= }
+        zle-line-init() { MODE='<new>'; zle reset-prompt; zle -R }; zle -N zle-line-init";
+    let message = "PS1='> '; bindkey '^R' history-incremental-search-backward; print -s old line
+        zle-isearch-update() { zle -M \"at $CURSOR\" }; zle -N zle-isearch-update";
+    for (setup, keys, shown) in [
+        // The first prompt is drawn before `zle-line-init` runs.
+        (
+            mode,
+            &["ab", "\x1b", "i", "\x1b"][..],
+            &["> ", "[I]> ", "[N]> ", "[I]> ", "[N]> "][..],
+        ),
+        (
+            right,
+            &["ab", "\x1b", "i", "\x1b"],
+            &[
+                "> ",
+                "<new>",
+                "<vicmd from main>",
+                "<main from vicmd>",
+                "<vicmd from main>",
+            ],
+        ),
+        // A message stands below the text that is looked for.
+        (message, &["\x12"], &["bck-i-search: _", "at 0"]),
+    ] {
+        for direct in [true, false] {
+            let mut s = session();
+            eval(
+                &mut s,
+                &format!("bindkey -v; setopt promptsubst; {setup}; zle -N zle-keymap-select"),
+            );
+            let mut t = Scripted {
+                direct,
+                ..Default::default()
+            };
+            for keys in keys {
+                t.keys(keys.as_bytes());
+                t.events.push_back(Input::Timeout);
+            }
+            s.edit(&mut t).unwrap();
+            let output = without_attributes(&t.output);
+            let mut rest = output.as_str();
+            for text in shown {
+                let at = rest.find(text);
+                rest = &rest[at.unwrap_or_else(|| panic!("{text}: {output:?}"))..];
+                rest = &rest[text.len()..];
+            }
+        }
+    }
+}
+
 #[path = "../tests/editor_hooks_differential.rs"]
 mod editor_hooks_differential;
 

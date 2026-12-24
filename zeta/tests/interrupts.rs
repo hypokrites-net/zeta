@@ -525,6 +525,22 @@ mod editor {
     }
 
     #[test]
+    fn an_interrupt_ends_a_scheduled_command_and_the_line() {
+        session(&[], |terminal| {
+            terminal.line("zmodload zsh/sched")?;
+            terminal.line(&format!("h() {{ {LOOP} }}; sched +2 h"))?;
+            terminal.typed("print Q:$((1+1))")?;
+            terminal.until("u:p")?;
+            terminal.key("\x03")?;
+            // zsh notices at the next key.
+            terminal.key("\r")?;
+            let text = terminal.status()?;
+            assert!(!text.contains("N:2") && !text.contains("Q:2"), "{text:?}");
+            Ok(())
+        });
+    }
+
+    #[test]
     fn an_interrupt_ends_a_completion_and_leaves_the_line() {
         session(&[], |terminal| {
             terminal.line(&format!(

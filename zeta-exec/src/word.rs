@@ -53,6 +53,11 @@ pub(crate) fn file_path(dir: &std::path::Path, name: &OsStr) -> std::path::PathB
     if name == "/dev/null" {
         return "NUL".into();
     }
+    // The console: its input for a reader, the screen for a writer.
+    #[cfg(windows)]
+    if name == "/dev/tty" {
+        return "CON".into();
+    }
     dir.join(name)
 }
 

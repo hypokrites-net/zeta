@@ -245,7 +245,9 @@ impl Shell<'_> {
             if let Err(error) = self.evaluate(&event.command, "sched", fds) {
                 self.report(error, fds, None);
             }
-            if self.jump.is_some_and(|jump| !jump.exits()) {
+            // ^C ends the line that is edited too.
+            let line = self.jump == Some(crate::Jump::TrapInterrupt) && self.editor.is_some();
+            if !line && self.jump.is_some_and(|jump| !jump.exits()) {
                 self.jump = None;
             }
         }

@@ -9,6 +9,10 @@ pub struct Console {
     pub(super) saved: Option<libc::termios>,
     /// The modes of the editor.
     raw: Option<libc::termios>,
+    /// The terminal exchanges Enter and ^J. A program that a widget starts gets
+    /// a newline for Enter, and what is typed before the editor is ready means
+    /// the same as after that. The exchange is undone in `input`.
+    exchanged: bool,
     pub(super) output: Option<std::fs::File>,
     size: (usize, usize),
 }
@@ -44,6 +48,7 @@ impl Console {
         self.size = self.dimensions()?;
         let (saved, raw) = input_modes(0, cbreak, self.flow_control)?;
         (self.saved, self.raw) = (Some(saved), Some(raw));
+        self.exchanged = !cbreak;
         Ok(())
     }
     /// A program that a widget started can end, or stop, with other modes.
@@ -134,7 +139,13 @@ impl Console {
                 let mut byte = 0u8;
                 // The byte is writable for the duration of read. No buffering.
                 match unsafe { libc::read(0, (&raw mut byte).cast(), 1) } {
-                    1 => return Ok(Input::Byte(byte)),
+                    1 => {
+                        return Ok(Input::Byte(match byte {
+                            b'\r' if self.exchanged => b'\n',
+                            b'\n' if self.exchanged => b'\r',
+                            byte => byte,
+                        }));
+                    }
                     0 => return Ok(Input::Eof),
                     _ => {
                         let e = io::Error::last_os_error();
@@ -183,6 +194,7 @@ fn input_modes(
         } else {
             libc::cfmakeraw(&mut raw);
             raw.c_oflag = original.c_oflag | libc::ONLCR;
+            raw.c_iflag |= libc::INLCR | libc::ICRNL;
             // ^C stays a signal, or nothing could end a widget that loops. The
             // other keys that send one are keys of the editor.
             raw.c_lflag |= original.c_lflag & libc::ISIG;

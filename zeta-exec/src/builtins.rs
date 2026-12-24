@@ -6561,10 +6561,16 @@ impl Shell<'_> {
                         }
                         count = Some(match value.map(String::from_utf8_lossy) {
                             None => 1,
-                            Some(text) => text.parse::<usize>().map_err(|_| Fault {
-                                builtin: Some(cmd),
-                                ..Fault::error(format!("number expected after -k: {text}"))
-                            })?,
+                            // It reads one at least.
+                            Some(text) => {
+                                text.parse::<usize>().map(|n| n.max(1)).map_err(|_| {
+                                    let text = format!("number expected after -k: {text}");
+                                    Fault {
+                                        builtin: Some(cmd),
+                                        ..Fault::error(text)
+                                    }
+                                })?
+                            }
                         });
                     }
                     b'd' | b'u' => {
@@ -6736,8 +6742,11 @@ impl Shell<'_> {
             }
             return Ok(0);
         }
-        // Keys come from the terminal, whatever descriptor 0 is.
-        let terminal = if count.is_some() && !named && self.editor.is_none() {
+        // Keys come from the terminal, whatever descriptor 0 is, and in the line
+        // editor from there.
+        let edits = self.edits_line();
+        let typed = count.is_some() && !named && !from_stack && self.reads_keys();
+        let terminal = if count.is_some() && !named && !typed {
             let own = fds.get(&0).and_then(Option::as_deref);
             if own.is_some_and(std::io::IsTerminal::is_terminal) {
                 own.map(std::fs::File::try_clone).transpose()?
@@ -6774,7 +6783,12 @@ impl Shell<'_> {
             );
         }
         let coprocess;
-        let popped = if from_stack {
+        let mut complete = true;
+        let popped = if let Some(count) = count.filter(|_| typed) {
+            let (keys, all) = self.typed_keys(count, timeout.take(), fds)?;
+            complete = all;
+            Some(keys)
+        } else if from_stack {
             self.line_stack().pop().map(|(s, _)| s)
         } else {
             None
@@ -6792,7 +6806,7 @@ impl Shell<'_> {
             return Ok(1);
         }
         let mut stack_input = popped.as_deref().unwrap_or_default();
-        let input = if from_stack {
+        let input = if from_stack || typed {
             None
         } else if fd == -1 {
             coprocess = self.coprocess_fd(false)?;
@@ -6804,9 +6818,7 @@ impl Shell<'_> {
         };
         // `-s` hides what is typed; keys and another delimiter need no Enter.
         let keys = match input {
-            Some(input)
-                if self.editor.is_none() && (silent || count.is_some() || delim != b"\n") =>
-            {
+            Some(input) if !edits && (silent || count.is_some() || delim != b"\n") => {
                 platform::KeyInput::start(input, silent, count.is_some() || delim != b"\n")
             }
             _ => None,
@@ -6814,10 +6826,12 @@ impl Shell<'_> {
         let started = std::time::Instant::now();
         let mut protected = vec![];
         let mut bytes = vec![];
-        let mut ended = !from_stack && input.is_none();
+        let mut ended = !from_stack && input.is_none() && !(typed && complete);
         let mut escaped = false;
         let mut chars = 0;
         let mut char_start = 0;
+        #[cfg(windows)]
+        let gives_keys = input.is_some_and(std::io::IsTerminal::is_terminal);
         #[cfg(windows)]
         let mode = input.and_then(platform::cooked_input);
         #[cfg(windows)]
@@ -6918,7 +6932,7 @@ impl Shell<'_> {
             }
             // A console that gives keys at once sends Enter as a carriage return.
             #[cfg(windows)]
-            if b[0] == b'\r' && keys.is_some() && !cooked {
+            if b[0] == b'\r' && gives_keys && !cooked {
                 b[0] = b'\n';
             }
             let c = b[0];
