@@ -884,7 +884,12 @@ impl Field {
                                 }
                                 let mut values: Vec<_> = (lo.min(hi)..=lo.max(hi))
                                     .map(|c| Field {
-                                        bytes: c.encode_utf8(&mut [0; 4]).as_bytes().into(),
+                                        // Control characters are the text
+                                        // zsh shows for them (MB_NICECHAR).
+                                        bytes: match u8::try_from(c) {
+                                            Ok(b) if c.is_control() => range_byte(b),
+                                            _ => c.encode_utf8(&mut [0; 4]).as_bytes().into(),
+                                        },
                                         keep: true,
                                         syntax: vec![],
                                     })
@@ -903,7 +908,7 @@ impl Field {
                                 .all(|i| self.syntax.binary_search(i).is_ok())
                         {
                             let mut values: Vec<_> = (a.min(b)..=a.max(b))
-                                .map(|v| Field::literal(visible_byte(v)))
+                                .map(|v| Field::literal(range_byte(v)))
                                 .collect();
                             if a > b {
                                 values.reverse();
@@ -1220,6 +1225,43 @@ fn numeric_range(start: &str, end: &str, step: &str) -> Result<Option<Vec<Field>
         })
         .collect();
     Ok(Some(values))
+}
+
+/// A member of a character range: what nicechar of Src/utils.c gives for it.
+fn range_byte(byte: u8) -> Vec<u8> {
+    match byte {
+        b'\n' => b"\\n".to_vec(),
+        b'\t' => b"\\t".to_vec(),
+        _ => visible_byte(byte),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn control_characters_of_a_range_are_visible_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let fds = Descriptors::new();
+    let mut session = crate::Interactive::with_io(dir.path().into(), fds.clone(), false).unwrap();
+    let sh = &mut session.shell;
+    // Recorded with zsh 5.9.3 on Linux, in C.UTF-8.
+    for (range, want) in [
+        (r"{$'\0'..$'\3'}", "^@ ^A ^B ^C"),
+        (r"{$'\3'..$'\1'}", "^C ^B ^A"),
+        (r"{$'\10'..$'\15'}", r"^H \t \n ^K ^L ^M"),
+        (r"{$'\36'..$'\41'}", "^^ ^_   !"),
+        (r"a{$'\1'..$'\2'}b", "a^Ab a^Bb"),
+        (r"{$'\u7e'..$'\u80'}", r"~ ^? \M-^@"),
+        (r"{$'\u9f'..$'\ua1'}", "\\M-^_ \u{a0} \u{a1}"),
+        (r"{$'\ue0'..$'\ue2'}", "à á â"),
+        ("{'['..'^'}", r"[ \ ] ^"),
+    ] {
+        let words = sh.expand_words(&[range], &fds).unwrap();
+        assert_eq!(
+            String::from_utf8(words.join(&b' ')).unwrap(),
+            want,
+            "{range}"
+        );
+    }
 }
 
 pub(super) fn visible_byte(byte: u8) -> Vec<u8> {
