@@ -32,15 +32,14 @@ pub(super) fn script_path(
 
 #[cfg(windows)]
 pub(super) fn normalize_path_list(path: &mut [u8]) {
-    // Convert zsh's colon separators for Windows path list consumers.
-    if path.contains(&b';') {
-        return;
-    }
+    // Convert zsh's colon separators for Windows path list consumers, also
+    // in a list that has both, as after `PATH=~/bin:$PATH`.
     let mut start = 0;
     let mut quoted = false;
     for i in 0..path.len() {
         match path[i] {
             b'"' => quoted = !quoted,
+            b';' if !quoted => start = i + 1,
             b':' if !quoted => {
                 let entry = &path[start..i];
                 let drive = entry

@@ -113,3 +113,43 @@ fn parameter_module_exposes_windows_token_groups() {
         Some(&gid.to_string().into_bytes())
     );
 }
+
+#[test]
+fn the_hosts_file_of_windows_is_read() {
+    let root = tempfile::tempdir().unwrap();
+    let hosts = platform::system_directory()
+        .unwrap()
+        .join(r"drivers\etc\hosts");
+    let (_, out, err) = super::eval_at("print -rn -- \"$(</etc/hosts)\"", root.path());
+    assert_eq!(err, "");
+    let text = String::from_utf8_lossy(&fs::read(hosts).unwrap()).replace("\r\n", "\n");
+    assert_eq!(out.replace("\r\n", "\n").trim_end(), text.trim_end());
+}
+
+// The usual line of a startup file. `$PATH` has `;` between its folders.
+#[test]
+fn a_colon_goes_with_the_semicolons_of_path() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("bin")).unwrap();
+    fs::write(root.path().join("bin/tool.cmd"), "@echo found\r\n").unwrap();
+    let source = r#"
+        path=(C:/one 'D:\two')
+        export PATH=$PWD/bin:$PATH:/three
+        print -r -- $#path $path[2,-1]
+        tool
+        f() { local PATH=/sbin:$PATH; print $path[1]; tool }
+        f
+        # A folder that cannot be one is passed over.
+        path=('a:b<c' $PWD/bin)
+        tool
+        path=('a:b<c')
+        tool
+    "#;
+    let (status, out, err) = super::eval_at(source, root.path());
+    assert_eq!(status.last, 127);
+    assert_eq!(
+        out.replace("\r\n", "\n"),
+        "4 C:/one D:\\two /three\nfound\n/sbin\nfound\nfound\n"
+    );
+    assert_eq!(err, "zsh:12: command not found: tool\n");
+}

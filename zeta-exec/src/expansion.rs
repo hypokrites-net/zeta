@@ -2586,12 +2586,44 @@ impl Shell<'_> {
             }
             return Ok(pattern);
         }
+        let closed = (mode == Mode::ParameterPattern)
+            .then(|| self.literal_closing_parentheses(raw))
+            .flatten();
         Ok(self
-            .fields(raw, fds, mode)?
+            .fields(closed.as_deref().unwrap_or(raw), fds, mode)?
             .iter()
             .map(|f| f.pattern(false))
             .collect::<Vec<_>>()
             .join(&b' '))
+    }
+
+    /// `)` without its `(` is an ordinary character in the pattern of
+    /// `${name#pattern}`, unless it comes from a parameter.
+    fn literal_closing_parentheses(&self, raw: &str) -> Option<String> {
+        let mut open = 0;
+        let lone = raw.bytes().any(|byte| {
+            open += i32::from(byte == b'(') - i32::from(byte == b')');
+            open < 0 || matches!(byte, b'\\' | b'\'' | b'"')
+        });
+        if !lone || !raw.contains(')') {
+            return None;
+        }
+        let mut text = String::with_capacity(raw.len() + 1);
+        let mut open = 0usize;
+        let mut rest = raw;
+        while !rest.is_empty() {
+            let end = zeta_parse::word_part_end(rest, self.encoding).unwrap_or(rest.len());
+            let (part, after) = rest.split_at(end);
+            match part {
+                "(" => open += 1,
+                ")" if open == 0 => text.push('\\'),
+                ")" => open -= 1,
+                _ => {}
+            }
+            text.push_str(part);
+            rest = after;
+        }
+        Some(text)
     }
 
     /// Whether every quote and substitution of the text is closed.

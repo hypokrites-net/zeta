@@ -1192,7 +1192,11 @@ pub(crate) fn spawn(
             }
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
-                    || e.kind() == io::ErrorKind::NotADirectory =>
+                    || e.kind() == io::ErrorKind::NotADirectory
+                    // A folder in PATH that no name on Windows can be.
+                    || cfg!(windows)
+                        && e.kind() == io::ErrorKind::InvalidFilename
+                        && Path::new(name).file_name() == Some(name) =>
             {
                 continue;
             }

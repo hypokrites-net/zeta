@@ -224,6 +224,12 @@ fn open_target(
     }
     let native = word::native(bytes)?;
     let path = word::file_path(&shell.place(), native);
+    // Completion of host names reads this file, and Windows has it elsewhere.
+    #[cfg(windows)]
+    let path = match (operator, bytes) {
+        ("<", b"/etc/hosts") => platform::system_directory()?.join(r"drivers\etc\hosts"),
+        _ => path,
+    };
     let exclusive =
         matches!(operator, ">" | ">&" | "&>") && !shell.options.contains_id(opt!("clobber"));
     let allow_empty = shell.options.contains_id(opt!("clobberempty"));
