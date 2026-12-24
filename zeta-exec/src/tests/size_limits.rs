@@ -160,6 +160,7 @@ fn too_deep_an_expansion_gives_no_value() {
         "print ${ print ${(e)x} }",
         "( y=$(: ${(e)x}); print $y )",
         "print $(print ${(e)x}) | read y; print $y",
+        "emulate sh; : | : $(: ${(e)x})",
         "eval 'y=$(: ${(e)x})'; print $y",
         "f() { local y=$(: ${(e)x}); print $y }; f",
         "for y in $(: ${(e)x}); do print $y; done",
@@ -168,6 +169,21 @@ fn too_deep_an_expansion_gives_no_value() {
         assert_eq!((status.last, out.as_str()), (1, ""), "{around}: {err}");
         assert_eq!(err.matches(message).count(), 1, "{around}: {err}");
     }
+}
+
+/// An integer takes the base of the last constant, which each thread keeps.
+#[test]
+fn a_new_stack_knows_the_last_base() {
+    use crate::arithmetic::{last_base, set_last_base};
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Interactive::with_io(dir.path().into(), Descriptors::new(), false).unwrap();
+    set_last_base(Some(16));
+    let inner = session.shell.on_new_stack(|_| {
+        let base = last_base();
+        set_last_base(Some(8));
+        base
+    });
+    assert_eq!((inner.ok().flatten(), last_base()), (Some(16), Some(8)));
 }
 
 /// A copy of the table for each entry made emptying it quadratic.

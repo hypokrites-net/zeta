@@ -1446,12 +1446,14 @@ fn recursive_qualifiers_and_file_substitutions_reach_their_depth_checks() {
     for (call, expected) in [
         (": *(Ne:f:)", "glob qualifier nested too deeply"),
         (": *(No+f)", "glob qualifier nested too deeply"),
-        (": =(f)", "substitution nested too deeply"),
+        (": =(f)", ""),
+        (": =(: ${(e)x})", "substitution nested too deeply"),
     ] {
         let (_, _, err) = eval(&format!(
-            "integer level=0; f() {{ (( ++level < 75 )) && {call}; }}; f"
+            "x='${{(e)x}}'; integer level=0; f() {{ (( ++level < 75 )) && {call}; }}; f"
         ));
         assert!(err.contains(expected), "{call}: {err}");
+        assert_eq!(err.is_empty(), expected.is_empty(), "{call}: {err}");
     }
 }
 
@@ -4661,11 +4663,11 @@ fn upstream_d04_array_limits() {
     let sh = &mut session.shell;
     sh.assign("items", Data::Array(vec![vec![b'x']; 1024]), false, &fds)
         .unwrap();
-    sh.assign("large", Data::Scalar(vec![b'y'; 16385]), false, &fds)
+    sh.assign("large", Data::Scalar(vec![b'y'; 1 << 20]), false, &fds)
         .unwrap();
     for raw in [
-        format!("${{(j.{}.)items}}", "a".repeat(16401)),
-        format!("${{(~j.{}.)items}}", "*".repeat(4096)),
+        format!("${{(j.{}.)items}}", "a".repeat(1100 << 10)),
+        format!("${{(~j.{}.)items}}", "*".repeat(1 << 17)),
         "${items:^^large}".to_owned(),
     ] {
         assert!(matches!(sh.fields(&raw, &fds, expansion::Mode::Argument),

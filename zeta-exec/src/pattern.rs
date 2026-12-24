@@ -797,6 +797,30 @@ fn approximate_transitions_emit_each_state_once() {
 
 #[cfg(test)]
 #[test]
+fn a_match_keeps_a_bounded_number_of_states() {
+    let input = [Scalar('a'); 64];
+    for source in ["*(b|c)", "(*)b", "(a##b)#", "a##", "^b"] {
+        let pattern = Pattern::compile(source.as_bytes(), true, Flags::default()).unwrap();
+        let state = State {
+            pos: 0,
+            protect_dot: false,
+            edits: 0,
+            pending: false,
+            groups: vec![],
+        };
+        for (states, fits) in [(65, true), (32, false)] {
+            let mut budget = MatchBudget {
+                steps: 1_000_000,
+                states,
+            };
+            let result = pattern.root.advance(&input, state.clone(), &mut budget);
+            assert_eq!(result.is_ok(), fits, "{source} {states}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn compdump_indexes_distinct_literal_branches() {
     let p = Pattern::compile(b"_a|_ab|_abc|_b|_c|_d|_e|_f", true, Flags::default()).unwrap();
     assert!(matches!(p.root.node, Node::LiteralChoices { ref words, .. } if words.len() == 8));
