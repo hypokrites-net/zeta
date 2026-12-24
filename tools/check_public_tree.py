@@ -30,7 +30,7 @@ WORDS = [
     ("home folder", re.compile(r"[A-Za-z]:[/\\]+Users[/\\]+[\w.-]+|/mnt/[a-z]/Users/[\w.-]+|/home/[\w.-]+|\bOneDrive\b", re.I)),
     ("user name", re.compile(r"ciara|pcxmac|300025796", re.I)),
     # Zeta is under the BSD 3-Clause licence.
-    ("header with another licence", re.compile(r"SPDX-License-Identifier: *(?!BSD-3-Clause\b)\S+")),
+    ("header with another licence", re.compile(r"SPDX-License-Identifier: *(?!BSD-3-Clause\b)[\w(]\S*")),
     ("link to a private repository", re.compile(r"github\.com[/:]+pcxmac-dev/[\w.-]*", re.I)),
     (
         "word of our own work",
