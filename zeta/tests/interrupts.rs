@@ -10,7 +10,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -20,6 +20,12 @@ fn oracle() -> Option<OsString> {
 
 fn shell() -> OsString {
     oracle().unwrap_or_else(|| env!("CARGO_BIN_EXE_zeta").into())
+}
+
+fn signal(pid: &str, name: &str) {
+    let _ = Command::new(env!("CARGO_BIN_EXE_zeta"))
+        .args(["-fc", &format!("kill -{name} {pid}")])
+        .status();
 }
 
 struct Terminal<'a> {
@@ -45,9 +51,7 @@ impl Terminal<'_> {
     }
 
     fn signal(&self, name: &str) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_zeta"))
-            .args(["-fc", &format!("kill -{name} {}", self.pid)])
-            .status();
+        signal(&self.pid, name);
     }
 
     fn line(&mut self, line: &str) -> io::Result<()> {
@@ -109,6 +113,8 @@ fn try_session(
     let mut args = vec![OsStr::new("-f"), OsStr::new("-i")];
     args.extend(options.iter().map(OsStr::new));
     let path = home.path().as_os_str();
+    // It hangs up when the shell has gone.
+    let (_running, gone) = mpsc::channel::<()>();
     zeta_exec::drive_pty_with_args(
         &shell(),
         &args,
@@ -147,6 +153,16 @@ fn try_session(
             if result.is_ok() {
                 // The shell can have ended already.
                 let _ = terminal.line("exit 0");
+                // One that stays, for a job that is left or because it hangs,
+                // would be waited for without end.
+                let pid = terminal.pid.clone();
+                std::thread::spawn(move || {
+                    if gone.recv_timeout(Duration::from_secs(20))
+                        == Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        signal(&pid, "KILL");
+                    }
+                });
             } else {
                 // A shell that ^C did not reach would not leave by itself.
                 terminal.signal("KILL");
@@ -490,7 +506,7 @@ mod editor {
     fn an_interrupt_ends_the_handler_of_a_descriptor() {
         session(&[], |terminal| {
             terminal.line(&format!("h() {{ zle -F $1; {LOOP} }}"))?;
-            terminal.line("exec {fd}< <(while [[ ! -e go ]]; do :; done; print x)")?;
+            terminal.line("exec {fd}< <(while [[ ! -e go && -e $HOME ]]; do :; done; print x)")?;
             terminal.line("zle -F $fd h")?;
             terminal.typed("print Q:$((1+1))")?;
             std::fs::write(terminal.home.join("go"), "")?;
@@ -690,7 +706,7 @@ mod editor {
     #[test]
     fn an_interrupt_at_the_prompt_leaves_jobs_alone() {
         session(&[], |terminal| {
-            let job = "while [[ ! -e go ]]; do :; done; print D:$((1+1))";
+            let job = "while [[ ! -e go && -e $HOME ]]; do :; done; print D:$((1+1))";
             terminal.line(&format!("$SHELL_UNDER_TEST -fc '{job}' &"))?;
             terminal.line(&format!("exec {{fd}}< <({job})"))?;
             terminal.typed("print N:$((1+1))")?;
@@ -780,6 +796,9 @@ mod editor {
             std::thread::sleep(Duration::from_millis(600));
             terminal.key("\r")?;
             terminal.until("P:2")?;
+            terminal.line("jobs; print J:$((1+1))")?;
+            let text = terminal.until("J:2")?;
+            assert!(!text.contains("suspended"), "{text:?}");
             terminal.line("m() { zle -M m:$((1+1)) }; zle -N m; bindkey ^B m")?;
             for stop in [
                 "stty icanon echo susp ^Z </dev/tty; echo u\"\":p; sleep 60",
@@ -812,8 +831,8 @@ mod jobs {
 
     const SLEEP: &str = "/bin/sh -c 'echo u\"\":p; exec sleep 60'";
 
-    /// A command that waits for the file `go`.
-    const WAIT: &str = "/bin/sh -c 'echo u\"\":p; until [ -e go ]; do sleep 0.05; done'";
+    /// A command that waits for the file `go`, as long as the test runs.
+    const WAIT: &str = "/bin/sh -c 'echo u\"\":p; until [ -e go -o ! -e ~ ]; do sleep 0.05; done'";
 
     /// Reports whether these signals are ignored.
     const HIT: &str = "/bin/sh -c 'for s in HUP TERM USR1 PIPE INT; \
