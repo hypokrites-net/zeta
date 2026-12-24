@@ -937,3 +937,71 @@ fn a_failed_exec_names_the_program_without_its_control_characters() {
     assert!(message.contains("a^[]0;b^G"), "{message:?}");
     assert!(!message.contains('\x1b'), "{message:?}");
 }
+
+/// `local PATH=...` in a function makes a `PATH` that programs do not get.
+/// Commands are still looked for in it, by every kind of subshell too.
+#[test]
+fn commands_are_found_in_a_path_that_is_not_exported() {
+    let dir = tempdir().unwrap();
+    for (folder, says) in [("one", "first"), ("two", "second")] {
+        fs::create_dir(dir.path().join(folder)).unwrap();
+        #[cfg(windows)]
+        fs::write(
+            dir.path().join(folder).join("tool.cmd"),
+            format!("@echo {says}[%PATH%]\r\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tool = dir.path().join(folder).join("tool");
+            fs::write(&tool, format!("#!/bin/sh\necho \"{says}[$PATH]\"\n")).unwrap();
+            fs::set_permissions(tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let output = shell_command()
+        .current_dir(dir.path())
+        .args([
+            "-fc",
+            r#"
+            short() { local line; while read -r line; do print -r -- "$1 ${line%%\[*}"; done }
+            path=($PWD/one)
+            tool | short outer
+            inner() {
+                local PATH=$PWD/two:$PATH
+                tool | short local
+                PATH=$PWD/two:$PATH
+                tool | short assigned
+                print -r -- "$(tool)" | short substituted
+                ( tool; : ) | short subshell
+                tool > file & wait $!; short background < file
+                [[ $commands[tool] == */two/* ]] && print commands
+                PATH=$PWD/one tool | short prefix
+                tool | short again
+            }
+            inner
+            tool | short back
+            typeset +x PATH
+            tool | short unexported
+            [[ $(tool) != *$PWD* ]] && print absent
+            hidden() { local -h PATH=$PWD/two; tool | short hidden }
+            hidden
+            unset PATH
+            tool
+            print $?
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "outer first\nlocal second\nassigned second\nsubstituted second\nsubshell second\n\
+         background second\ncommands\nprefix first\nagain second\nback first\n\
+         unexported first\nabsent\nhidden first\n127\n",
+        "{output:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "zsh:25: command not found: tool\n"
+    );
+}

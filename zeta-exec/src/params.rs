@@ -1959,6 +1959,11 @@ impl Shell<'_> {
         } else {
             self.leave_environment(&storage);
         }
+        if storage == "PATH"
+            && let Some(p) = entry.parameter.as_ref().filter(|p| !p.exported)
+        {
+            self.environment.own_path = p.search_path();
+        }
         if let Some(v) = entry.parameter {
             self.update_scalar_aliases(&storage, &v);
             self.variables.put(storage.into_owned(), v);
@@ -2390,6 +2395,9 @@ impl Shell<'_> {
     }
     /// The parameter `name` is not exported, or no more.
     pub(super) fn leave_environment(&mut self, name: &str) {
+        if name == "PATH" {
+            self.environment.own_path = None;
+        }
         if let Some(variable) = self.environment.entry(name)
             && !self.is_anothers(name, variable)
         {
@@ -2398,6 +2406,13 @@ impl Shell<'_> {
     }
 
     pub(super) fn store_single(&mut self, name: &str, mut param: Parameter) -> Result<()> {
+        // Commands are looked for in the special `PATH`, exported or not, also
+        // while another parameter hides it.
+        let own_path = match name {
+            "PATH" if param.hide_special => self.environment.lookup_path().map(Into::into),
+            "PATH" if !param.exported => param.search_path(),
+            _ => None,
+        };
         if param.exported && !param.unset && matches!(param.data, Data::Scalar(_)) {
             let mut bytes = param.data.clone().scalar();
             match param.case {
@@ -2415,6 +2430,9 @@ impl Shell<'_> {
             self.environment.set(name, word::native(&bytes)?);
         } else {
             self.leave_environment(name);
+        }
+        if own_path.is_some() {
+            self.environment.own_path = own_path;
         }
         let auto_name = self.options.contains_id(opt!("autonamedirs"));
         if (auto_name || param.named_directory)
@@ -3876,6 +3894,23 @@ pub(super) fn declaration_word(bytes: &[u8]) -> Vec<u8> {
     out
 }
 impl Parameter {
+    /// Where commands are looked for, when this is `PATH`.
+    fn search_path(&self) -> Option<std::ffi::OsString> {
+        let Data::Scalar(value) = &self.data else {
+            return None;
+        };
+        #[cfg(windows)]
+        let value = {
+            let mut value = value.clone();
+            commands::normalize_path_list(&mut value);
+            value
+        };
+        #[cfg(windows)]
+        let value = &value;
+        (!self.unset && !self.hide_special)
+            .then(|| word::native(value).ok().map(Into::into))
+            .flatten()
+    }
     /// Whether this is a special parameter that `unset` left without a value.
     /// It is not listed, though it is special again once it is assigned.
     pub(super) fn is_unset_special(&self, name: &str) -> bool {

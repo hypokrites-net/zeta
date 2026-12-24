@@ -472,14 +472,14 @@ impl Clone for CommandTable {
 }
 impl Table {
     fn matches(&self, sh: &Shell<'_>) -> bool {
-        self.path.as_deref() == sh.environment.get("PATH")
+        self.path.as_deref() == sh.environment.lookup_path()
             && self.extensions.as_deref() == sh.environment.get("PATHEXT")
             && self.executables_only == sh.options.contains_id(opt!("hashexecutablesonly"))
     }
     fn new(sh: &Shell<'_>) -> Self {
         let mut seen = HashSet::new();
         let mut table = Self {
-            path: sh.environment.get("PATH").map(Into::into),
+            path: sh.environment.lookup_path().map(Into::into),
             extensions: sh.environment.get("PATHEXT").map(Into::into),
             executables_only: sh.options.contains_id(opt!("hashexecutablesonly")),
             ..Default::default()

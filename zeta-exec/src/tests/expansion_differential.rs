@@ -556,6 +556,9 @@ const CASES: &[Case] = &[
     ("x=ababa; printf \"<%s>\\n\" \"${(B)x:#a*}\"", 0, "<1>\n", ""),
     ("x=ababa; printf \"<%s>\\n\" \"${(E)x:#a*}\"", 0, "<6>\n", ""),
     ("x=ababa; printf \"<%s>\\n\" \"${(M)x:#a*}\"", 0, "<ababa>\n", ""),
+    // `:##` is `:#`: only the first of the two belongs to the pattern's place.
+    ("x=(ab cd '#x' '%y'); print -r -- \"${x[@]:##a*}\" / \"${(@M)x:##a*}\" / \"${x[@]:%%c*}\" / ${${:-abc}:##b}", 0, "cd #x %y / ab / ab #x %y / abc\n", ""),
+    ("setopt extendedglob; x=(ab '#x' '%y'); print -r -- \"${x[@]:#%*}\" / \"${x[@]:##\\#*}\"; print \"${x[@]:###x}\"", 1, "ab #x / ab %y\n", "zsh:1: bad pattern: #x\n"),
     ("x=ababa; printf \"<%s>\\n\" \"${(N)x:#a*}\"", 0, "<5>\n", ""),
     ("x=ababa; printf \"<%s>\\n\" \"${(R)x:#a*}\"", 0, "<>\n", ""),
     ("x=ababa; printf \"<%s>\\n\" \"${(SBI:2:)x:#a*}\"", 0, "<1>\n", ""),

@@ -38,8 +38,8 @@
 # list of suffixes available to the normal format style
 
 local MATCH MBEGIN MEND
-local desc tag range suffixes suffix suffixfmt pad pat='<->' partial=''
-local -a expl formats
+local desc tag range suffixes suffix suffixfmt pad sep pat='<->' partial=''
+local -a expl disp formats
 local -a default max min keep tags units
 local -i i
 local -A opts
@@ -74,13 +74,12 @@ elif [[ -prefix $~pat || $PREFIX = $~partial ]]; then
   zstyle -s ":completion:${curcontext}:unit-suffixes" format suffixfmt || \
       suffixfmt='%(d.%U.)%x%(d.%u.)%(r..|)'
   for ((i=0;i<$#;i++)); do
-    zformat -fq suffix "$suffixfmt" "x:${${argv[i+1]#:}%%:*}" \
-        "X:${${argv[i+1]#:}#*:}" "d:${#${argv[i+1]}[1]#:}" \
+    zformat -f suffix "$suffixfmt" "x:${${${argv[i+1]#:}%%:*}//\%/%%}" \
+        "X:${${${argv[i+1]#:}#*:}//\%/%%}" "d:${#${argv[i+1]}[1]#:}" \
 	i:i r:$(( $# - i - 1))
     suffixes+=$suffix
   done
-  # don't quote %x so we can pass formatting through
-  [[ -n $suffixes ]] && formats+=( %%x:$suffixes )
+  [[ -n $suffixes ]] && formats+=( x:$suffixes )
 
   _comp_mesg=yes
   _description -x $tag expl "$desc" $formats

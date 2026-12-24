@@ -4107,6 +4107,8 @@ impl Shell<'_> {
                 Data::Scalar(fields.concat())
             };
         } else if let Some(pat) = rest.strip_prefix(":#").or_else(|| rest.strip_prefix(":%")) {
+            // `:##` and `:%%` are the same: the whole element has to match.
+            let pat = pat.strip_prefix(&rest[1..2]).unwrap_or(pat);
             if !set && self.options.contains_id(opt!("nounset")) {
                 return Err(self.missing_parameter(name));
             }

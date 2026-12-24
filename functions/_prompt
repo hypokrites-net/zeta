@@ -1,6 +1,6 @@
 #compdef prompt
 
-_arguments -s -S : \
+_arguments -s \
   '-l[list themes]:*:' \
   '-c[show selected theme]:*:' \
   "-h[help]::prompt theme:($prompt_themes):*:" \

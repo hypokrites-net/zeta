@@ -82,6 +82,8 @@ pub use limits::limited_exec;
 #[cfg(target_os = "linux")]
 pub use platform::account;
 mod signals;
+#[cfg(windows)]
+mod stand_ins;
 mod temp;
 mod test_words;
 #[cfg(test)]
@@ -4392,6 +4394,12 @@ impl<'a> Shell<'a> {
                 String::from_utf8_lossy(name)
             ))),
             _ => {
+                #[cfg(windows)]
+                if precommand.is_none()
+                    && let Some(done) = self.stand_in(name, args, fds)
+                {
+                    return done.map(Stage::Finished);
+                }
                 *external = true;
                 let result = self.external(
                     name,

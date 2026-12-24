@@ -645,6 +645,8 @@ pub(crate) struct Environment {
     #[cfg(unix)]
     pub directory: Option<Arc<DirectoryAnchor>>,
     values: Arc<BTreeMap<OsString, (OsString, OsString)>>,
+    /// The shell's `PATH` when programs do not get it, or another one.
+    pub own_path: Option<OsString>,
     /// Bits of the signals that a command starts with as ignored.
     #[cfg(unix)]
     pub ignored_signals: u32,
@@ -684,6 +686,7 @@ impl Environment {
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn same_values(&self, other: &Self) -> bool {
         self.limits == other.limits
+            && self.own_path == other.own_path
             && (Arc::ptr_eq(&self.values, &other.values) || self.values == other.values)
     }
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -709,6 +712,7 @@ impl Environment {
             #[cfg(unix)]
             directory: None,
             values: Arc::new(Self::imported(env::vars_os())),
+            own_path: None,
             #[cfg(unix)]
             ignored_signals: 0,
             #[cfg(unix)]
@@ -790,8 +794,12 @@ impl Environment {
         let key = OsStr::new(name);
         self.values.get(key)
     }
+    /// The `PATH` that commands are looked for in.
+    pub(crate) fn lookup_path(&self) -> Option<&OsStr> {
+        self.own_path.as_deref().or_else(|| self.get("PATH"))
+    }
     pub(crate) fn search_path(&self) -> impl Iterator<Item = PathBuf> {
-        self.get("PATH")
+        self.lookup_path()
             .filter(|value| !value.is_empty())
             .into_iter()
             .flat_map(env::split_paths)
@@ -800,7 +808,11 @@ impl Environment {
         self.set_entry((name.into(), value.into()));
     }
     pub fn set_entry(&mut self, entry: (OsString, OsString)) {
-        Arc::make_mut(&mut self.values).insert(Self::key(&entry.0), entry);
+        let key = Self::key(&entry.0);
+        if key == "PATH" {
+            self.own_path = None;
+        }
+        Arc::make_mut(&mut self.values).insert(key, entry);
     }
     pub fn remove(&mut self, name: &str) {
         let key = Self::key(OsStr::new(name));
