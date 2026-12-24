@@ -90,6 +90,8 @@ const TRIED_FLAGS: &[Case] = &[
     ("for ((k = 0; k < 2; k++)); do p $(( n[(b - 5)] )); done", 0, "1 <10>\n1 <10>\n", "zsh:1: bad math expression: operand expected at end of string\nzsh:1: bad math expression: operand expected at end of string\n"),
     (r#"p "${h[(b - i++ )]}" $i"#, 0, "2 <> <3>\n", "zsh:1: bad math expression: operand expected at end of string\n"),
     ("h[(b - 5)]=9; p ${(k)h}", 0, "2 <(b - 5)> <k1>\n", "zsh:1: bad math expression: operand expected at end of string\n"),
+    ("h[(n:i++:)k2]=9; p ${(ok)h} $i", 0, "3 <k1> <k2> <4>\n", ""),
+    ("options[(n:i++:)rcquotes]=on; p $options[rcquotes] $i", 0, "2 <on> <4>\n", ""),
     (r#"p "${s[(b - 6)]}" "${nope[(b - 6)]}""#, 0, "2 <a> <>\n", "zsh:1: bad math expression: operand expected at end of string\nzsh:1: bad math expression: operand expected at end of string\n"),
     (r#"p "${a[(new ^^= 1e)]}""#, 1, "", "zsh:1: bad math expression: operator expected at `apples'\n"),
     (r#"p "${a[(nofunction(w) ? 1 : 2)]}""#, 1, "", "zsh:1: bad math expression: operator expected at `apples'\nzsh:1: unknown function: nofunction\n"),
@@ -205,6 +207,7 @@ const COUNTED: &[Case] = &[
 #[rustfmt::skip]
 const CHARACTERS: &[Case] = &[
     ("x=4294967396; p ${(#)x}", 0, "1 <d>\n", ""),
+    ("x=55361; p ${(#)x}", 0, "1 <A>\n", ""),
     ("x=-200; p ${(#)x} ${(X#)x}", 0, "2 <8> <8>\n", ""),
     ("x=55296; p ${(X#)x}", 1, "", "zsh:1: character not in range\n"),
     ("x=2147483648; p ${(X#)x}", 1, "", "zsh:1: character not in range\n"),
