@@ -1079,6 +1079,21 @@
 1|a
 1|done
 2|zsh:1: warning: 1 jobs SIGHUPed
+### zmodload zsh/zpty; trap 'print Z' ZERR; zpty x 'false; print a; false'; trap - ZERR; zpty -r x; zpty -r x; zpty -r x
+@unix
+= 2
+1|Z
+1|a
+1|Z
+### zmodload zsh/zpty; trap 'print D' DEBUG; zpty x 'print a; print b'; trap - DEBUG; zpty -r x; zpty -r x; zpty -r x; zpty -r x
+@unix
+= 2
+1|D
+1|D
+1|D
+1|a
+1|D
+1|b
 ### setopt monitor
 +++ { zselect -t 500 } &
 +++ jobs

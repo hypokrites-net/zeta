@@ -700,16 +700,18 @@ mod tests {
     }
 
     #[test]
-    fn a_standby_from_before_a_zerr_trap_is_retired() {
+    fn a_standby_from_before_a_kept_trap_is_retired() {
         let tmp = tempfile::tempdir().unwrap();
         let mut session =
             Interactive::with_io(tmp.path().into(), Descriptors::new(), false).unwrap();
         let sh = &mut session.shell;
-        let base = Baseline::capture(sh);
         let fds = Descriptors::new();
-        assert_eq!(sh.evaluate(b"trap : ZERR", "trap", &fds).unwrap(), 0);
-        assert!(!base.compatible(sh));
-        assert!(Baseline::capture(sh).compatible(sh));
+        for trap in [b"trap : ZERR", b"trap : DEBUG".as_slice()] {
+            let base = Baseline::capture(sh);
+            assert_eq!(sh.evaluate(trap, "trap", &fds).unwrap(), 0);
+            assert!(!base.compatible(sh));
+            assert!(Baseline::capture(sh).compatible(sh));
+        }
     }
 
     #[test]
@@ -1009,6 +1011,7 @@ mod tests {
             .evaluate(b"to_remove=x; value=old; f() { :; }", "test", &fds)
             .unwrap();
         parent.history.inject(&vec![b'x'; 16_384]);
+        parent.options.insert_id(opt!("monitor"));
         let mut child = parent.subshell(false);
         let base = Baseline::capture(parent);
         parent
@@ -1019,6 +1022,8 @@ mod tests {
             )
             .unwrap();
         parent.last_pid = 777;
+        parent.exiting = true;
+        crate::jobs::tests::Simulated::insert(&mut parent.jobs, 71, "other", None);
         assert!(
             base.state
                 .variables
@@ -1028,7 +1033,8 @@ mod tests {
         let job = base
             .job(
                 parent,
-                b"[[ -z $to_remove && $value = new && $2 = two && $! = 777 ]]",
+                b"[[ -z $to_remove && $value = new && $2 = two && $! = 777 \
+                    && $jobtexts[1] = other ]]",
             )
             .unwrap()
             .unwrap();
@@ -1048,6 +1054,7 @@ mod tests {
             0
         );
         assert_eq!(child.history.entries(), parent.history.entries());
+        assert!(child.exiting);
         parent
             .evaluate(b"alias -s txt=print", "test", &fds)
             .unwrap();

@@ -109,15 +109,12 @@ fn answer(case: &Case) -> (i32, String, String) {
         .recv_timeout(Duration::from_secs(60))
         .unwrap_or_else(|_| panic!("still running: {}", case.script))
         .unwrap();
+    let status = output.status.code();
     #[cfg(unix)]
-    let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
-    #[cfg(windows)]
-    let signal: Option<i32> = None;
+    let status = status
+        .or_else(|| std::os::unix::process::ExitStatusExt::signal(&output.status).map(|n| 128 + n));
     (
-        output
-            .status
-            .code()
-            .unwrap_or_else(|| 128 + signal.unwrap()),
+        status.unwrap(),
         String::from_utf8(output.stdout).unwrap(),
         String::from_utf8(output.stderr).unwrap(),
     )
@@ -204,4 +201,22 @@ fn subshells_answer_as_zsh_5_9_3() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Without a terminal a script has no jobs to end, whatever it has set. zsh
+/// refuses the option there and goes on in the same way.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_without_a_terminal_leaves_its_jobs_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new("setsid");
+    common::isolate(&mut command, home.path());
+    let output = command
+        .current_dir(home.path())
+        .args(["-w", env!("CARGO_BIN_EXE_zeta"), "-fc"])
+        .arg("setopt monitor; { sleep 0.3; print late >&2 } & exit 3")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "late\n");
 }
