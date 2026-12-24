@@ -171,12 +171,7 @@ fn open_exclusive(
             let Ok(file) = OpenOptions::new().write(true).open(path) else {
                 return Err(exists);
             };
-            let meta = file.metadata()?;
-            if meta.is_file() && !(allow_empty && meta.len() == 0) {
-                Err(exists)
-            } else {
-                Ok(file)
-            }
+            unprotected(file, allow_empty)?.ok_or(exists)
         }
         // Windows denies access to a directory before it says that it exists.
         #[cfg(windows)]
@@ -187,7 +182,19 @@ fn open_exclusive(
     }
 }
 
-fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<File>> {
+/// The file, unless NO_CLOBBER keeps it from being overwritten.
+fn unprotected(file: File, allow_empty: bool) -> io::Result<Option<File>> {
+    // Windows takes a pipe for a file.
+    let regular = platform::is_small_regular_file(&file, u64::MAX);
+    Ok((!regular || allow_empty && file.metadata()?.len() == 0).then_some(file))
+}
+
+fn open_target(
+    shell: &Shell<'_>,
+    operator: &str,
+    bytes: &[u8],
+    fds: &Descriptors,
+) -> Result<Arc<File>> {
     let mut opts = platform::FileOpen::default();
     match operator {
         "<" => opts.read = true,
@@ -215,14 +222,21 @@ fn open_target(shell: &Shell<'_>, operator: &str, bytes: &[u8]) -> Result<Arc<Fi
     if bytes.is_empty() {
         return Err(Fault::path("", io::ErrorKind::NotFound.into()));
     }
-    let path = word::file_path(&shell.cwd, word::native(bytes)?);
+    let native = word::native(bytes)?;
+    let path = word::file_path(&shell.place(), native);
     let exclusive =
         matches!(operator, ">" | ">&" | "&>") && !shell.options.contains_id(opt!("clobber"));
     let allow_empty = shell.options.contains_id(opt!("clobberempty"));
-    let file = if exclusive {
-        open_exclusive(&path, allow_empty, &shell.environment)
+    let file = if !exclusive {
+        shell.open_file(native, &path, &opts, fds)
+    } else if shell.named_descriptor(native, fds).is_some() {
+        opts.truncate = false;
+        shell
+            .open_file(native, &path, &opts, fds)
+            .and_then(|file| unprotected(file, allow_empty))
+            .and_then(|file| file.ok_or(io::ErrorKind::AlreadyExists.into()))
     } else {
-        opts.open(&path, &shell.environment)
+        open_exclusive(&path, allow_empty, &shell.environment)
     };
     Ok(Arc::new(file.map_err(|e| {
         let name = String::from_utf8_lossy(bytes);
@@ -471,7 +485,7 @@ impl Redirections {
                     ))));
                 }
                 for bytes in names {
-                    let file = open_target(shell, redir.operator, &bytes)?;
+                    let file = open_target(shell, redir.operator, &bytes, &self.fds)?;
                     #[cfg(windows)]
                     let file = if self.relay_append
                         && fd < 10
@@ -506,7 +520,7 @@ impl Redirections {
                 ">&" | "<&" if let Ok(from) = name.parse::<i32>() => self.duplicate(from)?,
                 ">&" => {
                     both = true;
-                    open_target(shell, redir.operator, &bytes)?
+                    open_target(shell, redir.operator, &bytes, &self.fds)?
                 }
                 op => return Err(Fault::unsupported(format!("redirection {op} {name}"))),
             }

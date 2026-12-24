@@ -186,7 +186,7 @@ impl Shell<'_> {
                 return Err(invalid("not enough arguments"));
             }
             args = rest;
-            let path = self.cwd.join(native(last)?);
+            let path = self.locate(native(last)?);
             let dir = if op.has('h') || op.has('n') {
                 path.symlink_metadata()
                     .is_ok_and(|m| m.is_dir() && !fpath::linked(&m))
@@ -203,7 +203,7 @@ impl Shell<'_> {
         let mut failed = false;
         for arg in args {
             let raw = native(arg)?;
-            let path = self.cwd.join(&raw);
+            let path = self.locate(&raw);
             let result = if let Some((target, dir)) = &dest {
                 let to = if *dir {
                     target.join(raw.file_name().ok_or_else(|| invalid("invalid source"))?)

@@ -1686,7 +1686,7 @@ impl Shell<'_> {
         if kind == '=' || spool_input {
             let (file, path) = if kind == '=' {
                 let prefix = self.get("TMPPREFIX").map(Data::scalar);
-                temp_prefix_file(&self.cwd, prefix.as_deref())?
+                temp_prefix_file(&self.place(), prefix.as_deref())?
             } else {
                 temp::named()?
             }
@@ -1988,7 +1988,7 @@ impl Shell<'_> {
                         && prefix != "."
                         && !prefix.contains(|c: char| c.is_whitespace() || "'\"`$".contains(c))
                         && tail.contains(['*', '?', '['])
-                        && (prefix.contains(['*', '?', '[']) || self.cwd.join(prefix).is_dir())
+                        && (prefix.contains(['*', '?', '[']) || self.locate(prefix).is_dir())
             });
         let mut fields = vec![Field::default()];
         // An ordinary array splits the word. Only fields before that split
@@ -3408,9 +3408,9 @@ impl Shell<'_> {
                     }),
                     "mapfile" => {
                         if (exists || direct_keys) && rest.len() == end {
-                            self.mapfile_exists(&key).then(Vec::new)
+                            self.mapfile_exists(&key, fds).then(Vec::new)
                         } else {
-                            self.mapfile_read(&key)
+                            self.mapfile_read(&key, fds)
                         }
                     }
                     "terminfo" => self.terminal_entry().get(&key).cloned(),
@@ -5117,7 +5117,7 @@ impl Shell<'_> {
             {
                 let key = self.association_key(index, fds)?;
                 match k {
-                    "mapfile" => self.mapfile_read(&key),
+                    "mapfile" => self.mapfile_read(&key, fds),
                     ".zle.sgr" => self.hlgroup_sgr(&key),
                     _ => self.hlgroup_esc(&key),
                 }

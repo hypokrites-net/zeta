@@ -169,7 +169,7 @@ pub(crate) use unix::lock_whole_file;
 #[cfg(unix)]
 pub(crate) use unix::{
     ShellTerminal, exit_continuation, fork_continuation, fork_substitution, has_input,
-    release_worker_descriptors, single_threaded, start_monitor, substitution_fd,
+    single_threaded, start_monitor, substitution_fd,
 };
 #[cfg(windows)]
 pub(crate) struct ShellTerminal;
@@ -520,7 +520,7 @@ impl Drop for ReadAhead<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FileOpen {
     pub read: bool,
     pub write: bool,
@@ -606,6 +606,9 @@ pub(crate) struct Environment {
     pub preferred_command: Option<PathBuf>,
     #[cfg(unix)]
     pub replace_process: bool,
+    /// The directory a program starts in, before the name of it.
+    #[cfg(unix)]
+    pub directory: Option<Arc<DirectoryAnchor>>,
     values: Arc<BTreeMap<OsString, (OsString, OsString)>>,
     #[cfg(unix)]
     pub ignore_interrupt: bool,
@@ -660,6 +663,8 @@ impl Environment {
             preferred_command: None,
             #[cfg(unix)]
             replace_process: false,
+            #[cfg(unix)]
+            directory: None,
             values: Arc::new(Self::imported(env::vars_os())),
             #[cfg(unix)]
             ignore_interrupt: false,
@@ -818,6 +823,54 @@ pub(crate) fn process_status(code: i32) -> i32 {
 pub(crate) fn inherited() -> io::Result<Descriptors> {
     os::inherited()
 }
+pub(crate) use os::mirror;
+pub use os::own_descriptors;
+#[cfg(unix)]
+pub(crate) use unix::descriptor_path;
+
+/// Open what an open descriptor leads to, for a name such as /dev/fd/3.
+pub(crate) fn reopen(
+    file: &File,
+    opts: &FileOpen,
+    environment: &Environment,
+    #[cfg(unix)] flags: i32,
+    #[cfg(windows)] _flags: u32,
+) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        unix::reopen(file, opts, environment, flags)
+    }
+    // Windows has no name to open it by.
+    #[cfg(windows)]
+    {
+        let _ = (opts, environment);
+        file.try_clone()
+    }
+}
+
+/// The directory that a program should start in cannot be entered.
+#[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) struct LostDirectory(io::Error);
+impl std::error::Error for LostDirectory {}
+impl std::fmt::Display for LostDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cannot enter the current directory: {}",
+            crate::system_text(&self.0)
+        )
+    }
+}
+
+/// This program's file, to start workers with. Without /proc the system still
+/// knows the name it was started by.
+pub(crate) fn own_program() -> Option<PathBuf> {
+    let exe = env::current_exe().ok();
+    #[cfg(target_os = "linux")]
+    let exe = exe.or_else(unix::started_as);
+    exe
+}
 
 pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
     // zsh cd is logical by default. Preserve the spelling of symlinks and
@@ -858,6 +911,14 @@ pub(crate) fn is_small_regular_file(file: &File, limit: u64) -> bool {
     }
     file.metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= limit)
+}
+
+pub(crate) fn is_open_directory(file: &File) -> bool {
+    #[cfg(windows)]
+    if !windows::is_disk_file(file) {
+        return false;
+    }
+    file.metadata().is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Launch an interactive executable using the same PTY backend as zpty.
@@ -1402,6 +1463,10 @@ impl DirectoryAnchor {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
+            // A directory can be entered without the right to list it.
+            #[cfg(target_os = "linux")]
+            options.custom_flags(libc::O_DIRECTORY | libc::O_PATH);
+            #[cfg(not(target_os = "linux"))]
             options.custom_flags(libc::O_DIRECTORY);
         }
         #[cfg(windows)]
@@ -1420,6 +1485,40 @@ impl DirectoryAnchor {
             Self::Moved(path) => Ok(path.clone()),
             Self::Open(file) => locate_open_directory(file),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn descriptor(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        match self {
+            #[cfg(test)]
+            Self::Moved(_) => None,
+            Self::Open(file) => Some(file.as_raw_fd()),
+        }
+    }
+
+    /// A path to the directory when `name`, by which it was entered, no longer
+    /// leads there: another program renamed or removed it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn moved_from(&self, name: &Path) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let place = self.locate().ok()?;
+        if place == name {
+            return None;
+        }
+        let fd = self.descriptor()?;
+        let itself = PathBuf::from(format!("/proc/{}/fd/{fd}", std::process::id()));
+        let identity = |path: &Path| path.metadata().ok().map(|m| (m.dev(), m.ino()));
+        let directory = identity(&itself)?;
+        if identity(name) == Some(directory) {
+            return None;
+        }
+        // A removed directory has no name, but can still be looked at.
+        Some(if identity(&place) == Some(directory) {
+            place
+        } else {
+            itself
+        })
     }
 }
 

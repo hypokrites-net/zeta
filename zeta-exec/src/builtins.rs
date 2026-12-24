@@ -1,6 +1,9 @@
 // Core builtins follow zsh Src/builtin.c. Paul Falstad's notice applies.
 // See LICENSE.md.
 use super::*;
+use open_file::descriptor_number;
+#[cfg(unix)]
+use open_file::standard_descriptor;
 use params::Numeric;
 #[cfg(unix)]
 use std::path::Path;
@@ -108,15 +111,6 @@ impl ConditionFile<'_> {
             }
             Self::Missing => Err(io::ErrorKind::NotFound.into()),
         }
-    }
-}
-
-fn standard_descriptor(path: &[u8]) -> Option<i32> {
-    match path {
-        b"/dev/stdin" => Some(0),
-        b"/dev/stdout" => Some(1),
-        b"/dev/stderr" => Some(2),
-        _ => None,
     }
 }
 
@@ -1593,7 +1587,7 @@ impl Shell<'_> {
                     .key
                     .ok_or_else(|| Fault::error("bad [key]=value syntax for associative array"))?;
                 if name == "mapfile" {
-                    self.mapfile_write(&key, &item.value, add)?;
+                    self.mapfile_write(&key, &item.value, add, fds)?;
                 } else {
                     let entry = self.hlgroups.entry(key).or_default();
                     if !add {
@@ -3771,7 +3765,11 @@ impl Shell<'_> {
         }
         self.dir_stack = Shared::new(stack);
         self.environment.set("PWD", path.as_os_str());
-        self.cwd_anchor = platform::DirectoryAnchor::open(&path).map(Arc::new);
+        let anchor = platform::DirectoryAnchor::open(&path).map(Arc::new);
+        // `cd .` stays in a directory that is gone.
+        if anchor.is_some() || path != self.cwd {
+            self.cwd_anchor = anchor;
+        }
         let old = std::mem::replace(&mut self.cwd, path);
         self.environment.set("OLDPWD", old.as_os_str());
 
@@ -3987,7 +3985,7 @@ impl Shell<'_> {
             Id::Pwd => {
                 let (physical, _, _, _) = self.directory_flags(args, false);
                 let path = if physical {
-                    platform::physical_directory(&self.cwd)?
+                    platform::physical_directory(&self.place())?
                 } else {
                     self.cwd.clone()
                 };
@@ -4176,7 +4174,7 @@ impl Shell<'_> {
                     });
                 };
                 let native = word::native(file)?;
-                let direct = word::file_path(&self.cwd, native);
+                let direct = word::file_path(&self.place(), native);
                 let operand = std::path::Path::new(native);
                 let explicit = operand.file_name() != Some(native)
                     && !["", ".", ".."].iter().any(|name| native == *name);
@@ -4210,7 +4208,7 @@ impl Shell<'_> {
                         .environment
                         .search_path()
                         .map(|p| {
-                            let file = self.cwd.join(&p).join(native);
+                            let file = self.locate(&p).join(native);
                             (p, file)
                         })
                         .find(|(_, file)| file.is_file())
@@ -4222,14 +4220,14 @@ impl Shell<'_> {
                     found
                 };
                 // zsh reads a directory as an empty file.
-                if compiled.is_none() && path.is_dir() {
+                if compiled.is_none() && self.is_directory(native, &path, fds) {
                     return Ok(0);
                 }
                 let label = label(element.as_deref());
                 let code = if compiled.is_some() {
                     ScriptText::new(Vec::new())
                 } else {
-                    std::fs::File::open(&path)
+                    self.open_to_read(native, &path, fds)
                         .and_then(ScriptText::open)
                         .map_err(|e| Fault::path(&path.to_string_lossy(), e))?
                 };
@@ -4412,14 +4410,14 @@ impl Shell<'_> {
             let mut environment = self.environment.clone();
             environment.path_dirs = self.options.contains_id(opt!("pathdirs"));
             if all {
-                for path in platform::paths(word::native(arg)?, &self.cwd, &environment) {
+                for path in platform::paths(word::native(arg)?, &self.place(), &environment) {
                     if path.is_file() && platform::executable(&path, &environment) {
                         matches.push(("command", Some(word::directory_bytes(&path))));
                     }
                 }
             } else if matches.is_empty()
                 && let Some(p) = if external && !default_path {
-                    platform::find_executable(word::native(arg)?, &self.cwd, &environment)
+                    platform::find_executable(word::native(arg)?, &self.place(), &environment)
                 } else {
                     self.find_command(word::native(arg)?, default_path)
                 }
@@ -6050,34 +6048,14 @@ impl Shell<'_> {
         value: &[u8],
         fds: &'a Descriptors,
     ) -> Result<ConditionFile<'a>> {
-        let descriptor = standard_descriptor(value).or_else(|| {
-            let number = std::str::from_utf8(value.strip_prefix(b"/dev/fd/")?).ok()?;
-            if !number.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            number.parse().ok()
-        });
-        if let Some(fd) = descriptor {
-            let file = match fds.get(&fd) {
-                Some(entry) => entry.as_deref(),
-                #[cfg(unix)]
-                // Process substitution owns these descriptors until the command ends.
-                None => {
-                    use std::os::fd::AsRawFd;
-                    self.substitution_pipes
-                        .iter()
-                        .find(|file| file.as_raw_fd() == fd)
-                        .map(Arc::as_ref)
-                }
-                #[cfg(windows)]
-                None => None,
-            };
+        if let Some(fd) = descriptor_number(value) {
+            let file = self.descriptor(fd, fds);
             return Ok(file.map_or(ConditionFile::Missing, ConditionFile::Descriptor));
         }
         if value.is_empty() {
             return Ok(ConditionFile::Missing);
         }
-        Ok(ConditionFile::Path(self.cwd.join(word::native(value)?)))
+        Ok(ConditionFile::Path(self.locate(word::native(value)?)))
     }
 
     fn test_atom(

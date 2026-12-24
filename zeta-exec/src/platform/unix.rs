@@ -193,35 +193,57 @@ pub(crate) fn locale_info(env: &Environment) -> BTreeMap<Vec<u8>, Vec<u8>> {
     result
 }
 
+mod standard;
+pub(crate) use standard::mirror;
+pub use standard::own_descriptors;
+
+const DESCRIPTOR_DIRECTORY: &str = "/proc/self/fd";
+
 fn open_descriptors() -> io::Result<Vec<i32>> {
-    let mut open = Vec::new();
-    for entry in std::fs::read_dir("/proc/self/fd")? {
-        if let Some(fd) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-        {
-            open.push(fd);
-        }
-    }
-    Ok(open)
+    Ok(descriptors_in(Path::new(DESCRIPTOR_DIRECTORY)))
+}
+
+/// The open descriptors of this process, which `directory` lists. A system
+/// where /proc is not mounted is asked for each number.
+fn descriptors_in(directory: &Path) -> Vec<i32> {
+    let listed = std::fs::read_dir(directory).and_then(|entries| {
+        entries
+            .map(|entry| Ok(entry?.file_name().to_str().and_then(|s| s.parse().ok())))
+            .filter_map(io::Result::transpose)
+            .collect()
+    });
+    listed.unwrap_or_else(|_| {
+        const MOST: libc::c_long = 4096;
+        // SAFETY: neither call takes a pointer. F_GETFD fails for a number
+        // that is not open.
+        let limit = match unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } {
+            ..=0 => MOST,
+            limit => limit.min(MOST),
+        };
+        (0..limit as i32)
+            .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0)
+            .collect()
+    })
 }
 
 pub(super) fn inherited() -> io::Result<Descriptors> {
-    let mut table = Descriptors::new();
-    // Ignore CLOEXEC handles belonging to the interpreter (including read_dir).
-    for fd in open_descriptors()? {
-        // SAFETY: fcntl returns EBADF if a descriptor is no longer live.
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
-            continue;
+    standard::table(open_descriptors()?)
+}
+
+/// The name this program was started by, from the start of the process on.
+#[cfg(target_os = "linux")]
+pub(super) fn started_as() -> Option<PathBuf> {
+    // SAFETY: AT_EXECFN is a C string that lives as long as the process.
+    let name = unsafe {
+        let name = libc::getauxval(libc::AT_EXECFN) as *const libc::c_char;
+        if name.is_null() {
+            return None;
         }
-        let copy = duplicate(fd, 3)?;
-        table.insert(fd, Some(Arc::new(copy.into())));
-    }
-    for fd in 0..3 {
-        table.entry(fd).or_insert(None);
-    }
-    Ok(table)
+        CStr::from_ptr(name)
+    };
+    let path = Path::new(OsStr::from_bytes(name.to_bytes()));
+    let path = std::path::absolute(path).ok()?;
+    path.is_file().then_some(path)
 }
 
 fn duplicate(fd: i32, min: i32) -> io::Result<OwnedFd> {
@@ -242,14 +264,32 @@ pub(crate) fn substitution_fd(file: &File, descriptors: &Descriptors) -> io::Res
     duplicate(file.as_raw_fd(), min.max(10)).map(File::from)
 }
 
-// Only the private CLI worker owns these raw, inherited descriptor numbers.
-// The table already holds independent CLOEXEC duplicates of all of them.
-pub(crate) fn release_worker_descriptors(table: &Descriptors) {
-    for (&fd, _) in table.range(3..) {
-        unsafe {
-            libc::close(fd);
-        }
-    }
+/// A path to the file that is open as `file`, in this process.
+pub(crate) fn descriptor_path(file: &File) -> PathBuf {
+    let directory = if cfg!(target_os = "linux") {
+        DESCRIPTOR_DIRECTORY
+    } else {
+        "/dev/fd"
+    };
+    format!("{directory}/{}", file.as_raw_fd()).into()
+}
+
+/// Open the file of `file` again: with its own position, and truncated if
+/// `opts` say so, as opening /dev/fd/N does.
+pub(super) fn reopen(
+    file: &File,
+    opts: &FileOpen,
+    environment: &Environment,
+    flags: i32,
+) -> io::Result<File> {
+    // It exists: neither a mode nor the mask counts.
+    let opts = FileOpen {
+        create: false,
+        exclusive: false,
+        mode: None,
+        ..*opts
+    };
+    opts.open_with_flags(&descriptor_path(file), environment, flags)
 }
 
 pub(crate) fn pipe() -> io::Result<(File, File)> {
@@ -595,6 +635,162 @@ pub(super) fn spawn(
     run(None)
 }
 
+/// The directory a child starts in: the one the shell has open, whatever its
+/// name is by now, and only without one the name.
+struct Directory {
+    anchor: Option<Arc<DirectoryAnchor>>,
+    path: CString,
+}
+
+impl Directory {
+    fn descriptor(&self) -> Option<i32> {
+        self.anchor.as_ref()?.descriptor()
+    }
+
+    /// Enter it. Safe after fork.
+    fn enter(&self) -> i32 {
+        // SAFETY: the anchor keeps the descriptor open, and path ends in NUL.
+        unsafe {
+            match self.descriptor() {
+                Some(fd) => libc::fchdir(fd),
+                None => libc::chdir(self.path.as_ptr()),
+            }
+        }
+    }
+
+    /// What keeps a child from entering it.
+    fn lost(&self) -> Option<io::Error> {
+        let (at, path) = match self.descriptor() {
+            Some(fd) => (fd, c"."),
+            None => (libc::AT_FDCWD, self.path.as_c_str()),
+        };
+        // SAFETY: path ends in NUL and lives through the call.
+        if unsafe { libc::faccessat(at, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } == 0 {
+            return None;
+        }
+        Some(io::Error::other(LostDirectory(io::Error::last_os_error())))
+    }
+}
+
+/// How the descriptors of a table get their numbers in a child, in an order
+/// in which no number is overwritten while another one still needs it.
+struct Remaps {
+    /// Target and source. A target without a source is closed.
+    steps: Vec<(i32, Option<i32>)>,
+    /// Descriptors that trade places need one copy for each ring.
+    _copies: Vec<OwnedFd>,
+}
+
+impl Remaps {
+    fn plan(fds: &Descriptors) -> io::Result<Self> {
+        let raw = |file: &Option<Arc<File>>| file.as_ref().map(|file| file.as_raw_fd());
+        let mut steps = Vec::with_capacity(fds.len());
+        let mut waiting = BTreeMap::new();
+        // How many targets still need the file that is at a number now.
+        let mut needed = BTreeMap::<i32, usize>::new();
+        for (&to, file) in fds {
+            let from = raw(file);
+            if from == Some(to) {
+                steps.push((to, from));
+                continue;
+            }
+            waiting.insert(to, from);
+            // A number that keeps its file can be read at any time.
+            if let Some(from) = from
+                && fds.get(&from).is_some_and(|file| raw(file) != Some(from))
+            {
+                *needed.entry(from).or_default() += 1;
+            }
+        }
+        let mut copies = Vec::new();
+        let mut free: Vec<_> = waiting
+            .keys()
+            .copied()
+            .filter(|to| !needed.contains_key(to))
+            .collect();
+        loop {
+            while let Some(to) = free.pop() {
+                let from = waiting.remove(&to).flatten();
+                steps.push((to, from));
+                if let Some(from) = from
+                    && let Some(count) = needed.get_mut(&from)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        needed.remove(&from);
+                        free.push(from);
+                    }
+                }
+            }
+            // What is left goes round. Move one of them out of the way.
+            let Some((&to, _)) = waiting.first_key_value() else {
+                break;
+            };
+            let copy = duplicate_beside(to, fds)?;
+            for from in waiting.values_mut().filter(|from| **from == Some(to)) {
+                *from = Some(copy.as_raw_fd());
+            }
+            copies.push(copy);
+            needed.remove(&to);
+            free.push(to);
+        }
+        Ok(Self {
+            steps,
+            _copies: copies,
+        })
+    }
+
+    /// Whether posix_spawn refuses the numbers: one that was handed on from a
+    /// time with a higher limit can still be kept and closed.
+    #[cfg(target_os = "linux")]
+    fn beyond_limit(&self) -> bool {
+        // SAFETY: the call takes a constant.
+        let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        limit > 0
+            && self.steps.iter().any(|&(to, from)| {
+                libc::c_long::from(to) >= limit && from.is_none_or(|from| from == to)
+            })
+    }
+
+    /// Give this process the numbers. Safe after fork.
+    fn apply(&self) -> i32 {
+        for &(to, from) in &self.steps {
+            // SAFETY: the calls take numbers only.
+            unsafe {
+                match from {
+                    None => {
+                        libc::close(to);
+                    }
+                    // dup2 would leave its close-on-exec flag.
+                    Some(from) if from == to => {
+                        if libc::fcntl(to, libc::F_SETFD, 0) < 0 {
+                            return -1;
+                        }
+                    }
+                    Some(from) => {
+                        if libc::dup2(from, to) < 0 {
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+}
+
+/// A copy of `fd` at a number that `fds` does not name.
+fn duplicate_beside(fd: i32, fds: &Descriptors) -> io::Result<OwnedFd> {
+    let mut min = 3;
+    loop {
+        let copy = duplicate(fd, min)?;
+        if !fds.contains_key(&copy.as_raw_fd()) {
+            return Ok(copy);
+        }
+        min = copy.as_raw_fd() + 1;
+    }
+}
+
 const CHILD_DEFAULT_SIGNALS: [i32; 7] = [
     libc::SIGPIPE,
     libc::SIGINT,
@@ -630,12 +826,15 @@ fn spawn_child(
     };
     let replace_process = environment.replace_process;
     let lower_priority = environment.lower_priority;
+    let directory = Directory {
+        anchor: environment.directory.clone(),
+        path: cstr(cwd.as_os_str())?,
+    };
     let path = cstr(path.as_os_str())?;
     let environment: Vec<_> = environment
         .entries()
         .map(|entry| cstr(&entry))
         .collect::<io::Result<_>>()?;
-    let cwd = cstr(cwd.as_os_str())?;
     let argv = std::iter::once(name)
         .chain(args.iter().copied())
         .map(cstr)
@@ -660,31 +859,14 @@ fn spawn_child(
             libc::execve(path.as_ptr(), av.as_ptr().cast(), envp.as_ptr().cast());
         }
     };
-    // Both launchers use the same argv, environment and snapshot of the source fds.
-    let min = fds
-        .keys()
-        .next_back()
-        .copied()
-        .unwrap_or(2)
-        .max(2)
-        .checked_add(1)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut sources = Vec::new();
-    for (&fd, file) in fds {
-        sources.push((
-            fd,
-            file.as_ref()
-                .map(|file| duplicate(file.as_raw_fd(), min))
-                .transpose()?,
-        ));
-    }
+    // Both launchers use the same argv, environment and order of the remaps.
+    let remaps = Remaps::plan(fds)?;
     if replace_process {
-        // All source descriptors are owned CLOEXEC duplicates above every target.
         // After the first remap the interpreter's File objects may alias a
         // target number. Only execve or _exit may follow that point.
         unsafe {
-            if libc::chdir(cwd.as_ptr()) < 0 {
-                return Err(io::Error::last_os_error());
+            if directory.enter() < 0 {
+                return Err(directory.lost().unwrap_or_else(io::Error::last_os_error));
             }
             if let Some(mask) = _fallback_mask {
                 libc::umask(mask as libc::mode_t);
@@ -694,14 +876,8 @@ fn spawn_child(
                     libc::signal(sig, if ignore { libc::SIG_IGN } else { libc::SIG_DFL });
                 }
             }
-            for (fd, copy) in &sources {
-                if let Some(copy) = copy {
-                    if libc::dup2(copy.as_raw_fd(), *fd) < 0 {
-                        libc::_exit(126);
-                    }
-                } else {
-                    libc::close(*fd);
-                }
+            if remaps.apply() < 0 {
+                libc::_exit(126);
             }
             exec();
             let mut error = io::Error::last_os_error();
@@ -720,6 +896,7 @@ fn spawn_child(
     #[cfg(target_os = "linux")]
     if _fallback_mask.is_some()
         || lower_priority
+        || remaps.beyond_limit()
         || (1..32)
             .any(|sig| disposition(sig) == Some(true) && !signal_is_ignored(sig).unwrap_or(false))
     {
@@ -728,9 +905,9 @@ fn spawn_child(
             return Err(probe(_fallback_mask));
         }
         return mask::spawn_in_child(
-            &cwd,
-            &sources,
-            min,
+            &directory,
+            &remaps,
+            fds,
             launch,
             _fallback_mask,
             disposition,
@@ -749,20 +926,17 @@ fn spawn_child(
         let mut raw = MaybeUninit::uninit();
         check(libc::posix_spawn_file_actions_init(raw.as_mut_ptr()))?;
         let mut actions = Actions(raw.assume_init());
-        check(libc::posix_spawn_file_actions_addchdir_np(
-            &mut actions.0,
-            cwd.as_ptr(),
-        ))?;
-        for (fd, copy) in &sources {
-            if let Some(copy) = copy {
-                check(libc::posix_spawn_file_actions_adddup2(
-                    &mut actions.0,
-                    copy.as_raw_fd(),
-                    *fd,
-                ))?;
-            } else {
-                check(libc::posix_spawn_file_actions_addclose(&mut actions.0, *fd))?;
+        check(match directory.descriptor() {
+            Some(fd) => libc::posix_spawn_file_actions_addfchdir_np(&mut actions.0, fd),
+            None => {
+                libc::posix_spawn_file_actions_addchdir_np(&mut actions.0, directory.path.as_ptr())
             }
+        })?;
+        for &(to, from) in &remaps.steps {
+            check(match from {
+                Some(from) => libc::posix_spawn_file_actions_adddup2(&mut actions.0, from, to),
+                None => libc::posix_spawn_file_actions_addclose(&mut actions.0, to),
+            })?;
         }
         if let Launch::Pty(pty) = launch {
             check(libc::posix_spawn_file_actions_addopen(
@@ -824,6 +998,11 @@ fn spawn_child(
             && let Some(path) = cmd.retry_path(errno)
         {
             errno = launch(path, av);
+        }
+        if errno != 0
+            && let Some(lost) = directory.lost()
+        {
+            return Err(lost);
         }
         check(errno)?;
         Ok(Child(pid))
@@ -914,6 +1093,7 @@ pub(crate) fn fork_substitution(
     output: &Descriptors,
     pipes: &[Arc<File>],
     group: bool,
+    directory: Option<&DirectoryAnchor>,
     run: impl FnOnce(BlockedSignals, &Descriptors) -> i32,
 ) -> io::Result<(Child, File)> {
     // A logical redirection must never overwrite a live /dev/fd path.
@@ -951,6 +1131,12 @@ pub(crate) fn fork_substitution(
             }
         }
         let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            standard::unmirror();
+            // The sweep takes the shell's own descriptor of the directory. This
+            // process can stand in it, and `run` opens it again from there.
+            if let Some(fd) = directory.and_then(DirectoryAnchor::descriptor) {
+                unsafe { libc::fchdir(fd) };
+            }
             let isolate = || unsafe { substitution_fds(output, pipes, open_descriptors) };
             #[cfg(feature = "trace-keys")]
             let isolate = || crate::keytrace::isolate_fork(isolate);
@@ -1127,32 +1313,12 @@ fn find_user(
         *mut *mut libc::passwd,
     ) -> libc::c_int,
 ) -> io::Result<Option<User>> {
-    let mut buf = vec![0; 1024];
-    loop {
-        let mut entry = MaybeUninit::<libc::passwd>::uninit();
-        let mut found = ptr::null_mut();
-        let rc = find(entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut found);
-        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if found.is_null() {
-            // Some systems have an error for a user that does not exist.
-            return match rc {
-                0 | libc::ENOENT | libc::ESRCH => Ok(None),
-                rc => Err(io::Error::from_raw_os_error(rc)),
-            };
-        }
-        // SAFETY: on success found points to entry, whose name lies in buf.
-        // Both are copied while they live.
-        return Ok(Some(unsafe {
-            User {
-                name: CStr::from_ptr((*found).pw_name).to_bytes().to_vec(),
-                uid: (*found).pw_uid,
-                gid: (*found).pw_gid,
-            }
-        }));
-    }
+    find_record(find, |user: &libc::passwd| User {
+        // SAFETY: the record is found, so the name is a C string.
+        name: unsafe { CStr::from_ptr(user.pw_name) }.to_bytes().to_vec(),
+        uid: user.pw_uid,
+        gid: user.pw_gid,
+    })
 }
 // SAFETY of the calls below: they read and change this process's credentials
 // only, and libc carries a change to every thread. The pointers are to locals.
@@ -1280,108 +1446,89 @@ pub(crate) fn sync_files() {
     unsafe { libc::sync() }
 }
 
-pub(crate) fn primary_group(uid: u32) -> Option<u32> {
-    let mut buf = vec![0; 8192];
-    let mut entry = MaybeUninit::uninit();
-    let mut p = ptr::null_mut();
-    // SAFETY: the entry and scratch space live through the lookup. Only read
-    // the initialized record on success.
-    unsafe {
-        let rc = libc::getpwuid_r(uid, entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut p);
-        (rc == 0 && !p.is_null()).then(|| entry.assume_init().pw_gid)
+/// Look a user or a group up with one of the reentrant calls, which `find`
+/// makes with its key and the arguments it is given. The buffer grows until
+/// the record fits: a group lists all of its members.
+fn find_record<T, R>(
+    find: impl Fn(*mut T, *mut libc::c_char, libc::size_t, *mut *mut T) -> libc::c_int,
+    read: impl FnOnce(&T) -> R,
+) -> io::Result<Option<R>> {
+    const MOST: usize = 16 * 1024 * 1024;
+    let mut buf = vec![0; 1024];
+    loop {
+        let mut entry = MaybeUninit::<T>::uninit();
+        let mut found = ptr::null_mut();
+        let rc = find(entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut found);
+        if rc == libc::EINTR {
+            continue;
+        }
+        if rc == libc::ERANGE && buf.len() < MOST {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if found.is_null() {
+            // Some systems have an error for a user that does not exist.
+            return match rc {
+                0 | libc::ENOENT | libc::ESRCH => Ok(None),
+                rc => Err(io::Error::from_raw_os_error(rc)),
+            };
+        }
+        // SAFETY: on success found points to entry, whose strings lie in buf.
+        // Both live while `read` copies what it needs.
+        return Ok(Some(read(unsafe { &*found })));
     }
+}
+
+pub(crate) fn primary_group(uid: u32) -> Option<u32> {
+    // SAFETY: find_record gives the call valid pointers.
+    find_record(
+        |entry, buf, len, found| unsafe { libc::getpwuid_r(uid, entry, buf, len, found) },
+        |user: &libc::passwd| user.pw_gid,
+    )
+    .ok()?
 }
 
 pub(crate) fn identity_name(name: &[u8], group: bool) -> Option<u32> {
     let name = CString::new(name).ok()?;
-    let mut buf = vec![0; 8192];
-    unsafe {
-        if group {
-            let mut entry = MaybeUninit::uninit();
-            let mut p = ptr::null_mut();
-            let rc = libc::getgrnam_r(
-                name.as_ptr(),
-                entry.as_mut_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut p,
-            );
-            (rc == 0 && !p.is_null()).then(|| entry.assume_init().gr_gid)
-        } else {
-            let mut entry = MaybeUninit::uninit();
-            let mut p = ptr::null_mut();
-            let rc = libc::getpwnam_r(
-                name.as_ptr(),
-                entry.as_mut_ptr(),
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut p,
-            );
-            (rc == 0 && !p.is_null()).then(|| entry.assume_init().pw_uid)
-        }
+    let name = name.as_ptr();
+    // SAFETY: the name ends in NUL, and find_record gives valid pointers.
+    if group {
+        find_record(
+            |entry, buf, len, found| unsafe { libc::getgrnam_r(name, entry, buf, len, found) },
+            |group: &libc::group| group.gr_gid,
+        )
+    } else {
+        find_record(
+            |entry, buf, len, found| unsafe { libc::getpwnam_r(name, entry, buf, len, found) },
+            |user: &libc::passwd| user.pw_uid,
+        )
     }
+    .ok()?
 }
 pub(crate) fn id_name(id: u32, group: bool) -> Option<String> {
-    let mut buf = vec![0; 1024];
-    loop {
-        if group {
-            let mut entry = MaybeUninit::<libc::group>::uninit();
-            let mut found = ptr::null_mut();
-            // SAFETY: all pointers remain valid for getgrgid_r; gr_name points
-            // into buf on success and is copied before returning.
-            let rc = unsafe {
-                libc::getgrgid_r(
-                    id,
-                    entry.as_mut_ptr(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut found,
-                )
-            };
-            if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
-                buf.resize(buf.len() * 2, 0);
-                continue;
-            }
-            if rc != 0 || found.is_null() {
-                return None;
-            }
-            let name = unsafe { (*found).gr_name };
-            return (!name.is_null()).then(|| {
-                unsafe { CStr::from_ptr(name) }
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        } else {
-            let mut entry = MaybeUninit::<libc::passwd>::uninit();
-            let mut found = ptr::null_mut();
-            // SAFETY: all pointers remain valid for getpwuid_r; pw_name points
-            // into buf on success and is copied before returning.
-            let rc = unsafe {
-                libc::getpwuid_r(
-                    id,
-                    entry.as_mut_ptr(),
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut found,
-                )
-            };
-            if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
-                buf.resize(buf.len() * 2, 0);
-                continue;
-            }
-            if rc != 0 || found.is_null() {
-                return None;
-            }
-            let name = unsafe { (*found).pw_name };
-            return (!name.is_null()).then(|| {
-                unsafe { CStr::from_ptr(name) }
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        }
+    let text = |name: *const libc::c_char| {
+        // SAFETY: the name of a found record is a C string or null.
+        (!name.is_null()).then(|| {
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
+    // SAFETY: find_record gives the calls valid pointers.
+    if group {
+        find_record(
+            |entry, buf, len, found| unsafe { libc::getgrgid_r(id, entry, buf, len, found) },
+            |group: &libc::group| text(group.gr_name),
+        )
+    } else {
+        find_record(
+            |entry, buf, len, found| unsafe { libc::getpwuid_r(id, entry, buf, len, found) },
+            |user: &libc::passwd| text(user.pw_name),
+        )
     }
+    .ok()??
 }
-#[cfg(target_os = "linux")]
+
 pub(crate) fn get_limit(id: u32) -> io::Result<[u64; 2]> {
     let mut limit = MaybeUninit::uninit();
     // SAFETY: getrlimit fills the structure on success.
@@ -2063,34 +2210,13 @@ fn group_names_include_the_effective_group() {
 
 pub(super) fn user_home(name: &[u8]) -> Option<Vec<u8>> {
     let name = CString::new(name).ok()?;
-    let mut buffer = vec![0; 1024];
-    loop {
-        let mut entry = MaybeUninit::<libc::passwd>::uninit();
-        let mut found = ptr::null_mut();
-        // SAFETY: all pointers are valid for this call. pw_dir points into buffer
-        // on success and is copied before the buffer goes out of scope.
-        let rc = unsafe {
-            libc::getpwnam_r(
-                name.as_ptr(),
-                entry.as_mut_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &mut found,
-            )
-        };
-        if rc == libc::ERANGE && buffer.len() < 1024 * 1024 {
-            buffer.resize(buffer.len() * 2, 0);
-            continue;
-        }
-        if rc != 0 || found.is_null() {
-            return None;
-        }
-        return Some(
-            unsafe { std::ffi::CStr::from_ptr((*found).pw_dir) }
-                .to_bytes()
-                .into(),
-        );
-    }
+    let name = name.as_ptr();
+    // SAFETY: the name ends in NUL, and the record is found when it is read.
+    find_record(
+        |entry, buf, len, found| unsafe { libc::getpwnam_r(name, entry, buf, len, found) },
+        |user: &libc::passwd| unsafe { CStr::from_ptr(user.pw_dir) }.to_bytes().into(),
+    )
+    .ok()?
 }
 
 pub(crate) fn read_event(
@@ -2366,3 +2492,7 @@ pub(crate) fn xattr_list(path: &Path, follow: bool) -> io::Result<Vec<String>> {
         .map(|name| String::from_utf8_lossy(name).into_owned())
         .collect())
 }
+
+#[cfg(test)]
+#[path = "../tests/unix_descriptors.rs"]
+mod descriptor_tests;

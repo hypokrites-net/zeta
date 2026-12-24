@@ -3247,7 +3247,7 @@ impl Shell<'_> {
                 }
                 let key = self.association_key(index.strip_prefix("(e)").unwrap_or(index), fds)?;
                 if name == "mapfile" {
-                    return self.mapfile_write(&key, &data.scalar(), append);
+                    return self.mapfile_write(&key, &data.scalar(), append, fds);
                 }
                 let entry = self.hlgroups.entry(key).or_default();
                 if !append {
@@ -3264,7 +3264,7 @@ impl Shell<'_> {
             }
             if name == "mapfile" {
                 for pair in pairs.as_chunks::<2>().0 {
-                    self.mapfile_write(&pair[0], &pair[1], false)?;
+                    self.mapfile_write(&pair[0], &pair[1], false, fds)?;
                 }
             } else {
                 if !append {

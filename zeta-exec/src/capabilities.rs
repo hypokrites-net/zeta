@@ -52,7 +52,7 @@ impl Shell<'_> {
         };
         let mut status = 0;
         for path in paths {
-            let file = word::file_path(&self.cwd, word::native(path)?);
+            let file = word::file_path(&self.place(), word::native(path)?);
             match native::file(&file, data.as_ref()) {
                 Ok(Some(caps)) => {
                     let mut out = platform::file(fds, 1)?;
