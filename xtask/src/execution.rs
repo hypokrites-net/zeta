@@ -239,6 +239,44 @@ fn fixture(bin: &Path, name: &str, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn restore_glob_directories(work: &Path) -> io::Result<()> {
+    // zsh/files takes octal modes. The suite's symbolic chmod in %clean
+    // cannot restore these ACLs, and an interrupted driver may never reach
+    // %clean. Restore inherited ACLs on the real directories before removal.
+    let icacls = PathBuf::from(
+        env::var_os("SystemRoot").ok_or_else(|| io::Error::other("SystemRoot is unset"))?,
+    )
+    .join("System32/icacls.exe");
+    let root = work.join("run").join("glob.tmp");
+    let mut result = Ok(());
+    for name in ["secret-d000", "secret-d111", "secret-d444"] {
+        let reset = || {
+            match root.join(name).symlink_metadata() {
+                Ok(info) if info.file_type().is_dir() => {}
+                Ok(_) => return Err(io::Error::other(format!("expected a directory: {name}"))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
+            let output = Command::new(&icacls)
+                .current_dir(&root)
+                .args([name, "/reset", "/L"])
+                .output()?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "could not restore ACL for {name}: {} {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )))
+            }
+        };
+        result = result.and(reset());
+    }
+    result
+}
+
 fn collect(mut cmd: Command, case: &Case, cwd: &Path) -> io::Result<Streams> {
     use std::io::{Seek, Write};
     let mut input = tempfile::tempfile()?;
