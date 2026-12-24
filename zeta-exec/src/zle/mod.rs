@@ -8,6 +8,7 @@ mod defaults;
 mod display;
 pub use display::replay_screen;
 mod editor;
+mod hooks;
 mod input;
 mod keymap;
 mod listing;
@@ -23,7 +24,7 @@ use crate::{
 pub(crate) use display::{Abilities, Attributes, NearColor, Palette, parse_highlight_sgr};
 use display::{Display, Prompt};
 pub(crate) use editor::Editor;
-use editor::{Memory, Outcome};
+use editor::{Context, Dispatch, Memory, Outcome, SearchEnd};
 
 // An empty editor, for tests outside zle that run code as if a line were
 // being edited.
@@ -307,18 +308,26 @@ impl Redisplay {
         if options.contains("alwayslastprompt") && !listing.is_empty() {
             e.shown_list = std::mem::take(&mut listing);
         }
-        let mut status = if let Some(s) = &e.search {
-            format!(
-                "{}{}-i-search: {}",
-                if s.failed { "failing " } else { "" },
-                if s.forward { "fwd" } else { "bck" },
-                s.query
-            )
+        let mut status = if let Some(s) = e.search.as_ref().filter(|s| !s.over) {
+            if s.vi {
+                format!("{}{}_", if s.forward { '/' } else { '?' }, s.query)
+            } else {
+                format!(
+                    "{}{}-i-search: {}_",
+                    if s.failed { "failing " } else { "" },
+                    if s.forward { "fwd" } else { "bck" },
+                    s.query
+                )
+            }
         } else if let Some(n) = &e.named {
-            format!("execute: {}", nice_text(n))
+            format!("execute: {}_", nice_text(n))
         } else {
-            e.message.clone()
+            String::new()
         };
+        if !status.is_empty() && !e.message.is_empty() {
+            status.push('\n');
+        }
+        status.push_str(&e.message);
         let end_list = std::mem::take(&mut e.end_list);
         if end_list {
             e.shown_list.clear();
@@ -1191,6 +1200,7 @@ impl Shell<'_> {
                 }
                 self.unbind_widget(&name);
                 self.completion_widgets.insert(name, (base, func.clone()));
+                self.count_hooks();
                 Ok(0)
             }
             b'N' => {
@@ -1201,6 +1211,7 @@ impl Shell<'_> {
                 self.unbind_widget(&name);
                 self.widgets
                     .insert(name, args.last().unwrap_or(&args[0]).clone());
+                self.count_hooks();
                 Ok(0)
             }
             // zle -A old new: new names the same widget as old (bin_zle_link).
@@ -1226,6 +1237,7 @@ impl Shell<'_> {
                 } else {
                     self.widget_links.insert(new, builtin);
                 }
+                self.count_hooks();
                 Ok(0)
             }
             b'D' => {
@@ -1243,6 +1255,7 @@ impl Shell<'_> {
                     self.warn_builtin("zle", refused, fds);
                     status = 1;
                 }
+                self.count_hooks();
                 Ok(status)
             }
             b'l' => {
@@ -1345,18 +1358,7 @@ impl Shell<'_> {
                 self.editor.as_mut().unwrap().pushed_keys.push(keys);
                 Ok(0)
             }
-            b'K' => {
-                let name = text(&args[0]);
-                let known = self.keymaps.get(&name).is_some();
-                let editor = self.editor.as_mut().unwrap();
-                if known {
-                    editor.map = name;
-                } else {
-                    // As zsh, below the line and not as an error.
-                    editor.message = format!("No such keymap `{name}'");
-                }
-                Ok(i32::from(!known))
-            }
+            b'K' => Ok(i32::from(!self.keymap_option(&text(&args[0]), fds))),
             b'R' => {
                 if args.len() > 1 {
                     self.show_widget_list(&args[1..]);
@@ -1412,45 +1414,77 @@ impl Shell<'_> {
         }
     }
 
+    /// Select the keymap that an option names. False if there is none.
+    fn keymap_option(&mut self, name: &str, fds: &Descriptors) -> bool {
+        let known = self.keymaps.get(name).is_some();
+        if known {
+            self.select_keymap(name, fds);
+        } else {
+            // As zsh, below the line and not as an error.
+            self.editor.as_mut().unwrap().message = format!("No such keymap `{name}'");
+        }
+        known
+    }
+
     /// `zle widget [options] [args]`.
     fn call_widget(&mut self, name: &str, mut args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
         let mut nolast = false;
         let mut numeric = None;
-        while let Some((flag, tail)) = args.split_first() {
-            match flag.as_slice() {
-                b"--" => {
+        let mut keymap = None;
+        // A builtin widget is $WIDGET while it runs, but a motion's operator
+        // looks for its own name there.
+        let own = !self.widgets.contains_key(name) && !self.completion_widgets.contains_key(name);
+        let mut names = own && !editor::operator(name.trim_start_matches('.'));
+        while let Some((flags, tail)) = args.split_first()
+            && let Some(mut flags) = flags.strip_prefix(b"-")
+        {
+            args = tail;
+            if matches!(flags, [] | [b'-', ..]) {
+                break;
+            }
+            while let Some((&flag, rest)) = flags.split_first() {
+                flags = rest;
+                let unknown = |flags: &[u8]| {
+                    let flags = String::from_utf8_lossy(flags);
+                    Err(Fault::error(format!("unknown option: {flags}")))
+                };
+                let mut value = || {
+                    let (value, tail) = args.split_first()?;
                     args = tail;
-                    break;
-                }
-                b"-fnolast" => {
-                    nolast = true;
-                    args = tail;
-                }
-                b"-f" => match tail.split_first() {
-                    Some((f, rest)) if f == b"nolast" => {
-                        nolast = true;
-                        args = rest;
+                    Some(String::from_utf8_lossy(value).into_owned())
+                };
+                match flag {
+                    b'N' => numeric = Some(None),
+                    b'w' => names = true,
+                    // zsh takes what stands behind the letter for more letters.
+                    b'f' if rest == b"nolast" => return unknown(b"olast"),
+                    b'n' | b'K' if !rest.is_empty() => return unknown(rest),
+                    b'f' => match value() {
+                        Some(value) if rest.is_empty() && value == "nolast" => nolast = true,
+                        _ => return Err(Fault::error("'nolast' expected after -f")),
+                    },
+                    b'n' => match value() {
+                        Some(value) => numeric = Some(Some(value.parse().unwrap_or(0))),
+                        None => return Err(Fault::error("number expected after -n")),
+                    },
+                    b'K' => {
+                        let Some(value) = value() else {
+                            return Err(Fault::error("keymap expected after -K"));
+                        };
+                        let old = self.editor.as_ref().unwrap().map.clone();
+                        if !self.keymap_option(&value, fds) {
+                            return Ok(1);
+                        }
+                        keymap = Some(old);
                     }
-                    _ => return Err(Fault::error("'nolast' expected after -f")),
-                },
-                b"-N" | b"-Nw" => {
-                    numeric = Some(None);
-                    args = tail;
+                    _ => return unknown(&[&[flag], rest].concat()),
                 }
-                b"-n" => {
-                    let Some((n, rest)) = tail.split_first() else {
-                        return Err(Fault::error("number expected after -n"));
-                    };
-                    numeric = Some(Some(String::from_utf8_lossy(n).parse().unwrap_or(0)));
-                    args = rest;
-                }
-                b"-w" => args = tail,
-                _ => break,
             }
         }
+        let motion = self.editor.as_ref().unwrap().operator.is_some();
         let saved =
             numeric.map(|n| std::mem::replace(&mut self.editor.as_mut().unwrap().numeric, n));
-        let result = self.invoke(name, args, fds);
+        let result = self.invoke_as(name, args, fds, names);
         if let Some(n) = saved {
             self.editor.as_mut().unwrap().numeric = n;
         }
@@ -1461,6 +1495,12 @@ impl Shell<'_> {
             && let Some(editor) = self.editor.as_mut()
         {
             editor.last = name.into();
+        }
+        if !motion {
+            self.editor.as_mut().unwrap().ran = None;
+        }
+        if let Some(keymap) = keymap {
+            self.keymap_option(&keymap, fds);
         }
         result
     }
@@ -1510,19 +1550,6 @@ impl Shell<'_> {
         }
         term.write(&out)
     }
-    fn editor_hook(
-        &mut self,
-        name: &str,
-        fds: &Descriptors,
-        term: &mut impl Terminal,
-        paint: impl FnMut(&mut dyn Terminal, &Redisplay) -> io::Result<()> + Send,
-    ) {
-        if self.widgets.contains_key(name)
-            && let Err(error) = self.with_refresh(|sh| sh.invoke(name, &[], fds), term, paint)
-        {
-            self.report(error, fds, None);
-        }
-    }
     fn idle_limit(&mut self) -> Option<Duration> {
         let limit = self.get("TMOUT")?.scalar();
         let seconds = self.math(&String::from_utf8_lossy(&limit)).ok()?.integer();
@@ -1564,7 +1591,10 @@ impl Shell<'_> {
     /// The editor of a finished line. Once the line is off the screen, TMOUT
     /// tells why the shell ends.
     fn end_editor(&mut self, fds: &Descriptors) -> Editor {
-        let editor = std::sync::Arc::unwrap_or_clone(self.editor.take().unwrap().0);
+        let editor = self.take_editor();
+        if !editor.last.is_empty() {
+            self.last_widget.clone_from(&editor.last);
+        }
         if editor.timed_out {
             self.report(Fault::error("timeout"), fds, None);
         }
@@ -1738,11 +1768,34 @@ impl Shell<'_> {
         Ok(got)
     }
     fn invoke(&mut self, w: &str, args: &[Vec<u8>], fds: &Descriptors) -> Result<i32> {
+        self.invoke_as(w, args, fds, true)
+    }
+    /// Run a widget, which becomes $WIDGET if `names`.
+    fn invoke_as(
+        &mut self,
+        w: &str,
+        args: &[Vec<u8>],
+        fds: &Descriptors,
+        names: bool,
+    ) -> Result<i32> {
         key_span!(Widget);
         let combining = self.options.contains("combiningchars");
         self.editor.as_mut().unwrap().combining = combining;
-        let previous = std::mem::replace(&mut self.editor.as_mut().unwrap().widget, w.into());
-        let result = if let Some(f) = self.widgets.get(w).cloned() {
+        let widget = &mut self.editor.as_mut().unwrap().widget;
+        let previous = names.then(|| std::mem::replace(widget, w.into()));
+        let function = self.widgets.get(w).cloned();
+        let missing = function
+            .as_ref()
+            .filter(|f| !self.functions.contains_key(f.as_slice()))
+            .map(|f| nice_text(&String::from_utf8_lossy(f)).into_owned());
+        let result = if let Some(name) = missing {
+            self.editor.as_mut().unwrap().message = format!("No such shell function `{name}'");
+            // The builtin of the same name does its work.
+            match self.builtin_widget(&format!(".{w}")).map(str::to_owned) {
+                Some(base) => self.invoke_builtin(&base, args, fds),
+                None => Ok(1),
+            }
+        } else if let Some(f) = function {
             self.plain_output()
                 .and_then(|()| self.call_function(&f, args, fds))
         } else if let Some((base, func)) = self.completion_widgets.get(w).cloned() {
@@ -1755,7 +1808,9 @@ impl Shell<'_> {
             self.editor.as_mut().unwrap().message = format!("No such widget `{}'", nice_text(w));
             Ok(1)
         };
-        self.editor.as_mut().unwrap().widget = previous;
+        if let Some(previous) = previous {
+            self.editor.as_mut().unwrap().widget = previous;
+        }
         result
     }
 
@@ -1782,9 +1837,9 @@ impl Shell<'_> {
         self.editor.as_mut().unwrap().shown_list = out;
     }
 
-    // The outer function resumes with its original key sequence. Edits
-    // on either side of the inner loop must not duplicate its undo entries.
-    fn recursive_edit(&mut self, fds: &Descriptors) -> Result<i32> {
+    /// Read and run keys inside a widget until `done`. Edits on either side of
+    /// the inner loop must not duplicate its undo entries.
+    fn read_keys(&mut self, fds: &Descriptors, done: impl Fn(&Editor) -> bool) -> Result<()> {
         let output = self.widget_refresh.clone();
         let mut term = Nested(output.clone());
         let mut decoder = Decoder::default();
@@ -1794,19 +1849,16 @@ impl Shell<'_> {
             .unwrap_or(40);
         let wait = (wait > 0).then(|| Duration::from_millis(u64::from(wait) * 10));
         let e = self.editor.as_mut().unwrap();
-        if e.recursion >= 8 {
-            return Ok(1);
-        }
-        e.recursion += 1;
-        let keys = std::mem::take(&mut e.keys);
         if let Some(old) = e.base.take() {
             e.remember(old);
         }
+        let dispatch = std::mem::replace(&mut e.dispatch, Dispatch::Key);
+        e.key_ran = true;
         let interrupted = self.vared_interrupted;
         let result = (|| -> Result<()> {
             loop {
-                if decoder.queued() == 0 && self.widgets.contains_key("zle-line-pre-redraw") {
-                    self.invoke("zle-line-pre-redraw", &[], fds)?;
+                if self.editor.as_mut().unwrap().redraws(false) {
+                    self.call_hook(hooks::REDRAW, Some(hooks::REDRAW), fds);
                 }
                 self.paint_pending_redisplay()?;
                 let paint = |_: &mut dyn Terminal, frame: &Redisplay| {
@@ -1822,9 +1874,8 @@ impl Shell<'_> {
                         done?;
                     }
                 }
-                if self.editor.as_ref().unwrap().result != Outcome::Editing
-                    || self.jump == Some(Jump::Exit)
-                {
+                let e = self.editor.as_ref().unwrap();
+                if e.result != Outcome::Editing || self.jump == Some(Jump::Exit) || done(e) {
                     break;
                 }
             }
@@ -1832,12 +1883,27 @@ impl Shell<'_> {
         })();
         self.vared_interrupted = interrupted;
         let e = self.editor.as_mut().unwrap();
-        e.recursion -= 1;
-        e.keys = keys;
+        e.dispatch = dispatch;
+        e.key_ran = true;
         e.base = Some(e.line.clone());
         if decoder.queued() > 0 {
             e.pushed_keys.push(decoder.take_queue());
         }
+        result
+    }
+
+    // The outer function resumes with its original key sequence.
+    fn recursive_edit(&mut self, fds: &Descriptors) -> Result<i32> {
+        let e = self.editor.as_mut().unwrap();
+        if e.recursion >= 8 {
+            return Ok(1);
+        }
+        e.recursion += 1;
+        let keys = std::mem::take(&mut e.keys);
+        let result = self.read_keys(fds, |_| false);
+        let e = self.editor.as_mut().unwrap();
+        e.recursion -= 1;
+        e.keys = keys;
         let interrupted = e.result == Outcome::Interrupt;
         e.result = Outcome::Editing;
         let status = if self.exits() {
@@ -1884,6 +1950,36 @@ impl Shell<'_> {
         Ok(0)
     }
 
+    /// Read the name of a widget for where-is.
+    fn read_widget_name(
+        &mut self,
+        map: &std::sync::Arc<keymap::Map>,
+        fds: &Descriptors,
+    ) -> Result<Option<String>> {
+        let mut name = String::new();
+        let mut command = self.keymaps.shared("main").unwrap_or_else(|| map.clone());
+        if let Some(local) = self.keymaps.get("command") {
+            std::sync::Arc::make_mut(&mut command).extend(local.clone());
+        }
+        loop {
+            self.editor.as_mut().unwrap().message = format!("Where is: {name}_");
+            self.paint_pending_redisplay()?;
+            self.editor.as_mut().unwrap().message.clear();
+            let WidgetGot::Key(Key::Bound(keys, binding)) =
+                self.widget_read(WidgetRead::Key(command.clone()), fds)?
+            else {
+                return Ok(None);
+            };
+            self.editor.as_mut().unwrap().keys = keys;
+            let Binding::Widget(w) = binding else {
+                continue;
+            };
+            if self.name_key(&w, &mut name).0 {
+                return Ok((w != "send-break").then_some(name));
+            }
+        }
+    }
+
     fn describe_key(&mut self, where_is: bool, fds: &Descriptors) -> Result<i32> {
         let e = self.editor.as_ref().unwrap();
         let mut map = self
@@ -1899,45 +1995,13 @@ impl Shell<'_> {
             std::sync::Arc::make_mut(&mut map).extend(local.clone());
         }
         let message = if where_is {
-            let mut name = String::new();
-            let mut command = self.keymaps.shared("main").unwrap_or_else(|| map.clone());
-            if let Some(local) = self.keymaps.get("command") {
-                std::sync::Arc::make_mut(&mut command).extend(local.clone());
-            }
-            loop {
-                self.editor.as_mut().unwrap().message = format!("Where is: {name}_");
-                self.paint_pending_redisplay()?;
-                self.editor.as_mut().unwrap().message.clear();
-                let WidgetGot::Key(Key::Bound(keys, binding)) =
-                    self.widget_read(WidgetRead::Key(command.clone()), fds)?
-                else {
-                    return Ok(1);
-                };
-                match binding {
-                    Binding::Widget(w) if w == "accept-line" && self.widget_exists(&name) => break,
-                    Binding::Widget(w) if w == "send-break" => return Ok(1),
-                    Binding::Widget(w) if w == "backward-delete-char" => {
-                        name.pop();
-                    }
-                    Binding::Widget(w) if w == "self-insert" && name.len() < 1024 => {
-                        name.push_str(&String::from_utf8_lossy(&keys))
-                    }
-                    Binding::Widget(w)
-                        if matches!(w.as_str(), "complete-word" | "expand-or-complete") =>
-                    {
-                        let mut matches = self
-                            .widget_names()
-                            .into_iter()
-                            .filter(|w| w.starts_with(&name));
-                        if let Some(one) = matches.next()
-                            && matches.next().is_none()
-                        {
-                            name = one;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let old = e.map.clone();
+            self.select_keymap("main", fds);
+            let name = self.read_widget_name(&map, fds);
+            self.select_keymap(&old, fds);
+            let Some(name) = name? else {
+                return Ok(1);
+            };
             let mut bindings = map
                 .iter()
                 .filter(|(_, v)| matches!(v, Binding::Widget(w) if w == &name))
@@ -2252,14 +2316,27 @@ impl Shell<'_> {
             }
         } else {
             let words = self.setting("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>");
-            let s = &mut *self.state;
-            Ok(i32::from(!s.editor.as_mut().unwrap().builtin(
-                w,
-                args,
-                &s.history,
-                &words,
-                s.options.contains("extendedglob"),
-            )))
+            let extended_glob = self.options.contains("extendedglob");
+            let ok = self.with_hooks(fds, |editor, history, hook| {
+                let mut cx = Context {
+                    history,
+                    words: &words,
+                    extended_glob,
+                    hook,
+                };
+                editor.run_builtin(w, args, &mut cx)
+            });
+            let editor = self.editor.as_ref().unwrap();
+            if let Some(search) = &editor.search {
+                let in_widget = editor.dispatch != Dispatch::Key;
+                if !search.vi {
+                    self.call_hook("zle-isearch-update", None, fds);
+                }
+                if in_widget {
+                    return self.search_in_widget(fds);
+                }
+            }
+            Ok(i32::from(!ok))
         }
     }
 }
@@ -2529,8 +2606,16 @@ fn perform<T: Terminal>(
             }
             let e = shell.editor.as_mut().unwrap();
             e.record_literal(&bytes);
-            let ok = e.literal(&w, c);
-            e.finish_change(ok);
+            let run = |sh: &mut Shell<'_>| {
+                sh.with_hooks(fds, |e, _, hook| {
+                    let ok = e.literal(&w, c, hook);
+                    e.finish_change(ok);
+                    ok
+                })
+            };
+            let input = Some((&mut *decoder, wait));
+            let ok = shell.with_terminal(run, fds, t, &mut paint, input);
+            let e = shell.editor.as_mut().unwrap();
             if !ok {
                 bell(t)?;
             }
@@ -2562,15 +2647,16 @@ fn perform<T: Terminal>(
     } else {
         None
     };
+    if shell.keymaps.get(&e.map).is_none() && e.map != ".safe" {
+        // `bindkey -D` took the keymap away.
+        let message = format!("No such keymap `{}'", e.map);
+        let select = |sh: &mut Shell<'_>| sh.select_keymap(".safe", fds);
+        shell.with_terminal(select, fds, t, &mut paint, Some((&mut *decoder, wait)));
+        shell.editor.as_mut().unwrap().message = message;
+        return Ok(true);
+    }
     let maps = &shell.keymaps;
-    let base = maps
-        .get(if e.search.is_some() || e.named.is_some() {
-            "main"
-        } else {
-            &e.map
-        })
-        .or_else(|| maps.get(".safe"))
-        .unwrap();
+    let base = maps.get(&e.map).or_else(|| maps.get(".safe")).unwrap();
     #[cfg(feature = "trace-keys")]
     crate::keytrace::flush();
     let key = {
@@ -2623,8 +2709,12 @@ fn perform<T: Terminal>(
             return Ok(true);
         }
     };
-    // zle -A gave the name to a builtin widget, or zle -D took it away.
-    if !shell.widgets.contains_key(&w)
+    // zle -A gave the name to a builtin widget, or zle -D took it away. The
+    // prompts below know the keys of theirs by name.
+    let e = shell.editor.as_ref().unwrap();
+    if e.search.is_none()
+        && e.named.is_none()
+        && !shell.widgets.contains_key(&w)
         && !shell.completion_widgets.contains_key(&w)
         && let Some(link) = shell.widget_links.get(&w)
     {
@@ -2635,6 +2725,7 @@ fn perform<T: Terminal>(
     e.terminal_pending = t.pending_input();
     e.queued = decoder.queued();
     e.key_arrived();
+    e.key_ran = true;
     e.keys = keys;
     e.message.clear();
     let builtin = w.trim_start_matches('.');
@@ -2664,133 +2755,79 @@ fn perform<T: Terminal>(
         return Ok(true);
     }
     if let Some(mut name) = e.named.take() {
-        match w.as_str() {
-            "accept-line" => {
-                w = name.clone();
-                e.last_named = name;
-            }
-            "send-break" => return Ok(true),
-            "backward-delete-char" => {
-                name.pop();
-                e.named = Some(name);
-                return Ok(true);
-            }
-            "bracketed-paste" => {
-                let text = decoder.paste(t, &e.keys);
-                name.push_str(text.as_deref().unwrap_or_default());
-                e.named = Some(name);
-                return text.map(|_| true);
-            }
-            _ => {
-                name.push_str(&String::from_utf8_lossy(&e.keys));
-                e.named = Some(name);
-                return Ok(true);
-            }
+        let done = if w == "bracketed-paste" {
+            let text = decoder.paste(t, &e.keys);
+            name.push_str(text.as_deref().unwrap_or_default());
+            text.map(|_| false)
+        } else {
+            let (done, rings) = shell.name_key(&w, &mut name);
+            if rings { bell(t) } else { Ok(()) }.map(|()| done)
+        };
+        let e = shell.editor.as_mut().unwrap();
+        let Ok(true) = done else {
+            e.named = Some(name);
+            return done.map(|_| true);
+        };
+        let map = std::mem::take(&mut e.named_map);
+        let select = |sh: &mut Shell<'_>| sh.select_keymap(&map, fds);
+        shell.with_terminal(select, fds, t, &mut paint, Some((&mut *decoder, wait)));
+        let e = shell.editor.as_mut().unwrap();
+        if w == "send-break" {
+            bell(t)?;
+            e.last = "undefined-key".into();
+            return Ok(true);
         }
+        e.last_named.clone_from(&name);
+        w = name;
     } else if w == "execute-last-named-cmd" {
         w = e.last_named.clone();
     }
-    if let Some(search) = &mut e.search {
-        let mut repeat = false;
-        let failed = search.failed;
-        match w.as_str() {
-            "self-insert" | "magic-space" => {
-                search.query.push_str(&String::from_utf8_lossy(&e.keys))
-            }
-            "bracketed-paste" => search.query.push_str(&decoder.paste(t, &e.keys)?),
+    let mut searched = None;
+    let e = shell.editor.as_mut().unwrap();
+    if e.search.is_some() {
+        let text = match w.as_str() {
+            "self-insert" | "magic-space" => Some(String::from_utf8_lossy(&e.keys).into_owned()),
+            "bracketed-paste" => Some(decoder.paste(t, &e.keys)?),
             "quoted-insert" | "vi-quoted-insert" => {
-                if let Input::Byte(b) = decoder
-                    .raw(t, None)
-                    .inspect_err(|_| decoder.push(&e.keys))?
-                {
-                    search.query.push_str(&String::from_utf8_lossy(
-                        &decoder
-                            .character(t, b, wait)
-                            .inspect_err(|_| decoder.push(&e.keys))?,
-                    ));
+                let again = |decoder: &mut Decoder| decoder.push(&e.keys);
+                match decoder.raw(t, None).inspect_err(|_| again(decoder))? {
+                    Input::Byte(b) => {
+                        let text = decoder.character(t, b, wait);
+                        let text = text.inspect_err(|_| again(decoder))?;
+                        Some(String::from_utf8_lossy(&text).into_owned())
+                    }
+                    _ => None,
                 }
             }
-            "backward-delete-char" | "vi-backward-delete-char" => {
-                if search.query.pop().is_none() {
-                    bell(t)?;
-                }
-            }
-            "backward-kill-word" | "vi-backward-kill-word" => {
-                if search.query.is_empty() {
-                    bell(t)?;
-                } else {
-                    let trimmed = search.query.trim_end();
-                    let stop = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                    search.query.truncate(stop);
-                }
-            }
-            "accept-line" | "vi-cmd-mode" if search.vi => {
-                let state = &mut *shell.state;
-                if !state
-                    .editor
-                    .as_mut()
-                    .unwrap()
-                    .finish_vi_search(&state.history)
-                {
-                    bell(t)?;
-                }
-                return Ok(true);
-            }
-            "vi-repeat-search" | "vi-rev-repeat-search" => {
-                search.forward = search.original_direction != (w == "vi-rev-repeat-search");
-                repeat = true;
-            }
-            "history-incremental-search-forward"
-            | "history-incremental-search-backward"
-            | "history-incremental-pattern-search-forward"
-            | "history-incremental-pattern-search-backward" => {
-                let forward = w.ends_with("forward");
-                if search.forward != forward
-                    && let Some(range) = &search.matched
-                {
-                    search.forward = forward;
-                    e.line.cursor = if forward { range.end } else { range.start };
-                    return Ok(true);
-                }
-                search.forward = forward;
-                if search.query.is_empty() {
-                    search.query = e.memory.last_search.clone();
-                }
-                repeat = true;
-            }
-            "send-break" => {
-                bell(t)?;
-                e.line = search.origin.clone();
-                e.search = None;
-                return Ok(true);
-            }
-            "accept-search" | "vi-cmd-mode" => {
-                if !search.query.is_empty() {
-                    e.memory.last_search = search.query.clone();
-                }
-                e.search = None;
-                return Ok(true);
-            }
-            _ => {
-                if failed {
-                    bell(t)?;
-                }
-                if !search.query.is_empty() {
-                    e.memory.last_search = search.query.clone();
-                }
-                e.search = None;
-            }
+            _ => None,
+        };
+        e.base = Some(e.line.clone());
+        let input = Some((&mut *decoder, wait));
+        let run = |sh: &mut Shell<'_>| sh.search_key(&w, text, fds);
+        let step = shell.with_terminal(run, fds, t, &mut paint, input);
+        if step.ring {
+            bell(t)?;
         }
-        if e.search.is_some() {
-            if e.search.as_ref().is_some_and(|s| s.vi) {
-                return Ok(true);
-            }
-            let s = &mut *shell.state;
-            if !s.editor.as_mut().unwrap().search(&s.history, repeat) && !failed {
-                bell(t)?;
-            }
+        let e = shell.editor.as_mut().unwrap();
+        if let Some(old) = e.base.take() {
+            e.remember(old);
+        }
+        if let SearchEnd::Again = step.end {
+            decoder.push(&e.keys);
+        }
+        if let (SearchEnd::Again | SearchEnd::Run | SearchEnd::Taken, Some(keep)) =
+            (&step.end, step.keep)
+        {
+            // What a widget gave as text to look for types nothing else.
+            let queue = decoder.take_queue();
+            decoder.push(&queue[queue.len().saturating_sub(keep)..]);
+        }
+        if !matches!(step.end, SearchEnd::Run) {
             return Ok(true);
         }
+        // It runs as a part of the search, so not a widget of the user's.
+        w.insert(0, '.');
+        searched = Some(e.last.clone());
     }
     let repeat_change =
         w.trim_start_matches('.') == "vi-repeat-change" && !shell.widgets.contains_key(&w);
@@ -2857,6 +2894,8 @@ fn perform<T: Terminal>(
             || shell.widgets.contains_key(&w)
             || shell.completion_widgets.contains_key(&w)
             || completion::widget(w.trim_start_matches('.'))
+            || shell.widget_hooks
+                && (shell.editor.as_ref().unwrap().operator.is_some() || !hooks::quiet(&w))
             || matches!(
                 w.trim_start_matches('.'),
                 "recursive-edit"
@@ -2912,8 +2951,14 @@ fn perform<T: Terminal>(
         e.radix = 10;
         e.first_digit = false;
     }
-    if w.trim_start_matches('.') != "reset-prompt" || user {
-        e.last = w;
+    if let Some(operator) = e.ran.take() {
+        // The key was only a motion for it.
+        e.last = operator;
+    } else if e.search.is_none()
+        && e.named.is_none()
+        && (w.trim_start_matches('.') != "reset-prompt" || user)
+    {
+        e.last = searched.unwrap_or(w);
     }
     Ok(true)
 }
@@ -3004,6 +3049,8 @@ impl Interactive {
                 editor.line.cursor = at.min(editor.line.text.len());
             }
             editor.line.event = number;
+            editor.before.clone_from(&self.shell.last_widget);
+            editor.prompting = true;
             self.shell.editor = Some(crate::Shared::new(editor));
             self.shell.start_alarm();
             let cursor = std::sync::Mutex::new(cursor::Cursor::new(&mut self.shell));
@@ -3033,6 +3080,7 @@ impl Interactive {
                     self.shell.pending_signals(&self.fds);
                 }
                 term.user_code(false);
+                self.shell.editor.as_mut().unwrap().prompting = false;
                 if self.shell.jump == Some(Jump::TrapInterrupt) {
                     self.shell.jump = None;
                     self.shell.last = status;
@@ -3068,24 +3116,26 @@ impl Interactive {
                     }
                     frame.paint(term, &mut display, &left, &right)
                 };
-                self.shell
-                    .editor_hook("zle-line-init", &self.fds, term, &mut paint);
                 let mut first_paint = true;
+                // The user's widget for a new line runs when the line is on
+                // the screen, and with text in it also the redraw hook.
+                let mut begins = self.shell.begins_line();
                 loop {
                     let editor = self.shell.editor.as_mut().unwrap();
                     editor.terminal_pending = term.pending_input();
                     editor.queued = decoder.queued();
                     let exiting = self.shell.jump == Some(Jump::Exit);
                     let e = self.shell.editor.as_mut().unwrap();
-                    e.deferred_paint =
-                        !(first_paint && integration.prompt) && typeahead(e, &decoder, exiting);
-                    // As zsh's zlecore, the redraw hook follows each executed
-                    // key with no keys pushed back, not the line's first
-                    // refresh and not after the line is done (X04: a hook
-                    // that sets BUFFER must not fill a prompt or block EOF).
-                    if !first_paint && decoder.queued() == 0 && e.result == Outcome::Editing {
+                    e.deferred_paint = !(begins || first_paint && integration.prompt)
+                        && typeahead(e, &decoder, exiting);
+                    // As in zsh's zlecore, the redraw hook follows each widget
+                    // of a key, not the line's first refresh and not the end
+                    // of the input (X04: a hook that sets BUFFER must not fill
+                    // a prompt or block EOF).
+                    if e.redraws(begins && !first_paint) {
+                        let input = Some((&mut decoder, wait));
                         self.shell
-                            .editor_hook("zle-line-pre-redraw", &self.fds, term, &mut paint);
+                            .editor_hook(hooks::REDRAW, &self.fds, term, &mut paint, input);
                     }
                     let options = self.shell.options;
                     let palette = self.shell.region_palette();
@@ -3120,7 +3170,15 @@ impl Interactive {
                         }
                         #[cfg(any(windows, target_os = "linux"))]
                         self.shell.warm_prompt_substitution(&self.fds);
+                        if begins {
+                            let input = Some((&mut decoder, wait));
+                            let init = "zle-line-init";
+                            self.shell
+                                .editor_hook(init, &self.fds, term, &mut paint, input);
+                            continue;
+                        }
                     }
+                    begins = false;
                     if !defer_cursor {
                         cursor.lock().unwrap().update(&mut self.shell, term)?;
                     }
@@ -3142,8 +3200,9 @@ impl Interactive {
                     }
                 }
                 if self.shell.accepted() {
+                    let input = Some((&mut decoder, wait));
                     self.shell
-                        .editor_hook("zle-line-finish", &self.fds, term, &mut paint);
+                        .editor_hook("zle-line-finish", &self.fds, term, &mut paint, input);
                     if self.shell.jump == Some(Jump::TrapInterrupt) {
                         self.shell.jump = None;
                         self.shell.editor.as_mut().unwrap().result = Outcome::Interrupt;
@@ -3622,6 +3681,8 @@ impl Shell<'_> {
             self.keymaps.set_alias("vicmd", id);
             old
         });
+        // With the history the text is a line after the command's.
+        let event = self.history.number + usize::from(edit.allow_history);
         let saved_history = (!edit.allow_history).then(|| std::mem::take(&mut self.history));
         let timeout = self
             .setting("KEYTIMEOUT", "40")
@@ -3634,7 +3695,6 @@ impl Shell<'_> {
             .zip(self.keymaps.get("viins"))
             .is_some_and(|(a, b)| std::ptr::eq(a, b));
         let initial_text = String::from_utf8_lossy(initial);
-        let event = self.history.number + 1;
         let mut editor = Editor::new(
             &initial_text,
             "",
@@ -3647,6 +3707,8 @@ impl Shell<'_> {
         editor.ignore_eof = !edit.allow_eof;
         editor.prompt_status = self.last;
         editor.level = self.subshell_level;
+        editor.before.clone_from(&self.last_widget);
+        editor.prompting = true;
         let raw_prompt =
             |s: Option<&[u8]>| String::from_utf8_lossy(s.unwrap_or_default()).into_owned();
         editor.vared_prompts = Some((raw_prompt(edit.prompt), raw_prompt(edit.rprompt)));
@@ -3667,6 +3729,7 @@ impl Shell<'_> {
                 .rprompt
                 .map(|p| self.expand_prompt(String::from_utf8_lossy(p).into_owned(), fds))
                 .unwrap_or_default();
+            self.editor.as_mut().unwrap().prompting = false;
             let mut display = Display::default();
             let mut paint = |term: &mut dyn Terminal, frame: &Redisplay| {
                 if let Some(name) = &frame.context {
@@ -3674,28 +3737,18 @@ impl Shell<'_> {
                 }
                 frame.paint(term, &mut display, &left, &right)
             };
-            if let Some(widget) = edit.init_widget.as_deref() {
-                if let Err(error) =
-                    self.with_refresh(|sh| sh.invoke(widget, &[], fds), term, &mut paint)
-                {
-                    self.report(error, fds, None);
-                }
-            } else {
-                self.editor_hook("zle-line-init", fds, term, &mut paint);
-            }
             let mut first_refresh = true;
+            let mut begins = edit.init_widget.is_some() || self.begins_line();
             loop {
                 let editor = self.editor.as_mut().unwrap();
                 editor.terminal_pending = term.pending_input();
                 editor.queued = decoder.queued();
                 let exiting = self.jump == Some(Jump::Exit);
                 let e = self.editor.as_mut().unwrap();
-                e.deferred_paint = typeahead(e, &decoder, exiting);
-                if !std::mem::take(&mut first_refresh)
-                    && decoder.queued() == 0
-                    && e.result == Outcome::Editing
-                {
-                    self.editor_hook("zle-line-pre-redraw", fds, term, &mut paint);
+                e.deferred_paint = !begins && typeahead(e, &decoder, exiting);
+                if e.redraws(begins && !first_refresh) {
+                    let input = Some((&mut decoder, wait));
+                    self.editor_hook(hooks::REDRAW, fds, term, &mut paint, input);
                 }
                 let options = self.options;
                 let palette = self.region_palette();
@@ -3712,6 +3765,13 @@ impl Shell<'_> {
                 if e.result != Outcome::Editing || exiting {
                     break;
                 }
+                if std::mem::take(&mut first_refresh) && begins {
+                    let init = edit.init_widget.as_deref().unwrap_or("zle-line-init");
+                    let input = Some((&mut decoder, wait));
+                    self.editor_hook(init, fds, term, &mut paint, input);
+                    continue;
+                }
+                begins = false;
                 cursor.lock().unwrap().update(self, term)?;
                 loop {
                     match perform(self, fds, term, &mut decoder, wait, &mut paint) {
@@ -3722,16 +3782,11 @@ impl Shell<'_> {
                     }
                 }
             }
-            if !self.accepted() {
-                // An aborted line has no end.
-            } else if let Some(widget) = edit.finish_widget.as_deref() {
-                if let Err(error) =
-                    self.with_refresh(|sh| sh.invoke(widget, &[], fds), term, &mut paint)
-                {
-                    self.report(error, fds, None);
-                }
-            } else {
-                self.editor_hook("zle-line-finish", fds, term, &mut paint);
+            // An aborted line has no end.
+            if self.accepted() {
+                let finish = edit.finish_widget.as_deref().unwrap_or("zle-line-finish");
+                let input = Some((&mut decoder, wait));
+                self.editor_hook(finish, fds, term, &mut paint, input);
             }
             cursor.lock().unwrap().reset(term)?;
             self.transformed(fds, term, |t| display.finish(t))

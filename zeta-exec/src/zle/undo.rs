@@ -37,6 +37,10 @@ impl Change {
             after: (new.cursor, new.mark),
         })
     }
+    /// The cursor before the change or after it.
+    pub fn cursor(&self, after: bool) -> usize {
+        if after { self.after.0 } else { self.before.0 }
+    }
     pub fn apply(&self, line: &mut Line, redo: bool) -> bool {
         let (erase, insert, (cursor, mark)) = if redo {
             (&self.removed, &self.inserted, self.after)

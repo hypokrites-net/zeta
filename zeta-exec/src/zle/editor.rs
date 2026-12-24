@@ -1,11 +1,8 @@
 // Editing, word motion, kill buffers and vi operators follow Src/Zle/zle_{misc,move,word,vi,utils}.c.
 // Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::undo::Change;
-use crate::{
-    Data, Fault, Parameter, Result,
-    history::{Direction, History},
-    params::Numeric,
-};
+use crate::{Data, Parameter, Result, history::History, params::Numeric};
+pub(super) use history::SearchKey;
 mod history;
 mod motion;
 mod vi;
@@ -112,6 +109,10 @@ pub(super) struct Memory {
     pub stack: Vec<(Vec<u8>, usize)>,
     vi_search: Option<(String, bool)>,
     pub last_search: String,
+    /// The text of the last incremental search that was given up.
+    last_aborted: String,
+    /// The last match of one.
+    match_span: Range<usize>,
     pub local_history: bool,
     registers: BTreeMap<char, (Vec<char>, bool)>,
 }
@@ -123,21 +124,79 @@ pub(super) enum Outcome {
     Interrupt,
     Eof,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Search {
     pub origin: Line,
     pub query: String,
     pub forward: bool,
     pub failed: bool,
     pub vi: bool,
-    pub original_direction: bool,
+    original_direction: bool,
     pattern: bool,
+    /// The pattern has been looked for from here.
+    compiled: bool,
     extended_glob: bool,
-    pub matched: Option<Range<usize>>,
+    matched: Option<Range<usize>>,
     sensitive: bool,
+    /// Where in the line the last match is.
+    at: usize,
+    /// The event and the place where the search for another pattern begins.
+    again: (usize, usize),
+    /// What each key began with.
+    spots: Vec<history::Spot>,
+    /// The widget that began it, and the keymap before.
+    pub widget: String,
+    pub map: String,
+    /// How many keys waited, if a widget gave the text to look for.
+    pub keep: Option<usize>,
+    /// It has ended, and the hook for that is still to run.
+    pub over: bool,
+}
+/// What becomes of a key of a search.
+#[derive(Default)]
+pub(super) enum SearchEnd {
+    /// The search took it and goes on.
+    #[default]
+    None,
+    /// It ended the search.
+    Taken,
+    /// It ended the search and is still to be read.
+    Again,
+    /// It ended the search and its widget runs as part of it.
+    Run,
+}
+impl Search {
+    /// Whether the line is a match (isearch_active).
+    fn active(&self) -> bool {
+        !self.vi && !self.failed && self.matched.is_some()
+    }
+}
+/// Whether a builtin widget reads a motion for what it does.
+pub(super) fn operator(w: &str) -> bool {
+    matches!(
+        w,
+        "vi-delete"
+            | "vi-change"
+            | "vi-yank"
+            | "vi-indent"
+            | "vi-unindent"
+            | "vi-up-case"
+            | "vi-down-case"
+            | "vi-oper-swap-case"
+    )
+}
+/// Calls a hook of the user, if there is one of this name, on the editor as it
+/// is in the middle of a widget.
+pub(super) type Hook<'a> = dyn FnMut(&mut Editor, &str, Option<&str>) + 'a;
+/// What a builtin widget works with.
+pub(super) struct Context<'a> {
+    pub history: &'a History,
+    pub words: &'a str,
+    pub extended_glob: bool,
+    pub hook: &'a mut Hook<'a>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Dispatch {
+pub(super) enum Dispatch {
     Key,
     Widget,
     Vared,
@@ -148,8 +207,16 @@ pub(crate) struct Editor {
     pub(super) line: Line,
     pub(super) map: String,
     pub(super) last: String,
+    /// The widget before the first of this line.
+    pub(super) before: String,
+    /// The operator that the widget of the last key was a motion for.
+    pub(super) ran: Option<String>,
+    /// The status of the last search.
+    pub(super) searched_status: i32,
     pub(super) widget: String,
     pub(super) keys: Vec<u8>,
+    /// A key had a widget since the last call of the redraw hook.
+    pub(super) key_ran: bool,
     pub(super) terminal_pending: (usize, fn() -> usize),
     pub(super) queued: usize,
     pub(super) pushed_keys: Vec<Vec<u8>>,
@@ -162,6 +229,8 @@ pub(crate) struct Editor {
     pub(super) recursion: usize,
     /// The subshell level it edits in: a subshell of a widget has no active editor.
     pub(crate) level: u32,
+    /// The first prompt of the line is made: it sees none of the parameters.
+    pub(super) prompting: bool,
     pub(super) prompts: Option<(String, String)>,
     pub(super) prompt_status: i32,
     pub(super) vared_prompts: Option<(String, String)>,
@@ -184,8 +253,14 @@ pub(crate) struct Editor {
     pub(super) pending: Option<String>,
     pub(super) search: Option<Search>,
     pub(super) named: Option<String>,
+    /// The keymap before the prompt for a command.
+    pub(super) named_map: String,
     pub(super) last_named: String,
     pub(super) operator: Option<(String, usize)>,
+    /// The widget before the operator.
+    operator_last: String,
+    /// Where history-search-backward came to, and for which text.
+    searched: Option<(usize, usize, String)>,
     force_line: Option<bool>,
     find_operator: Option<String>,
     pub(super) visual: Option<bool>,
@@ -233,7 +308,7 @@ pub(crate) struct Editor {
     last_find: Option<(String, char)>,
     goal_col: Option<usize>,
     remaining_lines: i32,
-    dispatch: Dispatch,
+    pub(super) dispatch: Dispatch,
     pub(super) bell_requested: bool,
 }
 #[derive(Clone)]
@@ -273,7 +348,7 @@ impl Editor {
             add("region", 20, span);
         }
         if let Some(search) = &self.search
-            && !search.vi
+            && search.active()
             && let Some(span) = &search.matched
         {
             add("isearch", 20, span.clone());
@@ -300,9 +375,19 @@ impl Editor {
         } else if self.menu.as_ref().is_some_and(|menu| menu.selecting()) {
             self.menu = None;
             self.message.clear();
-        } else if self.named.take().is_none() {
-            match self.search.take() {
-                Some(search) if !search.vi => self.line = search.origin,
+        } else if self.named.take().is_some() {
+            self.map = std::mem::take(&mut self.named_map);
+        } else {
+            let search = self.search.take();
+            if let Some(search) = &search {
+                self.map.clone_from(&search.map);
+                self.searched_status = -1;
+            }
+            match search {
+                Some(search) if !search.vi => {
+                    self.line = search.origin;
+                    self.last = search.widget;
+                }
                 _ => {
                     self.result = Outcome::Interrupt;
                     // A recursive edit goes back to the widget that began it.
@@ -355,8 +440,12 @@ impl Editor {
             line,
             map: "main".into(),
             last: String::new(),
+            before: String::new(),
+            ran: None,
+            searched_status: 0,
             widget: String::new(),
             keys: vec![],
+            key_ran: false,
             prebuffer: prebuffer.into(),
             terminal_pending: (0, || 0),
             queued: 0,
@@ -367,6 +456,7 @@ impl Editor {
             prefix: false,
             recursion: 0,
             level: 0,
+            prompting: false,
             prompts: None,
             prompt_status: 0,
             vared_prompts: None,
@@ -384,8 +474,11 @@ impl Editor {
             pending: None,
             search: None,
             named: None,
+            named_map: String::new(),
             last_named: String::new(),
             operator: None,
+            operator_last: String::new(),
+            searched: None,
             force_line: None,
             find_operator: None,
             visual: None,
@@ -563,7 +656,18 @@ impl Editor {
                 | "LASTWIDGET"
                 | "KEYMAP"
                 | "KEYS"
+                | "CONTEXT"
+                | "ZLE_STATE"
+                | "LASTSEARCH"
+                | "LASTABORTEDSEARCH"
+                | "ISEARCHMATCH_ACTIVE"
+                | "ISEARCHMATCH_START"
+                | "ISEARCHMATCH_END"
         )
+    }
+    /// The number of the event that is edited.
+    pub(crate) fn event(&self) -> usize {
+        self.current
     }
     /// Whether a completion function runs, so that `compadd` can add matches.
     #[cfg(windows)]
@@ -571,6 +675,9 @@ impl Editor {
         self.matches.is_some()
     }
     pub(crate) fn parameter(&self, name: &str) -> Option<Parameter> {
+        if self.prompting {
+            return None;
+        }
         let l = &self.line;
         let s: String = match name {
             "POSTDISPLAY" => self.postdisplay.clone(),
@@ -610,8 +717,34 @@ impl Editor {
             .to_string(),
             "PREBUFFER" => self.prebuffer.clone(),
             "WIDGET" => self.widget.clone(),
+            "LASTWIDGET" if self.last.is_empty() => self.before.clone(),
             "LASTWIDGET" => self.last.clone(),
             "KEYMAP" => self.map.clone(),
+            "CONTEXT" if self.vared_prompts.is_some() => "vared".into(),
+            "CONTEXT" if self.prebuffer.is_empty() => "start".into(),
+            "CONTEXT" => "cont".into(),
+            "ZLE_STATE" => {
+                let history = match self.memory.local_history {
+                    true => "localhistory",
+                    false => "globalhistory",
+                };
+                let mode = if self.overwrite {
+                    "overwrite"
+                } else {
+                    "insert"
+                };
+                let mut words = [history, mode];
+                words.sort();
+                words.join(" ")
+            }
+            "LASTSEARCH" => self.memory.last_search.clone(),
+            "LASTABORTEDSEARCH" => self.memory.last_aborted.clone(),
+            "ISEARCHMATCH_ACTIVE" => {
+                let active = self.search.as_ref().is_some_and(Search::active);
+                u8::from(active).to_string()
+            }
+            "ISEARCHMATCH_START" => self.memory.match_span.start.to_string(),
+            "ISEARCHMATCH_END" => self.memory.match_span.end.to_string(),
             "KEYS" => {
                 return Some(Parameter {
                     data: Data::Scalar(self.keys.clone()),
@@ -633,6 +766,9 @@ impl Editor {
                 | "SUFFIX_START"
                 | "SUFFIX_END"
                 | "UNDO_CHANGE_NO"
+                | "ISEARCHMATCH_ACTIVE"
+                | "ISEARCHMATCH_START"
+                | "ISEARCHMATCH_END"
         );
         Some(Parameter {
             numeric_value: if num {
@@ -652,6 +788,11 @@ impl Editor {
                     | "SUFFIX_START"
                     | "SUFFIX_END"
                     | "UNDO_CHANGE_NO"
+                    | "CONTEXT"
+                    | "ZLE_STATE"
+                    | "LASTSEARCH"
+                    | "LASTABORTEDSEARCH"
+                    | "ISEARCHMATCH_ACTIVE"
             ),
             number: if num {
                 Numeric::Integer(10)
@@ -661,7 +802,8 @@ impl Editor {
             ..Default::default()
         })
     }
-    pub(crate) fn set(&mut self, name: &str, value: &Data, h: &History) -> Option<Result<()>> {
+    /// Set a parameter, except HISTNO: that one calls a hook.
+    pub(crate) fn set(&mut self, name: &str, value: &Data) -> Option<Result<()>> {
         if name == "POSTDISPLAY" {
             self.postdisplay = String::from_utf8_lossy(&value.clone().scalar()).into();
             return Some(Ok(()));
@@ -683,7 +825,6 @@ impl Editor {
                 | "CURSOR"
                 | "MARK"
                 | "NUMERIC"
-                | "HISTNO"
                 | "REGION_ACTIVE"
                 | "CUTBUFFER"
         ) {
@@ -717,11 +858,6 @@ impl Editor {
             "CUTBUFFER" => {
                 self.memory.ring.pop_front();
                 self.memory.ring.push_front((s.chars().collect(), false));
-            }
-            "HISTNO" => {
-                if !self.visit(h, p) {
-                    return Some(Err(Fault::error("no such history event")));
-                }
             }
             _ => unreachable!(),
         }
@@ -812,13 +948,24 @@ impl Editor {
             }
         }
     }
-    fn begin_insert(&mut self) {
-        self.map = "main".into();
-        self.insert_start = self.line.cursor;
+    /// Change the keymap, as selectkeymap does. The user's hook gets the old one.
+    pub(super) fn select_keymap(&mut self, name: &str, hook: &mut Hook) {
+        if self.map != name {
+            let old = std::mem::replace(&mut self.map, name.into());
+            hook(self, "zle-keymap-select", Some(&old));
+        }
+    }
+    /// The change of a command that goes on in insert mode begins here.
+    fn begin_change(&mut self) {
         if self.vi_group.is_none() {
             self.vi_group = Some(self.line.clone());
             self.vi_undo_start = self.undo.len();
         }
+    }
+    fn begin_insert(&mut self, hook: &mut Hook) {
+        self.begin_change();
+        self.select_keymap("main", hook);
+        self.insert_start = self.line.cursor;
     }
     fn paste(&mut self, after: bool, vi: bool) -> bool {
         if self.register == Some('_') {
@@ -1037,7 +1184,13 @@ impl crate::Shell<'_> {
             self.editor.as_mut().unwrap().operator = None;
             return Ok(1);
         };
-        self.invoke(&motion, &[], fds)
+        let result = self.invoke(&motion, &[], fds);
+        if let Some(e) = self.editor.as_mut()
+            && let Some(operator) = e.ran.take()
+        {
+            e.last = operator;
+        }
+        result
     }
 }
 

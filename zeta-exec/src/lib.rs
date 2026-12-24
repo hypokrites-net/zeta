@@ -749,6 +749,10 @@ struct Runtime {
     // Names zle -A gave to builtin widgets, and builtin names zle -D or a
     // user's widget took away (None).
     widget_links: Shared<BTreeMap<String, Option<String>>>,
+    // The user has a widget that builtin widgets call.
+    widget_hooks: bool,
+    // $LASTWIDGET for the next line.
+    last_widget: String,
     controls: Shared<zle::Controls>,
     // zle -T tc: the function that rewrites each terminal capability.
     tc_transform: Option<Vec<u8>>,
@@ -1555,6 +1559,8 @@ fn runtime_from_environment(
         widgets: Default::default(),
         completion_widgets: Default::default(),
         widget_links: Default::default(),
+        widget_hooks: false,
+        last_widget: String::new(),
         controls: Default::default(),
         tc_transform: None,
         editor: None,

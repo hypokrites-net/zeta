@@ -9,7 +9,13 @@ impl Editor {
             l.cursor = l.backward(l.cursor, 1, self.combining);
         }
     }
-    pub(super) fn operate(&mut self, op: &str, mut range: Range<usize>, whole: bool) {
+    pub(super) fn operate(
+        &mut self,
+        op: &str,
+        mut range: Range<usize>,
+        whole: bool,
+        hook: &mut Hook,
+    ) {
         let copy = op == "vi-yank";
         self.goal_col = None;
         if op == "vi-indent" || op == "vi-unindent" {
@@ -49,7 +55,7 @@ impl Editor {
             return;
         }
         if op == "vi-change" {
-            self.begin_insert();
+            self.begin_change();
         }
         if whole {
             range = self.line.bol(range.start)..self.line.eol(range.end);
@@ -70,12 +76,12 @@ impl Editor {
             self.line.cursor = range.start;
             self.cut(range, true, false, copy);
         }
-        if op == "vi-change" {
-            self.insert_start = self.line.cursor;
-        }
         self.visual = None;
+        if op == "vi-change" {
+            self.begin_insert(hook);
+        }
     }
-    pub(in crate::zle) fn literal(&mut self, w: &str, c: char) -> bool {
+    pub(in crate::zle) fn literal(&mut self, w: &str, c: char, hook: &mut Hook) -> bool {
         let l = &mut self.line;
         let p = l.cursor;
         let n = self.count();
@@ -195,8 +201,10 @@ impl Editor {
                         &op,
                         p.min(end)..(p.max(end) + usize::from(forward)).min(self.line.text.len()),
                         false,
+                        hook,
                     );
                     self.clamp_vi();
+                    self.last = op;
                 }
             }
         }

@@ -1,6 +1,7 @@
 // Modelled on Src/Zle/zle_misc.c and zle_vi.c.
 // Copyright (c) 1992-1997 Paul Falstad. See THIRD-PARTY-NOTICES.md.
 use super::*;
+use crate::history::Direction;
 
 impl Editor {
     pub(super) fn region(&self) -> Range<usize> {
@@ -9,14 +10,31 @@ impl Editor {
         l.cursor.min(l.mark)..end.min(l.text.len())
     }
 
+    /// Run a builtin widget without the user's hooks.
     pub(in crate::zle) fn builtin(
         &mut self,
         w: &str,
         args: &[Vec<u8>],
-        h: &History,
+        history: &History,
         words: &str,
         extended_glob: bool,
     ) -> bool {
+        let mut cx = Context {
+            history,
+            words,
+            extended_glob,
+            hook: &mut |_, _, _| {},
+        };
+        self.run_builtin(w, args, &mut cx)
+    }
+
+    pub(in crate::zle) fn run_builtin(
+        &mut self,
+        w: &str,
+        args: &[Vec<u8>],
+        cx: &mut Context<'_>,
+    ) -> bool {
+        let (h, words) = (cx.history, cx.words);
         let n = self.count();
         let p = self.line.cursor;
         let len = self.line.text.len();
@@ -99,6 +117,13 @@ impl Editor {
             self.goal_col = None;
         }
         if let Some((op, m)) = self.operator.take() {
+            // The widget that gives the range has run when the operator goes on.
+            self.last = if w == op {
+                std::mem::take(&mut self.operator_last)
+            } else {
+                w.into()
+            };
+            self.ran = Some(op.clone());
             let count = n.saturating_mul(m).min(1_000_000);
             if let Some(change) = &mut self.recording
                 && (self.numeric.is_some() || m != 1)
@@ -108,12 +133,14 @@ impl Editor {
             if matches!(w, "visual-mode" | "visual-line-mode") {
                 self.force_line = Some(w == "visual-line-mode");
                 self.operator = Some((op, m));
+                self.ran = None;
                 return true;
             }
             if w.starts_with("vi-find-") {
                 self.pending = Some(w.into());
                 self.find_operator = Some(op);
                 self.numeric = Some(count as i32);
+                self.ran = None;
                 return true;
             }
             let line_motion = w == op
@@ -134,7 +161,7 @@ impl Editor {
                 let Some(range) = self.word_object(w, count) else {
                     return false;
                 };
-                self.operate(&op, range, whole);
+                self.operate(&op, range, whole, cx.hook);
                 self.clamp_vi();
                 return true;
             }
@@ -175,7 +202,7 @@ impl Editor {
             if whole && op == "vi-yank" {
                 self.line.cursor = range.start;
             }
-            self.operate(&op, range, whole);
+            self.operate(&op, range, whole, cx.hook);
             return true;
         }
         if n == 0
@@ -431,8 +458,10 @@ impl Editor {
                     return false;
                 };
                 if change.event != self.line.event {
-                    let event = change.event;
-                    return self.visit(h, event);
+                    let (event, cursor) = (change.event, change.cursor(!redo));
+                    let found = self.visit(h, event, cx.hook);
+                    self.line.cursor = cursor.min(self.line.text.len());
+                    return found;
                 }
                 if !change.apply(&mut self.line, redo) {
                     return false;
@@ -495,12 +524,16 @@ impl Editor {
                         },
                         p.min(self.line.mark)..p.max(self.line.mark),
                         true,
+                        cx.hook,
                     );
                     return true;
                 }
+                if w == "vi-change-eol" {
+                    self.begin_change();
+                }
                 self.cut(p..eol, true, false, false);
                 if w == "vi-change-eol" {
-                    self.begin_insert();
+                    self.begin_insert(cx.hook);
                 }
             }
             "kill-buffer" => self.cut(0..len, true, false, false),
@@ -557,8 +590,12 @@ impl Editor {
                             return false;
                         }
                         if w == "vi-substitute" && self.visual.is_some() {
-                            self.operate("vi-change", self.region(), self.visual == Some(true));
+                            let whole = self.visual == Some(true);
+                            self.operate("vi-change", self.region(), whole, cx.hook);
                             return true;
+                        }
+                        if w == "vi-substitute" {
+                            self.begin_change();
                         }
                         self.cut(
                             p..self.line.forward(p, n, self.combining).min(eol),
@@ -587,7 +624,7 @@ impl Editor {
                         );
                     }
                     if w == "vi-substitute" {
-                        self.begin_insert();
+                        self.begin_insert(cx.hook);
                     }
                 }
             }
@@ -718,17 +755,13 @@ impl Editor {
                         }
                         break;
                     }
-                    let event = self.line.event;
-                    let moved = self.step(h, down);
-                    if self.line.event == event {
-                        if w.contains("line") {
-                            self.line.cursor = p.min(self.line.text.len());
-                        }
-                        if moved == Some(false) && !vi {
-                            return false;
-                        }
-                        break;
+                    if w.contains("line") {
+                        self.line.cursor = p.min(self.line.text.len());
                     }
+                    if self.step(h, down, n - step, cx.hook) == Some(false) && !vi {
+                        return false;
+                    }
+                    break;
                 }
                 if vi {
                     self.goal_col = goal;
@@ -738,14 +771,15 @@ impl Editor {
             // Past the first or the last line these go on in the history.
             "beginning-of-line-hist" | "end-of-line-hist" => {
                 let end = w.starts_with("end");
-                for _ in 0..n {
+                for step in 0..n {
                     let at = self.line.cursor;
                     let limit = if end { self.line.text.len() } else { 0 };
                     if at == limit {
-                        if self.step(h, end).is_none() {
-                            return false;
+                        let moved = self.step(h, end, n - step, cx.hook);
+                        if !end {
+                            self.line.cursor = 0;
                         }
-                        self.line.cursor = if end { self.line.text.len() } else { 0 };
+                        return moved != Some(false);
                     } else if end {
                         let from = at + usize::from(at == self.line.eol(at));
                         self.line.cursor = self.line.eol(from);
@@ -767,16 +801,16 @@ impl Editor {
                     } else {
                         "history-search-backward"
                     };
-                    return self.builtin(search, args, h, words, extended_glob);
+                    return self.run_builtin(search, args, cx);
                 }
             }
             // Take back every undone change, or else undo one.
             "vi-undo-change" if self.redo.is_empty() => {
-                return self.builtin("undo", args, h, words, extended_glob);
+                return self.run_builtin("undo", args, cx);
             }
             "vi-undo-change" => {
                 while !self.redo.is_empty() {
-                    if !self.builtin("redo", &[], h, words, extended_glob) {
+                    if !self.run_builtin("redo", &[], cx) {
                         return false;
                     }
                 }
@@ -803,7 +837,7 @@ impl Editor {
                     self.memory.next = Some(next);
                     self.result = Outcome::Accept;
                 } else {
-                    return self.visit(h, next);
+                    return self.visit(h, next, cx.hook);
                 }
             }
             "end-of-buffer-or-history" if eol < len => self.line.cursor = len,
@@ -813,54 +847,62 @@ impl Editor {
                     .iter()
                     .find(|e| !self.memory.local_history || !e.foreign)
                 {
-                    self.visit(h, e.number);
+                    self.visit(h, e.number, cx.hook);
                 }
             }
             "vi-fetch-history" if negative => return false,
             "vi-fetch-history" if self.numeric.is_none() && self.line.event == self.current => {
                 self.line.cursor = self.line.bol(len);
             }
+            "vi-fetch-history"
+                if (self.dispatch == Dispatch::Vared || self.vared_prompts.is_some())
+                    && h.entries().is_empty() =>
+            {
+                return false;
+            }
+            // A script has no history, not even the line itself.
+            "end-of-history" | "end-of-buffer-or-history"
+                if self.dispatch == Dispatch::Vared && h.entries().is_empty() => {}
+            // No event of the number is no error.
             "end-of-history" | "end-of-buffer-or-history" | "vi-fetch-history" => {
-                return self.visit(
-                    h,
-                    if w == "vi-fetch-history" {
-                        self.numeric.map_or(self.current, |v| v.max(0) as usize)
-                    } else {
-                        self.current
-                    },
-                );
+                let event = match self.numeric {
+                    Some(v) if w == "vi-fetch-history" => v.max(0) as usize,
+                    _ => self.current,
+                };
+                self.visit(h, event, cx.hook);
             }
             "history-beginning-search-backward" | "history-beginning-search-forward" => {
+                let forward = w.ends_with("forward") != negative;
                 let prefix: String = self.line.text[..p].iter().collect();
-                for _ in 0..n {
-                    if !self.history(h, w.ends_with("forward"), Some(&prefix)) {
-                        return false;
-                    }
+                if !self.history(h, forward, n, &prefix, true, cx.hook) {
+                    return false;
                 }
                 self.line.cursor = p.min(self.line.text.len());
             }
             "history-search-backward" | "history-search-forward" => {
-                let head = args.first().map_or_else(
-                    || {
-                        self.line
-                            .text
-                            .iter()
-                            .take(
-                                self.line
-                                    .text
-                                    .iter()
-                                    .position(|c| c.is_whitespace())
-                                    .map_or(len, |p| p + 1),
-                            )
-                            .collect()
-                    },
-                    |s| String::from_utf8_lossy(s).into_owned(),
-                );
-                for _ in 0..n {
-                    if !self.history(h, w.ends_with("forward"), Some(&head)) {
-                        return false;
+                let forward = w.ends_with("forward") != negative;
+                let head = match (args.first(), &self.searched) {
+                    (Some(text), _) => String::from_utf8_lossy(text).into_owned(),
+                    // Go on with the text of the last search from its match.
+                    (None, Some((event, cursor, head)))
+                        if *event == self.line.event
+                            && *cursor == p
+                            && *event != self.current
+                            && self.line.mark == 0
+                            && self.text().starts_with(head) =>
+                    {
+                        head.clone()
                     }
+                    (None, _) => {
+                        let first = self.line.text.iter().position(|c| c.is_whitespace());
+                        let head = first.map_or(len, |space| space + 1);
+                        self.line.text[..head].iter().collect()
+                    }
+                };
+                if !self.history(h, forward, n, &head, args.is_empty(), cx.hook) {
+                    return false;
                 }
+                self.searched = Some((self.line.event, self.line.cursor, head));
             }
             "history-incremental-search-backward"
             | "history-incremental-search-forward"
@@ -871,44 +913,62 @@ impl Editor {
                 if self.dispatch == Dispatch::Vared && h.entries().is_empty() {
                     return false;
                 }
-                self.search = Some(Search {
-                    origin: self.line.clone(),
-                    query: args
-                        .first()
-                        .map(|s| String::from_utf8_lossy(s).into_owned())
-                        .unwrap_or_default(),
-                    forward: w.ends_with("forward"),
-                    failed: false,
-                    vi: w.starts_with("vi-"),
-                    original_direction: w.ends_with("forward"),
-                    pattern: w.contains("-pattern-"),
-                    extended_glob,
-                    matched: None,
-                    sensitive: self.numeric.is_some(),
-                });
-                if !w.starts_with("vi-") {
-                    self.search(h, false);
+                let forward = w.ends_with("forward");
+                let vi = w.starts_with("vi-");
+                if vi && let Some(text) = args.first() {
+                    let text = String::from_utf8_lossy(text).into_owned();
+                    let last = self.memory.vi_search.replace((text, forward));
+                    let found = self.vi_search(h, false, cx.hook);
+                    self.memory.vi_search = last;
+                    return found;
                 }
+                // The text of an argument is typed before what waits.
+                let keep = args.first().map(|text| {
+                    let waiting = self.pushed_keys.iter().map(Vec::len).sum();
+                    self.pushed_keys.push(text.clone());
+                    waiting
+                });
+                let search = Search {
+                    origin: self.line.clone(),
+                    forward,
+                    vi,
+                    original_direction: forward,
+                    pattern: w.contains("-pattern-"),
+                    extended_glob: cx.extended_glob,
+                    sensitive: self.numeric.is_some_and(|n| n != 1),
+                    at: p,
+                    again: (self.line.event, p),
+                    widget: w.into(),
+                    map: self.map.clone(),
+                    keep,
+                    ..Default::default()
+                };
+                self.begin_search(search, cx.hook);
             }
             "vi-repeat-search" | "vi-rev-repeat-search" => {
-                return self.vi_search(h, w == "vi-rev-repeat-search");
+                return self.vi_search(h, (w == "vi-rev-repeat-search") != negative, cx.hook);
             }
             "vi-cmd-mode" => {
                 if self.map == "vicmd" {
                     return false;
                 }
-                self.map = "vicmd".into();
+                let typed = self.line.clone();
+                self.select_keymap("vicmd", cx.hook);
                 self.overwrite = false;
-                if p > bol {
-                    self.line.cursor = self.line.backward(p, 1, self.combining);
-                }
                 if let Some(old) = self.vi_group.take() {
                     self.undo.truncate(self.vi_undo_start);
-                    if let Some(change) = Change::between(&old, &self.line) {
-                        self.undo.push(change);
-                    }
+                    self.undo.extend(Change::between(&old, &typed));
+                }
+                // What the hook did to the line is a change of its own.
+                self.undo.extend(Change::between(&typed, &self.line));
+                let p = self.line.cursor;
+                if p > self.line.bol(p) {
+                    self.line.cursor = self.line.backward(p, 1, self.combining);
                 }
                 self.visual = None;
+                if let Some(base) = &mut self.base {
+                    base.clone_from(&self.line);
+                }
             }
             "vi-insert" | "vi-add-next" | "vi-insert-bol" | "vi-add-eol" | "vi-replace" => {
                 self.line.cursor = match w {
@@ -917,14 +977,15 @@ impl Editor {
                     "vi-add-eol" => eol,
                     _ => p,
                 };
-                self.begin_insert();
                 self.overwrite = w == "vi-replace";
+                self.begin_insert(cx.hook);
             }
             "vi-open-line-above" | "vi-open-line-below" => {
-                self.begin_insert();
+                self.begin_change();
                 let at = if w.ends_with("above") { bol } else { eol };
                 self.line.splice(at..at, &['\n']);
                 self.line.cursor = at + usize::from(w.ends_with("below"));
+                self.begin_insert(cx.hook);
             }
             "vi-join" => {
                 if negative || n == 0 || eol == len {
@@ -946,9 +1007,10 @@ impl Editor {
                 }
             }
             "vi-change-whole-line" => {
+                self.begin_change();
                 self.line.cursor = self.line.first_nonblank(p);
                 self.cut(self.line.cursor..eol, true, false, false);
-                self.begin_insert();
+                self.begin_insert(cx.hook);
             }
             "vi-yank-eol" => {
                 if p == eol {
@@ -980,8 +1042,9 @@ impl Editor {
                     } else {
                         self.region()
                     };
-                    self.operate(w, range, linewise);
+                    self.operate(w, range, linewise, cx.hook);
                 } else {
+                    self.operator_last.clone_from(&self.last);
                     self.operator = Some((w.into(), n));
                 }
             }
@@ -1047,7 +1110,7 @@ impl Editor {
                         find.replace("prev", "next")
                     };
                 }
-                return self.literal(&find, c);
+                return self.literal(&find, c, cx.hook);
             }
             "vi-replace-chars" if negative || n == 0 => return false,
             "vi-replace-chars" if self.visual.is_none() && p + n > eol && !self.replaying => {
@@ -1075,13 +1138,19 @@ impl Editor {
                     if keys.is_empty() {
                         self.pushed_keys.pop();
                     }
-                    return self.literal(w, c);
+                    return self.literal(w, c, cx.hook);
                 }
                 self.pending = Some(w.into());
             }
-            "accept-search" => self.search = None,
             "execute-last-named-cmd" if self.last_named.is_empty() => {}
-            "execute-named-cmd" => self.named = Some(String::new()),
+            // Keys only: from a widget they do nothing.
+            "accept-search" => self.bell_requested = true,
+            "execute-named-cmd" if self.dispatch != Dispatch::Key => self.bell_requested = true,
+            "execute-named-cmd" => {
+                self.named_map.clone_from(&self.map);
+                self.named = Some(String::new());
+                self.select_keymap("main", cx.hook);
+            }
             "neg-argument" => {
                 self.numeric = Some(-1);
                 self.prefix = true;

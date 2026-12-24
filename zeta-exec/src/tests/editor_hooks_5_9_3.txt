@@ -1,0 +1,1106 @@
+# vi keys
+: bindkey -v; all keymap-select
+> ab c
+> \e
+> i
+> x\e
+> a
+> \e
+> A
+> \e
+> I
+> \e
+> R
+> \e
+> cw
+> z\e
+> cc
+> \e
+> o
+> \e
+> O
+> \e
+> C
+> \e
+> S
+> \e
+> s
+> \e
+> ^F
+= keymap-select self-insert vicmd (main) $'ab c' 4 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab c' 3 0
+= keymap-select self-insert vicmd (main) $'ab xc' 4 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab xc' 4 0
+= keymap-select vi-add-next vicmd (main) $'ab xc' 4 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab xc' 5 0
+= keymap-select vi-add-eol vicmd (main) $'ab xc' 5 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab xc' 0 0
+= keymap-select vi-insert-bol vicmd (main) $'ab xc' 0 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab xc' 0 0
+= keymap-select vi-replace vicmd (main) $'ab xc' 0 0
+= keymap-select vi-forward-word main (vicmd) $' xc' 0 0
+= keymap-select self-insert vicmd (main) $'z xc' 1 0
+= keymap-select vi-cmd-mode main (vicmd) $'' 0 0
+= keymap-select vi-change vicmd (main) $'' 0 0
+= keymap-select vi-cmd-mode main (vicmd) $'\n' 1 0
+= keymap-select vi-open-line-below vicmd (main) $'\n' 1 0
+= keymap-select vi-cmd-mode main (vicmd) $'\n\n' 1 0
+= keymap-select vi-open-line-above vicmd (main) $'\n\n' 1 0
+= keymap-select vi-cmd-mode main (vicmd) $'\n\n' 1 0
+= keymap-select vi-change-eol vicmd (main) $'\n\n' 1 0
+= keymap-select vi-cmd-mode main (vicmd) $'\n\n' 1 0
+= keymap-select vi-change-whole-line vicmd (main) $'\n\n' 1 0
+= snap beep vicmd () $'\n\n' 1 0
+
+# visual and operator
+: bindkey -v; all keymap-select
+> ab cd\e
+> v
+> ^F
+> \e
+> ^F
+> v
+> h
+> c
+> q
+> \e
+> d
+> l
+> ^F
+> y
+> \e
+> ^F
+> V
+> \e
+> ^F
+> .
+> ^F
+= keymap-select self-insert vicmd (main) $'ab cd' 5 0
+= snap visual-mode vicmd () $'ab cd' 4 0
+= snap deactivate-region vicmd () $'ab cd' 4 0
+= keymap-select vi-backward-char main (vicmd) $'ab ' 3 0
+= keymap-select self-insert vicmd (main) $'ab q' 4 0
+= snap vi-delete vicmd () $'ab ' 2 0
+= snap vi-yank vicmd () $'ab ' 2 0
+= snap deactivate-region vicmd () $'ab ' 2 0
+= snap vi-delete vicmd () $'ab' 1 0
+
+# line init and keymap over a new line
+: bindkey -v; all keymap-select line-init line-finish
+> :
+> \e
+> ^M
+> :
+> ^M
+> ^F
+= line-init accept-line main () $'' 0 0
+= keymap-select self-insert vicmd (main) $':' 1 0
+= line-finish accept-line vicmd () $':' 0 0
+= line-init zle-line-finish main () $'' 0 0
+= line-finish accept-line main () $':' 1 0
+= line-init zle-line-finish main () $'' 0 0
+= snap zle-line-init main () $'' 0 0
+
+# line init last widget
+: bindkey -v
+> ^F
+> :
+> ^M
+> ^F
+= snap accept-line main () $'' 0 0
+= snap accept-line main () $'' 0 0
+
+# redraw args
+: bindkey -v; all keymap-select line-init line-finish line-pre-redraw
+> :
+> \e
+> ^M
+= line-init accept-line main () $'' 0 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $':' 1 0
+= keymap-select self-insert vicmd (main) $':' 1 0
+= line-pre-redraw vi-cmd-mode vicmd (zle-line-pre-redraw) $':' 0 0
+= line-pre-redraw accept-line vicmd (zle-line-pre-redraw) $':' 0 0
+= line-finish accept-line vicmd () $':' 0 0
+= line-init zle-line-finish main () $'' 0 0
+
+# history moves
+: bindkey -e; all history-line-set
+> dr
+> ^P
+> ^P
+> x
+> ^N
+> ^N
+> ^N
+> ^F
+> \e<
+> \e>
+= history-line-set self-insert main () $'print three' 11 -1
+= history-line-set up-line-or-history main () $'echo two' 8 -2
+= history-line-set self-insert main () $'print three' 11 -1
+= history-line-set down-line-or-history main () $'dr' 2 0
+= snap down-line-or-history main () $'dr' 2 0
+= history-line-set snap main () $'. ./driver' 10 -4
+= history-line-set beginning-of-buffer-or-history main () $'dr' 2 0
+
+# history moves with count
+: bindkey -e; all history-line-set
+> \e2^P
+> ^F
+> \e5^P
+> ^F
+> \e9^N
+= history-line-set digit-argument main () $'echo two' 8 -2
+= snap up-line-or-history main () $'echo two' 8 -2
+= snap up-line-or-history main () $'echo two' 8 -2
+
+# history search
+: bindkey -e; all history-line-set; bindkey '^X^A' history-beginning-search-backward; bindkey '^X^B' history-beginning-search-forward
+> echo
+> \ep
+> \ep
+> \en
+> ^U
+> ec
+> ^X^A
+> ^X^A
+> ^X^B
+> ^F
+= history-line-set self-insert main () $'echo two' 8 -2
+= history-line-set history-search-backward main () $'echo one' 8 -3
+= history-line-set history-search-backward main () $'echo two' 8 -2
+= history-line-set self-insert main () $'echo one' 8 -3
+= history-line-set history-beginning-search-backward main () $'echo' 4 0
+= snap history-beginning-search-forward main () $'echo' 2 0
+
+# isearch emacs
+: bindkey -e; all history-line-set isearch-update isearch-exit keymap-select
+> dr
+> ^R
+> e
+> c
+> ^R
+> ^R
+> ^R
+> ^H
+> \e[C
+> ^F
+= isearch-update self-insert main () $'dr' 2 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= history-line-set zle-isearch-update main () $'echo two' 8 -2
+= isearch-update zle-history-line-set main () $'echo two' 0 -2
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 0 -3
+= isearch-update zle-isearch-update main () $'echo one' 0 -3
+= isearch-update zle-isearch-update main () $'echo one' 0 -3
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 0 -3
+= isearch-exit zle-isearch-update main () $'echo one' 0 -3
+= snap forward-char main () $'echo one' 1 -3
+
+# isearch with redraw hook
+: bindkey -e; all isearch-update isearch-exit line-pre-redraw history-line-set
+> ^R
+> e
+> \e[D
+> ^F
+= isearch-update accept-line main () $'' 0 0
+= line-pre-redraw zle-isearch-update main (zle-line-pre-redraw) $'' 0 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= line-pre-redraw zle-isearch-update main (zle-line-pre-redraw) $'print three' 10 -1
+= isearch-exit zle-isearch-update main () $'print three' 10 -1
+= line-pre-redraw zle-isearch-exit main (zle-line-pre-redraw) $'print three' 10 -1
+= line-pre-redraw history-incremental-search-backward main (zle-line-pre-redraw) $'print three' 10 -1
+= line-pre-redraw backward-char main (zle-line-pre-redraw) $'print three' 9 -1
+= snap backward-char main () $'print three' 9 -1
+= line-pre-redraw snap main (zle-line-pre-redraw) $'print three' 9 -1
+
+# isearch accept line
+: bindkey -e; all history-line-set isearch-update isearch-exit line-finish line-init
+> ^R
+> tw
+> ^M
+> ^F
+= line-init accept-line main () $'' 0 0
+= isearch-update zle-line-init main () $'' 0 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 6 -1
+= history-line-set zle-isearch-update main () $'echo two' 8 -2
+= isearch-update zle-history-line-set main () $'echo two' 5 -2
+= isearch-exit zle-isearch-update main () $'echo two' 5 -2
+= line-finish history-incremental-search-backward main () $'echo two' 5 -2
+= line-init zle-line-finish main () $'' 0 0
+= snap zle-line-init main () $'' 0 0
+
+# isearch abort by send break
+: bindkey -e; all history-line-set isearch-update isearch-exit
+> dr
+> ^R
+> e
+> c
+> ^G
+> ^F
+= isearch-update self-insert main () $'dr' 2 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= history-line-set zle-isearch-update main () $'echo two' 8 -2
+= isearch-update zle-history-line-set main () $'echo two' 0 -2
+= history-line-set zle-isearch-update main () $'dr' 2 0
+= isearch-exit zle-history-line-set main () $'dr' 2 0
+= snap history-incremental-search-backward main () $'dr' 2 0
+
+# isearch abort by interrupt
+: bindkey -e; all history-line-set isearch-update isearch-exit
+> dr
+> ^R
+> e
+> INT
+> ^F
+= isearch-update self-insert main () $'dr' 2 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= snap history-incremental-search-backward main () $'dr' 2 0
+
+# isearch fails
+: bindkey -e; all history-line-set isearch-update isearch-exit
+> ^R
+> e
+> q
+> q
+> ^H
+> ^H
+> \e[C
+> ^F
+= isearch-update accept-line main () $'' 0 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= isearch-update zle-isearch-update main () $'print three' 10 -1
+= isearch-update zle-isearch-update main () $'print three' 10 -1
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= isearch-exit zle-isearch-update main () $'print three' 10 -1
+= snap forward-char main () $'print three' 11 -1
+
+# isearch from vicmd
+: bindkey -v; all history-line-set isearch-update isearch-exit keymap-select; bindkey -a '^R' history-incremental-search-backward
+> xy\e
+> ^R
+> t
+> ^F
+> ^F
+= keymap-select self-insert vicmd (main) $'xy' 2 0
+= keymap-select vi-cmd-mode main (vicmd) $'xy' 1 0
+= isearch-update zle-keymap-select main () $'xy' 1 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 6 -1
+= isearch-exit zle-isearch-update main () $'print three' 6 -1
+= keymap-select zle-isearch-exit vicmd (main) $'print three' 6 -1
+= snap history-incremental-search-backward vicmd () $'print three' 6 -1
+= snap snap vicmd () $'print three' 6 -1
+
+# isearch in viins and escape
+: bindkey -v; all history-line-set isearch-update isearch-exit keymap-select; bindkey '^R' history-incremental-search-backward
+> xy
+> ^R
+> t
+> \e
+> ^F
+> ^F
+= isearch-update self-insert main () $'xy' 2 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 6 -1
+= keymap-select zle-isearch-update vicmd (main) $'print three' 6 -1
+= isearch-update zle-keymap-select vicmd () $'print three' 6 -1
+= isearch-exit zle-isearch-update vicmd () $'print three' 6 -1
+= keymap-select zle-isearch-exit main (vicmd) $'print three' 6 -1
+= snap history-incremental-search-backward main () $'print three' 6 -1
+= snap snap main () $'print three' 6 -1
+
+# isearch in viins and escape twice
+: bindkey -v; all history-line-set isearch-update isearch-exit keymap-select; bindkey '^R' history-incremental-search-backward; bindkey -a '^V' vi-cmd-mode
+> xy
+> ^R
+> t
+> \e
+> ^V
+> w
+> \e
+> h
+> ^F
+= isearch-update self-insert main () $'xy' 2 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 6 -1
+= keymap-select zle-isearch-update vicmd (main) $'print three' 6 -1
+= isearch-update zle-keymap-select vicmd () $'print three' 6 -1
+= keymap-select zle-isearch-update main (vicmd) $'print three' 6 -1
+= isearch-update zle-keymap-select main () $'print three' 6 -1
+= history-line-set zle-isearch-update main () $'echo two' 8 -2
+= isearch-update zle-history-line-set main () $'echo two' 5 -2
+= keymap-select zle-isearch-update vicmd (main) $'echo two' 5 -2
+= isearch-update zle-keymap-select vicmd () $'echo two' 5 -2
+= isearch-exit zle-isearch-update vicmd () $'echo two' 5 -2
+= keymap-select zle-isearch-exit main (vicmd) $'echo two' 5 -2
+= snap self-insert main () $'echo htwo' 6 -2
+
+# isearch called by a widget
+: bindkey -e; all history-line-set isearch-update isearch-exit
+: w() { note "in $LASTWIDGET"; zle history-incremental-search-backward; note "out $? $LASTWIDGET $WIDGET"; hook }; zle -N w; bindkey '^T' w
+> ^T
+> e
+> \e[D
+> ^F
+= in accept-line
+= isearch-update accept-line main () $'' 0 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= isearch-exit zle-isearch-update main () $'print three' 10 -1
+= out 0 history-incremental-search-backward w
+= w history-incremental-search-backward main () $'print three' 10 -1
+= snap backward-char main () $'print three' 9 -1
+
+# isearch with argument
+: bindkey -e; all history-line-set isearch-update isearch-exit
+: w() { zle history-incremental-search-backward ec; note "out $? $LASTWIDGET" }; zle -N w; bindkey '^T' w
+> ^T
+> ^F
+= isearch-update accept-line main () $'' 0 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= history-line-set zle-isearch-update main () $'echo two' 8 -2
+= isearch-update zle-history-line-set main () $'echo two' 0 -2
+= isearch-exit zle-isearch-update main () $'echo two' 0 -2
+= out 0 history-incremental-search-backward
+
+# isearch parameters
+: bindkey -e; h() { note "$WIDGET $ISEARCHMATCH_ACTIVE $ISEARCHMATCH_START $ISEARCHMATCH_END <$LASTSEARCH> <$LASTABORTEDSEARCH> $CONTEXT" }
+: zle -N zle-isearch-update h; zle -N zle-isearch-exit h; zle -N zle-line-init h; zle -N h; bindkey '^T' h
+> ^R
+> t
+> w
+> ^R
+> ^M
+> ^R
+> o
+> ^G
+> ^T
+= zle-line-init 0 0 0 <> <> start
+= zle-isearch-update 0 0 0 <> <> start
+= zle-isearch-update 1 6 7 <> <> start
+= zle-isearch-update 1 5 7 <> <> start
+= zle-isearch-update 0 5 7 <> <> start
+= zle-isearch-exit 0 5 7 <tw> <> start
+= zle-line-init 0 5 7 <tw> <> start
+= zle-isearch-update 0 5 7 <tw> <> start
+= zle-isearch-update 1 7 8 <tw> <> start
+= zle-isearch-exit 1 7 8 <tw> <o> start
+= h 0 7 8 <tw> <o> start
+
+# vi search
+: bindkey -v; all history-line-set isearch-update isearch-exit keymap-select
+> ab\e
+> /
+> two
+> ^M
+> ^F
+> n
+> N
+> ?
+> ec
+> \e
+> ^F
+> /
+> ^G
+= keymap-select self-insert vicmd (main) $'ab' 2 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab' 1 0
+= keymap-select zle-keymap-select vicmd (main) $'ab' 1 0
+= history-line-set zle-keymap-select vicmd () $'echo two' 7 -2
+= snap vi-history-search-backward vicmd () $'echo two' 7 -2
+= keymap-select vi-rev-repeat-search main (vicmd) $'echo two' 7 -2
+= keymap-select zle-keymap-select vicmd (main) $'echo two' 7 -2
+= snap vi-history-search-forward vicmd () $'echo two' 7 -2
+= keymap-select snap main (vicmd) $'echo two' 7 -2
+
+# vi search update
+: bindkey -v; all line-pre-redraw keymap-select history-line-set
+> a\e
+> /
+> t
+> w
+> ^M
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'a' 1 0
+= keymap-select self-insert vicmd (main) $'a' 1 0
+= line-pre-redraw vi-cmd-mode vicmd (zle-line-pre-redraw) $'a' 0 0
+= keymap-select vi-cmd-mode main (vicmd) $'a' 0 0
+= keymap-select zle-keymap-select vicmd (main) $'a' 0 0
+= history-line-set zle-keymap-select vicmd () $'echo two' 7 -2
+= line-pre-redraw vi-history-search-backward vicmd (zle-line-pre-redraw) $'echo two' 7 -2
+
+# named command
+: bindkey -v; all keymap-select history-line-set; bindkey -a ':' execute-named-cmd
+> ab\e
+> :
+> vi-insert
+> ^M
+> \e
+> :
+> ^G
+> :
+> up-hist
+> ^I
+> ^M
+> ^F
+= keymap-select self-insert vicmd (main) $'ab' 2 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab' 1 0
+= keymap-select zle-keymap-select vicmd (main) $'ab' 1 0
+= keymap-select zle-keymap-select main (vicmd) $'ab' 1 0
+= keymap-select vi-insert vicmd (main) $'ab' 1 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab' 0 0
+= keymap-select zle-keymap-select vicmd (main) $'ab' 0 0
+= keymap-select undefined-key main (vicmd) $'ab' 0 0
+= keymap-select zle-keymap-select vicmd (main) $'ab' 0 0
+= history-line-set zle-keymap-select vicmd () $'print three' 10 -1
+= snap up-history vicmd () $'print three' 10 -1
+
+# where is
+: bindkey -v; all keymap-select; bindkey -a '^T' where-is
+> ab\e
+> ^T
+> undo
+> ^M
+> ^F
+= keymap-select self-insert vicmd (main) $'ab' 2 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab' 1 0
+= keymap-select zle-keymap-select vicmd (main) $'ab' 1 0
+= snap where-is vicmd () $'ab' 1 0
+
+# zle -K
+: bindkey -e; all keymap-select
+: w() { zle -K vicmd; note "$? $LASTWIDGET $KEYMAP"; zle -K vicmd; zle -K nosuch; note "$? $KEYMAP"; zle -K emacs; zle -K main; }; zle -N w; bindkey '^T' w
+: v() { zle -K vicmd; }; zle -N v; bindkey '^V' v
+> ^T
+> ^F
+> ^V
+> ^F
+= keymap-select accept-line vicmd (main) $'' 0 0
+= 0 zle-keymap-select vicmd
+= 1 vicmd
+= keymap-select zle-keymap-select emacs (vicmd) $'' 0 0
+= keymap-select zle-keymap-select main (emacs) $'' 0 0
+= snap w main () $'' 0 0
+= keymap-select snap vicmd (main) $'' 0 0
+= snap v vicmd () $'' 0 0
+
+# zle call -K
+: bindkey -e; all keymap-select
+: w() { zle snap -K vicmd a b; note "$? $LASTWIDGET $KEYMAP"; zle snap -K nosuch x; note "$? $KEYMAP"; }; zle -N w; bindkey '^T' w
+> ^T
+= keymap-select accept-line vicmd (main) $'' 0 0
+= w zle-keymap-select vicmd (a b) $'' 0 0
+= keymap-select snap main (vicmd) $'' 0 0
+= 0 zle-keymap-select main
+= 1 main
+
+# keymap removed
+: bindkey -N mine emacs; bindkey -M mine '^F' snap; bindkey -e; all keymap-select
+: w() { zle -K mine }; zle -N w; bindkey '^T' w
+: v() { bindkey -D mine; note "$KEYMAP" }; zle -N v; bindkey -M mine '^V' v; bindkey -M .safe '^F' snap 2>/dev/null
+> ^T
+> ^V
+> ^F
+> x
+> ^F
+= keymap-select accept-line mine (main) $'' 0 0
+= mine
+= keymap-select v .safe (mine) $'' 0 0
+
+# recursive edit
+: bindkey -v; all keymap-select line-init line-finish history-line-set
+: w() { note "in $KEYMAP"; zle recursive-edit; note "out $? $KEYMAP" }; zle -N w; bindkey '^T' w; bindkey -a '^T' w
+> ^T
+> ab\e
+> ^M
+> ^F
+= line-init accept-line main () $'' 0 0
+= in main
+= keymap-select self-insert vicmd (main) $'ab' 2 0
+= out 0 vicmd
+= snap w vicmd () $'ab' 1 0
+
+# HISTNO
+: bindkey -e; all history-line-set
+: w() { HISTNO=$((HISTNO-2)); hook; HISTNO=$HISTNO; HISTNO=99999; note "$? $LASTWIDGET"; hook }; zle -N w; bindkey '^T' w
+> ab
+> ^T
+> ^F
+= history-line-set self-insert main () $'echo two' 8 -2
+= w zle-history-line-set main () $'echo two' 8 -2
+= history-line-set zle-history-line-set main () $'echo two' 8 -2
+= 0 zle-history-line-set
+= w zle-history-line-set main () $'echo two' 8 -2
+= snap w main () $'echo two' 8 -2
+
+# undo over lines
+: bindkey -e; all history-line-set; bindkey '^X^Z' redo
+> ab
+> ^P
+> c
+> ^P
+> d
+> ^_
+> ^_
+> ^_
+> ^_
+> ^X^Z
+> ^X^Z
+> ^F
+= history-line-set self-insert main () $'print three' 11 -1
+= history-line-set self-insert main () $'echo two' 8 -2
+= history-line-set undo main () $'print threec' 12 -1
+= history-line-set undo main () $'ab' 2 0
+= history-line-set undo main () $'print three' 11 -1
+= snap redo main () $'print threec' 12 -1
+
+# end of history when there
+: bindkey -e; all history-line-set; bindkey '^T' end-of-history; bindkey '^V' beginning-of-history
+> ab
+> ^T
+> ^V
+> ^V
+> ^T
+= history-line-set self-insert main () $'ab' 2 0
+= history-line-set end-of-history main () $'. ./driver' 10 -4
+= history-line-set beginning-of-history main () $'. ./driver' 10 -4
+= history-line-set beginning-of-history main () $'ab' 2 0
+
+# infer and accept
+: bindkey -e; all history-line-set line-init; bindkey '^X^N' infer-next-history
+> \e<
+> ^N
+> ^O
+> ^F
+> ^U
+> echo one
+> ^X^N
+= line-init accept-line main () $'' 0 0
+= history-line-set zle-line-init main () $'. ./driver' 10 -4
+= history-line-set beginning-of-buffer-or-history main () $'echo one' 8 -3
+= line-init accept-line-and-down-history main () $'echo two' 8 -3
+= snap zle-line-init main () $'echo two' 8 -3
+
+# down with nothing
+: bindkey -e; all history-line-set
+> ^N
+> ab^N
+> ^F
+= snap down-line-or-history main () $'ab' 2 0
+
+# prompt sees keymap
+: bindkey -v; setopt promptsubst; PS1='<${KEYMAP-none}|$WIDGET>'; zle-keymap-select() { zle reset-prompt }; zle -N zle-keymap-select
+> a
+> \e
+> i
+> ^M
+= 
+
+# prompt with init
+: bindkey -v; setopt promptsubst; PS1='<${KEYMAP-none}>'; zle-keymap-select() { zle reset-prompt; zle -R }; zle -N zle-keymap-select; zle-line-init() { zle -K vicmd }; zle -N zle-line-init
+> a
+= 
+
+# isearch forward and turn
+: unsetopt flowcontrol; bindkey -e; all history-line-set isearch-update isearch-exit
+> \e<
+> ^S
+> e
+> ^R
+> ^S
+> ^S
+> ^H
+> \e[C
+> ^F
+= history-line-set accept-line main () $'. ./driver' 10 -4
+= isearch-update beginning-of-buffer-or-history main () $'. ./driver' 10 -4
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 1 -3
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 0 -3
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 1 -3
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 8 -3
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 1 -3
+= isearch-exit zle-isearch-update main () $'echo one' 1 -3
+= snap forward-char main () $'echo one' 2 -3
+
+# isearch delete word and clear
+: bindkey -e; all history-line-set isearch-update isearch-exit; bindkey -M isearch '^L' clear-screen
+> ^R
+> e
+> c
+> ^R
+> ^W
+> ^L
+> ^W
+> ^W
+> ^W
+> ^F
+= isearch-update accept-line main () $'' 0 0
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= history-line-set zle-isearch-update main () $'echo two' 8 -2
+= isearch-update zle-history-line-set main () $'echo two' 0 -2
+= history-line-set zle-isearch-update main () $'echo one' 8 -3
+= isearch-update zle-history-line-set main () $'echo one' 0 -3
+= history-line-set zle-isearch-update main () $'print three' 11 -1
+= isearch-update zle-history-line-set main () $'print three' 10 -1
+= isearch-update zle-isearch-update main () $'print three' 10 -1
+= history-line-set zle-isearch-update main () $'' 0 0
+= isearch-update zle-history-line-set main () $'' 0 0
+= history-line-set zle-isearch-update main () $'' 0 0
+= isearch-update zle-history-line-set main () $'' 0 0
+= history-line-set zle-isearch-update main () $'' 0 0
+= isearch-update zle-history-line-set main () $'' 0 0
+= isearch-exit zle-isearch-update main () $'' 0 0
+= snap history-incremental-search-backward main () $'' 0 0
+
+# isearch keys of a user accept-line
+: bindkey -e; all isearch-exit; accept-line() { note user; zle .accept-line }; zle -N accept-line
+> ^R
+> tw
+> ^M
+= isearch-exit accept-line main () $'echo two' 5 -2
+
+# isearch wrapper keys
+: bindkey -e; w() { zle history-incremental-search-backward; note "$? ${(V)KEYS}" }; zle -N w; bindkey '^T' w; v() { zle vi-history-search-backward; note "$? ${(V)KEYS}" }; zle -N v; bindkey '^V' v
+> ^T
+> e
+> ^G
+> ^T
+> eqq
+> \e[C
+> ^V
+> two
+> ^M
+> ^F
+> ^V
+> zzz
+> ^M
+> ^F
+= 3 ^G
+= 1 ^[[C
+= 0 ^M
+= snap v main () $'echo two' 8 -2
+= 1 ^M
+= snap v main () $'echo two' 8 -2
+
+# mark over history
+: bindkey -e; h() { note "$MARK $CURSOR $BUFFER" }; zle -N h; bindkey '^T' h
+> abcdef
+> \e[D\e[D
+> ^@
+> ^T
+> ^P
+> ^T
+> \e[D
+> ^N
+> ^T
+= 4 4 abcdef
+= 4 11 print three
+= 4 6 abcdef
+
+# history search remembers
+: print -s 'ecl a'; print -s 'echo four'; print -s ec; bindkey -e; all history-line-set
+> ec
+> \ep
+> \ep
+> \ep
+> \ep
+> \en
+> \en
+> \en
+> \en
+> \en
+> ^F
+= history-line-set self-insert main () $'echo four' 9 -2
+= history-line-set history-search-backward main () $'ecl a' 5 -3
+= history-line-set history-search-backward main () $'echo two' 8 -5
+= history-line-set history-search-backward main () $'echo one' 8 -6
+= history-line-set history-search-backward main () $'echo two' 8 -5
+= history-line-set history-search-forward main () $'ecl a' 5 -3
+= history-line-set history-search-forward main () $'echo four' 9 -2
+= history-line-set history-search-forward main () $'ec' 2 0
+= snap history-search-forward main () $'ec' 2 0
+
+# history search count
+: bindkey -e; all history-line-set
+> echo
+> \e2\ep
+> \e3\ep
+> \e2\en
+> ^F
+= history-line-set digit-argument main () $'echo one' 8 -3
+= history-line-set digit-argument main () $'echo' 4 0
+= snap history-search-forward main () $'echo' 4 0
+
+# dups
+: setopt histignoredups; print -s 'aa'; print -s 'bb'; bindkey -e; all history-line-set; HISTBEEP=1
+> bb
+> ^P
+> ^P
+> ^N
+> ^N
+> ^N
+= history-line-set self-insert main () $'aa' 2 -2
+= history-line-set up-line-or-history main () $'print three' 11 -3
+= history-line-set up-line-or-history main () $'aa' 2 -2
+= history-line-set down-line-or-history main () $'bb' 2 -1
+
+# multi line and count
+: print -s $'x\ny'; bindkey -e; all history-line-set; bindkey '^T' up-line-or-history; bindkey '^X^T' beginning-of-line-hist; bindkey '^X^Y' end-of-line-hist
+> \e2^T
+> ^F
+> ^T
+> ^F
+> \e2^T
+> ^F
+> \e2^X^T
+> ^F
+> \e3^X^Y
+> ^F
+= history-line-set digit-argument main () $'print three' 11 -2
+= snap up-line-or-history main () $'print three' 11 -2
+= history-line-set snap main () $'echo two' 8 -3
+= snap up-line-or-history main () $'echo two' 8 -3
+= history-line-set digit-argument main () $'. ./driver' 10 -5
+= snap up-line-or-history main () $'. ./driver' 10 -5
+= snap beginning-of-line-hist main () $'. ./driver' 0 -5
+= history-line-set digit-argument main () $'echo two' 8 -3
+= snap end-of-line-hist main () $'echo two' 8 -3
+
+# literal in operator
+: bindkey -v; all keymap-select
+> abcabc\e
+> 0
+> cfc
+> z\e
+> ^F
+> 0
+> dl
+> ^F
+> 3G
+> ^F
+= keymap-select self-insert vicmd (main) $'abcabc' 6 0
+= keymap-select vi-find-next-char main (vicmd) $'abc' 0 0
+= keymap-select self-insert vicmd (main) $'zabc' 1 0
+= snap vi-cmd-mode vicmd () $'zabc' 0 0
+= snap vi-delete vicmd () $'abc' 0 0
+= snap vi-fetch-history vicmd () $'echo two' 7 -2
+
+# vi search keys
+: bindkey -v; all keymap-select history-line-set
+> ab\e
+> /
+> tq^H
+> ^L
+> ^X
+> \e[A
+> ^M
+> ^F
+= keymap-select self-insert vicmd (main) $'ab' 2 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab' 1 0
+= keymap-select zle-keymap-select vicmd (main) $'ab' 1 0
+= history-line-set zle-keymap-select vicmd () $'print three' 10 -1
+= snap vi-history-search-backward vicmd () $'print three' 10 -1
+
+# init on a text
+: bindkey -e; all line-init line-pre-redraw line-finish
+> print -z hello
+> ^M
+> x
+= line-init accept-line main () $'' 0 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'p' 1 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'pr' 2 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'pri' 3 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'prin' 4 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print' 5 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print ' 6 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -' 7 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -z' 8 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -z ' 9 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -z h' 10 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -z he' 11 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -z hel' 12 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -z hell' 13 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'print -z hello' 14 0
+= line-pre-redraw accept-line main (zle-line-pre-redraw) $'print -z hello' 14 0
+= line-finish accept-line main () $'print -z hello' 14 0
+= line-init zle-line-finish main () $'hello' 5 0
+= line-pre-redraw zle-line-init main (zle-line-pre-redraw) $'hello' 5 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'hellox' 6 0
+
+# pushed keys and redraw
+: bindkey -e; all line-pre-redraw; w() { zle -U abc }; zle -N w; bindkey '^T' w
+> ^T
+= line-pre-redraw w main (zle-line-pre-redraw) $'' 0 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'a' 1 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'ab' 2 0
+= line-pre-redraw self-insert main (zle-line-pre-redraw) $'abc' 3 0
+
+# hook errors
+: bindkey -v; zle-keymap-select() { note a; nosuchcmd; return 3; note b }; zle -N zle-keymap-select; zle-line-init() { false }; zle -N zle-line-init
+: v() { zle -K vicmd; note $? }; zle -N v; bindkey '^T' v
+> ^T
+= a
+= 0
+
+# hook accepts line
+: bindkey -v; zle-keymap-select() { [[ $KEYMAP == vicmd ]] && zle accept-line }; zle -N zle-keymap-select; preexec() { note "run $1" }
+> :
+> \e
+> ^F
+= run :
+= snap vi-cmd-mode main () $'' 0 0
+
+# hook edits
+: bindkey -v; zle-keymap-select() { LBUFFER+=$KEYMAP }; zle -N zle-keymap-select
+> ab
+> \e
+> ^F
+> u
+> ^F
+> x
+> A
+> z\e
+> ^F
+= snap vi-cmd-mode vicmd () $'abvicmd' 6 0
+= snap undo vicmd () $'ab' 1 0
+= snap vi-cmd-mode vicmd () $'amainzvicmd' 10 0
+
+# hooks linked to widgets
+: bindkey -e; zle -A up-history zle-keymap-select; zle -A snap zle-history-line-set; w() { zle -K vicmd }; zle -N w; bindkey '^T' w
+> ^T
+> ^F
+= history-line-set accept-line vicmd () $'print three' 10 -1
+= snap w vicmd () $'print three' 10 -1
+
+# hook without function
+: bindkey -e; zle -N zle-keymap-select nofunc; w() { zle -K vicmd; note $? }; zle -N w; bindkey '^T' w
+> ^T
+> ^F
+= 0
+= snap w vicmd () $'' 0 0
+
+# same entries in a row
+: print -s aa; print -s aa; print -s ab; print -s aa; bindkey -e; all history-line-set; bindkey '^X^A' history-beginning-search-backward; bindkey '^X^B' history-beginning-search-forward
+> ^P
+> ^P
+> ^P
+> ^P
+> ^N
+> ^N
+> ^N
+> ^N
+> ^F
+> a
+> ^X^A
+> ^X^A
+> ^X^A
+> ^X^B
+> ^X^B
+> ^X^B
+> ^F
+= history-line-set accept-line main () $'aa' 2 -1
+= history-line-set up-line-or-history main () $'ab' 2 -2
+= history-line-set up-line-or-history main () $'aa' 2 -3
+= history-line-set up-line-or-history main () $'aa' 2 -4
+= history-line-set up-line-or-history main () $'aa' 2 -3
+= history-line-set down-line-or-history main () $'ab' 2 -2
+= history-line-set down-line-or-history main () $'aa' 2 -1
+= history-line-set down-line-or-history main () $'' 0 0
+= snap down-line-or-history main () $'' 0 0
+= history-line-set self-insert main () $'aa' 2 -1
+= history-line-set history-beginning-search-backward main () $'ab' 2 -2
+= history-line-set history-beginning-search-backward main () $'aa' 2 -3
+= history-line-set history-beginning-search-backward main () $'ab' 2 -2
+= history-line-set history-beginning-search-forward main () $'aa' 2 -1
+= history-line-set history-beginning-search-forward main () $'a' 1 0
+= snap history-beginning-search-forward main () $'a' 1 0
+
+# find no dups
+: setopt histfindnodups; print -s aa; print -s ab; print -s aa; print -s ac; bindkey -e; all history-line-set; bindkey '^X^A' history-beginning-search-backward; bindkey '^X^B' history-beginning-search-forward
+> ^P
+> ^P
+> ^P
+> ^P
+> ^N
+> ^N
+> ^N
+> ^N
+> ^F
+> a
+> ^X^A
+> ^X^A
+> ^X^A
+> ^X^B
+> ^X^B
+> ^X^B
+> ^F
+= history-line-set accept-line main () $'ac' 2 -1
+= history-line-set up-line-or-history main () $'aa' 2 -2
+= history-line-set up-line-or-history main () $'ab' 2 -3
+= history-line-set up-line-or-history main () $'aa' 2 -4
+= history-line-set up-line-or-history main () $'ab' 2 -3
+= history-line-set down-line-or-history main () $'aa' 2 -2
+= history-line-set down-line-or-history main () $'ac' 2 -1
+= history-line-set down-line-or-history main () $'' 0 0
+= snap down-line-or-history main () $'' 0 0
+= history-line-set self-insert main () $'ac' 2 -1
+= history-line-set history-beginning-search-backward main () $'aa' 2 -2
+= history-line-set history-beginning-search-backward main () $'ab' 2 -3
+= history-line-set history-beginning-search-backward main () $'aa' 2 -2
+= history-line-set history-beginning-search-forward main () $'ac' 2 -1
+= history-line-set history-beginning-search-forward main () $'a' 1 0
+= snap history-beginning-search-forward main () $'a' 1 0
+
+# vi search count and same
+: bindkey -v; print -s 'k 1'; print -s 'k 2'; print -s 'k 2'; print -s 'k 3'; all history-line-set
+> \e
+> /
+> k
+> ^M
+> n
+> n
+> 2N
+> 3n
+> 9n
+> ^F
+= history-line-set vi-cmd-mode vicmd () $'k 3' 2 -1
+= history-line-set vi-history-search-backward vicmd () $'k 2' 2 -2
+= history-line-set vi-repeat-search vicmd () $'k 1' 2 -4
+= history-line-set digit-argument vicmd () $'k 2' 2 -2
+= snap vi-repeat-search vicmd () $'k 2' 2 -2
+
+# vi search by argument
+: bindkey -e; all history-line-set; w() { zle vi-history-search-backward two; note "$? $CURSOR"; zle vi-repeat-search; note $? }; zle -N w; bindkey '^T' w
+> ^T
+= history-line-set accept-line main () $'echo two' 8 -2
+= 0 8
+= 1
+
+# search with arg
+: bindkey -e; all history-line-set; w() { zle history-search-backward print; note "$? $CURSOR"; zle history-search-backward -- echo; note "$? $CURSOR"; zle history-search-forward absent; note $?; zle history-search-forward pr; note $? }; zle -N w; bindkey '^T' w
+> pr
+> ^T
+> ^F
+= history-line-set self-insert main () $'print three' 11 -1
+= 0 11
+= history-line-set history-search-backward main () $'echo two' 8 -2
+= 0 8
+= 1
+= history-line-set history-search-forward main () $'print three' 11 -1
+= 0
+= snap w main () $'print three' 11 -1
+
+# named command in a line
+: bindkey -v; all keymap-select; bindkey -a ':' execute-named-cmd
+> ab\e
+> :
+> vi-ins
+> ^M
+> ^F
+> \e
+> :
+> nosuch^M
+> ^F
+> ^U^H^H^H^H^H^H^H^H
+> beginning-of-l^M
+> ^F
+> :
+> x^G
+> ^F
+= keymap-select self-insert vicmd (main) $'ab' 2 0
+= keymap-select vi-cmd-mode main (vicmd) $'ab' 1 0
+= keymap-select zle-keymap-select vicmd (main) $'ab' 1 0
+= keymap-select zle-keymap-select main (vicmd) $'ab' 1 0
+= snap accept-line main () $'' 0 0
+= snap accept-line main () $'' 0 0
+= snap list-expand main () $':x' 2 0
+
+# digits
+: bindkey -e; all line-pre-redraw history-line-set
+> \e2
+> ^P
+> \e-
+> ^P
+= line-pre-redraw digit-argument main (zle-line-pre-redraw) $'' 0 0
+= history-line-set digit-argument main () $'echo two' 8 -2
+= line-pre-redraw up-line-or-history main (zle-line-pre-redraw) $'echo two' 8 -2
+= line-pre-redraw neg-argument main (zle-line-pre-redraw) $'echo two' 8 -2
+= history-line-set neg-argument main () $'print three' 11 -1
+= line-pre-redraw up-line-or-history main (zle-line-pre-redraw) $'print three' 11 -1
+
+# widget parameter
+: bindkey -e; a() { note a $WIDGET $LASTWIDGET ${(q)KEYS}; }; zle -N a; w() { note w $WIDGET $LASTWIDGET; zle a; note w $WIDGET $LASTWIDGET; zle a -w; note w $WIDGET $LASTWIDGET; zle a -f nolast; note w $WIDGET $LASTWIDGET; zle a -fnolast -Nw - -x; zle kill-word; note w $LASTWIDGET; zle a -x; note $?; zle a -K; note $?; zle a -wfno; note $?; }; zle -N w; bindkey '^T' w
+> x^T
+> ^T
+= w w self-insert
+= a w self-insert $'\024'
+= w w a
+= a a a $'\024'
+= w w a
+= a w a $'\024'
+= w w a
+= w kill-word
+= 1
+= 1
+= 1
+= w w w
+= a w w $'\024'
+= w w a
+= a a a $'\024'
+= w w a
+= a w a $'\024'
+= w w a
+= w kill-word
+= 1
+= 1
+= 1
+
+# hook called with zle
+: bindkey -v; zle -N zle-keymap-select hook; w() { zle vi-cmd-mode; note "w $LASTWIDGET $KEYMAP $CURSOR"; zle vi-insert; note "w $LASTWIDGET $KEYMAP $CURSOR" }; zle -N w; bindkey '^T' w
+> abc
+> ^T
+> d
+> ^F
+= keymap-select self-insert vicmd (main) $'abc' 3 0
+= w vi-cmd-mode vicmd 2
+= keymap-select vi-cmd-mode main (vicmd) $'abc' 2 0
+= w vi-insert main 2
+= snap self-insert main () $'abdc' 3 0
+
+# state of the editor
+: bindkey -v; w() { note $KEYMAP $ZLE_STATE $CONTEXT }; zle -N w; bindkey '^T' w; bindkey -a '^T' w; zle -N zle-keymap-select w; bindkey -a '^L' set-local-history
+> ab^T
+> \e
+> ^T
+> R
+> x^T
+> \e
+> ^L^T
+> I
+> (^M
+> ^T
+= main globalhistory insert start
+= vicmd globalhistory insert start
+= vicmd globalhistory insert start
+= main globalhistory overwrite start
+= main globalhistory overwrite start
+= vicmd globalhistory overwrite start
+= vicmd insert localhistory start
+= main insert localhistory start
+= main insert localhistory cont

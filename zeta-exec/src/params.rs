@@ -2306,9 +2306,13 @@ impl Shell<'_> {
         let state = &mut *self.state;
         if !param.hide_special
             && let Some(editor) = &mut state.editor
-            && let Some(result) = editor.set(name, &param.data, &state.history)
+            && let Some(result) = editor.set(name, &param.data)
         {
             return result;
+        }
+        if name == "HISTNO" && !param.hide_special && state.editor.is_some() {
+            self.set_history_line(&param.data, fds);
+            return Ok(());
         }
         if !param.hide_special
             && let Some(storage) = path_scalar(name)
