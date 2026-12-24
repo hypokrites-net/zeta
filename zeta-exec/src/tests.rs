@@ -2730,7 +2730,7 @@ fn launch_enoent_for_an_existing_executable_is_command_not_found() {
 fn missing_shebang_interpreter_reports_126_without_running_the_handler() {
     let dir = tempdir().unwrap();
     for (header, name) in [
-        ("#!/bin/sh\r", "/bin/sh\r"),
+        ("#!/bin/sh\r", "/bin/sh^M"),
         ("#!nosuchinterp", "nosuchinterp"),
     ] {
         executable_fixture(

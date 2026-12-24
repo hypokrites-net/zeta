@@ -1662,7 +1662,7 @@ impl Shell<'_> {
                         if alarm != before {
                             output.read(WidgetRead::Alarm(alarm), vec![])?;
                         }
-                        if self.exits() {
+                        if matches!(self.jump, Some(Jump::Exit | Jump::DeferredExit(_))) {
                             // The way out needs no message.
                             return Err(Fault {
                                 code: self.last,

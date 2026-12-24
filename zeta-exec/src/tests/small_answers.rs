@@ -193,6 +193,10 @@ fn messages_show_control_characters_of_names() {
             "$n() { nosuch }; $n",
             format!("{shown}: command not found: nosuch\n"),
         ),
+        (
+            "f() { zparseopts -F a=x }; f --$n",
+            format!("f: bad option: --{shown}\n"),
+        ),
         // A program's own output stays as it is.
         ("print -rnu2 -- $n", "a\x1b]0;b\x07\n\tc".into()),
     ] {

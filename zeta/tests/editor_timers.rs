@@ -6,9 +6,9 @@ use std::{
     time::Duration,
 };
 
-/// Type `setup`, then `keys` at the prompt that follows, and wait for the
-/// shell to end by itself. Returns its status and what the terminal showed.
-fn idle_shell(setup: &str, keys: &str) -> (String, String) {
+/// Type `setup`, then `keys` with pauses at the prompt that follows, and wait
+/// for the shell to end. Returns its status and what the terminal showed.
+fn idle_shell(setup: &str, keys: &[&str]) -> (String, String) {
     let home = tempfile::tempdir().unwrap();
     let path = Some(home.path().as_os_str());
     let (send, output) = mpsc::channel();
@@ -40,7 +40,13 @@ fn idle_shell(setup: &str, keys: &str) -> (String, String) {
                 let more = output.recv_timeout(Duration::from_secs(30));
                 shown.extend(more.map_err(io::Error::other)?);
             }
-            input.write_all(keys.as_bytes())
+            for (i, keys) in keys.iter().enumerate() {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(1800));
+                }
+                input.write_all(keys.as_bytes())?;
+            }
+            Ok(())
         },
     );
     let status = result.map_or_else(|error| error.to_string(), |()| "0".into());
@@ -52,42 +58,76 @@ fn idle_shell(setup: &str, keys: &str) -> (String, String) {
     (status, String::from_utf8_lossy(&shown).into_owned())
 }
 
+/// Run each case in a shell of its own, all at the same time.
+fn together<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
+    std::thread::scope(|scope| {
+        for case in cases {
+            scope.spawn(|| check(case));
+        }
+    });
+}
+
+fn widget(body: &str) -> String {
+    format!("w() {{ {body} }}; zle -N w; bindkey '^T' w")
+}
+
 #[test]
 fn an_idle_shell_ends_after_tmout_whatever_the_editor_waits_for() {
-    let widget = |body: &str| format!("w() {{ {body} }}; zle -N w; bindkey '^T' w; TMOUT=1");
-    for (setup, keys) in [
+    let cases = [
         ("TMOUT=0+1".to_owned(), "abc"),
         // The rest of a key sequence.
         ("TMOUT=1".into(), "\x18"),
         ("TMOUT=1".into(), "\x12abc"),
-        (widget("zle .read-command"), "\x14"),
-        (widget("zle .recursive-edit"), "\x14"),
-        (widget("zle .recursive-edit"), "\x14\x18"),
-        (widget("read -k key"), "\x14"),
+        (widget("zle .read-command") + "; TMOUT=1", "\x14"),
+        (widget("zle .recursive-edit") + "; TMOUT=1", "\x14"),
+        (widget("zle .recursive-edit") + "; TMOUT=1", "\x14\x18"),
+        (widget("read -k key") + "; TMOUT=1", "\x14"),
         ("TMOUT=1; v() { local v; vared v; print no }".into(), "v\r"),
-    ] {
+    ];
+    together(&cases, |(setup, keys)| {
         let setup = format!("trap \"print by''e\" EXIT; {setup}");
-        let (status, shown) = idle_shell(&setup, keys);
+        let (status, shown) = idle_shell(&setup, &[keys]);
         assert_eq!(status, "14", "{setup}: {shown:?}");
         let (_, after) = shown.split_once(": timeout").expect(&shown);
         assert!(after.contains("bye"), "{setup}: {shown:?}");
         assert!(!shown.contains("interrupted"), "{setup}: {shown:?}");
-    }
+    });
+}
+
+#[test]
+fn every_key_puts_off_the_end() {
+    let command = "zle .read-command";
+    let cases = [
+        ("TMOUT=3".to_owned(), ["a", "b", "\x15exit 7\r"]),
+        // The character after ^V.
+        ("TMOUT=3".into(), ["\x16", "a", "\x15exit 7\r"]),
+        (
+            widget("read -k a; read -k b; exit 7") + "; TMOUT=3",
+            ["\x14", "a", "b"],
+        ),
+        (
+            widget(&format!("{command}; {command}; exit 7")) + "; TMOUT=3",
+            ["\x14", "a", "b"],
+        ),
+    ];
+    together(&cases, |(setup, keys)| {
+        let (status, shown) = idle_shell(setup, keys);
+        assert_eq!(status, "7", "{setup}: {shown:?}");
+    });
 }
 
 #[test]
 fn the_alarm_trap_and_scheduled_commands_run_while_the_editor_waits() {
-    for (setup, keys, status) in [
-        ("TMOUT=1; TRAPALRM() { ((++n == 2)) && exit 3 }", "abc", "3"),
-        (
-            "w() { read -k key }; zle -N w; bindkey '^T' w; TMOUT=1; TRAPALRM() { ((++n == 2)) && exit 4 }",
-            "\x14",
-            "4",
-        ),
-        ("sched +1 'sched +1 exit 5'", "abc", "5"),
-    ] {
-        let (ended, shown) = idle_shell(setup, keys);
-        assert_eq!(ended, status, "{setup}: {shown:?}");
+    let twice = "TMOUT=1; TRAPALRM() { ((++n == 2)) && exit 3 }";
+    let cases = [
+        (twice.to_owned(), "abc", "3"),
+        (widget("read -k key") + "; " + twice, "\x14", "3"),
+        (widget("zle .read-command") + "; " + twice, "\x14", "3"),
+        ("sched +1 'sched +1 exit 5'".into(), "abc", "5"),
+    ];
+    together(&cases, |(setup, keys, status)| {
+        let (ended, shown) = idle_shell(setup, &[keys]);
+        assert_eq!(ended, *status, "{setup}: {shown:?}");
         assert!(!shown.contains("timeout"), "{setup}: {shown:?}");
-    }
+    });
 }

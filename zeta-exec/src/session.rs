@@ -1597,7 +1597,7 @@ impl SessionOptions {
                     Err(error) => error.diagnostic(name, input.0, true),
                 }
             }
-            Err(error) => zeta_lex::nice_text(&format!("{name}:1: {}", error.message)).into_owned(),
+            Err(error) => format!("{name}:1: {}", error.message),
         };
         if let Ok(mut err) = platform::file(&fds, 2) {
             let _ = writeln!(err, "{failure}");
