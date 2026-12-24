@@ -222,7 +222,9 @@ fn scan(
                 return Ok(changed.then(|| output + tail));
             }
             Err(_) if !changed => return Ok(None),
-            Err(error) => return Err(Fault::error(error.message)),
+            // The parser finds the same fault, and knows where it is and
+            // whether more input mends it.
+            Err(_) => return Ok(Some(output + &joined(&frames))),
         };
         if seen.kind == Kind::End {
             output.push_str(&seen.gap);
@@ -420,9 +422,15 @@ fn expand_substitution(
     location: (&str, usize),
 ) -> Result<Option<(usize, usize, String)>> {
     if let Some(start) = substitution_starts(text).next()
-        && let Ok(n) = expansion::balanced(&text[start - 1..], '(', ')')
+        && let Some(end) = match expansion::balanced(&text[start - 1..], '(', ')') {
+            Ok(n) => Some(start + n - 2),
+            // An alias in a typed one can ask for more itself.
+            Err(_) => shell
+                .options
+                .contains_id(opt!("interactive"))
+                .then_some(text.len()),
+        }
     {
-        let end = start + n - 2;
         let body = &text[start..end];
         // Do not recurse on malformed or deeply nested substitutions.
         if substitution_starts(body).next().is_none()

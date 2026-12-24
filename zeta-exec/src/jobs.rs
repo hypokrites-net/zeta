@@ -1986,6 +1986,7 @@ fn read_parser_options(input: &mut &[u8]) -> io::Result<zeta_parse::Options> {
     ] = flags.map(|v| v != 0);
     Ok(zeta_parse::Options {
         disabled_words: u64::from_le_bytes(words),
+        asks: false,
         interactive,
         interactive_comments,
         sh_glob,

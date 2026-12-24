@@ -2611,7 +2611,7 @@ impl Shell<'_> {
                 .then(|| self.get("ZLS_COLORS").or_else(|| self.get("ZLS_COLOURS")))
                 .flatten()
                 .map(|value| String::from_utf8_lossy(&value.scalar()).into_owned());
-            let result = self.with_prompt(false, columns, fds, |prompt| {
+            let result = self.with_prompt(columns, fds, |prompt| {
                 let mut result =
                     matches.finish(columns, types, complist, colors.as_deref(), prompt);
                 // Empty display slots occupy cells but cannot be selected.
@@ -2693,7 +2693,7 @@ impl Shell<'_> {
                 group.packed = packed;
                 group.rows_first = rows_first;
             }
-            self.with_prompt(false, columns, fds, |prompt| {
+            self.with_prompt(columns, fds, |prompt| {
                 groups.finish(columns, types, false, None, prompt)
             })
         };

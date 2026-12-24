@@ -4,6 +4,12 @@ use std::borrow::Cow;
 
 impl<'a> Parser<'a> {
     pub(super) fn if_command(&mut self) -> Result<Form<'a>> {
+        let mut open = "if";
+        self.if_parts(&mut open).within(open)
+    }
+    /// `open` is the part that zsh takes the next token to be in. After `else`
+    /// and `fi` that is an `elif`, until the token is read.
+    fn if_parts(&mut self, open: &mut &'static str) -> Result<Form<'a>> {
         let mut branches = vec![];
         let mut otherwise = None;
         self.expect(Command, "if")?;
@@ -13,7 +19,9 @@ impl<'a> Parser<'a> {
                 .last
                 .is_some_and(|t| matches!(self.keyword(t.syntax()), "fi" | "done"));
             let braced = !plain_brace && self.peek(Command)?.raw == "{";
-            let body = if self.eat(Command, "then")? {
+            let then = self.eat(Command, "then")?;
+            *open = if *open == "if" { "then" } else { "elif-then" };
+            let body = if then {
                 self.list(&[
                     "elif", "else", "fi", ";;", ";&", ";|", "&&", "||", "|", "|&",
                 ])?
@@ -30,9 +38,13 @@ impl<'a> Parser<'a> {
             };
             branches.push((condition, body));
             if self.eat(Command, "elif")? {
+                *open = "elif";
                 continue;
             }
             if self.eat(Command, "else")? {
+                *open = "elif";
+                self.look_ahead(Command)?;
+                *open = "else";
                 self.separators()?;
                 otherwise = Some(if braced && self.peek(Command)?.raw == "{" {
                     self.braces()?
@@ -41,7 +53,9 @@ impl<'a> Parser<'a> {
                     self.expect(Command, "fi")?;
                     body
                 });
-            } else if !self.eat(Command, "fi")? {
+            } else if self.eat(Command, "fi")? {
+                *open = "elif";
+            } else {
                 let next = self.peek(Command)?;
                 // A separator can end a braced branch. Otherwise the
                 // grammar looks past the misplaced branch terminator and
@@ -57,6 +71,7 @@ impl<'a> Parser<'a> {
             }
             break;
         }
+        self.look_ahead(Argument)?;
         Ok(Form::If {
             branches,
             otherwise,

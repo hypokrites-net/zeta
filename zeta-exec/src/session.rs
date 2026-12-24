@@ -1322,6 +1322,7 @@ impl Interactive {
         // ^C while the line was typed takes the line back.
         sh.pending_signals(&self.fds);
         let interrupted = sh.jump == Some(Jump::TrapInterrupt);
+        sh.prompt_context.clear();
         sh.end_line();
         if sh.jump.is_some() {
             return Ok(InputResult::Exit);
@@ -1375,11 +1376,23 @@ impl Interactive {
                 exit => exit,
             });
         }
-        let input = match sh.alias_input(&line) {
+        // Only the end of the whole input can be without a newline.
+        let end: &[u8] = if newline || !eof { b"\n" } else { b"" };
+        let read = [&line, end].concat();
+        let input = match sh.alias_input(&read) {
             Ok(input) => input,
-            Err(err) => {
-                sh.last = sh.report(err, &self.fds, None);
-                return Ok(InputResult::Complete);
+            Err(mut err) => {
+                err.location = None;
+                let function = err.message.starts_with(zeta_parse::ALIAS_FUNCTION_ERROR);
+                sh.report(err, &self.fds, None);
+                if function {
+                    let error = Fault::error("parse error near `()'");
+                    sh.report(error, &self.fds, None);
+                }
+                let line = sh.stored_text(&line);
+                let origin = idle_line(&read, read.len());
+                sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
+                return Ok(sh.fail_line(&self.fds));
             }
         };
         let source = zeta_parse::decode_source(&input);
@@ -1389,18 +1402,18 @@ impl Interactive {
             ..sh.parser_options()
         };
         let candidates = correction::Candidates::default();
-        let parsed = zeta_parse::parse_with(&source, options);
-        if !eof
-            && (line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
-                || match &parsed {
-                    Err(e) => {
-                        e.offset >= source.trim_end().len()
-                            || e.message.starts_with("unmatched")
-                            || e.message.starts_with("closing")
-                    }
-                    Ok(ast) => ast.documents.iter().any(|doc| !doc.terminated),
-                })
+        let reading = zeta_parse::Options {
+            asks: !eof,
+            ..options
+        };
+        let mut parsed = zeta_parse::parse_lines(&source, source.encoding(), reading);
+        if let Err(zeta_parse::Error {
+            open: Some(open), ..
+        }) = &mut parsed
         {
+            // The second prompt has the names from the outside in.
+            open.reverse();
+            sh.prompt_context = std::mem::take(open);
             sh.history.substitution = saved_sub;
             return Ok(InputResult::Continue);
         }
@@ -1409,9 +1422,11 @@ impl Interactive {
             Ok(v) => v,
             Err(e) => {
                 // A line whose first word is wrong is not kept.
-                let end: &[u8] = if newline { b"\n" } else { b"" };
-                let origin = idle_line(&[&input, end].concat(), e.offset);
+                let origin = idle_line(&input, e.offset);
                 sh.report(Fault::error(e.message), &self.fds, None);
+                if let Some((_, context)) = e.context {
+                    sh.report(Fault::error(context), &self.fds, None);
+                }
                 sh.keep_input(&line, newline, origin, &mut self.fds, &mut display)?;
                 return Ok(sh.fail_line(&self.fds));
             }
@@ -1433,7 +1448,10 @@ impl Interactive {
             display(Progress::Line(&line))?;
         }
         if !runs || script.list.is_empty() {
-            return Ok(sh.pass_line(&self.fds));
+            let result = sh.pass_line(&self.fds);
+            // The input ended before a command.
+            let over = eof && script.list.is_empty();
+            return Ok(if over { InputResult::Exit } else { result });
         }
         if source.encoding() == SourceEncoding::Utf8 && sh.options.contains_id(opt!("interactive"))
         {
@@ -1485,6 +1503,7 @@ impl Interactive {
             return Ok(());
         }
         let sh = &mut self.shell;
+        sh.prompt_context.clear();
         let line = read.strip_suffix(b"\n").unwrap_or(read);
         let cwd = sh.cwd.clone();
         let expansion = if sh.options.contains_id(opt!("banghist")) {

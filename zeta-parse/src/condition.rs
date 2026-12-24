@@ -54,8 +54,14 @@ impl<'a> Parser<'a> {
             return Ok(expr);
         }
         let first = self.pop(Cond)?;
-        if first.kind != Kind::Word || first.raw == "]]" {
+        if first.kind != Kind::Word {
             return Err(self.unexpected(first));
+        }
+        if first.raw == "]]" {
+            // zsh takes it for a word and stumbles over the next one.
+            self.cond_lines()?;
+            let next = self.peek(Cond)?;
+            return Err(self.unexpected(next));
         }
         self.cond_lines()?;
         let op = self.peek(Cond)?;

@@ -246,7 +246,6 @@ pub(super) struct Prompt<'a> {
     pub level: usize,
     pub elapsed: i64,
     pub psvar: Vec<Vec<u8>>,
-    pub continuation: bool,
     pub columns: usize,
     pub attributes: std::cell::RefCell<Attributes>,
 }
@@ -305,6 +304,15 @@ impl Prompt<'_> {
         }
         self.cwd.into()
     }
+    /// The last `count` open constructs, or with a minus the first ones.
+    fn constructs(&self, count: Option<usize>, minus: bool) -> &[&'static str] {
+        let all = self.context;
+        match count.unwrap_or(usize::from(minus)) {
+            0 => all,
+            n if minus => &all[..n.min(all.len())],
+            n => &all[all.len().saturating_sub(n)..],
+        }
+    }
     pub fn expand(&self, fmt: &str) -> String {
         self.part(&mut fmt.chars().peekable(), None, 0, true)
     }
@@ -356,10 +364,7 @@ impl Prompt<'_> {
                 Some('L') => {
                     let _ = write!(s, "{}", self.level);
                 }
-                Some('_') => s.push_str(
-                    &self.context[self.context.len().saturating_sub(num.unwrap_or(usize::MAX))..]
-                        .join(" "),
-                ),
+                Some('_') => s.push_str(&self.constructs(num, minus).join(" ")),
                 Some('e') => {
                     let _ = write!(s, "{}", self.stack_depth);
                 }
@@ -371,19 +376,9 @@ impl Prompt<'_> {
                     let _ = write!(s, "{}", self.source_line.saturating_sub(shown));
                 }
                 Some('^') => {
-                    let count = num
-                        .filter(|n| *n > 0 && !minus)
-                        .unwrap_or(self.context.len());
-                    s.push_str(
-                        &self
-                            .context
-                            .iter()
-                            .rev()
-                            .take(count)
-                            .copied()
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    );
+                    let mut names = self.constructs(num, minus).to_vec();
+                    names.reverse();
+                    s.push_str(&names.join(" "));
                 }
                 Some('i') => {
                     let shown = self.eval_lines.as_ref().map_or(0, std::cell::Cell::get);
@@ -642,7 +637,7 @@ impl Prompt<'_> {
                             .is_some_and(|s| !s.is_empty()),
                         Some('e') => self.stack_depth >= n,
                         Some('j') => self.jobs >= n,
-                        Some('_') => usize::from(self.continuation) >= n,
+                        Some('_') => self.context.len() >= n,
                         Some('l') => {
                             let mut layout = Layout::new(usize::MAX);
                             layout.prompt(&s);

@@ -90,16 +90,15 @@ fn read_lines(session: &mut zeta_exec::Interactive) -> io::Result<()> {
                 }
                 return result;
             }
-            if terminal {
-                session.cooked_partial_line()?;
-            }
+            session.cooked_partial_line()?;
             session.cooked_precmd();
             if session.exited() {
                 break;
             }
         }
+        // zsh shows its prompts on the standard error if there is no terminal.
+        session.cooked_prompt(!buffer.is_empty())?;
         if terminal {
-            session.cooked_prompt(!buffer.is_empty())?;
             // NOTIFY: report background jobs while waiting for a line.
             session.wait_for_cooked_input()?;
             if session.exited() {

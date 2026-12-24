@@ -40,6 +40,9 @@ fn math_failed(at: usize, record: bool) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub disabled_words: u64,
+    /// More text can follow: what is open at the end of the source asks for it
+    /// in place of an error or a guess. Such a source ends with a newline.
+    pub asks: bool,
     pub interactive: bool,
     pub interactive_comments: bool,
     pub sh_glob: bool,
@@ -59,6 +62,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             disabled_words: 0,
+            asks: false,
             interactive: false,
             interactive_comments: false,
             sh_glob: false,
@@ -182,6 +186,9 @@ pub struct Error {
     pub incomplete: bool,
     /// The offending token is a newline, so more input cannot help.
     pub newline: bool,
+    /// No error: the text ends inside these constructs, the innermost first.
+    /// Their names are those of `%_` in a prompt (Src/prompt.c, cmdnames).
+    pub open: Option<Vec<&'static str>>,
 }
 impl Error {
     pub fn is_nesting_limit(&self) -> bool {
@@ -197,7 +204,21 @@ impl Error {
             expanding: false,
             incomplete: false,
             newline: false,
+            open: None,
         }
+    }
+
+    /// The end of a source that can go on.
+    pub fn more(offset: usize) -> Self {
+        Self {
+            open: Some(Vec::new()),
+            ..Self::new(offset, "more input is needed")
+        }
+    }
+
+    /// Whether the enclosing constructs have to pass this error on as it is.
+    fn passes(&self) -> bool {
+        self.open.is_some() || self.is_nesting_limit()
     }
 
     pub fn diagnostic(&self, name: &str, source: &str, numbered: bool) -> String {
@@ -356,6 +377,23 @@ fn visible_byte(out: &mut String, byte: u8) {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Names the construct around a text that turns out to go on.
+pub trait Within {
+    fn within(self, construct: &'static str) -> Self;
+}
+
+impl<T> Within for Result<T> {
+    fn within(mut self, construct: &'static str) -> Self {
+        if let Err(Error {
+            open: Some(open), ..
+        }) = &mut self
+        {
+            open.push(construct);
+        }
+        self
+    }
+}
 /// Parse through the matching right parenthesis, returning the next byte offset.
 pub type Substitution = fn(Lexer<'_>) -> Result<usize>;
 
@@ -526,6 +564,9 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         let s = self.rest();
         if s.is_empty() {
+            if self.options.asks {
+                return Err(Error::more(start));
+            }
             return Ok(self.token(start, Kind::End));
         }
         if s.starts_with('\n') {
@@ -542,7 +583,10 @@ impl<'a> Lexer<'a> {
         if let Some(op) = redirection_operator(rest) {
             return Ok(self.take(start, fd + op.len(), Kind::Redirection));
         }
-        if s.starts_with("((") && context == Context::Command && self.try_arithmetic(1)? {
+        if s.starts_with("((")
+            && context == Context::Command
+            && self.try_arithmetic(1).within("math")?
+        {
             return Ok(self.token(start, Kind::Arithmetic));
         }
         for op in [
