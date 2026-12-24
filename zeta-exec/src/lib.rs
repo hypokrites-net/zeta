@@ -1354,7 +1354,16 @@ fn runtime_from_environment(
             .get("USERPROFILE")
             .map(std::ffi::OsStr::to_owned)
     {
-        environment.set("HOME", home.to_string_lossy().replace('\\', "/").as_ref());
+        environment.set("HOME", home.as_ref());
+    }
+    // `print $HOME` and patterns would take a backslash for more than a letter.
+    // Programs of Git for Windows start others with such a HOME.
+    #[cfg(windows)]
+    if let Some(home) = environment.get("HOME").and_then(std::ffi::OsStr::to_str)
+        && home.contains('\\')
+    {
+        let home = home.replace('\\', "/");
+        environment.set("HOME", home.as_ref());
     }
     let started_homeless = environment.get("HOME").is_none();
     #[cfg(windows)]

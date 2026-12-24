@@ -1242,7 +1242,6 @@ impl Interactive {
                 if matches!(sh.jump.take(), Some(Jump::Exit | Jump::ExpansionExit)) {
                     return Ok(InputResult::Exit);
                 }
-                sh.last = 130;
                 return Ok(InputResult::Complete);
             }
             correction::Answer::Edit => return Ok(InputResult::Recall(line)),

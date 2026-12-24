@@ -1314,7 +1314,9 @@ fn one_key_answers_the_question_of_correct() {
         terminal.until("P<print A:$((1+1))>")?;
         terminal.until("A:2")?;
         // A key that is no answer rings. Enter is a no.
-        ask(terminal, "prnit B", "x")?;
+        ask(terminal, "prnit B", "")?;
+        terminal.until("\x07")?;
+        terminal.key("x")?;
         terminal.until("\x07")?;
         terminal.key("\r")?;
         terminal.until("P<prnit B>")?;
@@ -1354,21 +1356,47 @@ fn the_question_of_correct_follows_its_parameters() {
         )?;
         terminal.until("u:p")?;
         // Where an alias stands before the word it is still found in the line.
-        terminal.line("go 1; ga prnit 2 nowhere")?;
+        terminal.line("go xprnit; ga prnit 2 nowhere")?;
         terminal.until("%R${:-+}prnit-print? ")?;
         terminal.key("Y")?;
         terminal.until("B\r\n2 nowhere\r\n")?;
         terminal.line("fc -ln -1; setopt promptsubst")?;
-        terminal.until("go 1; ga print 2 nowhere")?;
+        terminal.until("go xprnit; ga print 2 nowhere")?;
         terminal.line("print nowhree")?;
         terminal.until("%R+nowhree-nowhere? ")?;
         terminal.key("y")?;
         terminal.until("nowhere\r\n")?;
+        // The second word has moved, and the text in quotes is not it.
+        terminal.line("prin 'prnit C'; prnit D")?;
+        terminal.until("%R+prin-print? ")?;
+        terminal.key("y")?;
+        terminal.until("%R+prnit-print? ")?;
+        terminal.key("y")?;
+        terminal.until("D\r\n")?;
+        terminal.line("fc -ln -1")?;
+        terminal.until("print 'prnit C'; print D")?;
         // Names that must not be offered, and a name of one letter.
         terminal.line("CORRECT_IGNORE='pr*' CORRECT_IGNORE_FILE='n*'; path=(); a() { : }")?;
         terminal.line("prnit nowhree; b; print u'':p")?;
         let text = terminal.until("u:p")?;
         assert!(!text.contains("? \x07"), "{text:?}");
+        Ok(())
+    });
+}
+
+#[test]
+fn vared_edits_in_a_command_string_at_a_terminal() {
+    session(&[], |terminal| {
+        terminal.line("$SHELL_UNDER_TEST -fc 'v=abc; vared -p \"Q? \" v; print -r \"<$v>\"'")?;
+        terminal.until("Q? abc")?;
+        terminal.key("X\r")?;
+        terminal.until("<abcX>")?;
+        // A function there, with a positional parameter.
+        terminal.line("$SHELL_UNDER_TEST -fc 'f() { vared 1; print -r \"<$1>\" }; f two'")?;
+        terminal.until("\n")?;
+        terminal.until("two")?;
+        terminal.key("Y\r")?;
+        terminal.until("<twoY>")?;
         Ok(())
     });
 }

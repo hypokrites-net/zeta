@@ -300,6 +300,22 @@ fn windows_profile_and_login_names_supply_shell_defaults() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_home_with_backslashes_can_be_printed() {
+    let mut env = platform::Environment::inherited();
+    env.set("HOME", r"D:\profiles\cc".as_ref());
+    let shell = runtime_from_environment("zsh", std::env::current_dir().unwrap(), &[], env);
+    let (_, out, err) = eval_in(
+        "print $HOME ~; [[ $HOME/x == $HOME/* ]] && print same",
+        shell,
+    );
+    assert_eq!(
+        (out.as_str(), err.as_str()),
+        ("D:/profiles/cc D:/profiles/cc\nsame\n", "")
+    );
+}
+
 #[test]
 fn zsh_exepath_names_the_running_executable() {
     let shell = runtime_from_environment(
@@ -9550,6 +9566,18 @@ fn pushln_and_getln_use_the_line_stack() {
             .count(),
         3
     );
+}
+
+#[test]
+fn vared_changes_positional_parameters() {
+    let (status, out, err) = eval(
+        "set -- a b; vared 1 <<<new; vared 02 <<<two; vared 4 <<<last; vared 0 <<<name
+        print -r -- $0 $# ${(j:,:)@}
+        f() { vared 1 <<<inner; print -r -- $1 }; f x; print -r -- $1
+        vared '1[1]' <<<no || print -r -- $?; vared 1x <<<no || print -r -- $?",
+    );
+    assert_eq!(out, "name 4 new,two,,last\ninner\nnew\n1\n1\n");
+    assert_eq!(status.last, 0, "{err}");
 }
 
 #[test]

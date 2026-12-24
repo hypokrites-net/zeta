@@ -3462,7 +3462,10 @@ impl Shell<'_> {
         } else {
             (target.as_str(), None)
         };
-        if !crate::params::identifier(base) {
+        // A positional parameter need not be set.
+        let positional =
+            subscript.is_none() && !base.is_empty() && base.bytes().all(|b| b.is_ascii_digit());
+        if !positional && !crate::params::identifier(base) {
             return Err(Fault::error(format!("not an identifier: {target}")));
         }
         let resolved = self.reference_binding(base)?.0;
@@ -3485,7 +3488,9 @@ impl Shell<'_> {
                 ..Fault::read_only(target)
             });
         }
-        let existing = self.get(base);
+        let existing = self
+            .get(base)
+            .or_else(|| positional.then(|| crate::Data::Scalar(vec![])));
         let is_new = existing.is_none();
         let separators = self.ifs();
         let (kind, initial) = match existing {
@@ -3538,9 +3543,7 @@ impl Shell<'_> {
         };
         let edited = if let Some(term) = term {
             self.vared_edit(&initial, &edit, fds, term)?
-        } else if self.options.contains("interactive")
-            && platform::file(fds, 0).is_ok_and(std::io::IsTerminal::is_terminal)
-        {
+        } else if platform::file(fds, 0).is_ok_and(std::io::IsTerminal::is_terminal) {
             let mut console = Console::default();
             self.vared_edit(&initial, &edit, fds, &mut console)?
         } else {

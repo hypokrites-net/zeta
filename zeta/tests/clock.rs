@@ -162,6 +162,21 @@ fn times_follow_the_tz_that_a_script_exports() {
 }
 
 #[test]
+fn sched_and_zstat_write_times_of_the_zone() {
+    let script = format!(
+        "export TZ='{BERLIN}'; sched 4102444800 one; sched 4086720000 two
+        zstat -s +mtime winter summer; sched; TZ=EST5; zstat -s +mtime winter; sched; zstat -gs +mtime summer"
+    );
+    assert_eq!(
+        shown(&[], &script),
+        "winter Thu Jan  1 13:00:00 CET 2026\nsummer Wed Jul  1 14:00:00 CEST 2026
+  1 Fri Jul  3  2:00:00 two\n  2 Fri Jan  1  1:00:00 one
+Thu Jan  1  7:00:00 EST 2026
+  1 Thu Jul  2 19:00:00 two\n  2 Thu Dec 31 19:00:00 one\nWed Jul  1 12:00:00 GMT 2026\n"
+    );
+}
+
+#[test]
 fn a_prompt_follows_an_exported_tz() {
     let script =
         "export TZ=JST-9; print -rP -- '%D{%z %Z}'; typeset +x TZ=EST5; print -rP -- '%D{%z}'";

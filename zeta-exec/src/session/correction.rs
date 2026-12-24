@@ -250,8 +250,6 @@ impl Shell<'_> {
         }
         let question = self.expand_prompt(text, fds);
         if platform::file(fds, 0).is_ok_and(|input| input.is_terminal()) {
-            #[cfg(windows)]
-            self.mend_console();
             let beep = self.options.contains_id(opt!("beep"));
             return ask(&mut Console::default(), &question, beep, |key| {
                 if key {

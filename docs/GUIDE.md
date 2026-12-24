@@ -120,7 +120,7 @@ autoload -Uz compinit && compinit
 - Of a history over 64 MiB or 1,000,000 lines zeta reads the newest part.
 
 ### Completion
-- Load zsh's completion system with `autoload -Uz compinit && compinit`. It has the completions of `git`, `ssh`, `tar` and more than 1,500 other commands; for those of `cargo` and others see [above](#completions-of-programs).
+- Load zsh's completion system with `autoload -Uz compinit && compinit`. The first time that reads all functions, which can take ten seconds on Windows; later starts take what it wrote into `.zcompdump`. It has the completions of `git`, `ssh`, `tar` and more than 1,500 other commands; for those of `cargo` and others see [above](#completions-of-programs).
 - Some completions run the program or tools such as `sed` and `awk` to learn what there is. On Windows they offer more with the Unix
   tools of Git on `PATH`. [Section 5](#5-on-windows) says what works without.
 - Tab completes commands, paths, options, and variables; `COMPLETE_IN_WORD`, `AUTO_PARAM_SLASH`, `LIST_BEEP`, and `GLOB_COMPLETE` work as in zsh.
@@ -144,7 +144,7 @@ usual ones in its folder `usr\bin`.
   `mkdir`, `cat`, `grep` and a few more. When there is no such program on `PATH`, zeta does it itself, for these functions only and only
   in the forms that they use. In `compinstall` answer the question for the file with `~/.zshrc`: it takes a path that starts with a
   drive letter as one below your home folder.
-- **Paths and lists:** zeta uses forward slashes in `HOME` (derived from `USERPROFILE`) and accepts drive-letter paths (`C:/...`). Path lists such as `PATH` and `FPATH` use `;` instead of `:`. A line for Unix such as `PATH=$HOME/bin:$PATH` works all the same.
+- **Paths and lists:** zeta writes `HOME` with forward slashes and accepts drive-letter paths (`C:/...`). Path lists such as `PATH` and `FPATH` use `;` instead of `:`. A line for Unix such as `PATH=$HOME/bin:$PATH` works all the same.
 - **`.exe` and scripts:** Native programs run via `CreateProcessW` and batch files via `cmd.exe`, using `PATHEXT` (`.EXE`, `.CMD`, `.BAT`, ...). Extensionless scripts run by their shebang, or with `sh` if none is present. Missing `/bin/sh`, `/bin/bash`, `/usr/bin/sh`, `/usr/bin/bash`, and `/usr/bin/env` fall back to the same program on `PATH`.
 - **Arguments of `cmd`:** What follows `cmd /c` is cmd's own command text, as in PowerShell. A word without spaces reaches it bare, so `&`, `|`, `<`, `>`, `^` and `%` in it act there, even if they were quoted for zeta: `cmd /c echo 'a&b'` runs `b`. Put cmd's own `^` before them, as in `cmd /c echo 'a^&b'`, and take care with file names that hold such characters. Arguments of a batch file that is called by its name arrive as text.
 - **Executable mark:** `chmod 755 file` of the module `zsh/files` marks files without an extension using an NTFS alternate data stream (`file:zeta.x`) for `[[ -x ]]` and command lookup; Windows itself ignores it, and non-NTFS copies or git checkouts drop it.

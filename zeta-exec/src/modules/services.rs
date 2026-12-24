@@ -2770,7 +2770,7 @@ fn format_stat_value(info: &StatInfo, idx: usize, fmt: &StatFormat<'_>) -> Resul
                 let text = format_stat_time(sec, tfmt, &fmt.zone)?;
                 combine(raw, text)
             } else if fmt.string {
-                let text = format_stat_time(sec, b"%a %b %e %k:%M:%S", &fmt.zone)?;
+                let text = format_stat_time(sec, b"%a %b %e %k:%M:%S %Z %Y", &fmt.zone)?;
                 combine(raw, text)
             } else {
                 raw.into_bytes()
