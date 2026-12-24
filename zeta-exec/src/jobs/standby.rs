@@ -87,7 +87,12 @@ impl Baseline {
             || self.state.ids != privileges::current_ids()
             || self.state.automatic_fpath != sh.automatic_fpath
             || self.state.modules != sh.modules.snapshot()
-            || self.state.zerr.as_ref() != worker_zerr(sh)
+            || self
+                .state
+                .kept_traps
+                .iter()
+                .map(|(name, body)| (name, body))
+                .ne(kept_traps(sh))
             || self.state.ignored.iter().ne(worker_ignores(sh, true)))
     }
 
@@ -117,6 +122,7 @@ impl Baseline {
             write_field(&mut positional, value)?;
         }
         write_field(&mut job, &positional)?;
+        write_field(&mut job, &sh.subshell_jobs().encode()?)?;
         let mut reset = vec![];
         self.state.variables.changes(&sh.variables, |name, _| {
             write_field(&mut reset, name.as_bytes())
@@ -606,6 +612,7 @@ pub(super) fn run_job(
     let options = read_field(&mut bytes)?;
     let history = read_field(&mut bytes)?;
     let mut positional = read_field(&mut bytes)?;
+    let jobs = Table::decode(read_field(&mut bytes)?)?;
     let mut reset = read_field(&mut bytes)?;
     let changes = read_field(&mut bytes)?;
     while !reset.is_empty() {
@@ -616,12 +623,12 @@ pub(super) fn run_job(
         let aliases = std::mem::take(&mut sh.aliases);
         let global = std::mem::take(&mut sh.global_aliases);
         let suffix = std::mem::take(&mut sh.suffix_aliases);
-        sh.evaluate(changes, "zsh", &fds)
-            .map_err(|e| io::Error::other(e.message))?;
+        sh.restore_state(changes, &fds)?;
         sh.aliases = aliases;
         sh.global_aliases = global;
         sh.suffix_aliases = suffix;
     }
+    sh.jobs = jobs;
     sh.history.apply_delta(history)?;
     let mut args = vec![];
     while !positional.is_empty() {

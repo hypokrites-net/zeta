@@ -1649,7 +1649,7 @@ impl Shell<'_> {
             child.last = child
                 .evaluate_substitution(&spool.code, &spool.input)
                 .unwrap_or_else(|e| child.report(e, &spool.input, None));
-            child.dispatch_trap("EXIT", &spool.input);
+            child.exit_hooks(&spool.input);
             if let Err(e) = child.close_redirections() {
                 child.report(e.into(), &spool.input, None);
             }
@@ -1702,7 +1702,7 @@ impl Shell<'_> {
             });
             child.contain(&output, |child| {
                 child.last = child.evaluate_substitution(code, &output)?;
-                child.dispatch_trap("EXIT", &output);
+                child.exit_hooks(&output);
                 Ok(child.close_redirections()?)
             })?;
             let name = word::directory_bytes(&path);
@@ -1761,7 +1761,7 @@ impl Shell<'_> {
         child.helpers += 1;
         child.contain(&cloned, |child| {
             child.last = child.evaluate_substitution(code, &cloned)?;
-            child.dispatch_trap("EXIT", &cloned);
+            child.exit_hooks(&cloned);
             Ok(child.close_redirections()?)
         })?;
         let status = child.last;
@@ -3306,6 +3306,10 @@ impl Shell<'_> {
             self.modules.resolve('p', table);
             self.autoload_notices(fds, self.line);
             self.autoload_result()?;
+        }
+        #[cfg(unix)]
+        if table == "sysparams" {
+            self.own_process_id();
         }
         let keyed_table = matches!(
             table,

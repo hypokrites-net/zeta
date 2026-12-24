@@ -308,12 +308,24 @@ impl Shell<'_> {
         Ok(())
     }
 
-    /// The last that a shell runs: the EXIT trap and, unless it is a subshell,
-    /// the zshexit functions. They see the status it ends with, and an exit in
-    /// them chooses another (Src/builtin.c, zexit).
+    /// The last that a shell runs: the EXIT trap and the zshexit functions,
+    /// these in a subshell only if it called `exit`. They see the status it ends
+    /// with, and an exit in them chooses another (Src/builtin.c, zexit).
     pub(super) fn exit_hooks(&mut self, fds: &Descriptors) {
+        let called = self.called_exit().then_some(self.last);
+        let nested = self.exiting;
+        // At the end of a `-c` string the trap comes first.
+        let string = self
+            .eval_context
+            .first()
+            .is_some_and(|name| name == "cmdarg");
+        self.exiting |= called.is_some() || self.subshell_level == 0 && !string;
+        let fds = &self.redirected_since(self.first_fd_revision, fds);
         self.dispatch_trap("EXIT", fds);
         if self.subshell_level != 0
+            && (nested
+                || self.exit_trap_status.is_some()
+                || called.is_none() && !self.trap_called_exit())
             || self.replaced
             || !self.functions.contains_key(b"zshexit".as_slice())
                 && !self.variables.contains_key("zshexit_functions")
@@ -321,6 +333,8 @@ impl Shell<'_> {
             return;
         }
         let status = self.last;
+        self.last = called.unwrap_or(status);
+        self.exiting = true;
         self.jump = None;
         self.explicit_exit_status = None;
         self.run_hook("zshexit", &[], fds);
@@ -535,7 +549,8 @@ impl Shell<'_> {
         for hook in hooks {
             if self.functions.contains_key(&hook) {
                 match self.call_function(&hook, args, fds) {
-                    Ok(_) if self.jump.is_none() => {}
+                    // Each of them finds the status from before the first.
+                    Ok(_) if self.jump.is_none() => self.last = status,
                     // The shell is ending already: `exit` only sets the status.
                     Ok(_) if name == "zshexit" => self.jump = None,
                     Ok(_) => break,

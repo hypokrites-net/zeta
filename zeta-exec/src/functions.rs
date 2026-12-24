@@ -1136,7 +1136,14 @@ pub(super) fn debug_command(
     let mut docs = script.documents.iter().map(Some).collect::<Vec<_>>();
     let mut source = String::new();
     list_text(std::slice::from_ref(item), "\t", 0, &mut docs, &mut source);
-    word::bytes(source.strip_prefix('\n').unwrap_or(&source), encoding)
+    let mut text = source.strip_prefix('\n').unwrap_or(&source);
+    // How the command is started is no part of it.
+    for end in [" &", " &|"] {
+        if item.end != Terminator::Sync {
+            text = text.strip_suffix(end).unwrap_or(text);
+        }
+    }
+    word::bytes(text, encoding)
 }
 
 pub(super) fn function_indent(width: &[u8]) -> Result<String> {
